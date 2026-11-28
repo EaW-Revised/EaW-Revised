@@ -1,6 +1,7 @@
 #include "lan_match_internal.hpp"
 #include "eawr/campaign/mp_agreement.hpp"
 #include "eawr/net/galactic_setup.hpp"
+#include <algorithm>
 
 namespace eawr::presentation::godot_backend {
 std::string online_pair_message(const net::GnsPairDiagnostic& pair) {
@@ -73,6 +74,15 @@ std::string online_start_failure_text(const core::Diagnostic& diagnostic, const 
     if (diagnostic.code == code(net::LobbyReason::setup_failed)) {
         if (reason == LanReason::timeout) return "The campaign setup took too long. Try again.";
         if (reason == LanReason::peer_left) return "The other player left while the campaign was being set up.";
+        // #8892: the lockstep core failed during setup. That says nothing about versions, mods or data: name the code only.
+        if (diagnostic.message.starts_with(net::setup_network_error_prefix)) {
+            auto code = std::string_view(diagnostic.message).substr(net::setup_network_error_prefix.size());
+            code = code.substr(0, code.find(':'));
+            const bool plain = code.size() <= 16 && code.starts_with("EAWR-NET-")
+                && std::all_of(code.begin(), code.end(), [](const char c) { return c == '-' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'); });
+            return "The campaign could not be started because of a network setup error" + (plain ? " (" + std::string(code) + ")" : std::string())
+                + ". This is not a difference in versions, mods or campaign data. Try again.";
+        }
         std::string text = "The campaign could not be set up with the other player.";
         if (const auto sentence = setup_difference_sentence(diagnostic.message); !sentence.empty())
             text += " " + std::string(sentence) + " between your games.";

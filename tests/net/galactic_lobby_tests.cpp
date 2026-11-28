@@ -1102,6 +1102,7 @@ public:
             context.options.session.initial_tick = peers[peer].backend->initial_tick();
             context.options.session.producer_sequences = peers[peer].backend->producer_sequences();
             context.options.session.final_tick_count = peers[peer].backend->final_tick_count();
+            if (online_mesh) context.options.session.mesh.emplace(); // the online room mesh (3+ seats): lan_match_lobby.cpp
             if (online_timing) {
                 context.options.session.non_lan = true;
                 context.options.session.adaptive_timing = net::AdaptiveTiming{};
@@ -1120,6 +1121,7 @@ public:
     }
     bool concurrent_prepare;
     bool online_timing{};
+    bool online_mesh{}; // #8892: the room mesh policy is configured during setup, departures only after it (as the viewer does)
     std::array<std::uint64_t, net::max_match_seats> measured_rtt{};
     std::function<void(unsigned, net::SetupOffer&)> amend_offer;
     eawr::testing::FakeNetwork network;
@@ -1424,11 +1426,16 @@ bool frames_until(GcRoom& room, Condition done, unsigned seconds = 120) {
     return done();
 }
 
-void production_file_resume(unsigned workers, bool single_player_rules, bool pending_battle = false) {
+// `three_humans_online` (#8892): the same 3-human save and reload with the online room mesh policy configured during setup, and the
+// three live peers on DIFFERENT worker counts inside this one run. Before the fix a loaded room's setup session (built at the
+// checkpoint's tick, not 0) failed its first pump with EAWR-NET-1784 "room mesh pair-loss agreement requires enabled departures",
+// which setup reports as EAWR-NET-1609. A new room's links do not close at the offer (owner log godot-mp-0042: the offer at line 2213,
+// the first link-lost at line 39375); the closes in the #8892 log are this guest tearing the failed setup down.
+void production_file_resume(unsigned workers, bool single_player_rules, bool pending_battle = false, bool three_humans_online = false) {
     using Live = eawr::platform::LiveGameSession;
     using namespace std::chrono_literals;
     namespace tactical = eawr::sim::tactical;
-    const unsigned count = pending_battle ? 3U : 2U;
+    const unsigned count = pending_battle || three_humans_online ? 3U : 2U;
     auto locals = locals_of(count);
     if (pending_battle) for (auto& local : locals) {
         local->content.restore_session = [](const cp::CampaignSetupPlan& plan, std::string_view,
@@ -1455,6 +1462,7 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
     GcRoom room(locals, coop_options(*locals[0]), 1);
     room.resumed_workers = std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers);
     room.resumed_clock_policy = net::GalacticClockPolicy::limited;
+    room.online_mesh = three_humans_online;
     room.admit(1, 1, "guest");
     if (count == 3) room.admit(2, 1, "returning");
     auto roster = require(net::galactic_roster_draft(room.host().snapshot(), locals[0]->catalog()));
@@ -1518,6 +1526,7 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
         for (const auto& binding : bindings) lan.seats.push_back({binding.seat, true});
         matches[peer] = std::make_unique<viewer::GalacticLanMatch>(*transports[peer], lan);
         Live::Options options; options.workers = workers; options.pacing = Live::Pacing::driven;
+        if (three_humans_online) options.workers = std::array<unsigned, 3>{workers, workers == 1U ? 8U : 1U, workers == 4U ? 2U : 4U}[peer];
         options.step_driver = matches[peer]->driver(); options.saves.directory = directory.string();
         options.services = pending_services;
         eawr::platform::LiveSaveCampaignSource source;
@@ -1600,6 +1609,8 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
         [](const auto& session) { return session.result_ready(); }); ++i) room.round();
     std::vector<net::LobbyResult> results;
     for (auto& session : room.sessions) results.push_back(require(session.take_result()));
+    if (three_humans_online) for (auto& result : results)
+        result.setup().session().enable_departures([](auto) { return eawr::core::Result<Bytes>::success({0}); });
     for (std::size_t i = 0; i < room.peers.size(); ++i) {
         const auto& peer = room.peers[i];
         expect(peer.agreement()->session->completed_tick() == outcome.completed_tick
@@ -3044,6 +3055,14 @@ void setup_failure_texts() {
     expect(text("match identity mismatch: gc-rules").find("The game version differs") != std::string::npos, "differing rules read as the game version");
     expect(text("match identity mismatch: gc-map").find("The mods or campaign data differ between your games.") != std::string::npos, "a differing map reads as campaign data");
     expect(text("match identity mismatch: something-new") == generic, "an unknown identity domain gets the generic sentence");
+    // #8892: a lockstep-core failure during setup is a network setup error, not a version, mod or data difference; the code is named, the raw text is not.
+    const auto network = text("network setup error EAWR-NET-1784: room mesh pair-loss agreement requires enabled departures");
+    expect(network.find("(EAWR-NET-1784)") != std::string::npos && network.find("network setup error") != std::string::npos,
+        "a setup-time core failure names its code as a network setup error");
+    expect(network.find("game version") == std::string::npos && network.find("room mesh") == std::string::npos
+        && network.find("not a difference in versions, mods or campaign data") != std::string::npos,
+        "it never blames versions, mods or data, and never passes the raw text on");
+    expect(text("network setup error not-a-code: x").find("(") == std::string::npos, "an odd code is left out rather than printed");
     expect(text("setup readiness wait expired", viewer::LanReason::timeout) == "The campaign setup took too long. Try again.", "a timeout says so");
     expect(text("peer disconnected during setup", viewer::LanReason::peer_left).find("left while") != std::string::npos, "a lost peer says so");
     expect(viewer::online_start_failure_text(net::lobby_diagnostic(net::LobbyReason::link_closed, "peer lost during Start announcement"),
@@ -4987,6 +5006,7 @@ int main(int argc, char** argv) {
         for (const auto workers : {1U, 2U, 4U, 8U})
             for (const bool sp : {false, true}) production_file_resume(workers, sp);
         for (const auto workers : {1U, 2U, 4U, 8U}) production_file_resume(workers, false, true);
+        for (const auto workers : {1U, 2U, 4U, 8U}) production_file_resume(workers, false, false, true); // #8892
         for (const unsigned joiners : {1U, 2U}) static_cast<void>(checkpoint_room_resume(1, 2, false, false, 0, false, joiners));
         static_cast<void>(checkpoint_room_resume(1, 2, false, true, 0, false, 1)); // #7876: a joiner takes the departed seat back
         static_cast<void>(checkpoint_room_resume(1, 2, false, true, 0, false, 2)); // two joiners claim the one departed seat
