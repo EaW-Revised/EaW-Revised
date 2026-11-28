@@ -652,7 +652,7 @@ Start Voices::allocate(const Request& request, const Vec3& listener, Start start
     for (std::size_t index = 0; index < voices_.size(); ++index) {
         if (voices_[index].event != event || voices_[index].fading) continue;
         ++instances;
-        if (is_3d_voice(index)) {
+        if (in_3d_pool(index)) {
             const double distance = squared(voices_[index].position, listener);
             if (!farthest || farthest_distance < distance) {
                 farthest = index;
@@ -662,7 +662,7 @@ Start Voices::allocate(const Request& request, const Vec3& listener, Start start
     }
     const double started_at = request.started_at.value_or(static_cast<double>(starts_++));
     if (!three_d) {
-        for (std::size_t index = voices_3d; index < voices_.size(); ++index) {
+        for (std::size_t index = pool_3d_; index < voices_.size(); ++index) {
             if (voices_[index].event == nullptr) {
                 voices_[index] = {event, {}, started_at};
                 start.voice = index;
@@ -670,8 +670,8 @@ Start Voices::allocate(const Request& request, const Vec3& listener, Start start
             }
         }
         // SND-07: least important, then oldest; equal clocks retain the first slot.
-        std::size_t candidate = voices_3d;
-        for (std::size_t index = voices_3d + 1; index < voices_.size(); ++index) {
+        std::size_t candidate = pool_3d_;
+        for (std::size_t index = pool_3d_ + 1; index < voices_.size(); ++index) {
             const Voice& current = voices_[candidate];
             const Voice& next = voices_[index];
             if (next.event->priority > current.event->priority
@@ -689,12 +689,12 @@ Start Voices::allocate(const Request& request, const Vec3& listener, Start start
     const double distance = squared(position, listener);
     // BA-05 (3D): at Max_Instances the new instance plays only when it is not farther than the
     // farthest playing one, which it stops.
-    if (!request.forced && instances >= static_cast<std::size_t>(event->max_instances)) {
+    if (!request.forced && instances >= static_cast<std::size_t>(event->max_instances) * instance_scale_) {
         if (!farthest || distance > farthest_distance) return refuse(Start::Result::instance_limit);
         voices_[*farthest] = {};
         start.stopped = farthest;
     }
-    for (std::size_t index = 0; index < voices_3d; ++index) {
+    for (std::size_t index = 0; index < pool_3d_; ++index) {
         if (voices_[index].event == nullptr) {
             voices_[index] = {event, position};
             start.voice = index;
@@ -706,7 +706,7 @@ Start Voices::allocate(const Request& request, const Vec3& listener, Start start
     // it replaced. It is stopped when it is no more important than the new sound and farther.
     std::optional<std::size_t> candidate;
     double candidate_distance = 0.0;
-    for (std::size_t index = 0; index < voices_3d; ++index) {
+    for (std::size_t index = 0; index < pool_3d_; ++index) {
         const double voice_distance = squared(voices_[index].position, listener);
         if (!candidate) {
             candidate = index;
@@ -733,7 +733,7 @@ void Voices::finished(const std::size_t voice) {
 }
 
 void Voices::set_position(const std::size_t voice, const Vec3& position) {
-    if (is_3d_voice(voice) && voices_[voice].event != nullptr) voices_[voice].position = position;
+    if (in_3d_pool(voice) && voices_[voice].event != nullptr) voices_[voice].position = position;
 }
 
 void Voices::set_fading(const std::size_t voice) {

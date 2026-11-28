@@ -56,7 +56,7 @@
     },
     {
       "opcode": 14,
-      "constant": "battle_team_role"
+      "constant": "battle_join_side"
     },
     {
       "opcode": 15,

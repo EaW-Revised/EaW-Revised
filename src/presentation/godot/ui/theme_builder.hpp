@@ -19,6 +19,7 @@
 
 #include "ui/font_provider.hpp"
 #include "ui/kit.hpp"
+#include "ui/shared_page_cache.hpp"
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/presentation/ui/theme.hpp"
@@ -31,8 +32,11 @@
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/theme.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string_view>
 #include <string>
 #include <vector>
@@ -50,13 +54,29 @@ inline constexpr std::string_view kit_base_type = "EawrUiBase";
 // Slot textures for one atlas page and the VFS its standalone textures live in.
 class UiTextures final {
 public:
-    // Takes the atlas page's decoded pixels into an engine image and frees the
-    // decoded copy (the atlas keeps its directory and page metadata).
+    // An atlas and the textures cut from it. The atlas keeps its directory and page metadata, never the decoded pixels.
+    struct Loaded;
+
+    // Reads the atlas (MTD and its backing page file), and takes the page into an engine image that is shared with every
+    // other UiTextures built from the same atlas file (#8579): the page is only read (regions are cut from it), never
+    // written. The stored page is looked up in the shared cache before it is decoded, so a page that is already held by
+    // another screen is not decoded again.
+    [[nodiscard]] static core::Result<Loaded> load_atlas(const vfs::Vfs& filesystem, std::string_view mtd_path);
+
+    // For an atlas that is already decoded (a shadowed lower-layer atlas, or an empty one after a failed load): takes the
+    // page into an engine image of its own and frees the decoded copy. Not shared; prefer load_atlas.
     UiTextures(assets::MegaTextureAtlas& atlas, const vfs::Vfs& filesystem);
 
     // Why the page could not be read; empty when it was.
     [[nodiscard]] const std::string& page_failure() const noexcept { return page_failure_; }
-    [[nodiscard]] godot::Ref<godot::Image> page() const { return page_; }
+    // The shared page: read only. Copy it (Image::duplicate) before changing a pixel.
+    [[nodiscard]] godot::Ref<godot::Image> page() const { return page_ ? page_->image : godot::Ref<godot::Image>(); }
+    // #8590: lets go of this screen's hold on the shared atlas page and drops the standalone pictures (the slot
+    // textures already made stay). The page is freed once no screen holds it; the next slot that needs it reads it
+    // again from the data (the same shared cache, so a page another screen still holds is not decoded twice). A
+    // UiTextures that was not made by load_atlas keeps its page. Returns the bytes this call dropped from its own
+    // hold (the page counts once, when this was the last holder).
+    std::uint64_t release_images();
     // The slot's texture at texel resolution, sized to its texel size times
     // the scale; null for none, missing or unreadable slots (see problems()).
     [[nodiscard]] godot::Ref<godot::Texture2D> texture(const presentation::ui::ThemeTexture& slot, double scale_x,
@@ -68,15 +88,49 @@ public:
     // Standalone textures that could not be read, one line each.
     [[nodiscard]] const std::vector<std::string>& problems() const noexcept { return problems_; }
 
+    // UiTextures alive now and distinct atlas pages they hold (diagnostics, #8579).
+    [[nodiscard]] static std::size_t live_instances() noexcept;
+    [[nodiscard]] static std::size_t live_pages();
+
+    // The engine page a UiTextures shares; `usable` is false when the page could not be read.
+    struct SharedPage final {
+        godot::Ref<godot::Image> image;
+        std::string failure;                          // the engine image could not be made from the decoded page
+        std::optional<core::Diagnostic> decode_error; // the stored page could not be decoded
+        assets::Texture header;                       // the decoded page's metadata, without its pixels
+        [[nodiscard]] bool usable() const noexcept {
+            return image.is_valid() && failure.empty() && !decode_error.has_value();
+        }
+    };
+
 private:
+    UiTextures(std::shared_ptr<const SharedPage> page, const vfs::Vfs& filesystem, std::string_view page_path);
+
+    // Counts the live UiTextures (copies and moves included).
+    struct InstanceToken final {
+        InstanceToken() noexcept;
+        InstanceToken(const InstanceToken&) noexcept;
+        InstanceToken& operator=(const InstanceToken&) noexcept { return *this; }
+        ~InstanceToken();
+    };
+    // Reads the released page again (see release_images()); false when it cannot be.
+    bool reload_page();
     const vfs::Vfs& filesystem_;
-    godot::Ref<godot::Image> page_;
+    std::shared_ptr<const SharedPage> page_;
+    // The atlas file load_atlas() read, so release_images() can take the page back later; empty for a private page.
+    std::string mtd_path_;
     std::string page_failure_;
     std::map<std::string, godot::Ref<godot::Image>> standalone_;
     std::map<std::string, godot::Ref<godot::ImageTexture>> cache_;
     godot::Ref<godot::ImageTexture> empty_;
     godot::Ref<godot::Texture2D> missing_fallback_;
     std::vector<std::string> problems_;
+    InstanceToken token_;
+};
+
+struct UiTextures::Loaded final {
+    assets::MegaTextureAtlas atlas;
+    std::unique_ptr<UiTextures> textures;
 };
 
 struct ThemeBuildSummary final {

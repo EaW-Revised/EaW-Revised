@@ -116,6 +116,36 @@ private:
     const campaign::ConflictRecord* returned_conflict = nullptr) {
     if (frame.result_conflict) returned_conflict = frame.result_conflict.get();
     BattleDialogView view;
+    // D11: a seat whose faction is not in the active battle chooses a side before it starts.
+    if (frame.battle_join && !frame.battle_join->resolved && frame.conflict && frame.conflict->id == frame.battle_join->conflict
+        && std::find(frame.battle_join->pending.begin(), frame.battle_join->pending.end(), seat) != frame.battle_join->pending.end()) {
+        const auto& join = *frame.battle_join;
+        const auto& entry = *frame.conflict;
+        view.join = true; view.conflict = join.conflict; view.phase = BattleDialogPhase::choice;
+        view.choice_ready = true; view.pending_multiplayer = true; view.pending_visible = true;
+        view.pending_land = entry.layer == campaign::BattleLayer::land;
+        view.planet = names.planet(entry.planet);
+        view.join_sides = {names.side(join.first_player), names.side(join.second_player)};
+        // WGUI-176 centre graphs: per side, the unit count and the best ship, from the conflict's own forces.
+        std::array<std::optional<float>, 2> best_health;
+        for (const auto& force : entry.forces) {
+            const std::size_t index = force.owner == join.first_player ? 0U : force.owner == join.second_player ? 1U : 2U;
+            if (index == 2U) continue;
+            ++view.join_sides[index].units;
+            const auto icon = names.force_icon ? names.force_icon(force.type) : std::string{};
+            if (icon.empty()) continue;
+            const auto health = names.force_health ? names.force_health(force.type) : std::nullopt;
+            const bool better = view.join_sides[index].best_icon.empty()
+                || (health && (!best_health[index] || *health > *best_health[index]));
+            if (better) { view.join_sides[index].best_icon = icon; if (health) best_health[index] = health; }
+        }
+        // Whole seconds left of the agreed deadline (session ticks); the session applies the default at the deadline.
+        constexpr std::uint64_t fps = sim::galactic::galactic_frames_per_second;
+        view.pending_countdown = join.deadline_tick > frame.session_tick
+            ? (join.deadline_tick - frame.session_tick + fps - 1) / fps : 0U;
+        view.join_allowed = platform::battle_join_order(frame, seat, join.conflict, true).has_value();
+        return view;
+    }
     const auto* admission = frame.pending_conflict ? &frame.pending_conflict->conflict : frame.conflict.get();
     if (admission && (local == admission->invader || local == admission->defender)) {
         view.tactical_refusal = frame.tactical_refusal;

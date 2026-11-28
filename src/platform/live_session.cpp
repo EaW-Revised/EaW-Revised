@@ -757,6 +757,11 @@ public:
         return std::exchange(story_presentation_requests_, {});
     }
 
+    std::vector<LivePresentationCall> take_presentation_calls() {
+        const std::lock_guard lock(story_presentation_mutex_);
+        return std::exchange(presentation_calls_, {});
+    }
+
 private:
     [[nodiscard]] const tactical::TacticalSession& world() const {
         return scripted_ ? scripted_->world() : *session_;
@@ -1394,6 +1399,7 @@ private:
         publish_sub_object_hide(result.presentation);
         publish_story(result.presentation, result.world.completed_tick);
         publish_story_presentation(result.presentation, result.world.completed_tick);
+        publish_presentation_calls(result.presentation, result.world.completed_tick);
         if (!options_.debug_story_lock.empty()) {
             std::vector<script::authoritative::ScriptCommand> injected;
             for (const auto& request : options_.debug_story_lock) {
@@ -1516,6 +1522,30 @@ private:
             story_presentation_requests_.erase(story_presentation_requests_.begin(), story_presentation_requests_.end() - static_cast<std::ptrdiff_t>(keep));
     }
 
+    // The object-presentation calls (verb_presentation_call): the call name, then its words. One whose first word is missing is dropped.
+    void publish_presentation_calls(const std::vector<script::authoritative::ScriptCommand>& commands, std::uint64_t tick) {
+        std::vector<LivePresentationCall> made;
+        for (const auto& command : commands) {
+            if (command.verb != script::foc::verb_presentation_call || command.arguments.empty()) continue;
+            LivePresentationCall call;
+            call.tick = tick;
+            bool readable = true;
+            for (std::size_t at = 0; at < command.arguments.size() && readable; ++at) {
+                const auto* word = std::get_if<std::string>(&command.arguments[at].data);
+                if (word == nullptr) { readable = false; break; }
+                if (at == 0) call.name = *word; else call.arguments.push_back(*word);
+            }
+            if (readable) made.push_back(std::move(call));
+        }
+        if (made.empty()) return;
+        const std::lock_guard lock(story_presentation_mutex_);
+        presentation_calls_.insert(presentation_calls_.end(), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
+        // A viewer that never takes them (headless runs) cannot grow the list without bound: the newest are the ones that count.
+        constexpr std::size_t keep = 256;
+        if (presentation_calls_.size() > keep)
+            presentation_calls_.erase(presentation_calls_.begin(), presentation_calls_.end() - static_cast<std::ptrdiff_t>(keep));
+    }
+
     std::unique_lock<std::mutex>* active_driver_lock_{};
     std::vector<tactical::PlayerCommand> driver_input_;
     std::vector<std::pair<sim::EntityId, sim::EntityId>> land_roster_;
@@ -1532,6 +1562,7 @@ private:
     std::vector<LiveStoryRequest> story_requests_; // guarded by letterbox_mutex_ too
     std::mutex story_presentation_mutex_;
     std::vector<LiveStoryPresentationRequest> story_presentation_requests_;
+    std::vector<LivePresentationCall> presentation_calls_; // guarded by story_presentation_mutex_ too
     double ai_ms_{}; // #957: the last scripted step's AI step and Lua service, for the cost phases
     double lua_ms_{};
     double world_ms_{};
@@ -1858,6 +1889,7 @@ std::vector<LiveSubObjectHideRequest> LiveSession::take_sub_object_hide_requests
 std::vector<LiveStoryRequest> LiveSession::take_story_requests() { return impl_->take_story_requests(); }
 
 std::vector<LiveStoryPresentationRequest> LiveSession::take_story_presentation_requests() { return impl_->take_story_presentation_requests(); }
+std::vector<LivePresentationCall> LiveSession::take_presentation_calls() { return impl_->take_presentation_calls(); }
 void LiveSession::stop() { impl_->stop(); }
 std::vector<std::string> LiveSession::tick_hashes() const { return impl_->tick_hashes(); }
 void LiveSession::require_tick_hashes() { impl_->require_tick_hashes(); }

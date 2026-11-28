@@ -88,8 +88,10 @@ std::string CampaignSetupScreen::caption(const std::string_view key) const {
     return resources_.text != nullptr ? data::ui::to_utf8(resources_.text->text(key)) : std::string(key);
 }
 
-bool CampaignSetupScreen::build(Control& root, const Resources& resources, const model::CampaignHostSupport support) {
+bool CampaignSetupScreen::build(Control& root, const Resources& resources, const model::CampaignHostSupport support,
+                                const model::CampaignListKind kind) {
     resources_ = resources;
+    const bool tutorial = kind == model::CampaignListKind::tutorial;
     if (resources_.filesystem == nullptr || resources_.catalog == nullptr || resources_.dialogs == nullptr
         || resources_.theme_model == nullptr) {
         failure_ = "the campaign staging screen needs the front end's data load";
@@ -144,12 +146,16 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
             ? model::faction_caption_or_blank(*resources_.catalog, resources_.text, faction.name) : faction.name;
         factions.push_back(std::move(facts));
     }
-    model_ = std::make_unique<model::CampaignSetupModel>(std::move(campaigns), std::move(factions), support);
+    model_ = std::make_unique<model::CampaignSetupModel>(std::move(campaigns), std::move(factions), support, kind);
 
-    const data::ui::Dialog* found = resources_.dialogs->script.find(std::string(model::campaign_staging_dialog));
+    const std::string_view dialog_name = tutorial ? model::tutorial_picker_dialog : model::campaign_staging_dialog;
+    const data::ui::Dialog* found = resources_.dialogs->script.find(std::string(dialog_name));
     if (found == nullptr) {
-        failure_ = std::string(model::campaign_staging_dialog) + " is not in the catalogue (rejected or removed by the data)";
+        failure_ = std::string(dialog_name) + " is not in the catalogue (rejected or removed by the data)";
         return false;
+    }
+    for (const data::ui::DialogControl& control : found->controls) {
+        if (control.id_name == "IDC_INTERNET_DIALOG_HEADER" && control.text) title_key_ = trim(*control.text);
     }
     built_.emplace(build_dialog(*found, *resources_.theme_model, resources_.text, model::Placement::centre, true));
     // The skin's tooltips go through the database like the captions.
@@ -166,8 +172,8 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
     root.add_child(built_->frame);
     built_->frame->hide();
 
-    // WGP-190: reuse the retail resource, controls and localized captions.
-    if (const auto* advanced = resources_.dialogs->script.find("IDD_CAMPAIGN_ADVANCED_OPTIONS_DIALOG")) {
+    // WGP-190: reuse the retail resource, controls and localized captions. A tutorial has no custom options.
+    if (const auto* advanced = tutorial ? nullptr : resources_.dialogs->script.find("IDD_CAMPAIGN_ADVANCED_OPTIONS_DIALOG")) {
         advanced_.emplace(build_dialog(*advanced, *resources_.theme_model, resources_.text, model::Placement::centre));
         for (auto& item : advanced_->gadgets) {
             if (item.kind == "group" && item.control) advanced_->frame->move_child(item.control, 0);
@@ -202,13 +208,18 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
     radios_[0] = gadget("IDC_RADIO_CUSTOM_EASY");
     radios_[1] = gadget("IDC_RADIO_CUSTOM_MEDIUM");
     radios_[2] = gadget("IDC_RADIO_CUSTOM_HARD");
-    for (const char* needed : {"IDC_STAGING_MAP_LIST", "IDC_FACTION_COMBO", "IDC_PLAY_BUTTON", "IDC_CANCEL_BUTTON"}) {
+    // The tutorial picker's dialog has no faction drop-down: the set is played as its entry's own side.
+    for (const char* needed : {"IDC_STAGING_MAP_LIST", "IDC_PLAY_BUTTON", "IDC_CANCEL_BUTTON"}) {
         if (gadget(needed) == nullptr) {
-            failure_ = std::string("the campaign staging dialog has no ") + needed;
+            failure_ = std::string(tutorial ? "the tutorial picker dialog has no " : "the campaign staging dialog has no ") + needed;
             return false;
         }
     }
-    if (Object::cast_to<ItemList>(list_) == nullptr || Object::cast_to<OptionButton>(faction_combo_) == nullptr
+    if (!tutorial && faction_combo_ == nullptr) {
+        failure_ = "the campaign staging dialog has no IDC_FACTION_COMBO";
+        return false;
+    }
+    if (Object::cast_to<ItemList>(list_) == nullptr || (faction_combo_ != nullptr && Object::cast_to<OptionButton>(faction_combo_) == nullptr)
         || Object::cast_to<BaseButton>(start_) == nullptr || Object::cast_to<BaseButton>(cancel_) == nullptr) {
         failure_ = "the campaign staging dialog's list, faction drop-down or buttons are not the kinds the screen drives";
         return false;
@@ -291,9 +302,10 @@ void CampaignSetupScreen::rebuild_model_rows() {
     auto* list = Object::cast_to<ItemList>(list_);
     list->clear();
     for (const model::CampaignRow& row : model_->rows()) list->add_item(text(row.title));
-    auto* combo = Object::cast_to<OptionButton>(faction_combo_);
-    combo->clear();
-    for (const model::FactionChoice& faction : model_->factions()) combo->add_item(text(faction.title));
+    if (auto* combo = Object::cast_to<OptionButton>(faction_combo_)) {
+        combo->clear();
+        for (const model::FactionChoice& faction : model_->factions()) combo->add_item(text(faction.title));
+    }
     shown_row_ = -2;
     shown_faction_ = -2;
 }
@@ -326,13 +338,13 @@ void CampaignSetupScreen::refresh() {
     auto* combo = Object::cast_to<OptionButton>(faction_combo_);
     // DEV-26: campaign changes replace the choices; their indices belong to this list only.
     const int model_row = model_->selected_row() ? static_cast<int>(*model_->selected_row()) : -1;
-    if (model_row != shown_row_) {
+    if (model_row != shown_row_ && combo != nullptr) {
         combo->clear();
         for (const auto& faction : model_->factions()) combo->add_item(text(faction.title));
     }
     if (model_->selected_row()) list->select(static_cast<int32_t>(*model_->selected_row()));
     else list->deselect_all();
-    if (model_->selected_faction()) combo->select(static_cast<int32_t>(*model_->selected_faction()));
+    if (model_->selected_faction() && combo != nullptr) combo->select(static_cast<int32_t>(*model_->selected_faction()));
     shown_row_ = model_->selected_row() ? static_cast<int>(*model_->selected_row()) : -1;
     shown_faction_ = model_->selected_faction() ? static_cast<int>(*model_->selected_faction()) : -1;
     if (auto* label = Object::cast_to<EawrUiLabel>(description_)) label->set_text(text(std::string(model_->description())));
@@ -438,7 +450,7 @@ CampaignSetupScreen::Action CampaignSetupScreen::poll() {
         model_->select_row(row >= 0 ? std::optional<std::size_t>(static_cast<std::size_t>(row)) : std::nullopt);
         changed = true;
     }
-    const int faction = static_cast<int>(combo->get_selected());
+    const int faction = combo != nullptr ? static_cast<int>(combo->get_selected()) : -1;
     if (row == shown_row_ && faction != shown_faction_ && faction >= 0) {
         model_->select_faction(static_cast<std::size_t>(faction));
         changed = true;

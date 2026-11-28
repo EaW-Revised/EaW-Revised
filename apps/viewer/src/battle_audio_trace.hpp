@@ -87,6 +87,8 @@ enum class Count : std::size_t {
     ambient_timers,   // ambient_timers_ entries at the end of the frame
     engine_states,    // engine_states_ entries at the end of the frame
     snapshot_units,   // instances of the newest snapshot
+    voices_stolen,    // voices stopped to make room for a newer sound (#8667)
+    voices_refused,   // starts the pool refused: every voice busier or nearer, or 3D instance limit (#8667)
     count
 };
 inline constexpr std::size_t count_count = static_cast<std::size_t>(Count::count);
@@ -103,7 +105,7 @@ inline constexpr std::array<const char*, count_count> count_names{
     "bka_ability_expired", "bka_ability_spawned", "bka_leech_active", "bka_play_calls",
     "bka_play_admitted", "bka_voices_started", "bka_continuous_starts", "bka_playing_probes", "bka_voices_live", "bka_pause_godot", "bka_voice_godot",
     "bka_meter_frames", "bka_last_seen_size", "bka_entity_types_size", "bka_owners_size", "bka_ambient_timers", "bka_engine_states",
-    "bka_snapshot_units"};
+    "bka_snapshot_units", "bka_voices_stolen", "bka_voices_refused"};
 
 // A running FNV-1a hash of the audio decisions of a run, so two builds can be compared decision by decision
 // from the per-frame columns: play = every sound request and what the queue answered, stop = every voice the

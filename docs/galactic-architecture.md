@@ -458,34 +458,31 @@ one-seat case; the faction table has no fixed count and includes non-playable ow
   Versus arbitration gets one side decision, derived from that side's first canonical
   choice command, then follows the two-side vote rule; a seat count never changes the vote weight.
   This is a project rule for a mode FoC does not have, recorded on the fidelity list.
-- **Versus battle participation.** When a human side meets an AI faction, the fighting side
-  can auto-resolve. If it fights, the other human team's active lead chooses for the **whole
-  team**, all active seats or none: control the AI faction's units in this battle, join as
-  temporary allies sharing the fighting side's control, or spectate read-only. A conflict-scoped
-  session command records this assignment before the readiness barrier; non-lead choices,
-  partial-team assignments and stale conflict IDs are refused. Setup specifies the team lead
-  and deterministic reassignment on dropout. This project rule supersedes WGM-44 admission
-  for this mode; it does not change galactic diplomacy or ownership.
-  The conflict record stores the effective seat-to-battle-side mapping, temporary alliance
-  and observer perspective. Tactical authorization uses this mapping, not the seat's galactic
-  faction: an AI-side controller may command that AI's units only inside this child. Allied
-  seats share the fighting side's units and reinforcement pool; no extra fleet is imported.
-  Observers use the setup-approved filtered snapshot perspective and cannot issue tactical
-  actions. All peers, including spectators, seal inputs and compare hashes; spectators seal
-  empty gameplay batches. A spectating seat has no battle player but still joins the battle
-  presentation: the live game publishes it as a spectator of the agreed observer perspective,
-  its battle feed follows that perspective's fog and ignores every order, and the viewer loads
-  the battle for it like for a playing seat (read-only; presentation only, no state or hash
-  change). That view is read-only for real (legacy EAWR-8182): the simulation refuses every battle
-  order of a seat without a battle player, and the viewer shows no order controls, selects no
-  unit and sends no order in it. A pending role never yields a battle view at all: the seat
-  stays on the galaxy until the role is set. The choice dialog (spectate, join the player team,
-  or join the opponent) is not in the viewer yet: when exactly one fighting side is human and
-  another human team exists, a network game (online or LAN, with or without a vote timeout)
-  applies the spectate default when the battle starts, so a role never stays pending and holds
-  the battle. Reconciliation applies casualties to original persistent owners
-  and removes every temporary assignment on return. Checkpoint and child-log restore retain
-  the assignment and pending choice so save/load cannot silently grant or lose control.
+- **Versus battle participation.** Every human seat whose faction is not in a battle must join one
+  of its two sides before the battle starts (owner rules D11-D13) (legacy EAWR-8082); no one stays on the
+  galaxy and there is no spectate choice yet; pure spectate is a later mode). The seat decides for
+  itself, not its team: a conflict-scoped session command names the side (1 the player team, 2 the
+  other fighting side); a seat that is not uninvolved at the start of the conflict, a stale
+  conflict ID, a second decision and a decision after the start are refused. The countdown is
+  the room's battle vote timeout in session ticks (30 seconds when a session has none); the
+  deadline is part of the agreed session state, so every peer applies the default at the same
+  tick, and the child battle waits at tick zero until every active seat has decided or the
+  deadline has passed. A seat that has not decided joins the **player team**, defined from the
+  agreed roster alone: the human fighting faction; with two human fighting factions the one
+  whose human side has the lower id (until the owner says otherwise); with none, the invader.
+  The fighting team keeps its auto-resolve vote before this. Joining happens at the start only.
+  The conflict record stores the effective seat-to-battle-side mapping. Joiners share the side's
+  units and reinforcement pool like co-op teammates (no extra fleet is imported); the controller
+  policy is enabled at battle entry when either fighting faction has two humans or any human seat
+  of another faction exists, and the initial split of mobile roots (below) is redone once the
+  join is decided, counting the joiners. The joiners of an AI side take **all** its units, split
+  among them, and the AI seat of that side stops commanding in this battle. All peers seal
+  inputs and compare hashes throughout. Reconciliation applies casualties to original persistent
+  owners and removes every temporary assignment on return. Checkpoint and child-log restore
+  retain the join state (open or decided) so save/load cannot silently grant or lose control.
+  The viewer shows one small dialog on the galaxy with two buttons and the countdown, in the
+  pending battle prompt's style; the view-only battle view (legacy EAWR-8182) stays for the later spectate
+  mode and no seat gets it today.
 - **Per-seat presentation.** Selection, control groups and camera are per seat and live in the
   viewer, never in the simulation; a player-save stores them per seat in the unhashed
   presentation-hints section. Intelligence is per faction: all its seats see the same snapshot

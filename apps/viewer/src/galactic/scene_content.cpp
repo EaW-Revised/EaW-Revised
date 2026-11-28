@@ -494,11 +494,19 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
         art.land_tactical_map = planet->land_tactical_map;
         art.corruption_success_speech = planet->corruption_success_speech_event;
         art.corruption_success_hologram = planet->corruption_success_hologram_name;
+        art.corruption_failure_speech = planet->corruption_failure_speech_event;
+        art.corruption_failure_hologram = planet->corruption_failure_hologram_name;
+        art.corruption_commencing_speech = planet->corruption_commencing_speech_event;
         // WGP-01b: first true layer flag wins.
         if (fields.flag("In_Background")) art.layer = SceneLayer::background;
         else if (fields.flag("In_Midground")) art.layer = SceneLayer::midground;
         else if (fields.flag("In_Midforeground")) art.layer = SceneLayer::midforeground;
         art.loop_idle = fields.flag("Loop_Idle_Anim_00");
+        if (const auto authored = fields.text("Idle_Anim_00_Rate_Mod"); !authored.empty()) {
+            if (const auto rate = presentation::animation::parse_rate_mod(authored)) art.idle_rate = *rate;
+            else result.diagnostics.push_back("location " + location + " has Idle_Anim_00_Rate_Mod \"" + authored
+                + "\", which is not a decimal number; its idle clip plays at rate 1");
+        }
         art.show_name = fields.flag("Show_Name");
         art.label = fields.text("Text_ID");
         if (language) {

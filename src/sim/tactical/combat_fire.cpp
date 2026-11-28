@@ -354,11 +354,11 @@ math::Fixed UnitCombat::delay_factor(const WeaponProfile& weapon) const noexcept
     const auto first = weapon.mode_delay(unit_.mode_ability[0]);
     const auto second = weapon.mode_delay(unit_.mode_ability[1]);
     if (first.raw() == one_raw && second.raw() == one_raw) return unit_.weapon_delay;
-    // WAB-65: the mode factors are validated up to max_ability_value_raw and the salvo factors to [0, 64]; the
-    // wide, checked products keep the exact half-away rounding and cannot fail for validated data.
+    // WAB-65/66: every factor is validated up to max_ability_value_raw; the wide, checked products keep the exact
+    // half-away rounding and saturate when limit-sized factors leave Q24 (the frame scaling saturates too).
     const auto times = [](const math::Fixed left, const math::Fixed right) {
         const auto product = ability_product(left, right);
-        return product ? product.value() : math::Fixed::from_raw(max_ability_value_raw);
+        return product ? product.value() : math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
     };
     return times(times(first, unit_.weapon_delay), second);
 }

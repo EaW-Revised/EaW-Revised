@@ -83,6 +83,15 @@ struct LiveStoryPresentationRequest {
     bool locked{};
 };
 
+// An audio, music, movie, camera, fog, GUI, radar-blip or particle call of a battle script (docs/behaviour/object-presentation-calls.md):
+// the Lua call name, then its arguments as text. Local presentation only, like the story requests: not part of the world, the replay, a
+// save or a hash. The viewer plays or draws them; a viewer that takes none (headless) loses nothing.
+struct LivePresentationCall {
+    std::uint64_t tick{}; // the tick whose script service made the call
+    std::string name;
+    std::vector<std::string> arguments;
+};
+
 // One order for the session's command queue (scripted and debug orders; a local player's input
 // arrives through Options::command_source instead). The issuer is the commanding player; the
 // units are nonzero and strictly increasing. Without `tick` the order is stamped with the next
@@ -510,6 +519,8 @@ public:
     // The story cinematic, fade and environment requests made since the last call, in script order. Never blocks on a running step.
     [[nodiscard]] std::vector<LiveStoryRequest> take_story_requests();
     [[nodiscard]] std::vector<LiveStoryPresentationRequest> take_story_presentation_requests();
+    // The object-presentation calls (audio, camera, fog, radar blips, particles) made since the last call, in script order.
+    [[nodiscard]] std::vector<LivePresentationCall> take_presentation_calls();
 
     // Stops and joins the simulation thread; idempotent. The session keeps its last state.
     void stop();

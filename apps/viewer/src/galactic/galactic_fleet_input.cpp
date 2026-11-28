@@ -268,15 +268,16 @@ std::optional<std::uint8_t> GalacticMode::State::stack_icon_slot(const galactic_
     const std::uint8_t icon) const {
     // fleet_stacks.hpp: local-only icons are slots 0/1/2; with another owner
     // present, the centre is slot 1 and the right icon gathers slots 0 and 2.
+    // With two or more other owners (split_fleet_planets) the left and right icons are theirs and the centre holds
+    // every local slot; a drop on it lands in slot 1, as in the mixed layout.
     if (!mixed_fleet_planets.contains(planet)) return icon <= 2 ? std::optional{icon} : std::nullopt;
     return icon == 1 ? std::optional{std::uint8_t{1}} : std::nullopt;
 }
 
 std::vector<std::uint8_t> GalacticMode::State::stack_icon_slots(const galactic_view::ObjectId planet,
     const std::uint8_t icon) const {
-    if (const auto slot = stack_icon_slot(planet, icon)) return {*slot};
-    if (mixed_fleet_planets.contains(planet) && icon == 2) return {0, 2};
-    return {};
+    return viewer::galactic::stack_icon_local_slots(mixed_fleet_planets.contains(planet),
+        split_fleet_planets.contains(planet), icon);
 }
 
 bool GalacticMode::State::fleet_drag_held() const {

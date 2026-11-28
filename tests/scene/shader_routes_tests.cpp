@@ -123,9 +123,10 @@ void route_contracts() {
     expect(route("AnythingNew.fx", false, true) == ShaderRoute::translated, "a natively translated program");
     expect(route("AnythingNew.fx") == ShaderRoute::unhandled, "a program nothing handles is unhandled");
     // The pinned gap list: these families have no route yet. A family that gains one must move out of this list.
-    for (const char* name : {"MeshBumpReflectColorize.fx", "RSkinBumpReflectColorize.fx", "MeshHeat.fx"})
+    for (const char* name : {"MeshHeat.fx", "MeshCollision.fx"})
         expect(route(name) == ShaderRoute::unhandled, std::string(name) + " has no route yet");
-    for (const char* name : {"MeshGlow.fx", "MeshBumpLight.fx", "MeshAlphaScroll.fx", "RSkinAlphaGloss.fx"})
+    for (const char* name : {"MeshGlow.fx", "MeshBumpLight.fx", "MeshAlphaScroll.fx", "RSkinAlphaGloss.fx",
+                             "MeshBumpReflectColorize.fx", "RSkinBumpReflectColorize.fx"})
         expect(route(name) == ShaderRoute::hand_adapter, std::string(name) + " has an adapter");
 }
 
@@ -146,9 +147,9 @@ eawr::scene::Placement placement(const std::uint64_t ordinal, const std::string&
 
 void dropped_layer_contracts() {
     const auto ship = placement(1, "VV_DREAD", "data/art/models/vv_dread.alo",
-                                {{"MeshBumpReflectColorize.fx", false}, {"MeshGloss.fx", true}, {"MeshShadowVolume.fx", false}});
+                                {{"MeshCollision.fx", false}, {"MeshGloss.fx", true}, {"MeshShadowVolume.fx", false}});
     const auto twin = placement(2, "VV_DREAD", "data/art/models/vv_dread.alo",
-                                {{"MeshBumpReflectColorize.fx", false}, {"MeshBumpReflectColorize.fx", false}});
+                                {{"MeshCollision.fx", false}, {"MeshCollision.fx", false}});
     const auto frigate = placement(3, "VV_FRIGATE", "data/art/models/vv_frigate.alo", {{"meshheat.fx", false}});
     const std::array<const eawr::scene::Placement*, 4> drawn{&ship, &twin, &frigate, nullptr};
     const auto dropped = eawr::scene::dropped_layers(drawn);
@@ -156,7 +157,7 @@ void dropped_layer_contracts() {
     expect(dropped.by_shader.size() == 3, "one group per shader, case-insensitively");
     if (dropped.by_shader.size() == 3) {
         const auto& reflect = dropped.by_shader[0];
-        expect(reflect.shader == "MeshBumpReflectColorize.fx" && reflect.surfaces == 3 && reflect.placements == 2
+        expect(reflect.shader == "MeshCollision.fx" && reflect.surfaces == 3 && reflect.placements == 2
                    && reflect.route == ShaderRoute::unhandled && reflect.object_type == "VV_DREAD"
                    && reflect.model_path == "data/art/models/vv_dread.alo",
                "the largest group first, counting surfaces and placements separately");
@@ -168,7 +169,7 @@ void dropped_layer_contracts() {
     expect(json.find("\"unhandled_surfaces\": 4") != std::string::npos && json.find("\"route\": \"intentional_skip\"") != std::string::npos,
            "the JSON carries the totals and the routes");
     const std::string summary = eawr::scene::dropped_layers_summary(dropped);
-    expect(summary.find("5 dropped surfaces (4 unhandled)") == 0 && summary.find("MeshBumpReflectColorize.fx x3") != std::string::npos,
+    expect(summary.find("5 dropped surfaces (4 unhandled)") == 0 && summary.find("MeshCollision.fx x3") != std::string::npos,
            "the log line names the count and the groups");
     expect(eawr::scene::dropped_layers_summary({}) == "no dropped surfaces", "an empty result says so");
 }
@@ -186,14 +187,14 @@ void audit_contracts() {
     const auto base = root / "base";
     // The effect files the base and mod ship: a name with a file is a real effect; a name without one is the built-in route.
     write_file(base / "art/shaders/MeshGloss.fxo", Bytes(4, std::byte{1}));
-    write_file(base / "art/shaders/MeshBumpReflectColorize.fxo", Bytes(4, std::byte{1}));
+    write_file(base / "art/shaders/MeshCollision.fxo", Bytes(4, std::byte{1}));
     write_file(base / "art/shaders/MeshHeat.fxo", Bytes(4, std::byte{1}));
     write_file(base / "art/shaders/MeshAdditive.fxo", Bytes(4, std::byte{1}));
     // The mod's ship hides one glow layer and names an effect with no file; its sibling repeats the reflect shader.
     write_file(mod / "art/models/vong_ship.alo",
-               model({mesh("Hull", true, {"MeshGloss.fx", "MeshBumpReflectColorize.fx"}),
+               model({mesh("Hull", true, {"MeshGloss.fx", "MeshCollision.fx"}),
                       mesh("Lamps", true, {"MeshHeat.fx", "NoFileEffect.fx"}), mesh("Hidden", false, {"MeshHeat.fx"})}));
-    write_file(mod / "art/models/vong_ship_b.alo", model({mesh("Hull", true, {"MeshBumpReflectColorize.fx"})}));
+    write_file(mod / "art/models/vong_ship_b.alo", model({mesh("Hull", true, {"MeshCollision.fx"})}));
     // A base model shadows nothing; its own unhandled name is attributed to the base layer.
     write_file(base / "art/models/rock.alo", model({mesh("Rock", true, {"MeshHeat.fx", "MeshAdditive.fx"})}));
     // A model cut short: the header scan stops, the model counts as unreadable and is never decoded whole.
@@ -220,7 +221,7 @@ void audit_contracts() {
         expect(first.layer == "base" && first.shader == "MeshHeat.fx" && first.meshes == 1 && first.models == 1,
                "layers sort by name; the base glow layer is attributed to the base");
         const auto& reflect = audit.unhandled[1];
-        expect(reflect.layer == "the-mod" && reflect.shader == "MeshBumpReflectColorize.fx" && reflect.meshes == 2
+        expect(reflect.layer == "the-mod" && reflect.shader == "MeshCollision.fx" && reflect.meshes == 2
                    && reflect.models == 2 && reflect.example_model.find("vong_ship") != std::string::npos,
                "the mod's reflect layers count meshes and models separately");
         expect(audit.unhandled[2].shader == "MeshHeat.fx" && audit.unhandled[2].layer == "the-mod"
@@ -229,13 +230,13 @@ void audit_contracts() {
 
     const auto translated = eawr::scene::audit_model_shaders(
         mounted.value(), [](const std::string_view shader) { return shader == "MeshHeat.fx"; });
-    expect(translated.unhandled.size() == 1 && translated.unhandled[0].shader == "MeshBumpReflectColorize.fx",
+    expect(translated.unhandled.size() == 1 && translated.unhandled[0].shader == "MeshCollision.fx",
            "a translated program is no longer unhandled");
 
     const auto notes = eawr::scene::shader_audit_notes(audit);
     expect(notes.size() == 3, "one note per unhandled layer and shader");
     if (notes.size() == 3) {
-        expect(notes[1].code == "EAWR-LOAD-2000" && notes[1].layer.mod_id == "the-mod" && notes[1].object == "MeshBumpReflectColorize.fx"
+        expect(notes[1].code == "EAWR-LOAD-2000" && notes[1].layer.mod_id == "the-mod" && notes[1].object == "MeshCollision.fx"
                    && notes[1].action == eawr::core::LoadAction::skipped_object
                    && notes[1].classification == eawr::core::LoadCategory::unknown_degrade
                    && notes[1].file.find("vong_ship") != std::string::npos,

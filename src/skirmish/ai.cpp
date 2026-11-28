@@ -75,6 +75,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         type.type_id = type_id(unit.id);
         type.name = upper(unit.id);
         type.decoration = unit.decoration;
+        type.lookup_only = tables.is_script_named(unit.id);
         type.lua_script = unit.lua_script;
         const auto scale = unit.scale_factor.value_or(sim::math::Fixed::from_integer(1).value());
         const auto bound = [&](sim::math::Vec3 point) {

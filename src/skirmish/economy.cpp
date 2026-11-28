@@ -571,7 +571,7 @@ core::Result<tactical::EconomyRules> economy_rules(
                 profile.bonus.stacking_category = authored.stacking_category;
                 profile.bonus.percentages = authored.percentages;
                 for (const auto& target : tables.units) {
-                    if (!selection.keeps(target)) continue;
+                    if (!selection.keeps(target) || tables.is_script_named(target.id)) continue; // SSU-09: lookup-only types join no rule list
                     const auto id = type_id(target.id);
                     if (target.category_bits != 0 && tactical::special_type_matches(authored.filter, id, target.category_bits)
                         && std::find(authored.excluded_containers.begin(), authored.excluded_containers.end(), id)
@@ -631,7 +631,7 @@ core::Result<tactical::EconomyRules> economy_rules(
                 bonus.stacking_category = authored.stacking_category;
                 bonus.percentages = authored.percentages;
                 for (const auto& target : tables.units) {
-                    if (!selection.keeps(target)) continue;
+                    if (!selection.keeps(target) || tables.is_script_named(target.id)) continue; // SSU-09: lookup-only types join no rule list
                     const bool exact = std::any_of(authored.types.begin(), authored.types.end(),
                         [&](const std::string& name) { return selection.find(name) == &target; });
                     const bool category = std::any_of(authored.categories.begin(), authored.categories.end(),
@@ -651,7 +651,7 @@ core::Result<tactical::EconomyRules> economy_rules(
                 }
                 rule.all_allies = authored.all_allies;
                 for (const auto& target : tables.units) {
-                    if (!selection.keeps(target)) continue;
+                    if (!selection.keeps(target) || tables.is_script_named(target.id)) continue; // SSU-09: lookup-only types join no rule list
                     const bool exact = std::any_of(authored.types.begin(), authored.types.end(),
                         [&](const std::string& name) { return selection.find(name) == &target; });
                     const bool category = std::any_of(authored.categories.begin(), authored.categories.end(),

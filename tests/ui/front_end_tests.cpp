@@ -81,7 +81,19 @@ void enable_state() {
            "Load Game opens its screen");
     expect(ui::escape(load_nav) == ui::Step::changed && load_nav.current() == FrontEndScreen::main_menu,
            "cancel returns to the menu");
-    for (const char* control : {"IDC_MAIN_MENU_TUTORIAL", "IDC_MAIN_MENU_RESUME_GAME", "IDC_MENU_CREDITS"}) {
+    {
+        // FES-15: the tutorial gadget opens the tutorial picker; the shell turns it off with a reason when no set is listed.
+        const auto tutorial = rule(FrontEndScreen::main_menu, "IDC_MAIN_MENU_TUTORIAL");
+        ui::FrontEndNav tutorial_nav;
+        expect(tutorial.kind == GadgetKind::open && tutorial.target == FrontEndScreen::tutorial_picker,
+               "FES-15: the tutorial gadget opens the tutorial picker");
+        expect(ui::press(tutorial_nav, tutorial) == ui::Step::changed
+                   && tutorial_nav.current() == FrontEndScreen::tutorial_picker,
+               "FES-15: pressing it shows the picker");
+        expect(ui::escape(tutorial_nav) == ui::Step::changed && tutorial_nav.current() == FrontEndScreen::main_menu,
+               "FES-15: Cancel returns to the main menu");
+    }
+    for (const char* control : {"IDC_MAIN_MENU_RESUME_GAME"}) {
         const auto found = rule(FrontEndScreen::main_menu, control);
         expect(found.kind == GadgetKind::disabled && !found.reason.empty(),
                std::string("FES-05: ") + control + " is disabled with its reason");
@@ -100,7 +112,7 @@ void enable_state() {
                std::string("Online service: ") + control + " opens its screen");
     }
     ui::FrontEndNav nav;
-    const auto disabled = rule(FrontEndScreen::main_menu, "IDC_MAIN_MENU_TUTORIAL");
+    const auto disabled = rule(FrontEndScreen::main_menu, "IDC_MAIN_MENU_RESUME_GAME");
     expect(ui::press(nav, disabled) == ui::Step::none && nav.depth() == 1, "FES-05: a disabled gadget changes nothing");
     expect(rule(FrontEndScreen::main_menu, "IDC_MAIN_MENU_PLAY_DEMO").kind == GadgetKind::hidden,
            "FES-05: the demo button is hidden (it shares the Single Player button's rectangle)");
@@ -185,6 +197,35 @@ void campaigns() {
            "FES-06: the story campaign entry changes nothing");
 }
 
+void credits() {
+    expect(ui::dialog_name(FrontEndScreen::credits).empty() && ui::to_string(FrontEndScreen::credits) == "credits",
+           "FES-08: the credits screen is drawn by the screen the shell opens, not a menu dialog");
+    // The gadget follows the data: the same id is the retail crest and a mod's text button, enabled on all three menus,
+    // whatever the dialog calls it or whether it has a caption.
+    for (const FrontEndScreen screen : {FrontEndScreen::main_menu, FrontEndScreen::single_player, FrontEndScreen::multiplayer}) {
+        for (const bool is_button : {false, true}) {
+            const auto found = ui::gadget_rule(screen, "IDC_MENU_CREDITS", {is_button});
+            expect(found.kind == GadgetKind::open && found.target == FrontEndScreen::credits && found.reason.empty(),
+                   "FES-08: the credits button is enabled and opens the credits screen on every menu");
+        }
+        // Opened from this menu, Back and Escape return to this menu, not to the main menu.
+        ui::FrontEndNav nav;
+        if (screen != FrontEndScreen::main_menu) nav.open(screen);
+        expect(ui::press(nav, rule(screen, "IDC_MENU_CREDITS")) == ui::Step::changed
+                   && nav.current() == FrontEndScreen::credits,
+               "FES-08: pressing the credits button opens the credits screen on top of its menu");
+        expect(nav.stack()[nav.depth() - 2] == screen, "FES-08: the menu that opened the credits stays below them");
+        expect(ui::press(nav, rule(screen, "IDC_MENU_CREDITS")) == ui::Step::none && nav.depth() == (screen == FrontEndScreen::main_menu ? 2U : 3U),
+               "FES-08: pressing the button again while the credits are open changes nothing");
+        expect(nav.back() && nav.current() == screen, "FES-08: the end of the roll returns to the menu that opened it");
+    }
+    ui::FrontEndNav skip;
+    skip.open(FrontEndScreen::multiplayer);
+    expect(ui::press(skip, rule(FrontEndScreen::multiplayer, "IDC_MENU_CREDITS")) == ui::Step::changed
+               && ui::escape(skip) == ui::Step::changed && skip.current() == FrontEndScreen::multiplayer,
+           "FES-08: Escape on the credits returns to the multiplayer menu");
+}
+
 void seams() {
     const ui::CampaignStartRequest request;
     expect(request.kind == ui::CampaignStartRequest::Kind::custom && request.campaign.empty() && !request.custom_options,
@@ -203,6 +244,7 @@ int main() {
     debug_map_entry();
     mods();
     campaigns();
+    credits();
     seams();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " front end contract(s) failed\n";

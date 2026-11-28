@@ -4,6 +4,8 @@
 #include "eawr/core/record_digest.hpp"
 #include "galactic_ai_selection_content.hpp"
 
+#include <atomic>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -179,7 +181,16 @@ private:
         std::set<sim::EntityId> members;
         std::map<sim::EntityId, std::uint64_t> reservations;
         std::vector<sim::EntityId> additions;
-        mutable std::shared_ptr<const FreestorePool> published{};
+        // Derived cache of this player's published pool. A Store is shared between stores (the async lane's probe view and the live
+        // store), and the lane thread publishes into it while the sim thread may copy the Store, so it is an atomic pointer: the copy
+        // reads it with an atomic load (it keeps the retained pool, as a copy of the whole store does) and a write is an atomic store.
+        mutable std::atomic<std::shared_ptr<const FreestorePool>> published{};
+        Store() = default;
+        Store(const Store& other) : members(other.members), reservations(other.reservations), additions(other.additions), published(other.published.load()) {}
+        Store& operator=(const Store& other) {
+            if (this != &other) { members = other.members; reservations = other.reservations; additions = other.additions; published.store(other.published.load()); }
+            return *this;
+        }
         bool operator==(const Store& other) const {
             return members == other.members && reservations == other.reservations && additions == other.additions;
         }
@@ -209,7 +220,7 @@ private:
     void changed() { published_.reset(); if (changed_) changed_(); }
     void changed(gc::PlayerId player) {
         published_.reset();
-        if (stores_.contains(player)) write_store(player).published.reset();
+        if (stores_.contains(player)) write_store(player).published.store(nullptr);
         if (changed_) changed_();
     }
     [[nodiscard]] Store& write_store(gc::PlayerId player) {

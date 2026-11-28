@@ -38,6 +38,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -73,6 +74,10 @@ public:
         audio::Admission admission{};
         // Hidden diagnostic opt-out for same-binary loading comparisons.
         bool preload{true};
+        // #8667: the 3D voice pool (the Tweaks choice); the original has 32 on every path. EAWR_AUDIO_VOICES_3D overrides it.
+        std::size_t voices_3d{audio::Voices::voices_3d};
+        // #8667: scale 3D events' instance limits by this (opt-in deviation, 1 = the original's limits).
+        std::size_t instance_scale{1};
     };
     BattleAudio(godot::Node3D& host, std::shared_ptr<const vfs::Vfs> filesystem, const data::Catalog& catalog, Options options);
     ~BattleAudio();
@@ -590,6 +595,22 @@ private:
     godot::Camera3D* listener_camera_{};
     godot::AudioListener3D* listener_{};
     std::vector<godot::AudioStreamPlayer3D*> players_3d_;
+    // #8667 soft cut (project deviation DEV-AUDIO-SOFTCUT): a stolen 3D voice's player is muted and kept for a few
+    // milliseconds (Godot ramps the volume change over one mix buffer) instead of being stopped mid-sample, and the
+    // new sound starts on a spare player. Out of spares, the cut is the retail hard stop.
+    static constexpr std::size_t soft_cut_spares = 24;
+    static constexpr double soft_cut_seconds = 0.03;
+    struct SoftCut final {
+        godot::AudioStreamPlayer3D* player{};
+        double release_at{};
+    };
+    std::vector<godot::AudioStreamPlayer3D*> spare_3d_;
+    std::vector<SoftCut> releasing_;
+    std::uint64_t soft_cuts_{}, hard_cuts_{}, soft_cut_exhausted_{};
+    godot::AudioStreamPlayer3D* make_player_3d();
+    void release_soft_cuts();
+    // Returns the player a new sound starts on for the 3D voice `voice` after its sound was stolen.
+    void cut_stolen_3d(std::size_t voice);
     std::vector<godot::AudioStreamPlayer*> players_2d_;
     std::array<godot::Ref<godot::AudioEffectPanner>, audio::Voices::voices_2d> panners_;
     std::array<std::int32_t, audio::Voices::voices_2d> pan_buses_{};
@@ -610,6 +631,10 @@ private:
         double paused_position{};
         audio::EventQueue::Handle event_handle{};
         double distance_floor{};  // PA-01
+        const audio::SfxEvent* event{}; // #8667: what plays here, for the pressure report
+        double duration{};              // #8667: the sample's length at its pitch in seconds; 0 for a loop
+        float last_level{std::numeric_limits<float>::quiet_NaN()}; // #8667: the volume last written to the player (NaN: none yet)
+        audio::Vec3 last_position{std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}; // the position last written (3D)
     };
     double clock_{};  // seconds of frames presented
     bool paused_{};
@@ -621,7 +646,7 @@ private:
     std::uint64_t pause_speech_{};
     double pause_position_drift_{};
     double speech_paused_position_{};
-    std::array<VoiceState, audio::Voices::voices_3d + audio::Voices::voices_2d> voice_states_{};
+    std::vector<VoiceState> voice_states_; // one per voice, sized by the 3D pool in the constructor
     std::uint64_t attached_moves_{};
     // Two music players crossfade (Fade_In_Seconds, Fade_Out_Previous_Seconds).
     struct MusicTrack final {
@@ -760,6 +785,26 @@ private:
     };
     std::array<BusLevel, 4> buses_{};  // sfx (3D), voice (2D), music, and their mix
     void end_voice(std::size_t voice);
+    // #8667 voice pressure: how often the 48-voice pool refuses or cuts a sound, per second of battle and per event.
+    // Presentation diagnostics only: nothing here changes which sound plays.
+    struct PressureSecond final {
+        std::uint64_t second{}, requested{}, admitted{}, started{}, stolen{}, refused_no_voice{}, refused_instance_limit{},
+            cut_early{}, stopped_early{}, peak_3d{}, peak_2d{};
+    };
+    struct PressureEvent final {
+        int priority{};
+        std::uint64_t requested{}, admitted{}, started{}, refused_no_voice{}, refused_instance_limit{}, stole{}, stolen_from{},
+            stopped_early{};
+        double cut_remaining_seconds{};  // summed over the cuts (stolen or stopped) with the sample still running
+        std::uint64_t replaced_same_event{}; // of stolen_from: a newer instance of the same event took the voice (the BA-05 instance limit)
+        std::array<std::uint64_t, 4> cut_age{}; // cuts by how long the voice had played: < 50 ms, < 200 ms, < 500 ms, longer
+        std::map<std::string, std::uint64_t> admission_refused; // result name -> count at the queue gate
+    };
+    std::vector<PressureSecond> pressure_seconds_;
+    std::map<std::string, PressureEvent> pressure_events_;
+    PressureSecond& pressure_second();
+    PressureEvent& pressure_event(const audio::SfxEvent& event);
+    void note_pressure_cut(std::size_t voice, bool stolen, const audio::SfxEvent* by = nullptr);
     void meter_buses();
     // --eawr-perf-trace state: laps partition frame() in call order (SumLapTimer, null slots when off).
     bool trace_{};

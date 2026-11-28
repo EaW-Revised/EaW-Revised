@@ -152,14 +152,14 @@ bool EawrLanLobby::build(Options options, const skirmish::SetupMapCache* shared_
             notes_.push_back(std::string("dialog ") + optional + " is not in the data; its entry is disabled");
         }
     }
-    auto atlas = assets::load_mega_texture_atlas(filesystem,
-                                                 "data/art/textures/" + resources.dialogs->skin.texture_file + ".mtd");
+    auto atlas = UiTextures::load_atlas(filesystem,
+                                        "data/art/textures/" + resources.dialogs->skin.texture_file + ".mtd");
     if (!atlas) {
         failure_ = core::format_diagnostic(atlas.error());
         return false;
     }
-    resources.atlas.emplace(std::move(atlas.value()));
-    resources.textures = std::make_unique<UiTextures>(*resources.atlas, filesystem);
+    resources.atlas.emplace(std::move(atlas.value().atlas));
+    resources.textures = std::move(atlas.value().textures);
     if (!resources.textures->page_failure().empty()) {
         failure_ = "atlas page: " + resources.textures->page_failure();
         return false;
@@ -907,7 +907,7 @@ EawrLanLobby::Snapshot EawrLanLobby::snapshot() const {
     shot.start_enabled = impl.start_enabled;
     shot.host = impl.host;
     if (const auto room = match_->lobby_state()) {
-        shot.room_revision = room->snapshot.revision; shot.room_capacity = room->snapshot.capacity; shot.local_ready = room->local_ready; shot.preparing = room->preparing;
+        shot.room_revision = room->snapshot.revision; shot.room_capacity = room->snapshot.capacity; shot.listed_capacity = impl.listed_capacity; shot.local_ready = room->local_ready; shot.preparing = room->preparing;
         shot.ready_seats = static_cast<std::size_t>(std::count_if(room->snapshot.seats.begin(), room->snapshot.seats.end(), [](const auto& seat) { return seat.ready; }));
     }
     shot.dialog_rows = state_ ? state_->dialog_rows : 0;

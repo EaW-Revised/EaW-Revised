@@ -39,7 +39,7 @@ inline constexpr std::uint16_t victory_continue = 10;
 inline constexpr std::uint16_t seat_leave = 11;
 inline constexpr std::uint16_t seat_rejoin = 12;
 inline constexpr std::uint16_t post_load_fixup = 13; // coordinator-reserved
-inline constexpr std::uint16_t battle_team_role = 14; // coordinator-reserved
+inline constexpr std::uint16_t battle_join_side = 14; // coordinator-reserved
 inline constexpr std::uint16_t auto_resolve_withdraw = 15; // WGM-182, conflict owner
 inline constexpr std::uint16_t invasion_accept = 16; // coordinator-reserved, GCMP-04, WGP-89
 inline constexpr std::uint16_t gui_click = 17; // WST-37: a clicked HUD component raised as a story event (provisional number, coordinator to confirm)
@@ -117,11 +117,12 @@ struct SeatAdmit {
     HumanSideId human_side{};
     friend constexpr bool operator==(const SeatAdmit&, const SeatAdmit&) noexcept = default;
 };
-// WGS-P05: one lead decision for the whole side, never a per-seat subset.
-struct AssignBattleTeamRole {
+// Owner rules D11-D13 (legacy #8082): the issuing seat, which is not in the battle, joins one of its two fighting sides.
+// One decision per seat; pending is service-owned state and cannot be selected.
+struct JoinBattleSide {
     EntityId conflict{};
-    BattleTeamRole role{BattleTeamRole::pending};
-    friend bool operator==(const AssignBattleTeamRole&, const AssignBattleTeamRole&) = default;
+    BattleJoinSide side{BattleJoinSide::first};
+    friend bool operator==(const JoinBattleSide&, const JoinBattleSide&) = default;
 };
 
 // WGS-33..35: quick/autosave admission is separate from the ordinary save-event route.
@@ -387,7 +388,7 @@ struct TransferSurface {
 using CommandPayload =
     std::variant<PauseGalaxy, ResumeGalaxy, SetSpeed, DebugSetPlanetOwner, DebugSetFleetOrbit, TacticalLayerCommand,
         SaveRequest, PostLoadFixup, SeatAdmit, CreateFleet, AddFleetMembers, RemoveFleetMembers, MergeFleets, SetFleetOrbitSlot,
-        ProductionCommand, SellObject, SeatLeave, SeatRejoin, AssignBattleTeamRole, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
+        ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened>;
 

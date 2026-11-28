@@ -8,8 +8,6 @@
 3229239424	RSkinShadowVolume.fxo
 2794270450	MeshHeat.fx
 2794270450	RSkinShadowVolume.fx
-1770851727	MeshBumpReflectColorize.fx
-1770851727	RSkinBumpReflectColorize.fx
 1770851727	RSkinShadowVolume.fx
 1770851727	TerrainMeshBump.fx
 expansion	MeshAdditiveReflection.fx

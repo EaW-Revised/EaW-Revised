@@ -1,4 +1,5 @@
 #include "eawr/platform/battle_scoring.hpp"
+#include "eawr/platform/scoring_environment.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include <iomanip>
@@ -49,15 +50,26 @@ std::uint64_t id(const lua::ValueList& args) {
 }
 }
 
-struct BattleScoring::Impl {
+struct BattleScoring::Impl final : ScoringLookups {
     struct Type {
         std::string name;
         Fixed score, build, tactical;
         Number power;
+        std::uint64_t categories{};
+        bool hero{};
     };
     std::optional<lua::ScriptScheduler> scheduler;
     std::map<sim::tactical::TypeId, Type> types;
+    // The declared type catalog (every game object the effective data declares), not only the battle's closure:
+    // the scoring script looks types up by name before a battle has loaded any (Find_Object_Type).
+    std::map<std::string, std::string> declared;          // upper-case name -> declared name
+    std::map<sim::tactical::TypeId, std::string> declared_ids;
+    std::map<std::string, std::uint64_t> categories;      // upper-case category name -> bit
+    std::optional<sim::tactical::PlayerId> local_player;
+    // GlobalValue registry and the shared scoring names (#6899): isolated from battle and AI state.
+    ScoringEnvironment environment;
     std::map<sim::tactical::PlayerId, std::string> factions;
+    std::set<sim::tactical::PlayerId> humans; // seats a person holds: Player.Is_Human (the setup, never script state)
     std::vector<sim::tactical::BattleLoss> losses;
     std::size_t delivered_losses{}, delivered_productions{};
     std::map<sim::tactical::PlayerId, bool> delivered_quits;
@@ -65,8 +77,8 @@ struct BattleScoring::Impl {
     std::uint64_t sequence{}, pump_count{};
     lua::ModuleManifest manifest;
     std::string module, map;
+    std::string mode{"Space"}; // Get_Game_Mode: the mode this scoring host runs for
     std::optional<bool> gate_write;
-    Number allow_ai_fog_reveal{1}; // isolated scoring-host state; never an AI decision input
 
     Void event(const std::uint64_t tick, std::string name, lua::ValueList args,
         const lua::ScriptEvent::Kind kind = lua::ScriptEvent::Kind::call) {
@@ -75,6 +87,27 @@ struct BattleScoring::Impl {
         posted.target = scoring_instance; posted.kind = kind;
         posted.name = std::move(name); posted.arguments = std::move(args);
         return scheduler->submit_event(std::move(posted));
+    }
+    std::optional<std::uint64_t> object_type(const std::string& upper) const override {
+        const auto found = declared.find(upper);
+        if (found == declared.end()) return std::nullopt;
+        return battle::type_id(found->second);
+    }
+    std::optional<std::uint64_t> player_by_faction(const std::string& upper) const override {
+        for (const auto& [player, faction] : factions)
+            if (scoring_upper(faction) == upper) return player;
+        return std::nullopt;
+    }
+    std::optional<std::string> declared_name(const sim::tactical::TypeId type) const {
+        const auto found = declared_ids.find(type);
+        if (found == declared_ids.end()) return std::nullopt;
+        return found->second;
+    }
+    // The facts of a type of the battle's closure. A declared type outside it has no loaded cost or category tags, so
+    // a fact question about it is refused (never a zero or false answer); only its name is known (declared_name).
+    std::optional<Type> type_facts(const sim::tactical::TypeId type) const {
+        if (const auto found = types.find(type); found != types.end()) return found->second;
+        return std::nullopt;
     }
     Void service() {
         sim::InlineExecutor executor;
@@ -92,11 +125,9 @@ struct BattleScoring::Impl {
                 gate_write = *value > Number(0);
                 continue;
             }
-            if (command.verb != "results-fog-policy" || command.arguments.size() != 1)
+            if (!environment.owns(command))
                 return Void::failure(error("unsupported scoring-host side effect: " + command.verb));
-            const auto* value = std::get_if<Number>(&command.arguments.front().data);
-            if (value == nullptr) return Void::failure(error("scoring fog policy is not numeric"));
-            allow_ai_fog_reveal = *value;
+            if (auto stored = environment.apply(command); !stored) return Void::failure(stored.error());
         }
         if (!result.value().removed_instances.empty()) return Void::failure(error("mounted scoring instance stopped"));
         return Void::success();
@@ -116,7 +147,8 @@ core::Result<std::optional<Fixed>> scoring_decimal(const std::string_view raw) {
 
 core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vfs& files,
     const data::Catalog& catalog, const units::UnitTables& tables,
-    std::map<sim::tactical::PlayerId, std::string> factions, std::string map) {
+    std::map<sim::tactical::PlayerId, std::string> factions, std::string map,
+    std::optional<sim::tactical::PlayerId> local_player, std::set<sim::tactical::PlayerId> human_players) {
     using Result = core::Result<std::unique_ptr<BattleScoring>>;
     auto constants = data::load_document(files, "data/xml/gameconstants.xml");
     if (!constants) return Result::failure(constants.error());
@@ -145,10 +177,38 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::create(const vfs::Vf
     state->module = std::move(module);
     state->map = std::move(map);
     state->factions = std::move(factions);
+    state->humans = std::move(human_players);
+    state->local_player = local_player;
+    state->mode = tables.domain == sim::tactical::BattleDomain::land ? "Land" : "Space"; // Get_Game_Mode: the battle's domain
+    // Find_Object_Type answers from every declared game object, as the scoring phase of the original does.
+    for (const auto& definition : catalog.definitions()) {
+        if (definition.category != data::Category::game_object || !definition.active) continue;
+        std::string key = definition.id;
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (!state->declared.emplace(std::move(key), definition.id).second) continue;
+        state->declared_ids.emplace(battle::type_id(definition.id), definition.id);
+    }
+    for (const auto& category : tables.categories) {
+        std::string key = category.name;
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        state->categories.emplace(std::move(key), category.value);
+    }
     for (const auto& unit : tables.units) {
         // WBF-45/46: the debug-build type defaults cost and combat power to zero.
         Impl::Type type{unit.id, unit.score_cost_credits.value_or(Fixed{}), {},
-            unit.production.build_cost_multiplayer.value_or(Fixed{}), numeric(unit.score_combat_power.value_or(Fixed{}))};
+            unit.production.build_cost_multiplayer.value_or(Fixed{}), numeric(unit.score_combat_power.value_or(Fixed{})),
+            unit.category_bits, false};
+        {
+            // A squadron's hero flag and categories follow its first craft (the tactical AI's reading of the same facts).
+            const auto* body = unit.members.empty() || unit.members.front().craft_index >= tables.units.size()
+                ? &unit : &tables.units[unit.members.front().craft_index];
+            type.hero = body->named_hero || body->special_weapon_in_space;
+            if (!unit.members.empty()) {
+                type.categories = 0;
+                for (const auto& member : unit.members)
+                    if (member.craft_index < tables.units.size()) type.categories |= tables.units[member.craft_index].category_bits;
+            }
+        }
         if (unit.kind == units::UnitKind::squadron && !unit.members.empty()) {
             const auto member = catalog.resolve(unit.members.front().craft, data::Category::game_object);
             if (!member) return Result::failure(member.error());
@@ -207,13 +267,21 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::from_scripts(
     return initialize(std::move(state));
 }
 
-core::Result<std::unique_ptr<BattleScoring>> BattleScoring::fresh() const {
+core::Result<std::unique_ptr<BattleScoring>> BattleScoring::fresh(const bool keep_local_player) const {
     auto state = std::make_unique<Impl>();
     state->manifest = impl_->manifest;
     state->module = impl_->module;
     state->map = impl_->map;
     state->types = impl_->types;
     state->factions = impl_->factions;
+    state->humans = impl_->humans;
+    state->declared = impl_->declared;
+    state->declared_ids = impl_->declared_ids;
+    state->categories = impl_->categories;
+    state->mode = impl_->mode;
+    // The local seat is a per-peer value, never a sim input: a copy that feeds the hashed AI host (script_state_hash)
+    // sees no local player on any peer. Only the presentation (results) copy keeps it.
+    if (keep_local_player) state->local_player = impl_->local_player;
     return initialize(std::move(state));
 }
 
@@ -235,13 +303,14 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
         context.issue_command("scoring-suspend-ai", args);
         return Values::success({});
     }); !bound) return Result::failure(bound.error());
-    if (auto bound = bind("GlobalValue.Set", [](lua::BindingContext& context, const lua::ValueList& args) {
-        const auto* key = args.size() == 2 ? std::get_if<std::string>(&args[0].data) : nullptr;
-        if (key == nullptr || *key != "Allow_AI_Controlled_Fog_Reveal" || !std::holds_alternative<Number>(args[1].data))
-            return Values::failure(error("unsupported scoring GlobalValue.Set key or value"));
-        context.issue_command("results-fog-policy", {args[1]});
-        return Values::success({});
-    }); !bound) return Result::failure(bound.error());
+    // The scoring phase runs in the game's Lua environment: types by name, players, GlobalValue, the game mode.
+    ScoringEnvironment::Handles handles;
+    handles.type_kind = type_handle;
+    handles.player_kind = player_handle;
+    handles.mode = state->mode;
+    handles.lookups = host;
+    if (host->local_player && host->factions.contains(*host->local_player)) handles.local_player = *host->local_player;
+    if (auto bound = host->environment.bind(scheduler, std::move(handles)); !bound) return Result::failure(bound.error());
     if (auto bound = bind("StringCompare", [](lua::BindingContext&, const lua::ValueList& args) {
         if (args.size() != 2) return Values::failure(error("StringCompare expects two strings"));
         const auto* left = std::get_if<std::string>(&args[0].data);
@@ -258,6 +327,9 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
     if (auto bound = method(player_handle, "Get_ID", [](lua::BindingContext&, const lua::ValueList& args) {
         return one(lua::Value::number(Number(id(args))));
     }); !bound) return Result::failure(bound.error());
+    if (auto bound = method(player_handle, "Is_Human", [host](lua::BindingContext&, const lua::ValueList& args) {
+        return one(lua::Value{host->humans.contains(static_cast<sim::tactical::PlayerId>(id(args)))});
+    }); !bound) return Result::failure(bound.error());
     for (const auto name : {"Get_Name", "Get_Faction_Name"}) {
         if (auto bound = method(player_handle, name, [host](lua::BindingContext&, const lua::ValueList& args) {
             const auto found = host->factions.find(static_cast<sim::tactical::PlayerId>(id(args)));
@@ -266,19 +338,42 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
             return one(lua::Value::text(std::move(faction)));
         }); !bound) return Result::failure(bound.error());
     }
-    for (const auto name : {"Get_Name", "Get_Score_Cost_Credits", "Get_Combat_Rating", "Get_Build_Cost", "Get_Tactical_Build_Cost"}) {
+    for (const auto name : {"Get_Name", "Get_Score_Cost_Credits", "Get_Combat_Rating", "Get_Build_Cost", "Get_Tactical_Build_Cost", "Is_Hero"}) {
         if (auto bound = method(type_handle, name, [host, name](lua::BindingContext&, const lua::ValueList& args) {
-            const auto found = host->types.find(id(args));
-            if (found == host->types.end()) return Values::failure(error("scoring type is outside the loaded unit closure"));
-            const auto& type = found->second;
-            if (std::string_view(name) == "Get_Name") return one(lua::Value::text(type.name));
+            const auto type_id_value = static_cast<sim::tactical::TypeId>(id(args));
+            if (std::string_view(name) == "Get_Name") {
+                if (const auto declared = host->declared_name(type_id_value)) return one(lua::Value::text(*declared));
+                return Values::failure(error("scoring type is not a declared object type"));
+            }
+            const auto facts = host->type_facts(type_id_value);
+            if (!facts) return Values::failure(error(std::string(name) + ": the type is not in the battle's unit closure (no loaded facts)"));
+            const auto& type = *facts;
+            if (std::string_view(name) == "Is_Hero") return one(lua::Value{type.hero});
             if (std::string_view(name) == "Get_Combat_Rating") return one(lua::Value::number(type.power));
             const Fixed value = std::string_view(name) == "Get_Score_Cost_Credits" ? type.score
                 : std::string_view(name) == "Get_Build_Cost" ? type.build : type.tactical;
             return one(number(value));
         }); !bound) return Result::failure(bound.error());
     }
-    for (const auto name : {"Get_Owner", "Get_Game_Scoring_Type"}) {
+    // The destroyed object: its category test reads the type's category mask (an authored `A|B` name list tests any overlap).
+    if (auto bound = method(loss_handle, "Is_Category", [host](lua::BindingContext&, const lua::ValueList& args) {
+        const auto index = id(args);
+        const auto* names = args.size() == 2 ? std::get_if<std::string>(&args[1].data) : nullptr;
+        if (index == 0 || index > host->losses.size()) return Values::failure(error("invalid scoring loss handle"));
+        if (names == nullptr) return Values::failure(error("Is_Category expects a category name"));
+        std::uint64_t requested{};
+        std::istringstream parts(*names);
+        for (std::string part; std::getline(parts, part, '|');) {
+            part = trim(part);
+            std::transform(part.begin(), part.end(), part.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            const auto bit = host->categories.find(part);
+            if (bit == host->categories.end()) return Values::failure(error("unknown category " + part));
+            requested |= bit->second;
+        }
+        const auto facts = host->type_facts(host->losses[static_cast<std::size_t>(index - 1)].type);
+        return one(lua::Value{facts && (facts->categories & requested) != 0});
+    }); !bound) return Result::failure(bound.error());
+    for (const auto name : {"Get_Owner", "Get_Game_Scoring_Type", "Get_Type"}) {
         if (auto bound = method(loss_handle, name, [host, name](lua::BindingContext&, const lua::ValueList& args) {
             const auto index = id(args);
             if (index == 0 || index > host->losses.size()) return Values::failure(error("invalid scoring loss handle"));
@@ -290,7 +385,7 @@ core::Result<std::unique_ptr<BattleScoring>> BattleScoring::initialize(std::uniq
     if (auto posted = state->event(1, "Base_Definitions", {}); !posted) return Result::failure(posted.error());
     if (auto posted = state->event(1, "main", {}, lua::ScriptEvent::Kind::start_thread); !posted) return Result::failure(posted.error());
     if (auto posted = state->event(1, "Game_Mode_Starting_Event",
-        {lua::Value::text("Space"), lua::Value::text(state->map)}); !posted) return Result::failure(posted.error());
+        {lua::Value::text(state->mode), lua::Value::text(state->map)}); !posted) return Result::failure(posted.error());
     if (auto initialized = state->service(); !initialized) return Result::failure(initialized.error());
     return Result::success(std::unique_ptr<BattleScoring>(new BattleScoring(std::move(state))));
 }
@@ -386,11 +481,12 @@ core::Result<std::string> BattleScoring::save() {
     auto saved = impl_->scheduler->save();
     if (!saved) return core::Result<std::string>::failure(saved.error());
     std::ostringstream out;
-    out << "scoring-v1 " << impl_->sequence << ' ' << impl_->pump_count << ' '
+    out << "scoring-v2 " << impl_->sequence << ' ' << impl_->pump_count << ' '
         << impl_->delivered_losses << ' ' << impl_->delivered_productions << ' '
         << impl_->neutral << ' ' << (impl_->gate_write ? int(*impl_->gate_write) : -1)
         << ' ' << impl_->delivered_quits.size();
     for (const auto& [player, ignored] : impl_->delivered_quits) { static_cast<void>(ignored); out << ' ' << player; }
+    impl_->environment.write(out);
     out << ' ' << std::quoted(saved.value());
     return core::Result<std::string>::success(out.str());
 }
@@ -402,7 +498,7 @@ Void BattleScoring::load(const std::string_view bytes) {
     int gate_write{};
     sim::tactical::PlayerId neutral{};
     if (!(in >> version >> sequence >> pumps >> losses >> productions >> neutral >> gate_write >> count)
-        || version != "scoring-v1" || gate_write < -1 || gate_write > 1 || count > bytes.size()
+        || version != "scoring-v2" || gate_write < -1 || gate_write > 1 || count > bytes.size()
         || count > std::numeric_limits<sim::tactical::PlayerId>::max())
         return Void::failure(error("invalid scoring continuation"));
     std::map<sim::tactical::PlayerId, bool> quits;
@@ -410,8 +506,11 @@ Void BattleScoring::load(const std::string_view bytes) {
         sim::tactical::PlayerId player{};
         if (!(in >> player) || !quits.emplace(player, true).second) return Void::failure(error("invalid scoring quit cursor"));
     }
+    auto globals = ScoringEnvironment::read(in, bytes.size());
+    if (!globals) return Void::failure(globals.error());
     if (!(in >> std::quoted(scheduler)) || !(in >> std::ws).eof()) return Void::failure(error("invalid scoring scheduler bytes"));
     if (auto loaded = impl_->scheduler->load(scheduler); !loaded) return loaded;
+    impl_->environment.replace(std::move(globals).value());
     impl_->sequence = sequence; impl_->pump_count = pumps;
     impl_->delivered_losses = static_cast<std::size_t>(losses);
     impl_->delivered_productions = static_cast<std::size_t>(productions);

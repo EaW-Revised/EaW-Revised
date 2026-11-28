@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Package one platform's release archives from a finished build (docs/releasing.md).
 
-Writes two zips into --out:
-  eaw-revised-<version>-<platform>-tools.zip   the headless tools (sim_headless, the scanners, benchmarks)
-  eaw-revised-<version>-<platform>-viewer.zip  the Godot viewer project with its built GDExtension
-Each carries LICENSE, THIRD_PARTY_NOTICES.md and README.md at its top. No game data,
-fonts or Godot binaries go in: players supply their own game installation and the pinned Godot 4.7.2.
+Writes one zip into --out:
+  eaw-revised-<version>-<platform>-developer.zip  the headless tools (sim_headless, the scanners, benchmarks)
+It carries LICENSE, THIRD_PARTY_NOTICES.md and README.md at its top. No game data, fonts or Godot binaries go
+in: players supply their own game installation. The separate viewer zip is no longer written (the player
+folder holds the viewer project; developers build the viewer themselves).
 
 With --godot (the pinned standard Godot 4.7.2 Windows GUI executable) a Windows build also writes
   eaw-revised-<version>-windows-x64-player.zip  the portable player folder: EAWR.exe (--launcher), the Godot
@@ -529,47 +529,20 @@ def package(build_dir: Path, platform: str, version: str, out: Path, godot: Opti
     out.mkdir(parents=True, exist_ok=True)
     stem = archive_stem(version, platform)
 
-    tools_zip = out / f"{stem}-tools.zip"
-    with zipfile.ZipFile(tools_zip, "w", zipfile.ZIP_DEFLATED) as archive:
+    developer_zip = out / f"{stem}-developer.zip"
+    with zipfile.ZipFile(developer_zip, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in TOOLS:
             binary = find_tool(build_dir, name, spec["exe"])
-            info = zipfile.ZipInfo.from_file(binary, f"{stem}-tools/bin/{binary.name}")
+            info = zipfile.ZipInfo.from_file(binary, f"{stem}-developer/bin/{binary.name}")
             info.external_attr = 0o755 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, binary.read_bytes())
-        add_docs(archive, f"{stem}-tools", "readme-tools.md")
+        add_docs(archive, f"{stem}-developer", "readme-developer.md")
 
     extension = VIEWER_PROJECT / "bin" / spec["extension"]
     if not extension.is_file():
         raise FileNotFoundError(f"viewer extension not built: {extension}")
-    viewer_zip = out / f"{stem}-viewer.zip"
-    with zipfile.ZipFile(viewer_zip, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(VIEWER_PROJECT.rglob("*")):
-            if not path.is_file() or ".godot" in path.relative_to(VIEWER_PROJECT).parts:
-                continue
-            if path.suffix.lower() == ".pdb":
-                continue
-            relative = path.relative_to(VIEWER_PROJECT).as_posix()
-            if relative.startswith("bin/") and path.name != spec["extension"]:
-                continue  # another platform's extension, or build leftovers
-            archive.write(path, f"{stem}-viewer/project/{relative}")
-        add_docs(archive, f"{stem}-viewer", "readme-viewer.md")
-        if shader_runtime is not None:
-            with tempfile.TemporaryDirectory(prefix="shader-runtime-", dir=out) as temporary:
-                staged = Path(temporary) / "shader-runtime"
-                shader_runtime_package.stage(shader_runtime, staged)
-                for path in sorted(staged.rglob("*")):
-                    if path.is_file():
-                        archive.write(path, f"{stem}-viewer/shader-runtime/{path.relative_to(staged).as_posix()}")
-                archive.write(staged / "SOURCE-OFFER.md", f"{stem}-viewer/SHADER_RUNTIME_SOURCE-OFFER.md")
-        for name in ("play-demo.cmd", "play-demo.sh", "demo.py"):
-            path = ROOT / "tools" / "release" / name
-            info = zipfile.ZipInfo.from_file(path, f"{stem}-viewer/{name}")
-            info.external_attr = (0o755 if name.endswith(".sh") else 0o644) << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(info, path.read_bytes())
-        archive.write(ROOT / "tools/fonts/extract_eaw_fonts.py", f"{stem}-viewer/extract_eaw_fonts.py")
-    files = [tools_zip, viewer_zip]
+    files = [developer_zip]
     if godot is not None:
         files.append(build_player(stem, spec, out, godot, launcher, importer, mods_service=mods_service,
                                   manager_artifact=manager_artifact, launcher_pin=launcher_pin,
@@ -701,9 +674,19 @@ def main(argv: list[str]) -> int:
                              "the README and update manifest; refused with --public")
     parser.add_argument("--channel", choices=update_manifest.PUBLIC_CHANNELS,
                         help="update channel written to update-manifest.json (default: preview for a -suffix version, else stable)")
+    parser.add_argument("--notes-file", type=Path,
+                        help="release notes (the release body) written to the update manifest's notes, which the launcher shows")
     args = parser.parse_args(argv)
     sums = None
     note = NO_SYMBOLS_NOTE if args.no_symbols else ""
+    manifest_notes = note
+    if args.notes_file is not None:
+        try:
+            body = args.notes_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as error:
+            print(f"package_release: cannot read --notes-file: {error}", file=sys.stderr)
+            return 1
+        manifest_notes = f"{note}\n\n{body}".strip() if note else body
     try:
         with contextlib.ExitStack() as resources:
             if args.sums_only:
@@ -763,7 +746,7 @@ def main(argv: list[str]) -> int:
                     player = next((f for f in files if f.name.endswith("-windows-x64-player.zip")), None)
                     if player is not None:
                         # The updater's manifest (docs/releasing.md): per-file and archive hashes of the zip just written.
-                        print(update_manifest.write(player, args.out, args.version, args.expect_identity, args.channel, note))
+                        print(update_manifest.write(player, args.out, args.version, args.expect_identity, args.channel, manifest_notes))
                 manifest_file = args.out / update_manifest.MANIFEST_NAME
                 sums = write_sums(files + ([manifest_file] if manifest_file.is_file() else []), args.out)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

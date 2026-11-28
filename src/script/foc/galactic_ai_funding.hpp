@@ -4,6 +4,8 @@
 #include "eawr/core/record_digest.hpp"
 #include "eawr/sim/galactic/session.hpp"
 #include "eawr/script/foc/galactic_ai.hpp"
+#include "eawr/script/foc/galactic_ai_lane_role.hpp"
+#include <source_location>
 
 #include <map>
 #include <memory>
@@ -211,8 +213,8 @@ private:
         std::function<void(Replay)> sink;
         std::size_t mutation_depth{};
     };
-    [[nodiscard]] BoundState& bound() noexcept;
-    [[nodiscard]] const BoundState& bound() const noexcept;
+    [[nodiscard]] BoundState& bound(std::source_location where = std::source_location::current()) noexcept;
+    [[nodiscard]] const BoundState& bound(std::source_location where = std::source_location::current()) const noexcept;
     PhaseSavepoint::Saved* active_phase_{};
     bool records_dirty_{};
     void refresh_phase_records();

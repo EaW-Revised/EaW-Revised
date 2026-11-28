@@ -914,6 +914,17 @@ void saved_mod_load_review() {
     error.code = "EAWR-CKP-0103"; error.message = "saved campaign identity differs";
     expect(eawr::viewer::saved_game_restore_refusal(error).find("Check its mods.") == std::string::npos,
         "a campaign identity mismatch is reported as its own diagnostic");
+    // #8648: a refusal the build identities attribute to another version says so and gives no mod advice.
+    for (const auto& [source, kind] : {std::pair{eawr::checkpoint::source_older_build, "an older"},
+                                       std::pair{eawr::checkpoint::source_newer_build, "a newer"},
+                                       std::pair{eawr::checkpoint::source_other_version, "a different"}}) {
+        error.code = "EAWR-CKP-0103"; error.message = "saved by another build: the rules version differs"; error.source_id = std::string(source);
+        const auto versioned = eawr::viewer::saved_game_restore_refusal(error);
+        expect(versioned.find(std::string("This save was made by ") + kind + " version of EAWR and cannot be loaded by this version.") == 0
+                && versioned.find("Check its mods.") == std::string::npos && versioned.find(error.message) != std::string::npos,
+            std::string("a save from ") + kind + " version is refused as such: " + versioned);
+    }
+    error.source_id.reset();
     error.code = "EAWR-CKP-0110"; error.message = "restored state differs";
     expect(eawr::viewer::saved_game_restore_refusal(error).find("Check its mods.") != std::string::npos,
         "a checkpoint reconstruction failure receives the restore guidance");

@@ -14,6 +14,7 @@
 #include "eawr/units/unit_tables_combat.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -338,6 +339,24 @@ void synthetic_roster_gate() {
             [&](const auto& unit) { return unit.type == carrier; }),
             "MD-01, WAD-33, RG-05: supported mass-driver and SPECIAL default/authored fleets are deployed");
     }
+    {
+        // An unresolved default-force name is skipped with a note, never a refusal; the resolved neighbours still deploy.
+        auto unresolved = inputs;
+        unresolved.faction_forces[0].space_skirmish_default_forces = {"Undefined_Squadron", "Kedalbe_Battleship", "Undefined_Squadron"};
+        auto skipped_start = skirmish::build_start(fixture, unresolved);
+        expect(static_cast<bool>(skipped_start), "an unresolved default-force name is skipped, not refused");
+        if (skipped_start) {
+            expect(std::none_of(skipped_start.value().units.begin(), skipped_start.value().units.end(),
+                       [](const auto& unit) { return unit.type == "Undefined_Squadron"; })
+                    && std::any_of(skipped_start.value().units.begin(), skipped_start.value().units.end(),
+                       [](const auto& unit) { return unit.type == "Kedalbe_Battleship"; }),
+                "the unresolved default force deploys nothing and the resolved one still deploys");
+            const auto& notes = skipped_start.value().load_notes;
+            expect(std::count_if(notes.begin(), notes.end(), [](const auto& note) {
+                       return note.code == "EAWR-LOAD-0457" && note.authored_value == "Undefined_Squadron"; }) == 1,
+                "a skipped default-force name leaves one note (identical notes merge)");
+        }
+    }
     const auto ai = skirmish::ai_setup(built.value(), inputs, tables);
     for (const auto& type : ai.content.types) {
         expect(skirmish::roster_disabled_reason(type.name).empty(), "AI discovery never offers a gated ship");
@@ -348,6 +367,27 @@ void synthetic_roster_gate() {
     expect(skirmish::roster_ability_reason("Kedalbe_Battleship", "LEECH_SHIELDS").empty()
         && skirmish::roster_ability_reason("Vengeance_Frigate", "STEALTH").empty(),
         "RG-03, WLS-01, WST-01: both implemented optional abilities are available");
+}
+
+// SSU-09: a type only a script names is lookup-only: it decides no victory and is no starbase of the match.
+void synthetic_lookup_only_types() {
+    auto tables = synthetic_tables();
+    auto script_station = unit_type("Script_Station", UnitKind::station, "Rebel", 100);
+    script_station.victory_relevant = true;
+    tables.units.push_back(script_station);
+    const eawr::sim::tactical::TacticalSetup setup;
+    const std::array<eawr::sim::tactical::PlayerId, 1> humans{1};
+    const auto contains = [](const auto& list, const std::string_view name) {
+        return std::find(list.begin(), list.end(), skirmish::type_id(std::string(name))) != list.end();
+    };
+    auto rules = skirmish::victory_rules(setup, tables, humans);
+    expect(contains(rules.starbase_types, "Script_Station") && contains(rules.relevant_types, "Script_Station"),
+        "SSU-09 control: an ordinary victory-relevant station counts");
+    tables.script_named = {"Script_Station"};
+    rules = skirmish::victory_rules(setup, tables, humans);
+    expect(!contains(rules.starbase_types, "Script_Station") && !contains(rules.relevant_types, "Script_Station"),
+        "SSU-09: a lookup-only station is neither a starbase type nor a relevant type");
+    expect(contains(rules.starbase_types, "Station_A"), "SSU-09: the roster's own station still counts");
 }
 
 void synthetic_start() {
@@ -616,6 +656,7 @@ void synthetic_start() {
         std::ofstream(revised / "xml/RevisedGiftSFX.xml") << "<SFXEvents/>";
         std::ofstream(revised / "xml/RevisedBuildTray.xml") << "<Revised_Build_Tray/>";
         std::ofstream(revised / "xml/RevisedBuildTrayGroups.xml") << "<Revised_Build_Tray_Groups/>";
+        std::ofstream(revised / "xml/RevisedIncomeBreakdown.xml") << "<Revised_Income_Breakdown/>";
         const eawr::vfs::MountSpec revised_mount{.layer_id = std::string(eawr::vfs::revised_layer_id),
             .data_root = revised, .loose_logical_prefix = "data", .active_archives = {}};
         const eawr::vfs::MountSpec mod_mount{.layer_id = "mod", .data_root = mod,
@@ -633,6 +674,7 @@ void synthetic_start() {
         std::ofstream(revised / "xml/RevisedGiftSFX.xml") << "<SFXEvents><!-- alternate presentation --></SFXEvents>";
         std::ofstream(revised / "xml/RevisedBuildTray.xml") << "<Revised_Build_Tray><Max_Rows>4</Max_Rows></Revised_Build_Tray>";
         std::ofstream(revised / "xml/RevisedBuildTrayGroups.xml") << "<Revised_Build_Tray_Groups><Made_For>x</Made_For></Revised_Build_Tray_Groups>";
+        std::ofstream(revised / "xml/RevisedIncomeBreakdown.xml") << "<Revised_Income_Breakdown><Decimals>2</Decimals></Revised_Income_Breakdown>";
         const auto restyled = read_layers({revised_mount, mount});
         expect(without && restyled && without.value().ai_data_digest == restyled.value().ai_data_digest,
             "restyling Revised search and gift presentation leaves identity unchanged");
@@ -672,7 +714,8 @@ void synthetic_start() {
         expect(without && override_result && without.value().ai_data_digest != override_result.value().ai_data_digest,
             "user mod winner remains in identity");
         std::filesystem::remove(mod / "xml/SelectionControls.xml");
-        for (const auto name : {"RevisedPlanetSearch.xml", "RevisedGiftSFX.xml", "RevisedBuildTray.xml", "RevisedBuildTrayGroups.xml"}) {
+        for (const auto name : {"RevisedPlanetSearch.xml", "RevisedGiftSFX.xml", "RevisedBuildTray.xml", "RevisedBuildTrayGroups.xml",
+                 "RevisedIncomeBreakdown.xml"}) {
             const auto path = mod / "xml" / name;
             std::ofstream(path) << "user mod presentation";
             const auto mod_presentation = read_layers({mod_mount, revised_mount, mount});

@@ -846,6 +846,17 @@ int main() {
         expect(room_capacity_note_due(3, 8, noted) && noted == 8 && !room_capacity_note_due(3, 8, noted), "a larger number is named once more");
     }
     {
+        // An ONLINE room is told as on main; a LAN room (the reserved catalog maximum) is never told.
+        using eawr::viewer::room_capacity_note;
+        std::uint32_t online_noted = 0, lan_noted = 0;
+        const auto first = room_capacity_note(true, 3, 6, online_noted);
+        expect(first == "This room holds 3 players; the campaign has room for 6. Open the room again to hold more.",
+            "an online room names the campaign's seats once, with main's words");
+        expect(room_capacity_note(true, 3, 6, online_noted).empty() && room_capacity_note(true, 6, 6, online_noted).empty(),
+            "once per number, and nothing when the room holds enough");
+        expect(room_capacity_note(false, 3, 6, lan_noted).empty() && lan_noted == 0, "a LAN room says nothing and does not count a note");
+    }
+    {
         using eawr::viewer::campaign_tabs;
         const auto both = campaign_tabs(true, true, true);
         expect(both.multiplayer_shown && both.coop_shown && both.coop_selected && !campaign_tabs(true, true, false).coop_selected,

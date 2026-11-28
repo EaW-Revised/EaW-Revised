@@ -160,6 +160,62 @@ void phase_rollback(const eawr::sim::PartitionExecutor& executor) {
     try { static_cast<void>(resumed.record_sync_hash()); } catch (const std::logic_error&) { refused = true; }
     expect(refused && !resumed.begin_phase(), "unsettled freestore phase refuses canonical continuation");
 }
+// #8760: an actor whose loss the world refused is admitted again; its identity must leave the lost set, or the
+// state it writes names one id as live and lost and its own restore refuses it.
+void lost_identity_readmitted() {
+    const std::array players{gc::GalacticPlayer{1, 1, 0}, gc::GalacticPlayer{2, 2, 0}};
+    ga::QualifiedFreestore owner;
+    done(owner.update(actor(20))); done(owner.update(actor(21)));
+    done(owner.initialize(1, std::array<eawr::sim::EntityId, 2>{20, 21}));
+    owner.lost(21);
+    ga::QualifiedFreestore lost_read; done(lost_read.restore(owner.encode(), 1000, players));
+    expect(lost_read.encode() == owner.encode() && !lost_read.facts(21), "a lost identity round-trips");
+    done(owner.update(actor(21)));
+    expect(owner.facts(21), "a readmitted actor has facts again");
+    const auto bytes = owner.encode();
+    ga::QualifiedFreestore restored;
+    done(restored.restore(bytes, 1000, players));
+    expect(restored.encode() == bytes && restored.facts(21)
+        && restored.record_sync_hash() == owner.record_sync_hash() && owner.record_sync_hash() == owner.record_sync_hash(true),
+        "a readmitted actor round-trips and no longer counts as lost");
+    // A state naming one id as live and lost stays refused (no legacy readers before 1.0); so does a lost id beyond the next id.
+    auto stale = bytes;
+    stale.resize(stale.size() - 8);
+    for (const std::uint64_t word : {std::uint64_t{1}, std::uint64_t{21}})
+        for (unsigned i = 0; i < 8; ++i) stale.push_back(static_cast<std::uint8_t>(word >> (8 * i)));
+    ga::QualifiedFreestore both;
+    expect(!both.restore(stale, 1000, players), "an id written as both live and lost is refused");
+    // The same readmission through a private clone replaced into a phase (the stage path) clears the lost identity too.
+    {
+        ga::QualifiedFreestore base;
+        done(base.update(actor(20))); done(base.update(actor(21)));
+        done(base.initialize(1, std::array<eawr::sim::EntityId, 2>{20, 21}));
+        base.lost(21);
+        auto phase_base = take(base.begin_phase());
+        auto clone = base.clone();
+        done(clone.update(actor(21)));
+        base.replace(clone);
+        expect(base.facts(21), "the replaced clone readmits the actor");
+        const auto replaced = base.encode();
+        ga::QualifiedFreestore read_back;
+        done(read_back.restore(replaced, 1000, players));
+        expect(read_back.facts(21) && read_back.encode() == replaced, "a clone readmission replaced into a phase round-trips");
+        done(phase_base->rollback());
+        expect(!base.facts(21), "rolling back the replaced readmission restores the lost identity");
+        ga::QualifiedFreestore after; done(after.restore(base.encode(), 1000, players));
+        expect(!after.facts(21), "the rolled-back state restores with 21 lost");
+    }
+    ga::QualifiedFreestore phased;
+    done(phased.update(actor(20))); done(phased.update(actor(21)));
+    done(phased.initialize(1, std::array<eawr::sim::EntityId, 2>{20, 21}));
+    phased.lost(21);
+    const auto lost_bytes = phased.encode();
+    auto phase = take(phased.begin_phase());
+    done(phased.update(actor(21)));
+    expect(phased.facts(21), "the phase readmits the actor");
+    done(phase->rollback());
+    expect(phased.encode() == lost_bytes && !phased.facts(21), "rolling back a readmission restores the lost identity");
+}
 void landing_gates_and_preference() {
     auto unit = actor(); unit.object.transport = unit.unit_ai = true;
     unit.parent = 10; unit.parent_is_planet = unit.object.directly_parented_to_planet = false;
@@ -1384,7 +1440,7 @@ int case_galactic_ai_freestore_tests(int argc, char** argv) {
         return 1;
     }
     try { if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { gates(); landing_gates_and_preference(); overlay_contracts(); std::vector<std::uint8_t> return_baseline; std::string baseline, movement_baseline, direct_baseline, landing_baseline, callbacks_baseline;
+        else { gates(); lost_identity_readmitted(); landing_gates_and_preference(); overlay_contracts(); std::vector<std::uint8_t> return_baseline; std::string baseline, movement_baseline, direct_baseline, landing_baseline, callbacks_baseline;
             for (const auto workers : {1U, 2U, 4U, 8U}) { eawr::platform::ThreadWorkerAdapter executor(workers); phase_rollback(executor); player_publications(executor); retained(executor, return_baseline); automatic_landing(executor, landing_baseline); movement(executor, movement_baseline); direct_movement(executor, direct_baseline); fresh_conversion(executor); continuation(executor, baseline); lua(executor); selector(executor); const auto callbacks = object_callbacks(executor); if (callbacks_baseline.empty()) callbacks_baseline = callbacks; else expect(callbacks_baseline == callbacks, "object callback answers are equal on 1/2/4/8 workers"); }
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

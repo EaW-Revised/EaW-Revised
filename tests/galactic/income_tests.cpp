@@ -176,6 +176,42 @@ void math_rules() {
 }
 // WGEP-05/10/11, WGCH-143: live orbital sources can read a ruined planet;
 // the ruins action's separate termination of existing sources is unchanged.
+// #6680 GIB-01/02: the published breakdown rows name every mechanism and sum to the planet's actual income.
+using IncomeLine = gc::PlanetIncomeForecast::Line;
+Fixed breakdown_sum(const std::vector<IncomeLine>& rows) {
+    Fixed sum;
+    for (const auto& row : rows) sum = take(eawr::sim::math::add(sum, row.income));
+    return sum;
+}
+bool has_row(const std::vector<IncomeLine>& rows, IncomeLine::Kind kind) {
+    return std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.kind == kind; });
+}
+void income_breakdown_rows() {
+    using Kind = IncomeLine::Kind;
+    // Every contribution mechanism at once: base 40 x black market 1.5, bonus 25, alignment 40 x 0.5 x 0.5,
+    // political 40 x (1.25 - 1), trade 40 x 0.5.
+    const auto row = take(gc::planet_income_contribution(f(40), d("1.5"), f(25), d("0.5"), {}, d("0.5"), {}, d("1.25"), d("0.5")));
+    expect(row.total == f(125), "the synthetic contribution totals 125");
+    const std::vector<IncomeLine> sources{{Kind::source, 7, f(15)}, {Kind::gambling, 8, f(5)}};
+    const auto rows = gc::income_breakdown_rows(row, f(40), sources);
+    expect(rows && *rows == std::vector<IncomeLine>{{Kind::base, 0, f(40)}, {Kind::black_market, 0, f(20)},
+            {Kind::source, 7, f(15)}, {Kind::gambling, 8, f(5)}, {Kind::alignment, 0, f(10)}, {Kind::political, 0, f(10)},
+            {Kind::trade, 0, f(20)}, {Kind::other, 0, f(5)}},
+        "each mechanism is its own row; the bonus the sources leave unexplained is an Other row");
+    expect(rows && breakdown_sum(*rows) == row.total, "the rows sum to the planet's income");
+    const std::vector<IncomeLine> exact{{Kind::source, 7, f(15)}, {Kind::source, 7, f(10)}};
+    const auto explained = gc::income_breakdown_rows(row, f(40), exact);
+    expect(explained && !has_row(*explained, Kind::other) && breakdown_sum(*explained) == row.total,
+        "fully explained income has no Other row");
+    auto penalty = take(gc::planet_income_contribution(f(40), d("1"), {}, {}, d("0.5"), {}, d("0.5"), {}, {}));
+    const auto negative = gc::income_breakdown_rows(penalty, f(40), {});
+    expect(negative && !has_row(*negative, Kind::black_market) && (*negative)[1] == IncomeLine{Kind::alignment, 0, f(-10)}
+            && breakdown_sum(*negative) == penalty.total, "an alignment penalty is a negative row; no black market row at 1x");
+    penalty.blocked = true; penalty.total = {};
+    expect(gc::income_breakdown_rows(penalty, f(40), sources) == std::optional(std::vector<IncomeLine>{{Kind::blocked, 0, {}}}),
+        "a blocked planet is one zero Blocked row");
+}
+
 void ruined_income_readers() {
     for (const auto base : {7, 0}) for (const bool live_ruin : {false, true}) {
         std::vector<std::string> reference;
@@ -248,6 +284,31 @@ void ruined_income_readers() {
                     const auto& forecast = game.snapshot()->economy_forecast()->planets[0];
                     const auto total = take(eawr::sim::math::add(take(eawr::sim::math::add(f(base), mining)), expected));
                     expect(forecast.actual == total, "ruined forecast retains base, mining and gambling contributions");
+                    // #6680 GIB-01/02: the same publication names the base, the mining source and the gambling sample.
+                    expect(forecast.breakdown && forecast.actual && breakdown_sum(*forecast.breakdown) == *forecast.actual,
+                        "the breakdown rows sum to the ruined planet's income");
+                    if (forecast.breakdown) {
+                        const auto& rows = *forecast.breakdown;
+                        expect(rows[0] == IncomeLine{IncomeLine::Kind::base, 0, f(base)}, "the first row is the ruined base");
+                        expect(has_row(rows, IncomeLine::Kind::source), "the mining source has its own row");
+                        // A zero gambling sample adds nothing and is not a row (the bonus sums only nonzero samples).
+                        expect(has_row(rows, IncomeLine::Kind::gambling) == (expected.raw() != 0),
+                            "a nonzero gambling sample has its own row");
+                        expect(!has_row(rows, IncomeLine::Kind::other), "no unexplained remainder");
+                    }
+                    const auto published = game.snapshot();
+                    const auto& economy = *published->economy_forecast();
+                    const auto owners = published->planets();
+                    Fixed owned;
+                    for (const auto& planet_row : economy.planets) {
+                        const auto owner = std::find_if(owners.begin(), owners.end(),
+                            [&](const auto& value) { return value.id == planet_row.planet; });
+                        if (owner == owners.end() || owner->owner != economy.player) continue;
+                        expect(bool(planet_row.breakdown), "every owned planet publishes its rows");
+                        if (planet_row.breakdown) owned = take(eawr::sim::math::add(owned, breakdown_sum(*planet_row.breakdown)));
+                    }
+                    expect(owned == take(eawr::sim::math::subtract(economy.gross_total, economy.corruption.value_or(Fixed{}))),
+                        "the owned planets' rows add up to the faction's next income before corruption");
                 }
             }
             expect(sampled, "live gambling source samples on a ruined planet");
@@ -1314,7 +1375,7 @@ void malformed_service_restore() {
 }
 } // namespace
 int case_galactic_income_tests() {
-    try { mod_space_mining(); malformed_service_restore(); math_rules(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
+    try { income_breakdown_rows(); mod_space_mining(); malformed_service_restore(); math_rules(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
         gathered_reduction_categories(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;

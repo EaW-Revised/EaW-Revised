@@ -1186,6 +1186,11 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             }
         });
     }
+    // SSU-09: which loaded units are lookup-only binds as a trailing record; tables without any keep their bytes.
+    if (!tables.script_named.empty()) {
+        out.text("script-named-types-v1");
+        out.each(tables.script_named, [&](const std::string& id) { out.text(id); });
+    }
     // BF-2: a land table binds its domain as a trailing record; space tables keep their bytes.
     if (tables.domain != sim::tactical::BattleDomain::space) {
         out.text("land-domain-variants-v1");

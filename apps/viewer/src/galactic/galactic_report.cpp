@@ -152,6 +152,7 @@ void GalacticMode::State::write_report_session(std::ostringstream& output) const
     }
     output << "]}";
     output << ",\n  \"perf_overlay\": " << perf_report_json();
+    output << ",\n  \"diag_hub\": " << DiagHubHost::instance().report_json();
 }
 
 void GalacticMode::State::write_report_ai(std::ostringstream& output) const {

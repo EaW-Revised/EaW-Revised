@@ -239,6 +239,8 @@ void GodotRenderer::Impl::copy_instance_pose(const sim::EntityId source, const s
         }
     }
     set_unit_opacity(target, 1.0F);
+    // The copied pose or a cleared colour can change the batching key without passing a marking setter.
+    batch_mark(target);
 }
 
 void GodotRenderer::Impl::forget_instance_pose(const sim::EntityId entity_id) {
@@ -1109,7 +1111,6 @@ void GodotRenderer::Impl::update_diagnostic_instances(RenderingServer& rendering
             }
             if (asset.pass != RenderPass::opaque) ++tally.t1_excluded_pass;
             else if (!asset.billboard_modes.empty()) ++tally.t1_excluded_billboard;
-            else if (instance.reserved_proxy) ++tally.t1_excluded_proxy;
             else if (!rest) ++tally.t1_excluded_pose;
             else {
                 // Exact state bytes, as the unit ledger below; transform is the only per-member datum.
@@ -1376,6 +1377,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
         presence.retain(instance->second.placement);
         if (instance->second.reserved_proxy && !instance->second.visible) {
             apply_visibility(*rendering, instance->second, true);
+            batch_mark(source.entity_id);
         }
         const bool rebound = transition != detail::InstanceTransition::retain;
         if (!rebound) {
@@ -1417,6 +1419,8 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
         if (current->second.reserved_proxy) {
             if (current->second.visible) {
                 apply_visibility(*rendering, current->second, false);
+                // A batched proxy draws through its group slot: leave the group in this submit's batch update.
+                batch_mark(current->first);
             }
             return std::next(current);
         }

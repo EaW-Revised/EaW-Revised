@@ -72,6 +72,10 @@ void planet_bonus_metadata(const data::galactic::GalacticData& tables) {
     assert(planet->planet_weather_icon == "mod_weather.tga" && planet->planet_weather_name == "MOD_WEATHER");
     assert(planet->corruption_success_speech_event[0] == "MOD_SPEECH_ONE" && planet->corruption_success_speech_event[1].empty()
         && planet->corruption_success_hologram_name[1] == "Mod_Loop" && planet->corruption_success_hologram_name[0].empty());
+    // WGM-81, SND-69: the failure and mission-commencing slots parse per slot, beside the success ones.
+    assert(planet->corruption_failure_speech_event[0] == "MOD_FAIL_ONE" && planet->corruption_failure_speech_event[1].empty()
+        && planet->corruption_failure_hologram_name[2] == "Mod_Fail_Loop" && planet->corruption_failure_hologram_name[0].empty()
+        && planet->corruption_commencing_speech_event[1] == "MOD_COMMENCE_TWO" && planet->corruption_commencing_speech_event[0].empty());
     // Hover text: name, then info on its own line; either alone stands without a separator.
     assert(weather_tooltip({"i.tga", "Storm", "Wind"}) == std::string("Storm") + '\n' + "Wind");
     assert(weather_tooltip({"i.tga", "Storm", ""}) == "Storm" && weather_tooltip({"i.tga", "", "Wind"}) == "Wind");
@@ -185,7 +189,7 @@ void campaign_art_is_data_driven() {
       <Planet Name="Backdrop"><Behavior>IDLE</Behavior><Galactic_Position>0,0,0</Galactic_Position><Galactic_Model_Name>galaxy.alo</Galactic_Model_Name>
       <Scale_Factor>1</Scale_Factor><In_Background>Yes</In_Background><Loop_Idle_Anim_00>Yes</Loop_Idle_Anim_00></Planet>
       <Planet Name="Alpha"><Behavior>PLANET</Behavior><Galactic_Position>12,34,10</Galactic_Position><Galactic_Model_Name>Alpha</Galactic_Model_Name>
-      <Scale_Factor>2.5</Scale_Factor><Show_Name>Yes</Show_Name><Name_Adjust>1,2,3</Name_Adjust>
+      <Scale_Factor>2.5</Scale_Factor><Show_Name>Yes</Show_Name><Name_Adjust>1,2,3</Name_Adjust><Idle_Anim_00_Rate_Mod>2.5</Idle_Anim_00_Rate_Mod>
       <Special_Structures_Land>8</Special_Structures_Land><Max_Space_Base>4</Max_Space_Base>
       <Mouse_Collide_Override_Sphere_Radius>17</Mouse_Collide_Override_Sphere_Radius><Text_ID>ALPHA</Text_ID>
       <Planet_Ability_Name>BASE_NAME</Planet_Ability_Name><Planet_Ability_Description>BASE_DESCRIPTION</Planet_Ability_Description>
@@ -199,6 +203,9 @@ void campaign_art_is_data_driven() {
       <Encyclopedia_Weather_Name>MOD_WEATHER</Encyclopedia_Weather_Name>
       <Corruption_1_Success_Speech_Event>MOD_SPEECH_ONE</Corruption_1_Success_Speech_Event>
       <Corruption_2_Success_Bink_Hologram_Name>Mod_Loop</Corruption_2_Success_Bink_Hologram_Name>
+      <Corruption_1_Failure_Speech_Event>MOD_FAIL_ONE</Corruption_1_Failure_Speech_Event>
+      <Corruption_3_Failure_Bink_Hologram_Name>Mod_Fail_Loop</Corruption_3_Failure_Bink_Hologram_Name>
+      <Corruption_2_Mission_Commencing_Speech_Event>MOD_COMMENCE_TWO</Corruption_2_Mission_Commencing_Speech_Event>
       <Describe_History>MOD_HISTORY</Describe_History></Planet>
       <SpaceUnit Name="Crusader_Gunship"><Icon_Name>i_gunship.tga</Icon_Name><Text_ID>TEXT_UNIT_GUNSHIP</Text_ID>
       <Encyclopedia_Text>TEXT_ENC_GUNSHIP_1, TEXT_ENC_MISSING TEXT_ENC_GUNSHIP_2</Encyclopedia_Text>
@@ -337,12 +344,28 @@ void campaign_art_is_data_driven() {
         && scene.snapshot.planets[2].ability.icon == "mod_bonus.tga");
     assert(scene.art.at(1).layer == SceneLayer::background);
     assert(scene.art.at(1).loop_idle);
+    // Idle_Anim_00_Rate_Mod reaches the planet's idle clock: the authored 2.5 as the exact fraction 5/2, the variant inherits it,
+    // and a planet that does not author it keeps rate 1.
+    assert(scene.art.at(2).idle_rate == (presentation::animation::RateMod{5, 2}));
+    assert(scene.art.at(3).idle_rate == (presentation::animation::RateMod{5, 2}));
+    assert(scene.art.at(1).idle_rate == (presentation::animation::RateMod{1, 1}));
+    assert(idle_rate_clock(2.0, scene.art.at(2).idle_rate) == 5.0);
+    assert(idle_rate_clock(2.0, scene.art.at(1).idle_rate) == 2.0);
+    assert(idle_rate_clock(2.0, presentation::animation::RateMod{0, 1}) == 0.0); // rate 0 freezes the clip at its first frame
     assert(scene.art.at(2).show_name && scene.art.at(2).label == "ALPHA");
     assert(scene.art.at(2).pick_radius == 17.0F);
     // WGCH-09/128: the planet's authored success speech/hologram reach the scene art per slot (0-based).
     assert(corruption_success_speech_event(scene.art.at(3), 0) == "MOD_SPEECH_ONE" && corruption_success_speech_event(scene.art.at(3), 1).empty()
         && corruption_success_speech_event(scene.art.at(3), 3).empty() && corruption_success_speech_event(scene.art.at(2), 0).empty());
     assert(scene.art.at(3).corruption_success_hologram[1] == "Mod_Loop" && scene.art.at(3).corruption_success_hologram[0].empty());
+    // The notice kind picks the speech: success, failure or commencing, each for its own slot; nothing for another kind or slot.
+    using Notice = eawr::sim::galactic::GalacticFeedbackNotice;
+    assert(corruption_voice_event(scene.art.at(3), Notice::Kind::corruption_success_voiced, 0) == "MOD_SPEECH_ONE"
+        && corruption_voice_event(scene.art.at(3), Notice::Kind::corruption_failure_voiced, 0) == "MOD_FAIL_ONE"
+        && corruption_voice_event(scene.art.at(3), Notice::Kind::corruption_commencing_voiced, 1) == "MOD_COMMENCE_TWO"
+        && corruption_voice_event(scene.art.at(3), Notice::Kind::corruption_commencing_voiced, 0).empty()
+        && corruption_voice_event(scene.art.at(3), Notice::Kind::corruption_failure_voiced, 3).empty()
+        && corruption_voice_event(scene.art.at(3), Notice::Kind::planet_corrupted, 0).empty());
     assert((scene.art.at(2).name_adjust == Vec3{1,2,3}));
     assert(scene.snapshot.planets[1].position[0] == sim::math::Fixed::from_decimal("12").value());
     assert(scene.snapshot.planets[1].scale == sim::math::Fixed::from_decimal("2.5").value());

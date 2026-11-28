@@ -120,6 +120,7 @@ core::Result<void> TacticalSession::Impl::service_jamming(std::vector<LiveUnit>&
                 previous = previous || state.jammer_registered;
                 const bool enabled = !source.abilities->special.service_cancelled && !state.cancelled
                     && named_ability_enabled(locks, source.state.owner, source.state.type_id, handler);
+                // Not the radar rule: a native scene's own multiplayer flag stays the mode here on purpose (radar_mode_multiplayer is radar-only).
                 const bool automatic = automatic_ability_style(handler.style, setup.domain,
                     setup.native_scene ? setup.native_scene->multiplayer : !setup.campaign);
                 const bool manual = ordinary && profile->abilities[*ordinary].gui_activated_ability_name == handler.name
@@ -252,6 +253,7 @@ core::Result<void> TacticalSession::Impl::service_healing(std::vector<LiveUnit>&
                 const auto& handler = handlers[slot];
                 auto& state = source.abilities->special.slots[slot];
                 if (handler.kind != SpecialAbilityKind::force_healing
+                    // Not the radar rule: a native scene's own multiplayer flag stays the mode here on purpose (radar_mode_multiplayer is radar-only).
                     || !automatic_ability_style(handler.style, setup.domain,
                         setup.native_scene ? setup.native_scene->multiplayer : !setup.campaign)
                     || !state.enabled || state.cancelled || tick < state.next_service_frame) continue;
@@ -343,6 +345,7 @@ core::Result<void> TacticalSession::Impl::select_passive_damage(const UnitStage&
                 const auto& handler = profile->special[slot];
                 const auto& state = source.abilities->special.slots[slot];
                 if (handler.kind != SpecialAbilityKind::force_healing
+                    // Not the radar rule: a native scene's own multiplayer flag stays the mode here on purpose (radar_mode_multiplayer is radar-only).
                     || !automatic_ability_style(handler.style, setup.domain,
                         setup.native_scene ? setup.native_scene->multiplayer : !setup.campaign)
                     || !state.enabled || state.cancelled || tick < state.next_service_frame
@@ -1198,6 +1201,7 @@ bool TacticalSession::Impl::ion_handler_admits(const LiveUnit& source, const Liv
     const bool mode = found->style == SpecialActivationStyle::user_input
         || found->style == SpecialActivationStyle::special_attack
         || (found->style == SpecialActivationStyle::ground_activated && setup.domain == BattleDomain::land)
+        // Not the radar rule: a native scene's own multiplayer flag stays the mode here on purpose (radar_mode_multiplayer is radar-only).
         || automatic_ability_style(found->style, setup.domain,
             setup.native_scene ? setup.native_scene->multiplayer : !setup.campaign);
     // An exact attack-trigger style needs no autofire flag; user-input joins only while armed.
@@ -1764,8 +1768,11 @@ std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(const LiveUni
     }
 
 bool TacticalSession::Impl::radar_mode_multiplayer() const {
-    // FC-75: not a campaign battle (skirmish, single-player included, is the multiplayer case) or a multiplayer campaign.
-    return setup.native_scene ? setup.native_scene->multiplayer : !setup.campaign;
+    // FC-75/WRAD-06: the radar-source rule exists only in skirmish (owner ruling, #7856 comment 11-18). Only the campaign
+    // space entry and the replay parser set a native scene, so any battle with one, or with a campaign binding, is a
+    // campaign battle (single-player or multiplayer rules flavour): enemies on the minimap under the ordinary visibility
+    // gates, no station needed. A skirmish against an AI has neither and is the multiplayer case here.
+    return !setup.native_scene && !setup.campaign;
 }
 
 void TacticalSession::Impl::record_radar_applied(NamedAbilityLocks& locks, const PlayerId owner, const TypeId type) const {
@@ -1795,8 +1802,9 @@ core::Result<std::vector<SnapshotPlayer>> TacticalSession::Impl::publish_named_a
     auto players = snapshot_players;
     const bool multiplayer = radar_mode_multiplayer();
     // WRAD-02/WRAD-06: a player with a radar permission list is admitted by that list. A player without one keeps the
-    // default: enemies stay admitted in a campaign battle (no list can exist there), and stay excluded in every other
-    // battle until the list exists (the list's creation at battle start is not decompiled, so the least visible choice).
+    // default: enemies stay admitted in every campaign battle (single-player or multiplayer: the radar-source rule is
+    // skirmish-only, #7856 ruling), and stay excluded in a skirmish until the list exists (the list's creation at battle
+    // start is not decompiled, so the least visible choice there).
     for (auto& player : players) player.radar_enabled = !multiplayer;
     // WRAD-06: a retained named lock records that an admitted radar handler once applied for its owner (and, when it
     // affects allies, the owner's allies). The entry outlives its source, so a station's loss leaves an empty list.

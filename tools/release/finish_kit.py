@@ -393,8 +393,12 @@ def main():
             fail("manifest: " + problem)
     if meta.get("plan_sha256") != manifest["plan_sha256"] or meta.get("kit_sha") != kit_sha:
         fail("manifest: cut.json names another plan or kit commit")
-    changes_bytes = Path(meta["changes"]).read_bytes()
-    if kit_manifest.sha256_bytes(changes_bytes) != plan["inputs"]["changes_sha256"]:
+    changes_bytes = b""
+    try:
+        changes_bytes = kit_manifest.read_owner_changes(a.work, meta.get("changes"))
+    except (OSError, ValueError) as error:
+        fail(f"changes: {error}")
+    if release and kit_manifest.sha256_bytes(changes_bytes) != plan["inputs"]["changes_sha256"]:
         fail("changes: the changes file differs from the one the cut recorded")
     if problems:
         (a.work / "finish-report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -585,6 +589,8 @@ def main():
             "launcher": "equals the pinned artifact",
             "identityless_binaries": describe_identityless(top),
             "finish_tool": finish_tool,
+            "owner_text": {"changes_sha256": kit_manifest.sha256_bytes(changes_bytes),
+                           "readme_sha256": sha256_file(top / "README.md")},
             "delivered": {"name": top.name + ".zip", "size": pre.stat().st_size, "sha256": digest,
                           "sums_sha256": sha256_file(top / pr.PLAYER_SUMS)}})
         for problem in kit_manifest.verify(manifest, zip_path=pre, folder=top, repo=repo, require_finish=True):

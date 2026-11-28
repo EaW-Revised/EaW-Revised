@@ -205,6 +205,7 @@ void GalacticSession::Impl::execute_hack(const GameCommand& command, const Censu
     }
     // The hacker is removed with no explicit respawn schedule (WGCH-110).
     if (auto removed = ability_consumption_handler(defeat); !removed) { failed = true; return; }
+    voice_ability_result(GalacticFeedbackNotice::Kind::hack_success, actor.owner, prepared.planet, events.size()); // WGP-204
     // WGCH-111: a 5 s corruption removal is requested when corrupted and is immediately aborted by ruins.
     const auto* economic = find(economy_corruption->planets, prepared.planet, [](const auto& r) { return r.planet; });
     if (economic && economic->corruption != corruption_fixture::Type::none) {

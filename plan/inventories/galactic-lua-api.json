@@ -4,9 +4,9 @@
     "roots": 190,
     "scripts": 204,
     "statuses": {
-      "bound": 12,
+      "bound": 14,
       "forbidden": 1,
-      "missing": 216,
+      "missing": 214,
       "partial": 24,
       "script": 142,
       "unresolved": 18
@@ -5860,6 +5860,28 @@
       "registered_engine_name": true,
       "status": "bound",
       "symbol": "Create_Thread",
+      "target": "src/script/authoritative/bindings.cpp"
+    },
+    {
+      "call_count": 5,
+      "call_kind": "dotted",
+      "locations": [
+        {
+          "call_count": 5,
+          "lines": [
+            205,
+            240,
+            251,
+            433,
+            454
+          ],
+          "path": "data/scripts/story/story_campaign_underworld.lua"
+        }
+      ],
+      "receiver_expressions": [],
+      "registered_engine_name": true,
+      "status": "bound",
+      "symbol": "Create_Thread.Is_Thread_Active",
       "target": "src/script/authoritative/bindings.cpp"
     },
     {
@@ -23486,30 +23508,6 @@
       "target": "galactic host adapters (legacy #1991)"
     },
     {
-      "call_count": 5,
-      "call_kind": "member",
-      "locations": [
-        {
-          "call_count": 5,
-          "lines": [
-            205,
-            240,
-            251,
-            433,
-            454
-          ],
-          "path": "data/scripts/story/story_campaign_underworld.lua"
-        }
-      ],
-      "receiver_expressions": [
-        "Create_Thread.Is_Thread_Active"
-      ],
-      "registered_engine_name": true,
-      "status": "missing",
-      "symbol": "Is_Thread_Active",
-      "target": "galactic host adapters (legacy #1991)"
-    },
-    {
       "call_count": 1,
       "call_kind": "global",
       "locations": [
@@ -23705,282 +23703,6 @@
       "status": "script",
       "symbol": "JoeMessage",
       "target": "stock dependency closure"
-    },
-    {
-      "call_count": 41,
-      "call_kind": "member",
-      "locations": [
-        {
-          "call_count": 2,
-          "lines": [
-            1157,
-            1241
-          ],
-          "path": "data/scripts/story/story_empire_acti_m02_land.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            128
-          ],
-          "path": "data/scripts/story/story_exec_demo_endor_land_tactical.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            230
-          ],
-          "path": "data/scripts/story/story_exec_demo_naboo_land_tactical.lua"
-        },
-        {
-          "call_count": 2,
-          "lines": [
-            703,
-            709
-          ],
-          "path": "data/scripts/story/story_focus_demo_felucia_land_tactical.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            1649
-          ],
-          "path": "data/scripts/story/story_rebel_acti_m01_space.lua"
-        },
-        {
-          "call_count": 2,
-          "lines": [
-            1293,
-            1299
-          ],
-          "path": "data/scripts/story/story_underworld_acti_m01_land.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            665
-          ],
-          "path": "data/scripts/story/story_underworld_acti_m02_space.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            629
-          ],
-          "path": "data/scripts/story/story_underworld_acti_m03_land.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            526
-          ],
-          "path": "data/scripts/story/story_underworld_acti_m04_land.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            545
-          ],
-          "path": "data/scripts/story/story_underworld_actii_m06_land.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            1367
-          ],
-          "path": "data/scripts/story/story_underworld_actii_m07_land.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            270
-          ],
-          "path": "data/scripts/story/story_underworld_actii_m09_space.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            1121
-          ],
-          "path": "data/scripts/story/story_underworld_actiii_m11_land.lua"
-        },
-        {
-          "call_count": 2,
-          "lines": [
-            726,
-            736
-          ],
-          "path": "data/scripts/story/story_underworld_actiii_m12_space.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            266
-          ],
-          "path": "data/scripts/story/story_underworld_aetenii_piracy.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            271
-          ],
-          "path": "data/scripts/story/story_underworld_alzociii_intimidation.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            240
-          ],
-          "path": "data/scripts/story/story_underworld_anaxes_intimidation.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            544
-          ],
-          "path": "data/scripts/story/story_underworld_bespin_piracy.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            537
-          ],
-          "path": "data/scripts/story/story_underworld_bespin_piracy_story.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            355
-          ],
-          "path": "data/scripts/story/story_underworld_bestine_kidnapping.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            353
-          ],
-          "path": "data/scripts/story/story_underworld_bothawui_intimidation.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            364
-          ],
-          "path": "data/scripts/story/story_underworld_carida_kidnapping.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            181
-          ],
-          "path": "data/scripts/story/story_underworld_corellia_piracy.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            137
-          ],
-          "path": "data/scripts/story/story_underworld_corulag_piracy.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            158
-          ],
-          "path": "data/scripts/story/story_underworld_fondor_piracy.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            175
-          ],
-          "path": "data/scripts/story/story_underworld_honoghr_intimidation.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            211
-          ],
-          "path": "data/scripts/story/story_underworld_honoghr_intimidation_story.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            288
-          ],
-          "path": "data/scripts/story/story_underworld_kessel_piracy.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            214
-          ],
-          "path": "data/scripts/story/story_underworld_kuat_kidnapping.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            148
-          ],
-          "path": "data/scripts/story/story_underworld_mandalore_piracy.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            443
-          ],
-          "path": "data/scripts/story/story_underworld_mandalore_piracy_prologue.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            180
-          ],
-          "path": "data/scripts/story/story_underworld_mandalore_piracy_story.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            214
-          ],
-          "path": "data/scripts/story/story_underworld_muunilinst_kidnapping.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            217
-          ],
-          "path": "data/scripts/story/story_underworld_nalhutta_kidnapping.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            269
-          ],
-          "path": "data/scripts/story/story_underworld_saleucami_intimidation.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            265
-          ],
-          "path": "data/scripts/story/story_underworld_thyferra_kidnapping.lua"
-        },
-        {
-          "call_count": 1,
-          "lines": [
-            369
-          ],
-          "path": "data/scripts/story/story_underworld_utapau_kidnapping.lua"
-        }
-      ],
-      "receiver_expressions": [
-        "Thread.Kill"
-      ],
-      "registered_engine_name": true,
-      "status": "missing",
-      "symbol": "Kill",
-      "target": "galactic host adapters (legacy #1991)"
     },
     {
       "call_count": 13,
@@ -48733,6 +48455,280 @@
       "status": "script",
       "symbol": "Tf_Has_Attack_Target",
       "target": "stock dependency closure"
+    },
+    {
+      "call_count": 41,
+      "call_kind": "dotted",
+      "locations": [
+        {
+          "call_count": 2,
+          "lines": [
+            1157,
+            1241
+          ],
+          "path": "data/scripts/story/story_empire_acti_m02_land.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            128
+          ],
+          "path": "data/scripts/story/story_exec_demo_endor_land_tactical.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            230
+          ],
+          "path": "data/scripts/story/story_exec_demo_naboo_land_tactical.lua"
+        },
+        {
+          "call_count": 2,
+          "lines": [
+            703,
+            709
+          ],
+          "path": "data/scripts/story/story_focus_demo_felucia_land_tactical.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            1649
+          ],
+          "path": "data/scripts/story/story_rebel_acti_m01_space.lua"
+        },
+        {
+          "call_count": 2,
+          "lines": [
+            1293,
+            1299
+          ],
+          "path": "data/scripts/story/story_underworld_acti_m01_land.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            665
+          ],
+          "path": "data/scripts/story/story_underworld_acti_m02_space.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            629
+          ],
+          "path": "data/scripts/story/story_underworld_acti_m03_land.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            526
+          ],
+          "path": "data/scripts/story/story_underworld_acti_m04_land.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            545
+          ],
+          "path": "data/scripts/story/story_underworld_actii_m06_land.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            1367
+          ],
+          "path": "data/scripts/story/story_underworld_actii_m07_land.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            270
+          ],
+          "path": "data/scripts/story/story_underworld_actii_m09_space.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            1121
+          ],
+          "path": "data/scripts/story/story_underworld_actiii_m11_land.lua"
+        },
+        {
+          "call_count": 2,
+          "lines": [
+            726,
+            736
+          ],
+          "path": "data/scripts/story/story_underworld_actiii_m12_space.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            266
+          ],
+          "path": "data/scripts/story/story_underworld_aetenii_piracy.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            271
+          ],
+          "path": "data/scripts/story/story_underworld_alzociii_intimidation.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            240
+          ],
+          "path": "data/scripts/story/story_underworld_anaxes_intimidation.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            544
+          ],
+          "path": "data/scripts/story/story_underworld_bespin_piracy.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            537
+          ],
+          "path": "data/scripts/story/story_underworld_bespin_piracy_story.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            355
+          ],
+          "path": "data/scripts/story/story_underworld_bestine_kidnapping.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            353
+          ],
+          "path": "data/scripts/story/story_underworld_bothawui_intimidation.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            364
+          ],
+          "path": "data/scripts/story/story_underworld_carida_kidnapping.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            181
+          ],
+          "path": "data/scripts/story/story_underworld_corellia_piracy.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            137
+          ],
+          "path": "data/scripts/story/story_underworld_corulag_piracy.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            158
+          ],
+          "path": "data/scripts/story/story_underworld_fondor_piracy.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            175
+          ],
+          "path": "data/scripts/story/story_underworld_honoghr_intimidation.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            211
+          ],
+          "path": "data/scripts/story/story_underworld_honoghr_intimidation_story.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            288
+          ],
+          "path": "data/scripts/story/story_underworld_kessel_piracy.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            214
+          ],
+          "path": "data/scripts/story/story_underworld_kuat_kidnapping.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            148
+          ],
+          "path": "data/scripts/story/story_underworld_mandalore_piracy.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            443
+          ],
+          "path": "data/scripts/story/story_underworld_mandalore_piracy_prologue.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            180
+          ],
+          "path": "data/scripts/story/story_underworld_mandalore_piracy_story.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            214
+          ],
+          "path": "data/scripts/story/story_underworld_muunilinst_kidnapping.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            217
+          ],
+          "path": "data/scripts/story/story_underworld_nalhutta_kidnapping.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            269
+          ],
+          "path": "data/scripts/story/story_underworld_saleucami_intimidation.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            265
+          ],
+          "path": "data/scripts/story/story_underworld_thyferra_kidnapping.lua"
+        },
+        {
+          "call_count": 1,
+          "lines": [
+            369
+          ],
+          "path": "data/scripts/story/story_underworld_utapau_kidnapping.lua"
+        }
+      ],
+      "receiver_expressions": [],
+      "registered_engine_name": true,
+      "status": "bound",
+      "symbol": "Thread.Kill",
+      "target": "src/script/authoritative/bindings.cpp"
     },
     {
       "call_count": 3,

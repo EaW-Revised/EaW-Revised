@@ -306,12 +306,13 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     }
 
     // The command bar atlas holds the squadron icon frames and the unit icons.
-    if (auto atlas = assets::load_mega_texture_atlas(filesystem, "Data/Art/Textures/MT_CommandBar.mtd")) {
-        std::string failure;
-        const Ref<Image> page = texture_image(atlas.value().page, failure);
+    // The page is the engine image the command bar screen shares (#8579): not decoded or kept a second time here.
+    if (auto atlas = UiTextures::load_atlas(filesystem, "Data/Art/Textures/MT_CommandBar.mtd")) {
+        const Ref<Image> page = atlas.value().textures->page();
+        const std::string& failure = atlas.value().textures->page_failure();
         if (page.is_valid()) {
             atlas_ = ImageTexture::create_from_image(page);
-            for (const assets::MegaTextureEntry& entry : atlas.value().directory.entries) {
+            for (const assets::MegaTextureEntry& entry : atlas.value().atlas.directory.entries) {
                 const auto& rect = entry.rectangle;
                 atlas_regions_[lower(entry.name)] = Rect2(static_cast<float>(rect.x), static_cast<float>(rect.y),
                                                           static_cast<float>(rect.width), static_cast<float>(rect.height));

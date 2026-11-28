@@ -16,6 +16,7 @@ struct GalacticSelectionContentType {
     std::uint64_t garrison_categories{};
     bool named_hero{}, special_weapon{}, company{}, team{}, transport{}, craft{}, ground_base{}, starbase{};
     bool hyperspace_capable{}, initially_locked{};
+    bool cinematic_only{}; // WGA-510: Cinematic_Object_Only; never a carrier proposal
     std::vector<std::string> required_planets;
     std::vector<sim::galactic::TypeId> required_orbiting;
     std::vector<std::string> space_escorts; // WGA-443: Space_Escort_Unit_Types, authored order
@@ -37,6 +38,9 @@ struct GalacticSelectionContent {
     std::optional<Real> technology_weight;
     std::optional<bool> population_check;
     std::map<tactical::PlayerId, sim::galactic::TypeId> initial_starbase_types; // WGA-481 sourced first-base lookup
+    // WGA-510: per type, per tech level 0..5, the types whose Starting_Spawned_Units_Tech_N list names it (not for a squadron
+    // member craft), each once, in registered load order. Prepared once with the content.
+    std::map<sim::galactic::TypeId, std::array<std::vector<sim::galactic::TypeId>, 6>> carriers;
     std::vector<std::string> unresolved_names; // CGS-07: names that resolve to no bound type or category, left out
     // CGS-22: the type names (sorted, once each) that stock content names and that cannot be loaded at all (their variant base
     // resolves to nothing): null references, skipped. A name that loads but is not in the galactic type table is not one.
@@ -82,6 +86,10 @@ using GalacticStageSpeedReader = std::function<core::Result<Real>(tactical::Play
 // each space escort once. This describes power, never creates actors.
 [[nodiscard]] core::Result<std::vector<GalacticSelectionGarrison>> galactic_proposal_garrisons(
     const GalacticSelectionContent&, sim::galactic::TypeId, std::uint32_t tech, sim::galactic::PlanetId target);
+// WGA-510: the carrier types of one type at a tech level: the list of the highest tech level at or below min(tech, 5)
+// that is not empty (an empty result when no level has one), without bases, structures and cinematic-only objects.
+[[nodiscard]] std::vector<sim::galactic::TypeId> galactic_carrier_types(
+    const GalacticSelectionContent&, sim::galactic::TypeId, std::uint32_t tech);
 // WGA-481: a null next-base lookup preserves the authored proposal.
 [[nodiscard]] core::Result<sim::galactic::TypeId> galactic_starbase_proposal(
     const GalacticSelectionContent&, const sim::galactic::PlanetProduction*, sim::galactic::TypeId);

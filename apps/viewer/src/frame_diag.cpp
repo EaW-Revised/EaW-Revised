@@ -1,6 +1,8 @@
 #include "frame_diag.hpp"
 #include "perf_context.hpp"
 
+#include "diag_hub_host.hpp"
+
 #include <algorithm>
 #include <fstream>
 #include <iomanip>
@@ -40,8 +42,6 @@ void FrameDiag::parse(const PackedStringArray& arguments) {
     bool on = false;
     calibrate_ = false;
     csv_path_.clear();
-    // A telemetry feed (settings key or --eawr-telemetry) turns the frame side on with it.
-    if (pd::FeedWriter::active()) on = true;
     for (int64_t index = 0; index < arguments.size(); ++index) {
         const String argument = arguments[index];
         if (argument == String("--eawr-frame-diag")) on = true;
@@ -51,7 +51,17 @@ void FrameDiag::parse(const PackedStringArray& arguments) {
             csv_path_ = String(arguments[index + 1]).utf8().get_data();
         }
     }
-    set_enabled(on);
+    // A run recorded from the command line also reports the verdict, hitches and pattern (same lines as the overlay).
+    DiagHubHost::instance().request(DiagOwner::command_line, core::perf_diag::Consumer::report, on);
+    // A telemetry feed (settings key or --eawr-telemetry) turns the frame side on with it, but not the hub.
+    if (pd::FeedWriter::active()) on = true;
+    cli_wanted_ = on;
+    set_enabled(on || hub_wanted_);
+}
+
+void FrameDiag::set_hub_wanted(const bool on) {
+    hub_wanted_ = on;
+    set_enabled(cli_wanted_ || hub_wanted_);
 }
 
 void FrameDiag::set_enabled(const bool on) {
@@ -74,6 +84,7 @@ void FrameDiag::set_enabled(const bool on) {
     }
     have_previous_ = false;
     started_ = false;
+    begun_ = false;
 }
 
 void FrameDiag::render_thread_sample(const std::int64_t tag) {
@@ -98,6 +109,7 @@ void FrameDiag::render_thread_sample(const std::int64_t tag) {
 
 void FrameDiag::begin_frame() {
     if (!enabled_) return;
+    begun_ = true;
     entry_ = Clock::now();
     frame_ = Engine::get_singleton()->get_frames_drawn();
     if (viewport_.is_valid()) {
@@ -141,6 +153,7 @@ void FrameDiag::on_matched(const pd::FrameSample& sample) {
     }
     if (!csv_path_.empty() && history_.size() < history_cap) history_.push_back(sample);
     if (feed_) push_feed_frame(sample);
+    push_hub_frame(sample);
 }
 
 void FrameDiag::push_feed_frame(const pd::FrameSample& sample) {
@@ -167,6 +180,22 @@ void FrameDiag::push_feed_frame(const pd::FrameSample& sample) {
         record.objects = sample.render_objects;
     }
     pd::FeedWriter::push_frame_active(record);
+}
+
+void FrameDiag::push_hub_frame(const pd::FrameSample& sample) {
+    // The diagnostics hub is a second reader of the frame side (the overlay and the report): a bool test while it is off.
+    DiagHubHost& host = DiagHubHost::instance();
+    if (!host.active() || sample.main.frame_ms <= 0.0F) return;
+    pd::HubFrame frame{};
+    frame.frame = sample.main.frame;
+    frame.wall_us = static_cast<std::uint64_t>(sample.main.entry_us);
+    frame.frame_ms = sample.main.frame_ms;
+    frame.main_ms = sample.main.viewer_main_ms;
+    frame.render_cpu_ms = sample.have_cpu ? sample.render_cpu_ms : -1.0F;
+    frame.gpu_ms = latest_gpu_ms_;
+    frame.ui_lock_ms = sample.main.lock_wait_ms;
+    frame.flags = static_cast<std::uint16_t>(sample.main.flags);
+    host.hub().push_frame(frame);
 }
 
 void FrameDiag::note_phase(const std::string_view name, const double ms) {
@@ -221,14 +250,16 @@ void FrameDiag::drain_rings() {
         if (!csv_path_.empty() && raw_.size() < history_cap) raw_.push_back(sample);
         matcher_.add_render(sample, sink);
     }
-    // Markers are consumed by the later feed writer; here the ring is only emptied so it never reports drops.
+    // Frame side markers (pipeline compiles) go to the hub, which keeps them for the hitch rows and the recorder.
     pd::Marker marker{};
-    while (markers_.pop(marker)) {}
+    DiagHubHost& host = DiagHubHost::instance();
+    while (markers_.pop(marker)) host.hub().push_frame_marker(marker);
 }
 
 void FrameDiag::end_frame(const bool stale, const bool running, const core::tick_profile::Recording& ui_recording,
                           const FightCounts* fight) {
-    if (!enabled_) return;
+    if (!enabled_ || !begun_) return;
+    begun_ = false;
     const auto exit_probe = Clock::now();
     pd::MainFrame record{};
     record.frame = frame_;

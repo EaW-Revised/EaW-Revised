@@ -1,10 +1,13 @@
 #include "galactic_ai_internal.hpp"
 
 #include "galactic_ai_lifecycle_state.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/script/foc/ai_diagnostics.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <limits>
 #include <exception>
 #include <optional>
@@ -121,6 +124,9 @@ core::Result<std::shared_ptr<Manager>> Manager::create(LifecycleSetup setup, Cap
     if (setup.schedule.batch_ticks == 0) return Result::failure(lifecycle_error("galactic AI batches need at least one virtual tick"));
     if (setup.schedule.adopt_delay > std::min(setup.schedule.batch_ticks, setup.schedule.apply_delay))
         return Result::failure(lifecycle_error("galactic AI window output is adopted after the next window or its first apply"));
+    if (setup.schedule.late_inline && (setup.schedule.batch_ticks < 2 || setup.schedule.apply_delay == 0
+            || setup.schedule.adopt_delay != setup.schedule.batch_ticks))
+        return Result::failure(lifecycle_error("the late inline test schedule needs a batch, an apply delay and a whole-window adoption delay"));
     impl->schedule = setup.schedule;
     impl->data = std::move(data).value();
     impl->capabilities = std::move(capabilities);
@@ -211,6 +217,7 @@ core::Result<void> Manager::Impl::serve_tick(const Clocks& clocks, const Admissi
     struct Settle {
         Impl& owner; std::vector<gc::PlayerId>& players;
         ~Settle() {
+            const gc_profile::WindowPhaseTimer merge_timer(gc_profile::WindowPhase::merge); // diagnostics only: the ordered merge of one virtual tick
             std::optional<gc::PlayerId> faulted;
             for (const auto player : players) {
                 auto& slice = owner.player_state.at(player);
@@ -240,6 +247,8 @@ core::Result<void> Manager::Impl::serve_player(PlayerLifecycle& player, const Cl
             owner.update_record(player);
         }
     } record_write{*this, player.selected.player};
+    // Diagnostics only (async AI step 1): this faction's time in the call, by service, for the window's per-faction counter.
+    gc_profile::FactionTimer faction_timer(player.selected.player);
     const auto fail = [&](core::Diagnostic error) {
         record_write.failed = true;
         return core::Result<void>::failure(std::move(error));
@@ -265,7 +274,10 @@ core::Result<void> Manager::Impl::serve_player(PlayerLifecycle& player, const Cl
         constexpr std::array<gc_profile::Phase, service_count> service_phase{gc_profile::Phase::svc_perception, gc_profile::Phase::svc_goals,
             gc_profile::Phase::svc_planning, gc_profile::Phase::svc_execution, gc_profile::Phase::svc_learning, gc_profile::Phase::svc_templates};
         gc_profile::Scope service_scope(service_phase[index]);
-        if (auto served = capabilities.services->run(input, scripts); !served) return fail(served.error());
+        faction_timer.service_begin();
+        auto served = capabilities.services->run(input, scripts);
+        faction_timer.service_end(index);
+        if (!served) return fail(served.error());
     }
     return core::Result<void>::success();
 }
@@ -282,7 +294,7 @@ core::Result<authoritative::ServiceOptions> Manager::before_window_service(const
     using Result = core::Result<authoritative::ServiceOptions>;
     if (impl_->phase_abandoned || impl_->service_threw) return Result::failure(lifecycle_error("unsettled lifecycle phase"));
     static_cast<void>(executor);
-    impl_->last_served_tick = tick.completed_tick;
+    impl_->last_served_tick.store(tick.completed_tick, std::memory_order_relaxed);
     // The world is the snapshot's (real clocks); the lifecycle runs on the clocks of the batch's current virtual tick.
     const Admission admission = impl_->state.admission;
     if (auto serviced = service_window({tick.completed_tick, galactic_frame}, std::span<const Admission>(&admission, 1), scripts,
@@ -327,7 +339,7 @@ void Manager::set_admission(Admission admission) noexcept {
 }
 Admission Manager::admission() const noexcept { return impl_->state.admission; }
 bool Manager::oracle_capture_due(const std::uint64_t completed_tick) const noexcept {
-    return impl_->schedule.apply_delay == 0 || impl_->last_served_tick == completed_tick;
+    return impl_->schedule.apply_delay == 0 || impl_->last_served_tick.load(std::memory_order_relaxed) == completed_tick;
 }
 LifecycleState Manager::lifecycle() const { return impl_->state; }
 std::optional<gc::PlayerId> Manager::faulted_provider() const noexcept { return impl_->faulted_provider; }

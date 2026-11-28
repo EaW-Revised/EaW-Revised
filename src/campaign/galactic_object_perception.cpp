@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <map>
 
 namespace eawr::campaign {
@@ -31,12 +32,61 @@ struct WorldResolver final : ai::LookupResolver {
     std::string& why;
     std::uint64_t& visited;
     const std::map<gc::PlanetId, ai::Real>* base_income;
+    const std::map<std::string, gc::TypeId, std::less<>>* type_ids;
     unsigned depth;
     WorldResolver(const ai::EquationSet& set, const gc::GalacticSnapshot& world, gc::PlayerId who, std::optional<gc::PlanetId> at,
         std::uint64_t world_seed, std::string& reason, std::uint64_t& work, const std::map<gc::PlanetId, ai::Real>* incomes,
-        unsigned nesting = 0)
+        const std::map<std::string, gc::TypeId, std::less<>>* types, unsigned nesting = 0)
         : equations(set), snapshot(world), player(who), target(at), seed(world_seed), why(reason), visited(work),
-          base_income(incomes), depth(nesting) {}
+          base_income(incomes), type_ids(types), depth(nesting) {}
+
+    // WGA-288: Variable_Self.HasUnit counts the player's original owned object identities throughout the galaxy; a positive
+    // complete-only parameter excludes production, otherwise matching queued production adds to the count. The requested count
+    // defaults to 1 and truncates to an integer; a nonpositive request is met. A type name nothing carries matches nothing.
+    std::optional<ai::Real> has_unit(const std::vector<ai::Binding>& bindings) {
+        std::vector<gc::TypeId> wanted;
+        std::optional<ai::Real> count, complete;
+        for (const auto& binding : bindings) {
+            if (binding.parameter == "PARAMETER_TYPE") {
+                const auto* text = std::get_if<std::string>(&binding.value);
+                if (!text) { why = "lookup VARIABLE_SELF.HASUNIT takes type names"; return {}; }
+                const auto found = type_ids ? type_ids->find(*text) : std::map<std::string, gc::TypeId, std::less<>>::const_iterator{};
+                wanted.push_back(type_ids && found != type_ids->end() ? found->second : gc::TypeId{});
+            } else if (binding.parameter == "PARAMETER_COUNT" || binding.parameter == "PARAMETER_ONLY_CONSIDER_COMPLETE") {
+                const auto* number = std::get_if<ai::Real>(&binding.value);
+                if (!number) { why = "lookup VARIABLE_SELF.HASUNIT takes numbers for its count and complete-only parameters"; return {}; }
+                (binding.parameter == "PARAMETER_COUNT" ? count : complete) = *number;
+            }
+        }
+        if (wanted.empty()) { why = "lookup VARIABLE_SELF.HASUNIT needs a Parameter_Type"; return {}; }
+        if (!type_ids) { why = "lookup VARIABLE_SELF.HASUNIT has no type names to resolve"; return {}; }
+        const auto requested = count.value_or(ai::real(1));
+        const bool finite = (requested.repr & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
+        if (!finite || requested < ai::real(std::numeric_limits<std::int32_t>::min()) || ai::real(std::numeric_limits<std::int32_t>::max()) < requested) {
+            why = "lookup VARIABLE_SELF.HASUNIT: the requested count is not a 32-bit number";
+            return {};
+        }
+        auto remaining = ai::truncate(requested);
+        const auto matches = [&](gc::TypeId type) { return type && std::find(wanted.begin(), wanted.end(), type) != wanted.end(); };
+        for (const auto& actor : snapshot.actor_records()) {
+            ++visited;
+            if (actor.dead || actor.delete_pending || actor.owner != player || !matches(actor.original_type)) continue;
+            --remaining;
+        }
+        const bool only_complete = complete && ai::real(0) < *complete;
+        if (const auto& production = snapshot.production()) {
+            for (const auto& row : production->planets) {
+                ++visited;
+                if (row.starbase_type && row.starbase_owner == player && matches(row.starbase_type)) --remaining;
+                if (only_complete) continue;
+                for (const auto& queue : row.queues)
+                    for (const auto& entry : queue)
+                        if (entry.builder == player)
+                            for (const auto type : wanted) if (type && type == entry.type) --remaining;
+            }
+        }
+        return ai::real(remaining <= 0 ? 1 : 0);
+    }
 
     [[nodiscard]] bool allied(gc::PlayerId other) const {
         if (other == player) return true;
@@ -69,9 +119,10 @@ struct WorldResolver final : ai::LookupResolver {
             if (!nested) { why = "function " + tokens[0] + " is not an equation"; return {}; }
             ai::AiRandom random;
             random.set_seed(static_cast<std::uint32_t>(seed) + (player + 1U) * 0x83U + 0x12345678U + ai::crc32(nested->name));
-            WorldResolver inner(equations, snapshot, player, target, seed, why, visited, base_income, depth + 1);
+            WorldResolver inner(equations, snapshot, player, target, seed, why, visited, base_income, type_ids, depth + 1);
             return ai::run(*nested, inner, random);
         }
+        if (tokens.size() == 2 && tokens[0] == "VARIABLE_SELF" && tokens[1] == "HASUNIT") return has_unit(bindings);
         const bool targeted = !tokens.empty() && tokens.front() == "VARIABLE_TARGET";
         if (targeted && !target) { why = "lookup " + join(tokens) + " needs a target planet"; return {}; }
         if (targeted && tokens.size() == 3 && (tokens[1] == "FRIENDLYFORCE" || tokens[1] == "ENEMYFORCE") && tokens[2] == "HASSPACEFORCE") {
@@ -143,7 +194,8 @@ core::Result<std::shared_ptr<const GalacticObjectPerception>> GalacticObjectPerc
 
 std::optional<ai::Real> GalacticObjectPerception::evaluate(std::string_view name, gc::PlayerId player,
     std::optional<gc::PlanetId> target, const gc::GalacticSnapshot& snapshot, std::uint64_t seed, std::string& why,
-    std::uint64_t& visited, const std::map<gc::PlanetId, ai::Real>* base_income) const {
+    std::uint64_t& visited, const std::map<gc::PlanetId, ai::Real>* base_income,
+    const std::map<std::string, gc::TypeId, std::less<>>* type_ids) const {
     const auto* equation = equations_.find(name);
     if (!equation) { why = "no perception equation is named " + std::string(name); return {}; }
     if (target) {
@@ -156,7 +208,7 @@ std::optional<ai::Real> GalacticObjectPerception::evaluate(std::string_view name
     ai::AiRandom random;
     random.set_seed(static_cast<std::uint32_t>(seed) + (player + 1U) * 0x83U + 0x12345678U + ai::crc32(equation->name)
         + (target ? static_cast<std::uint32_t>(*target) : 0U));
-    WorldResolver resolver(equations_, snapshot, player, target, seed, why, visited, base_income);
+    WorldResolver resolver(equations_, snapshot, player, target, seed, why, visited, base_income, type_ids);
     auto value = ai::run(*equation, resolver, random);
     if (!value && why.empty()) why = "equation " + equation->name + " did not evaluate";
     return value;

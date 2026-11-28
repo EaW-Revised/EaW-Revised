@@ -7,6 +7,7 @@
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/core/diagnostic.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
@@ -615,6 +616,13 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         for (const auto& [travelling_owner, count] : travelling_by_owner) detail << ' ' << travelling_owner << '=' << count;
         detail << ')';
         report.note("live-run", true, detail.str());
+        // Async AI step 1 counters (diagnostic, on with EAWR_PROFILE_GALACTIC_AI=1 or --gc-tick-trace): window, faction, join, copy and engine lines.
+        for (const auto& line : eawr::gc_profile::AiStats::instance().describe()) report.note("ai-stats", true, line);
+        for (const auto& line : eawr::gc_profile::describe_copies()) report.note("ai-stats", true, line);
+#ifdef EAWR_GCAI_TRIPWIRE
+        for (const auto& site : eawr::script::foc::galactic_ai_trip_sites)
+            if (site.key.load()) report.note("lane-tripwire", false, std::string(site.kind) + " " + site.file + ":" + std::to_string(site.line) + " " + site.function);
+#endif
         if (request.fingerprint) {
             // A fingerprint of the end state of the live run, for A/B equality of two builds of the same campaign (#6933):
             // tick, planet owners, fleets with their members, player credits and tech. Diagnostic only.

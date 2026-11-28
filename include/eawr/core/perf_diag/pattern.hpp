@@ -277,7 +277,7 @@ private:
 // "pattern: every 300 ticks (18/20, tick-locked, phase 0), command-source +14 ms, marker gc.ai.perception 18/20".
 // name_of maps a PhaseId to its name (any callable returning string_view). Runs about once per second on the main thread.
 template <class NameOf>
-[[nodiscard]] std::string format_pattern(const PatternReadout& pattern, NameOf&& name_of) {
+[[nodiscard]] std::string format_pattern(const PatternReadout& pattern, NameOf&& name_of, const bool frame_series = false) {
     char text[256];
     std::string line;
     if (pattern.kind == PatternKind::none) {
@@ -285,13 +285,16 @@ template <class NameOf>
         line = text;
         if (pattern.allocation_driven) line += ", allocation-driven (lua memory)";
     } else {
-        const bool ticks = pattern.kind == PatternKind::tick_locked;
+        // A frame series counts frames and has no simulation cadence table or game-speed hint: those are about ticks.
+        const bool counted = pattern.kind == PatternKind::tick_locked;
         std::snprintf(text, sizeof text, "pattern: every %llu %s (%zu/%zu, %s, phase %llu)",
-                      static_cast<unsigned long long>(pattern.period), ticks ? "ticks" : "ms", pattern.locked, pattern.hitches,
-                      ticks ? "tick-locked" : "wall-locked", static_cast<unsigned long long>(pattern.phase));
+                      static_cast<unsigned long long>(pattern.period), counted ? (frame_series ? "frames" : "ticks") : "ms",
+                      pattern.locked, pattern.hitches,
+                      counted ? (frame_series ? "frame-locked" : "tick-locked") : "wall-locked",
+                      static_cast<unsigned long long>(pattern.phase));
         line = text;
-        if (pattern.speed_ambiguous) line += ", constant speed: change speed to tell tick- from wall-locked";
-        if (pattern.cadence_hint != 0) {
+        if (pattern.speed_ambiguous && !frame_series) line += ", constant speed: change speed to tell tick- from wall-locked";
+        if (pattern.cadence_hint != 0 && !frame_series) {
             line += ", cadence ";
             line += cadence_table[pattern.cadence_hint - 1].what;
         }

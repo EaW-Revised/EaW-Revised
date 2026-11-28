@@ -295,8 +295,12 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         core::load_profile::Scope lua_scope(core::load_profile::Phase::lua);
         auto& start = *local->start;
         std::map<tactical::PlayerId, std::string> factions;
-        for (const auto& player : start.players) factions.emplace(player.player.player_id, player.faction);
-        auto scoring = BattleScoring::create(filesystem, catalog, *local->tables, std::move(factions), local->fixture.map);
+        std::set<tactical::PlayerId> humans;
+        for (const auto& player : start.players) {
+            factions.emplace(player.player.player_id, player.faction);
+            if (player.human) humans.insert(player.player.player_id);
+        }
+        auto scoring = BattleScoring::create(filesystem, catalog, *local->tables, std::move(factions), local->fixture.map, std::nullopt, std::move(humans));
         if (!scoring) {
             failure = "authoritative scoring: " + core::format_diagnostic(scoring.error());
             return false;
@@ -372,7 +376,8 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
             if (unit.role == battle::UnitRole::placed) {
                 // MAT-08: a demo map's force is the map's own record, owned by the session now.
                 session_records_.push_back(unit.record);
-                ship.colour_record = unit.record;
+                // MAT-11 (#8554): the attract runs without colorization, so its ships take no colour from the map's owner.
+                if (!attract) ship.colour_record = unit.record;
             } else if (unit.role == battle::UnitRole::map_object) {
                 // The map draws this record's object; the session owns it now. Its team colour
                 // stays the one the map's owner gives it.

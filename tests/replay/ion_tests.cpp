@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -223,25 +224,25 @@ void test_stun_rules() {
 
 // The shooter's ion cannon: one shot every second of 15 ion damage that drains and, with `stun`,
 // stuns for 30 frames at half speed and half fire rate, stacking (FoC's Y-wing shot's stun).
-[[nodiscard]] tactical::WeaponProfile ion_cannon(const bool stun) {
+[[nodiscard]] tactical::WeaponProfile ion_cannon(const bool stun, const Fixed radius = {}) {
     auto weapon = laser();
     weapon.pulse_count = 1;
     weapon.min_recharge_hundredths = 100;
     weapon.max_recharge_hundredths = 100;
     weapon.shot = tactical::ShotProfile{units(15), 0, units(25), units(700), true, false, {}};
     weapon.shot->energy_damage = true;
-    if (stun) weapon.shot->ion_stun = tactical::IonStunShot{30, decimal("0.5"), decimal("0.5"), true};
+    if (stun) weapon.shot->ion_stun = tactical::IonStunShot{30, decimal("0.5"), decimal("0.5"), true, radius};
     return weapon;
 }
 
-[[nodiscard]] tactical::CombatTable combat(const bool stun) {
+[[nodiscard]] tactical::CombatTable combat(const bool stun, const Fixed radius = {}) {
     tactical::CombatTable table;
     const tactical::CollisionBox hull_box{at(-20, -10, -10), at(20, 10, 10)};
     tactical::CombatProfile shooter;
     shooter.type_id = shooter_type;
     shooter.category_bits = 1;
     shooter.max_attack_distance = units(700);
-    shooter.weapons = {ion_cannon(stun)};
+    shooter.weapons = {ion_cannon(stun, radius)};
     shooter.collision = hull_box;
     tactical::CombatProfile ship;
     ship.type_id = frigate_type;
@@ -313,6 +314,42 @@ void test_stun_rules() {
     auto created = tactical::TacticalSession::create(setup, sensors(), durability(), motion(), std::nullopt, combat(stun));
     expect(static_cast<bool>(created), "ion session is created");
     return std::move(created).value();
+}
+
+// IS-08: a stun radius stuns every enemy within it of the contact point, not friends or the far enemy.
+void test_radial_stun() {
+    const eawr::sim::InlineExecutor inline_executor;
+    const auto stun_frames = [&](const Fixed radius) {
+        tactical::TacticalSetup setup;
+        setup.seed = 5610;
+        setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+        // Enemy 2 is the target; enemy 3 stands 480 units behind it (beyond the ion cannon's 700 range, so only a radius reaches it);
+        // enemy 5 is 2000 units away; unit 4 is the shooter's friend beside the target.
+        setup.units = {unit(1, shooter_type, 1, at(0, 0)), unit(2, frigate_type, 2, at(300, 0), true),
+            unit(3, frigate_type, 2, at(780, 0), true), unit(4, frigate_type, 1, at(300, -100)),
+            unit(5, frigate_type, 2, at(300, 2000), true)};
+        auto created = tactical::TacticalSession::create(setup, sensors(), durability(), motion(), std::nullopt, combat(true, radius));
+        expect(static_cast<bool>(created), "radial ion session is created");
+        std::map<eawr::sim::EntityId, std::uint32_t> longest;
+        if (!created) return longest;
+        auto session = std::move(created).value();
+        for (int tick = 0; tick < 120; ++tick) {
+            auto stepped = session.step(inline_executor);
+            expect(static_cast<bool>(stepped), "radial ion step succeeds");
+            if (!stepped) break;
+            for (const auto& instance : stepped.value().snapshot->instances())
+                longest[instance.entity_id] = std::max(longest[instance.entity_id], instance.ion_stun_frames);
+        }
+        return longest;
+    };
+    const auto plain = stun_frames(Fixed{});
+    expect(plain.contains(2) && plain.at(2) > 0 && (!plain.contains(3) || plain.at(3) == 0),
+        "IS-01: without a radius only the unit hit is stunned");
+    const auto radial = stun_frames(units(600));
+    expect(radial.contains(2) && radial.at(2) > 0, "IS-08: the enemy hit is inside the radius and stunned");
+    expect(radial.contains(3) && radial.at(3) > 0, "IS-08: another enemy inside the radius is stunned");
+    expect(!radial.contains(4) || radial.at(4) == 0, "IS-08: the shooter's friend inside the radius is not stunned");
+    expect(!radial.contains(5) || radial.at(5) == 0, "IS-08: an enemy outside the radius is not stunned");
 }
 
 struct Run {
@@ -602,6 +639,7 @@ int main() {
     test_drain();
     test_stun_rules();
     test_session_stun();
+    test_radial_stun();
     test_session_speed();
     test_engine_deadline();
     test_session_engine_disable();

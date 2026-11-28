@@ -29,12 +29,41 @@ keymap has not been checked key by key ("unverified"); the key is one constant
 | TICKS/S | Simulation ticks completed per real second, measured: the ticks of the last second over that second. Colour: green within 10% of the rate the speed setting asks for, amber down to 60%, red below. In the galactic view the right side shows the clock in effect, `speed x4.00 = 120/s` (the factor of the displayed snapshot over the 30 Hz base), or `paused`. A speed setting that is not delivered shows here as a measured rate under the asked one; the Sim tick row says whether the tick cost explains it. |
 | Sim tick | What the newest tick cost the simulation thread (`step` plus the `fog` copy for the world), its average and worst over five seconds, and a second graph. Lines at 16.7 and 33.3 ms (the 30 Hz tick period). |
 | phases | The newest tick's named parts. |
+| VERDICT | One line from the diagnostics hub: `ok`, `idle` (paused, loading), `sim-bound: <phase> <ms>`, `render-bound: GPU / render thread / main thread <ms>`, `coupled: ...`, `external: ...` or `unknown`, with the inputs under it (tick p95 against the tick interval, frame p95 with its main / render / GPU split, the session-lock waits of the simulation and of the frame). A hint over the last 5 s, recomputed once a second; never a performance claim. |
+| HITCHES | The last three hitches, newest first: `tick 1234: 31.0 ms (median 4.2), command-source +26.0 ms [autosave]` or `frame 880: 41.0 ms (median 8.1), gpu +30.0 ms`: the number, the cost against the running median, the phase (tick) or frame part (viewer, render-thread, gpu, lock-wait) that carries the excess, and the scheduled work within two ticks (autosave, a GC day, an AI step, a pipeline compile). The header counts all hitches so far. |
+| PATTERN | When hitches repeat: `sim pattern: every 300 ticks (18/20, tick-locked, phase 0), cadence ..., command-source +14.0 ms, marker gc.ai.perception 18/20` for the simulation (spacing in ticks) and `render pattern: every 40 frames (...)` for the frames (spacing in frames). A pattern that follows wall time instead of ticks is named `wall-locked`. `none yet` until five hitches were seen (fewer cannot show a pattern, and the row never calls them irregular). The render line counts frames and carries no simulation cadence hint. The verdict's main-thread rule prints `engine not measured` (frames carry only the viewer's own main-thread time). |
 | draw calls, units | The renderer's draw calls in the last frame, and the units the local player sees. |
 | overlay | The overlay's own CPU time per shown frame (recording the samples, plus the draw commands it rebuilds at 20 Hz; the canvas keeps them between rebuilds). |
 
 Bars are green up to 16.7 ms, amber up to 33.3 ms and red above. The panel sits at the top left and its
 text scales with the view height (13 px at 720 lines, 39 px at 2160), in the HUD's `EmpireAtWar-Medium`
 face from the font cache (the engine font without one).
+
+## Diagnostics hub (legacy EAWR-8058)
+
+The VERDICT, HITCHES and PATTERN rows read one `DiagHub` (`include/eawr/core/perf_diag/hub.hpp`, the viewer's instance in
+`apps/viewer/src/diag_hub_host.*`), the viewer's reader of the diagnostics: the simulation thread's `SimFeed`
+(per tick, per phase, markers; the hub reads its own ring set, the telemetry writer keeps the other) and the frame side (`FrameDiag`: main thread, render thread and GPU times joined by engine frame
+number, plus pipeline-compile markers). The hub drains them once per frame on the main thread, keeps a five second window, and runs
+the shared hitch, pattern and verdict analysis (`include/eawr/core/perf_diag/`). The overlay and the report fields
+read the hub, never the rings, and none of them takes the session mutex per frame. The telemetry writer (P6) reads the other ring
+set and does its own analysis; neither reader takes records from the other.
+
+- **Consumers:** the overlay while it is shown, a run recorded from the command line (`--eawr-frame-diag`, `--eawr-frame-diag-csv`,
+  `--eawr-perf-trace`: the report carries the same lines). The telemetry feed alone does not wake the hub.
+- **Off costs nothing:** with the overlay hidden and no recorded run the hub is inactive: its ring set is off (not allocated),
+  the frame side stays off, `pump` returns at once. One bool test per frame. A session writes a record into each ring set whose
+  reader is on and into no other; with both readers off the producer pays one relaxed load.
+- **Lifetime:** each session (the battle, the galactic game) attaches its feed while the hub is active and detaches when the
+  session ends or the hub goes idle; a mode switch (galactic to battle and back) attaches the other feed and the view follows the
+  newest attached session, with fresh windows. A session that ends without detaching is noticed by its feed's liveness token and
+  forgotten without touching it.
+- **Async AI lane wait:** while the hub reads a galactic session it also asks for that session's fine phases, so the sim thread's wait for
+  the async AI lane (`ai_lane_wait`) is measured. A tick that is slow because the sim thread waits for the lane reads
+  `sim-bound: waiting on the AI lane N ms per tick` (rule 11) and the inputs line ends with `AI lane wait N ms/tick`; without that
+  measurement the wait would look like a starved sim thread. The wording stays: ticks for the simulation, frames for rendering.
+- The verdict's frame inputs: the main thread time is the viewer's own work; the render-thread and GPU times arrive two frames late
+  and are left out ("-") while they were not measured.
 
 ## Tick-cost source
 
@@ -46,6 +75,10 @@ the phases `command-source` (the callback that runs the GC AI) and `session-step
 belongs to; nothing in the overlay names a phase. The timers sit beside `TacticalSession::step`, never
 inside it.
 
+Note: the older overlay tick graph still reads `tick_costs_after` under the session mutex (an existing path, unchanged). Only the
+VERDICT, HITCHES and PATTERN rows and the report's `diag_hub` field come from the hub, which reads the rings and never takes that
+mutex.
+
 ## Report
 
 Every map report has a `perf_overlay` object (`shown: false` while it was never shown). When shown it adds
@@ -54,7 +87,10 @@ Every map report has a `perf_overlay` object (`shown: false` while it was never 
 `nominal_ticks_per_second` and `paused`), `tick_ms`, `tick_ms_avg`, `tick_ms_worst`, `tick_phases`, `draw_calls`, `visible_units`, `toggles`,
 `font`, `font_size`, `viewer_build` (`release`/`debug`, our library), `engine_build` (`editor, debug-enabled`, `debug template, debug-enabled` or `release template`: the Godot binary hosting it), `engine_version`, `engine_hash`, `rect` and `own_cost_ms` (`samples`, `avg`, `max`).
 `tests/presentation/renderer/test_live_session.py` checks the key and the older fields on a GPU host (not `viewer_build`, `engine_build`, `engine_version` or `engine_hash`, whose text is covered by `ui_build_label_contracts`);
-`tests/ui/perf_stats_tests.cpp` covers the model (`include/eawr/presentation/ui/perf_stats.hpp`).
+`tests/ui/perf_stats_tests.cpp` covers the model (`include/eawr/presentation/ui/perf_stats.hpp`). The shown overlay's `diag` object (and
+the top-level `diag_hub` object of every map and galactic report, `null` when the hub never ran) carries `verdict`, `inputs`,
+`hitches`, `tick_hitches`, `frame_hitches`, `dropped`, `sim_pattern` and `frame_pattern`: the same lines the overlay shows;
+`tests/core/perf_diag_hub_tests.cpp` covers the hub.
 `tests/presentation/renderer/test_viewer_galactic_command_bar_runtime.py` runs the live galaxy at 1x and with
 fast forward and prints the measured TICKS/S and tick cost (an observation, not a gate); the gate is the schedule
 arithmetic on injected time in `tests/galactic/live_game_session_tests.cpp`, and `tests/ui/perf_stats_tests.cpp`

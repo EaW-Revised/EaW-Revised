@@ -555,12 +555,17 @@ core::Result<void> GalacticSession::Impl::service_income(const PartitionExecutor
 
 core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bonuses(
     const IncomeSetup* source_inputs, std::span<const GamblingIncomeState> gambling, std::span<const Planet> current,
-    std::span<const math::Fixed> base_credits, const PartitionExecutor& executor) {
+    std::span<const math::Fixed> base_credits, const PartitionExecutor& executor,
+    std::vector<std::vector<PlanetIncomeForecast::Line>>* rows) {
+    using Line = PlanetIncomeForecast::Line;
     std::vector<math::Fixed> totals(current.size());
+    if (rows) rows->assign(current.size(), {});
     if (!source_inputs) return core::Result<std::vector<math::Fixed>>::success(std::move(totals));
     const auto& inputs = *source_inputs;
     std::vector<math::Fixed> bonuses(inputs.sources.size());
     std::vector<std::optional<core::Diagnostic>> errors(inputs.sources.size());
+    // #6680: which sources the mining rule evaluated, so a source that yields zero still shows as a row.
+    std::vector<std::uint8_t> evaluated(rows ? inputs.sources.size() : 0);
     const auto phase = executor.execute_phase("galactic-income-bonuses", tick_partition_count, [&](std::size_t partition) {
         for (std::size_t i = partition; i < inputs.sources.size(); i += tick_partition_count) {
             const auto& source = inputs.sources[i];
@@ -575,6 +580,7 @@ core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bon
             auto value = mining_income_bonus(base_credits[index],
                 mine.percentage, mine.absolute, where->mining_colony, mine.colony_multiplier);
             if (!value) errors[i] = value.error(); else bonuses[i] = value.value();
+            if (rows) evaluated[i] = 1;
         }
     });
     if (!phase) return core::Result<std::vector<math::Fixed>>::failure(phase.error());
@@ -587,6 +593,7 @@ core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bon
         auto sum = math::add(totals[index], bonuses[i]);
         if (!sum) return core::Result<std::vector<math::Fixed>>::failure(sum.error());
         totals[index] = sum.value();
+        if (rows && evaluated[i]) (*rows)[index].push_back({Line::Kind::source, inputs.sources[i].type, bonuses[i]});
     }
     for (const auto& row : gambling) if (row.planet && row.income.raw()) {
         const auto source = std::lower_bound(inputs.sources.begin(), inputs.sources.end(), row.source,
@@ -601,6 +608,7 @@ core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bon
         auto sum = math::add(totals[index], row.income);
         if (!sum) return core::Result<std::vector<math::Fixed>>::failure(sum.error());
         totals[index] = sum.value();
+        if (rows) (*rows)[index].push_back({Line::Kind::gambling, source->type, row.income});
     }
     return core::Result<std::vector<math::Fixed>>::success(std::move(totals));
 }
@@ -914,6 +922,54 @@ void GalacticSession::Impl::publish_income_modifiers(EconomyForecast& value,
     }
     // Snapshot ownership requires a copy; the retained gather and breakdown stay reusable.
     for (std::size_t i = 0; i < value.planets.size(); ++i) value.planets[i].modifiers = income_modifiers[i];
+}
+
+// #6680 GIB-01/02: each planet's income as named rows. The source rows come from the same projection the fiscal
+// cycle sums (project_native_income_bonuses), the mechanism rows from the contribution it pays; whatever the named
+// rows do not explain is an `other` row, so the rows always sum to the planet's actual income.
+std::optional<std::vector<PlanetIncomeForecast::Line>> income_breakdown_rows(const PlanetIncomeContribution& row,
+    math::Fixed basic, std::span<const PlanetIncomeForecast::Line> sources) {
+    using Line = PlanetIncomeForecast::Line;
+    std::vector<Line> out;
+    // WGEP-05: a blocked planet earns nothing; its retained sources are not part of this cycle.
+    if (row.blocked) { out.push_back({Line::Kind::blocked, {}, {}}); return out; }
+    math::Fixed sum;
+    const auto push = [&](Line::Kind kind, TypeId type, math::Fixed value) {
+        out.push_back({kind, type, value});
+        return math::try_add(sum, value, sum);
+    };
+    math::Fixed black_market;
+    bool ok = push(Line::Kind::base, {}, basic) && math::try_subtract(row.base, basic, black_market);
+    if (ok && black_market.raw()) ok = push(Line::Kind::black_market, {}, black_market);
+    for (const auto& source : sources) if (ok) ok = push(source.kind, source.source_type, source.income);
+    ok = ok && push(Line::Kind::alignment, {}, row.alignment) && push(Line::Kind::political, {}, row.political)
+        && push(Line::Kind::trade, {}, row.trade);
+    math::Fixed other;
+    if (!ok || !math::try_subtract(row.total, sum, other)) return std::nullopt;
+    if (other.raw()) out.push_back({Line::Kind::other, {}, other});
+    return out;
+}
+
+void GalacticSession::Impl::publish_income_breakdown(EconomyForecast& value,
+    std::span<const PlanetIncomeContribution> contributions, const std::vector<Planet>& current_planets,
+    const PartitionExecutor& executor) const {
+    if (income_breakdown_key != income_forecast_rebuilds || income_breakdowns.size() != value.planets.size()) {
+        income_breakdowns.assign(value.planets.size(), std::nullopt);
+        std::vector<std::vector<PlanetIncomeForecast::Line>> sources;
+        std::vector<math::Fixed> base_credits; base_credits.reserve(current_planets.size());
+        for (std::size_t i = 0; i < current_planets.size(); ++i) base_credits.push_back(planet_base_credits(i));
+        bool have_sources = true;
+        if (income) {
+            const auto& inputs = live_income_inputs();
+            have_sources = session_detail::project_native_income_bonuses(&inputs, income->gambling, current_planets,
+                base_credits, executor, &sources).has_value();
+        } else sources.assign(current_planets.size(), {});
+        if (have_sources && contributions.size() == value.planets.size() && sources.size() == value.planets.size())
+            for (std::size_t i = 0; i < value.planets.size(); ++i)
+                income_breakdowns[i] = income_breakdown_rows(contributions[i], base_credits[i], sources[i]);
+        income_breakdown_key = income_forecast_rebuilds;
+    }
+    for (std::size_t i = 0; i < value.planets.size(); ++i) value.planets[i].breakdown = income_breakdowns[i];
 }
 
 } // namespace eawr::sim::galactic

@@ -257,6 +257,43 @@ void test_container_refusals() {
         expect_code(checkpoint::check_identities(header, other), checkpoint::diagnostic_codes::other_build,
             "an identity differs");
     }
+    // #8648: the refusal tells the direction when the save itself shows it.
+    const auto source_of = [&](const checkpoint::Identities& other) {
+        const auto refused = checkpoint::check_identities(header, other);
+        return refused ? std::string() : refused.error().source_id.value_or(std::string());
+    };
+    auto newer_build = build; ++newer_build.rules_version; // this build is newer than the save
+    auto older_build = build; --older_build.rules_version; // this build is older than the save
+    expect(build.rules_version != 0U, "the fixture's rules version can be lowered");
+    auto other_abi = build; flip(other_abi.numeric_abi[0], 1U);
+    auto other_content = build; flip(other_content.content[0], 1U);
+    expect(source_of(newer_build) == checkpoint::source_older_build, "a save with a lower rules version is from an older build");
+    expect(source_of(older_build) == checkpoint::source_newer_build, "a save with a higher rules version is from a newer build");
+    expect(source_of(other_abi) == checkpoint::source_other_version, "a differing build-defined identity is another version");
+    expect(source_of(other_content) == "checkpoint", "a content difference keeps the plain source (it is mod guidance)");
+}
+
+// #8648: a refusal the header cannot explain (config, settings, mods) is attributed from the build the save records.
+void test_build_attribution() {
+    const auto attributed = [](const std::string_view saved_build, const std::string_view running) {
+        checkpoint::Checkpoint saved;
+        if (!saved_build.empty()) {
+            saved.sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
+                std::vector<std::uint8_t>(saved_build.begin(), saved_build.end())});
+        }
+        eawr::core::Diagnostic refusal;
+        refusal.code = std::string(checkpoint::diagnostic_codes::restore_failed);
+        checkpoint::attribute_build(refusal, saved, running);
+        return refusal.source_id.value_or(std::string());
+    };
+    expect(attributed("", "0.3.8+abc") == checkpoint::source_older_build, "a save without the build section is from an older build");
+    expect(attributed("0.3.7+abc", "0.3.8+def") == checkpoint::source_older_build, "a lower version is an older build");
+    expect(attributed("0.3.9+abc", "0.3.8+def") == checkpoint::source_newer_build, "a higher version is a newer build");
+    expect(attributed("0.3.8-kit1+abc", "0.3.8+def") == checkpoint::source_older_build, "a kit is older than its release");
+    expect(attributed("0.3.8-kit2+abc", "0.3.8-kit1+def") == checkpoint::source_newer_build, "a later kit is newer");
+    expect(attributed("0.3.8+abc", "0.3.8+def") == checkpoint::source_other_version, "the same version from another commit is another version");
+    expect(attributed("garbage", "0.3.8+def") == checkpoint::source_other_version, "an unreadable build is another version");
+    expect(attributed("0.3.8+abc", "0.3.8+abc").empty(), "the same build is left as a mods or settings refusal");
 }
 
 void test_seats() {
@@ -1168,6 +1205,7 @@ int main(int argc, char** argv) {
         tactical::checkpoint_detail::Reader, tactical::checkpoint_detail::Invalid>();
     test_container_round_trip();
     test_container_refusals();
+    test_build_attribution();
     test_seats();
     test_battle_is_not_trivial();
     test_skirmish_state_checkpoint_union();

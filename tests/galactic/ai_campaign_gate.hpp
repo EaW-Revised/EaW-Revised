@@ -45,6 +45,7 @@ namespace cp = eawr::campaign;
 // EAWR_GCAI_TEST_SCHEDULE=adopt1 (async step 3b) runs the production schedule with the world adopting each window's output one
 // AI tick after the window (adopt_delay 1), so a save can fall between a window's finish and its adoption.
 // adoptK keeps the finished output for a whole window, covering every tick in the save sweeps.
+// late is adoptK with the window body run at the AI tick s + K - 1 from the input cut at s (the M2 gate: equal to adoptK on every tick).
 [[nodiscard]] inline eawr::script::foc::galactic_ai::AsyncSchedule test_schedule() {
 #ifdef _WIN32
     char* value{}; std::size_t size{};
@@ -58,6 +59,8 @@ namespace cp = eawr::campaign;
     auto schedule = eawr::script::foc::galactic_ai::standard_async_schedule;
     if (name == "adopt1") schedule.adopt_delay = 1;
     if (name == "adoptK") schedule.adopt_delay = schedule.batch_ticks;
+    // Async step 3 exit (the M2 gate): the window is cut at s, its body runs at s + K - 1, the output is adopted at s + K.
+    if (name == "late") { schedule.adopt_delay = schedule.batch_ticks; schedule.late_inline = true; }
     return schedule;
 }
 namespace gc = eawr::sim::galactic;
@@ -416,6 +419,9 @@ inline Report run(cp::GameSession& game, const cp::GalacticAiRuntimeSetup& setup
     // interrupted two-hour run still shows how far it got and how fast.
     std::ofstream pace(directory / "progress.ndjson", std::ios::trunc);
     check(static_cast<bool>(pace), "campaign progress output unavailable");
+    // Async step 3 exit: the session hash after every tick, for the late-inline equality (ai_late_inline_compare.py).
+    std::ofstream tick_trace(directory / "tick-hashes.txt", std::ios::trunc);
+    check(static_cast<bool>(tick_trace), "campaign per-tick hash trace unavailable");
     std::ofstream targeted(directory / "targeted-plan-witnesses.ndjson", std::ios::trunc);
     check(static_cast<bool>(targeted), "campaign targeted-plan output unavailable");
     std::set<gc::PlayerId> targeted_players;
@@ -460,6 +466,7 @@ inline Report run(cp::GameSession& game, const cp::GalacticAiRuntimeSetup& setup
                 if (std::holds_alternative<gc::BattleChoice>(input->payload)) answered_frame = game.galaxy().clock().galactic_frame;
             }
             const auto tick = required(game.step(*setup.executor));
+            tick_trace << tick.completed_tick << ' ' << tick.state_hash.get() << "\n";
             check(interactive.value || !game.battle_summary_hold(),
                 "noninteractive campaign harness acquired a summary hold");
             for (auto& branch : branches) {

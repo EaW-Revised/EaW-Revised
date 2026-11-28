@@ -5,6 +5,8 @@
 #include "corruption_visuals.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/sim/galactic/events.hpp"
+#include "eawr/presentation/animation/idle_playback.hpp"
 #include "eawr/presentation/lighting/lighting.hpp"
 #include "eawr/presentation/particles/particles.hpp"
 #include "eawr/presentation/ui/build_tray_model.hpp"
@@ -27,6 +29,13 @@ struct DestructionEffectArt final {
 [[nodiscard]] DestructionEffectArt load_destruction_effect_art(
     const data::Catalog&, std::string_view source_type, std::string_view ability_name);
 
+// Idle_Anim_00_Rate_Mod: the idle clock of an object whose clip plays at `rate`. A zero rate freezes the clip at its first
+// frame (a planet has no random start frame); the exact decimal fraction keeps rate 1 bit-identical to the unscaled clock.
+[[nodiscard]] inline double idle_rate_clock(const double clock, const presentation::animation::RateMod rate) noexcept {
+    if (rate.denominator == 0 || (rate.numerator == 1 && rate.denominator == 1)) return clock;
+    return clock * static_cast<double>(rate.numerator) / static_cast<double>(rate.denominator);
+}
+
 struct PlanetArt final {
     // WGUI-188: hover-only fallback when live capacities are absent.
     std::optional<std::int64_t> ground_capacity, space_capacity;
@@ -34,6 +43,8 @@ struct PlanetArt final {
     std::string idle_animation;
     std::string land_tactical_map;
     bool loop_idle{};
+    // Idle_Anim_00_Rate_Mod: the planet's idle clip plays at this rate (1 when absent or when the authored text is refused).
+    presentation::animation::RateMod idle_rate{};
     bool show_name{};
     std::string label;
     Vec3 name_adjust;
@@ -42,10 +53,25 @@ struct PlanetArt final {
     std::optional<std::uint32_t> terrain_index;
     // Corruption_N_Success_Speech_Event / _Bink_Hologram_Name for choice slots 1..3 (WGCH-09/128).
     std::array<std::string, 3> corruption_success_speech{}, corruption_success_hologram{};
+    // Corruption_N_Failure_Speech_Event / Corruption_N_Mission_Commencing_Speech_Event (WGM-81; the failure hologram is parsed, not played yet).
+    std::array<std::string, 3> corruption_failure_speech{}, corruption_failure_hologram{}, corruption_commencing_speech{};
 };
 // The authored success speech event for a 0-based corruption slot; empty when the slot authors none or is out of range.
 [[nodiscard]] inline std::string_view corruption_success_speech_event(const PlanetArt& art, const std::size_t slot) noexcept {
     return slot < art.corruption_success_speech.size() ? std::string_view(art.corruption_success_speech[slot]) : std::string_view{};
+}
+// The authored speech event a corruption feedback notice voices for its 0-based slot: the success speech (direct begin or mission
+// success), the failure speech (mission failure) or the commencing speech (mission accepted); empty when none applies.
+[[nodiscard]] inline std::string_view corruption_voice_event(const PlanetArt& art,
+    const sim::galactic::GalacticFeedbackNotice::Kind kind, const std::size_t slot) noexcept {
+    using Kind = sim::galactic::GalacticFeedbackNotice::Kind;
+    if (slot >= art.corruption_success_speech.size()) return {};
+    switch (kind) {
+    case Kind::corruption_success_voiced: return art.corruption_success_speech[slot];
+    case Kind::corruption_failure_voiced: return art.corruption_failure_speech[slot];
+    case Kind::corruption_commencing_voiced: return art.corruption_commencing_speech[slot];
+    default: return {};
+    }
 }
 struct ProductionArt final {
     std::string name, icon, text;

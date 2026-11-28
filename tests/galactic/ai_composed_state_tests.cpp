@@ -528,6 +528,84 @@ void real_boundaries() {
         expect(must(state->state_hash()) == must(ga::native_state_hash(prepared)), "restore returns exact hash despite differing process epochs");
     }
 }
+// #8432: StateHashPolicy::on_demand with the six real native owners installed (the frame-end native digest is what a skipped
+// tick leaves out). Both sessions get the same owner mutations at the same ticks (perception, story flags, funding, lifecycle),
+// 60 ticks: skipped ticks carry no hash, every hash taken later has the every-tick bytes (the cached digests must not go
+// stale across skipped ticks), and a checkpoint after skipped ticks is accepted, equal to the every-tick session's and continues
+// equally. Needs no game data.
+void on_demand_native_state() {
+    const eawr::sim::InlineExecutor executor;
+    struct Run { cp::GameSession game; std::shared_ptr<RealOwners> owners; };
+    const auto start = [&](const eawr::sim::PartitionExecutor& exec) {
+        auto game = must(cp::GameSession::create(fixture()));
+        std::shared_ptr<RealOwners> owners;
+        must(cp::install_composed_galactic_ai(game, [&](auto& world) {
+            owners = std::make_shared<RealOwners>(world, fixture_lifecycle(), fixture_perception(world.setup()), std::vector<ai::PlanDef>{}, exec);
+            return core::Result<cp::GalacticAiContributors>::success(owners->contributors());
+        }));
+        return Run{std::move(game), std::move(owners)};
+    };
+    const auto mutate = [&](RealOwners& owners, int tick) {
+        switch (tick) {
+        case 5: expect(owners.world->insert_hint({1, "P1", "test", ai::real(3)}), "native hint inserted"); break;
+        case 15: owners.world->set_story_flag(1, 1, "first"); owners.world->visibility_changed(1, 1, true); break;
+        case 25: {
+            auto ledger = *owners.funding->ledger(1);
+            ledger = must(ai::funding::fiscal(std::move(ledger), whole(100), whole(3), whole(1)));
+            must(owners.funding->commit_rows({{1, std::move(ledger)}}, [] { return core::Result<void>::success(); }));
+            break;
+        }
+        case 35: owners.lifecycle->set_admission({ga::Mode::space, true, false}); break;
+        case 45: owners.world->set_story_flag(2, 1, "second"); break;
+        default: break;
+        }
+    };
+    auto always = start(executor); auto lazy = start(executor);
+    lazy.game.set_state_hash_policy(eawr::sim::StateHashPolicy::on_demand);
+    constexpr int ticks = 60;
+    std::string last_every_tick;
+    for (int tick = 0; tick < ticks; ++tick) {
+        mutate(*always.owners, tick); mutate(*lazy.owners, tick);
+        const auto full = must(always.game.step(executor));
+        const auto skipped = must(lazy.game.step(executor));
+        last_every_tick = full.state_hash.get();
+        expect(!last_every_tick.empty() && skipped.state_hash.get().empty(),
+            "native tick " + std::to_string(tick) + ": always hashes, on_demand skips");
+        if (tick % 5 == 4) expect(lazy.game.state_sha256() == last_every_tick,
+            "native owners: a hash taken after skipped ticks has the every-tick bytes");
+    }
+    expect(lazy.game.state_sha256() == always.game.state_sha256() && lazy.game.state_sha256() == last_every_tick,
+        "native owners: both sessions end on the same hash");
+    const auto identities = eawr::checkpoint::game_identities(fixture());
+    const auto reference = must(eawr::checkpoint::save_game_checkpoint(always.game, identities));
+    const auto bytes = must(eawr::checkpoint::save_game_checkpoint(lazy.game, identities));
+    expect(bytes == reference, "a native checkpoint after skipped ticks has the every-tick bytes");
+    std::shared_ptr<RealOwners> restored_owners;
+    eawr::checkpoint::GameLoadOptions options;
+    options.configure_native_ai = [&](auto& resumed) {
+        auto installed = cp::install_composed_galactic_ai(resumed, [&](auto& world) {
+            restored_owners = std::make_shared<RealOwners>(world, fixture_lifecycle(), fixture_perception(world.setup()), std::vector<ai::PlanDef>{}, executor);
+            return core::Result<cp::GalacticAiContributors>::success(restored_owners->contributors());
+        });
+        return installed ? core::Result<void>::success() : core::Result<void>::failure(installed.error());
+    };
+    auto restored = must(eawr::checkpoint::load_game_checkpoint(bytes, identities, options, executor));
+    expect(restored.session.state_sha256() == always.game.state_sha256(), "the restored on_demand native checkpoint is accepted and hashes equal");
+    expect(must(eawr::checkpoint::save_game_checkpoint(restored.session, identities)) == bytes, "native restore recaptures exactly");
+    for (int tick = 0; tick < 5; ++tick) {
+        expect(must(always.game.step(executor)).state_hash.get() == must(restored.session.step(executor)).state_hash.get(),
+            "the restored native session continues equally");
+        expect(must(lazy.game.step(executor)).state_hash.get().empty(), "the on_demand native session keeps skipping");
+    }
+    expect(lazy.game.state_sha256() == always.game.state_sha256(), "native continuation: a hash taken later equals the every-tick session");
+    lazy.game.set_state_hash_policy(eawr::sim::StateHashPolicy::always);
+    for (int tick = 0; tick < 3; ++tick) {
+        const auto full = must(always.game.step(executor));
+        expect(!full.state_hash.get().empty() && must(lazy.game.step(executor)).state_hash.get() == full.state_hash.get(),
+            "native switch back to always: the next tick's hash equals the every-tick hash");
+        (void)must(restored.session.step(executor));
+    }
+}
 struct AfterWorldEffect final : auth::GalacticScriptEngine {
     galactic::GalacticSession* world{};
     core::Result<auth::ServiceOptions> before_service(const eawr::sim::PartitionExecutor&,
@@ -702,7 +780,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark") installed(true);
-        else { record_sum_contracts(); sync_contracts(); contracts(); real_boundaries(); world_hash_boundaries(); native_action_frontiers(); }
+        else { record_sum_contracts(); sync_contracts(); contracts(); real_boundaries(); on_demand_native_state(); world_hash_boundaries(); native_action_frontiers(); }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;
 }

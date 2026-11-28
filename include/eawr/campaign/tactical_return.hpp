@@ -23,6 +23,9 @@ struct TacticalReturnPlan {
     std::vector<sim::EntityId> destroyed;
     // WGP-98: the final-blow player of each destroyed identity, ascending id.
     std::vector<sim::galactic::BattleKiller> killers;
+    // #8670 (WGT-12): identities a battle script despawned, ascending. They leave the galaxy like the destroyed ones but are
+    // no loss: no scoring death, no loss story notice, no final blow. Never overlaps `destroyed`.
+    std::vector<sim::EntityId> despawned;
     std::vector<sim::galactic::FleetId> retreat_fleets;
 };
 struct MidBattleObject {

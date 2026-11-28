@@ -242,6 +242,14 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             types.push_back(type);
             type_set.insert(type);
             if (input->types.contains(type) && proposed.insert(type).second) proposals.push_back(type);
+            // WGA-510: the ships that carry this type join the same team, once each, in load order.
+            const auto carriers = input->proposal_carriers.find(authored);
+            if (carriers == input->proposal_carriers.end()) continue;
+            for (const auto carrier : carriers->second) {
+                if (!type_set.insert(carrier).second) continue;
+                types.push_back(carrier);
+                if (input->types.contains(carrier) && proposed.insert(carrier).second) proposals.push_back(carrier);
+            }
         }
     }
     std::vector<std::vector<std::size_t>> teams(proposals.size());
@@ -286,17 +294,17 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
     // force left over the total force of the target exceeds the contrast threshold (main and escort totals), besides
     // the classified breakdown test above.
     std::array<bool, 2> attempted{};
-    const auto total_unmet = [&](bool escort, gc::ProductionDomain channel) {
-        if (!attempted[static_cast<std::size_t>(channel)]) return false;
+    const auto domain_unmet = [&](bool escort, gc::ProductionDomain channel) {
+        const bool classified_met = breakdown_met(escort, channel);
         for (std::size_t row = 0; row < input->contrast.size(); ++row) {
             if (input->contrast[row].category || input->contrast[row].escort != escort || input->contrast[row].channel != channel) continue;
-            if (gg::total_force_unmet(potential.target_contrast[row].force, potential.current_contrast[row].force, potential.threshold)) return true;
+            if (gg::contrast_domain_unmet(classified_met, attempted[static_cast<std::size_t>(channel)], potential.target_contrast[row].force, potential.current_contrast[row].force, potential.threshold)) return true;
         }
-        return false;
+        return !classified_met;
     };
     const auto deficits = [&] {
         for (const bool escort : {false, true}) for (const auto channel : {gc::ProductionDomain::ground, gc::ProductionDomain::space})
-            if (!breakdown_met(escort, channel) || total_unmet(escort, channel)) return true;
+            if (domain_unmet(escort, channel)) return true;
         return false;
     };
     std::set<sim::EntityId> used;
@@ -354,6 +362,7 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             goal.target && (facts.structure || facts.base) ? facts.target_build_seconds.value_or(Real{}) : facts.build_seconds};
     };
     // Enumeration of the proposals (before any budget, team or production filter) marks the attempted domains.
+    // Original order unverified: whether the retail enumeration precedes its budget and production filters is not established (WGA-508).
     if (potential.target_contrast.size() == input->contrast.size()) for (const auto proposal : proposals) {
         const auto* info = host_->type(proposal);
         if (!info) continue;

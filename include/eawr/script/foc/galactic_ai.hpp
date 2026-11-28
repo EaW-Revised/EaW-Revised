@@ -58,10 +58,18 @@ struct AsyncSchedule {
     // 0 adopts it as the window ends (the production value); a test schedule sets 1 to save and resume between the window's finish
     // and its adoption. At most min(batch_ticks, apply_delay): adopted before the next window starts and before its first apply.
     std::uint32_t adopt_delay{0};
+    // Async step 3 exit (the M2 gate): test schedule "late inline". The window is cut at s (inbox, snapshot, pending slices, identities)
+    // but its body runs at the AI tick s + K - 1, from that cut alone; the output is adopted at s + K. Needs adopt_delay == K. The
+    // production schedule since async step 4 (lane_async_schedule below); never saved: a save, a battle entry or any read of the AI
+    // state finishes the body first (the body is a function of its cut), so a saved byte never depends on when the body ran.
+    bool late_inline{false};
     bool operator==(const AsyncSchedule&) const = default;
 };
 inline constexpr AsyncSchedule synchronous_reference_schedule{1, 0};
 inline constexpr AsyncSchedule standard_async_schedule{15, 30};
+// Async step 4 (the lane thread): the window is cut at s, its body runs from that cut alone at s + K - 1 (on the lane thread when one is
+// on, else on the main thread with the same results) and the world adopts its output at s + K; its slices still apply from s + D.
+inline constexpr AsyncSchedule lane_async_schedule{15, 30, 15, true};
 // Clocks of virtual tick j (1..K) of a batch whose snapshot is at `snapshot`; j = 1 is the snapshot tick itself.
 [[nodiscard]] constexpr Clocks virtual_clocks(const Clocks& snapshot, std::uint32_t j) noexcept {
     return Clocks{snapshot.synchronization + (j - 1U), snapshot.mode + (j - 1U)};

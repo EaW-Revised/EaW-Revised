@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -44,11 +45,15 @@ struct StoryPlotLinkHolder { std::shared_ptr<StoryPlotLink> link; };
 // Where the bindings find the loaded plots when they run; null while no plot engine is hosted.
 using StoryPlotAccess = std::function<const StoryPlotLink*()>;
 
+// WST-56: the name an object-type or planet handle stands for when a script hands it to an event or reward parameter
+// (the parameter reads the name as its XML token would). Empty for a handle the host cannot name.
+using StoryTokenNames = std::function<std::optional<std::string>(const authoritative::Handle&)>;
+
 namespace detail {
 struct Host;
 void register_story_plot_bindings(authoritative::ScriptScheduler&, const std::shared_ptr<Host>&, std::vector<core::Diagnostic>& errors);
 // The same bindings for a host that is not the AI host (the galactic story scheduler's sub-plot scripts).
-void register_story_plot_bindings(authoritative::ScriptScheduler&, StoryPlotAccess, std::vector<core::Diagnostic>& errors);
+void register_story_plot_bindings(authoritative::ScriptScheduler&, StoryPlotAccess, std::vector<core::Diagnostic>& errors, StoryTokenNames names = {});
 // The AI engine's commit of one staged request. Returns an empty string, or why the request was not applied.
 [[nodiscard]] std::string commit_story_plot(const Host&, const authoritative::ScriptCommand&);
 [[nodiscard]] std::string commit_story_plot(const StoryPlotLink*, const authoritative::ScriptCommand&);

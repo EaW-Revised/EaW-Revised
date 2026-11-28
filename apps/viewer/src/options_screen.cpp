@@ -194,6 +194,11 @@ EawrOptionsScreen::EawrOptionsScreen() {
 
 EawrOptionsScreen::~EawrOptionsScreen() = default;
 
+std::uint64_t EawrOptionsScreen::release_images() {
+    if (shown_ || !resources_ || !resources_->textures) return 0;
+    return resources_->textures->release_images();
+}
+
 void EawrOptionsScreen::_bind_methods() { ADD_SIGNAL(MethodInfo("closed")); }
 
 const char* EawrOptionsScreen::page_name(const Page which) noexcept {
@@ -278,14 +283,14 @@ EawrOptionsScreen::BuildProgress EawrOptionsScreen::advance_build() {
         break;
     }
     case 2: {
-        auto atlas = assets::load_mega_texture_atlas(*resources.filesystem,
+        auto atlas = UiTextures::load_atlas(*resources.filesystem,
             "data/art/textures/" + resources.catalog->skin.texture_file + ".mtd");
         if (!atlas) {
             failure_ = core::format_diagnostic(atlas.error());
             return BuildProgress::failed;
         }
-        resources.atlas.emplace(std::move(atlas.value()));
-        resources.textures = std::make_unique<UiTextures>(*resources.atlas, *resources.filesystem);
+        resources.atlas.emplace(std::move(atlas.value().atlas));
+        resources.textures = std::move(atlas.value().textures);
         if (!resources.textures->page_failure().empty()) {
             failure_ = "atlas page: " + resources.textures->page_failure();
             return BuildProgress::failed;
@@ -734,7 +739,7 @@ void EawrOptionsScreen::rebuild_page() {
         // Project-owned page; reuse the loaded dialog's skin and button styles.
         data::Dialog performance = service;
         // Performance: four rows end at 178, the footer follows at 192 (Tweaks: rows end at 238).
-        performance.rect.height = page_ == Page::tweaks ? 380 : 262;
+        performance.rect.height = page_ == Page::tweaks ? 416 : 262;
         performance.controls.clear();
         const int width = performance.rect.width;
         const auto label = [&](const char* id, const char* caption, const data::RcRect rect) {
@@ -804,6 +809,10 @@ void EawrOptionsScreen::rebuild_page() {
             label("IDC_GC_BATTLE_COLOURS_LABEL", "TEXT_EAWR_GC_BATTLE_COLOURS", {12, colours_label_y, width / 2 - 18, 24});
             combo.id_name = "IDC_GC_BATTLE_COLOURS";
             combo.rect = {width / 2, colours_y, width / 2 - 12, 26};
+            performance.controls.push_back(combo);
+            label("IDC_BATTLE_AUDIO_VOICES_LABEL", "TEXT_EAWR_BATTLE_AUDIO_VOICES", {12, colours_y + 36, width / 2 - 18, 24});
+            combo.id_name = "IDC_BATTLE_AUDIO_VOICES";
+            combo.rect = {width / 2, colours_y + 34, width / 2 - 12, 26};
             performance.controls.push_back(combo);
         }
 
@@ -1290,6 +1299,18 @@ void EawrOptionsScreen::wire_page() {
             combo->select(draft_.gameplay.gc_battle_colours);
             combo->set_tooltip_text(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_GC_COLOURS_TOOLTIP")) : "This choice applies only to your view."));
         }
+        if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_BATTLE_AUDIO_VOICES"])) {
+            const auto caption = [this](const char* id, const char* fallback) {
+                return text(resources_->text ? data::to_utf8(resources_->text->text(id)) : fallback);
+            };
+            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_AUTO", "Auto"));
+            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_ORIGINAL", "32 (original)"));
+            for (const char* count : {"64", "128", "256"}) combo->add_item(text(count));
+            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_128_SCALED", "128, scaled sound limits (not original)"));
+            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_256_SCALED", "256, scaled sound limits (not original)"));
+            combo->select(draft_.gameplay.battle_audio_voices);
+            combo->set_tooltip_text(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_TOOLTIP", "How many sounds can play at once in a battle."));
+        }
         if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_SELECTION_HOTKEYS"])) {
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_OFF")) : "TEXT_EAWR_OFF"));
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_ON")) : "TEXT_EAWR_ON"));
@@ -1489,6 +1510,7 @@ void EawrOptionsScreen::update_tweaks_dirty() {
         || draft_.gameplay.fit_radar_to_galaxy != committed_.gameplay.fit_radar_to_galaxy
         || draft_.gameplay.space_pauses_galactic != committed_.gameplay.space_pauses_galactic
         || draft_.gameplay.gc_battle_colours != committed_.gameplay.gc_battle_colours
+        || draft_.gameplay.battle_audio_voices != committed_.gameplay.battle_audio_voices
         || draft_.gameplay.galactic_build_tray != committed_.gameplay.galactic_build_tray
         || draft_.gameplay.animated_loading_background != committed_.gameplay.animated_loading_background
         || draft_.gameplay.hover_owner_names != committed_.gameplay.hover_owner_names
@@ -1595,6 +1617,11 @@ void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
     const std::string name = utf8(id);
     if (page_ == Page::tweaks && name == "IDC_GC_BATTLE_COLOURS" && (index == 0 || index == 1)) {
         draft_.gameplay.gc_battle_colours = static_cast<int>(index);
+        update_tweaks_dirty();
+        return;
+    }
+    if (page_ == Page::tweaks && name == "IDC_BATTLE_AUDIO_VOICES" && index >= 0 && index < presentation::ui::battle_audio_voice_choices) {
+        draft_.gameplay.battle_audio_voices = static_cast<int>(index);
         update_tweaks_dirty();
         return;
     }
@@ -1830,6 +1857,7 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.gameplay.fit_radar_to_galaxy = draft_.gameplay.fit_radar_to_galaxy;
         committed_.gameplay.space_pauses_galactic = draft_.gameplay.space_pauses_galactic;
         committed_.gameplay.gc_battle_colours = draft_.gameplay.gc_battle_colours;
+        committed_.gameplay.battle_audio_voices = draft_.gameplay.battle_audio_voices;
         committed_.gameplay.galactic_build_tray = draft_.gameplay.galactic_build_tray;
         committed_.gameplay.animated_loading_background = draft_.gameplay.animated_loading_background;
         committed_.gameplay.hover_owner_names = draft_.gameplay.hover_owner_names;
@@ -1890,6 +1918,7 @@ void EawrOptionsScreen::defaults_page() {
         draft_.gameplay.fit_radar_to_galaxy = defaults.gameplay.fit_radar_to_galaxy;
         draft_.gameplay.space_pauses_galactic = defaults.gameplay.space_pauses_galactic;
         draft_.gameplay.gc_battle_colours = defaults.gameplay.gc_battle_colours;
+        draft_.gameplay.battle_audio_voices = defaults.gameplay.battle_audio_voices;
         draft_.gameplay.galactic_build_tray = defaults.gameplay.galactic_build_tray;
         draft_.gameplay.animated_loading_background = defaults.gameplay.animated_loading_background;
         draft_.gameplay.hover_owner_names = defaults.gameplay.hover_owner_names;

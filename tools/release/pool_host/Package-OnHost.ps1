@@ -14,6 +14,7 @@
 # Stages a clean copy of the source tree (the slot is not touched afterwards), then runs tools/release/package_release.py there with
 # the pinned patched Godot (-Godot), the pinned manager artifact (-LauncherArtifact) and --with-mods-manager. Prints
 # "EAWR-RELEASE FILE <path> <bytes> <sha256>" for every archive. The private symbol archive goes to <Base>\release-kit\symbols-<kind>.
+#   -NotesFile      release notes (the release body) for update-manifest.json: a path inside the source tree (host_package.py --notes-file).
 #   -NoSymbols      owner TEST kit: skip private symbol retention (package_release.py --no-symbols); refused with -Public.
 #   -BuildDir       defaults to out\build\windows-clang-ninja-relay, the preset the release tree is built with; -Kind debug needs
 #                   -BuildDir out\build\release-clang-debug (where Build-DebugOnHost.ps1 builds).
@@ -23,7 +24,7 @@ param(
     [string]$Slot = '0', [string]$ViewerZip = '', [string]$Tag = '',
     [string]$RevisedLayer = $env:EAWR_REVISED_LAYER_DIR, [switch]$AllowMissingRevisedLayer, [switch]$Public, [switch]$NoSymbols,
     [string]$BuildDir = 'out\build\windows-clang-ninja-relay', [string]$InputsDir = '', [string]$KitName = 'release-kit', [string]$ViewerTree = '', [string]$Tree = '',
-    [string]$PlanSha256 = '', [string]$InputDir = ''
+    [string]$PlanSha256 = '', [string]$InputDir = '', [string]$NotesFile = ''
 )
 $ErrorActionPreference = 'Stop'
 function Say([string]$t) { [Console]::Out.WriteLine($t); [Console]::Out.Flush() }
@@ -115,6 +116,7 @@ if ($RevisedLayer) { $args += @('--revised-layer', $RevisedLayer) }
 if ($AllowMissingRevisedLayer) { $args += '--allow-missing-revised-layer' }
 if ($Public) { $args += '--public' }
 if ($NoSymbols) { $args += '--no-symbols' }
+if ($NotesFile) { $args += @('--notes-file', $NotesFile) }
 if ($Kind -eq 'debug') { $args += '--debug' }
 Say ("python " + ($args -join ' '))
 $log = Join-Path $stage 'package.log'

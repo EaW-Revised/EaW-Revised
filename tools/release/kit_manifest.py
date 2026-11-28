@@ -34,6 +34,8 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
+import stat
 import re
 import shutil
 import subprocess
@@ -42,6 +44,37 @@ from pathlib import Path
 
 SCHEMA = "eawr-kit-manifest/1"
 MANIFEST_NAME = "kit-manifest.json"
+OWNER_CHANGES = "owner-changes.md"
+
+
+def reject_path_links(path):
+    for part in reversed((path, *path.parents)):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError(f"owner changes path contains a link or reparse point: {part}")
+
+
+def owner_changes_path(work):
+    """The only editable input reserved by a cut; reject filesystem redirects."""
+    path = Path(os.path.abspath(work)) / OWNER_CHANGES
+    reject_path_links(path)
+    if not stat.S_ISREG(path.stat().st_mode) or path.stat().st_nlink != 1:
+        raise ValueError("owner changes is not a regular file")
+    return path
+
+
+def read_owner_changes(work, recorded):
+    path = owner_changes_path(work)
+    if recorded != str(path):
+        raise ValueError("cut record redirects the owner changes path")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError("owner changes is not a regular file")
+        return stream.read()
+
 SIDECAR_SUFFIX = ".zip.manifest.json"
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")

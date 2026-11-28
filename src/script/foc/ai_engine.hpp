@@ -580,6 +580,19 @@ struct AttackPositioning {
     sim::EntityId target{};      // the attack target of its last move to an ideal position
 };
 
+// WTA-24 (legacy #732): a unit whose current movement Lua locked. While it holds, the free store and the plans'
+// selections do not take the unit. The lock is committed in the same turn as the order it holds, which the sim applies
+// after the commit: from two frames on (the grace of the movement-finished signal, EX-31) the lock binds to the order
+// the unit then carries, and it ends when that order is replaced or cancelled or the movement is over.
+inline constexpr std::int64_t order_lock_grace_frames = 2;
+struct OrderLock {
+    std::int64_t frame{};         // the frame the lock was committed
+    bool bound{};                 // the locked order has been seen (set at the first judged frame)
+    std::uint64_t issued{};       // the issue tick of that order: another tick means it was replaced
+};
+// Why Lock_Current_Orders refuses a unit (L-57): only an AI player's, mobile, not yet locked object takes the lock.
+enum class OrderLockCheck : std::uint8_t { ok, dead, not_ai, immobile, already_locked };
+
 // #957 (SCH-04): a goal whose plan script waits for an attach budget.
 struct PendingAttach {
     tactical::PlayerId player{};
@@ -713,6 +726,7 @@ struct PlayerAi {
     std::map<std::uint64_t, Block> blocks;
     std::map<std::uint64_t, std::uint64_t> plan_of_instance;
     std::map<sim::EntityId, AttackPositioning> positioning;
+    std::map<sim::EntityId, OrderLock> order_locks; // WTA-24: the player's units with locked movement (key: a squadron's container)
     tactical::PlayerId player{};
     const PlayerType* type{};
     const Template* mode_template{};
@@ -1086,6 +1100,10 @@ public:
     [[nodiscard]] const GlobalValues& globals() const noexcept { return globals_; }
     // A unit's type as the goal system counts it (a squadron container's squadron type).
     [[nodiscard]] bool in_freestore(const ViewUnit& unit, tactical::PlayerId player) const;
+    // WTA-24 (legacy #732): whether Lock_Current_Orders takes this object now, and whether its movement is locked. A craft
+    // answers for its squadron's container.
+    [[nodiscard]] OrderLockCheck order_lock_check(sim::EntityId unit) const;
+    [[nodiscard]] bool order_locked(sim::EntityId unit) const;
     // FH-11, AI-08: a freestore unit the freestore's unit service calls On_Unit_Service for: one
     // that no goal has reserved for its plan (#782).
     [[nodiscard]] bool unit_service(const ViewUnit& unit, tactical::PlayerId player) const;
@@ -1127,7 +1145,7 @@ public:
         for (const auto& p : players_) {
             const auto prefix = "gc.ai.player" + std::to_string(p.player);
             m.row(prefix + ".goals", p.proposed, p.active, p.targets, p.functions);
-            m.row(prefix + ".execution", p.running, p.taskforces, p.blocks, p.plan_of_instance, p.positioning, p.tasks,
+            m.row(prefix + ".execution", p.running, p.taskforces, p.blocks, p.plan_of_instance, p.positioning, p.order_locks, p.tasks,
                 p.reserved, p.assigned, p.reserved_pool, p.reserved_pool_tokens, p.reserved_credits);
             m.row(prefix + ".learning", p.activations, p.goal_outcomes, p.plan_outcomes, p.plan_success,
                 p.goal_success, p.unit_survival, p.target_goal_success, p.target_plan_success);
@@ -1356,6 +1374,8 @@ private:
     void service_corrupt_systems();
     // WTA-26 to WTA-28: attack positioning of the flagged units.
     void service_attack_positioning();
+    // WTA-24: ends the locks whose movement is over (or whose unit is gone).
+    void service_order_locks();
     [[nodiscard]] math::Vec3 ideal_attack_position(const ViewUnit& target, Real half, tactical::PlayerId player) const;
     void emit_call(const Plan& plan, const TaskForce& taskforce, std::string_view event, authoritative::ValueList arguments);
     void emit_thread_event(const Plan& plan, const TaskForce& taskforce, std::string_view event,

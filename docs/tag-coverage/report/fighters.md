@@ -864,7 +864,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Spawned_Squadron_Delay_Seconds | applied | whole class (src/units/unit_motion.cpp) | FL-05 | — | src/units/unit_motion.cpp | basis: auto |
-| Starting_Spawned_Units_Tech_0 | applied | galactic auto-resolve (src/campaign/auto_resolve_strength.cpp); GC space scene (src/units/unit_motion.cpp); whole class (src/units/unit_motion.cpp) | WAR-23; WGT-58, WGT-59; FL-02 | — | src/campaign/auto_resolve_strength.cpp; src/units/unit_motion.cpp |  Galactic auto-resolve gathering and strength use the validated original-type table (WAR-15..26); live roster binding remains with the conflict integration consumer. GC space scene consumer: docs/behaviour/galactic-space-entry.md.; basis: reviewed |
+| Starting_Spawned_Units_Tech_0 | applied | galactic auto-resolve (src/campaign/auto_resolve_strength.cpp); GC space scene (src/units/unit_motion.cpp); whole class (src/units/unit_motion.cpp) | WAR-23; WGT-58, WGT-59; FL-02, FL-22 | — | src/campaign/auto_resolve_strength.cpp; src/units/unit_motion.cpp |  Galactic auto-resolve gathering and strength use the validated original-type table (WAR-15..26); live roster binding remains with the conflict integration consumer. GC space scene consumer: docs/behaviour/galactic-space-entry.md. FL-22 (not verified): repeated starting types retain ordered entries but use the first matching type count in the selected tier, including zero; reserve matching remains independent.; basis: reviewed |
 
 ## SpaceUnit, Squadron
 

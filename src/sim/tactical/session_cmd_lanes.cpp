@@ -1073,9 +1073,8 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
             redirected = applied.value().damage;
             phase.impl_->end_depleted_defend(live, phase.tick, applied.value().storm_shield_branch);
         } else {
-            const auto amount = math::multiply(hit.amount, hit.take_damage_multiplier);
-            if (!amount) return core::Result<void>::failure(amount.error());
-            redirected = apply_damage(*recipient_profile, *live.durability, hull_target, amount.value());
+            redirected = apply_damage(*recipient_profile, *live.durability, hull_target,
+                scale_by_mode(hit.amount, hit.take_damage_multiplier));
         }
         if (redirected.invalid_target)
             return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
@@ -1116,9 +1115,8 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
         phase.impl_->end_depleted_defend(unit->second, phase.tick, applied.value().storm_shield_branch);
         outcome = applied.value().damage;
     } else {
-        const auto amount = math::multiply(damage->amount, unit->second.take_damage_mode);
-        if (!amount) return core::Result<void>::failure(amount.error());
-        outcome = apply_damage(*profile, *unit->second.durability, damage->hardpoint, amount.value());
+        outcome = apply_damage(*profile, *unit->second.durability, damage->hardpoint,
+            scale_by_mode(damage->amount, unit->second.take_damage_mode));
     }
     if (outcome.invalid_target)
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,

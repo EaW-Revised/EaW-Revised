@@ -174,6 +174,8 @@ class PreparedCampaignViewContracts(unittest.TestCase):
             'const live_session::PreparedBattle&', 'const PreparedBattle&').replace(
             '    auto& placed_ships_ = draw_bindings_->placed_ships;\n', '')
         local_loop = block(local, 'for (const battle::StartUnit& unit : start_->units)')
+        # MAT-11 (#8554): the loop reads `attract`, which the harness declares; keep the copy honest.
+        self.assertIn('if (!attract) ship.colour_record = unit.record;', local_loop)
         replay_loop = block(replay, 'for (const tactical::UnitState& unit : setup.units)')
         local_metadata = next(line.strip() for line in local.splitlines() if line.strip().startswith('start_ ='))
         replay_metadata = next(line.strip() for line in replay.splitlines()
@@ -240,6 +242,7 @@ int instance_yaw_degrees''')
   data::Catalog catalog;
   struct { std::optional<skirmish::SkirmishStart> start; } prepared{authored};
   auto* local=&prepared;
+  const bool attract=false; // the copied loop reads the preparation stage's `attract`; a campaign start is not an attract
   __LOCAL_METADATA__
   __LOCAL_LOOP__
   return true;

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace eawr::viewer {
@@ -19,6 +20,14 @@ inline bool room_capacity_note_due(std::uint32_t held, std::uint32_t wanted, std
     if (wanted <= held || wanted <= noted) return false;
     noted = wanted;
     return true;
+}
+
+// The chat line for that case, or nothing. ONLINE rooms only (as on main): an online room is sized to the campaign it opened on, so its
+// host may pick a campaign with more seats than it holds. A LAN room reserves the catalog maximum and never needs the line.
+inline std::string room_capacity_note(bool online, std::uint32_t held, std::uint32_t wanted, std::uint32_t& noted) {
+    if (!online || !room_capacity_note_due(held, wanted, noted)) return {};
+    return "This room holds " + std::to_string(held) + " players; the campaign has room for " + std::to_string(wanted)
+        + ". Open the room again to hold more.";
 }
 
 // Which of the two tabs are drawn, and which one is selected. A tab with no campaign behind it is an empty box (the

@@ -419,7 +419,7 @@ core::Result<EffectiveObject> Catalog::resolve_in(const std::string_view object_
             }
             XmlNode effective = tag;
             std::optional<XmlNode> displaced;
-            std::optional<InheritedValue> inherited_real;
+            core::HeapOptional<InheritedValue> inherited_real;
             if (existed) displaced = occurrences.back().value;
             if (existed && tag.merge_mode != MergeMode::merge && tag.children.empty() && retail::is_placeholder(tag.raw_text)) {
                 const auto& previous = occurrences.back();

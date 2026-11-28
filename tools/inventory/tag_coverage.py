@@ -421,10 +421,12 @@ def scene_command(args: argparse.Namespace) -> int:
         print(f"tag_coverage: {len(problems)} trace entries did not join", file=sys.stderr)
         for problem in problems[:20]:
             print(f"tag_coverage: {problem}", file=sys.stderr)
-    for failure in failures[:50]:
+    # Every complaint is printed up to a generous cap: a red run with 90+ rows otherwise hides the ones a PR just added.
+    shown = 500
+    for failure in failures[:shown]:
         print(f"tag_coverage: {failure}", file=sys.stderr)
-    if len(failures) > 50:
-        print(f"tag_coverage: ... and {len(failures) - 50} more", file=sys.stderr)
+    if len(failures) > shown:
+        print(f"tag_coverage: ... and {len(failures) - shown} more", file=sys.stderr)
     if failures:
         print("tag_coverage: update the row's area shard under docs/tag-coverage/ (docs/tag-coverage.md, 'Changing a row')",
               file=sys.stderr)

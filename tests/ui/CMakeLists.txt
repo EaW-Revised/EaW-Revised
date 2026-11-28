@@ -52,6 +52,12 @@ target_compile_features(ui_superlaser_switch_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_superlaser_switch_tests)
 add_test(NAME ui_superlaser_switch_contracts COMMAND ui_superlaser_switch_tests)
 
+add_executable(ui_tooltip_panel_tests tooltip_panel_tests.cpp)
+target_link_libraries(ui_tooltip_panel_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_tooltip_panel_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_tooltip_panel_tests)
+add_test(NAME ui_tooltip_panel_contracts COMMAND ui_tooltip_panel_tests)
+
 # UI-05 (#191): the font extraction tool on synthetic fonts; the real-executable
 # checks run when EAWR_EAW_GAME_ROOT is set.
 find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
@@ -112,6 +118,13 @@ target_compile_features(ui_build_tray_files_tests PRIVATE cxx_std_20)
 target_compile_definitions(ui_build_tray_files_tests PRIVATE EAWR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 eawr_target_project_warnings(ui_build_tray_files_tests)
 add_test(NAME ui_build_tray_files_contracts COMMAND ui_build_tray_files_tests)
+# GIB-02, GIB-05..07: the planet income breakdown tooltip's Revised layer file and formatter (#6680).
+add_executable(ui_income_breakdown_tests income_breakdown_tests.cpp)
+target_link_libraries(ui_income_breakdown_tests PRIVATE eawr::ui_model eawr::sim)
+target_compile_features(ui_income_breakdown_tests PRIVATE cxx_std_20)
+target_compile_definitions(ui_income_breakdown_tests PRIVATE EAWR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+eawr_target_project_warnings(ui_income_breakdown_tests)
+add_test(NAME ui_income_breakdown_contracts COMMAND ui_income_breakdown_tests)
 # PL-05..PL-08: the selected-ship path line builder.
 add_executable(ui_path_lines_tests path_lines_tests.cpp)
 target_link_libraries(ui_path_lines_tests PRIVATE eawr::ui_model eawr::sim)

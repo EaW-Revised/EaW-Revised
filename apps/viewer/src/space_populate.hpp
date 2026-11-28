@@ -1,5 +1,6 @@
 #pragma once
 
+#include "undrawn_live_log.hpp"
 #include "idle_clips.hpp"
 #include "battle_scene.hpp"
 #include "compose_texture_cache.hpp"
@@ -374,6 +375,8 @@ private:
     bool classify_arrivals(ComposeContext& context, std::size_t first_ship, std::size_t first_decision);
     // classify_arrivals one ship at a time, then its closing pass (the attract load runs them as separate steps).
     bool classify_arrival(ComposeContext& context, std::size_t ship_index);
+    void log_undrawn(const Options::PlacedShip& ship, UndrawnRow row, const std::string& detail);
+    void reject_upload(std::string detail);
     bool finish_classify(ComposeContext& context, std::size_t first_decision);
     std::optional<std::size_t> bind_composed_idle(ComposeContext& context, ComposeBatch& batch,
         const scene::Placement& placement, const assets::Model& model);
@@ -631,6 +634,8 @@ private:
     std::vector<std::string> live_undrawn_;
     std::vector<std::string> launch_slots_undrawn_;
     std::vector<std::string> projectile_slots_undrawn_;
+    // #8799: godot.log lines for live units without a drawn placement or a refused upload.
+    UndrawnLiveLog undrawn_log_;
     // #81: per placed ship, the index in clips_ of its PlacedShip::clip, and
     // the skinned pieces that clip poses; "<object> <clip>" -> binding status.
     struct LiveClipInstance final { std::size_t ship{}; sim::EntityId entity{}; sim::AssetId asset{}; };

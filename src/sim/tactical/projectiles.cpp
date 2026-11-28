@@ -741,6 +741,7 @@ void append_projectile(std::vector<std::uint8_t>& bytes, const Projectile& proje
         sim::detail::append_i64(bytes, projectile.ion_stun->speed_reduction.raw());
         sim::detail::append_i64(bytes, projectile.ion_stun->rate_reduction.raw());
         sim::detail::append_u32(bytes, projectile.ion_stun->stack ? 1U : 0U);
+        if (projectile.ion_stun->radius.raw() > 0) sim::detail::append_i64(bytes, projectile.ion_stun->radius.raw()); // IS-08; zero keeps stock hashes
     }
     if (projectile.disable_engines_frames) sim::detail::append_u32(bytes, *projectile.disable_engines_frames);
     if (projectile.blast.enabled()) {

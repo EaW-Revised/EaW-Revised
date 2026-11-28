@@ -253,6 +253,9 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
             tables_.units.push_back(std::move(unit));
             return;
         }
+        // PL-20: AI type metadata belongs to the purchase type, including logical
+        // squadrons, upgrades and carried heroes that do not load a physical body.
+        unit.tech_level = count(*object, "Tech_Level", false).value_or(0);
         unit.valid_target = flag(*object, "Is_Valid_Target", false).value_or(true);
         unit.special_weapon = has_behavior(*object, "SPECIAL_WEAPON");
         unit.star_base = has_behavior(*object, "DUMMY_STAR_BASE");

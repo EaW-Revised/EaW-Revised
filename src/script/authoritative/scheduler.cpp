@@ -1,5 +1,7 @@
 #include "scheduler_internal.hpp"
 
+#include "eawr/core/gc_ai_stats.hpp"
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/sim/world.hpp"
@@ -10,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -219,6 +222,7 @@ void pump_threads(Instance& instance) {
 }
 
 void service_instance(Instance& instance, ::std::uint64_t tick, bool host_paced, ::std::uint64_t time_tick) {
+    const ::eawr::gc_profile::LuaScope lua_scope; // diagnostics only (async AI T1): script-engine time per faction service
     if (!instance.inbox.empty() || !host_paced) instance.sync_graph_dirty = true;
     instance.rolled_back = false;
     instance.fault_diagnostic.reset();
@@ -660,6 +664,7 @@ ManagedHandleWork ScriptScheduler::managed_handle_work() const noexcept { return
 
 core::Result<void> ScriptScheduler::create_instance(const ::std::uint64_t id, ::std::string_view root_module,
     bool* initial_syntax_error) {
+    const ::eawr::gc_profile::LuaScope lua_scope; // diagnostics only (async AI T1): instance creation runs the root chunk
     impl_->invalidate_state();
     if (initial_syntax_error) *initial_syntax_error = false;
     using namespace ::eawr::script::sflua;
@@ -1054,6 +1059,8 @@ core::Result<ServiceReport> ScriptScheduler::service(
                 }
             };
             ::std::size_t last_begin = 0, last_end = 0;
+            // Diagnostics only (async AI T1): the last chain publishes after the loop (after the census), so its timer lives out here.
+            ::std::optional<::eawr::gc_profile::ChainTimer> last_chain_timer;
             for (::std::size_t begin = 0;;) {
                 const bool owned = begin < owners_end;
                 ::std::size_t end = begin;
@@ -1063,6 +1070,9 @@ core::Result<ServiceReport> ScriptScheduler::service(
                     end = order.size();
                 }
                 const bool last = owned ? end == owners_end && !tail : true;
+                // Diagnostics only (async AI T1): this owner's chain, from its selection to its publication, for the per-faction counters.
+                ::std::optional<::eawr::gc_profile::ChainTimer> loop_chain_timer;
+                (last ? last_chain_timer : loop_chain_timer).emplace(owned ? order[begin].first : 0, static_cast<bool>(options.chain_of), end - begin);
                 if (options.chain_of && last && begin == end && !impl_->managed_handles) break;
                 if (options.begin_chain) {
                     chain_scope.reset();
@@ -1188,6 +1198,7 @@ core::Result<ServiceReport> ScriptScheduler::service(
                     managed_work.released = 0;
                 }
             }
+            last_chain_timer.reset(); // the last chain is published
         } catch (const ::std::exception& error) {
             impl_->aborted = true;
             for (auto* instance : ordered) instance->end_immediate();

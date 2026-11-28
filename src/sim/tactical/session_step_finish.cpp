@@ -861,8 +861,10 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
     snapshot_scope.reset();
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     if (impl_->setup.first_free_entity_id) {
-        deaths.reserve(loss_killers_.size());
+        deaths.reserve(loss_killers_.size() + despawned_.size());
         for (const auto& [id, entry] : loss_killers_) deaths.emplace_back(id, entry.second);
+        // #8670: a script despawn is not a death; the campaign return reads the marker, never a final-blow owner.
+        for (const auto id : despawned_) deaths.emplace_back(id, despawned_marker);
     }
     return core::Result<TacticalTick>::success(TacticalTick{
         impl_->completed_tick,

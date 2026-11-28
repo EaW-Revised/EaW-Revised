@@ -39,12 +39,15 @@ void EawrLanLobby::fill_host_seats() {
         // is the one the room opens on (the host's last pick), a co-op one sized to its side's human slots.
         seats->hide();
         if (auto* label = EAWR_CONTROL(EawrUiLabel, "IDC_TEXT_HOST_CLAN")) label->hide();
-        const sim::galactic::MpLobbyCampaign* hostable = nullptr;
-        if (impl_->galactic_backend && impl_->galactic_backend->content_ready())
-            hostable = net::galactic_lobby_host_campaign(impl_->galactic_backend->campaigns(), impl_->galactic_host_campaign);
-        const auto capacity = hostable ? net::galactic_lobby_max_humans(*hostable, seat_limit, impl_->staging_dialog_rows)
-                                       : std::min(seat_limit, static_cast<std::uint32_t>(sim::galactic::galactic_max_human_seats));
-        if (hostable != nullptr) impl_->galactic_capacity_fitted = true;
+        // A LAN room reserves the catalog maximum (a campaign pick then changes only admission). An online room is sized as it always
+        // was, to the campaign it opens on: the relay publishes that size, so the online room list reads as before.
+        const bool online = impl_->join_selection.source() == model::LobbySourceKind::online;
+        std::uint32_t capacity = std::min(seat_limit, static_cast<std::uint32_t>(sim::galactic::galactic_max_human_seats));
+        if (impl_->galactic_backend && impl_->galactic_backend->content_ready()) {
+            const auto& campaigns = impl_->galactic_backend->campaigns();
+            capacity = net::galactic_lobby_room_capacity(campaigns, impl_->galactic_host_campaign, online, seat_limit, impl_->staging_dialog_rows);
+            impl_->galactic_capacity_fitted = !online || net::galactic_lobby_host_campaign(campaigns, impl_->galactic_host_campaign) != nullptr;
+        }
         if (capacity >= 2) {
             impl_->human_owners.resize(capacity);
             std::iota(impl_->human_owners.begin(), impl_->human_owners.end(), 1U);
@@ -134,30 +137,6 @@ void EawrLanLobby::begin_hosting() {
 bool EawrLanLobby::publish_staging_selection() {
     if (!impl_->host || !match_->lobby_state()) return true;
     return match_->lobby_game(staging_options(impl_->selection));
-}
-
-std::uint32_t EawrLanLobby::galactic_wanted_humans(const sim::galactic::MpLobbyCampaign& campaign) const {
-    return net::galactic_lobby_max_humans(campaign, impl_->galactic_seat_limit, impl_->staging_dialog_rows);
-}
-
-void EawrLanLobby::reopen_galactic_room(net::GalacticLobbyOptions options, const std::uint32_t humans) {
-    Impl& impl = *impl_;
-    const std::string game = impl.game;
-    impl.human_owners.resize(humans);
-    std::iota(impl.human_owners.begin(), impl.human_owners.end(), 1U);
-    // The same steps as a fresh host (begin_hosting): host() closes the old room first.
-    match_->configure_seats(impl.human_owners);
-    match_->configure_staging_capacity(true);
-    match_->set_port_mapping(impl.host_port_mapping);
-    configure_staging();
-    match_->host(options_.game_port);
-    if (const auto refusal = host_galactic_game(&options)) {
-        match_->cancel();
-        show_failure(*refusal);
-        return;
-    }
-    open_staging(true, game, {});
-    note_chat(model::ChatKind::normal, "The room was opened again for this campaign: it holds up to " + std::to_string(humans) + " players.");
 }
 
 void EawrLanLobby::configure_staging() {

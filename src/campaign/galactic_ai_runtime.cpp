@@ -5,11 +5,14 @@
 #include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
 #include "../script/foc/ai_script_evaluators.hpp"
+#include "../script/foc/discrete_distribution.hpp"
 #include "eawr/sim/replay.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/core/gc_load_trace.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/gc_profile.hpp"
+#include "eawr/core/host_probe.hpp"
 #include "../script/foc/galactic_ai.hpp"
 #include "../script/foc/galactic_ai_intent_commit.hpp"
 #include "../script/foc/galactic_ai_intent_refusal.hpp"
@@ -24,8 +27,15 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/sync_digest.hpp"
 #include "eawr/sim/world.hpp"
+#include "eawr/script/foc/galactic_ai_lane_role.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <string>
+#include <mutex>
+#include <thread>
+#include <functional>
 #include <set>
 #include <algorithm>
 #include <exception>
@@ -53,6 +63,107 @@ template<class T> core::Result<T> absent(std::string name) {
 }
 // The async lane's native component: sim-owned (outbox, inbox, billing view), so it is digested live every tick (W1 S4).
 constexpr std::string_view async_lane_component = "galactic-async";
+using foc::LaneRole;
+// Async step 4: where the lane thread's own worker pool comes from (the platform registers it; the campaign layer has no pool of its own).
+GalacticAiLaneExecutorFactory& lane_executor_factory() { static GalacticAiLaneExecutorFactory factory; return factory; }
+std::function<bool()>& lane_start_test_hook() { static std::function<bool()> hook; return hook; }
+// EAWR_GCAI_LANE=off (or 0) keeps the window bodies on the main thread (same schedule, same results); anything else leaves the lane thread on.
+bool lane_thread_requested() {
+    const std::string text = foc::galactic_ai_lane_setting();
+    return !(text == "off" || text == "0" || text == "false" || text == "no");
+}
+// Async step 4: the lane's worker pool runs the window body's partitions on its own threads. Those threads are lane threads too: every
+// partition runs marked as the lane, so a LaneRole field resolves to the lane's copy there (not the sim's: a worker that read the sim's
+// copy would reach the live session while the sim steps it).
+class LaneExecutor final : public sim::PartitionExecutor {
+public:
+    explicit LaneExecutor(std::shared_ptr<const sim::PartitionExecutor> inner) : inner_(std::move(inner)) {}
+    [[nodiscard]] std::size_t worker_count() const noexcept override { return inner_->worker_count(); }
+    [[nodiscard]] core::Result<void> execute(std::size_t count, const std::function<void(std::size_t)>& partition) const override {
+        return inner_->execute(count, marked(partition));
+    }
+    [[nodiscard]] core::Result<void> execute_phase(std::string_view phase, std::size_t count,
+        const std::function<void(std::size_t)>& partition) const override {
+        return inner_->execute_phase(phase, count, marked(partition));
+    }
+private:
+    struct Mark {
+        const bool lane_before{foc::galactic_ai_lane_thread}, ai_before{gc_profile::in_ai}, role_before{gc_profile::on_lane};
+        Mark() noexcept { foc::galactic_ai_lane_thread = true; gc_profile::in_ai = true; gc_profile::on_lane = true; }
+        ~Mark() { foc::galactic_ai_lane_thread = lane_before; gc_profile::in_ai = ai_before; gc_profile::on_lane = role_before; }
+        Mark(const Mark&) = delete; Mark& operator=(const Mark&) = delete;
+    };
+    static std::function<void(std::size_t)> marked(const std::function<void(std::size_t)>& partition) {
+        return [&partition](std::size_t index) { const Mark mark; partition(index); };
+    }
+    std::shared_ptr<const sim::PartitionExecutor> inner_;
+};
+// Async step 4: the one AI lane thread. It runs one job at a time (a window body) and marks itself as the lane for its whole life, so
+// every LaneRole field resolves to the lane's copy on it.
+class LaneThread {
+public:
+    LaneThread() = default;
+    LaneThread(const LaneThread&) = delete;
+    LaneThread& operator=(const LaneThread&) = delete;
+    ~LaneThread() { stop(); }
+    // False: the thread could not start (the runtime then keeps the body inline).
+    [[nodiscard]] bool start() noexcept {
+        try { if (lane_start_test_hook() && !lane_start_test_hook()()) return false; thread_ = std::thread([this] { loop(); }); return true; } catch (...) { return false; }
+    }
+    // One job at a time: the caller waits for the previous one (wait) before it submits the next.
+    [[nodiscard]] bool submit(std::function<void()> job) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (!thread_.joinable() || stopping_ || running_) return false;
+            job_ = std::move(job); running_ = true;
+        }
+        wake_.notify_one();
+        return true;
+    }
+    // Blocks until the submitted job has finished; true when it had to wait.
+    bool wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!running_) return false;
+        done_.wait(lock, [this] { return !running_; });
+        return true;
+    }
+    void stop() noexcept {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        wake_.notify_one();
+        if (thread_.joinable()) thread_.join();
+    }
+private:
+    void loop() {
+        foc::galactic_ai_lane_thread = true;
+        gc_profile::in_ai = true;
+        gc_profile::on_lane = true; // the thread role of every scope that runs here (diagnostic label)
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [this] { return stopping_ || (running_ && job_); });
+                if (!job_) return; // stopping with nothing to run
+                job = std::move(job_); job_ = nullptr;
+            }
+            foc::galactic_ai_lane_running.store(true, std::memory_order_relaxed);
+            try { job(); } catch (...) {}
+            foc::galactic_ai_lane_running.store(false, std::memory_order_relaxed);
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                running_ = false;
+            }
+            done_.notify_all();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    std::function<void()> job_;
+    bool running_{}, stopping_{};
+    std::thread thread_;
+};
 class MeasuredState final : public ga::StateContributor {
 public:
     MeasuredState(std::shared_ptr<ComposedGalacticAiState> owner, std::shared_ptr<GalacticAiDigestWork> work)
@@ -118,42 +229,47 @@ public:
             session.next_entity_id(), session.next_native_invasion_id(), session.clock().pause_depth});
         verify_ = verify;
     }
-    void close() noexcept { cut_.reset(); }
+    void close() noexcept { cut_.reset(); parked_.reset(); }
+    // Late inline: between a window's cut and its body the cut waits, and every read goes to the live session as it does outside a window.
+    void park() noexcept { parked_ = std::move(cut_); }
+    void unpark() noexcept { if (parked_) { cut_ = std::move(parked_); parked_.reset(); } }
+    // Async step 4: the cut moves to the lane thread's own input; this one reads the live session again.
+    void hand_cut_to(WindowInput& other) noexcept { other.cut_ = std::move(cut_); cut_.reset(); other.parked_.reset(); other.verify_ = verify_; }
     [[nodiscard]] bool is_open() const noexcept { return cut_.has_value(); }
     // The window reserved its identity blocks: the world's counters moved to these ends.
     void reserved(sim::EntityId next, std::uint64_t next_invasion) noexcept {
         if (cut_) { cut_->next_entity_id = next; cut_->next_invasion_id = next_invasion; }
     }
     [[nodiscard]] std::shared_ptr<const ga::gc::GalacticSnapshot> snapshot() const override {
-        if (!cut_) return live_->snapshot();
+        if (!cut_) { foc::galactic_ai_sim_trip(); return live_->snapshot(); }
         const auto* view = barrier_view();
         if (view) { reads_.fetch_add(1, std::memory_order_relaxed); return view->snapshot(); }
         return note(cut_->snapshot, [&] { return live_->snapshot(); });
     }
     [[nodiscard]] const ga::gc::PlanetGraph* graph() const override {
-        return cut_ ? note(cut_->graph, [&] { return live_->graph(); }) : live_->graph();
+        return cut_ ? note(cut_->graph, [&] { return live_->graph(); }) : (foc::galactic_ai_sim_trip(), live_->graph());
     }
     [[nodiscard]] std::uint64_t completed_tick() const override {
-        return cut_ ? note(cut_->completed_tick, [&] { return live_->completed_tick(); }) : live_->completed_tick();
+        return cut_ ? note(cut_->completed_tick, [&] { return live_->completed_tick(); }) : (foc::galactic_ai_sim_trip(), live_->completed_tick());
     }
     [[nodiscard]] sim::EntityId next_entity_id() const override {
-        if (!cut_) return live_->next_entity_id();
+        if (!cut_) { foc::galactic_ai_sim_trip(); return live_->next_entity_id(); }
         const auto* view = barrier_view();
         if (view) { reads_.fetch_add(1, std::memory_order_relaxed); return view->next_entity_id(); }
         return note(cut_->next_entity_id, [&] { return live_->next_entity_id(); });
     }
     [[nodiscard]] std::uint64_t next_native_invasion_id() const {
-        if (!cut_) return live_->next_native_invasion_id();
+        if (!cut_) { foc::galactic_ai_sim_trip(); return live_->next_native_invasion_id(); }
         const auto* view = barrier_view();
         if (view) { reads_.fetch_add(1, std::memory_order_relaxed); return view->next_native_invasion_id(); }
         return note(cut_->next_invasion_id, [&] { return live_->next_native_invasion_id(); });
     }
     [[nodiscard]] std::uint64_t galactic_frame() const {
-        return cut_ ? note(cut_->galactic_frame, [&] { return live_->clock().galactic_frame; }) : live_->clock().galactic_frame;
+        return cut_ ? note(cut_->galactic_frame, [&] { return live_->clock().galactic_frame; }) : (foc::galactic_ai_sim_trip(), live_->clock().galactic_frame);
     }
     // The campaign setup is immutable; its address is part of the cut.
     [[nodiscard]] const ga::gc::GalacticSetup& setup() const override {
-        return cut_ ? *note(cut_->setup, [&] { return &live_->setup(); }) : live_->setup();
+        return cut_ ? *note(cut_->setup, [&] { return &live_->setup(); }) : (foc::galactic_ai_sim_trip(), live_->setup());
     }
     [[nodiscard]] std::uint64_t pause_depth() const override {
         return cut_ ? note(cut_->pause_depth, [&] { return static_cast<std::uint64_t>(live_->clock().pause_depth); })
@@ -181,12 +297,31 @@ private:
     }
     Session* const& live_;
     const std::unique_ptr<Session::NativeActionBarrier>& barrier_;
-    std::optional<Cut> cut_;
+    // A cut that is always a constructed value plus a flag, not std::optional<Cut>: GCC 14 cannot prove the optional's storage
+    // initialised on the shared_ptr destroy path once this is inlined into start_lane (-Werror=maybe-uninitialized on Linux).
+    class Held {
+    public:
+        void emplace(Cut&& next) noexcept { value_ = std::move(next); engaged_ = true; }
+        void reset() noexcept { value_ = Cut{}; engaged_ = false; }
+        Held& operator=(Held&& other) noexcept {
+            if (this != &other) { value_ = std::move(other.value_); engaged_ = other.engaged_; other.reset(); }
+            return *this;
+        }
+        explicit operator bool() const noexcept { return engaged_; }
+        [[nodiscard]] bool has_value() const noexcept { return engaged_; }
+        Cut* operator->() noexcept { return &value_; }
+        const Cut* operator->() const noexcept { return &value_; }
+    private:
+        Cut value_{};
+        bool engaged_{};
+    };
+    Held cut_, parked_;
     bool verify_{};
     mutable std::atomic<std::uint64_t> reads_{}, mismatches_{};
 };
 class Runtime final : public ga::Services, public std::enable_shared_from_this<Runtime> {
 public:
+    ~Runtime() { quiesce_lane(); }
     std::shared_ptr<const GalacticAiRuntimeSetup> setup;
     GalacticAiRuntimeProviders providers;
     std::shared_ptr<GalacticStoryLink> story_link; // the story scripts' route into the plot engine, bound at install
@@ -198,7 +333,7 @@ public:
     std::shared_ptr<ai::GalacticWorld> world;
     std::shared_ptr<ai::Engine> engine;
     std::shared_ptr<ai::GoalStateContributor> goals;
-    bool phase_active{};
+    LaneRole<bool> phase_active{};
     std::optional<ga::gc::PlayerId> tail_fault_provider;
     std::shared_ptr<ai::GalacticFunding> funding = std::make_shared<ai::GalacticFunding>();
     std::weak_ptr<ga::Manager> manager;
@@ -218,25 +353,107 @@ public:
     // and not adopted). With a nonzero adoption delay the window's publication (which carries its diagnostics and load notes) waits
     // beside it; the world adopts both at H (adopt_finished). The cut copies what the batch starts from (the adopted frontier and
     // floor, the billing log end).
-    ga::OutboxBatch lane_batch{ga::synchronous_reference_schedule};
+    LaneRole<ga::OutboxBatch> lane_batch{ga::OutboxBatch(ga::synchronous_reference_schedule)};
     struct FinishedWindow {
         std::uint64_t adopt_at{};
         std::optional<GalacticAiBillingPublication> publication;
     };
-    std::optional<FinishedWindow> finished;
-    std::uint64_t finished_generation{};
+    LaneRole<std::optional<FinishedWindow>> finished;
+    LaneRole<std::uint64_t> finished_generation{};
+    // Late inline test schedule (AsyncSchedule::late_inline): a window cut at the AI tick `start` runs its body at start + K - 1 from that
+    // cut alone. The cut keeps what the body reads of the sim side (the tick, a copy of the outbox the world goes on applying from);
+    // `body_isolated` makes the body's readers use those copies. A save or a child entry finishes the body first (ScriptEngine::settle);
+    // its report waits in `held_report` for the tick the body would have run at.
+    struct PendingWindow {
+        std::uint64_t start{};
+        ga::gc::GalacticTick tick;
+    };
+    std::optional<PendingWindow> pending_window;
+    // Async step 4: while a window is open (its cut taken, its body not finished) the world's applies run the AI's intent hooks on the sim
+    // thread, and those read and write the AI's own purchase and movement rows, which the window body changes (on the lane thread, or at
+    // the body tick). Their effects wait here and run at the end of the body tick, the same in every mode (sim thread only).
+    std::vector<std::function<core::Result<void>()>> deferred_hooks;
+    bool defer_hooks{};
+    std::uint64_t defer_hooks_until{}; // the AI tick whose end runs them
+    core::Result<void> flush_deferred_hooks() {
+        defer_hooks = false;
+        auto waiting = std::move(deferred_hooks); deferred_hooks.clear();
+        for (auto& effect : waiting) if (auto done = effect(); !done) return done;
+        return core::Result<void>::success();
+    }
+    std::optional<ga::IntentOutbox> cut_outbox;
+    std::optional<ga::LaneIdentities> late_start; // the lane batch's start, taken at the cut
+    LaneRole<bool> body_isolated{}, body_barrier_begun{};
+    LaneRole<std::optional<ga::gc::GalacticTick>> body_tick; // the tick a late body runs for (the cut's), while it runs
+    struct HeldReport {
+        std::uint64_t at{};
+        auth::ServiceReport report;
+    };
+    std::optional<HeldReport> held_report;
+    // Async step 4: the late window body on its own thread. `lane_enabled` is the setting; it is cleared for the rest of the session when the
+    // thread cannot start (the body then runs inline at its tick, as the late inline schedule does).
+    std::shared_ptr<const sim::PartitionExecutor> lane_executor; // the lane's own worker pool, never the sim's
+    std::function<core::Result<auth::ServiceReport>(const sim::PartitionExecutor&)> lane_runner; // one service of the AI scheduler
+    bool lane_enabled{}, lane_in_flight{}, lane_failure_noted{};
+    bool diag_skip_apply{}; // EAWR_GCAI_DIAG=noapply (race hunt): no slice apply while a body is in flight
+    std::uint32_t diag_delay_ms{}; // EAWR_GCAI_DIAG=delay:N (race hunt): the game thread sleeps this long after it starts the body
+    std::uint64_t lane_mode_n{}; // diagnostic: "step:N", "tick:N", "end:N" let the lane overlap N whole ticks more before the join
+    std::string lane_mode; // diagnostic join points: "sync" (wait at the cut), "step" (wait at the next session step), "tick" (wait at the next AI service tick)
+    std::uint64_t lane_tick_cache{}; // the AI scheduler's completed tick while the lane owns the scheduler
+    std::optional<core::Result<auth::ServiceReport>> lane_result;
+    std::unique_ptr<LaneThread> lane_thread;
+    std::atomic<std::uint64_t> lane_windows{}, lane_waits{}, lane_wait_micros{};
+    std::chrono::steady_clock::time_point lane_started_clock{}; // sim thread only: when the body was handed to the lane (diagnostics, set only with the profile on)
+    void note_lane_off(std::string_view why) {
+        if (std::exchange(lane_failure_noted, true)) return;
+        setup->load_diagnostics.push_back("EAWR-GCAI-LANE-0001 [warning]: the AI lane thread is off for this session (" + std::string(why)
+            + "); the AI window bodies run on the main thread");
+    }
+    [[nodiscard]] bool lane_ready() {
+        if (!lane_enabled || !lane_executor || !lane_runner || !lane_shell) return false;
+        if (!lane_thread) {
+            auto made = std::make_unique<LaneThread>();
+            if (!made->start()) { lane_enabled = false; note_lane_off("the thread could not start"); return false; }
+            lane_thread = std::move(made);
+        }
+        return true;
+    }
+    // A restore or the end of the session: finish the body the lane runs and drop what it produced.
+    void await_lane_discard() noexcept {
+        if (lane_thread) lane_thread->wait();
+        if (actions) actions->end_probe_view(); // the lane is idle again: the sim thread owns the store alone (#8599)
+        if (!lane_in_flight) return;
+        lane_in_flight = false; lane_result.reset();
+        finished.lane_side().reset(); lane_batch.lane_side().abandon(); stage_losses.lane_side().abandon_batch();
+        window_diagnostics.lane_side().clear(); window_load_notes.lane_side().clear(); plot_buffer.lane_side().clear();
+        lane_input.close();
+    }
+    void quiesce_lane() noexcept {
+        if (lane_thread) { lane_thread->stop(); lane_thread.reset(); }
+        if (actions) actions->end_probe_view();
+        lane_in_flight = false;
+    }
+    // The notes the world raised up to a late window's cut belong to that window's publication; the ones raised after it (the phases in
+    // between) wait in the live lists for the next window, as they do when the body runs at the cut.
+    std::vector<std::string> cut_diagnostics;
+    std::vector<core::LoadNote> cut_load_notes;
+    [[nodiscard]] bool late_inline() const noexcept { return outbox.schedule().late_inline; }
+    // The outbox the body's readers see: the world goes on applying slices between a late window's cut and its body, so the body reads
+    // the copy taken at the cut (what an early body reads at the same moment); the world's own reads stay on the live outbox.
+    [[nodiscard]] const ga::IntentOutbox& outbox_view() const noexcept { return body_isolated.get() && cut_outbox ? *cut_outbox : outbox; }
     ga::LaneIdentities cut_frontier{};
     std::uint64_t cut_floor{}, cut_log_end{};
     // Batch driver. ai_ticks counts the admitted AI service ticks (a held or blocked AI neither snapshots nor applies);
     // ai_index is the current one. A batch of schedule.batch_ticks virtual ticks starts every batch_ticks-th admitted
     // tick, executed inline on the sim thread; its slices apply at ai_index = snapshot + delay + (j - 1).
-    std::uint64_t ai_ticks{}, ai_index{};
-    std::uint32_t virtual_offset{}; // 0-based virtual tick being served
+    std::uint64_t ai_ticks{};
+    LaneRole<std::uint64_t> ai_index{};
+    LaneRole<std::uint32_t> virtual_offset{}; // 0-based virtual tick being served
     // The frame the AI lives in during the current virtual tick (monotone even while the galaxy's frame is paused).
     [[nodiscard]] std::uint64_t virtual_frame() const {
-        const auto real = window_input.galactic_frame();
+        const auto real = win().galactic_frame();
         const auto lifecycle = manager.lock();
-        return lifecycle ? lifecycle->virtual_mode(real) : real + virtual_offset;
+        return lifecycle ? lifecycle->virtual_mode(real) : real + virtual_offset.get();
     }
     std::vector<auth::ScriptCommand> released_commands; // commands of applied slices, handed to the tick's report
     // A2.1 sim->AI inbox. On an async schedule a world delivery outside the AI window is queued and applied at the next window start
@@ -246,11 +463,11 @@ public:
     GalacticAiBillingView billing_view; // W1 S3: the AI budget the world bills against between windows (async only)
     // W1 S6 (async): the plot edits of the running attempt (published with its commit), the session's real plot applier, and the
     // "not applied" notes of the plot edits that became due this tick.
-    std::vector<sim::galactic::story::PlotCommand> plot_buffer;
+    LaneRole<std::vector<sim::galactic::story::PlotCommand>> plot_buffer;
     std::function<core::Result<void>(const sim::galactic::story::PlotCommand&)> apply_plot;
     std::vector<core::LoadNote> due_plot_notes;
-    std::vector<std::string> window_diagnostics; // W1 S6: diagnostics raised inside an async window, published with its commit
-    std::vector<core::LoadNote> window_load_notes; // W1 S6 (review #6425): the runtime load notes of that window, published likewise
+    LaneRole<std::vector<std::string>> window_diagnostics; // W1 S6: diagnostics raised inside an async window, published with its commit
+    LaneRole<std::vector<core::LoadNote>> window_load_notes; // W1 S6 (review #6425): the runtime load notes of that window, published likewise
     std::map<ga::gc::PlayerId, sim::math::Fixed> credit_multipliers; // each selected AI player's difficulty credit multiplier
     // #6917 (the control-switch story reward). live_players is the selection the first barrier creates the engine's players from: the
     // authored one with the types the switches set. live_multipliers is the table the world-side Give_Money reads.
@@ -352,46 +569,48 @@ public:
     }
     GalacticStoryGlobals story_globals; // W1 S5: the story-owned GlobalValue store (async only; the AI's registry is its replica)
     // #6337: the actors the async stage lost that the world has not applied yet (saved after the story globals).
-    GalacticAiStageLosses stage_losses;
+    LaneRole<GalacticAiStageLosses> stage_losses;
     [[nodiscard]] auto stage_loss_pending() const { // used within one full expression: Pending views the returned callable
         return [this](const GalacticAiStageLosses::Source& source) {
-            return lane_batch.holds_slice(source.snapshot_tick, source.virtual_tick) || outbox.holds_slice(source.snapshot_tick, source.virtual_tick);
+            return lane_batch.get().holds_slice(source.snapshot_tick, source.virtual_tick) || outbox_view().holds_slice(source.snapshot_tick, source.virtual_tick);
         };
     }
     [[nodiscard]] std::uint32_t adopt_delay() const noexcept { return outbox.schedule().adopt_delay; }
     // Step 3b: the lane's identities and pending work as the outbox holds them once the open or finished batch is adopted (what the
     // readers saw while the batch was built on the outbox itself).
     [[nodiscard]] ga::LaneIdentities lane_frontier() const noexcept {
-        return lane_batch.active() ? lane_batch.contents().frontier : outbox.frontier();
+        // A late body prepares its inputs before its barrier begins: as when the batch began after that, the frontier is the outbox's still.
+        return lane_batch.get().active() && !(body_isolated.get() && !body_barrier_begun.get()) ? lane_batch.get().contents().frontier : outbox_view().frontier();
     }
-    [[nodiscard]] std::uint64_t lane_floor() const noexcept { return lane_batch.active() ? lane_batch.contents().floor : outbox.lane_floor(); }
+    [[nodiscard]] std::uint64_t lane_floor() const noexcept { return lane_batch.get().active() ? lane_batch.get().contents().floor : outbox_view().lane_floor(); }
     [[nodiscard]] std::uint64_t lane_invasion_floor() const noexcept {
-        const auto batch = lane_batch.lowest_invasion(), adopted = outbox.lane_invasion_floor();
+        const auto batch = lane_batch.get().lowest_invasion(), adopted = outbox_view().lane_invasion_floor();
         return !batch ? adopted : !adopted ? batch : std::min(batch, adopted);
     }
     [[nodiscard]] bool lane_holds_invasion(std::uint64_t handle) const noexcept {
-        return lane_batch.holds_invasion(handle) || outbox.holds_invasion(handle);
+        return lane_batch.get().holds_invasion(handle) || outbox_view().holds_invasion(handle);
     }
     // Whether a decided-but-unapplied intent finishes (cancels) this queued build.
     [[nodiscard]] bool lane_holds_finish(sim::EntityId build) const noexcept {
-        return lane_batch.holds_finish(build) || outbox.holds_finish(build);
+        return lane_batch.get().holds_finish(build) || outbox_view().holds_finish(build); // through the lane roles, as lane_holds_invasion
     }
     // A faulted attempt drops what its batch decided; a closed (finished) batch is final and stays.
     void abandon_open_batch() {
-        if (lane_batch.open()) lane_batch.abandon();
-        stage_losses.abandon_batch();
+        if (lane_batch.get().open()) lane_batch.get().abandon();
+        stage_losses.get().abandon_batch();
     }
     // Step 3b: the world adopts a finished window's output at the start of the AI tick H, before that tick applies or publishes.
     void adopt_finished() {
-        if (lane_batch.closed()) outbox.adopt(lane_batch.take());
-        if (!finished) return;
-        if (finished->publication) billing_view.capture(std::move(*finished->publication));
-        finished.reset(); ++finished_generation;
+        if (lane_batch.get().closed()) outbox.adopt(lane_batch.get().take());
+        stage_losses.get().adopt_batch();
+        if (!finished.get()) return;
+        if (finished.get()->publication) billing_view.capture(std::move(*finished.get()->publication));
+        finished.get().reset(); ++finished_generation.get();
     }
     // A load diagnostic: inside an async window it waits for the window's publication (the world appends it when that becomes
     // visible); anywhere else it is appended at once.
     void note_diagnostic(std::string line) {
-        if (outbox.schedule().apply_delay != 0 && window_open) window_diagnostics.push_back(std::move(line));
+        if (outbox.schedule().apply_delay != 0 && window_open.get()) window_diagnostics.get().push_back(std::move(line));
         else setup->load_diagnostics.push_back(std::move(line));
     }
     // The degradation ledger (design row 10) counts what the AI's runtime lines say it refused or skipped. The lines land in
@@ -419,20 +638,21 @@ public:
     };
     std::shared_ptr<FaultReporter> fault_reporter;
     void report_isolated_fault(ga::gc::PlayerId player, const core::Diagnostic& fault) {
+        foc::galactic_ai_lane_trip(); foc::galactic_ai_sim_trip(); // reachable from both threads: unsynchronised set and list (audit S2)
         if (!reported_faults.first(player, fault)) return;
         note_diagnostic((fault.code.empty() ? std::string("EAWR-GCFUND-0001") : fault.code) + " [warning]: AI player " + std::to_string(player)
             + " skipped a fiscal cycle its funding ledger refused: " + fault.message);
     }
-    bool window_open{};
-    bool applying_slices{}; // the world is applying due slices: what it delivers meanwhile arrives at this tick's cut
-    [[nodiscard]] bool defers_deliveries() const noexcept { return outbox.schedule().apply_delay != 0 && !window_open; }
+    LaneRole<bool> window_open{};
+    LaneRole<bool> applying_slices{}; // the world is applying due slices: what it delivers meanwhile arrives at this tick's cut
+    [[nodiscard]] bool defers_deliveries() const noexcept { return outbox.schedule().apply_delay != 0 && !window_open.get(); }
     // Arrival tags of the queued entries (sequence, AI tick count at arrival), for the apply tally only: never saved or hashed.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> inbox_tags;
     std::uint64_t delivery_sequence{}, drained_sequence{};
     void queue(GalacticAiLaneInbox::Entry entry) {
         // An entry queued while a due slice applies arrives at this tick, and the cut that follows the apply
         // drains it at this tick; between phases the next serviced tick is `ai_ticks`.
-        inbox.push(std::move(entry)); inbox_tags.emplace_back(++delivery_sequence, applying_slices ? ai_index : ai_ticks); ++apply_tally->queued;
+        inbox.push(std::move(entry)); inbox_tags.emplace_back(++delivery_sequence, applying_slices.get() ? ai_index.get() : ai_ticks); ++apply_tally->queued;
     }
     core::Result<void> deliver_battle(GalacticAiBattleFacts facts) {
         if (defers_deliveries()) { queue(std::move(facts)); return core::Result<void>::success(); }
@@ -449,7 +669,7 @@ public:
             if (index < tags.size() && tags[index].first) {
                 const auto [tag_sequence, arrival] = tags[index];
                 if (tag_sequence <= drained_sequence) ++apply_tally->out_of_order;
-                if (ai_index < arrival || ai_index - arrival >= outbox.schedule().batch_ticks) ++apply_tally->late;
+                if (ai_index.get() < arrival || ai_index.get() - arrival >= outbox.schedule().batch_ticks) ++apply_tally->late;
                 drained_sequence = tag_sequence;
             }
             if (const auto* facts = std::get_if<GalacticAiBattleFacts>(&entry)) {
@@ -470,9 +690,10 @@ public:
             } else {
                 const auto& delivery = std::get<ga::NativeActions::Delivery>(entry);
                 const auto* batch = std::get_if<ga::NativeActions::ActorChangesDelivery>(&delivery);
-                if (batch && !stage_losses.empty()) {
+                if (batch && !stage_losses.get().empty()) {
                     // #6337: the world's notices about an actor the stage already lost are reconciled with that pending loss.
-                    ga::NativeActions::ActorChangesDelivery adjusted{stage_losses.reconcile(batch->changes, stage_loss_pending()), batch->facts};
+                    ga::NativeActions::ActorChangesDelivery adjusted{stage_losses.get().reconcile(batch->changes, stage_loss_pending(),
+                        [&](sim::EntityId actor) { return actions->qualified_freestore().facts(actor) != nullptr; }), batch->facts};
                     if (auto applied = actions->apply_delivery(ga::NativeActions::Delivery{std::move(adjusted)}); !applied) return applied;
                 } else if (auto applied = actions->apply_delivery(delivery); !applied) return applied;
             }
@@ -498,7 +719,7 @@ public:
     core::Result<void> capture_publication(std::uint64_t visible_at, auth::ScriptScheduler& scripts, const sim::PartitionExecutor& executor) {
         const auto begin = std::chrono::steady_clock::now();
         GalacticAiBillingPublication publication;
-        publication.visible_at = visible_at; publication.log_cut = finished && window_input.is_open() ? cut_log_end : billing_view.log_end();
+        publication.visible_at = visible_at; publication.log_cut = finished.get() && win().is_open() ? cut_log_end : billing_view.log_end();
         for (const auto& selected : setup->lifecycle.players)
             if (const auto ledger = funding->ledger(selected.player)) publication.ledgers.emplace(selected.player, *ledger);
         publication.rows = actions->bill_rows();
@@ -520,12 +741,12 @@ public:
         auto scheduler = scripts.sync_hash(executor, state->full_verification_enabled());
         if (!scheduler) return core::Result<void>::failure(scheduler.error());
         publication.scheduler_digest = std::move(scheduler).value();
-        publication.plot_commands = std::move(plot_buffer); plot_buffer.clear();
-        publication.diagnostics = std::move(window_diagnostics); window_diagnostics.clear();
-        publication.load_notes = std::move(window_load_notes); window_load_notes.clear();
+        publication.plot_commands = std::move(plot_buffer.get()); plot_buffer.get().clear();
+        publication.diagnostics = std::move(window_diagnostics.get()); window_diagnostics.get().clear();
+        publication.load_notes = std::move(window_load_notes.get()); window_load_notes.get().clear();
         publication.global_writes = engine->take_global_writes();
         // Step 3b: a window's publication waits with its finished output when the world adopts it later.
-        if (finished && window_input.is_open()) { finished->publication = std::move(publication); ++finished_generation; }
+        if (finished.get() && win().is_open()) { finished.get()->publication = std::move(publication); ++finished_generation.get(); }
         else billing_view.capture(std::move(publication));
         return core::Result<void>::success();
     }
@@ -534,7 +755,7 @@ public:
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
     }
     template<class T> core::Result<T> checked_native(core::Result<T> result) {
-        if (!result && !phase_active) { native_actions_barrier.reset(); abandon_open_batch(); }
+        if (!result && !phase_active.get()) { native_actions_barrier.reset(); abandon_open_batch(); }
         return result;
     }
     // Async window overlay: the world as it will be once the lane's still-pending slices are applied. Built once per window
@@ -565,7 +786,7 @@ public:
     }
     core::Result<void> build_window_overlay(const sim::PartitionExecutor& executor) {
         window_overlay.reset(); window_snapshot.reset();
-        if (virtual_offset || (cut_intents.empty() && (outbox.schedule().apply_delay == 0 || outbox.pending_slices().empty())))
+        if (virtual_offset.get() || (cut_intents.empty() && (outbox.schedule().apply_delay == 0 || outbox_view().pending_slices().empty())))
             return core::Result<void>::success();
         const auto players = lane_players();
         if (players.empty()) return core::Result<void>::success();
@@ -573,7 +794,7 @@ public:
         ga::IntentCommitOptions options; options.refuse_stale_identities = true; options.identity_floor = lane_floor();
         options.invasion_floor = lane_invasion_floor();
         std::vector<ga::gc::GalacticSession::NativeOverlayRecord> records;
-        for (const auto& slice : outbox.pending_slices())
+        for (const auto& slice : outbox_view().pending_slices())
             for (const auto& step : ga::plan_slice(slice.intents)) {
                 if (ga::slice_step_stale(lane_session(), step.intent->record, options)) continue;
                 records.push_back({step.intent->player, &step.intent->record});
@@ -598,7 +819,7 @@ public:
         if (auto overlaid = build_window_overlay(executor); !overlaid) return overlaid;
         ga::gc::GalacticSession::NativeBarrierOptions options;
         ga::OutboxBatch reservation(outbox.schedule());
-        const auto start = reservation.begin(ai_index, cut_frontier, cut_floor, cut_identities);
+        const auto start = reservation.begin(ai_index.get(), cut_frontier, cut_floor, cut_identities);
         options.first_id = start.id; options.first_invasion = start.invasion;
         options.lane = true; options.overlay = std::move(window_overlay); window_overlay.reset(); window_snapshot.reset();
         if (outbox.schedule().apply_delay) {
@@ -618,24 +839,27 @@ public:
     }
     // The first virtual tick of a batch opens the lane barrier; later ones open their turn over what the batch decided.
     core::Result<void> begin_native_actions_barrier() {
-        if (virtual_offset) {
+        if (virtual_offset.get()) {
             if (!native_actions_barrier) return core::Result<void>::success();
-            lane_batch.begin_virtual_tick(virtual_offset + 1);
+            lane_batch.get().begin_virtual_tick(virtual_offset.get() + 1);
             return native_actions_barrier->begin_turn();
         }
         if (native_actions_barrier) return absent<void>("completed preceding native action barrier");
         const auto players = lane_players();
-        const auto start = lane_batch.begin(ai_index, cut_frontier, cut_floor, cut_identities);
-        stage_losses.begin_batch();
+        // A late window began its batch at the cut (its floor and identity block hold for the world's applies in between); a failed
+        // attempt dropped it, and the next attempt begins it again over the same cut.
+        const auto start = late_start && lane_batch.get().open() ? *late_start : lane_batch.get().begin(ai_index.get(), cut_frontier, cut_floor, cut_identities);
+        body_barrier_begun.get() = true;
+        if (!stage_losses.get().in_batch()) stage_losses.get().begin_batch();
         ga::gc::GalacticSession::NativeBarrierOptions options;
         options.first_id = std::max(start.id, cut_decided_frontier.id);
         options.first_invasion = std::max(start.invasion, cut_decided_frontier.invasion);
-        options.intent_sink = lane_batch.sink(); options.lane = true;
+        options.intent_sink = lane_batch.get().sink(); options.lane = true;
         options.overlay = std::move(window_overlay); window_overlay.reset(); window_snapshot.reset();
         // An asynchronous window owns a fixed identity block from its start (the outbox frontier is the block's end).
         const bool blocked = outbox.schedule().apply_delay != 0;
         if (blocked) {
-            options.id_end = lane_batch.contents().frontier.id; options.invasion_end = lane_batch.contents().frontier.invasion;
+            options.id_end = lane_batch.get().contents().frontier.id; options.invasion_end = lane_batch.get().contents().frontier.invasion;
             // The sim keeps allocating between the slices' apply ticks, so the whole block is reserved in the WORLD once, at the
             // sim cut (prepare_lane_cut, GFS-A28), before the barrier opens: no sim allocation can take an identity a pending slice
             // still owns, whatever the window ends up using; each slice is then readmitted with the world counter rewound to its
@@ -648,13 +872,13 @@ public:
                     lane_session().next_native_invasion_id(), options.invasion_end); !reserved) {
                 abandon_open_batch(); return reserved;
             }
-            window_input.reserved(options.id_end, options.invasion_end);
+            win().reserved(options.id_end, options.invasion_end);
         }
         auto begun = lane_session().begin_native_barrier(players, ga::gc::galactic_max_commands, std::move(options));
         if (!begun) { abandon_open_batch(); return core::Result<void>::failure(begun.error()); }
         native_actions_barrier = std::move(begun).value();
-        lane_batch.begin_virtual_tick(1);
-        const auto sink = lane_batch.sink();
+        lane_batch.get().begin_virtual_tick(1);
+        const auto sink = lane_batch.get().sink();
         for (const auto& [player, record] : cut_intents) sink(player, record);
         return core::Result<void>::success();
     }
@@ -667,15 +891,15 @@ public:
             Runtime& owner; bool previous, previous_applying;
             const ga::NativeActions::WorldReader* previous_reader;
             ga::gc::GalacticSession* previous_session;
-            explicit DeferScope(Runtime& value) : owner(value), previous(value.window_open), previous_applying(value.applying_slices) {
+            explicit DeferScope(Runtime& value) : owner(value), previous(value.window_open.get()), previous_applying(value.applying_slices.get()) {
                 previous_reader = owner.actions->bind_world_reader(nullptr);
                 previous_session = owner.actions->bind_lane_session(nullptr);
-                owner.window_open = false; owner.applying_slices = true;
+                owner.window_open.get() = false; owner.applying_slices.get() = true;
             }
             ~DeferScope() {
                 owner.actions->bind_world_reader(previous_reader);
                 owner.actions->bind_lane_session(previous_session);
-                owner.window_open = previous; owner.applying_slices = previous_applying;
+                owner.window_open.get() = previous; owner.applying_slices.get() = previous_applying;
             }
             DeferScope(const DeferScope&) = delete; DeferScope& operator=(const DeferScope&) = delete;
         } defer_scope(*this);
@@ -683,8 +907,8 @@ public:
         options.identity_floor = lane_floor(); // read before take_due empties the outbox
         if (options.refuse_stale_identities) options.invasion_floor = lane_invasion_floor();
         const sim::InlineExecutor inline_executor;
-        const auto& executor = active_executor ? *active_executor : static_cast<const sim::PartitionExecutor&>(inline_executor);
-        auto due = outbox.take_due(ai_index);
+        const auto& executor = active_executor.get() ? *active_executor.get() : static_cast<const sim::PartitionExecutor&>(inline_executor);
+        auto due = outbox.take_due(ai_index.get());
         // The lane took these effects' notifications when it decided them; the readmission must not deliver them again.
         std::optional<ga::gc::GalacticSession::PreparedNotifications> prepared;
         if (!due.empty()) prepared.emplace(live());
@@ -710,13 +934,18 @@ public:
             if (!discarded) return discarded;
             if (auto settled = actions->settle_movement_cursors(); !settled) return settled;
         }
-        lane_batch.end();
-        stage_losses.end_batch();
+        lane_batch.get().end();
+        stage_losses.get().end_batch();
         // Step 3b: with an adoption delay the finished batch waits for H (a window's own batch only); otherwise the world adopts it now.
-        if (adopt_delay() != 0 && window_input.is_open()) {
-            if (!finished) { finished = FinishedWindow{}; finished->adopt_at = ai_index + adopt_delay(); ++finished_generation; }
-        } else if (lane_batch.closed()) outbox.adopt(lane_batch.take());
-        // The identity block was reserved when the window began (begin_native_actions_barrier).
+        // The batch's stage losses wait and join the set with it.
+        if (adopt_delay() != 0 && win().is_open()) {
+            if (!finished.get()) { finished.get() = FinishedWindow{}; finished.get()->adopt_at = ai_index.get() + adopt_delay(); ++finished_generation.get(); }
+        } else {
+            if (lane_batch.get().closed()) outbox.adopt(lane_batch.get().take());
+            stage_losses.get().adopt_batch();
+        }
+        // The identity block was reserved when the window began (begin_native_actions_barrier). The world applies slices on the sim thread only.
+        if (foc::galactic_ai_lane_thread) return core::Result<void>::success();
         return apply_due_slices();
     }
     core::Result<void> select_native_player(ga::gc::PlayerId player) {
@@ -733,16 +962,21 @@ public:
     ga::gc::GalacticSession* galaxy_{};
     // Async step 3 (a): what the window body reads of the world (see WindowInput).
     WindowInput window_input{galaxy_, native_actions_barrier};
+    // Async step 4: the lane thread's own window input (its cut is handed over from window_input at the end of the cut).
+    WindowInput lane_input{galaxy_, native_actions_barrier};
+    [[nodiscard]] WindowInput& win() noexcept { return foc::galactic_ai_lane_thread ? lane_input : window_input; }
+    [[nodiscard]] const WindowInput& win() const noexcept { return foc::galactic_ai_lane_thread ? lane_input : window_input; }
     // The live session for the runtime's own reads outside the window body (install, restore, the world's apply of due slices, the
     // world-side billing). A read here while a window input is open, outside the apply, is a body read that bypasses the input:
     // counted (body_live_reads), must stay 0.
     ga::gc::GalacticSession& live() {
-        if (window_input.is_open() && !applying_slices) ++apply_tally->body_live_reads;
+        foc::galactic_ai_sim_trip();
+        if (win().is_open() && !applying_slices.get()) ++apply_tally->body_live_reads;
         return *galaxy_;
     }
     // The window's overlay, local identity reservation, native barrier and publication latch belong to its private shell.
     ga::gc::GalacticSession& lane_session() {
-        if (window_input.is_open()) ++apply_tally->lane_session_calls;
+        if (win().is_open()) ++apply_tally->lane_session_calls;
         return *lane_shell;
     }
     core::Result<void> prepare_lane_cut(ga::gc::GalacticSession& parent) {
@@ -751,7 +985,7 @@ public:
         cut_identities = {parent.next_entity_id(), parent.next_native_invasion_id()};
         if (outbox.schedule().apply_delay) {
             ga::OutboxBatch reservation(outbox.schedule());
-            static_cast<void>(reservation.begin(ai_index, cut_frontier, cut_floor, cut_identities));
+            static_cast<void>(reservation.begin(ai_index.get(), cut_frontier, cut_floor, cut_identities));
             const auto end = reservation.contents().frontier;
             // GFS-A28: the one sim-cut world write, before the lane body. Preserve world allocation identities until H.
             if (auto reserved = parent.reserve_native_frontiers(cut_identities.id, end.id, cut_identities.invasion, end.invasion); !reserved)
@@ -767,6 +1001,12 @@ public:
             if (auto refreshed = lane_shell->refresh_lane(parent); !refreshed) return refreshed;
         }
         actions->capture_conflict_inputs();
+        // A late body checks the world (the observation oracle) and the publication latch from its own start, not from the cut.
+        if (late_inline()) return core::Result<void>::success();
+        return begin_body_guard(parent);
+    }
+    // The observation oracle's world bytes and the sim-side latch that a body publishes nothing outside its shell, from the body's start.
+    core::Result<void> begin_body_guard(ga::gc::GalacticSession& parent) {
         if (providers.observe) cut_world_state = parent.canonical_state_bytes();
         auto guard = parent.begin_native_output_phase();
         if (!guard) return core::Result<void>::failure(guard.error());
@@ -785,11 +1025,11 @@ public:
         if (cut_world_state && *cut_world_state != galaxy_->canonical_state_bytes()) ++apply_tally->body_live_writes;
     }
     std::uint64_t sequence{};
-    auth::ScriptScheduler* active_scripts{};
+    LaneRole<auth::ScriptScheduler*> active_scripts{};
     // Borrowed from the installed GameSession parent. Native listeners die with
     // that session; fresh install and checkpoint reconstruction both rebind it.
     auth::ScriptScheduler* retained_scripts{}; // Survives native phase cleanup.
-    const sim::PartitionExecutor* active_executor{};
+    LaneRole<const sim::PartitionExecutor*> active_executor{};
     // S9b: a player's decision chain (run()) is handed pass_executor, never the pool: bulk work it needs and
     // can share is built before the first player by prepare_path_tables(), the rest is player-owned and
     // runs inline, as it will inside a player partition.
@@ -805,7 +1045,7 @@ public:
         return decision_owner_ == this ? static_cast<const sim::PartitionExecutor&>(pass_executor) : *setup->executor;
     }
     [[nodiscard]] const sim::PartitionExecutor* current_executor() const noexcept {
-        return decision_owner_ == this ? &pass_executor : active_executor;
+        return decision_owner_ == this ? &pass_executor : active_executor.get();
     }
     class DecisionPass {
     public:
@@ -898,9 +1138,9 @@ public:
         const auto& saved = funding->state();
         next->completed_tick = tick; next->timeline = saved.timeline;
         next->base_credits.clear();
-        const auto& fiscal = window_input.setup().fiscal;
-        const auto& abilities = window_input.setup().ability_host;
-        const auto economy_snapshot = window_input.snapshot();
+        const auto& fiscal = win().setup().fiscal;
+        const auto& abilities = win().setup().ability_host;
+        const auto economy_snapshot = win().snapshot();
         const auto* control = economy_snapshot->control();
         if (fiscal) for (const auto& at : fiscal->planets) {
             auto credits = at.credits;
@@ -961,7 +1201,7 @@ public:
 
     core::Result<void> publish_freestore() {
         return providers.publish_freestore
-            ? providers.publish_freestore(*actions, *pool, *window_input.snapshot(), workers()) : core::Result<void>::success();
+            ? providers.publish_freestore(*actions, *pool, *win().snapshot(), workers()) : core::Result<void>::success();
     }
 
     // The execution copy is archival. Readers use their player's native pool and
@@ -992,7 +1232,7 @@ public:
             copied->reservations = std::move(reservations); pool->pool = std::move(copied);
         }
         return providers.publish_freestore
-            ? providers.publish_freestore(*actions, *pool, *window_input.snapshot(), workers()) : core::Result<void>::success();
+            ? providers.publish_freestore(*actions, *pool, *win().snapshot(), workers()) : core::Result<void>::success();
     }
 
     std::shared_ptr<const ai::GalacticConnectivity> route_publication() {
@@ -1027,8 +1267,8 @@ public:
         gc_profile::Scope profile_scope(gc_profile::Phase::publish_routes);
         const auto lifecycle = manager.lock();
         if (lifecycle) world->set_perception_period(lifecycle->service_periods()[static_cast<std::size_t>(ga::Service::perception)]);
-        auto bound = world->bind_publication(window_input.snapshot(), route_publication(), executor, window_input.completed_tick(), window_input.next_entity_id(),
-            lifecycle && lifecycle->perception_due(window_input.completed_tick() + virtual_offset));
+        auto bound = world->bind_publication(win().snapshot(), route_publication(), executor, win().completed_tick(), win().next_entity_id(),
+            lifecycle && lifecycle->perception_due(win().completed_tick() + virtual_offset.get()));
         for (auto& note : world->take_path_coefficient_diagnostics()) note_diagnostic(std::move(note));
         return bound;
     }
@@ -1065,7 +1305,7 @@ public:
     // `read_only` reads the same facts without writing the perception cache or visibility rows (the prepass and
     // the diagnostic reads; only the player's own refresh in its chain may write them, in its sequential order).
     core::Result<ga::ExecutionRouteInput> refresh_input(ga::gc::PlayerId player, const ga::ExecutionRetainedPlayer& row, bool read_only) {
-        const auto snapshot = window_input.snapshot();
+        const auto snapshot = win().snapshot();
         auto source = read_only ? providers.execution_input_read_only(player, *snapshot, *world, *engine)
             : providers.execution_input(player, *snapshot, *world, *engine, nullptr);
         if (!source) return core::Result<ga::ExecutionRouteInput>::failure(source.error());
@@ -1106,7 +1346,7 @@ public:
         const auto lifecycle = manager.lock();
         if (!lifecycle || !providers.execution_input_read_only) return core::Result<void>::success();
         const auto frame = virtual_frame();
-        const auto sync = tick.completed_tick + virtual_offset;
+        const auto sync = tick.completed_tick + virtual_offset.get();
         for (const auto& [player, route] : routes) {
             auto& path_tables = player_runtime.at(player).path_tables;
             const auto row = retained.find(player);
@@ -1129,7 +1369,7 @@ public:
         auto state = retained;
         auto& row = state[player];
         const auto prepared = initialize ? path_tables.end() : path_tables.find(player);
-        auto source = providers.execution_input(player, *window_input.snapshot(), *world, *engine, nullptr);
+        auto source = providers.execution_input(player, *win().snapshot(), *world, *engine, nullptr);
         if (!source) return core::Result<void>::failure(source.error());
         auto input = std::move(source).value();
         if (input.player != player) return absent<void>("execution input player identity");
@@ -1231,7 +1471,7 @@ public:
         if (result) {
             initial.erase(player);
             const auto lifecycle = manager.lock();
-            if (!active_scripts || !lifecycle) return absent<void>("fresh freestore host");
+            if (!active_scripts.get() || !lifecycle) return absent<void>("fresh freestore host");
             if (!retyped)
                 if (auto initialized = update_routes(player, virtual_frame(), true, *current_executor()); !initialized) return initialized;
             const auto module = lifecycle->freestore(player);
@@ -1239,16 +1479,16 @@ public:
                 // Player identities occupy the freestore instance domain; plans
                 // use the shared engine's separate first_plan_instance domain.
                 bool syntax_error = false;
-                if (auto created = active_scripts->create_instance(player, "Data/Scripts/FreeStore/" + std::string(module) + ".lua", &syntax_error); !created) {
+                if (auto created = active_scripts.get()->create_instance(player, "Data/Scripts/FreeStore/" + std::string(module) + ".lua", &syntax_error); !created) {
                     if (!syntax_error) return created;
                     note_diagnostic("galactic freestore disabled for player " + std::to_string(player) + ": " + created.error().message);
-                } else if (auto attached = ga::attach_freestore(*active_scripts, {player, player}, true); !attached) return attached;
+                } else if (auto attached = ga::attach_freestore(*active_scripts.get(), {player, player}, true); !attached) return attached;
                 else if (!retyped) lifecycle->open_startup_window(player); // WGA-496: the starting units arrive before the AI is initialized
             }
             if (providers.initialize_freestore && !retyped) {
-                if (auto initialized = providers.initialize_freestore(player, *actions, *window_input.snapshot(), *current_executor()); !initialized) return initialized;
+                if (auto initialized = providers.initialize_freestore(player, *actions, *win().snapshot(), *current_executor()); !initialized) return initialized;
                 if (providers.publish_freestore)
-                    if (auto published = providers.publish_freestore(*actions, *pool, *window_input.snapshot(), *current_executor()); !published) return published;
+                    if (auto published = providers.publish_freestore(*actions, *pool, *win().snapshot(), *current_executor()); !published) return published;
             }
         }
         return result;
@@ -1278,7 +1518,7 @@ public:
     core::Result<void> run(const ga::ServiceInput& input, auth::ScriptScheduler& scripts) override {
         if (auto selected = select_native_player(input.player); !selected) return selected;
         const auto reads = world->owner_reads();
-        const auto* barrier_executor = active_executor;
+        const auto* barrier_executor = active_executor.get();
         if (input.service == ga::Service::execution && !barrier_executor) return absent<void>("admitted execution worker adapter");
         const DecisionPass decision_pass(*this, input.player);
         if (auto published = publish_freestore(); !published) return published;
@@ -1304,10 +1544,10 @@ public:
                         if (auto cleaned = actions->service_freestore_movement(input.player, actor.id); !cleaned) return cleaned;
                     }
                     if (providers.publish_freestore)
-                        if (auto published = providers.publish_freestore(*actions, *pool, *window_input.snapshot(), *current_executor()); !published) return published;
+                        if (auto published = providers.publish_freestore(*actions, *pool, *win().snapshot(), *current_executor()); !published) return published;
                     if (auto landed = actions->service_freestore_landing(input.player, *pool->pool, *current_executor()); !landed) return landed;
                     if (providers.publish_freestore)
-                        if (auto published = providers.publish_freestore(*actions, *pool, *window_input.snapshot(), *current_executor()); !published) return published;
+                        if (auto published = providers.publish_freestore(*actions, *pool, *win().snapshot(), *current_executor()); !published) return published;
                 }
                 const auto instances = scripts.instances();
                 if (std::find(instances.begin(), instances.end(), input.player) != instances.end()) {
@@ -1348,8 +1588,8 @@ public:
         report.commands = std::move(kept);
         if (auto synchronized = synchronize_reservations(); !synchronized) return synchronized;
         // They leave the AI at the slice's apply tick, with its intents (a batch that is not open passes them through).
-        static_cast<void>(lane_batch.add_commands(report.commands));
-        if (native_actions_barrier && !phase_active)
+        static_cast<void>(lane_batch.get().add_commands(report.commands));
+        if (native_actions_barrier && !phase_active.get())
             if (auto finished = finish_native_lane(); !finished) return finished;
         return core::Result<void>::success();
     }
@@ -1357,12 +1597,12 @@ public:
         const auto reads = world->owner_reads();
         // Later virtual ticks of a batch read the same frozen world: the connectivity and the freestore copy are the
         // batch's. Only the publication is bound again (perception may fall due inside the batch).
-        if (virtual_offset) return publish_routes(executor);
+        if (virtual_offset.get()) return publish_routes(executor);
         gc_profile::Scope profile_scope(gc_profile::Phase::runtime_prepare);
         {
             gc_profile::Scope freestore_scope(gc_profile::Phase::prepare_freestore);
             // The freestore pool a window validates against is the overlaid world's (the lane's pending slices included).
-            const auto live_base = window_snapshot ? nullptr : window_input.snapshot();
+            const auto live_base = window_snapshot ? nullptr : win().snapshot();
             const auto& base = window_snapshot ? *window_snapshot : *live_base;
             if (providers.publish_freestore) {
                 if (auto published = providers.publish_freestore(*actions, *pool, base, executor); !published) return published;
@@ -1374,7 +1614,7 @@ public:
         }
         auto prepared = [&] {
             gc_profile::Scope connectivity_scope(gc_profile::Phase::prepare_connectivity);
-            return prepare_connectivity(window_input, executor);
+            return prepare_connectivity(win(), executor);
         }();
         if (!prepared) return core::Result<void>::failure(prepared.error());
         connectivity = std::move(prepared).value();
@@ -1393,12 +1633,16 @@ public:
     core::Result<ga::NativeState> capture() const override {
         const auto owner = owner_.lock();
         if (!owner) return absent<ga::NativeState>("async lane owner");
+        if (foc::galactic_ai_lane_thread) { // the sim-owned lane component is not the window body's to read; its digest is never published
+            ga::NativeState empty; empty.components.emplace(std::string(component), std::vector<std::uint8_t>{});
+            return core::Result<ga::NativeState>::success(std::move(empty));
+        }
         auto bytes = ga::encode_outbox_state(owner->outbox, owner->ai_ticks);
         if (!bytes) return core::Result<ga::NativeState>::failure(bytes.error());
         owner->inbox.encode(bytes.value());
         if (auto view = owner->billing_view.encode(bytes.value()); !view) return core::Result<ga::NativeState>::failure(view.error());
         owner->story_globals.encode(bytes.value());
-        owner->stage_losses.encode(bytes.value());
+        owner->stage_losses.get().encode(bytes.value());
         if (auto window = encode_finished(*owner, bytes.value()); !window) return core::Result<ga::NativeState>::failure(window.error());
         ga::NativeState state; state.components.emplace(std::string(component), std::move(bytes).value());
         return core::Result<ga::NativeState>::success(std::move(state));
@@ -1406,6 +1650,7 @@ public:
     core::Result<void> restore(const ga::NativeState& state) override {
         const auto owner = owner_.lock();
         if (!owner) return absent<void>("async lane owner");
+        owner->await_lane_discard();
         const auto found = state.components.find(std::string(component));
         if (state.version != ga::native_state_version || found == state.components.end()) return absent<void>("async lane component");
         auto decoded = ga::decode_outbox_state(found->second, true);
@@ -1421,16 +1666,19 @@ public:
         const auto rest = tail.subspan(inbox.value() + view.value());
         auto globals = owner->story_globals.restore_prefix(rest);
         if (!globals) return core::Result<void>::failure(globals.error());
-        auto losses = owner->stage_losses.restore_prefix(rest.subspan(globals.value()));
+        auto losses = owner->stage_losses.get().restore_prefix(rest.subspan(globals.value()));
         if (!losses) return core::Result<void>::failure(losses.error());
         std::optional<GalacticAiFinishedWindow> window;
         auto finished = restore_finished_window_prefix(rest.subspan(globals.value() + losses.value()), schedule, window);
         if (!finished) return core::Result<void>::failure(finished.error());
         if (globals.value() + losses.value() + finished.value() != rest.size()) return absent<void>("async lane state framing (unknown trailing block)");
-        owner->lane_batch.abandon(); owner->finished.reset(); ++owner->finished_generation;
+        owner->lane_batch.get().abandon(); owner->finished.get().reset(); ++owner->finished_generation.get();
+        owner->pending_window.reset(); owner->cut_outbox.reset(); owner->late_start.reset(); owner->held_report.reset();
+        owner->deferred_hooks.clear(); owner->defer_hooks = false;
+        owner->body_isolated.get() = false; owner->body_tick.get().reset(); owner->win().close(); owner->lane_input.close();
         if (window) {
-            owner->lane_batch.restore_closed(std::move(window->batch));
-            owner->finished.emplace(Runtime::FinishedWindow{window->adopt_at, std::move(window->publication)});
+            owner->lane_batch.get().restore_closed(std::move(window->batch));
+            owner->finished.get().emplace(Runtime::FinishedWindow{window->adopt_at, std::move(window->publication)});
         }
         owner->inbox_tags.assign(owner->inbox.entries().size(), {});
         if (auto rebuilt = owner->rebuild_switched_types(); !rebuilt) return rebuilt;
@@ -1446,21 +1694,23 @@ public:
     core::Result<std::string> record_sync_hash(bool cold = false) const override {
         const auto owner = owner_.lock();
         if (!owner) return absent<std::string>("async lane owner");
+        if (foc::galactic_ai_lane_thread) return core::Result<std::string>::success(core::sync_state_digest(std::vector<std::uint8_t>{0x6c, 0x61, 0x6e, 0x65}));
         if (cold || cached_.empty() || generation_ != owner->outbox.generation() || inbox_generation_ != owner->inbox.generation()
             || view_generation_ != owner->billing_view.generation() || globals_generation_ != owner->story_globals.generation()
-            || losses_generation_ != owner->stage_losses.generation() || finished_generation_ != owner->finished_generation) {
+            || losses_generation_ != owner->stage_losses.get().generation() || finished_generation_ != owner->finished_generation.get()) {
             // The batch counter is hashed apart from the slices, so only a change of the slices or the inbox encodes them.
             auto bytes = ga::encode_outbox_state(owner->outbox, 0);
             if (!bytes) return core::Result<std::string>::failure(bytes.error());
             owner->inbox.encode(bytes.value());
             if (auto view = owner->billing_view.encode(bytes.value()); !view) return core::Result<std::string>::failure(view.error());
             owner->story_globals.encode(bytes.value());
-            owner->stage_losses.encode(bytes.value());
-            if (auto window = encode_finished(*owner, bytes.value()); !window) return core::Result<std::string>::failure(window.error());
+            // A window's output enters what the world hashes at its adoption: the per-tick hash holds neither the finished window nor
+            // its stage losses (both are saved), so it does not depend on when the window body ran.
+            owner->stage_losses.get().encode_adopted(bytes.value());
             cached_ = core::sync_state_digest(bytes.value()); bytes_ = bytes.value().size();
             generation_ = owner->outbox.generation(); inbox_generation_ = owner->inbox.generation();
             view_generation_ = owner->billing_view.generation(); globals_generation_ = owner->story_globals.generation();
-            losses_generation_ = owner->stage_losses.generation(); finished_generation_ = owner->finished_generation;
+            losses_generation_ = owner->stage_losses.get().generation(); finished_generation_ = owner->finished_generation.get();
         }
         std::vector<std::uint8_t> head(cached_.begin(), cached_.end());
         for (unsigned i = 0; i < 8; ++i) head.push_back(static_cast<std::uint8_t>(owner->ai_ticks >> (i * 8U)));
@@ -1470,8 +1720,8 @@ public:
 private:
     // Step 3b: a window finished and not adopted is saved behind the stage losses (nothing while none waits).
     static core::Result<void> encode_finished(const Runtime& owner, std::vector<std::uint8_t>& bytes) {
-        if (!owner.finished) return core::Result<void>::success();
-        return encode_finished_window(bytes, owner.finished->adopt_at, owner.lane_batch.contents(), owner.finished->publication);
+        if (!owner.finished.get()) return core::Result<void>::success();
+        return encode_finished_window(bytes, owner.finished.get()->adopt_at, owner.lane_batch.get().contents(), owner.finished.get()->publication);
     }
     std::weak_ptr<Runtime> owner_;
     mutable std::string cached_;
@@ -1521,17 +1771,17 @@ struct NativePhaseAttempt {
     NativePhaseAttempt(Runtime& runtime, std::shared_ptr<ga::Manager> retained_manager)
         : owner(runtime), manager(std::move(retained_manager)), connectivity(runtime.connectivity), route_source(runtime.route_source),
           combined(runtime.combined_routes), route_publications(runtime.route_publications), sequence(runtime.sequence),
-          diagnostics(runtime.setup->load_diagnostics.size()), window_diagnostics(runtime.window_diagnostics.size()),
-          window_load_notes(runtime.window_load_notes.size()),
+          diagnostics(runtime.setup->load_diagnostics.size()), window_diagnostics(runtime.window_diagnostics.get().size()),
+          window_load_notes(runtime.window_load_notes.get().size()),
           build_tasks(runtime.build_tasks_ready) {
         // Mod/player coordination headers, never a world-entity domain.
         for (const auto& [player, slice] : owner.player_runtime) initial.emplace(player, slice.initial);
-        owner.phase_active = true; owner.tail_fault_provider.reset(); owner.engine->reset_native_fault_context();
+        owner.phase_active.get() = true; owner.tail_fault_provider.reset(); owner.engine->reset_native_fault_context();
     }
     ~NativePhaseAttempt() {
         owner.native_actions_barrier.reset(); // unsettled attempts preserve the existing terminal refusal
         owner.abandon_open_batch();
-        owner.phase_active = false; owner.active_scripts = nullptr; owner.active_executor = nullptr;
+        owner.phase_active.get() = false; owner.active_scripts.get() = nullptr; owner.active_executor.get() = nullptr;
         owner.actions->set_executor(owner.setup->executor.get()); owner.clear_path_tables();
     }
     core::Result<void> begin(auth::ScriptScheduler& scheduler, const sim::PartitionExecutor& executor) {
@@ -1617,8 +1867,9 @@ struct NativePhaseAttempt {
         if (journal) journal->rollback();
         owner.connectivity = std::move(connectivity); owner.route_source = std::move(route_source); owner.combined_routes = std::move(combined);
         owner.route_publications = std::move(route_publications); owner.sequence = sequence; owner.build_tasks_ready = build_tasks;
-        owner.setup->load_diagnostics.resize(diagnostics); owner.window_diagnostics.resize(window_diagnostics);
-        owner.window_load_notes.resize(window_load_notes);
+        foc::galactic_ai_sim_trip(); // audit S3: the lane shrinks the game thread's shared list
+        owner.setup->load_diagnostics.resize(diagnostics); owner.window_diagnostics.get().resize(window_diagnostics);
+        owner.window_load_notes.get().resize(window_load_notes);
         for (auto& [player, slice] : owner.player_runtime) {
             slice.initial = std::move(initial.at(player)); slice.path_tables.clear();
             for (auto& [reader, memo] : slice.economy) {
@@ -1636,8 +1887,13 @@ public:
         : owner_(std::move(owner)), manager_(std::move(manager)) {}
     bool uses_sync_hash() const noexcept override { return true; }
     std::uint64_t frame_offset() const noexcept override {
-        const auto real = owner_->window_input.galactic_frame();
+        const auto real = owner_->win().galactic_frame();
         return manager_->virtual_mode(real) - real;
+    }
+    // The frame the AI's service runs on: its window cut's (virtual tick included) while a window input is open, so a late body does not
+    // read the world's frame at the call; the world's frame plus the offset otherwise.
+    std::uint64_t service_frame(const std::uint64_t world_frame) const noexcept override {
+        return owner_->win().is_open() ? manager_->virtual_mode(owner_->win().galactic_frame()) : world_frame + frame_offset();
     }
     bool verifies_sync_hash() const noexcept override {
         const auto state = owner_->native_state.lock();
@@ -1670,28 +1926,37 @@ public:
         return manager_->admits_service(tick);
     }
     core::Result<auth::ServiceReport> service_phase(const sim::PartitionExecutor& executor,
-        ga::gc::GalacticSession& parent, const ga::gc::GalacticTick&, auth::ScriptScheduler& scripts,
+        ga::gc::GalacticSession& parent, const ga::gc::GalacticTick& world_tick, auth::ScriptScheduler& scripts,
         const std::function<core::Result<auth::ServiceReport>()>& run) override {
         using Result = core::Result<auth::ServiceReport>;
+        if (owner_->lane_in_flight && owner_->lane_mode == "tick" && owner_->ai_ticks >= owner_->pending_window->start + 1 + owner_->lane_mode_n) {
+            if (auto joined = join_lane(scripts); !joined) return Result::failure(joined.error());
+        }
         const auto service = [&]() -> Result {
-        if (owner_->phase_active || owner_->galaxy_ != &parent) return absent<auth::ServiceReport>("idle native service phase owner");
+        if (owner_->phase_active.get() || owner_->galaxy_ != &parent) return absent<auth::ServiceReport>("idle native service phase owner");
         // Admitted AI tick `ai_index`. A deferred schedule applies what is due first, so the batch snapshot sees it; the
         // synchronous reference applies its own batch at the end of this phase. Held ticks never reach this point.
         const auto& schedule = owner_->outbox.schedule();
-        owner_->ai_index = owner_->ai_ticks++;
+        owner_->ai_index.get() = owner_->ai_ticks++;
         // Async step 3b: a finished window whose adoption tick has come joins the world first, before anything applies or publishes.
-        if (owner_->finished && owner_->ai_index >= owner_->finished->adopt_at) {
+        if (owner_->finished.get() && owner_->ai_index.get() >= owner_->finished.get()->adopt_at) {
             const gc_profile::Scope adopt_scope(gc_profile::Phase::ai_adopt);
             owner_->adopt_finished();
         }
         owner_->released_commands.clear();
-        owner_->active_executor = &executor;
-        const std::uint32_t window = owner_->ai_index % schedule.batch_ticks == 0 ? schedule.batch_ticks : 0;
+        owner_->active_executor.get() = &executor;
+        const bool late = schedule.late_inline;
+        const bool starts_window = owner_->ai_index.get() % schedule.batch_ticks == 0;
+        // Late inline: a window is cut at its start tick s (below) and its body runs at s + K - 1, from that cut alone.
+        const bool runs_body = late ? owner_->pending_window && owner_->ai_index.get() == owner_->pending_window->start + schedule.batch_ticks - 1
+                                    : starts_window;
+        // A body the lane thread runs is joined at this tick instead (below): the tick serves nothing itself.
+        const std::uint32_t window = runs_body && !owner_->lane_in_flight ? schedule.batch_ticks : 0;
         // From here to the end of the phase the AI's own work runs: deliveries apply at once (the guard reopens the inbox on exit).
         struct WindowGuard {
             Runtime& owner;
-            explicit WindowGuard(Runtime& value) : owner(value) { owner.window_open = true; }
-            ~WindowGuard() { owner.window_open = false; }
+            explicit WindowGuard(Runtime& value) : owner(value) { owner.window_open.get() = true; }
+            ~WindowGuard() { owner.window_open.get() = false; }
         } window_guard(*owner_);
         // A2.1 cut: a window first applies what the world delivered during the steps before it, in arrival order, before the due
         // slices and before its own decisions (the order the deliveries had when they applied at once).
@@ -1705,11 +1970,11 @@ public:
             // theirs from their first apply tick. Before the drain, so a drain is always checked against a publication.
             const auto begin = std::chrono::steady_clock::now();
             const bool bootstrap = !owner_->billing_view.active() && !owner_->billing_view.has_pending();
-            if (bootstrap) if (auto captured = owner_->capture_publication(owner_->ai_index, scripts, executor); !captured) {
-                owner_->active_executor = nullptr; return Result::failure(captured.error());
+            if (bootstrap) if (auto captured = owner_->capture_publication(owner_->ai_index.get(), scripts, executor); !captured) {
+                owner_->active_executor.get() = nullptr; return Result::failure(captured.error());
             }
-            if (auto published = owner_->billing_view.publish_due(owner_->ai_index, &due); !published) {
-                owner_->active_executor = nullptr; return Result::failure(published.error());
+            if (auto published = owner_->billing_view.publish_due(owner_->ai_index.get(), &due); !published) {
+                owner_->active_executor.get() = nullptr; return Result::failure(published.error());
             }
             // The window's own load notes come first (they were raised in it). W1 S5: then the AI's GlobalValue writes of the
             // windows visible now reach the story store, so this tick's registry rebuild (window start) already holds them.
@@ -1720,14 +1985,15 @@ public:
             if (bootstrap) for (const auto& entry : owner_->inbox.entries())
                 if (const auto* credit = std::get_if<ga::gc::GalacticSession::CreditNotification>(&entry))
                     if (auto logged = owner_->billing_view.credit(*credit); !logged) {
-                        owner_->active_executor = nullptr; return Result::failure(logged.error());
+                        owner_->active_executor.get() = nullptr; return Result::failure(logged.error());
                     }
             owner_->note_billing_time(begin);
         }
         std::optional<Runtime::ProbeBody> body_scope; // the window body: from the inbox cut to the end of the phase
         // Async step 3 (a): from the cut to the end of the phase the body reads the world through its window input.
         struct InputScope {
-            Runtime& owner; bool open{};
+            Runtime& owner; bool open{}, park{}, handoff{};
+            std::function<void()> after; // async step 4: starts the lane thread once the cut has been handed over
             explicit InputScope(Runtime& value) : owner(value) {}
             ~InputScope() {
                 owner.cut_output_guard.reset();
@@ -1738,17 +2004,20 @@ public:
                     owner.apply_tally->body_live_reads += live.reads;
                     owner.apply_tally->body_live_writes += live.writes;
                     owner.apply_tally->native_window_reads += live.window_reads;
-                    owner.cut_world_state.reset();
-                    owner.cut_intents.clear();
-                    owner.window_input.close(); owner.window_input.drain(*owner.apply_tally);
+                    // A late window's cut waits for its body: the input and the cut intents stay, the world reads live meanwhile.
+                    if (handoff) owner.win().hand_cut_to(owner.lane_input);
+                    else if (park) owner.win().park();
+                    else { owner.cut_world_state.reset(); owner.cut_intents.clear(); owner.win().close(); }
+                    owner.win().drain(*owner.apply_tally);
+                    if (handoff && after) after();
                 }
             }
             InputScope(const InputScope&) = delete; InputScope& operator=(const InputScope&) = delete;
         } input_scope(*owner_);
         owner_->write_probe->arm(schedule.apply_delay != 0);
         if (schedule.apply_delay != 0) {
-            auto applied = owner_->apply_due_slices();
-            owner_->active_executor = nullptr;
+            auto applied = owner_->diag_skip_apply && owner_->lane_in_flight ? core::Result<void>::success() : owner_->apply_due_slices();
+            owner_->active_executor.get() = nullptr;
             if (!applied) return Result::failure(applied.error());
             // W1 S6: the plot edits of the windows that became visible now, after their world actions (the window's order: decided
             // actions, then the plan scripts' plot edits). An edit the plot engine refuses is a runtime note, as when it applied at once.
@@ -1767,24 +2036,26 @@ public:
         }
         apply_scope.reset();
         std::optional<gc_profile::Scope> cut_scope;
-        if (window) cut_scope.emplace(gc_profile::Phase::ai_cut);
-        if (window) {
+        if (starts_window) cut_scope.emplace(gc_profile::Phase::ai_cut);
+        if (starts_window) {
             // The pre-cut of queued control switches (sim-side billing tables) runs right before the cut, after the apply, so it sees every queued entry.
             if (schedule.apply_delay != 0)
-                if (auto noted = owner_->pre_cut_type_switches(); !noted) { owner_->active_executor = nullptr; return Result::failure(noted.error()); }
-            if (auto prepared = owner_->prepare_lane_cut(parent); !prepared) { owner_->active_executor = nullptr; return Result::failure(prepared.error()); }
+                if (auto noted = owner_->pre_cut_type_switches(); !noted) { owner_->active_executor.get() = nullptr; return Result::failure(noted.error()); }
+            // Late inline: the world goes on applying slices until the body runs; the body reads the outbox as it stands now.
+            if (late) owner_->cut_outbox = owner_->outbox;
+            if (auto prepared = owner_->prepare_lane_cut(parent); !prepared) { owner_->active_executor.get() = nullptr; return Result::failure(prepared.error()); }
             body_scope.emplace(*owner_->write_probe, true);
-            owner_->window_input.open(parent, static_cast<bool>(owner_->providers.observe)); input_scope.open = true;
-            owner_->actions->bind_world_reader(&owner_->window_input);
+            owner_->win().open(parent, static_cast<bool>(owner_->providers.observe)); input_scope.open = true;
+            owner_->actions->bind_world_reader(&owner_->win());
             owner_->actions->bind_lane_session(&*owner_->lane_shell);
             owner_->cut_log_end = owner_->billing_view.log_end();
             // Async step 2: the cut comes AFTER the due slices applied, so what the world delivered while they applied (queued, in arrival
             // order after the notices of the steps before) is in this window's cut, the order the AI saw them in when they applied at once.
-            owner_->active_executor = &executor;
-            if (auto begun = owner_->begin_cut_deliveries(executor); !begun) { owner_->active_executor = nullptr; return Result::failure(begun.error()); }
-            if (auto drained = owner_->drain_inbox(); !drained) { owner_->active_executor = nullptr; return Result::failure(drained.error()); }
+            owner_->active_executor.get() = &executor;
+            if (auto begun = owner_->begin_cut_deliveries(executor); !begun) { owner_->active_executor.get() = nullptr; return Result::failure(begun.error()); }
+            if (auto drained = owner_->drain_inbox(); !drained) { owner_->active_executor.get() = nullptr; return Result::failure(drained.error()); }
             if (owner_->native_actions_barrier) {
-                if (auto discarded = owner_->native_actions_barrier->discard(); !discarded) { owner_->active_executor = nullptr; return Result::failure(discarded.error()); }
+                if (auto discarded = owner_->native_actions_barrier->discard(); !discarded) { owner_->active_executor.get() = nullptr; return Result::failure(discarded.error()); }
                 owner_->native_actions_barrier.reset();
             }
             // W1 S5: the AI's registry for this window = the story store (story writes up to now, AI writes visible up to now) with the
@@ -1796,22 +2067,101 @@ public:
                 }
                 owner_->engine->replace_globals(std::move(replica));
             }
-            if (schedule.apply_delay != 0) owner_->active_executor = nullptr;
+            if (schedule.apply_delay != 0) owner_->active_executor.get() = nullptr;
+            if (late) {
+                // The window's batch begins at its cut: its identity block, floor and frontier are what the world's applies meet from
+                // now on, as when the body ran at once. The body begins its barrier over this start.
+                owner_->late_start = owner_->lane_batch.get().begin(owner_->ai_index.get(), owner_->cut_frontier, owner_->cut_floor, owner_->cut_identities);
+                owner_->stage_losses.get().begin_batch();
+                owner_->pending_window.emplace(Runtime::PendingWindow{owner_->ai_index.get(), world_tick});
+                owner_->defer_hooks = true; owner_->defer_hooks_until = owner_->ai_index.get() + schedule.batch_ticks - 1;
+                owner_->cut_diagnostics = std::move(owner_->window_diagnostics.get()); owner_->window_diagnostics.get().clear();
+                owner_->cut_load_notes = std::move(owner_->window_load_notes.get()); owner_->window_load_notes.get().clear();
+                // Async step 4: with the lane thread on, the cut goes to the lane's own input and the body starts on the lane at the end of
+                // this phase; otherwise it waits parked for its tick (late inline on the main thread).
+                if (owner_->lane_ready()) { input_scope.handoff = true; input_scope.after = [this, &scripts] { start_lane(scripts); }; }
+                else input_scope.park = true;
+            }
+        }
+        std::optional<LateBody> late_body;
+        if (late && runs_body) {
+            if (owner_->lane_in_flight) {
+                // Async step 4: the body the lane thread runs is joined here (the sim waits when it is not done; counted).
+                if (auto joined = join_lane(scripts); !joined) { owner_->active_executor.get() = nullptr; return Result::failure(joined.error()); }
+            } else {
+                late_body.emplace(*owner_, parent);
+                if (auto begun = late_body->begin(); !begun) { owner_->active_executor.get() = nullptr; return Result::failure(begun.error()); }
+            }
         }
         cut_scope.reset();
         if (!window) {
-            auth::ServiceReport idle; idle.tick = scripts.completed_tick();
+            auth::ServiceReport idle; idle.tick = owner_->lane_in_flight ? owner_->lane_tick_cache : scripts.completed_tick();
             idle.commands = std::move(owner_->released_commands); owner_->released_commands.clear();
             idle.load_notes = std::move(owner_->due_plot_notes); owner_->due_plot_notes.clear();
             return Result::success(std::move(idle));
         }
+        return run_window(executor, scripts, run, window);
+        };
+        try {
+            auto result = service();
+            // Diagnostic (EAWR_GCAI_LANE=end:N): the lane overlaps whole ticks and the sim waits for it at the end of the (N+1)th tick service.
+            if (result && owner_->lane_in_flight && owner_->lane_mode == "end" && owner_->ai_ticks >= owner_->pending_window->start + 2 + owner_->lane_mode_n) {
+                if (auto joined = join_lane(scripts); !joined) result = Result::failure(joined.error());
+            }
+            // The body tick is over (the lane joined or the body ran): the hook effects that waited for it run now, in arrival order.
+            if (result && owner_->defer_hooks && owner_->ai_index.get() >= owner_->defer_hooks_until) {
+                if (auto flushed = owner_->flush_deferred_hooks(); !flushed) result = Result::failure(flushed.error());
+            }
+            if (!result) report_failure(result.error(), scripts.completed_tick(), "unrecoverable-result");
+            else if (owner_->held_report && owner_->ai_index.get() >= owner_->held_report->at) {
+                // A body a save finished early reports at the tick it would have run.
+                merge_report(result.value(), owner_->held_report->report); owner_->held_report.reset();
+            }
+            return result;
+        } catch (const std::exception& error) {
+            core::Diagnostic diagnostic; diagnostic.code = auth::codes::session_abort; diagnostic.message = error.what();
+            report_failure(diagnostic, scripts.completed_tick(), "exception");
+            throw; // observation never changes exception classification or recovery
+        }
+    }
+private:
+    // One window body: the native attempt over the batch's virtual ticks (retrying after a provider retirement), commit and publication.
+    core::Result<auth::ServiceReport> run_window(const sim::PartitionExecutor& executor, auth::ScriptScheduler& scripts,
+        const std::function<core::Result<auth::ServiceReport>()>& run, const std::uint32_t window) {
+        using Result = core::Result<auth::ServiceReport>;
+        const auto& schedule = owner_->outbox.schedule();
         std::vector<core::LoadNote> notes;
         for (std::size_t attempt_index = 0; attempt_index <= owner_->setup->lifecycle.players.size(); ++attempt_index) {
-            const gc_profile::Scope body_scope(gc_profile::Phase::ai_window_body);
+            const gc_profile::Scope attempt_scope(gc_profile::Phase::ai_window_body);
+            // Diagnostics only (async AI step 1): the window's per-faction sums, its body time and the AI Lua engine's size, read here because
+            // this thread owns the scripts while the body runs.
+            struct AttemptStats {
+                const bool on{gc_profile::enabled.load(std::memory_order_relaxed)};
+                auth::ScriptScheduler& scripts; std::size_t attempt;
+                std::chrono::steady_clock::time_point start{on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
+                const gc_profile::LuaTotals lua_start{gc_profile::lua_totals}; // the lane thread's script-engine time before the attempt
+                AttemptStats(auth::ScriptScheduler& s, std::size_t a) : scripts(s), attempt(a) {
+                    if (on) try { gc_profile::AiStats::instance().window_begin(); } catch (...) {}
+                }
+                ~AttemptStats() {
+                    if (!on) return;
+                    try {
+                        const auto took = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+                        auto& stats = gc_profile::AiStats::instance();
+                        stats.window_end(took > 0 ? static_cast<std::uint64_t>(took) : 0, attempt, gc_profile::lua_totals.ns - lua_start.ns,
+                            gc_profile::lua_totals.calls - lua_start.calls);
+                        const auto capacity = scripts.memory_capacity();
+                        if (capacity.count) stats.engine(capacity.rows[0].elements, capacity.rows[0].bytes);
+                    } catch (...) {}
+                }
+            } attempt_stats(scripts, attempt_index);
             NativePhaseAttempt attempt(*owner_, manager_);
-            owner_->plot_buffer.clear(); // a retried attempt republishes only its own plot edits
+            owner_->plot_buffer.get().clear(); // a retried attempt republishes only its own plot edits
             owner_->engine->clear_global_writes(); // and only its own GlobalValue writes
-            if (auto begun = attempt.begin(scripts, executor); !begun) return Result::failure(begun.error());
+            {
+                const gc_profile::WindowPhaseTimer begin_timer(gc_profile::WindowPhase::begin);
+                if (auto begun = attempt.begin(scripts, executor); !begun) return Result::failure(begun.error());
+            }
             bool infrastructure{};
             auto reason = ga::NativeProviderFault::result;
             const auto failure = [](std::string message) {
@@ -1821,9 +2171,9 @@ public:
             const auto serve_window = [&]() -> Result {
                 auth::ServiceReport total;
                 for (std::uint32_t offset = 0; offset < window; ++offset) {
-                    owner_->virtual_offset = offset; manager_->set_virtual_tick(offset + 1);
-                    auto served = run();
-                    if (!served) { owner_->virtual_offset = 0; manager_->set_virtual_tick(1); return served; }
+                    owner_->virtual_offset.get() = offset; manager_->set_virtual_tick(offset + 1);
+                    auto served = [&] { const gc_profile::StepScope step_scope; return run(); }(); // diagnostics only: closes one AI step in the counters
+                    if (!served) { owner_->virtual_offset.get() = 0; manager_->set_virtual_tick(1); return served; }
                     auto& one = served.value();
                     total.tick = one.tick;
                     const auto append = [](auto& to, auto& from) { to.insert(to.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end())); };
@@ -1837,10 +2187,11 @@ public:
                     total.managed_handles.nanoseconds += one.managed_handles.nanoseconds;
                     total.managed_handles.service_nanoseconds += one.managed_handles.service_nanoseconds;
                 }
-                owner_->virtual_offset = 0; manager_->set_virtual_tick(1);
+                owner_->virtual_offset.get() = 0; manager_->set_virtual_tick(1);
                 return Result::success(std::move(total));
             };
             auto result = [&]() -> Result {
+                const gc_profile::WindowPhaseTimer serve_timer(gc_profile::WindowPhase::serve);
                 try { return serve_window(); }
                 catch (const foc::tactical_ai_detail::EvaluatorInfrastructureError& error) { infrastructure = true; return failure(error.what()); }
                 catch (const std::bad_alloc& error) { infrastructure = true; return failure(error.what()); }
@@ -1848,8 +2199,9 @@ public:
                 catch (const std::exception& error) { reason = ga::NativeProviderFault::deterministic_exception; return failure(error.what()); }
                 catch (...) { infrastructure = true; return failure("unknown native service infrastructure exception"); }
             }();
-            owner_->virtual_offset = 0; manager_->set_virtual_tick(1);
+            owner_->virtual_offset.get() = 0; manager_->set_virtual_tick(1);
             if (result) {
+                const gc_profile::WindowPhaseTimer commit_timer(gc_profile::WindowPhase::commit); // commit, retirement flush and the publication capture
                 if (auto committed = attempt.commit(); !committed) {
                     // Each guard counts one fault: commit() may have recorded either already (reject_live_publication, the finish
                     // failure), and a second record on the same phase is a no-op.
@@ -1864,19 +2216,21 @@ public:
                 if (schedule.apply_delay != 0) {
                     // W1 S6 (review #6425): the window's own load notes (its scripts' notes, native provider retirements) reach the
                     // world with its publication, at its apply tick; the report carries only the notes due now.
-                    auto& window_notes = owner_->window_load_notes;
+                    auto& window_notes = owner_->window_load_notes.get();
                     window_notes.insert(window_notes.end(), std::make_move_iterator(result.value().load_notes.begin()),
                         std::make_move_iterator(result.value().load_notes.end()));
                     result.value().load_notes.clear();
-                    if (auto captured = owner_->capture_publication(owner_->ai_index + schedule.apply_delay, scripts, executor); !captured)
+                    if (auto captured = owner_->capture_publication(owner_->ai_index.get() + schedule.apply_delay, scripts, executor); !captured)
                         return Result::failure(captured.error());
                 }
-                result.value().load_notes.insert(result.value().load_notes.end(), owner_->due_plot_notes.begin(), owner_->due_plot_notes.end());
-                owner_->due_plot_notes.clear();
-                auto& released = owner_->released_commands;
-                result.value().commands.insert(result.value().commands.end(), std::make_move_iterator(released.begin()),
-                    std::make_move_iterator(released.end()));
-                released.clear();
+                if (!foc::galactic_ai_lane_thread) { // the lane thread leaves the sim's own lists to the sim's service ticks
+                    result.value().load_notes.insert(result.value().load_notes.end(), owner_->due_plot_notes.begin(), owner_->due_plot_notes.end());
+                    owner_->due_plot_notes.clear();
+                    auto& released = owner_->released_commands;
+                    result.value().commands.insert(result.value().commands.end(), std::make_move_iterator(released.begin()),
+                        std::make_move_iterator(released.end()));
+                    released.clear();
+                }
                 return result;
             }
             // A callback is publication even when it fails or throws. Nothing
@@ -1912,29 +2266,214 @@ public:
             // begins again. Successful siblings recompute from the same root.
         }
         return absent<auth::ServiceReport>("bounded native provider retirement progress");
-        };
-        try {
-            auto result = service();
-            if (!result) report_failure(result.error(), scripts.completed_tick(), "unrecoverable-result");
-            return result;
-        } catch (const std::exception& error) {
-            core::Diagnostic diagnostic; diagnostic.code = auth::codes::session_abort; diagnostic.message = error.what();
-            report_failure(diagnostic, scripts.completed_tick(), "exception");
-            throw; // observation never changes exception classification or recovery
-        }
     }
+    static void merge_report(auth::ServiceReport& into, auth::ServiceReport& from) {
+        const auto append = [](auto& to, auto& source) { to.insert(to.end(), std::make_move_iterator(source.begin()), std::make_move_iterator(source.end())); };
+        append(into.commands, from.commands); append(into.diagnostics, from.diagnostics); append(into.observer_notices, from.observer_notices);
+        append(into.log, from.log); append(into.removed_instances, from.removed_instances); append(into.loads, from.loads);
+        append(into.managed_releases, from.managed_releases); append(into.load_notes, from.load_notes); append(into.thread_failures, from.thread_failures);
+        into.managed_handles.objects += from.managed_handles.objects; into.managed_handles.edges += from.managed_handles.edges;
+        into.managed_handles.entries += from.managed_handles.entries; into.managed_handles.host_values += from.managed_handles.host_values;
+        into.managed_handles.censuses += from.managed_handles.censuses; into.managed_handles.released += from.managed_handles.released;
+        into.managed_handles.nanoseconds += from.managed_handles.nanoseconds;
+        into.managed_handles.service_nanoseconds += from.managed_handles.service_nanoseconds;
+    }
+    // The late window body's scope (the tick it runs at, or a save that finishes it): the cut input is read again, the body's readers use
+    // the copies the cut took, and everything the body left in the runtime is closed on every exit.
+    struct LateBody {
+        Runtime& owner; ga::gc::GalacticSession& parent;
+        std::uint64_t index{}; bool window_was_open{}; bool begun{};
+        std::optional<Runtime::ProbeBody> probe;
+        std::vector<std::string> later_diagnostics;
+        std::vector<core::LoadNote> later_notes;
+        LateBody(Runtime& value, ga::gc::GalacticSession& world) : owner(value), parent(world) {}
+        LateBody(const LateBody&) = delete; LateBody& operator=(const LateBody&) = delete;
+        core::Result<void> begin() {
+            const auto& pending = *owner.pending_window;
+            index = owner.ai_index.get(); owner.ai_index.get() = pending.start;
+            window_was_open = owner.window_open.get(); owner.window_open.get() = true;
+            owner.win().unpark();
+            owner.actions->bind_world_reader(&owner.win());
+            owner.actions->bind_lane_session(&*owner.lane_shell);
+            probe.emplace(*owner.write_probe, true);
+            owner.body_isolated.get() = true; owner.body_tick.get() = pending.tick;
+            later_diagnostics = std::move(owner.window_diagnostics.get()); owner.window_diagnostics.get() = std::move(owner.cut_diagnostics);
+            later_notes = std::move(owner.window_load_notes.get()); owner.window_load_notes.get() = std::move(owner.cut_load_notes);
+            owner.cut_diagnostics.clear(); owner.cut_load_notes.clear();
+            begun = true;
+            return owner.begin_body_guard(parent);
+        }
+        ~LateBody() {
+            if (!begun) return;
+            owner.cut_output_guard.reset();
+            owner.actions->bind_world_reader(nullptr);
+            owner.actions->bind_lane_session(nullptr);
+            const auto live = owner.actions->take_body_live_accesses();
+            owner.apply_tally->body_live_reads += live.reads;
+            owner.apply_tally->body_live_writes += live.writes;
+            owner.apply_tally->native_window_reads += live.window_reads;
+            owner.cut_world_state.reset(); owner.cut_intents.clear();
+            owner.win().close(); owner.win().drain(*owner.apply_tally);
+            probe.reset();
+            owner.body_isolated.get() = false; owner.body_barrier_begun.get() = false; owner.body_tick.get().reset();
+            owner.pending_window.reset(); owner.cut_outbox.reset(); owner.late_start.reset();
+            owner.window_diagnostics.get().insert(owner.window_diagnostics.get().end(), std::make_move_iterator(later_diagnostics.begin()), std::make_move_iterator(later_diagnostics.end()));
+            owner.window_load_notes.get().insert(owner.window_load_notes.get().end(), std::make_move_iterator(later_notes.begin()), std::make_move_iterator(later_notes.end()));
+            owner.window_open.get() = window_was_open; owner.ai_index.get() = index;
+        }
+    };
+public:
+    ~ScriptEngine() override { owner_->quiesce_lane(); }
+    void bind_lane_runner(std::function<core::Result<auth::ServiceReport>(const sim::PartitionExecutor&)> runner) override {
+        owner_->lane_runner = std::move(runner);
+    }
+    [[nodiscard]] bool body_in_flight() const noexcept override { return owner_->lane_in_flight; }
+    core::Result<void> before_step(auth::ScriptScheduler& scripts) override {
+        if (owner_->lane_in_flight && owner_->lane_mode == "step" && owner_->ai_ticks >= owner_->pending_window->start + 1 + owner_->lane_mode_n)
+            return join_lane(scripts);
+        return core::Result<void>::success();
+    }
+    // Async step 4: starts the window body on the lane thread. The cut is already in lane_input (handed over at the end of the cut), the
+    // cut-time lists are the lane's to take. When the thread does not take the window the body runs inline at its tick as before.
+    void start_lane(auth::ScriptScheduler& scripts) noexcept {
+        Runtime& o = *owner_;
+        bool started = false;
+        try {
+            if (o.pending_window && o.lane_ready()) {
+                const auto start = o.pending_window->start;
+                const auto tick = o.pending_window->tick;
+                const auto window = o.outbox.schedule().batch_ticks;
+                o.lane_tick_cache = scripts.completed_tick();
+                o.lane_result.reset();
+                o.lane_started_clock = gc_profile::enabled.load(std::memory_order_relaxed) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                o.lane_in_flight = true;
+                o.actions->begin_probe_view(); // #8599: the sim thread's Spawn_Unit probe reads this copy while the body runs
+                started = o.lane_thread->submit([this, &scripts, start, tick, window] { lane_main(scripts, start, tick, window); });
+                if (!started) { o.lane_in_flight = false; o.actions->end_probe_view(); }
+                // Diagnostic (EAWR_GCAI_LANE=sync): the body runs on the lane thread but the sim waits for it at once, so the two threads never overlap.
+                else if (o.lane_mode == "sync") o.lane_thread->wait();
+                else if (o.diag_delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(o.diag_delay_ms));
+            }
+        } catch (...) { o.lane_in_flight = false; started = false; if (o.actions) o.actions->end_probe_view(); }
+        if (started) { o.lane_windows.fetch_add(1, std::memory_order_relaxed); return; }
+        o.lane_enabled = false; o.note_lane_off("the lane thread did not take the window body");
+        o.lane_input.hand_cut_to(o.window_input); o.window_input.park();
+    }
+    // Sim thread: waits for the lane's body, then takes over what it produced (the finished window, the batch, the stage losses). The body's
+    // report is held for the tick the body would have run at, as for a save that finishes a late body early.
+    core::Result<void> join_lane(auth::ScriptScheduler& scripts) {
+        Runtime& o = *owner_;
+        const auto start = o.pending_window->start;
+        const auto window = o.outbox.schedule().batch_ticks;
+        const auto begun = std::chrono::steady_clock::now();
+        std::optional<gc_profile::Scope> wait_scope; // a wait on the lane thread is main-thread time (the tick trace's ai_lane_wait)
+        wait_scope.emplace(gc_profile::Phase::ai_lane_wait);
+        const bool waited = o.lane_thread->wait();
+        o.actions->end_probe_view(); // #8599: the body is joined, the lane idle: the live store is the sim thread's again
+        if (waited) {
+            o.lane_waits.fetch_add(1, std::memory_order_relaxed);
+            o.lane_wait_micros.fetch_add(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begun).count()), std::memory_order_relaxed);
+        }
+        if (gc_profile::enabled.load(std::memory_order_relaxed)) try { // diagnostics only: the join's wait, for the window counters
+            const auto sim_ns = [](auto from, auto to) {
+                const auto took = std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
+                return took > 0 ? static_cast<std::uint64_t>(took) : std::uint64_t{};
+            };
+            // A window started while the profile was off (the switch flips at runtime) has no start clock: no lane time is reported for it.
+            const bool started_on = o.lane_started_clock != std::chrono::steady_clock::time_point{};
+            // The game ticks the lane had: from the scheduler's tick when it started to the tick at the join (the lane modes join at other
+            // ticks than the window's last one).
+            const auto joined_tick = scripts.completed_tick();
+            gc_profile::AiStats::instance().join(waited, sim_ns(begun, std::chrono::steady_clock::now()),
+                started_on ? sim_ns(o.lane_started_clock, begun) : 0, joined_tick > o.lane_tick_cache ? joined_tick - o.lane_tick_cache : 0);
+            o.lane_started_clock = {};
+        } catch (...) {}
+        wait_scope.reset();
+        o.lane_in_flight = false;
+        auto outcome = std::move(o.lane_result); o.lane_result.reset();
+        o.finished.sim_side() = std::move(o.finished.lane_side()); o.finished.lane_side().reset();
+        ++o.finished_generation.sim_side();
+        std::swap(o.lane_batch.sim_side(), o.lane_batch.lane_side()); o.lane_batch.lane_side().abandon();
+        o.stage_losses.sim_side().take_batch_from(o.stage_losses.lane_side());
+        o.window_diagnostics.lane_side().clear(); o.window_load_notes.lane_side().clear(); o.plot_buffer.lane_side().clear();
+        o.pending_window.reset(); o.cut_outbox.reset(); o.late_start.reset();
+        o.lane_tick_cache = 0;
+        static_cast<void>(scripts);
+        if (!outcome) return absent<void>("the lane window body result");
+        if (!*outcome) return core::Result<void>::failure(outcome->error());
+        o.held_report = Runtime::HeldReport{start + window - 1, std::move(*outcome).value()};
+        return core::Result<void>::success();
+    }
+    // Lane thread: the window body over the cut in lane_input. Every field both threads touch is a LaneRole: this thread sets and reads its
+    // own copies; the sim thread installs the output at the join.
+    void lane_main(auth::ScriptScheduler& scripts, std::uint64_t start, ga::gc::GalacticTick tick, std::uint32_t window) {
+        using Outcome = core::Result<auth::ServiceReport>;
+        Runtime& o = *owner_;
+        std::optional<Outcome> outcome;
+        try {
+            o.ai_index.get() = start; o.window_open.get() = true; o.virtual_offset.get() = 0; o.phase_active.get() = false;
+            o.body_isolated.get() = true; o.body_barrier_begun.get() = false; o.body_tick.get() = tick;
+            o.window_diagnostics.get() = std::move(o.cut_diagnostics); o.window_load_notes.get() = std::move(o.cut_load_notes);
+            o.cut_diagnostics.clear(); o.cut_load_notes.clear();
+            o.actions->bind_world_reader(&o.lane_input); o.actions->bind_lane_session(&*o.lane_shell);
+            const sim::PartitionExecutor& executor = *o.lane_executor;
+            const auto run = [&]() -> Outcome { return o.lane_runner(executor); };
+            outcome = run_window(executor, scripts, run, window);
+        } catch (const std::exception& error) {
+            core::Diagnostic diagnostic; diagnostic.code = auth::codes::session_abort; diagnostic.message = std::string("the AI lane thread failed: ") + error.what();
+            outcome = Outcome::failure(std::move(diagnostic));
+        } catch (...) {
+            core::Diagnostic diagnostic; diagnostic.code = auth::codes::session_abort; diagnostic.message = "the AI lane thread failed";
+            outcome = Outcome::failure(std::move(diagnostic));
+        }
+        try {
+            o.actions->bind_world_reader(nullptr); o.actions->bind_lane_session(nullptr);
+            const auto live = o.actions->take_body_live_accesses();
+            o.apply_tally->body_live_reads += live.reads; o.apply_tally->body_live_writes += live.writes; o.apply_tally->native_window_reads += live.window_reads;
+        } catch (...) {}
+        o.cut_world_state.reset(); o.cut_intents.clear();
+        o.lane_input.close(); o.lane_input.drain(*o.apply_tally);
+        o.body_isolated.get() = false; o.body_barrier_begun.get() = false; o.body_tick.get().reset();
+        o.window_open.get() = false; o.ai_index.get() = 0;
+        o.lane_result = std::move(outcome);
+    }
+    core::Result<void> settle(ga::gc::GalacticSession& parent, auth::ScriptScheduler& scripts,
+        const std::function<core::Result<auth::ServiceReport>(const sim::PartitionExecutor&)>& run_with) override {
+        if (!owner_->pending_window) return owner_->flush_deferred_hooks();
+        if (owner_->lane_in_flight) {
+            // Async step 4: a save, a battle entry or any read of the AI state waits for the lane's body (counted) and installs its output.
+            if (auto joined = join_lane(scripts); !joined) { report_failure(joined.error(), scripts.completed_tick(), "unrecoverable-result"); return joined; }
+            return owner_->flush_deferred_hooks();
+        }
+        if (owner_->phase_active.get() || owner_->galaxy_ != &parent || !owner_->setup->executor)
+            return absent<void>("idle native service phase owner for a late window body");
+        const auto& executor = *owner_->setup->executor;
+        const auto start = owner_->pending_window->start;
+        const auto window = owner_->outbox.schedule().batch_ticks;
+        LateBody body(*owner_, parent);
+        if (auto begun = body.begin(); !begun) return begun;
+        const auto run = [&] { return run_with(executor); };
+        auto report = run_window(executor, scripts, run, window);
+        if (!report) { report_failure(report.error(), scripts.completed_tick(), "unrecoverable-result"); return core::Result<void>::failure(report.error()); }
+        owner_->held_report = Runtime::HeldReport{start + window - 1, std::move(report).value()};
+        return owner_->flush_deferred_hooks();
+    }
+public:
     core::Result<auth::ServiceOptions> before_service(const sim::PartitionExecutor& executor,
-        const ga::gc::GalacticSession& parent, const ga::gc::GalacticTick& tick, auth::ScriptScheduler& scripts) override {
+        const ga::gc::GalacticSession& parent, const ga::gc::GalacticTick& world_tick, auth::ScriptScheduler& scripts) override {
+        // A late window body runs for the tick of its cut, not the world's tick at the call.
+        const auto& tick = owner_->body_tick.get() ? *owner_->body_tick.get() : world_tick;
         const auto reads = owner_->world->owner_reads();
         const auto native_record_write = owner_->engine->native_record_scope();
         auto cleanup = std::make_shared<NativeBarrierCleanup>(owner_);
-        owner_->active_executor = &executor;
+        owner_->active_executor.get() = &executor;
         owner_->actions->set_executor(&executor);
         if (auto overlaid = owner_->checked_native(owner_->build_window_overlay(executor)); !overlaid)
             return core::Result<auth::ServiceOptions>::failure(overlaid.error());
-        static_cast<void>(parent); // async step 3 (a): the window body reads the world through owner_->window_input
+        static_cast<void>(parent); // async step 3 (a): the window body reads the world through owner_->win()
         if (auto prepared = owner_->prepare(executor, tick); !prepared) return core::Result<auth::ServiceOptions>::failure(prepared.error());
-        const ga::Clocks clocks{tick.completed_tick + owner_->virtual_offset, owner_->virtual_frame()};
+        const ga::Clocks clocks{tick.completed_tick + owner_->virtual_offset.get(), owner_->virtual_frame()};
         if (auto begun = owner_->checked_native(owner_->begin_native_actions_barrier()); !begun)
             return core::Result<auth::ServiceOptions>::failure(begun.error());
         cleanup->barrier = owner_->native_actions_barrier.get();
@@ -1945,7 +2484,7 @@ public:
                 owner_->live_players, &owner_->pass_executor);
         }();
         if (!begun) {
-            if (!owner_->phase_active) { owner_->native_actions_barrier.reset(); owner_->abandon_open_batch(); }
+            if (!owner_->phase_active.get()) { owner_->native_actions_barrier.reset(); owner_->abandon_open_batch(); }
             return core::Result<auth::ServiceOptions>::failure(begun.error());
         }
         owner_->engine->set_galactic_funding(owner_->funding);
@@ -1956,8 +2495,8 @@ public:
             auto started = owner_->checked_native(owner_->native_actions_barrier->begin_players());
             if (!started) return core::Result<auth::ServiceOptions>::failure(started.error());
         }
-        owner_->active_scripts = &scripts;
-        auto options = owner_->checked_native(manager_->before_window_service(executor, owner_->window_input.galactic_frame(), tick, scripts));
+        owner_->active_scripts.get() = &scripts;
+        auto options = owner_->checked_native(manager_->before_window_service(executor, owner_->win().galactic_frame(), tick, scripts));
         if (!options) return options;
         // The bridge can return on scheduler refusal without after_service.
         // Its local options retain this cleanup through both hooks and unwind.
@@ -1980,10 +2519,10 @@ public:
             row.message = "player=" + std::to_string(player) + " faction=" + faction + " tick=" + std::to_string(row.tick)
                 + " reason=script diagnostic=" + row.code + ": " + row.message;
         }
-        owner_->drain_degradation_ledger();
-        if (!owner_->phase_active) {
+        if (!foc::galactic_ai_lane_thread) owner_->drain_degradation_ledger();
+        if (!owner_->phase_active.get()) {
             owner_->clear_path_tables();
-            owner_->active_executor = nullptr; owner_->actions->set_executor(owner_->setup->executor.get());
+            owner_->active_executor.get() = nullptr; owner_->actions->set_executor(owner_->setup->executor.get());
         }
         return result;
     }
@@ -2005,11 +2544,11 @@ private:
         const ga::gc::GalacticSession::NativeActionBarrier* barrier{};
         explicit NativeBarrierCleanup(std::shared_ptr<Runtime> runtime) : owner(std::move(runtime)) {}
         ~NativeBarrierCleanup() {
-            if (owner->phase_active) return;
+            if (owner->phase_active.get()) return;
             if (owner->native_actions_barrier && owner->native_actions_barrier.get() != barrier) return;
             owner->native_actions_barrier.reset();
             owner->clear_path_tables();
-            owner->active_executor = nullptr;
+            owner->active_executor.get() = nullptr;
             owner->actions->set_executor(owner->setup->executor.get());
         }
     };
@@ -2017,6 +2556,10 @@ private:
     std::shared_ptr<ga::Manager> manager_;
 };
 } // namespace
+
+void set_galactic_ai_lane_executor_factory(GalacticAiLaneExecutorFactory factory) { lane_executor_factory() = std::move(factory); }
+GalacticAiLaneExecutorFactory galactic_ai_lane_executor_factory() { return lane_executor_factory(); }
+void set_galactic_ai_lane_start_test_hook(std::function<bool()> hook) { lane_start_test_hook() = std::move(hook); }
 
 core::Result<ga::ExecutionRouteInput> copy_stock_execution_input(const GalacticAiRuntimeSetup& setup,
     ga::gc::PlayerId player, const ga::gc::GalacticSnapshot& snapshot, const ai::GalacticWorld& world,
@@ -2298,6 +2841,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         if (!out->object_scripts->types().empty()) {
             phase.emplace("prep.ai_runtime.object_query_unit_tables");
             units::LoadInput input; input.catalog = &catalog; input.filesystem = &files;
+            input.script_named_types = false; // SSU-09 applies to tactical sessions; this load only names galactic types
             for (const auto& [name, id] : out->story_players.types) { (void)id; input.types.push_back(name); }
             if (core::gc_load::trace.active()) core::gc_load::trace.mark("prep.ai_runtime.object_query_unit_tables.types=" + std::to_string(input.types.size()));
             // The shared load is used only when it was made from these files and catalog and requested with exactly this list; otherwise load for this step.
@@ -2310,6 +2854,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             out->object_query_catalog = require(make_galactic_object_query_catalog(vocabulary, out->story_players.types, out->story_players.unplaced_types));
         }
         phase.emplace("prep.ai_runtime.story_scripts");
+        out->story_players.campaign_name = std::string(plan.campaign_name());
         out->story_players.local_player = plan.solo_reference_human();
         out->story_players.shared_local_player = shared_story_local_player(plan);
         for (const auto& location : plan.locations()) {
@@ -2485,6 +3030,25 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
     if (setup->content_identity.size() != 64 || setup->modules.empty() || setup->lifecycle.players.empty()) return absent<Prepared>("selected stock closure identity/modules/players");
     try {
         auto runtime = std::make_shared<Runtime>(); runtime->setup = std::move(setup); runtime->providers = std::move(providers);
+        // Async step 4: the late schedule's window body goes to its own thread when the platform registered a pool for it.
+        if (runtime->setup->lifecycle.schedule.late_inline && lane_thread_requested() && lane_executor_factory() && !runtime->providers.observe) {
+            auto pool = lane_executor_factory()();
+            // EAWR_GCAI_LANE=inline (diagnostic): the lane thread on, but its partitions run on the lane thread itself (no worker pool).
+            if (foc::galactic_ai_lane_setting() == "inline") pool = std::make_shared<sim::InlineExecutor>();
+            if (pool) runtime->lane_executor = std::make_shared<LaneExecutor>(std::move(pool));
+            runtime->lane_enabled = static_cast<bool>(runtime->lane_executor);
+            runtime->lane_mode = foc::galactic_ai_lane_setting();
+            {
+                const std::string diag = foc::galactic_ai_diag_setting();
+                runtime->diag_skip_apply = diag.find("noapply") != std::string::npos;
+                if (const auto at = diag.find("delay:"); at != std::string::npos)
+                    runtime->diag_delay_ms = static_cast<std::uint32_t>(std::strtoul(diag.c_str() + at + 6, nullptr, 10));
+            }
+            if (const auto colon = runtime->lane_mode.find(':'); colon != std::string::npos) {
+                runtime->lane_mode_n = static_cast<std::uint64_t>(std::strtoull(runtime->lane_mode.c_str() + colon + 1, nullptr, 10));
+                runtime->lane_mode.resize(colon);
+            }
+        }
         const auto& input = *runtime->setup;
         runtime->live_players = input.lifecycle.players;
         runtime->player_runtime.try_emplace(0);
@@ -2496,6 +3060,15 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         auto loaded = ga::load_data(input.lifecycle); if (!loaded) return Result::failure(loaded.error());
         runtime->data = std::move(loaded).value();
         auto& host = *runtime->host; host.setup.seed = input.perception.seed; host.setup.content = input.content->ai;
+        // FindPlanet in the plan, freestore and evaluator scripts: the lowest planet ID of each authored name.
+        {
+            auto planets_by_name = std::make_shared<std::map<std::string, std::uint64_t>>();
+            for (const auto& [name, id] : runtime->setup->story_players.planets) {
+                const auto found = planets_by_name->emplace(ai::upper_case(name), id);
+                if (!found.second && id < found.first->second) found.first->second = id;
+            }
+            host.galactic_planets_by_name = std::move(planets_by_name);
+        }
         for (const auto& type : host.setup.content.types) { host.types.emplace(type.type_id, &type); host.types_by_name.emplace(ai::upper_case(type.name), &type); }
         for (const auto& [id, type] : input.content->types) runtime->pool->types_by_name.emplace(type.name, id);
         // WGA-439: Can_Land_On_Planet reads the authored planet restriction lists and original category masks.
@@ -2517,6 +3090,9 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         runtime->world->set_producer_executor_supplier([weak = std::weak_ptr<Runtime>(runtime)]() -> const sim::PartitionExecutor* {
             const auto owner = weak.lock(); return owner ? owner->current_executor() : nullptr;
         });
+        const auto engine_started = std::chrono::steady_clock::now(); // diagnostics: the AI engine's set-up time (ai-engine line)
+        const bool measure_memory = gc_profile::enabled.load(std::memory_order_relaxed); // the process memory is read only with the profile on
+        const auto memory_before = measure_memory ? core::host::process_memory_bytes() : core::host::ProcessMemory{}; // what the engine's creation adds
         runtime->engine = std::make_shared<ai::Engine>(runtime->host, runtime->data, runtime->plans->plans); host.engine = runtime->engine.get();
         runtime->engine->set_galactic_stage_catalog(runtime->plans);
         runtime->engine->bind_write_probe(runtime->write_probe);
@@ -2550,7 +3126,11 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         });
         if (auto contrast = foc::tactical_ai_detail::load_contrast(host, input.modules); !contrast) return Result::failure(contrast.error());
         auth::ModuleManifest manifest;
-        for (const auto& [path, bytes] : input.modules) if (auto added = manifest.add(path, bytes); !added) return Result::failure(added.error());
+        std::uint64_t module_bytes{};
+        for (const auto& [path, bytes] : input.modules) { module_bytes += bytes.size(); if (auto added = manifest.add(path, bytes); !added) return Result::failure(added.error()); }
+        // DiscreteDistribution for the plan and freestore scripts: the one definition the story and battle hosts use.
+        if (auto added = manifest.add(foc::distribution::distribution_module, std::string(foc::distribution::distribution_source)); !added)
+            return Result::failure(added.error());
         auth::SessionConfig config; config.seed = input.perception.seed; config.galactic_clock = true;
         config.tick_duration = {1, ga::gc::galactic_frames_per_second}; config.script_directories = {"Data/Scripts/Library/", "Data/Scripts/FreeStore/"};
         // An uncaught Lua error ends only the failing call or thread and rolls back its output; the player's AI and its other
@@ -2558,10 +3138,13 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
         // ends as in the original, and a free-store callback that fails costs that one call. Budget and quota faults still
         // retire the instance. Host policy, identical on every peer, not saved.
         config.retire_on_lua_error = false;
+        const auto scheduler_started = std::chrono::steady_clock::now();
         auto scripts = auth::ScriptScheduler::create(config, std::move(manifest)); if (!scripts) return Result::failure(scripts.error());
+        const auto scheduler_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - scheduler_started).count();
         std::vector<core::Diagnostic> diagnostics;
         foc::tactical_ai_detail::register_globals(scripts.value(), runtime->host, diagnostics, true, false);
         foc::tactical_ai_detail::register_methods(scripts.value(), runtime->host, diagnostics);
+        if (auto registered = foc::distribution::register_discrete_distribution(scripts.value()); !registered) return Result::failure(registered.error());
         if (!diagnostics.empty()) return Result::failure(diagnostics.front());
         if (auto registered = ga::register_freestore_bindings(scripts.value(), runtime->pool); !registered) return Result::failure(registered.error());
         if (auto registered = ai::register_galactic_markup_bindings(scripts.value(), runtime->world, runtime->engine,
@@ -2578,6 +3161,12 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 auto owner = weak.lock(); return owner && owner->actions ? owner->actions->freestore_owner().lock() : nullptr;
             }); !registered) return Result::failure(registered.error());
         }
+        const auto memory_after = measure_memory ? core::host::process_memory_bytes() : core::host::ProcessMemory{};
+        const auto grown = [](std::uint64_t before, std::uint64_t after) { return after > before ? after - before : std::uint64_t{}; };
+        gc_profile::AiStats::instance().engine_created(static_cast<std::uint64_t>(scheduler_ns), static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - engine_started).count()),
+            input.modules.size(), module_bytes, grown(memory_before.resident_bytes, memory_after.resident_bytes),
+            grown(memory_before.private_bytes, memory_after.private_bytes));
         // WST-53: sub-plot scripts live in the story scheduler; a campaign whose plots name none keeps it empty. (`setup` was moved into the runtime above.)
         runtime->story_link = std::make_shared<GalacticStoryLink>();
         auto story = runtime->setup->story_scripts ? create_galactic_story_scheduler(*runtime->setup->story_scripts, config,
@@ -2623,8 +3212,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             for (const auto& [mode, reader] : runtime->pending_child_timelines)
                 *reader = runtime->child_timeline_factory(mode);
             runtime->pending_child_timelines.clear();
-            runtime->active_scripts = &game.galactic_scripts()->ai_scheduler();
-            runtime->retained_scripts = runtime->active_scripts;
+            runtime->active_scripts.get() = &game.galactic_scripts()->ai_scheduler();
+            runtime->retained_scripts = runtime->active_scripts.get();
             // Story chunks may query live objects before their main thread starts.
             runtime->galaxy_ = &game.galactic_scripts()->parent_world();
             if (game.galactic_scripts()->object_scheduler()) {
@@ -2653,7 +3242,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                         [weak = std::weak_ptr<Runtime>(runtime)](const sim::galactic::story::PlotCommand& plot) -> core::Result<void> {
                             const auto owner = weak.lock();
                             if (!owner) return absent<void>("plot buffer owner");
-                            owner->plot_buffer.push_back(plot);
+                            owner->plot_buffer.get().push_back(plot);
                             return core::Result<void>::success();
                         });
                 } else runtime->host->story_plots = foc::StoryPlotLink::from(plots->definitions(),
@@ -2731,7 +3320,15 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 runtime->actions->bind_reconciliation_placement(runtime->providers.reconciliation_placement);
                 runtime->actions->bind_write_probe(runtime->write_probe);
                 runtime->outbox = ga::IntentOutbox(runtime->setup->lifecycle.schedule);
-                runtime->lane_batch = ga::OutboxBatch(runtime->setup->lifecycle.schedule);
+                // Async lane: the story's GlobalValue writes go to the story-owned store on every async schedule. The install step checks the
+                // outbox's schedule BEFORE this line has set it, so the store stayed inactive and the story service (game thread, every
+                // tick) called the AI engine's commit_global_values and, through its record scope, refresh_native_records while the lane
+                // thread worked inside the same engine (the race found by the symbolized crash stacks of 11-24).
+                if (runtime->outbox.schedule().apply_delay != 0 && !runtime->story_globals.active())
+                    runtime->story_globals.activate(runtime->engine->globals());
+                runtime->lane_batch.sim_side() = ga::OutboxBatch(runtime->setup->lifecycle.schedule);
+                runtime->lane_batch.lane_side() = ga::OutboxBatch(runtime->setup->lifecycle.schedule);
+                runtime->actions->bind_async_lane_enabled([weak] { const auto owner = weak.lock(); return owner && owner->lane_enabled; });
                 runtime->actions->bind_lane_floor([weak]() -> sim::EntityId {
                     const auto owner = weak.lock(); return owner ? owner->lane_floor() : sim::EntityId{};
                 });
@@ -2743,7 +3340,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 });
                 runtime->actions->bind_pending_freestore_replay([weak](ga::QualifiedFreestore& staged) -> core::Result<void> {
                     const auto owner = weak.lock();
-                    if (!owner) return core::Result<void>::success();
+                    // A late body reads the inbox as its cut left it (empty: the cut drained it), not what the world queued since.
+                    if (!owner || owner->body_isolated.get()) return core::Result<void>::success();
                     const sim::InlineExecutor inline_executor;
                     const auto* executor = owner->setup->executor ? owner->setup->executor.get() : &inline_executor;
                     for (const auto& entry : owner->inbox.entries()) {
@@ -2756,14 +3354,17 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                             if (at == batch->facts.end() || at->first != actor) return absent<ga::FreestoreFacts>("delivered actor facts");
                             return core::Result<ga::FreestoreFacts>::success(at->second);
                         };
-                        const auto changes = owner->stage_losses.reconciled(batch->changes, owner->stage_loss_pending());
-                        if (auto replayed = apply_galactic_ai_actor_changes(staged, changes, prepared, *executor); !replayed) return replayed;
+                        const auto changes = owner->stage_losses.get().reconciled(batch->changes, owner->stage_loss_pending(),
+                            [&staged](sim::EntityId actor) { return staged.facts(actor) != nullptr; });
+                        if (auto replayed = apply_galactic_ai_actor_changes(staged, changes, prepared, *executor, owner->lane_enabled); !replayed) {
+                            auto error = replayed.error(); error.message += " [path lane inbox replay]"; return core::Result<void>::failure(std::move(error));
+                        }
                     }
                     return core::Result<void>::success();
                 });
                 runtime->actions->bind_pending_bill_remaining([weak](sim::EntityId build) -> std::optional<sim::math::Fixed> {
                     const auto owner = weak.lock();
-                    if (!owner) return std::nullopt;
+                    if (!owner || owner->body_isolated.get()) return std::nullopt;
                     std::optional<sim::math::Fixed> latest;
                     for (const auto& entry : owner->inbox.entries())
                         if (const auto* recorded = std::get_if<GalacticAiRecordedBill>(&entry);
@@ -2775,8 +3376,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 // publication; elsewhere it goes to the world at once.
                 runtime->actions->bind_load_note_sink([weak](core::LoadNote& note) {
                     const auto owner = weak.lock();
-                    if (!owner || owner->outbox.schedule().apply_delay == 0 || !owner->window_open) return false;
-                    owner->window_load_notes.push_back(std::move(note));
+                    if (!owner || owner->outbox.schedule().apply_delay == 0 || !owner->window_open.get()) return false;
+                    owner->window_load_notes.get().push_back(std::move(note));
                     return true;
                 });
                 // W1 S3: outside the window the world bills against the billing view and logs credits; the AI gets both through
@@ -2842,6 +3443,9 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 runtime->fault_reporter = std::make_shared<Runtime::FaultReporter>(weak);
                 runtime->funding->bind_fault_observer(runtime->fault_reporter);
                 runtime->billing_view.bind_fault_observer(runtime->fault_reporter);
+                runtime->actions->bind_runtime_warning_sink([weak](const std::string& line) {
+                    if (const auto owner = weak.lock()) owner->note_diagnostic(line);
+                });
                 runtime->actions->bind_bill_refusal_sink([weak](const std::string& line) {
                     if (const auto owner = weak.lock()) owner->note_diagnostic("EAWR-SCRIPT-0211 [warning]: " + line);
                 });
@@ -2851,11 +3455,11 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                     if (!owner->defers_deliveries()) {
                         ++owner->apply_tally->delivered_at_once;
                         // #6337: what the async stage loses reaches the AI now, the world only when the slice applies.
-                        if (owner->outbox.schedule().apply_delay != 0 && owner->lane_batch.open() && owner->lane_batch.virtual_tick() != 0)
+                        if (owner->outbox.schedule().apply_delay != 0 && owner->lane_batch.get().open() && owner->lane_batch.get().virtual_tick() != 0)
                             if (const auto* batch = std::get_if<ga::NativeActions::ActorChangesDelivery>(&delivery))
                                 for (const auto& change : batch->changes)
                                     if (change.kind == ga::gc::GalacticSession::NativeActorChange::Kind::lost)
-                                        owner->stage_losses.record(change.actor, {owner->lane_batch.snapshot_tick(), owner->lane_batch.virtual_tick()});
+                                        owner->stage_losses.get().record(change.actor, {owner->lane_batch.get().snapshot_tick(), owner->lane_batch.get().virtual_tick()});
                         return false;
                     }
                     owner->queue(std::move(delivery));
@@ -2876,15 +3480,33 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                             action.player = request.player; action.target = request.planet; action.type = request.type;
                             return placement(action, view, first);
                         };
-                    return ga::refusal::standard_hooks(*owner->actions, record, std::move(hooks),
+                    auto standard = ga::refusal::standard_hooks(*owner->actions, record, std::move(hooks),
                         [weak](const ga::refusal::Consequence& consequence) {
                             const auto locked = weak.lock();
                             if (!locked || !locked->defers_deliveries()) return false;
                             locked->queue(consequence); ++locked->apply_tally->refusals_queued;
                             return true;
                         });
+                    // Async step 4: the world applies a slice on the sim thread while the next window's body may run: its hooks wait for the
+                    // body tick (see Runtime::deferred_hooks) instead of touching the AI's rows meanwhile.
+                    if (standard.on_refused) standard.on_refused = [weak, inner = std::move(standard.on_refused)](const ga::IntentOutcome& outcome) -> core::Result<bool> {
+                        const auto locked = weak.lock();
+                        if (!locked || foc::galactic_ai_lane_thread || !locked->defer_hooks) return inner(outcome);
+                        locked->deferred_hooks.push_back([inner, outcome]() -> core::Result<void> {
+                            auto done = inner(outcome);
+                            return done ? core::Result<void>::success() : core::Result<void>::failure(done.error());
+                        });
+                        return core::Result<bool>::success(true);
+                    };
+                    if (standard.on_admitted) standard.on_admitted = [weak, inner = std::move(standard.on_admitted)](const ga::IntentOutcome& outcome) -> core::Result<void> {
+                        const auto locked = weak.lock();
+                        if (!locked || foc::galactic_ai_lane_thread || !locked->defer_hooks) return inner(outcome);
+                        locked->deferred_hooks.push_back([inner, outcome]() { return inner(outcome); });
+                        return core::Result<void>::success();
+                    };
+                    return standard;
                 };
-                runtime->outbox.bind_hooks(lane_hooks); runtime->lane_batch.bind_hooks(lane_hooks);
+                runtime->outbox.bind_hooks(lane_hooks); runtime->lane_batch.sim_side().bind_hooks(lane_hooks); runtime->lane_batch.lane_side().bind_hooks(lane_hooks);
                 if (auto bound = runtime->providers.bind_actions(game, galaxy, *runtime->actions, runtime->engine, runtime->world, [weak] {
                     const auto owner = weak.lock();
                     return owner ? (owner->current_executor() ? owner->current_executor() : owner->setup->executor.get()) : nullptr;
@@ -2924,7 +3546,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 });
                 if (runtime->providers.prepare_freestore_selection) {
                     auto selector = runtime->providers.prepare_freestore_selection(runtime->pool, runtime->world, runtime->engine,
-                        [weak] { auto owner = weak.lock(); return owner && owner->galaxy_ ? owner->window_input.snapshot() : nullptr; });
+                        [weak] { auto owner = weak.lock(); return owner && owner->galaxy_ ? owner->win().snapshot() : nullptr; });
                     if (!selector) return core::Result<GalacticAiContributors>::failure(selector.error());
                     runtime->freestore_selection = std::move(selector).value();
                     if (!runtime->freestore_selection) return absent<GalacticAiContributors>("qualified freestore selector");
@@ -2932,7 +3554,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 runtime->engine->set_galactic_selection([weak](auto player, auto planet, const auto& goal, const auto& plan) -> core::Result<std::shared_ptr<const ai::GalacticSelectionInput>> {
                     auto owner = weak.lock(); if (!owner) return absent<std::shared_ptr<const ai::GalacticSelectionInput>>("selector owner");
                     auto provider = ai::stock_selection_provider(owner->setup->content, owner->plans, owner->world, owner->engine,
-                        [weak] { auto active = weak.lock(); return active && active->galaxy_ ? active->window_input.snapshot() : nullptr; }, owner->providers.heroes, owner->freestore_selection, owner->selection_cache);
+                        [weak] { auto active = weak.lock(); return active && active->galaxy_ ? active->win().snapshot() : nullptr; }, owner->providers.heroes, owner->freestore_selection, owner->selection_cache);
                     return provider(player, planet, goal, plan);
                 });
                 // The execution service reads only the free store of that input: ask for just that (the same rule as the input's own).
@@ -2956,8 +3578,11 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 // move. The bound is the story instance count, not the AI's.
                 if (runtime->setup->story_scripts && runtime->setup->story_scripts->uses_immediate_effects() && game.galactic_scripts()) {
                     if (auto bound = game.galactic_scripts()->story_scheduler().set_immediate_effect_host(
-                            make_galactic_world_immediate_host(game.galactic_scripts()->parent_world(), runtime->world_immediate_rules(),
-                                runtime->setup->immediate_requests),
+                            make_galactic_world_immediate_host(game.galactic_scripts()->parent_world(), [&] {
+                                    auto rules = runtime->world_immediate_rules();
+                                    add_galactic_despawn_rule(rules); // #7132: the story scripts' game-object Despawn
+                                    return rules;
+                                }(), runtime->setup->immediate_requests),
                             std::max<std::size_t>(runtime->setup->story_scripts->entries().size(), 1)); !bound)
                         return core::Result<GalacticAiContributors>::failure(bound.error());
                 }
@@ -3008,7 +3633,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                         // from archived rows. The next admitted service then runs its own producer cadence
                         // instead of spending it on the rebuild.
                         if (owner->providers.prepare_connectivity || owner->providers.prepare_connectivity_publication) {
-                            auto rebuilt = owner->prepare_connectivity(owner->window_input, *owner->setup->executor);
+                            auto rebuilt = owner->prepare_connectivity(owner->win(), *owner->setup->executor);
                             if (!rebuilt) return core::Result<void>::failure(rebuilt.error());
                             owner->connectivity = std::move(rebuilt).value();
                         }

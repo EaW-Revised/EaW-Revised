@@ -1275,6 +1275,79 @@ void land_return_keeps_orbit() {
         }
     }
 }
+// #8672 / WGM-55: with no explicit retreat player an ordinary space return retreats the nonwinner's surviving fleets. The loser's
+// units that the win did not need (alive, not destroyed) leave with their fleets; an orbital structure stand-in (no hyperspace) stays;
+// a loser with nothing mobile left, and a land return, designate nobody.
+void nonwinner_space_return() {
+    enum class Case { survivors, all_destroyed, only_stand_ins, land };
+    for (const auto which : {Case::survivors, Case::all_destroyed, Case::only_stand_ins, Case::land}) {
+        std::optional<std::string> reference;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            auto setup = galaxy();
+            setup.fleets = {{10, 1, 1, {{20, 1}}}, {12, 2, 1, {{40, 1}}}, {13, 2, 1, {{41, 3}}}};
+            if (which == Case::only_stand_ins) setup.fleets = {{10, 1, 1, {{20, 1}}}, {13, 2, 1, {{41, 3}}}};
+            setup.movement->contents.clear();
+            setup.players.push_back({3, 3, 0});
+            setup.movement->players.push_back({3, f(1), f(1), false});
+            for (const auto& planet : setup.planets) setup.movement->access.push_back({3, planet.id, true, false});
+            setup.control.emplace(); auto& control = *setup.control;
+            control.change_seconds = f(1); control.max_ground_forces = 10;
+            control.routes = {{4, f(1)}};
+            control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, true, false, 3}};
+            for (const auto& a : control.players) for (const auto& b : control.players)
+                control.relations.push_back({a.player, b.player, a.player == b.player});
+            control.types = {{1, 0, false, false}, {2, 0, false, true}, {3, 0, false, false}};
+            for (const auto& planet : setup.planets) {
+                gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
+                control.planets.push_back(row);
+            }
+            auto world = checked(gc::GalacticSession::create(setup));
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            campaign::ConflictRecord c; c.id = 91; c.planet = 1; c.invader = 1; c.defender = 2;
+            c.layer = which == Case::land ? campaign::BattleLayer::land : campaign::BattleLayer::space;
+            c.forces = {{20, 1, 1, 10}};
+            if (which != Case::only_stand_ins) c.forces.push_back({40, 1, 2, 12});
+            c.forces.push_back({41, 3, 2, 13});
+            campaign::BattleResult result; result.conflict = c.id; result.winner = 1;
+            for (const auto& force : c.forces) result.forces.push_back({force.id, campaign::ForceDisposition::survived});
+            if (which == Case::all_destroyed) for (auto& row : result.forces) if (row.id != 20) row.disposition = campaign::ForceDisposition::destroyed;
+            const auto plan = checked(campaign::plan_tactical_return(c, result, *world.snapshot()));
+            const auto row = [&](const eawr::sim::EntityId id) {
+                return std::find_if(plan.result.forces.begin(), plan.result.forces.end(), [&](const auto& r) { return r.id == id; });
+            };
+            if (which == Case::survivors) {
+                expect(plan.result.retreat_player == 2U && plan.retreat_fleets == std::vector<gc::FleetId>{12},
+                    "WGM-55 the nonwinner's mobile survivor fleet retreats, its structure stand-in and the winner stay");
+                expect(row(40)->disposition == campaign::ForceDisposition::retreated && row(41)->disposition == campaign::ForceDisposition::survived
+                    && row(20)->disposition == campaign::ForceDisposition::survived, "only the retreating fleet's force is reported as retreated");
+            } else {
+                expect(!plan.result.retreat_player && plan.retreat_fleets.empty(),
+                    "no mobile loser survivor (all destroyed, only stand-ins, or a land return) designates no retreat");
+            }
+            campaign::TacticalReturnState state;
+            okay(campaign::apply_tactical_return(world, c, plan, state, executor));
+            const auto snapshot = world.snapshot();
+            const auto find = [&](const gc::FleetId id) {
+                return std::find_if(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& fleet) { return fleet.id == id; });
+            };
+            const auto parked = [&](const gc::FleetId id) { const auto it = find(id); return it != snapshot->fleets().end() && it->orbit == 1 && !it->motion.transit; };
+            expect(parked(10), "the winner's fleet stays in orbit");
+            if (which != Case::only_stand_ins) {
+                if (which == Case::survivors) {
+                    const auto it = find(12);
+                    expect(it != snapshot->fleets().end() && it->motion.transit && it->motion.transit->path.back() == 2,
+                        "the loser's survivor fleet leaves orbit through ordinary movement");
+                } else if (which == Case::land) expect(parked(12), "a land return keeps the loser's orbit fleet (WGM-201)");
+                else expect(find(12) == snapshot->fleets().end() && find(13) == snapshot->fleets().end(), "the loss commit removes the destroyed fleets");
+            }
+            if (which != Case::all_destroyed) expect(parked(13), "the orbital structure stand-in fleet stays in orbit");
+            std::vector<std::string> hashes{world.state_sha256()};
+            for (unsigned tick = 0; tick < 3; ++tick) hashes.push_back(checked(world.step(executor)).state_sha256);
+            const auto joined = hashes.front() + hashes.back();
+            if (reference) expect(*reference == joined, "nonwinner return agrees on 1/2/4/8 workers"); else reference = joined;
+        }
+    }
+}
 void stock_faction_retreat() {
     namespace dg = eawr::data::galactic;
     struct XmlTree {
@@ -1688,7 +1761,7 @@ void installed() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

@@ -200,13 +200,16 @@ function main()
     local player = Find_Player("Alpha")
     local other = Find_Player("Beta")
     local locker = Get_Story_Plot("S.xml").Get_Event("LOCK")
-    local units = {"Unit_One", "Unit_Two", "Unit_Three"}
+    -- WST-56: a type or a planet handle reads as its (upper-case) name, as the stock interventions and story scripts pass them.
+    local units = {"Unit_One", Find_Object_Type("Unit_Two"), "Unit_Three"}
+    local home = FindPlanet("Planet_X")
     while true do
         if Check_Story_Flag(other, "Mode_One", nil, true) then Wrong = Wrong + 1 end
         if Check_Story_Flag(player, "Mode_One", nil, true) then
             Seen = Seen + 1
             for i = 1, 3 do
                 locker.Set_Reward_Parameter(0, units[i])
+                locker.Set_Reward_Parameter(1, home)
                 Story_Event("Lock_Note")
             end
         end
@@ -217,6 +220,7 @@ end
 
 struct Run {
     Names locked;
+    Names homes;
     std::string hash;
     std::int64_t seen{-1}, wrong{-1};
     bool flag_left{true};
@@ -244,6 +248,8 @@ Run session(std::size_t workers, const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers players;
     players.factions = {"Alpha", "Beta"};
     players.players = {{1, "Alpha"}, {2, "Beta"}};
+    players.types = {{"Unit_Two", 77}};
+    players.planets = {{"Planet_X", 3}};
     auth::SessionConfig scheduler_config;
     scheduler_config.seed = setup.seed; scheduler_config.galactic_clock = true; scheduler_config.tick_duration = {1, 30};
     const auto link = std::make_shared<cpn::GalacticStoryLink>();
@@ -265,7 +271,10 @@ Run session(std::size_t workers, const std::filesystem::path& root) {
     for (int step = 0; step < 8; ++step) {
         const auto tick = take(game.step(executor));
         for (const auto& row : tick.story_triggers)
-            if (row.event == "LOCK") run.locked.push_back(row.reward_params[0].empty() ? std::string{} : row.reward_params[0].front());
+            if (row.event == "LOCK") {
+                run.locked.push_back(row.reward_params[0].empty() ? std::string{} : row.reward_params[0].front());
+                run.homes.push_back(row.reward_params[1].empty() ? std::string{} : row.reward_params[1].front());
+            }
         for (const auto& row : tick.diagnostics)
             if (row.code.find("SCRIPT") != std::string::npos && row.message.find("Check_Story_Flag") != std::string::npos)
                 std::cerr << "script diagnostic: " << row.message << '\n';
@@ -288,8 +297,10 @@ void lua_bridge(const std::filesystem::path& root) {
     std::string reference;
     for (const auto workers : eawr::platform::determinism_worker_counts()) {
         const auto run = session(workers, root);
-        expect(run.locked == Names{"Unit_One", "Unit_Two", "Unit_Three"},
-            "Check_Story_Flag reads a TRIGGER_AI flag; Story_Event after each Set_Reward_Parameter fires one record per unit, in order");
+        expect(run.locked == Names{"Unit_One", "UNIT_TWO", "Unit_Three"},
+            "Check_Story_Flag reads a TRIGGER_AI flag; Story_Event after each Set_Reward_Parameter fires one record per unit, in order; "
+            "an object type handle reads as its name");
+        expect(run.homes == Names{"PLANET_X", "PLANET_X", "PLANET_X"}, "a planet handle reads as its name in a reward parameter");
         expect(run.seen == 1 && !run.flag_left, "the flag is consumed by one reset check, once");
         expect(run.wrong == 0, "another player's flag of the same name is not read");
         if (reference.empty()) reference = run.hash;

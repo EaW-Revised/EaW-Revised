@@ -351,6 +351,8 @@ def main(argv=None):
                         help='cut the release package: the annotated tag (signing optional) must point at --sha (default: the tag\'s commit), '
                              'the label is the release version, and --layer is the reviewed Revised layer')
     parser.add_argument('--layer', type=Path, help='release only: the reviewed Revised layer directory')
+    parser.add_argument('--notes-file', metavar='REPO_PATH',
+                        help='release only: the release body as a file of the tagged commit; the update manifest carries it as its notes')
     parser.add_argument('--label', help='the full kit label; it must start with the release version (config/release-version.json)')
     parser.add_argument('--suffix', help='the part after the release version, e.g. c or c-clang; the label is version + suffix')
     parser.add_argument('--pin', type=Path)
@@ -380,7 +382,7 @@ def main(argv=None):
     leg = None  # the Linux viewer leg, when --linux-viewer
     scratch = tempfile.TemporaryDirectory(prefix='eawr-release-')  # holds the tagged commit's pin and manifest of a release cut
     try:
-        args.work = args.work.resolve()
+        args.work = Path(os.path.abspath(args.work))
         if args.cross_host and (args.host or not args.linux_godot):
             raise ValueError('--cross-host needs --linux-godot and cannot be combined with --host')
         if args.admission_cap_minutes is not None and (not args.cross_host or args.admission_cap_minutes < 0):
@@ -399,6 +401,8 @@ def main(argv=None):
                 raise ValueError('--release-tag needs --layer, the reviewed Revised layer directory')
             args.sha = args.sha or args.release_tag + '^{commit}'
         else:
+            if args.notes_file:
+                raise ValueError('--notes-file is for --release-tag (a kit publishes its changes file as notes)')
             if args.layer is not None:
                 raise ValueError('--layer is for --release-tag (a kit gets its layer from finish_kit.py)')
             args.sha = args.sha or 'HEAD'
@@ -433,6 +437,12 @@ def main(argv=None):
         meta_path = args.work / 'cut.json'
         if meta_path.exists():
             raise ValueError(f'cut already exists: {meta_path}')
+        kit_manifest.reject_path_links(args.work)
+        owner_changes = args.work / kit_manifest.OWNER_CHANGES
+        with owner_changes.open('xb') as target:
+            target.write(args.changes.read_bytes())
+        kit_manifest.owner_changes_path(args.work)
+        print(f'Owner changes for this cut: {owner_changes}', flush=True)
         land = not release and not args.no_land_skirmish
         land_paths = [name for name in LAND_FILES if name not in {destination for _, destination in extras}] if land else []
         commit = kit_commit(base, args.label, args.pin, extras, land=land)
@@ -450,6 +460,12 @@ def main(argv=None):
                                 args.work / 'revised-layer.zip', stamp,
                                 {name: commit_file(base, f'tools/{template}') for name, template in table.items()})
             config.update(public=True, allow_missing_revised_layer=False)
+            if args.notes_file:
+                try:
+                    git('rev-parse', '--verify', f'{base}:{args.notes_file}')
+                except subprocess.CalledProcessError as error:
+                    raise ValueError(f'--notes-file {args.notes_file} is not a file of the tagged commit') from error
+                config['notes_file'] = args.notes_file
             config['local_inputs']['revised_layer'] = str(archive.resolve())
         if args.cross_host:
             config['linux_godot'] = args.linux_godot
@@ -463,7 +479,7 @@ def main(argv=None):
             ROOT, base=base, kit=commit, label=args.label, kit_version=config['version'],
             overlay=['tools/release/kit-label.txt', 'config/launcher-pin.json', *[p for _, p in extras], *land_paths],
             launcher_pin=pin, engine=engine_identity(base),
-            changes_sha256=kit_manifest.sha256_file(args.changes), route=route, operator=operator,
+            changes_sha256=kit_manifest.sha256_file(owner_changes), route=route, operator=operator,
             # a Linux cut also pins the patched Linux x64 engine of the base commit; kit_manifest.verify re-derives it from the kit commit
             linux_engine=linux_engine_identity(base) if args.linux_viewer else None)
         if release:
@@ -480,7 +496,7 @@ def main(argv=None):
         manifest_path = args.work / kit_manifest.MANIFEST_NAME
         kit_manifest.write(manifest_path, manifest)
         meta = {'base_sha': base, 'kit_sha': commit, 'label': args.label, 'pin': str(args.pin.resolve()),
-                'changes': str(args.changes.resolve()), 'extras': [p for _, p in extras], 'ok': False,
+                'changes': str(owner_changes), 'extras': [p for _, p in extras], 'ok': False,
                 'manifest': str(manifest_path), 'plan_sha256': manifest['plan_sha256']}
         meta_path.write_text(json.dumps(meta, indent=2), encoding='utf-8')
         build = args.work / 'build'

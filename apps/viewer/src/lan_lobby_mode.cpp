@@ -83,6 +83,7 @@ constexpr double default_wait_seconds = 60.0;
            << ", \"status\": " << json(shot.status) << ", \"start\": {\"caption\": " << json(shot.start_caption)
            << ", \"enabled\": " << (shot.start_enabled ? "true" : "false") << ", \"reason\": " << json(shot.start_reason) << "}"
            << ", \"room_revision\": " << shot.room_revision << ", \"room_capacity\": " << shot.room_capacity
+           << ", \"listed_capacity\": " << shot.listed_capacity
            << ", \"local_ready\": " << (shot.local_ready ? "true" : "false")
            << ", \"preparing\": " << (shot.preparing ? "true" : "false")
            << ", \"ready_seats\": " << shot.ready_seats

@@ -97,6 +97,7 @@ int main() {
     registry_contracts();
     derived_fog_contracts();
     source_contracts();
+    depth_range_contracts();
     selector_contracts();
     binding_contracts();
     gloss_colorize_contracts();

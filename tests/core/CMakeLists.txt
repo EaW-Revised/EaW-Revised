@@ -328,4 +328,10 @@ target_compile_features(core_perf_diag_frame_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(core_perf_diag_frame_tests)
 add_test(NAME core_perf_diag_frame_contracts COMMAND core_perf_diag_frame_tests)
 
+add_executable(core_perf_diag_hub_tests perf_diag_hub_tests.cpp)
+target_link_libraries(core_perf_diag_hub_tests PRIVATE eawr::core Threads::Threads)
+target_compile_features(core_perf_diag_hub_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(core_perf_diag_hub_tests)
+add_test(NAME core_perf_diag_hub_contracts COMMAND core_perf_diag_hub_tests)
+
 eawr_label_tests()

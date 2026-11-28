@@ -13,6 +13,9 @@ on:
 permissions:
   contents: read
 
+# The sync-* pull requests (the maintainers' export of the private tree) run only the DCO check: the same
+# tree is built and tested by the push-to-main run after the merge, so a second full run adds nothing.
+# A fork's branch named sync-* is not skipped (head repo must be this repo).
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -52,6 +55,7 @@ jobs:
 
   publish-scan:
     name: Publish scan
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'sync-') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -70,6 +74,7 @@ jobs:
 
   build-and-test:
     name: ${{ matrix.name }}
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'sync-') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ (matrix.name == 'linux-x64-clang' || matrix.name == 'linux-x64-gcc' || matrix.experimental) && 150 || 90 }}
     continue-on-error: ${{ matrix.experimental }}
@@ -144,6 +149,7 @@ jobs:
 
   windows-clang:
     name: windows-clang
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'sync-') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
@@ -166,6 +172,7 @@ jobs:
 
   viewer:
     name: viewer-${{ matrix.platform }}
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'sync-') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:

@@ -27,8 +27,10 @@ enum class FrontEndScreen : std::uint8_t {
     options,
     load_game,
     campaign_setup,
+    tutorial_picker,
     online_setup,
     network_options,
+    credits, // FES-08: the credits screen the crest button opens; Back returns to the menu that opened it
 };
 
 [[nodiscard]] std::string_view to_string(FrontEndScreen screen) noexcept;

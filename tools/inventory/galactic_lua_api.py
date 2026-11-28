@@ -20,9 +20,10 @@ from tools.inventory.lua_inventory import is_standard
 
 ROOT = Path(__file__).resolve().parents[2]
 INFRASTRUCTURE = {
-    "Create_Thread", "Create_Thread.Kill", "Create_Thread.Kill_All", "GetThreadID",
+    "Create_Thread", "Create_Thread.Kill", "Create_Thread.Kill_All", "Create_Thread.Is_Thread_Active", "Thread", "Thread.Create", "Thread.Kill",
+    "Thread.Kill_All", "Thread.Get_Current_ID", "GetThreadID",
     "GetEvent", "GetEvent.Params", "GetEvent.Reset", "ThreadValue", "ThreadValue.Set",
-    "ThreadValue.Reset", "_ScriptExit", "GetCurrentTime", "GetCurrentTime.Frame",
+    "ThreadValue.Reset", "_ScriptExit", "GetCurrentTime", "GetCurrentTime.Frame", "GetCurrentTime.Galactic_Time",
     "Register_Event", "Cancel_Event", "require",
 }
 
@@ -210,7 +211,9 @@ def main() -> int:
               "#include <array>\n#include <string_view>\n\nnamespace eawr::script::authoritative::detail {\n"
               f"inline constexpr std::array<std::string_view, {len(globals_)}> missing_galactic_globals{{{{\n"
               + "".join(f'    "{name}",\n' for name in globals_)
-              + "}};\n} // namespace eawr::script::authoritative::detail\n")
+              + "}};\n// A declared size above the number of names leaves empty trailing names, which no binding can register.\n"
+              "static_assert(!missing_galactic_globals.back().empty(), \"missing_galactic_globals has an empty name\");\n"
+              "} // namespace eawr::script::authoritative::detail\n")
     if args.check:
         if args.out.read_text(encoding="utf-8") != rendered or args.fault_header.read_text(encoding="utf-8") != header:
             raise SystemExit("galactic Lua inventory is stale")

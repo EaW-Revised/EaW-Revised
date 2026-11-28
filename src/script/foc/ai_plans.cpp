@@ -95,7 +95,7 @@ core::Result<void> parse_entry(const Host& host, std::string_view text, TaskForc
     bool unloaded = false;
     if (categories && bits != 0) {
         for (const AiType& type : host.setup.content.types) {
-            if (type.craft || type.star_base || (type.category_bits & bits) == 0) continue;
+            if (type.craft || type.star_base || type.lookup_only || (type.category_bits & bits) == 0) continue;
             team.types.push_back(type.type_id);
         }
     } else {

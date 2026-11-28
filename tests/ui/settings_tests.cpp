@@ -908,6 +908,7 @@ void test_round_trip() {
     changed.gameplay.abilities_autofire = false;
     changed.gameplay.delay_tooltips = true;
     changed.gameplay.gc_battle_colours = 1;
+    changed.gameplay.battle_audio_voices = 3;
     changed.network.port = 4000;
     changed.network.allow_upnp = false;
     changed.network.quickmatch_default = 2;
@@ -919,6 +920,14 @@ void test_round_trip() {
     expect(loaded.settings == changed, "the record round-trips exactly");
     expect(ui::serialize_settings(loaded.settings) == ui::serialize_settings(changed),
            "the text form is stable across a load");
+    expect(ui::battle_audio_voice_pool(1) == 32 && ui::battle_audio_voice_pool(2) == 64 && ui::battle_audio_voice_pool(3) == 128
+               && ui::battle_audio_voice_pool(4) == 256 && ui::battle_audio_voice_pool(0) == ui::battle_audio_auto_voices
+               && ui::battle_audio_voice_pool(-1) == ui::battle_audio_auto_voices && ui::battle_audio_voice_pool(9) == ui::battle_audio_auto_voices,
+           "the battle sound channel choices map to 32/64/128/256 and Auto");
+    expect(ui::battle_audio_voice_pool(5) == 128 && ui::battle_audio_voice_pool(6) == 256 && ui::battle_audio_scaled_limits(5)
+               && ui::battle_audio_scaled_limits(6) && !ui::battle_audio_scaled_limits(0) && !ui::battle_audio_scaled_limits(4),
+           "only the two scaled choices scale the per-sound limits");
+    expect(ui::PlayerSettings{}.gameplay.battle_audio_voices == 0, "the sound channels default to Auto");
     expect(ui::parse_settings(ui::serialize_settings(ui::PlayerSettings{})).settings == ui::PlayerSettings{},
            "the defaults round-trip");
 }

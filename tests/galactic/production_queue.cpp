@@ -21,6 +21,7 @@
 #include <chrono>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <tuple>
 #include <stdexcept>
 #include <utility>
@@ -817,6 +818,112 @@ galactic::GalacticSetup scale_setup(const std::uint32_t planets, const std::uint
         if (index % 3 != 1) config.fleet_control->types.push_back({1000 + index, false, true, false});
     config.observer = observer;
     return config;
+}
+
+// #8524: the conflict-tail publication of a step reads only the sim-facing sections; the presented projections (income
+// forecast, offer rows) come from the publication at the end of the step, which equals what a step without a tail shows.
+void tail_publication_is_lean() {
+    eawr::sim::InlineExecutor serial;
+    auto plain = take(galactic::GalacticSession::create(scale_setup(6, 5, false)));
+    auto tailed = take(galactic::GalacticSession::create(scale_setup(6, 5, false)));
+    plain.set_hash_verification(true); tailed.set_hash_verification(true);
+    bool tail_ran{}, tail_forecast{true};
+    std::span<const galactic::ObservedProductionOffer> tail_offers;
+    tailed.set_conflict_tail_handler([&](galactic::GalacticSession& session) {
+        tail_ran = true;
+        tail_forecast = session.snapshot()->economy_forecast() != nullptr;
+        tail_offers = session.snapshot()->production_offers();
+        return eawr::core::Result<void>::success();
+    }, false);
+    // Tick 0 executes a purchase: its credit change is an offer input, so the end publication has to rebuild the rows.
+    submit(plain, buy(0, 1)); submit(tailed, buy(0, 1));
+    for (unsigned tick = 0; tick < 3; ++tick) {
+        tail_ran = false;
+        const auto before = tailed.snapshot()->production_offers();
+        const auto expected = take(plain.step(serial));
+        const auto actual = take(tailed.step(serial));
+        expect(tail_ran, "the conflict tail runs in every step");
+        expect(expected.snapshot->economy_forecast() != nullptr, "the fixture presents an income forecast");
+        expect(!tail_forecast, "the tail publication builds no income forecast");
+        expect(tail_offers.data() == before.data(), "the tail publication keeps the previous offer rows");
+        if (tick == 0)
+            expect(actual.snapshot->production_offers().data() != before.data(),
+                "the purchase changes an offer input, so the end publication rebuilt the rows the tail kept");
+        expect(actual.snapshot->economy_forecast() != nullptr
+            && *actual.snapshot->economy_forecast() == *expected.snapshot->economy_forecast(),
+            "the end publication presents the same forecast as a step without a tail");
+        expect(std::equal(actual.snapshot->production_offers().begin(), actual.snapshot->production_offers().end(),
+            expected.snapshot->production_offers().begin(), expected.snapshot->production_offers().end()),
+            "the end publication presents the same offer rows as a step without a tail");
+    }
+}
+
+// #8524: inside a tick scope every publication is lean; the scope's end publishes one full snapshot that equals the one an
+// unscoped step publishes. The lean snapshot never reaches the state hash or the canonical bytes, and its economy input
+// (the income rows the AI reads) is the full one's.
+void tick_scope_publishes_one_full_snapshot() {
+    namespace gp = eawr::gc_profile;
+    eawr::sim::InlineExecutor serial;
+    auto plain = take(galactic::GalacticSession::create(scale_setup(6, 5, false)));
+    auto scoped = take(galactic::GalacticSession::create(scale_setup(6, 5, false)));
+    plain.set_hash_verification(true); scoped.set_hash_verification(true);
+    scoped.set_conflict_tail_handler([](galactic::GalacticSession&) { return eawr::core::Result<void>::success(); }, false);
+    plain.set_conflict_tail_handler([](galactic::GalacticSession&) { return eawr::core::Result<void>::success(); }, false);
+    submit(plain, buy(0, 1)); submit(scoped, buy(0, 1));
+    for (unsigned tick = 0; tick < 3; ++tick) {
+        const auto before = scoped.snapshot()->production_offers();
+        const auto expected = take(plain.step(serial));
+        scoped.begin_tick_scope();
+        const auto actual = take(scoped.step(serial));
+        expect(actual.snapshot->economy_forecast() == nullptr, "a snapshot published inside the scope presents no forecast");
+        expect(actual.snapshot->production_offers().data() == before.data(), "and keeps the previous offer rows");
+        expect(actual.snapshot->economy_input_generation()->income == expected.snapshot->economy_input_generation()->income,
+            "its economy input carries the same income rows as the full one");
+        expect(actual.state_sha256 == expected.state_sha256 && scoped.canonical_state_bytes() == plain.canonical_state_bytes(),
+            "the state hash and the canonical bytes are the same inside the scope");
+        const auto profiling = gp::enabled.exchange(true);
+        const auto index = static_cast<std::size_t>(gp::Phase::make_snapshot);
+        const auto calls_before = gp::snapshot()[index].calls;
+        scoped.end_tick_scope(&serial);
+        const auto calls = gp::snapshot()[index].calls - calls_before;
+        gp::enabled.store(profiling);
+        expect(calls == 1, "the scope's end builds exactly one snapshot");
+        const auto full = scoped.snapshot();
+        expect(full->economy_forecast() != nullptr && *full->economy_forecast() == *expected.snapshot->economy_forecast(),
+            "the scope's end presents the forecast of an unscoped step");
+        expect(std::equal(full->production_offers().begin(), full->production_offers().end(),
+            expected.snapshot->production_offers().begin(), expected.snapshot->production_offers().end()),
+            "and its offer rows");
+        if (tick == 0) expect(full->production_offers().data() != before.data(), "the purchase's offer change was rebuilt at the end");
+        scoped.end_tick_scope(&serial); // a second end with no open scope changes nothing
+        expect(scoped.snapshot() == full, "an end without a scope publishes nothing");
+    }
+}
+
+// #8524: the victory tail and the frame timer of one tick republish twice; inside one snapshot batch the pair costs one build.
+void frame_finish_shares_one_build() {
+    namespace gp = eawr::gc_profile;
+    eawr::sim::InlineExecutor serial;
+    const auto builds = [&](const bool batched) {
+        auto game = take(galactic::GalacticSession::create(scale_setup(6, 5, false)));
+        (void)take(game.step(serial));
+        const auto profiling = gp::enabled.exchange(true);
+        const auto index = static_cast<std::size_t>(gp::Phase::make_snapshot);
+        const auto before = gp::snapshot()[index].calls;
+        if (batched) game.begin_snapshot_batch();
+        game.finish_victory_frame();
+        game.finish_conflict_frame_timer();
+        const auto settled = batched ? game.snapshot() : std::shared_ptr<const galactic::GalacticSnapshot>{};
+        if (batched) game.end_snapshot_batch();
+        const auto calls = gp::snapshot()[index].calls - before;
+        gp::enabled.store(profiling);
+        (void)settled;
+        return std::pair{calls, game.state_sha256()};
+    };
+    const auto separate = builds(false), batched = builds(true);
+    expect(separate.first == 2, "without a batch the victory tail and the frame timer each build a snapshot");
+    expect(batched.first == 1, "inside a batch the pair builds one snapshot");
+    expect(batched.second == separate.second, "the batched pair leaves the same state hash");
 }
 
 struct ScaleRun {

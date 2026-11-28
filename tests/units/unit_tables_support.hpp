@@ -64,6 +64,7 @@ void print_rows(const std::string_view label, const std::vector<eawr::units::Unr
 void mass_driver_type();
 void synthetic_tables();
 void community_structure_tables();
+void script_named_lookup_types();
 void space_population();
 void check_movie_object();
 void object_script_inheritance();
@@ -78,6 +79,7 @@ void foc_formation_deceleration(eawr::units::LoadInput input);
 void unit_name_index_contracts();
 int unit_name_index_installed(bool mod);
 int unit_ability_lists_installed(bool mod);
+int unit_script_named_installed(bool mod);
 int unit_name_index_gc_start(bool mod);
 
 struct TempTree final {

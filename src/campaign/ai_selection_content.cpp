@@ -140,6 +140,7 @@ core::Result<std::shared_ptr<const SharedUnitTables>> prepare_shared_unit_tables
     using Result = core::Result<std::shared_ptr<const SharedUnitTables>>;
     try {
         units::LoadInput input; input.catalog = &catalog; input.filesystem = &filesystem;
+        input.script_named_types = false; // SSU-09 applies to tactical sessions; this load only names galactic types
         input.types = selection_unit_table_types(catalog, plan);
         auto tables = units::load_unit_tables(input);
         if (!tables) return Result::failure(tables.error());
@@ -162,6 +163,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             return required(resolve_stock_name(catalog, name, data::Category::game_object, "selection type", skips)).has_value();
         };
         units::LoadInput enums; enums.catalog = &catalog; enums.filesystem = &filesystem;
+        enums.script_named_types = false; // SSU-09 applies to tactical sessions; this load only names galactic types
         for (const auto& binding : plan.type_bindings()) if (loadable(binding.original_type)) enums.types.push_back(binding.original_type);
         for (const auto& location : plan.locations()) if (location.planet && loadable(location.original_type)) enums.types.push_back(location.original_type);
         std::optional<core::gc_load::DetailScope> phase(std::in_place, "prep.ai_runtime.selection_content.unit_tables");
@@ -265,6 +267,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             row.value.structure = behaves(source, "DUMMY_GROUND_STRUCTURE") || behaves(source, "DUMMY_ORBITAL_STRUCTURE");
             row.value.channel = units::built_on_ground(source) ? gc::ProductionDomain::ground : gc::ProductionDomain::space;
             row.hyperspace_capable = source.hyperspace_capable.value(); row.initially_locked = flag(object, "Build_Initially_Locked");
+            row.cinematic_only = flag(object, "Cinematic_Object_Only");
             row.hyperspace_speed = script::numeric::from_fixed(source.hyperspace_speed.value());
             row.survival_type = row.name; row.movement_class = text(object, "MovementClass"); row.lua_script = text(object, "Lua_Script");
             if (row.company) {
@@ -337,6 +340,18 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
         }
         if (out->registered_types.size() != out->types.size())
             throw std::runtime_error("registered selection type order is incomplete");
+        // WGA-510: the carrier lists, from every non-craft type's Starting_Spawned_Units_Tech_N lists, in load order.
+        for (const auto id : out->registered_types) {
+            const auto& row = out->types.at(id);
+            if (row.craft) continue;
+            for (std::size_t tech = 0; tech < row.original->starting_spawned_units.size(); ++tech)
+                for (const auto& spawn : row.original->starting_spawned_units[tech]) {
+                    const auto spawned = identities.find(ai::upper_case(spawn.type));
+                    if (spawned == identities.end()) continue;
+                    auto& list = out->carriers[spawned->second][tech];
+                    if (std::find(list.begin(), list.end(), id) == list.end()) list.push_back(id);
+                }
+        }
         // PL-20: ai.types is the type table in load order (registry file, then place in the file); a
         // category team enumerates it in that order, not in binding-id order. Duplicate names
         // take the first registered definition's position; separate duplicate entries remain legacy #3741.

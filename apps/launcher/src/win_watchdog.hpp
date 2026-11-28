@@ -21,6 +21,9 @@ namespace eawr::launcher {
 // again. A launcher still hung kHungAutoEndAfterPromptMs after the prompt is ended the same way without asking.
 class WindowsWatchdog {
 public:
+    WindowsWatchdog() = default;
+    WindowsWatchdog(const WindowsWatchdog&) = delete;
+    WindowsWatchdog& operator=(const WindowsWatchdog&) = delete;
     ~WindowsWatchdog();
     // Starts the watchdog thread. `directory` is this session's channel (watchdog.json, force-close.json).
     void configure(const fs::path& directory, bool show_window);
@@ -32,11 +35,16 @@ public:
     void set_game_running(bool running) { game_running_.store(running); }
     // The session owner asked for the whole session to end (force-close.json with this session's token).
     [[nodiscard]] bool session_close_requested() const { return session_close_.load(); }
+    // Signalled (manual reset, stays signalled) the moment session_close_requested() turns true, so the launch loop
+    // sleeps on it instead of polling the flag. Null when no watchdog thread runs.
+    [[nodiscard]] HANDLE session_close_event() const { return session_close_event_; }
 private:
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     void run();
     void check_session_close_request();
+    void close_handles();
     void sample(ULONGLONG now);
+    void write_status(const HangVerdict& verdict, DWORD hung_pid, ULONGLONG now, const StatusSignature& signature);
     void show(bool prompt);
     void end_launcher(DWORD exit_code, const char* how);
     // Harvests a finished probe, then starts the next one. Returns the pid of a process whose window did not
@@ -49,6 +57,9 @@ private:
     bool show_window_ = false;
     std::thread thread_;
     std::atomic<bool> stop_{false};
+    HANDLE stop_event_ = nullptr;          // Wakes the watchdog thread's sleep when the destructor stops it.
+    HANDLE session_close_event_ = nullptr; // See session_close_event().
+    HANDLE request_watch_ = INVALID_HANDLE_VALUE; // Folder change notification on the session channel.
     std::atomic<bool> session_close_{false};
     std::atomic<bool> end_requested_{false}; // The player chose Force close (set by the window procedure).
     std::atomic<bool> game_running_{false};
@@ -58,6 +69,8 @@ private:
     std::string last_end_;            // "", "force" or "auto": how the launcher was last ended (watchdog thread only).
     ULONGLONG last_poll_ = 0;
     ULONGLONG last_request_check_ = 0;
+    ULONGLONG last_status_write_ = 0;   // Watchdog thread only: when watchdog.json was last rewritten (0 = never).
+    StatusSignature written_status_;    // Watchdog thread only: what that rewrite said.
     HangTracker hang_;
     std::thread probe_thread_;
     std::atomic<bool> probe_running_{false};

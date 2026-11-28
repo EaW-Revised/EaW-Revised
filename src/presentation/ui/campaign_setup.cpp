@@ -33,13 +33,14 @@ std::string_view to_string(const CampaignDifficulty difficulty) noexcept {
 }
 
 CampaignSetupModel::CampaignSetupModel(std::vector<CampaignFacts> campaigns, std::vector<FactionFacts> factions,
-                                       const CampaignHostSupport support)
-    : campaigns_(std::move(campaigns)), support_(support) {
-    // WGP-65: listed, not multiplayer, not a tutorial, and the first entry of each set.
+                                       const CampaignHostSupport support, const CampaignListKind kind)
+    : campaigns_(std::move(campaigns)), support_(support), kind_(kind) {
+    // WGP-65: listed, not multiplayer, not a tutorial, and the first entry of each set. FES-15: the tutorial picker
+    // lists the tutorial sets instead.
     std::vector<std::string> sets;
     for (std::size_t index = 0; index < campaigns_.size(); ++index) {
         const CampaignFacts& entry = campaigns_[index];
-        if (!entry.listed || entry.multiplayer || entry.tutorial) continue;
+        if (!entry.listed || entry.multiplayer || entry.tutorial != (kind_ == CampaignListKind::tutorial)) continue;
         // An entry without a set is its own set.
         const std::string& key = entry.campaign_set.empty() ? entry.name : entry.campaign_set;
         if (std::any_of(sets.begin(), sets.end(), [&](const std::string& seen) { return same(seen, key); })) continue;
@@ -99,7 +100,8 @@ void CampaignSetupModel::refresh_factions() {
 }
 
 void CampaignSetupModel::refresh_options_visible() noexcept {
-    if (!row_) { options_visible_ = false; return; }
+    // FES-15: a tutorial set never shows the custom-settings button (its dialog has none).
+    if (!row_ || kind_ == CampaignListKind::tutorial) { options_visible_ = false; return; }
     if (const CampaignFacts* found = variant()) options_visible_ = found->supports_custom_settings;
 }
 
@@ -139,8 +141,11 @@ bool CampaignSetupModel::select_difficulty(const CampaignDifficulty level) {
 }
 
 const CampaignFacts* CampaignSetupModel::variant() const noexcept {
-    if (!row_ || !faction_) return nullptr;
+    if (!row_) return nullptr;
     const CampaignFacts& listed = campaigns_[rows_[*row_].campaign];
+    // FES-15: a tutorial set is played as its listed entry's own side; there is no side to choose.
+    if (kind_ == CampaignListKind::tutorial) return &listed;
+    if (!faction_) return nullptr;
     const std::string& set = listed.campaign_set.empty() ? listed.name : listed.campaign_set;
     const std::string& faction = factions_[*faction_].name;
     for (const CampaignFacts& entry : campaigns_) {
@@ -153,6 +158,7 @@ const CampaignFacts* CampaignSetupModel::variant() const noexcept {
 std::string CampaignSetupModel::start_disabled_reason() const {
     if (variant() != nullptr) return {};
     if (!row_) return "Choose a campaign first.";
+    if (kind_ == CampaignListKind::tutorial) return "This tutorial has no playable entry.";
     if (!faction_) return "No playable faction is available.";
     const FactionChoice& side = factions_[*faction_];
     return "This campaign cannot be played as " + (side.title.empty() ? side.name : side.title) + ".";
@@ -164,7 +170,7 @@ std::optional<CampaignStartRequest> CampaignSetupModel::start_request() const {
     CampaignStartRequest request;
     request.kind = CampaignStartRequest::Kind::custom;
     request.campaign = found->name;
-    request.faction = factions_[*faction_].name;
+    request.faction = kind_ == CampaignListKind::tutorial ? found->faction : factions_[*faction_].name;
     request.difficulty = std::string(to_string(difficulty_));
     request.custom_options = accepted_ && accepted_->custom;
     if (request.custom_options) request.economy = CampaignStartRequest::Economy{
@@ -174,7 +180,7 @@ std::optional<CampaignStartRequest> CampaignSetupModel::start_request() const {
 
 bool CampaignSetupModel::options_available() const noexcept {
     const CampaignFacts* found = variant();
-    return support_.custom_options && found != nullptr && found->supports_custom_settings
+    return kind_ == CampaignListKind::custom && support_.custom_options && found != nullptr && found->supports_custom_settings
         && found->minimum_custom_tech <= found->maximum_custom_tech;
 }
 
@@ -226,10 +232,17 @@ bool CampaignSetupModel::select_maximum_tech(const std::int64_t displayed) {
 
 std::string CampaignSetupModel::options_disabled_reason() const {
     if (options_available()) return {};
+    if (kind_ == CampaignListKind::tutorial) return "A tutorial has no custom options.";
     if (!support_.custom_options)
         return "The galactic mode does not apply custom campaign options (credits, tech levels, auto-resolve) yet.";
     if (variant() == nullptr) return start_disabled_reason();
     return "This campaign does not support custom settings.";
+}
+
+std::string tutorial_entry_disabled_reason(const std::size_t listed_rows, const std::string_view problem) {
+    if (!problem.empty()) return "The campaign data could not be read: " + std::string(problem);
+    if (listed_rows == 0) return "The loaded data lists no tutorial campaign.";
+    return {};
 }
 
 std::string campaign_entry_disabled_reason(const std::size_t listed_rows, const std::string_view problem) {

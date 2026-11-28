@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/core/heap_optional.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/core/load_note.hpp"
 #include "eawr/sim/math/fixed.hpp"
@@ -74,9 +75,11 @@ struct EffectiveValue {
     XmlNode value;
     ValueProvenance provenance{ValueProvenance::own};
     std::string source_object_id;
-    std::optional<XmlNode> displaced_value;
+    // HeapOptional, not std::optional: most values displace nothing and inherit no placeholder value, and an inline
+    // optional reserved a whole XmlNode (280 B) and an InheritedValue (320 B) in every record of every resolved object.
+    core::HeapOptional<XmlNode> displaced_value;
     // Set when `value` is a placeholder over an earlier real occurrence in the chain.
-    std::optional<InheritedValue> inherited_real;
+    core::HeapOptional<InheritedValue> inherited_real;
 };
 
 // WGA-363/364: derived state at the end of the XML parse timeline.

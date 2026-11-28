@@ -24,6 +24,10 @@ int main() {
     check(!gg::total_force_unmet(Real{}, real(50), third), "a target with no force is never unmet");
     check(!gg::total_force_unmet(real(100), Real{}, Real{}), "exactly met with a zero limit is met");
     check(gg::total_force_unmet(real(100), real(1), Real{}), "anything left with a zero limit is unmet");
+    check(gg::contrast_domain_unmet(true, true, real(100), real(40), third), "total refuses when classified test passes");
+    check(!gg::contrast_domain_unmet(true, false, real(100), real(100), third), "unattempted domain is not refused by total");
+    check(gg::contrast_domain_unmet(false, false, real(100), Real{}, third), "classified deficit still refuses an unattempted domain");
+    check(!gg::total_force_unmet(real(100), real(50), real(1) / real(2)), "equality at threshold is met");
     if (failures) return 1;
     std::cout << "galactic total-force contrast contracts passed\n";
     return 0;

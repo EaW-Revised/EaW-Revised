@@ -73,6 +73,24 @@ Real distance(const galactic_ai::TargetInput& a, const galactic_ai::TargetInput&
 }
 GalacticSelectionWork galactic_selection_work() noexcept { return selection_work; }
 
+std::vector<gc::TypeId> galactic_carrier_types(const GalacticSelectionContent& content, gc::TypeId type, std::uint32_t tech) {
+    std::vector<gc::TypeId> out;
+    const auto found = content.carriers.find(type);
+    if (found == content.carriers.end()) return out;
+    // WGA-510: the highest tech level at or below the player's (levels past 5 count as 5) that has a list answers alone.
+    for (std::size_t level = std::min<std::size_t>(tech, found->second.size() - 1) + 1; level-- > 0;) {
+        if (found->second[level].empty()) continue;
+        for (const auto carrier : found->second[level]) {
+            const auto row = content.types.find(carrier);
+            if (row == content.types.end()) continue;
+            if (row->second.starbase || row->second.ground_base || row->second.value.structure || row->second.cinematic_only) continue;
+            out.push_back(carrier);
+        }
+        return out;
+    }
+    return out;
+}
+
 core::Result<gc::TypeId> galactic_starbase_proposal(const GalacticSelectionContent& content,
     const gc::PlanetProduction* target, gc::TypeId authored) {
     using Result = core::Result<gc::TypeId>;
@@ -394,6 +412,12 @@ GalacticSelectionProvider stock_selection_provider(std::shared_ptr<const Galacti
             if (!resolved) return Result::failure(resolved.error());
             if (resolved.value() != type) out->proposal_substitutions.emplace(type, resolved.value());
             proposals.insert(resolved.value());
+            // WGA-510: a squadron or other carried type also proposes the ships that carry it, without an affiliation test.
+            if (!out->proposal_carriers.contains(type)) {
+                auto carriers = galactic_carrier_types(*content, type, out->player_tech);
+                for (const auto carrier : carriers) proposals.insert(carrier);
+                out->proposal_carriers.emplace(type, std::move(carriers));
+            }
         }
         const std::vector<gc::TypeId> requested(proposals.begin(), proposals.end());
         // Only rows of the player's reachable production sites survive the filter below, so read exactly those

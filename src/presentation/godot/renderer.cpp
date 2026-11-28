@@ -5,6 +5,7 @@
 #include "lighting_propagation.hpp"
 #include "distance_fog_source.hpp"
 #include <cstring>
+#include <godot_cpp/variant/utility_functions.hpp>
 #include "texture_budget.hpp"
 #include "particle_culling.hpp"
 #include "global_shadow_quality.hpp"
@@ -188,6 +189,7 @@ GodotRenderer::Impl::~Impl() {
         detail::texture_budget().remove(pooled.item.bytes, frame);
     }
     if (camera_.is_valid()) render_churn::free_rid(*rendering, camera_, render_churn::Owner::scene_resource);
+    if (sky_cube_.is_valid()) render_churn::free_rid(*rendering, sky_cube_, render_churn::Owner::scene_resource);
     if (environment_.is_valid()) render_churn::free_rid(*rendering, environment_, render_churn::Owner::scene_resource);
     stored_output::release(*rendering, stored_compositor_);
     if (sun_instance_.is_valid()) render_churn::free_rid(*rendering, sun_instance_, render_churn::Owner::scene_resource);
@@ -374,7 +376,17 @@ void GodotRenderer::Impl::set_casts_shadows(const sim::AssetId asset_id, const b
     batch_mark_asset(asset_id);
 }
 
-void GodotRenderer::Impl::set_camera(const FixedCamera& camera) {
+void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
+    // The Godot camera, its culling and the translated shaders see the depth range Godot can project (EAWR-RENDER-0009).
+    FixedCamera camera = authored_camera;
+    camera.far_plane = godot_far_plane(authored_camera.near_plane, authored_camera.far_plane);
+    if (camera.far_plane != authored_camera.far_plane && !depth_clamp_noted_) {
+        depth_clamp_noted_ = true;
+        UtilityFunctions::print(String("EAWR-RENDER-0009 [warning] camera depth range near ")
+            + String::num(authored_camera.near_plane) + " far " + String::num(authored_camera.far_plane)
+            + " is deeper than the " + String::num(max_depth_ratio) + " ratio Godot can project; far ended at "
+            + String::num(camera.far_plane));
+    }
     if (translation_) set_translation_camera(camera);
     RenderingServer* rendering = RenderingServer::get_singleton();
     if (!rendering || !camera_.is_valid()) return;

@@ -84,6 +84,9 @@ void EawrLanLobby::refresh_staging_status(Impl& impl, PageState& state, Resource
     std::string status;
     if (view.phase != LanPhase::idle && view.phase != LanPhase::running && view.phase != LanPhase::ended)
         status = online ? view.message : lan_message(view);
+    if (!online && impl.host && view.phase == LanPhase::connecting && view.message.empty()
+        && impl.host_options.game_type == galactic_game_type)
+        status = "Waiting for a player to join...";
     if (view.phase == LanPhase::setup && view.read_only && !view.accept_enabled) status = utf8(resolved(resources.text, "TEXT_WAITING"));
     const bool checking_mods = view.mod_review_pending && !mounted_mods_ready();
     if (lan_reconnect_disabled_notice(view)) {

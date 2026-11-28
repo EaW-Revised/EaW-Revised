@@ -204,7 +204,7 @@ struct BuiltinText final {
     std::string_view key;
     std::u16string_view value;
 };
-constexpr std::array<BuiltinText, 88> builtin_texts{{
+constexpr std::array<BuiltinText, 109> builtin_texts{{
     {"TEXT_EAWR_CONSOLE_NO_ACTIVE_GAME", u"No active game."},
     {"TEXT_EAWR_CONSOLE_ERROR_SYNTAX", u"Invalid console syntax."},
     {"TEXT_EAWR_CONSOLE_ERROR_ARGUMENT", u"Invalid console argument."},
@@ -225,6 +225,12 @@ constexpr std::array<BuiltinText, 88> builtin_texts{{
     {"TEXT_EAWR_GC_FACTION_UNITS", u"Faction units, player icons"},
     {"TEXT_EAWR_GC_PLAYER_UNITS", u"Player-coloured units"},
     {"TEXT_EAWR_GC_COLOURS_TOOLTIP", u"This choice applies only to your view."},
+    {"TEXT_EAWR_BATTLE_AUDIO_VOICES", u"Battle sound channels"},
+    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_AUTO", u"Auto"},
+    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_ORIGINAL", u"32 (original)"},
+    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_128_SCALED", u"128, scaled sound limits (not original)"},
+    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_256_SCALED", u"256, scaled sound limits (not original)"},
+    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_TOOLTIP", u"How many sounds can play at once in a battle. The original games had 32; more channels cut fewer sounds in big battles. Applies when the next battle starts."},
     {"TEXT_EAWR_PERFORMANCE", u"Performance"},
     {"TEXT_EAWR_RENDER_THREAD", u"Render thread (restart)"},
     {"TEXT_EAWR_PARTICLE_THREADS", u"Particle threads"},
@@ -254,9 +260,23 @@ constexpr std::array<BuiltinText, 88> builtin_texts{{
     {"TEXT_EAWR_BUILD_TRAY_GROUP_HERO", u"Heroes"},
     {"TEXT_EAWR_BUILD_TRAY_GROUP_BUILDINGS", u"Buildings"},
     {"TEXT_EAWR_BUILD_TRAY_GROUP_MISC", u"Other"},
+    {"TEXT_EAWR_INCOME_BREAKDOWN_HEADER", u"Planetary income"},
+    {"TEXT_EAWR_INCOME_BASE", u"Base income"},
+    {"TEXT_EAWR_INCOME_BLACK_MARKET", u"Corruption and black market"},
+    {"TEXT_EAWR_INCOME_OBJECT", u"%s"},
+    {"TEXT_EAWR_INCOME_GAMBLING", u"%s (gambling)"},
+    {"TEXT_EAWR_INCOME_ALIGNMENT", u"Alignment"},
+    {"TEXT_EAWR_INCOME_POLITICAL", u"Political control"},
+    {"TEXT_EAWR_INCOME_TRADE", u"Trade routes"},
+    {"TEXT_EAWR_INCOME_OTHER", u"Other (unattributed)"},
+    {"TEXT_EAWR_INCOME_BLOCKED", u"Income blocked"},
+    {"TEXT_EAWR_INCOME_TOTAL", u"Total"},
+    {"TEXT_EAWR_INCOME_MULTIPLIER", u"Credit multiplier (on your positive net)"},
+    {"TEXT_EAWR_INCOME_SIPHON", u"Siphoned by you"},
     {"TEXT_EAWR_ANIMATED_LOADING_BACKGROUND", u"Animated loading screen background"},
     {"TEXT_EAWR_HOVER_OWNER_NAMES", u"Show player names when hovering units"},
     {"TEXT_EAWR_REINFORCEMENT_AREAS", u"Reinforcement areas only while placing"},
+    {"TEXT_EAWR_PLANET_SEARCH_OWNED_ONLY", u"My planets"},
     {"TEXT_EAWR_OFF", u"Off (default, retail)"},
     {"TEXT_EAWR_ON", u"On"},
     {"TEXT_EAWR_DEFAULTS", u"Defaults"},
@@ -290,6 +310,9 @@ constexpr std::array<BuiltinText, 88> builtin_texts{{
     {"TEXT_EAWR_ABILITY_MARKET_NOT_ESTABLISHED", u"This planet has no black market yet: corrupt it with the Black Market option first."},
     {"TEXT_EAWR_ABILITY_MARKET_NOTHING_OFFERED", u"The black market on this planet has nothing to offer you."},
     {"TEXT_EAWR_ABILITY_MARKET_CANNOT_PRICE", u"The black market cannot price anything on this planet right now."},
+    // D11 (legacy #8082): the join dialog of a player whose faction is not in the battle; project captions.
+    {"TEXT_EAWR_BATTLE_JOIN_PENDING", u"Choose a side"},
+    {"TEXT_EAWR_BATTLE_JOIN", u"Join"},
     // #8396: the fleet encyclopedia names a faction that is not one of the three sides (or the Pirates) by its own display name;
     // `%s` is that name. A mod text table may override either line; the original text table has neither.
     {"TEXT_EAWR_FACTION_FLEET_FORMAT", u"%s Fleet"},

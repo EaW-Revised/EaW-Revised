@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -488,9 +489,10 @@ int audit_object_index(lua_State* state) {
 
 // ---- Threads (L-20 to L-26) ----
 
-int create_thread(lua_State* state) {
+// Arguments start at index 1: the name, then the optional parameter. Create_Thread(...) drops its object first;
+// Thread.Create(...) is a plain member call (L-50: Thread is a second name for the same object).
+int create_thread_arguments(lua_State* state) {
     Instance& instance = instance_of(state);
-    lua_remove(state, 1); // the Create_Thread object
     if (lua_type(state, 1) != LUA_TSTRING) return luaL_error(state, "Create_Thread expects a global function name");
     if (instance.slots.size() >= instance.shared->config.quotas.thread_slots) {
         instance.sandbox->raise_fault(state, sf::SandboxFault::logical_quota);
@@ -517,6 +519,11 @@ int create_thread(lua_State* state) {
     instance.slots.push_back(::std::move(slot));
     lua_pushnumber(state, static_cast<lua_Number>(static_cast<int>(instance.slots.size() - 1)));
     return 1;
+}
+
+int create_thread(lua_State* state) {
+    lua_remove(state, 1); // the Create_Thread object
+    return create_thread_arguments(state);
 }
 
 bool slot_argument(lua_State* state, const Instance& instance, ::std::size_t& slot) {
@@ -546,11 +553,43 @@ int kill_all_threads(lua_State* state) {
     return 0;
 }
 
+// L-50: `Create_Thread.Is_Thread_Active(id)` takes exactly one number. It answers false for an id below zero or at or beyond the number of
+// slots ever created, and true for every id in range, an ended slot included (unverified at runtime, see the note in L-50).
+int is_thread_active(lua_State* state) {
+    Instance& instance = instance_of(state);
+    if (lua_gettop(state) != 1 || lua_type(state, 1) != LUA_TNUMBER)
+        return luaL_error(state, "Is_Thread_Active expects one thread id");
+    // The id is truncated toward zero like the debug build's integer conversion (so -0.5 names slot 0, which must exist); NaN and values no slot can have are out of range.
+    const lua_Number raw = lua_tonumber(state, 1);
+    bool active = false;
+    if (lua_Number(-1) < raw && raw < lua_Number(static_cast<int>(instance.slots.size()))) active = raw < lua_Number(0) ? !instance.slots.empty() : true;
+    lua_pushboolean(state, active ? 1 : 0);
+    return 1;
+}
+
 int get_thread_id(lua_State* state) {
     Instance& instance = instance_of(state);
     lua_pushnumber(state, static_cast<lua_Number>(static_cast<int>(instance.current_thread)));
     return 1;
 }
+
+// The Thread members are separate C functions: the persistence table keys on the address, so one function never serves two
+// names. Each passes its own selector to one non-inlined body, so the linker cannot fold the aliases into their originals.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+int thread_alias(lua_State* state, int which) {
+    switch (which) {
+    case 0: return kill_thread(state);
+    case 1: return kill_all_threads(state);
+    default: return get_thread_id(state);
+    }
+}
+int thread_kill(lua_State* state) { return thread_alias(state, 0); }
+int thread_kill_all(lua_State* state) { return thread_alias(state, 1); }
+int thread_get_current_id(lua_State* state) { return thread_alias(state, 2); }
 
 int script_exit(lua_State* state) {
     instance_of(state).exit_requested = true;
@@ -768,6 +807,17 @@ int get_current_frame(lua_State* state) {
     return 1;
 }
 
+// GA-03: the galactic mode's frame count times the logical frame length. A GC scheduler's time_tick is that frame, so
+// the answer is GetCurrentTime(); a scheduler with no galactic mode (a skirmish) faults.
+int get_galactic_time(lua_State* state) {
+    Instance& instance = instance_of(state);
+    const auto& config = instance.shared->config;
+    if (!config.galactic_clock && !config.query_clock) {
+        return luaL_error(state, "GetCurrentTime.Galactic_Time needs a galactic mode");
+    }
+    return get_current_time(state);
+}
+
 // ---- Modules (L-03, L-03a) ----
 
 // Finds the first manifest module for the request; fills the chunk name.
@@ -923,12 +973,15 @@ int get_current_time_call(lua_State* state) {
 
 ::std::vector<ObjectSpec> infrastructure_objects() {
     return {
-        ObjectSpec{"Create_Thread", create_thread, -1, {{"Kill", kill_thread}, {"Kill_All", kill_all_threads}}},
+        ObjectSpec{"Create_Thread", create_thread, -1, {{"Kill", kill_thread}, {"Kill_All", kill_all_threads}, {"Is_Thread_Active", is_thread_active}}},
+        // L-50: the global Thread is a second name for the Create_Thread object, with Create and Get_Current_ID.
+        ObjectSpec{"Thread", nullptr, -1, {{"Create", create_thread_arguments}, {"Kill", thread_kill},
+            {"Kill_All", thread_kill_all}, {"Get_Current_ID", thread_get_current_id}}},
         ObjectSpec{"GetThreadID", get_thread_id, -1, {}},
         ObjectSpec{"GetEvent", get_event_call, -1, {{"Params", get_event_params}, {"Reset", get_event_reset}}},
         ObjectSpec{"ThreadValue", thread_value_call, -1, {{"Set", thread_value_set}, {"Reset", thread_value_reset}}},
         ObjectSpec{"_ScriptExit", script_exit, -1, {}},
-        ObjectSpec{"GetCurrentTime", get_current_time_call, -1, {{"Frame", get_current_frame}}},
+        ObjectSpec{"GetCurrentTime", get_current_time_call, -1, {{"Frame", get_current_frame}, {"Galactic_Time", get_galactic_time}}},
         ObjectSpec{"Register_Event", register_event, -1, {}},
         ObjectSpec{"Cancel_Event", cancel_event, -1, {}},
         ObjectSpec{"require", require_module, -1, {}},
@@ -964,6 +1017,11 @@ bool can_extend_infrastructure(::std::string_view name) {
         {"host.Create_Thread", create_thread, UpvalueShape::none},
         {"host.Create_Thread.Kill", kill_thread, UpvalueShape::none},
         {"host.Create_Thread.Kill_All", kill_all_threads, UpvalueShape::none},
+        {"host.Create_Thread.Is_Thread_Active", is_thread_active, UpvalueShape::none},
+        {"host.Thread.Create", create_thread_arguments, UpvalueShape::none},
+        {"host.Thread.Kill", thread_kill, UpvalueShape::none},
+        {"host.Thread.Kill_All", thread_kill_all, UpvalueShape::none},
+        {"host.Thread.Get_Current_ID", thread_get_current_id, UpvalueShape::none},
         {"host.GetThreadID", get_thread_id, UpvalueShape::none},
         {"host.GetEvent", get_event_call, UpvalueShape::none},
         {"host.GetEvent.Params", get_event_params, UpvalueShape::none},
@@ -974,6 +1032,7 @@ bool can_extend_infrastructure(::std::string_view name) {
         {"host._ScriptExit", script_exit, UpvalueShape::none},
         {"host.GetCurrentTime", get_current_time_call, UpvalueShape::none},
         {"host.GetCurrentTime.Frame", get_current_frame, UpvalueShape::none},
+        {"host.GetCurrentTime.Galactic_Time", get_galactic_time, UpvalueShape::none},
         {"host.Register_Event", register_event, UpvalueShape::none},
         {"host.Cancel_Event", cancel_event, UpvalueShape::none},
         {"host.require", require_module, UpvalueShape::none},
@@ -1136,6 +1195,29 @@ core::Result<void> register_shared_global_values(ScriptScheduler& scripts, Globa
             context.issue_command(::std::string(global_value_command), {args[0]});
         } else context.issue_command(::std::string(global_value_command), args);
         return core::Result<ValueList>::success({});
+    });
+}
+
+// SC-01: StringCompare(a, b) is true when both of the first two arguments are strings that match ignoring ASCII case
+// (a C-locale case-insensitive compare); fewer than two arguments, or a non-string among the first two, answer false and
+// never raise. Extra arguments are ignored. The answer is always a boolean.
+core::Result<void> register_string_compare(ScriptScheduler& scripts) {
+    return scripts.register_binding("StringCompare", [](BindingContext&, const ValueList& args) {
+        bool equal = false;
+        if (args.size() >= 2) {
+            const auto* left = ::std::get_if<::std::string>(&args[0].data);
+            const auto* right = ::std::get_if<::std::string>(&args[1].data);
+            if (left != nullptr && right != nullptr && left->size() == right->size()) {
+                equal = true;
+                for (::std::size_t index = 0; index < left->size() && equal; ++index) {
+                    const auto fold = [](const char character) {
+                        return character >= 'A' && character <= 'Z' ? static_cast<char>(character - 'A' + 'a') : character;
+                    };
+                    equal = fold((*left)[index]) == fold((*right)[index]);
+                }
+            }
+        }
+        return core::Result<ValueList>::success({Value{equal}});
     });
 }
 

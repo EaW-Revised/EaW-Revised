@@ -1,6 +1,7 @@
 eawr_add_test_case(
     NAME galactic_ai_profile_tests
     SOURCES gc_profile_tests.cpp
+    LIBS eawr::core
     INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/include"
     TESTS galactic_ai_profile_contracts
 )
@@ -62,6 +63,19 @@ set_tests_properties(galactic_ai_campaign_release_stock galactic_ai_campaign_dig
 eawr_add_game_data_test(NAME galactic_ai_campaign_digest_mature_reference COMMAND galactic_ai_campaign_tests --release-benchmark "${CMAKE_CURRENT_BINARY_DIR}/campaign-gate-benchmark-reference")
 set_tests_properties(galactic_ai_campaign_digest_mature_reference PROPERTIES LABELS "game-data;benchmark;batch-only" TIMEOUT 7200 RUN_SERIAL TRUE
     ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0;EAWR_GCAI_TEST_SCHEDULE=reference")
+# Async step 3 exit (the M2 gate): digest_mature with the whole-window adoption delay, and with the window body run late (cut at s, body at
+# s + K - 1). The two runs write every tick's session hash; the compare test fails on the first tick that differs.
+eawr_add_game_data_test(NAME galactic_ai_campaign_digest_mature_adoptK COMMAND galactic_ai_campaign_tests --release-benchmark "${CMAKE_CURRENT_BINARY_DIR}/campaign-gate-benchmark-adoptK")
+set_tests_properties(galactic_ai_campaign_digest_mature_adoptK PROPERTIES LABELS "game-data;benchmark;batch-only" TIMEOUT 14400 RUN_SERIAL TRUE
+    ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0;EAWR_GCAI_TEST_SCHEDULE=adoptK")
+eawr_add_game_data_test(NAME galactic_ai_campaign_digest_mature_late COMMAND galactic_ai_campaign_tests --release-benchmark "${CMAKE_CURRENT_BINARY_DIR}/campaign-gate-benchmark-late")
+set_tests_properties(galactic_ai_campaign_digest_mature_late PROPERTIES LABELS "game-data;benchmark;batch-only" TIMEOUT 14400 RUN_SERIAL TRUE
+    ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0;EAWR_GCAI_TEST_SCHEDULE=late")
+eawr_add_game_data_test(NAME galactic_ai_campaign_late_inline_equality COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/galactic/ai_late_inline_compare.py"
+    "${CMAKE_CURRENT_BINARY_DIR}/campaign-gate-benchmark-adoptK" "${CMAKE_CURRENT_BINARY_DIR}/campaign-gate-benchmark-late")
+set_tests_properties(galactic_ai_campaign_late_inline_equality PROPERTIES LABELS "game-data;benchmark;batch-only"
+    DEPENDS "galactic_ai_campaign_digest_mature_adoptK;galactic_ai_campaign_digest_mature_late")
 # The 27,000-frame correctness gate can take about 2.5 hours with full hash
 # verification; allow four hours without changing its assertions or frame limit.
 set_tests_properties(galactic_ai_campaign_release_stock PROPERTIES TIMEOUT 14400)
@@ -109,6 +123,9 @@ set_tests_properties(galactic_orbit_census_remake PROPERTIES LABELS "game-data;m
 # #7886: the Remake's orbital stand-in units in orbit are fleet members of the planet's owner, never ships in its space entry.
 eawr_add_game_data_test(NAME galactic_space_entry_stand_ins_remake COMMAND galactic_ai_campaign_tests --space-entry-stand-ins 900 GC_Standard_Web_Way_Imperial Coruscant_WW)
 set_tests_properties(galactic_space_entry_stand_ins_remake PROPERTIES LABELS "game-data;mod-data" TIMEOUT 3600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77 ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0")
+# #8492: an AI-built Remake dummy-method orbital structure (Administrative Office) gets its _ORBITAL_DUMMY, survives, and pays its AI owner.
+eawr_add_game_data_test(NAME galactic_orbital_pay_remake COMMAND galactic_ai_campaign_tests --orbital-pay 8000 GC_Standard_Web_Way_Imperial)
+set_tests_properties(galactic_orbital_pay_remake PROPERTIES LABELS "game-data;mod-data" TIMEOUT 3600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77 ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0")
 # #6473: the Remake's live object scripts leave the same world on 1, 2, 4 and 8 workers (batch only: four runs of the layered campaign).
 eawr_add_game_data_test(NAME galactic_orbit_workers_remake COMMAND galactic_ai_campaign_tests --orbit-workers 600 GC_Standard_Web_Way_Imperial Coruscant_WW)
 set_tests_properties(galactic_orbit_workers_remake PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 7200 RUN_SERIAL TRUE SKIP_RETURN_CODE 77 ENVIRONMENT "EAWR_VERIFY_GALACTIC_HASH=0")

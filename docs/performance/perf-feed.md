@@ -58,8 +58,12 @@ meaning bumps `schema`.
 The writer thread runs at below-normal priority and wakes every 100 ms. It reads the diagnostics rings (copies of values the
 sessions already published), formats one buffer per wake-up and writes it. A producer never waits for it: a full ring
 overwrites its oldest records and the loss shows up in the `dropped` records. No game thread does file I/O. A session that
-starts or ends while a feed runs waits at most for one drain pass of the writer thread (it takes a short mutex).
+starts or ends while a feed runs waits at most for one drain pass or one capture snapshot copy of the writer thread (it takes a
+short mutex; the capture file is written after the mutex is released).
 The writer keeps the last 60 s of records in memory (bounded, about 16 MiB per source) for captures.
+
+Fine phases are recorded while they are asked for by any reader: with the F3 overlay shown in a galactic session the hub asks
+for them too, so a recording made while F3 is up carries the fine GC phases even when the feed itself runs coarse.
 
 ## Capture
 

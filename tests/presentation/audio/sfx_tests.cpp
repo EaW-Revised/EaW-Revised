@@ -964,6 +964,48 @@ void voice_rules() {
     }
 }
 
+// #8667: the 3D pool may be larger than retail's 32 (a project deviation); the retail rules hold at any size.
+void larger_three_d_pool() {
+    audio::Random random(5);
+    const audio::Vec3 listener{};
+    expect(audio::Voices().pool_3d() == audio::Voices::voices_3d && audio::Voices().total() == audio::Voices::voices_3d + audio::Voices::voices_2d,
+           "the default pool is retail's 32 3D voices plus 16 2D");
+    audio::Voices voices(64);
+    expect(voices.pool_3d() == 64 && voices.total() == 64 + audio::Voices::voices_2d, "a larger pool keeps the 16 2D voices after the 3D ones");
+    expect(voices.in_3d_pool(63) && !voices.in_3d_pool(64), "voice 64 is the first 2D voice");
+    std::array<audio::SfxEvent, 64> shots{};
+    for (std::size_t index = 0; index < shots.size(); ++index) {
+        shots[index] = event("Shot" + std::to_string(index), true, 1, 4);
+        const auto started = voices.start({&shots[index], audio::Vec3{100.0 + static_cast<double>(index), 0, 0}}, listener, random);
+        expect(started.result == Result::playing && started.voice == index && !started.stopped, "the larger pool fills without stealing");
+    }
+    auto far = event("Far", true, 1, 4);
+    expect(voices.start({&far, audio::Vec3{9000, 0, 0}}, listener, random).result == Result::no_voice, "full pool: a farther sound of equal priority is refused");
+    auto near = event("Near", true, 1, 4);
+    const auto stolen = voices.start({&near, audio::Vec3{10, 0, 0}}, listener, random);
+    expect(stolen.result == Result::playing && stolen.stopped && *stolen.stopped == 63, "full pool: a nearer sound steals the farthest of equal priority");
+    auto important = event("Important", true, 1, 1);
+    expect(voices.start({&important, audio::Vec3{9000, 0, 0}}, listener, random).result == Result::no_voice,
+           "full pool: BA-09 steals only a farther candidate, whatever the priority");
+    const auto strong = voices.start({&important, audio::Vec3{5, 0, 0}}, listener, random);
+    expect(strong.result == Result::playing && strong.stopped, "full pool: a nearer sound of higher priority steals");
+    auto speech = event("Speech", false, 1, 3);
+    expect(voices.start({&speech, {}}, listener, random).voice == 64, "2D sounds start after the 3D pool");
+
+    // Opt-in deviation: with the instance scale 2, an event with Max_Instances 1 may play twice before the BA-05 replacement.
+    audio::Voices scaled(64);
+    scaled.set_instance_scale(2);
+    auto gun = event("Gun", true, 1, 4);
+    expect(scaled.start({&gun, audio::Vec3{300, 0, 0}}, listener, random).result == Result::playing, "scale 2: first instance");
+    expect(scaled.start({&gun, audio::Vec3{200, 0, 0}}, listener, random).result == Result::playing, "scale 2: second instance, no replacement");
+    const auto third = scaled.start({&gun, audio::Vec3{100, 0, 0}}, listener, random);
+    expect(third.result == Result::playing && third.stopped && *third.stopped == 0, "scale 2: the third, nearer instance replaces the farthest");
+    audio::Voices retail(64);
+    expect(retail.start({&gun, audio::Vec3{300, 0, 0}}, listener, random).result == Result::playing, "scale 1: first instance");
+    const auto second = retail.start({&gun, audio::Vec3{200, 0, 0}}, listener, random);
+    expect(second.result == Result::playing && second.stopped && *second.stopped == 0, "scale 1: the retail Max_Instances replacement");
+}
+
 void two_dimensional_pool() {
     audio::Random random(17);
     audio::Voices voices;
@@ -1467,6 +1509,7 @@ int main() {
     project_distance_floor();
     voice_rules();
     two_dimensional_pool();
+    larger_three_d_pool();
     category_admission_and_gain();
     attached_voice_positions();
     speakers();

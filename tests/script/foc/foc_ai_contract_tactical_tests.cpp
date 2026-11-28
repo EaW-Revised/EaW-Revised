@@ -249,6 +249,13 @@ void retiring_pool_reservations() {
             expect(barrier.has_value(), "pool retirement reaches a completed script barrier");
             if (barrier) expect(engine->after_service(barrier.value()).has_value(), "pool retirement script results commit");
             const std::string identity(64, 'a');
+            // WTA-24: locked units are saved and restored with the engine. One lock still waits for its order, one is bound to it.
+            player.order_locks.emplace(10, ai::OrderLock{0, false, 0});
+            player.order_locks.emplace(11, ai::OrderLock{0, true, 1});
+            player.order_locks.emplace(9999, ai::OrderLock{});
+            expect(!engine->save_tactical_native(identity, scripts.value()).has_value(),
+                "WTA-24: a lock on a unit the world has not created is refused at save");
+            player.order_locks.erase(9999);
             const auto reserved = engine->save_tactical_native(identity, scripts.value());
             expect(reserved.has_value(), "reserved live goal has valid native state");
             if (!reserved) { std::cerr << reserved.error().message << '\n'; continue; }
@@ -256,6 +263,12 @@ void retiring_pool_reservations() {
             const auto loaded = resumed->restore_tactical_native(reserved.value(), identity, scripts.value());
             expect(loaded.has_value(), "reserved goal restores before retirement");
             if (!loaded) { std::cerr << loaded.error().message << '\n'; continue; }
+            {
+                const auto& restored_locks = ai::EngineContractAccess::checked_player(*resumed, 2).order_locks;
+                expect(restored_locks.size() == 2 && restored_locks.count(10) == 1 && restored_locks.count(11) == 1
+                    && !restored_locks.at(10).bound && restored_locks.at(11).bound && restored_locks.at(11).issued == 1,
+                    "WTA-24: the locks survive a save and restore");
+            }
             const auto checkpoint = resumed->save_tactical_native(identity, scripts.value());
             expect(checkpoint && checkpoint.value() == reserved.value(), "reserved goal round-trips before retirement");
             auto& retiring = ai::EngineContractAccess::checked_player(*resumed, 2);
@@ -2111,6 +2124,219 @@ void attack_positioning() {
     replacement(true, true);
     ai::EngineContractAccess::enable_positioning(engine, frame, false);
     expect(!ai::EngineContractAccess::positioning_on(engine, 30), "WTA-23: Enable_Attack_Positioning(false) clears the flag");
+}
+
+
+// WTA-24, L-57 (legacy #732): Lock_Current_Orders holds a unit's movement: the free store does not take it back until the
+// movement ends. Only an AI player's mobile object takes the lock; a second lock does not stack.
+void order_locks() {
+    auto host = ai::make_tactical_host(); // in_freestore reads the host's AI world
+    auto view = std::make_shared<ai::WorldView>();
+    const auto type = [&](tactical::TypeId id, const char* name, bool locomotor) {
+        foc::AiType entry;
+        entry.type_id = id;
+        entry.name = name;
+        entry.category_bits = 2;
+        entry.locomotor = locomotor;
+        host->setup.content.types.push_back(entry);
+    };
+    type(1, "REBEL_SHIP", true);
+    type(2, "REBEL_STATION", false);
+    for (const foc::AiType& entry : host->setup.content.types) {
+        host->types.emplace(entry.type_id, &entry);
+        host->types_by_name.emplace(entry.name, &entry);
+    }
+    host->setup.players = {foc::AiPlayer{1, "REBEL", false, false, ""}, foc::AiPlayer{2, "EMPIRE", false, true, ""}};
+    for (const foc::AiPlayer& player : host->setup.players) host->players.emplace(player.player, &player);
+    view->players = {foc::detail::ViewPlayer{1, 1, 0}, foc::detail::ViewPlayer{2, 2, 1}};
+    const auto unit = [&](sim::EntityId id, tactical::TypeId kind, tactical::PlayerId owner) {
+        ai::ViewUnit entry;
+        entry.id = id;
+        entry.type = kind;
+        entry.owner = owner;
+        entry.visible_to = 3;
+        view->units.push_back(entry);
+    };
+    unit(20, 2, 2);  // an AI player's station: immobile
+    unit(21, 1, 1);  // a ship of a player with no AI
+    unit(30, 1, 2);  // the AI player's ship
+    unit(31, 1, 2);  // the squadron container (a craft's lock key)
+    view->units.back().container = true;
+    unit(32, 1, 2);  // a craft of that squadron
+    view->units.back().craft = true;
+    view->units.back().squadron = 31;
+    host->view = view;
+    ai::Engine engine(host, {}, {});
+    ai::EngineContractAccess::positioning_fixture(engine);
+    const auto find = [&](sim::EntityId id) -> const ai::ViewUnit& { return *view->find(id); };
+
+    expect(engine.order_lock_check(21) == ai::OrderLockCheck::not_ai, "L-57: a unit of a player without an AI cannot lock its orders");
+    expect(engine.order_lock_check(20) == ai::OrderLockCheck::immobile, "L-57: an immobile object cannot lock its orders");
+    expect(engine.order_lock_check(99) == ai::OrderLockCheck::dead, "a missing object has nothing to lock");
+    expect(engine.order_lock_check(30) == ai::OrderLockCheck::ok && engine.in_freestore(find(30), 2),
+        "WTA-24: an AI player's mobile unit takes the lock and is in the free store before it");
+
+    view->units[2].moving = true; // the sim has applied the unit's flee move
+    ai::EngineContractAccess::lock_orders(engine, 100, 30);
+    expect(engine.order_locked(30) && !engine.in_freestore(find(30), 2),
+        "WTA-24: a locked unit is not the free store's, so no plan or free-store order takes it back");
+    expect(engine.order_lock_check(30) == ai::OrderLockCheck::already_locked, "L-57: a second lock only warns, locks do not stack");
+    ai::EngineContractAccess::lock_orders(engine, 100, 21);
+    ai::EngineContractAccess::lock_orders(engine, 100, 20);
+    expect(!engine.order_locked(21) && !engine.order_locked(20), "L-57: a refused lock writes nothing");
+
+    ai::EngineContractAccess::order_lock_service(engine, 140);
+    expect(engine.order_locked(30), "WTA-24: the lock holds while the unit moves");
+    view->units[2].moving = false;
+    ai::EngineContractAccess::order_lock_service(engine, 141);
+    expect(!engine.order_locked(30) && engine.in_freestore(find(30), 2),
+        "WTA-24: the free store takes the unit back once its movement ends");
+
+    // The order is applied after the commit that locked it: a unit not yet seen moving keeps the lock for the grace
+    // of the movement-finished signal (EX-31), then ends it (nothing was moving to hold).
+    ai::EngineContractAccess::lock_orders(engine, 200, 30);
+    ai::EngineContractAccess::order_lock_service(engine, 201);
+    expect(engine.order_locked(30), "WTA-24: the lock survives the frame the order is still being applied");
+    ai::EngineContractAccess::order_lock_service(engine, 202);
+    expect(!engine.order_locked(30), "WTA-24: a lock on a unit that never moves ends after the grace");
+
+    // A craft locks through its squadron's container, whose formation travel is the movement (EX-31).
+    expect(engine.order_lock_check(32) == ai::OrderLockCheck::ok, "WTA-24: a craft answers for its squadron");
+    view->units[3].formation_moving = true;
+    ai::EngineContractAccess::lock_orders(engine, 300, 32);
+    expect(engine.order_locked(31) && !engine.order_locked(32) && !engine.in_freestore(find(31), 2),
+        "WTA-24: the lock of a craft is held on its squadron container");
+    expect(engine.order_lock_check(32) == ai::OrderLockCheck::already_locked, "WTA-24: the craft's check sees its squadron's lock");
+    ai::EngineContractAccess::order_lock_service(engine, 310);
+    expect(engine.order_locked(31), "EX-31: a squadron's formation travel holds its lock");
+    view->units[3].formation_moving = false;
+    ai::EngineContractAccess::order_lock_service(engine, 311);
+    expect(!engine.order_locked(31), "WTA-24: the squadron's lock ends with its formation travel");
+
+    // A unit that is gone loses its lock.
+    view->units[2].moving = true;
+    ai::EngineContractAccess::lock_orders(engine, 400, 30);
+    expect(engine.order_locked(30), "WTA-24: the lock is held before the unit dies");
+    {
+        auto saved = view->units[2];
+        view->units.erase(view->units.begin() + 2);
+        ai::EngineContractAccess::order_lock_service(engine, 401);
+        expect(!engine.order_locked(30), "WTA-24: a unit that dies loses its lock");
+        view->units.insert(view->units.begin() + 2, saved);
+        view->units[2].moving = false;
+    }
+
+    // A plan's selection offers only the free store (EX-01): a locked unit is not offered while its flee move runs, and
+    // the stock sequence Move_To, Lock_Current_Orders, Release_Unit leaves it unrecruited until the move is over.
+    auto& lock_owner = ai::EngineContractAccess::checked_player(engine, 2);
+    const ai::Goal selection_goal;
+    const ai::PlanDef selection_plan;
+    const auto offered = [&](sim::EntityId id) {
+        for (const sim::EntityId listed : ai::EngineContractAccess::eligible(engine, lock_owner, selection_goal, selection_plan))
+            if (listed == id) return true;
+        return false;
+    };
+    view->units[2].moving = true;
+    expect(offered(30), "EX-01: an unlocked free-store unit is offered to a plan's selection");
+    ai::EngineContractAccess::lock_orders(engine, 600, 30);
+    expect(!offered(30), "WTA-24: a locked unit is not offered to a plan's selection");
+    ai::EngineContractAccess::release_unit(engine, 601, 1, 30);
+    {
+        const auto* force = engine.taskforce(1);
+        bool member = force == nullptr;
+        if (force != nullptr) for (const sim::EntityId held : force->units) member = member || held == 30;
+        expect(force != nullptr && !member && !lock_owner.assigned.contains(30),
+            "EX-12: Release_Unit took the unit out of its TaskForce and its assignment");
+    }
+    ai::EngineContractAccess::order_lock_service(engine, 604);
+    expect(engine.order_locked(30) && !offered(30) && !engine.in_freestore(find(30), 2),
+        "WTA-24: Release_Unit after the lock leaves the unit unrecruited while its move runs");
+    view->units[2].moving = false;
+    ai::EngineContractAccess::order_lock_service(engine, 605);
+    expect(!engine.order_locked(30) && offered(30), "WTA-24: once the move is over the released unit is the free store's again");
+
+    // The lock follows the order it holds: from the grace it is bound to the order the unit carries, and another order
+    // (a later issue tick) cancels it although the unit still moves.
+    view->units[2].moving = true;
+    view->units[2].order_issued = 50;
+    ai::EngineContractAccess::lock_orders(engine, 700, 30);
+    ai::EngineContractAccess::order_lock_service(engine, 702);
+    expect(engine.order_locked(30), "WTA-24: the lock binds to the order the unit carries and holds while it runs");
+    view->units[2].order_issued = 60; // another script gave the unit a new order
+    ai::EngineContractAccess::order_lock_service(engine, 703);
+    expect(!engine.order_locked(30) && engine.in_freestore(find(30), 2),
+        "WTA-24: a replacing order cancels the lock even though the unit is still moving");
+    view->units[2].moving = false;
+    view->units[2].order_issued = 0;
+
+    // A unit that changes owner after the lock stays held: the lock is filed under the owner at commit time, and the free
+    // store of the new owner must see it (a restore files a lock under the unit's current owner).
+    ai::EngineContractAccess::add_player(engine, 3); // a second AI player: the unit changes owner below
+    view->units[2].moving = true;
+    ai::EngineContractAccess::lock_orders(engine, 750, 30);
+    expect(engine.order_locked(30), "WTA-24: the lock is filed under the unit's owner");
+    view->units[2].owner = 3;
+    expect(engine.order_locked(30) && !engine.in_freestore(find(30), 3),
+        "WTA-24: a unit that changed owner since the lock is still held in the new owner's free store");
+    view->units[2].owner = 2;
+    view->units[2].moving = false;
+    ai::EngineContractAccess::order_lock_service(engine, 760);
+    expect(!engine.order_locked(30), "WTA-24: the lock ends with the move");
+
+    // A battle's end leaves no live unit in the world, which is the unit-gone case: the lock goes with it.
+    view->units[2].moving = true;
+    ai::EngineContractAccess::lock_orders(engine, 800, 30);
+    expect(engine.order_locked(30), "WTA-24: a lock is held before the battle ends");
+    view->units.clear();
+    ai::EngineContractAccess::order_lock_service(engine, 801);
+    expect(!engine.order_locked(30), "WTA-24: a battle that ends leaves no lock behind");
+}
+
+
+// WTA-24: a held (suspended) AI turn does not service the locks: they stay as they are until the AI runs again, then end
+// with the movement that is over.
+void order_locks_suspended() {
+    auto host = std::make_shared<ai::Host>();
+    auto mode = std::make_shared<ModeWorld>();
+    mode->mode = "SPACE";
+    mode->frame = 1;
+    auto view = std::make_shared<ai::WorldView>();
+    ai::ViewUnit ship;
+    ship.id = 30;
+    ship.type = 1;
+    ship.owner = 2;
+    ship.visible_to = 3;
+    view->units.push_back(ship);
+    mode->world_view = view;
+    host->ai_world = mode;
+    host->view = view;
+    host->setup.players = {foc::AiPlayer{2, "EMPIRE", false, true, "OPENING"}};
+    host->setup.schedule.mode = foc::AiSchedule::Mode::faithful;
+    host->setup.journal = std::make_shared<foc::AiJournal>();
+    const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> { return std::nullopt; };
+    ai::AiData data;
+    data.equations = std::move(ai::EquationSet::parse({{"Opening.xml", "<Root><Positive>2</Positive></Root>"}}, converters)).value();
+    ai::PlayerType player_type;
+    player_type.function_sets = {"OPENING"};
+    data.players["OPENING"] = player_type;
+    ai::GoalType goal;
+    goal.mode = "SPACE";
+    goal.application = {"GLOBAL"};
+    data.goals["OPENING"] = goal;
+    data.function_sets["OPENING"] = {{"OPENING", "Positive"}};
+    ai::Engine engine(host, std::move(data), {});
+    auto scripts = auth::ScriptScheduler::create({}, {});
+    std::uint64_t sequence{};
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    host->ai_suspended = true;
+    expect(engine.before_service(*mode, scripts.value(), sequence, &executor).has_value(), "WTA-24: a held AI initializes");
+    ai::EngineContractAccess::checked_player(engine, 2).order_locks.emplace(30, ai::OrderLock{0, false, 0});
+    for (mode->frame = 2; mode->frame <= 5; ++mode->frame)
+        expect(engine.before_service(*mode, scripts.value(), sequence, &executor).has_value() && engine.order_locked(30),
+            "WTA-24: a suspended AI turn leaves the lock as it is, though the unit does not move");
+    host->ai_suspended = false;
+    expect(engine.before_service(*mode, scripts.value(), sequence, &executor).has_value(), "WTA-24: the released AI turn runs");
+    expect(!engine.order_locked(30), "WTA-24: the first turn after the hold ends the lock of a movement that is over");
 }
 
 

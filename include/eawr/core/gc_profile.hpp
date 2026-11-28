@@ -72,6 +72,8 @@ enum class Phase : std::size_t {
     // slices, the window cut (publication, pre-cut, lane shell refresh, deliveries, inbox drain), the lane-shell refresh alone, and
     // the window body (attempts: services, commit, publication). The body runs inline today; a lane thread moves it off the sim thread.
     ai_adopt, ai_apply, ai_cut, ai_cut_lane_refresh, ai_window_body,
+    // Async step 4 (sim thread, wall): the wait for the lane thread at the join (counted once per window that had to wait).
+    ai_lane_wait,
     // From here on the phases are per-thread CPU sums (the tick trace's cpu_summed group starts at `perception`).
     perception, perception_record_maintenance, perception_lock_wait, economy_lock_wait, count
 };
@@ -99,12 +101,26 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "svc_perception", "svc_goals", "svc_planning", "svc_execution", "svc_learning", "svc_templates",
     "goal_propose", "goal_allocate", "goal_time", "goal_fund", "goal_maintain", "goal_attach", "selection_input", "galactic_estimate",
     "selection_input_goals", "selection_input_exec", "sel_world", "sel_freestore", "sel_contrast", "sel_sites", "sel_producers", "sel_facts", "sel_heroes",
-    "ai_adopt", "ai_apply", "ai_cut", "ai_cut_lane_refresh", "ai_window_body",
+    "ai_adopt", "ai_apply", "ai_cut", "ai_cut_lane_refresh", "ai_window_body", "ai_lane_wait",
     "perception", "perception_record_maintenance", "perception_lock_wait", "economy_lock_wait"};
 struct Values { std::uint64_t calls{}, inclusive_ns{}, exclusive_ns{}; };
 struct Counter { std::atomic<std::uint64_t> calls{}, inclusive_ns{}, exclusive_ns{}; };
 inline std::array<Counter, names.size()> counters{};
 using Snapshot = std::array<Values, names.size()>;
+// The role of the thread a scope runs on (diagnostic labels, never read by a decision): the game (sim) thread, a worker of the game's
+// pool, the AI lane thread, or a worker running a partition for the lane. `counters` above stay the sums over all roles.
+enum class Role : std::size_t { game, game_pool, lane, lane_pool, count };
+inline constexpr std::size_t role_count = static_cast<std::size_t>(Role::count);
+inline constexpr std::array<std::string_view, role_count> role_names{"game", "game_pool", "lane", "lane_pool"};
+// Set by the lane thread for its whole life and, for the duration of one partition, by the lane's executor on whichever thread runs it.
+inline thread_local bool on_lane{};
+// Set by a pool worker thread for its whole life (the sim's ThreadWorkerAdapter threads).
+inline thread_local bool on_pool_worker{};
+[[nodiscard]] inline Role current_role() noexcept {
+    return static_cast<Role>((on_lane ? 2U : 0U) + (on_pool_worker ? 1U : 0U));
+}
+inline std::array<std::array<Counter, names.size()>, role_count> role_counters{};
+using RoleSnapshot = std::array<Snapshot, role_count>;
 inline thread_local bool in_ai{};
 // Which service asks for the selector input (trace only, #7056): 1 goals, 2 execution, 0 other. Per thread.
 inline thread_local unsigned selection_origin{};
@@ -115,6 +131,7 @@ class Scope final {
 public:
     explicit Scope(Phase phase) noexcept : phase_(phase), active_(enabled.load(std::memory_order_relaxed)) {
         if (!active_) return;
+        role_ = current_role();
         parent_ = current;
         current = this;
         start_ = std::chrono::steady_clock::now();
@@ -135,12 +152,47 @@ public:
         row.calls.fetch_add(1, std::memory_order_relaxed);
         row.inclusive_ns.fetch_add(ns, std::memory_order_relaxed);
         row.exclusive_ns.fetch_add(ns > children_ns_ ? ns - children_ns_ : 0, std::memory_order_relaxed);
+        auto& by_role = role_counters[static_cast<std::size_t>(role_)][static_cast<std::size_t>(phase_)];
+        by_role.calls.fetch_add(1, std::memory_order_relaxed);
+        by_role.inclusive_ns.fetch_add(ns, std::memory_order_relaxed);
+        by_role.exclusive_ns.fetch_add(ns > children_ns_ ? ns - children_ns_ : 0, std::memory_order_relaxed);
     }
 private:
     Phase phase_;
     bool active_;
+    Role role_{Role::game};
     Scope* parent_{};
     std::uint64_t children_ns_{};
+    std::chrono::steady_clock::time_point start_{};
+};
+
+// Time inside the script engine on this thread (async AI T1): service_instance and create_instance wrap their whole body in a LuaScope, and
+// the AI's FactionTimer reads the thread's running totals around each lifecycle service. Includes the native bindings a script calls, so
+// it is an upper bound of the Lua VM's own time. Only the outermost scope on a thread counts. Observer data, off unless `enabled`.
+// The totals are per thread and a timer reads them on the thread it was made on: while the factions' chains run on the lane thread that
+// is right; once a chain runs on another thread (parallel factions) its FactionTimer and the window total must be summed per thread.
+struct LuaTotals { std::uint64_t ns{}, calls{}; };
+inline thread_local LuaTotals lua_totals{};
+inline thread_local unsigned lua_depth{};
+class LuaScope final {
+public:
+    LuaScope() noexcept : active_(enabled.load(std::memory_order_relaxed)) {
+        if (!active_) return;
+        outer_ = lua_depth++ == 0;
+        if (outer_) start_ = std::chrono::steady_clock::now();
+    }
+    LuaScope(const LuaScope&) = delete;
+    LuaScope& operator=(const LuaScope&) = delete;
+    ~LuaScope() {
+        if (!active_) return;
+        --lua_depth;
+        if (!outer_) return;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
+        lua_totals.ns += elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0;
+        ++lua_totals.calls;
+    }
+private:
+    bool active_, outer_{};
     std::chrono::steady_clock::time_point start_{};
 };
 
@@ -167,6 +219,16 @@ inline Snapshot snapshot() noexcept {
         values[i] = {row.calls.load(std::memory_order_relaxed), row.inclusive_ns.load(std::memory_order_relaxed),
             row.exclusive_ns.load(std::memory_order_relaxed)};
     }
+    return values;
+}
+inline RoleSnapshot role_snapshot() noexcept {
+    RoleSnapshot values{};
+    for (std::size_t role = 0; role < role_count; ++role)
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto& row = role_counters[role][i];
+            values[role][i] = {row.calls.load(std::memory_order_relaxed), row.inclusive_ns.load(std::memory_order_relaxed),
+                row.exclusive_ns.load(std::memory_order_relaxed)};
+        }
     return values;
 }
 // Read at a quiescent driven-frame boundary; no concurrent reset is supported.

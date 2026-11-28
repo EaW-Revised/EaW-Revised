@@ -441,6 +441,7 @@ core::Result<void> Engine::before_service(const World& world,
     timed("serial.ai.targets", [&] { update_targets(); });
     timed("serial.ai.blocks", [&] { service_blocks(); });
     timed("serial.ai.attack-positioning", [&] { service_attack_positioning(); });
+    timed("serial.ai.order-locks", [&] { service_order_locks(); });
     timed("serial.ai.taskforce-events", [&] { service_taskforce_events(); });
     if (!players_.empty()) timed("serial.ai.station-inputs", [&] { prepare_station_levels(executor); });
     if (!players_.empty()) timed("serial.ai.threat-inputs", [&] { grid_.prepare_contributions(); });
@@ -722,6 +723,20 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
         const ValueList& arguments = command.arguments;
         const std::string operation = arguments.empty() ? std::string() : text_of(arguments[0]);
         const auto tf_id = arguments.size() > 1 ? handle_id(arguments[1], handle_taskforce) : std::nullopt;
+        if (operation == "lock_orders" && arguments.size() == 2) {
+            // WTA-24 (L-57): the lock of a unit's current movement. It needs no plan: an object script calls it too. A
+            // unit that is gone, not an AI player's, immobile or locked by an earlier command of this commit is skipped.
+            if (const auto unit = handle_id(arguments[1], handle_game_object);
+                unit && order_lock_check(*unit) == OrderLockCheck::ok) {
+                const ViewUnit* actor = host_->view->find(*unit);
+                if (actor != nullptr && actor->craft) actor = host_->view->find(actor->squadron);
+                // The lock exists only once this ordered commit runs: a service report that is dropped or fails before
+                // its commit leaves no lock behind, and the lock is plain per-player state, saved with the engine.
+                if (auto* owner = actor != nullptr ? player_ai(actor->owner) : nullptr)
+                    owner->order_locks.emplace(actor->id, OrderLock{frame_});
+            }
+            continue;
+        }
         Plan* plan = mutable_plan_of_instance(command.issuer);
         if (plan == nullptr) continue;
         PlayerAi* player = player_ai(plan->player);

@@ -58,9 +58,11 @@ void read_override(const wchar_t* name, std::uint64_t& value) {
 
 WindowsWatchdog::~WindowsWatchdog() {
     stop_ = true;
+    if (stop_event_ != nullptr) SetEvent(stop_event_);
     if (thread_.joinable()) thread_.join(); // The thread destroys its own prompt window.
     stop_probe_ = true;
     if (probe_thread_.joinable()) probe_thread_.join();
+    close_handles(); // Before the channel folder goes: it is never removed while still watched.
     if (!directory_.empty()) {
         std::error_code error;
         fs::remove(directory_ / "watchdog.json", error);
@@ -68,6 +70,15 @@ WindowsWatchdog::~WindowsWatchdog() {
         fs::remove(directory_ / "watchdog.json.tmp", error);
         fs::remove(directory_, error); // Only this session's now-empty channel, never another manager's.
     }
+}
+
+void WindowsWatchdog::close_handles() {
+    if (stop_event_ != nullptr) CloseHandle(stop_event_);
+    if (session_close_event_ != nullptr) CloseHandle(session_close_event_);
+    if (request_watch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(request_watch_);
+    stop_event_ = nullptr;
+    session_close_event_ = nullptr;
+    request_watch_ = INVALID_HANDLE_VALUE;
 }
 
 void WindowsWatchdog::configure(const fs::path& directory, bool show_window) {
@@ -79,6 +90,13 @@ void WindowsWatchdog::configure(const fs::path& directory, bool show_window) {
     std::error_code error;
     fs::remove(directory_ / "force-close.json", error);
     if (directory_.empty() || thread_.joinable()) return;
+    // The thread sleeps on these, never on a short timer (#8659): a stop event, and a change notification on this
+    // session's channel folder (a request file appearing or being rewritten). Without the notification it falls back
+    // to polling the request file; the events themselves are cheap and never fail in practice.
+    stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    session_close_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    request_watch_ = FindFirstChangeNotificationW(directory_.c_str(), FALSE,
+                                                  FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
     try {
         thread_ = std::thread([this] { run(); });
     } catch (const std::system_error&) {
@@ -99,6 +117,7 @@ void WindowsWatchdog::unwatch_launcher() {
 }
 
 void WindowsWatchdog::run() {
+    bool request_changed = true; // Check once at start: a request written before the watch existed.
     while (!stop_.load()) {
         // Messages of the prompt window (its buttons) are handled here, on the thread that created it.
         MSG message{};
@@ -107,16 +126,41 @@ void WindowsWatchdog::run() {
             DispatchMessageW(&message);
         }
         const ULONGLONG now = GetTickCount64();
-        if (now - last_request_check_ >= 100) {
+        const bool have_watch = request_watch_ != INVALID_HANDLE_VALUE;
+        // With the folder watch a request is read only when the folder changed (or at each sample, as a safety net);
+        // without it, on the old fixed poll.
+        const bool poll_requests = !have_watch && now - last_request_check_ >= kRequestPollFallbackMs;
+        // A hung or prompting window is sampled every second, an answering one every two.
+        const std::uint64_t interval = sample_interval_ms(hang_.hung || prompt_shown_);
+        if (request_changed || poll_requests || now - last_poll_ >= interval) {
             last_request_check_ = now;
+            request_changed = false;
             check_session_close_request();
         }
-        if (now - last_poll_ >= 1000) {
+        if (now - last_poll_ >= interval) {
             last_poll_ = now;
             sample(now);
         }
         if (end_requested_.exchange(false)) end_launcher(kExitLauncherForceClosed, "force");
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+        // Sleep until the next sample, a folder change, a window message (the prompt's buttons) or stop.
+        HANDLE handles[2];
+        DWORD count = 0;
+        if (stop_event_ != nullptr) handles[count++] = stop_event_;
+        const DWORD watch_slot = have_watch ? count : static_cast<DWORD>(-1);
+        if (have_watch) handles[count++] = request_watch_;
+        const auto timeout = static_cast<DWORD>(watchdog_wait_ms(GetTickCount64(), last_poll_, have_watch, sample_interval_ms(hang_.hung || prompt_shown_)));
+        const DWORD woke = MsgWaitForMultipleObjects(count, handles, FALSE, timeout, QS_ALLINPUT);
+        if (have_watch && woke == WAIT_OBJECT_0 + watch_slot) {
+            // Re-arm before the next read: a change in between is not lost. A failed re-arm leaves the handle signalled
+            // for good, so drop the watch and poll on the timer again.
+            if (watch_after_rearm(FindNextChangeNotification(request_watch_) != FALSE) == WatchOutcome::fall_back_to_poll) {
+                FindCloseChangeNotification(request_watch_);
+                request_watch_ = INVALID_HANDLE_VALUE;
+            }
+            request_changed = true;
+        } else if (woke == WAIT_FAILED) {
+            Sleep(kRequestPollFallbackMs);
+        }
     }
     if (window_) DestroyWindow(window_);
     window_ = nullptr;
@@ -135,7 +179,10 @@ void WindowsWatchdog::check_session_close_request() {
     if (!json || json->kind != JsonValue::Kind::object) return;
     const auto* token = json->string_member("token");
     const auto* action = json->string_member("action");
-    if (token && *token == token_ && action && *action == "force-close") session_close_ = true;
+    if (token && *token == token_ && action && *action == "force-close") {
+        session_close_ = true;
+        if (session_close_event_ != nullptr) SetEvent(session_close_event_);
+    }
 }
 
 void WindowsWatchdog::sample(ULONGLONG now) {
@@ -147,6 +194,14 @@ void WindowsWatchdog::sample(ULONGLONG now) {
     const DWORD hung_pid = sample_probe(processes);
     // A probe that timed out is one failed sample; the prompt waits for consecutive ones (kHungPromptAfterMs).
     const HangVerdict verdict = observe_hang(hang_, hung_pid != 0, now, prompt_after_ms_, auto_end_after_prompt_ms_);
+    const StatusSignature signature{verdict.hung, verdict.prompt, verdict.auto_end,
+                                    last_end_.empty() ? '\0' : last_end_.front(), static_cast<std::uint32_t>(hung_pid)};
+    if (should_write_status(signature, written_status_, now, last_status_write_)) write_status(verdict, hung_pid, now, signature);
+    show(verdict.prompt);
+    if (verdict.auto_end) end_launcher(kExitLauncherAutoEnded, "auto");
+}
+
+void WindowsWatchdog::write_status(const HangVerdict& verdict, DWORD hung_pid, ULONGLONG now, const StatusSignature& signature) {
     const fs::path temporary = directory_ / "watchdog.json.tmp";
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     output << "{\"version\":1,\"token\":" << json_quote(token_) << ",\"hung\":" << (verdict.hung ? "true" : "false")
@@ -155,9 +210,10 @@ void WindowsWatchdog::sample(ULONGLONG now) {
            << ",\"pid\":" << hung_pid << ",\"probe_ms\":" << timing_.last_probe_ms
            << ",\"since_answer_ms\":" << since_answer_ms(timing_, now) << "}\n";
     output.close();
-    if (output) MoveFileExW(temporary.c_str(), (directory_ / "watchdog.json").c_str(), MOVEFILE_REPLACE_EXISTING);
-    show(verdict.prompt);
-    if (verdict.auto_end) end_launcher(kExitLauncherAutoEnded, "auto");
+    if (output && MoveFileExW(temporary.c_str(), (directory_ / "watchdog.json").c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        last_status_write_ = now == 0 ? 1 : now;
+        written_status_ = signature;
+    }
 }
 
 // Ends the launcher's job (the launcher and its children) and nothing else: a running game has a job of its own.

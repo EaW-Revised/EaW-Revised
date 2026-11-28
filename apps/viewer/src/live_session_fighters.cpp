@@ -824,6 +824,25 @@ void LiveSessionView::note_spawned(const tactical::TypeId type) const {
         core::load_profile::unit_spawned(named->second->id);
 }
 
+// #8799: godot.log lines for a live unit the view cannot draw (throttled by UndrawnLiveLog). A player's run writes no report,
+// so these are the only trace of a unit the simulation holds without a model slot.
+void LiveSessionView::note_slotless(const sim::EntityId entity, const tactical::TypeId type, const tactical::PlayerId owner) {
+    const auto named = presentation_types_.find(type);
+    const std::string name = named != presentation_types_.end() ? named->second->id : "type " + std::to_string(type);
+    note_undrawn(name, UndrawnRow::no_slot, entity, arrival_slots_.failed.contains({owner, type}) ? arrival_slots_.failure : std::string());
+}
+
+void LiveSessionView::note_growth_failed(const std::string& type_name, const sim::EntityId entity) {
+    note_undrawn(type_name, UndrawnRow::slot_growth_failed, entity, arrival_slots_.failure);
+}
+
+void LiveSessionView::note_undrawn(const std::string& type_name, const UndrawnRow row, const sim::EntityId entity,
+    const std::string& detail) {
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (const auto line = undrawn_log_.note("unit", row, type_name, entity, detail, now))
+        godot::UtilityFunctions::print(godot::String::utf8(line->c_str()));
+}
+
 std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, const tactical::TypeId type,
                                                 const tactical::PlayerId owner) {
     const auto drawn = [&](const std::size_t ship) -> std::optional<std::size_t> {
@@ -881,6 +900,8 @@ std::optional<std::size_t> LiveSessionView::ship_of(const sim::EntityId entity, 
     // #3957: never silent. A live unit with no slot is simulated but not drawn; note each such entity
     // once by owner and type (allocates on its first sighting only, not per call or frame) for the report.
     slotless_hits_[{owner, type}].insert(entity);
+    // #8799: and one godot.log line per type (plus a count now and then): the report is not written in a player's run.
+    if (!container) note_slotless(entity, type, owner);
     return std::nullopt;
 }
 
@@ -1018,6 +1039,7 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
             arrival_slots_.failed.emplace(owner, type);
             arrival_slots_.failure = arrival_slots_.population->failure();
             if (arrival_slots_.failure.empty()) arrival_slots_.failure = "arrival type has no drawable model: " + named->id;
+            note_growth_failed(named->id, entity);
             return std::nullopt;
         }
         launch_slots_[slot_index].bound = true;
@@ -1032,6 +1054,7 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
         arrival_slots_.failed.emplace(owner, type);
         arrival_slots_.failure = arrival_slots_.population->failure();
         if (arrival_slots_.failure.empty()) arrival_slots_.failure = "arrival type has no drawable model: " + named->id;
+        note_growth_failed(named->id, entity);
         return std::nullopt;
     }
     slot_phase.reset();

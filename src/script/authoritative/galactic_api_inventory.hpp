@@ -5,7 +5,7 @@
 #include <string_view>
 
 namespace eawr::script::authoritative::detail {
-inline constexpr std::array<std::string_view, 105> missing_galactic_globals{{
+inline constexpr std::array<std::string_view, 103> missing_galactic_globals{{
     "Add_Objective",
     "Add_Planet_Highlight",
     "Add_Radar_Blip",
@@ -18,7 +18,6 @@ inline constexpr std::array<std::string_view, 105> missing_galactic_globals{{
     "Cinematic_Zoom",
     "Create_Cinematic_Transport",
     "Create_Generic_Object",
-    "Create_Thread.Is_Thread_Active",
     "DiscreteDistribution.Create",
     "Do_End_Cinematic_Cleanup",
     "DumpCallStack",
@@ -98,7 +97,6 @@ inline constexpr std::array<std::string_view, 105> missing_galactic_globals{{
     "Target.Force_Test_Space_Conflict",
     "Target.Get_Affiliated_Indigenous_Type",
     "Target.Get_Next_Starbase_Type",
-    "Thread.Kill",
     "ThreadValue.Get",
     "Transition_Cinematic_Camera_Key",
     "Transition_Cinematic_Target_Key",
@@ -112,4 +110,6 @@ inline constexpr std::array<std::string_view, 105> missing_galactic_globals{{
     "_OuputDebug",
     "_ScriptMessage",
 }};
+// A declared size above the number of names leaves empty trailing names, which no binding can register.
+static_assert(!missing_galactic_globals.back().empty(), "missing_galactic_globals has an empty name");
 } // namespace eawr::script::authoritative::detail

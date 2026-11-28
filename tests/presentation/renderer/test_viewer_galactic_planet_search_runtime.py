@@ -665,9 +665,138 @@ func _process(delta):
     return false
 '''
 
+OWNED_DRIVER = '''extends SceneTree
+var elapsed = 0.0
+var stage = 0
+var directory = %s
+var facts = {}
+func _initialize(): call_deferred("start")
+func start():
+    root.content_scale_factor = 1.0
+    root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
+    root.content_scale_size = Vector2i(1920, 1080)
+    root.content_scale_mode = Window.CONTENT_SCALE_MODE_VIEWPORT
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func tap(code, unicode_value = 0, control = false):
+    for down in [true, false]:
+        var event = InputEventKey.new()
+        event.keycode = code
+        event.ctrl_pressed = control
+        event.unicode = unicode_value if down else 0
+        event.pressed = down
+        Input.parse_input_event(event)
+func click(point):
+    var motion = InputEventMouseMotion.new()
+    motion.position = point
+    motion.global_position = point
+    root.push_input(motion, true)
+    for down in [true, false]:
+        var event = InputEventMouseButton.new()
+        event.button_index = MOUSE_BUTTON_LEFT
+        event.position = point
+        event.global_position = point
+        event.pressed = down
+        root.push_input(event, true)
+func shot(label): root.get_texture().get_image().save_png(directory + "/" + label + ".png")
+func names(list):
+    var result = []
+    for row in range(list.item_count): result.append(list.get_item_text(row))
+    return result
+func _process(delta):
+    elapsed += delta
+    var list = root.find_child("IDC_PLANET_SEARCH_RESULTS", true, false)
+    var box = root.find_child("IDC_PLANET_SEARCH_OWNED", true, false)
+    if stage == 0 and elapsed > 14.0:
+        tap(KEY_F, 0, true)
+        stage = 1
+    elif stage == 1 and elapsed > 16.0:
+        assert(box != null and box.is_visible_in_tree(), "the owned-only toggle must be in the dialog")
+        facts["off_names"] = names(list)
+        facts["default_pressed"] = box.button_pressed
+        facts["box_rect"] = [box.get_global_rect().position.x, box.get_global_rect().position.y]
+        facts["frame_rect"] = [list.get_parent().get_global_rect().position.x, list.get_parent().get_global_rect().end.y]
+        shot("owned-off")
+        click(box.get_global_rect().get_center())
+        stage = 2
+    elif stage == 2 and elapsed > 18.0:
+        facts["on_pressed"] = box.button_pressed
+        facts["on_names"] = names(list)
+        shot("owned-on")
+        click(box.get_global_rect().get_center())
+        stage = 3
+    elif stage == 3 and elapsed > 20.0:
+        facts["back_pressed"] = box.button_pressed
+        facts["back_names"] = names(list)
+        click(box.get_global_rect().get_center()) # focus now sits on the check box
+        stage = 4
+    elif stage == 4 and elapsed > 21.0:
+        tap(KEY_ESCAPE)
+        stage = 5
+    elif stage == 5 and elapsed > 22.5:
+        facts["escape_closed"] = not list.is_visible_in_tree()
+        var file = FileAccess.open(directory + "/owned.json", FileAccess.WRITE)
+        file.store_string(JSON.stringify(facts))
+        file.close()
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+        stage = 6
+    return false
+'''
+
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires the GPU viewer and installed data")
 class GalacticPlanetSearchRuntime(unittest.TestCase):
+    def _owned_only_run(self, reveal):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-finder-owned-"))
+        layer = directory / "layer"
+        xml = layer / "Data/XML"
+        xml.mkdir(parents=True)
+        shutil.copyfile(support.ROOT / "tools/revised_planet_search/RevisedPlanetSearch.xml", xml / "RevisedPlanetSearch.xml")
+        (xml / "CampaignFiles.xml").write_text("<Campaign_Files><File>FinderFixture.xml</File></Campaign_Files>", encoding="utf-8")
+        (xml / "FinderFixture.xml").write_text(f'''<Campaigns><Campaign Name="FinderFixture">
+<Locations>Bespin, Tatooine, Naboo</Locations><Starting_Active_Player>Empire</Starting_Active_Player>
+<Planet_Auto_Reveal>{reveal}</Planet_Auto_Reveal>
+<Home_Location>Empire, Bespin</Home_Location>
+<Starting_Forces>Empire, Bespin, Empire_Star_Base_1</Starting_Forces>
+<Starting_Forces>Empire, Tatooine, Empire_Star_Base_1</Starting_Forces>
+<Home_Location>Rebel, Naboo</Home_Location>
+<Starting_Forces>Rebel, Naboo, Rebel_Star_Base_1</Starting_Forces>
+</Campaign></Campaigns>''', encoding="utf-8")
+        settings = directory / "settings.txt"
+        settings.write_text("eawr-settings 1\nrevised_layer_enabled=1\nrevised_layer_path=" + layer.as_posix() + "\n", encoding="utf-8")
+        script = directory / "owned.gd"
+        script.write_text(OWNED_DRIVER % json.dumps(directory.as_posix()), encoding="utf-8")
+        result = subprocess.run([
+            os.environ["EAWR_GODOT_EXECUTABLE"], "--render-thread", "separate", "--resolution", "1920x1080",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(script), "--",
+            "--eawr-galactic", "FinderFixture", "--eawr-game-root", support.GAME_ROOT,
+            "--eawr-mod-root", str(layer), "--eawr-settings-file", str(settings),
+            "--eawr-report", str(directory / "report.json"),
+            "--eawr-galactic-paused", "no", "--eawr-galactic-dismiss-story", "yes",
+            "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on"],
+            cwd=support.ROOT, capture_output=True, text=True, timeout=180, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        facts = json.loads((directory / "owned.json").read_text(encoding="utf-8"))
+        print("Finder owned-only evidence", directory)
+        return facts
+
+    def test_owned_only_toggle_with_fog_on_and_off(self):
+        # PS-10: Empire owns Bespin and Tatooine; Naboo is owned by the Rebels (an enemy); with fog on it is a hidden row. The toggle must never reveal it.
+        for reveal in ("False", "True"):
+            facts = self._owned_only_run(reveal)
+            self.assertFalse(facts["default_pressed"], "the toggle defaults off")
+            self.assertEqual(sorted(facts["off_names"]), ["Bespin", "Naboo", "Tatooine"], facts)
+            self.assertTrue(facts["on_pressed"], facts)
+            self.assertEqual(sorted(facts["on_names"]), ["Bespin", "Tatooine"], facts)
+            self.assertFalse(facts["back_pressed"], facts)
+            self.assertTrue(facts["escape_closed"], "Escape with focus on the check box closes the finder")
+            self.assertEqual(facts["back_names"], facts["off_names"], "off lists everything again, as before")
+            self.assertLess(facts["box_rect"][0], facts["frame_rect"][0] + 40, "the toggle sits at the left")
+            self.assertGreater(facts["box_rect"][1], facts["frame_rect"][1] - 60, "the toggle sits at the bottom")
+
     def test_focus_hidden_rows_and_spin_parity(self):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-finder-focus-hidden-spin-"))
         layer = directory / "layer"

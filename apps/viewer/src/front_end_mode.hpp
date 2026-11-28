@@ -49,6 +49,9 @@ public:
         // `--eawr-front-end-test-campaign start`: with `test`, walk the single-player menu to the campaign
         // staging screen, pick the first campaign and start it.
         std::string campaign_test;
+        // `--eawr-front-end-test-credits`: with `test`, open the credits from the main and the single-player menu,
+        // skip each roll and check the shell returns to the menu that opened it (FES-08).
+        bool credits_test{};
         // With `test`: open the LAN setup, dwell this many frames and report frame time and CPU (#7870 A/B).
         std::uint32_t lan_soak_frames{};
         std::filesystem::path save_directory;

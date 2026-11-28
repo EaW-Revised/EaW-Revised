@@ -29,6 +29,14 @@ target_compile_features(perf_movers_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(perf_movers_tests)
 add_test(NAME perf_movers_contracts COMMAND perf_movers_tests)
 
+# Shared decoded UI atlas page (#8579, src/presentation/godot/ui/shared_page_cache.hpp, header only, engine free).
+add_executable(shared_page_cache_tests shared_page_cache_tests.cpp)
+target_link_libraries(shared_page_cache_tests PRIVATE eawr::assets)
+target_include_directories(shared_page_cache_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/presentation/godot")
+target_compile_features(shared_page_cache_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(shared_page_cache_tests)
+add_test(NAME shared_page_cache_contracts COMMAND shared_page_cache_tests)
+
 eawr_add_python_contract(python_presentation_gpu_expectations tests.presentation.test_gpu_expectations)
 add_subdirectory(shader_runtime)
 

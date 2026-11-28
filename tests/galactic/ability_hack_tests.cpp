@@ -77,6 +77,23 @@ void paid(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& ha
         expect(take(fresh.session.step(pool)).state_hash.get() == hashes.back(), "saved hack continuation equals the uninterrupted state");
     }
 }
+// WGP-204: a carried-out hack voices the owner faction's Hack_Success cue, to a local human owner only.
+void voiced(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const gc::PlayerId local : {2U, 1U}) {
+        auto config = hack_setup(); config.control->planets[0].ground_layout = {{ground_structure, 7}};
+        if (config.observer) { config.observer->human_observers = {local}; config.observer->solo_reference_human = local; }
+        else ability_fixture::add_observer(config, local, {1000});
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto prepared = prepare(game, config, pool, hashes);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto heard = std::count_if(notices.begin(), notices.end(), [](const auto& n) {
+            return n.kind == gc::GalacticFeedbackNotice::Kind::hack_success; });
+        expect(game.galaxy().ability_state()->results.at(0).outcome == gc::AbilityOutcome::purchased, "the hack was carried out");
+        expect(heard == (local == 2 ? 1 : 0), "a carried-out hack voices its cue to the local owner only");
+    }
+}
 void battle_loss_layout_projection() {
     auto config = hack_setup(); config.control->planets[0].ground_layout = {{ground_structure, 7}};
     config.observer->human_observers = {1}; config.observer->solo_reference_human = 1;
@@ -173,10 +190,10 @@ int case_galactic_ability_hack_tests() {
     battle_loss_layout_projection();
     try {
         std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1);
-        paid(one, baseline); refusals(one, baseline); ai_route(one, baseline); spy_transfer(one, baseline);
+        paid(one, baseline); voiced(one, baseline); refusals(one, baseline); ai_route(one, baseline); spy_transfer(one, baseline);
         for (std::size_t count : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;
-            paid(workers, hashes); refusals(workers, hashes); ai_route(workers, hashes); spy_transfer(workers, hashes);
+            paid(workers, hashes); voiced(workers, hashes); refusals(workers, hashes); ai_route(workers, hashes); spy_transfer(workers, hashes);
             expect(hashes == baseline, "hack command, lock, ruins and restore hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

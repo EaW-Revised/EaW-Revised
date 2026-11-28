@@ -379,6 +379,9 @@ void GalacticSession::Impl::execute_theft(const GameCommand& command, const Cens
     result.kind = AbilityKind::technology_theft; result.technology = success ? prepared.theft.technology : 0;
     put(ability_host->results, std::move(result), [](const auto& p) { return p.actor; });
     touch_abilities();
+    // WGP-204: the roll's result voices the owner faction cue; an automatic capture of a minor hero rolls nothing.
+    if (!captured) voice_ability_result(success ? GalacticFeedbackNotice::Kind::slice_success : GalacticFeedbackNotice::Kind::slice_failure,
+        actor.owner, prepared.planet, events.size());
     event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event);
 }
 } // namespace eawr::sim::galactic

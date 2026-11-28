@@ -56,6 +56,7 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
     input.catalog = &catalog.value().catalog;
     input.filesystem = &filesystem.value();
     input.model = access.model;
+    input.script_named_types = false; // these contracts pin the ordinary closure; SSU-09 has its own installed test
     if (fire_bones_only) {
         foc_asymmetric_release_geometry(input);
         return;
@@ -1039,7 +1040,12 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
     std::ifstream pinned(pin_path, std::ios::binary);
     const std::vector<std::uint8_t> pinned_bytes((std::istreambuf_iterator<char>(pinned)), std::istreambuf_iterator<char>());
     const auto replay_pin = eawr::sim::tactical::parse_replay(pinned_bytes);
-    expect(replay_pin && replay_pin.value().setup.content_identity == identity,
+    // The pin is the default load: it binds the script-named types too (SSU-09); this test otherwise pins the closure.
+    auto with_scripts_input = input;
+    with_scripts_input.script_named_types = true;
+    const auto with_scripts = eawr::units::load_unit_tables(with_scripts_input);
+    expect(static_cast<bool>(with_scripts), "FoC unit tables load with script-named types");
+    expect(replay_pin && with_scripts && replay_pin.value().setup.content_identity == eawr::units::content_identity(with_scripts.value()),
            "FoC content identity matches the generated M2 replay pin");
     // WPR-50/52: every faction/level chain loads its menu's types through the same closure.
     for (const auto* faction : {"Rebel", "Empire"}) for (unsigned level = 1; level <= 5; ++level) {

@@ -47,6 +47,9 @@ public:
 
     [[nodiscard]] bool enabled() const noexcept { return enabled_; }
     void set_enabled(const bool on);
+    // #8058 P4: the diagnostics hub asks for the frame side while its overlay or recorder is on. The command-line
+    // switches stay in force on their own; the frame side runs when either wants it.
+    void set_hub_wanted(const bool on);
 
     // What the frame showed, for the telemetry feed fight-intensity columns (counts only; main thread).
     struct FightCounts final {
@@ -89,14 +92,18 @@ private:
     static void render_thread_sample(std::int64_t tag);
     void on_matched(const core::perf_diag::FrameSample& sample);
     void push_feed_frame(const core::perf_diag::FrameSample& sample);
+    void push_hub_frame(const core::perf_diag::FrameSample& sample);
     void push_feed_phases(const core::tick_profile::Recording& ui_recording);
     void drain_rings();
     void read_pipeline_monitors(std::uint64_t frame);
 
     using Clock = std::chrono::steady_clock;
     bool enabled_{};
+    bool cli_wanted_{};
+    bool hub_wanted_{};
     bool calibrate_{};
     bool started_{};
+    bool begun_{};                     // begin_frame ran for the open frame (the frame side may start mid frame)
     std::string csv_path_;
     godot::RID viewport_;
     std::uint64_t frame_{};            // engine frame number of the open frame

@@ -23,7 +23,9 @@ constexpr std::array<Row, 25> rows{{
     {S::main_menu, "IDC_MAIN_MENU_MULTIPLAYER", {GadgetKind::open, S::multiplayer, {}}},
     {S::main_menu, "IDC_OPTIONS", {GadgetKind::open, S::options, {}}},
     {S::main_menu, "IDC_MAIN_MENU_EXIT2", {GadgetKind::quit, S::main_menu, {}}},
-    {S::main_menu, "IDC_MAIN_MENU_TUTORIAL", {GadgetKind::disabled, S::main_menu, "The tutorial is not built yet."}},
+    // FES-15: the tutorial gadget opens the picker of the data's tutorial campaign sets (the shell turns it off,
+    // with the reason, while the data lists none).
+    {S::main_menu, "IDC_MAIN_MENU_TUTORIAL", {GadgetKind::open, S::tutorial_picker, {}}},
     {S::main_menu, "IDC_LOAD_GAME_MAIN",
         {GadgetKind::open, S::load_game, {}}},
     {S::main_menu, "IDC_MAIN_MENU_RESUME_GAME",
@@ -51,9 +53,9 @@ constexpr std::array<Row, 25> rows{{
     {S::multiplayer, "IDC_MAIN_OPTIONS_NETWORK",
         {GadgetKind::open, S::network_options, {}}},
     // FES-08, the credits emblem and the petroglyph logo button exist on all three dialogs.
-    {S::main_menu, "IDC_MENU_CREDITS", {GadgetKind::disabled, S::main_menu, "The credits movie is not played yet."}},
-    {S::single_player, "IDC_MENU_CREDITS", {GadgetKind::disabled, S::single_player, "The credits movie is not played yet."}},
-    {S::multiplayer, "IDC_MENU_CREDITS", {GadgetKind::disabled, S::multiplayer, "The credits movie is not played yet."}},
+    {S::main_menu, "IDC_MENU_CREDITS", {GadgetKind::open, S::credits, {}}},
+    {S::single_player, "IDC_MENU_CREDITS", {GadgetKind::open, S::credits, {}}},
+    {S::multiplayer, "IDC_MENU_CREDITS", {GadgetKind::open, S::credits, {}}},
     {S::main_menu, "IDC_MENU_PETRO_LOGO", {GadgetKind::hidden, S::main_menu, {}}},
     {S::single_player, "IDC_MENU_PETRO_LOGO", {GadgetKind::hidden, S::single_player, {}}},
     {S::multiplayer, "IDC_MENU_PETRO_LOGO", {GadgetKind::hidden, S::multiplayer, {}}},
@@ -73,6 +75,8 @@ std::string_view to_string(const FrontEndScreen screen) noexcept {
     case S::options: return "options";
     case S::load_game: return "load_game";
     case S::campaign_setup: return "campaign_setup";
+    case S::credits: return "credits";
+    case S::tutorial_picker: return "tutorial_picker";
     }
     return "main_menu";
 }

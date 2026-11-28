@@ -105,7 +105,7 @@ std::optional<GalacticAiBattleFacts> decode_battle(Reader& in) {
         for (std::uint64_t i = 0; i < rows && !in.bad; ++i) {
             ForceResult row; row.id = in.word();
             const auto disposition = in.word();
-            if (disposition > static_cast<std::uint64_t>(ForceDisposition::destroy_after_tactical)) in.bad = true;
+            if (disposition > static_cast<std::uint64_t>(ForceDisposition::despawned)) in.bad = true;
             row.disposition = static_cast<ForceDisposition>(disposition);
             result.forces.push_back(row);
         }
@@ -330,6 +330,7 @@ constexpr std::string_view globals_tag = "eawr-gcai-story-globals";
 constexpr std::uint64_t globals_version = 1;
 constexpr std::string_view stage_losses_tag = "eawr-gcai-stage-losses";
 constexpr std::uint64_t stage_losses_version = 1; // v1 (#6337): actors lost by the async stage that the world has not applied yet
+constexpr std::uint64_t stage_losses_version_window = 2; // v2 (async step 3 exit): v1 plus the records of a finished window not adopted yet
 constexpr std::uint64_t max_stage_losses = std::uint64_t{1} << 20;
 void put_scalar(std::vector<std::uint8_t>& bytes, const GalacticStoryGlobals::Scalar& scalar) {
     const auto text = [&](std::string_view value) { put(bytes, value.size()); bytes.insert(bytes.end(), value.begin(), value.end()); };
@@ -502,6 +503,7 @@ std::optional<GalacticAiBillingPublication> decode_publication(Reader& in) {
 
 std::optional<core::Result<ga::BillDecision>> GalacticAiBillingView::bill(const Notice& notice,
     std::span<const gc::ProductionPlayer> players) {
+    script::foc::galactic_ai_sim_trip();
     const auto row = rows_.find(notice.build);
     if (!base_ || row == rows_.end() || row->second.player != notice.player) return std::nullopt;
     const ga::BillLedgers lookup = [this](gc::PlayerId player) -> const gc::funding::Ledger* {
@@ -518,6 +520,7 @@ std::optional<core::Result<ga::BillDecision>> GalacticAiBillingView::bill(const 
     return decided;
 }
 core::Result<void> GalacticAiBillingView::credit(const Credit& notice) {
+    script::foc::galactic_ai_sim_trip();
     LogEntry entry{next_sequence_, notice};
     std::optional<core::Diagnostic> fault;
     if (auto applied = replay(entry, ledgers_, rows_, &fault); !applied) return applied;
@@ -560,9 +563,11 @@ core::Result<void> GalacticAiBillingView::replay(const LogEntry& entry, Ledgers&
     return core::Result<void>::success();
 }
 void GalacticAiBillingView::capture(GalacticAiBillingPublication publication) {
+    script::foc::galactic_ai_sim_trip();
     pending_.push_back(std::move(publication)); ++generation_;
 }
 core::Result<void> GalacticAiBillingView::publish_due(std::uint64_t ai_tick, GalacticAiDueOutput* output) {
+    script::foc::galactic_ai_sim_trip();
     std::size_t due{};
     while (due < pending_.size() && pending_[due].visible_at <= ai_tick) ++due;
     if (!due) return core::Result<void>::success();
@@ -594,6 +599,7 @@ core::Result<void> GalacticAiBillingView::rebuild() {
     return core::Result<void>::success();
 }
 core::Result<std::pair<GalacticAiBillingView::Ledgers, GalacticAiBillingView::Rows>> GalacticAiBillingView::latest_replayed() const {
+    script::foc::galactic_ai_sim_trip();
     using Result = core::Result<std::pair<Ledgers, Rows>>;
     const auto* latest = !pending_.empty() ? &pending_.back() : base_ ? &*base_ : nullptr;
     if (!latest) return view_fail<std::pair<Ledgers, Rows>>("no publication");
@@ -780,9 +786,12 @@ core::Result<std::size_t> GalacticStoryGlobals::restore_prefix(std::span<const s
 }
 
 void GalacticAiStageLosses::record(sim::EntityId actor, Source source) {
+    if (in_batch_) { window_.emplace_back(actor, source); return; }
+    put_record(actor, source);
+}
+void GalacticAiStageLosses::put_record(sim::EntityId actor, Source source) {
     const auto at = losses_.find(actor);
     if (at != losses_.end() && at->second == source) return;
-    journal_.emplace_back(actor, at != losses_.end() ? std::optional<Source>(at->second) : std::nullopt);
     losses_[actor] = source; ++generation_;
     while (losses_.size() > capacity_) {
         auto oldest = losses_.begin();
@@ -790,19 +799,16 @@ void GalacticAiStageLosses::record(sim::EntityId actor, Source source) {
             const auto key = std::tuple{at->second.snapshot_tick, at->second.virtual_tick, at->first};
             if (key < std::tuple{oldest->second.snapshot_tick, oldest->second.virtual_tick, oldest->first}) oldest = at;
         }
-        journal_.emplace_back(oldest->first, std::optional<Source>(oldest->second)); // an abandoned attempt gives the entry back
         losses_.erase(oldest);
     }
 }
-void GalacticAiStageLosses::abandon_batch() {
-    if (journal_.empty()) return;
-    for (auto at = journal_.rbegin(); at != journal_.rend(); ++at) {
-        if (at->second) losses_[at->first] = *at->second; else losses_.erase(at->first);
-    }
-    journal_.clear(); ++generation_;
+void GalacticAiStageLosses::adopt_batch() {
+    if (window_.empty()) return;
+    for (const auto& [actor, source] : window_) put_record(actor, source);
+    window_.clear(); ++generation_;
 }
 std::vector<GalacticAiStageLosses::Change> GalacticAiStageLosses::rewrite(std::map<sim::EntityId, Source>& losses,
-    std::span<const Change> changes, const Pending& pending) {
+    std::span<const Change> changes, const Pending& pending, const Held& held) {
     std::vector<Change> out;
     out.reserve(changes.size());
     for (const auto& change : changes) {
@@ -816,6 +822,7 @@ std::vector<GalacticAiStageLosses::Change> GalacticAiStageLosses::rewrite(std::m
             && !change.source && !change.dead && !change.deleting && !change.death_clone;
         if (change.kind != Change::Kind::changed || usage_only) { out.push_back(change); continue; }
         if (pending(at->second)) continue; // the loss lands later; its `lost` follows
+        if (held && held(change.actor)) { losses.erase(at); out.push_back(change); continue; } // the AI holds the actor again: no second birth (#8765)
         auto born = change; born.kind = Change::Kind::created; // refused loss: the world kept the actor
         born.prevent_ai_usage.reset(); born.prefer_ground.reset();
         out.push_back(born);
@@ -828,24 +835,31 @@ std::vector<GalacticAiStageLosses::Change> GalacticAiStageLosses::rewrite(std::m
     }
     return out;
 }
-std::vector<GalacticAiStageLosses::Change> GalacticAiStageLosses::reconcile(std::span<const Change> changes, const Pending& pending) {
+std::vector<GalacticAiStageLosses::Change> GalacticAiStageLosses::reconcile(std::span<const Change> changes, const Pending& pending, const Held& held) {
     if (losses_.empty()) return {changes.begin(), changes.end()};
     const auto before = losses_.size();
-    auto out = rewrite(losses_, changes, pending);
+    auto out = rewrite(losses_, changes, pending, held);
     if (losses_.size() != before) ++generation_;
     return out;
 }
-std::vector<GalacticAiStageLosses::Change> GalacticAiStageLosses::reconciled(std::span<const Change> changes, const Pending& pending) const {
+std::vector<GalacticAiStageLosses::Change> GalacticAiStageLosses::reconciled(std::span<const Change> changes, const Pending& pending, const Held& held) const {
     if (losses_.empty()) return {changes.begin(), changes.end()};
     auto copy = losses_;
-    return rewrite(copy, changes, pending);
+    return rewrite(copy, changes, pending, held);
 }
-void GalacticAiStageLosses::encode(std::vector<std::uint8_t>& bytes) const {
-    if (losses_.empty()) return;
+void GalacticAiStageLosses::encode(std::vector<std::uint8_t>& bytes) const { encode_with(bytes, true); }
+void GalacticAiStageLosses::encode_adopted(std::vector<std::uint8_t>& bytes) const { encode_with(bytes, false); }
+void GalacticAiStageLosses::encode_with(std::vector<std::uint8_t>& bytes, const bool with_window) const {
+    const bool window = with_window && !window_.empty();
+    if (losses_.empty() && !window) return;
     put(bytes, stage_losses_tag.size()); bytes.insert(bytes.end(), stage_losses_tag.begin(), stage_losses_tag.end());
-    put(bytes, stage_losses_version);
+    // v1 without a waiting batch (the bytes older saves and every production save hold); v2 adds the finished window's own records.
+    put(bytes, window ? stage_losses_version_window : stage_losses_version);
     put(bytes, losses_.size());
     for (const auto& [actor, source] : losses_) { put(bytes, actor); put(bytes, source.snapshot_tick); put(bytes, source.virtual_tick); }
+    if (!window) return;
+    put(bytes, window_.size());
+    for (const auto& [actor, source] : window_) { put(bytes, actor); put(bytes, source.snapshot_tick); put(bytes, source.virtual_tick); }
 }
 core::Result<std::size_t> GalacticAiStageLosses::restore_prefix(std::span<const std::uint8_t> bytes) {
     const auto fail_losses = [](std::string message) {
@@ -859,21 +873,33 @@ core::Result<std::size_t> GalacticAiStageLosses::restore_prefix(std::span<const 
         ours = probe.word() == stage_losses_tag.size() && !probe.bad && bytes.size() - probe.at >= stage_losses_tag.size()
             && std::equal(stage_losses_tag.begin(), stage_losses_tag.end(), bytes.begin() + static_cast<std::ptrdiff_t>(probe.at));
     }
-    if (!ours) { losses_.clear(); ++generation_; return core::Result<std::size_t>::success(0); }
+    if (!ours) { losses_.clear(); window_.clear(); in_batch_ = false; ++generation_; return core::Result<std::size_t>::success(0); }
     Reader in{bytes};
     in.word(); in.at += stage_losses_tag.size();
-    if (in.word() != stage_losses_version) return fail_losses("unsupported version");
+    const auto version = in.word();
+    if (version != stage_losses_version && version != stage_losses_version_window) return fail_losses("unsupported version");
     std::map<sim::EntityId, Source> staged;
     const auto count = in.count(24);
-    if (count == 0 || count > max_stage_losses) in.bad = true;
+    if ((count == 0 && version == stage_losses_version) || count > max_stage_losses) in.bad = true;
     for (std::uint64_t i = 0; i < count && !in.bad; ++i) {
         const auto actor = in.word();
         Source source; source.snapshot_tick = in.word(); source.virtual_tick = in.narrow<std::uint32_t>(in.word());
         if (!actor || source.virtual_tick == 0 || (!staged.empty() && actor <= staged.rbegin()->first)) in.bad = true;
         staged.emplace_hint(staged.end(), actor, source);
     }
+    std::vector<std::pair<sim::EntityId, Source>> waiting;
+    if (version == stage_losses_version_window && !in.bad) {
+        const auto waiting_count = in.count(24);
+        if (waiting_count == 0 || waiting_count > max_stage_losses) in.bad = true;
+        for (std::uint64_t i = 0; i < waiting_count && !in.bad; ++i) {
+            const auto actor = in.word();
+            Source source; source.snapshot_tick = in.word(); source.virtual_tick = in.narrow<std::uint32_t>(in.word());
+            if (!actor || source.virtual_tick == 0) in.bad = true;
+            waiting.emplace_back(actor, source);
+        }
+    }
     if (in.bad) return fail_losses("framing is invalid");
-    losses_ = std::move(staged); ++generation_;
+    losses_ = std::move(staged); window_ = std::move(waiting); in_batch_ = false; ++generation_;
     return core::Result<std::size_t>::success(in.at);
 }
 namespace {

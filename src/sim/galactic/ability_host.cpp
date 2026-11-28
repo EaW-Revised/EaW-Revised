@@ -365,6 +365,12 @@ PreparedAbility prepared_ability(const AbilityPreparation& menu, std::uint32_t i
     }
     return result;
 }
+void GalacticSession::Impl::voice_ability_result(const GalacticFeedbackNotice::Kind kind, const PlayerId owner, const PlanetId planet,
+    const std::size_t preceding_events) {
+    // WGP-204: the original starts the faction cue with no owner test on some results; here only a local human owner hears it.
+    if (!feedback_notice_handler || !observer || !std::binary_search(observer->human_observers.begin(), observer->human_observers.end(), owner)) return;
+    feedback_notice_handler({kind, owner, planet, preceding_events});
+}
 void GalacticSession::Impl::refresh_ability_actor(const CensusObject& row) {
     if (!ability_host || !economy_corruption || !setup.ability_host) return;
     const auto* profile = find(setup.ability_host->profiles, row.current_type,
@@ -677,6 +683,7 @@ void GalacticSession::Impl::execute_ability(const GameCommand& command, std::uin
     }
     put(ability_host->results, AbilityResult{ability_host->next_request++, prepared.preparation,
         actor, prepared.planet, actor_value.owner, prepared.item, AbilityOutcome::purchased}, [](const auto& p) { return p.actor; });
+    voice_ability_result(GalacticFeedbackNotice::Kind::slice_success, actor_value.owner, prepared.planet, events.size()); // WGP-204
     event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event); changed();
 }
 core::Result<void> GalacticSession::set_ability_lifecycle(EntityId actor, bool enabled, bool cancelled, AbilityKind kind) {

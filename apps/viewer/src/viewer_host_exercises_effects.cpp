@@ -1,4 +1,5 @@
 #include "viewer_host_internal.hpp"
+#include "ui/theme_builder.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -20,86 +21,6 @@ constexpr std::int32_t atlas_overlay_max_scale = 8;
 // because an icon may legitimately contain near-background colour.
 constexpr std::int64_t atlas_overlay_min_opaque_evidence = 16;
 constexpr float atlas_background_tolerance = 0.04F;
-
-// Decodes the bound page into a top-left oriented RGBA8 image. MTD rectangles
-// are top-left, so a bottom-left TGA page is flipped exactly once here. That
-// presentation step is not a per-entry flip; the format stores none.
-[[nodiscard]] Ref<Image> atlas_page_image(const assets::Texture& page, std::string& failure) {
-    if (page.mips.empty()) {
-        failure = "atlas page decoded without a base mip level";
-        return {};
-    }
-    const assets::MipLevel& mip = page.mips.front();
-    Image::Format format = Image::FORMAT_MAX;
-    std::uint32_t bytes_per_pixel{};
-    switch (page.format) {
-    case assets::PixelFormat::rgba8:
-    case assets::PixelFormat::bgra8: format = Image::FORMAT_RGBA8; bytes_per_pixel = 4; break;
-    case assets::PixelFormat::bgr8: format = Image::FORMAT_RGB8; bytes_per_pixel = 3; break;
-    case assets::PixelFormat::l8: format = Image::FORMAT_L8; bytes_per_pixel = 1; break;
-    case assets::PixelFormat::a8: format = Image::FORMAT_LA8; bytes_per_pixel = 1; break;
-    case assets::PixelFormat::bc1: format = Image::FORMAT_DXT1; break;
-    case assets::PixelFormat::bc2: format = Image::FORMAT_DXT3; break;
-    case assets::PixelFormat::bc3: format = Image::FORMAT_DXT5; break;
-    case assets::PixelFormat::bc4: format = Image::FORMAT_RGTC_R; break;
-    case assets::PixelFormat::bc5: format = Image::FORMAT_RGTC_RG; break;
-    case assets::PixelFormat::bc7: format = Image::FORMAT_BPTC_RGBA; break;
-    }
-    if (format == Image::FORMAT_MAX) {
-        failure = "atlas page pixel format is unsupported by the overlay";
-        return {};
-    }
-    if (bytes_per_pixel != 0
-        && mip.row_pitch != static_cast<std::uint32_t>(page.width) * bytes_per_pixel) {
-        failure = "atlas page base mip is not tightly packed";
-        return {};
-    }
-    if (format == Image::FORMAT_LA8) {
-        // The decoder reports one stored alpha byte per pixel; expand it to the
-        // luminance/alpha pair Godot adopts without reinterpreting the payload.
-        std::vector<std::byte> expanded(mip.bytes.size() * 2U, std::byte{0});
-        for (std::size_t index = 0; index < mip.bytes.size(); ++index) {
-            expanded[index * 2U + 1U] = mip.bytes[index];
-        }
-        PackedByteArray bytes;
-        bytes.resize(static_cast<int64_t>(expanded.size()));
-        std::memcpy(bytes.ptrw(), expanded.data(), expanded.size());
-        Ref<Image> alpha_image = Image::create_from_data(static_cast<int32_t>(page.width),
-            static_cast<int32_t>(page.height), false, Image::FORMAT_LA8, bytes);
-        if (alpha_image.is_null() || alpha_image->is_empty()) {
-            failure = "atlas page alpha-only payload could not be adopted";
-            return {};
-        }
-        alpha_image->convert(Image::FORMAT_RGBA8);
-        if (page.source_origin == assets::ImageOrigin::bottom_left) alpha_image->flip_y();
-        return alpha_image;
-    }
-    PackedByteArray bytes;
-    bytes.resize(static_cast<int64_t>(mip.bytes.size()));
-    if (!mip.bytes.empty()) std::memcpy(bytes.ptrw(), mip.bytes.data(), mip.bytes.size());
-    Ref<Image> image = Image::create_from_data(static_cast<int32_t>(page.width),
-        static_cast<int32_t>(page.height), false, format, bytes);
-    if (image.is_null() || image->is_empty()) {
-        failure = "atlas page could not be adopted as a Godot image";
-        return {};
-    }
-    if (image->is_compressed() && image->decompress() != OK) {
-        failure = "atlas page block-compressed payload could not be decompressed";
-        return {};
-    }
-    image->convert(Image::FORMAT_RGBA8);
-    if (page.format == assets::PixelFormat::bgra8) {
-        // The adopted bytes were BGRA; restore the documented channel order.
-        for (int32_t y = 0; y < image->get_height(); ++y) {
-            for (int32_t x = 0; x < image->get_width(); ++x) {
-                const Color pixel = image->get_pixel(x, y);
-                image->set_pixel(x, y, Color(pixel.b, pixel.g, pixel.r, pixel.a));
-            }
-        }
-    }
-    if (page.source_origin == assets::ImageOrigin::bottom_left) image->flip_y();
-    return image;
-}
 
 // ---------------------------------------------------------------------------
 // P1-09 tactical camera support.
@@ -279,12 +200,14 @@ bool ViewerHost::start_atlas_overlay() {
         status_message_ = core::format_diagnostic(mtd_bytes.error());
         return false;
     }
-    auto bound = assets::load_mega_texture_atlas(*filesystem, options_->atlas_path);
+    // The page image is the one the UI screens share (#8579, a top-left RGBA8 engine image); the page file's own bytes
+    // are still read and hashed below. `atlas.page` keeps the page's metadata, not its pixels.
+    auto bound = UiTextures::load_atlas(*filesystem, options_->atlas_path);
     if (!bound) {
         status_message_ = core::format_diagnostic(bound.error());
         return false;
     }
-    const assets::MegaTextureAtlas& atlas = bound.value();
+    const assets::MegaTextureAtlas& atlas = bound.value().atlas;
     const assets::MegaTextureEntry* const entry = atlas.directory.find(options_->icon_name);
     if (!entry) {
         status_message_ = "requested icon is not present in the mega texture directory";
@@ -314,8 +237,11 @@ bool ViewerHost::start_atlas_overlay() {
     overlay->page_height = atlas.page.height;
     overlay->page_format = assets::to_string(atlas.page.format);
     overlay->page_origin = origin_name(atlas.page.source_origin);
-    overlay->page_image = atlas_page_image(atlas.page, status_message_);
-    if (overlay->page_image.is_null()) return false;
+    overlay->page_image = bound.value().textures->page();
+    if (overlay->page_image.is_null()) {
+        status_message_ = bound.value().textures->page_failure();
+        return false;
+    }
 
     RenderingServer* rendering = RenderingServer::get_singleton();
     Viewport* const viewport = get_viewport();

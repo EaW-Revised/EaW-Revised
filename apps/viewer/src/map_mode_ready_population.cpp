@@ -8,6 +8,7 @@
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
 #include "frame_diag.hpp"
+#include "diag_hub_host.hpp"
 #include "eawr/presentation/camera/overview.hpp"
 #include "render_profile_viewport.hpp"
 #include "settings_store.hpp"
@@ -223,6 +224,9 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
         audio_options.levels.sfx = values.sfx_gain;
         audio_options.levels.speech = values.speech_gain;
         audio_options.levels.music = values.music_gain;
+        audio_options.voices_3d = presentation::ui::battle_audio_voice_pool(saved->gameplay.battle_audio_voices);
+        if (presentation::ui::battle_audio_scaled_limits(saved->gameplay.battle_audio_voices))
+            audio_options.instance_scale = std::max<std::size_t>(1, audio_options.voices_3d / audio::Voices::voices_3d);
     }
     state.battle_audio = std::make_unique<BattleAudio>(host, state.filesystem, *state.catalog,
                                                        audio_options);
@@ -1051,6 +1055,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 output << "  \"speed_notice\": " << json(state.speed_notice_text.text()) << ",\n";
                 output << "  \"perf_overlay\": " << state.perf_report_json() << ",\n";
                 output << "  \"frame_diag\": " << FrameDiag::instance().report_json() << ",\n";
+                output << "  \"diag_hub\": " << DiagHubHost::instance().report_json() << ",\n";
                 output << "  \"net_perf\": " << state.net_perf_json() << ",\n";
                 if (state.live_session) output << "  \"overview_ui\": " << state.overview_report_json() << ",\n";
             },

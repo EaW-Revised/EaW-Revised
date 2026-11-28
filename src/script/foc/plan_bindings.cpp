@@ -570,13 +570,23 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         stage(context, "attack_positioning", {handle(ai::handle_taskforce, taskforce->id), boolean(on)});
         return none();
     });
-    // EX-59: unhosted targeting overrides and order locks must remain visible.
-    for (const char* name : {"Set_Targeting_Priorities", "Lock_Current_Orders"}) {
-        method(name, [name = std::string(name)](BindingContext& context, const ValueList&) {
-            context.report(authoritative::codes::unsupported_api, "TaskForce." + name + " skipped: per-unit targeting sets and order locks are not hosted");
-            return none();
-        });
-    }
+    // EX-59: unhosted targeting overrides must remain visible.
+    method("Set_Targeting_Priorities", [](BindingContext& context, const ValueList&) {
+        context.report(authoritative::codes::unsupported_api, "TaskForce.Set_Targeting_Priorities skipped: per-unit targeting sets are not hosted");
+        return none();
+    });
+    // WTA-24: the TaskForce form locks the current movement of each member that takes a lock (an AI player's mobile object
+    // that is not locked yet); the others are left alone. Unverified in the debug build (U-03): whether the original
+    // raises for a member that refuses.
+    method("Lock_Current_Orders", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
+        if (taskforce == nullptr || host->engine == nullptr) return none();
+        for (const sim::EntityId member : taskforce->units) {
+            if (host->engine->order_lock_check(member) != ai::OrderLockCheck::ok) continue;
+            context.issue_command(std::string(ai::verb_ai), {Value::text("lock_orders"), handle(handle_game_object, member)});
+        }
+        return none();
+    });
 }
 
 // Only the creating instance can see a request before its ordered commit.
@@ -844,13 +854,16 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
         const Handle* owner = as_handle(arguments[0], handle_player);
         if (!owner || owner->id > std::numeric_limits<tactical::PlayerId>::max()) return fail("FindTarget -- invalid player");
         player = static_cast<tactical::PlayerId>(owner->id);
-    } else return fail("FindTarget -- invalid taskforce");
+    } else return soft_error(context, "FindTarget -- Parameter 1 is not a valid taskforce.");
     const std::string* function = as_text(arguments[1]);
     const std::string* flag_text = as_text(arguments[2]);
     if (!function || !flag_text) return fail("FindTarget -- invalid function or application");
     std::set<std::string> flags;
     for (const std::string& name : ai::split_names(*flag_text, "|")) flags.insert(upper(name));
     const ai::Engine* engine = host.engine;
+    // RS-01 (debug build): an unknown perception name on the plain form is logged and answers nil, whatever the targets.
+    if (!reachable && !engine->data().equations.find(*function))
+        return soft_error(context, "FindTarget -- unrecognized perception function " + *function + ".");
     std::optional<TargetReach> reach;
     if (reachable) {
         const auto* text = as_text(arguments[3]);
@@ -1166,12 +1179,11 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
                     }
                 }
             }
-            const auto* rejected = as_text(argument);
-            return fail("Find_All_Objects_Of_Type expects a known type, property, category or player; argument "
-                + std::to_string(filter_index) + (rejected ? " '" + *rejected + "'" : " (non-text value)"));
+            // RS-01 (debug build): an unresolved filter is logged by position and the call answers nil.
+            return soft_error(context, "FindAllObjectsOfType -- unknown filter parameter " + std::to_string(filter_index) + ".");
         }
         if (player == nullptr && !type && unrestricted(categories) && unrestricted(properties))
-            return fail("Find_All_Objects_Of_Type expects at least one filter");
+            return soft_error(context, "FindAllObjectsOfType -- Expected a filter parameter.");
         // The scan visits every unit of the view whatever the filters keep, so it is charged by the units visited.
         context.charge_host_work(host->view->units.size());
         std::vector<Value> out;
@@ -1244,28 +1256,47 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
         }
         return one(Value{std::move(out)});
     });
-    // BHR-04/05 radar blips (tactical form). The original puts a permanent blip at a position (or on an object) under the
-    // CRC of the name, and removes it by that name. The blip layer of the battle radar is not hosted: the calls check
-    // their arguments like the original and note once per call that nothing is drawn.
+    // BHR-04/05 radar blips (tactical form). The original puts a permanent blip at a position (or on an object) under the CRC of the
+    // name, and removes it by that name. A battle host stages one presentation request per call (OPC-11: the name as written, the
+    // position as three raw fixed-point integers, the object ID or "-"); the viewer keeps the blips, outside the simulation state. A
+    // galactic plan host has no battle radar: it checks the arguments and notes that nothing is drawn.
     add("Add_Radar_Blip", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 2) return fail("Add_Radar_Blip -- invalid number of parameters.  Expected 2, got "
             + std::to_string(arguments.size()) + ".");
-        if (!extract_position(*host, arguments[0])) return fail("Add_Radar_Blip -- could not deduce a position from parameter 1.");
-        if (as_text(arguments[1]) == nullptr) return fail("Add_Radar_Blip -- invalid type for parameter 2.  Expected string.");
-        context.report(authoritative::codes::unsupported_api, "Add_Radar_Blip: the battle radar blip layer is not hosted; no blip is drawn");
+        const auto position = extract_position(*host, arguments[0]);
+        if (!position) return fail("Add_Radar_Blip -- could not deduce a position from parameter 1.");
+        const std::string* name = as_text(arguments[1]);
+        if (name == nullptr) return fail("Add_Radar_Blip -- invalid type for parameter 2.  Expected string.");
+        if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") {
+            context.report(authoritative::codes::unsupported_api, "Add_Radar_Blip: the battle radar blip layer is not hosted here; no blip is drawn");
+            return none();
+        }
+        const Handle* object = as_handle(arguments[0], handle_game_object);
+        context.issue_command(std::string(verb_presentation_call), {Value::text("Add_Radar_Blip"), Value::text(*name),
+            Value::text(std::to_string(position->x.raw())), Value::text(std::to_string(position->y.raw())),
+            Value::text(std::to_string(position->z.raw())), Value::text(object != nullptr ? std::to_string(object->id) : std::string("-"))});
         return none();
     });
-    add("Remove_Radar_Blip", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    add("Remove_Radar_Blip", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 1) return fail("Remove_Radar_Blip -- invalid number of parameters.  Expected 1, got "
             + std::to_string(arguments.size()) + ".");
-        if (as_text(arguments[0]) == nullptr) return fail("Remove_Radar_Blip -- invalid type for parameter 1.  Expected string.");
-        context.report(authoritative::codes::unsupported_api, "Remove_Radar_Blip: the battle radar blip layer is not hosted; nothing to remove");
+        const std::string* name = as_text(arguments[0]);
+        if (name == nullptr) return fail("Remove_Radar_Blip -- invalid type for parameter 1.  Expected string.");
+        if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") {
+            context.report(authoritative::codes::unsupported_api, "Remove_Radar_Blip: the battle radar blip layer is not hosted here; nothing to remove");
+            return none();
+        }
+        context.issue_command(std::string(verb_presentation_call), {Value::text("Remove_Radar_Blip"), Value::text(*name)});
         return none();
     });
-    add("Find_Player", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() != 1) return fail("Find_Player expects exactly one string");
+    add("Find_Player", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        // RS-01 (debug build): a wrong argument count or type is logged and answers nil. An unknown faction name
+        // answers nil as well; the original also logs it, and the project does not, because the setup lists only
+        // the match's factions and cannot tell an unknown name from an absent faction.
+        if (arguments.size() != 1)
+            return soft_error(context, "Find_Player -- invalid number of parameters.  Expected 1, got " + std::to_string(arguments.size()) + ".");
         const std::string* name = as_text(arguments[0]);
-        if (name == nullptr) return fail("Find_Player expects a faction name");
+        if (name == nullptr) return soft_error(context, "Find_Player -- invalid type for parameter 1.  Expected string.");
         const auto key = upper(*name);
         if (key == "LOCAL") {
             const auto local = host->setup.local_player;

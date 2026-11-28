@@ -296,6 +296,92 @@ int case_galactic_fleet_stacks_tests() {
         assert(alone.empty());
     }
     {
+        // Two other owners with cards, no local fleet: one icon each (lowest id left, next right), never one pooled
+        // stack. Each icon keeps its owner, count and unit list; the card order does not matter.
+        const auto foreign_card = [](const eawr::sim::galactic::PlayerId owner, const eawr::sim::galactic::FleetId fleet,
+                                      std::vector<ObservedFleetGroup> groups) {
+            ObservedFleet card;
+            card.fleet = fleet; card.planet = 101; card.owner = owner;
+            for (const auto& row : groups) card.count += row.count;
+            card.groups = std::move(groups);
+            return card;
+        };
+        std::vector<ObservedFleet> cards;
+        cards.push_back(foreign_card(3, 703, {group(4, 1002, 703)}));
+        cards.push_back(foreign_card(2, 702, {group(7, 1000, 702), group(1, 1003, 702)}));
+        const auto icons = fleet_stack_icons(view(cards), health, textures);
+        assert(icons.size() == 2);
+        assert(icons[0].icon == 0 && icons[0].owner == 2 && !icons[0].local && icons[0].count == 8);
+        assert(icons[0].fleet == eawr::sim::galactic::FleetId{702});
+        assert((icons[0].contents == std::vector<FleetStackEntry>{{1000, 7}, {1003, 1}}));
+        assert(icons[1].icon == 2 && icons[1].owner == 3 && !icons[1].local && icons[1].count == 4);
+        assert(icons[1].fleet == eawr::sim::galactic::FleetId{703});
+        assert((icons[1].contents == std::vector<FleetStackEntry>{{1002, 4}}));
+        assert(icons[0].texture == 2 && icons[1].texture == 1);
+        // Same cards, reverse arrival order: identical result.
+        std::swap(cards[0], cards[1]);
+        assert(fleet_stack_icons(view(cards), health, textures) == icons);
+        // A presence row for one of them changes nothing.
+        assert(fleet_stack_icons(view(cards), health, textures, eawr::sim::galactic::PlayerId{3}) == icons);
+
+        // Plus a local fleet: foreign A left, local centre (every local slot merges), foreign B right.
+        cards.push_back(local_card(601, 0, {group(3, 1000, 601)}));
+        cards.push_back(local_card(603, 2, {group(2, 1002, 603)}));
+        const auto three = fleet_stack_icons(view(cards), health, textures);
+        assert(three.size() == 3);
+        assert(three[0].icon == 0 && three[0].owner == 2 && three[0].count == 8);
+        assert(three[1].icon == 1 && three[1].owner == 1 && three[1].local && three[1].count == 5);
+        assert((three[1].contents == std::vector<FleetStackEntry>{{1000, 3}, {1002, 2}}));
+        assert(three[2].icon == 2 && three[2].owner == 3 && three[2].count == 4);
+        assert(three[0] == icons[0] && three[2] == icons[1]);
+
+        // Without a local fleet a third owner takes the centre; a fourth merges into it (owner = lowest id of the icon).
+        cards.resize(2);
+        cards.push_back(foreign_card(5, 705, {group(2, 1000, 705)}));
+        cards.push_back(foreign_card(4, 704, {group(1, 1003, 704)}));
+        const auto many = fleet_stack_icons(view(cards), health, textures);
+        assert(many.size() == 3);
+        assert(many[0].owner == 2 && many[1].icon == 1 && many[1].owner == 4 && many[1].count == 3);
+        assert(many[2].owner == 3);
+        // With a local fleet the third and fourth merge into the right icon with the second owner.
+        cards.push_back(local_card(601, 1, {group(3, 1000, 601)}));
+        const auto crowded = fleet_stack_icons(view(cards), health, textures);
+        assert(crowded.size() == 3 && crowded[1].owner == 1 && crowded[1].local);
+        assert(crowded[2].icon == 2 && crowded[2].owner == 3 && crowded[2].count == 7);
+    }
+    {
+        // #3072 drag mapping: the helper names the local slots a drag from an icon carries. Local only: icon s is slot s;
+        // one other owner: centre slot 1, right slots 0 and 2; two or more other owners: the centre carries every local
+        // slot, the left and right icons are foreign and carry none.
+        using Slots = std::vector<std::uint8_t>;
+        assert(stack_icon_local_slots(false, false, 0) == Slots{0} && stack_icon_local_slots(false, false, 2) == Slots{2});
+        assert(stack_icon_local_slots(false, false, 3).empty());
+        assert(stack_icon_local_slots(true, false, 1) == Slots{1} && stack_icon_local_slots(true, false, 2) == (Slots{0, 2}));
+        assert(stack_icon_local_slots(true, false, 0).empty());
+        assert(stack_icon_local_slots(true, true, 1) == (Slots{0, 1, 2}));
+        assert(stack_icon_local_slots(true, true, 0).empty() && stack_icon_local_slots(true, true, 2).empty());
+        // The HUD derives the split from the same owner test the icons use: presence rows and locals do not count.
+        ObservedFleet one, two, mine = local_card(601, 0, {group(1, 1000, 601)});
+        one.planet = 101; one.owner = 2; two.planet = 101; two.owner = 3;
+        std::vector<ObservedFleet> cards{mine, one, one};
+        assert(foreign_card_owners(view(cards)) == std::vector<eawr::sim::galactic::PlayerId>{2});
+        cards.push_back(two);
+        assert((foreign_card_owners(view(cards)) == std::vector<eawr::sim::galactic::PlayerId>{2, 3}));
+        assert(foreign_card_owners({}).empty());
+    }
+    {
+        // One other owner with several fleets stays one left icon (the split applies to two or more owners only).
+        std::vector<ObservedFleet> cards;
+        for (const eawr::sim::galactic::FleetId fleet : {701U, 702U}) {
+            ObservedFleet enemy;
+            enemy.fleet = fleet; enemy.planet = 101; enemy.owner = 2; enemy.count = 2;
+            enemy.groups = {group(2, 1000, fleet)};
+            cards.push_back(enemy);
+        }
+        const auto icons = fleet_stack_icons(view(cards), health, textures);
+        assert(icons.size() == 1 && icons[0].icon == 0 && icons[0].owner == 2 && icons[0].count == 4);
+    }
+    {
         // WGUI-166 hover contents. Local only: each icon lists every fleet of
         // its slot, also the later slot 1 fleet the icon itself does not draw.
         std::vector<ObservedFleet> cards;

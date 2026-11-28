@@ -42,7 +42,8 @@ Status column: `a` matches retail, `b` the remake rejects a value retail accepts
 | LSA-22 | Stacking_Category (Political_Transition_Bonus) | fractional (bad_value) or outside int32 -> fail | signed integer | b | pending |
 | LSA-23 | Time_Reduction_Percentage (Political_Transition_Bonus) | none: outside [0,1) becomes zero (WGM-197) | float | a | pending |
 | LSA-24 | Stacking_Category (reduce price/time abilities) | negative, > uint32 or fractional -> fail | signed integer | b | pending |
-| LSA-25 | Sabotage_Cost_Credits, Hack_Super_Weapon_Cost, Sabotage_Cost_Increase_Factor | negative -> refuse | signed integer / float | b | pending |
+| LSA-25 | Hack_Super_Weapon_Cost, Sabotage_Cost_Increase_Factor | negative -> refuse | signed integer / float | b | pending |
+| LSA-25b | Sabotage_Cost_Credits | none: any signed integer loads. A cost below one (zero or negative, for example the -1 some mods author) stores no sabotage entry, so the structure is never a sabotage target and is never charged (WGCH-97, WGCH-28; debug build read of the parser, the menu and the price calculator). Unparseable text still refuses. | signed integer | a | galactic_guard_load_notes_stock |
 | LSA-25a | Neutralization_Cost | negative is retained with EAWR-LOAD-1233; ordinary target enumeration requires a positive cost (debug-build read). Unparseable values use zero with a note; retail malformed-input handling is unverified. | float | a | galactic_guard_load_notes_stock |
 | LSA-26 | Planet_Destroyed_Credit_Value | negative -> refuse | signed integer | b | pending |
 | LSA-27 | Duration_Of_Credit_Halt | negative -> fail; zero or missing registers a zero-length halt (retail parses any float; with Can_Halt_Credit_Production on, a duration of 0 or less is an error message and becomes 10 seconds) | float | b | pending |

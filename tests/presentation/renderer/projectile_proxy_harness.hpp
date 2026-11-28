@@ -77,7 +77,7 @@ public:
         static void bind_instance_skin(RenderingServer& server, Instance& instance, const Resource& resource, const Pending*) {
             if (resource.skinned && resource.bone_count) instance.skeleton = server.skeleton_create();
         }
-        void batch_forget(RenderingServer*, sim::EntityId, Instance&) {} // Proxies are never batched.
+        void batch_forget(RenderingServer*, sim::EntityId, Instance&) {} // Batching is not exercised by this harness.
         void note_idle_unbound(Instance& instance, IdleDisturbance) { instance.idle_group = 0; } // Proxies are never idle-bound.
         void note_idle_unposed(Pending&, IdleDisturbance) {}
         static void release_instance_skeleton(RenderingServer* server, Instance& instance) {

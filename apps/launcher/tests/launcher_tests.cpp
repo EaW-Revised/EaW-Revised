@@ -464,6 +464,70 @@ void test_probe_timing_separates_a_stall_from_a_false_flag() {
     CHECK(since_answer_ms(timing, 3000) == 0); // A clock earlier than the last answer never underflows.
 }
 
+// The wrapper sleeps on handles and wakes on a timer only for the next sample (#8659): the waits are pure so an idle
+// launcher cannot drift back to a fast poll unnoticed.
+void test_wrapper_waits_are_event_driven() {
+    // Due time: counts down to the next sample, never negative, never zero-length spin after a clock step back.
+    CHECK(ms_until_due(5000, 5000, kSampleIntervalMs) == kSampleIntervalMs);
+    CHECK(ms_until_due(5300, 5000, kSampleIntervalMs) == 700);
+    CHECK(ms_until_due(6000, 5000, kSampleIntervalMs) == 0);
+    CHECK(ms_until_due(9000, 5000, kSampleIntervalMs) == 0);
+    CHECK(ms_until_due(4000, 5000, kSampleIntervalMs) == kSampleIntervalMs); // The clock went backwards.
+    // With the folder watch the watchdog sleeps until the next sample, a whole second when freshly sampled: no
+    // 50 ms / 100 ms ticks. Without the watch it falls back to the request-file poll, but never sleeps past the sample.
+    CHECK(watchdog_wait_ms(5000, 5000, true) == kSampleIntervalMs);
+    CHECK(watchdog_wait_ms(5400, 5000, true) == 600);
+    CHECK(watchdog_wait_ms(6000, 5000, true) == 0);
+    CHECK(watchdog_wait_ms(5000, 5000, false) == kRequestPollFallbackMs);
+    CHECK(watchdog_wait_ms(5950, 5000, false) == 50);
+    CHECK(watchdog_wait_ms(6000, 5000, false) == 0);
+    for (std::uint64_t now = 5000; now <= 6000; now += 7) CHECK(watchdog_wait_ms(now, 5000, true) <= kSampleIntervalMs);
+    // The launch loop: a game has no poll and sleeps long (its handle and the session-close event wake it); a manager
+    // sleeps up to the safety interval when a folder change wakes it, and only without that watch polls at the old 100 ms.
+    CHECK(child_wait_ms(false, false) == kChildSafetyWaitMs && child_wait_ms(false, true) == kChildSafetyWaitMs);
+    CHECK(child_wait_ms(true, true) == kManagerSafetyPollMs);
+    CHECK(child_wait_ms(true, false) == 100);
+    // The reaction to a session-close or launch request is the event, so no sleep may exceed what the old fixed
+    // polls allowed unless an event covers it: the only timer-only paths are the two without a watch.
+    CHECK(kRequestPollFallbackMs <= 100);
+    CHECK(kSampleIntervalMs == 1000); // a suspect window is probed once a second.
+    // An answering window is probed every two seconds; a suspect one every second; the sleep follows the interval.
+    CHECK(sample_interval_ms(false) == kIdleSampleIntervalMs && sample_interval_ms(true) == kSampleIntervalMs);
+    CHECK(watchdog_wait_ms(5000, 5000, true, kIdleSampleIntervalMs) == kIdleSampleIntervalMs);
+    CHECK(watchdog_wait_ms(6500, 5000, true, kIdleSampleIntervalMs) == 500);
+    CHECK(watchdog_wait_ms(7000, 5000, true, kIdleSampleIntervalMs) == 0);
+    // A failed re-arm of a folder notification drops the watch and brings the old timer poll back (no spin on a signalled handle).
+    CHECK(watch_after_rearm(true) == WatchOutcome::keep_watching);
+    CHECK(watch_after_rearm(false) == WatchOutcome::fall_back_to_poll);
+    CHECK(child_wait_ms(true, false) == 100 && watchdog_wait_ms(5000, 5000, false) == kRequestPollFallbackMs);
+    CHECK(kManagerSafetyPollMs >= 1000 && kManagerSafetyPollMs <= 5000); // a safety net only, a launch request arrives as an event
+}
+
+// An idle, answering manager must not make the watchdog rewrite watchdog.json every second (#8659): it writes at the
+// first sample, on a change of what a reader acts on, every sample while hung, and on a slow heartbeat.
+void test_watchdog_status_is_rewritten_only_when_it_matters() {
+    const StatusSignature calm;
+    CHECK(should_write_status(calm, calm, 5000, 0)); // never written: write
+    CHECK(!should_write_status(calm, calm, 6000, 5000));
+    CHECK(!should_write_status(calm, calm, 5000 + kStatusHeartbeatMs - 1, 5000));
+    CHECK(should_write_status(calm, calm, 5000 + kStatusHeartbeatMs, 5000)); // heartbeat
+    CHECK(!should_write_status(calm, calm, 100, 5000)); // a clock earlier than the last write never fires the heartbeat
+    StatusSignature hung = calm;
+    hung.hung = true;
+    CHECK(should_write_status(hung, calm, 6000, 5000)); // it just became hung
+    CHECK(should_write_status(hung, hung, 7000, 6000)); // still hung: timings move every sample
+    CHECK(should_write_status(calm, hung, 8000, 7000)); // it recovered: the file must say so now
+    StatusSignature ended = calm;
+    ended.ended = 'f';
+    CHECK(should_write_status(ended, calm, 6000, 5000));
+    StatusSignature other_pid = calm;
+    other_pid.pid = 42;
+    CHECK(should_write_status(other_pid, calm, 6000, 5000));
+    StatusSignature prompt = calm;
+    prompt.prompt = true;
+    CHECK(should_write_status(prompt, calm, 6000, 5000));
+}
+
 // A probe over zero windows, or over windows that are gone, is not an answer; only a real answer stamps the time.
 void test_probe_summary_counts_only_real_answers() {
     const std::vector<int> none;
@@ -2375,6 +2439,8 @@ int main(int argc, char** argv) {
     test_hung_prompt_follows_the_probe_not_the_os_flag();
     test_probe_timing_separates_a_stall_from_a_false_flag();
     test_probe_summary_counts_only_real_answers();
+    test_wrapper_waits_are_event_driven();
+    test_watchdog_status_is_rewritten_only_when_it_matters();
     test_launch_plan();
     test_flow_explicit_game_root();
     test_render_thread_precedence();

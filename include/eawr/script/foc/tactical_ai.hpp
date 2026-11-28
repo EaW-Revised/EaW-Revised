@@ -88,6 +88,11 @@ inline constexpr std::string_view verb_take_damage = "foc.take_damage"; // issue
 // text. It never reaches the world (ScriptedTacticalSession::register_presentation_verb); the viewer draws the battle bands.
 inline constexpr std::string_view verb_letter_box = authoritative::verb_tactical_letter_box;
 inline constexpr std::string_view verb_lock_controls = "foc.lock_controls";
+// Lua batch B (OPC-01..OPC-12, docs/behaviour/object-presentation-calls.md): the audio, music, movie, camera, fog, GUI, radar-blip and
+// particle calls of a battle script are one presentation verb. Arguments are text: the Lua call name, then the call's own words
+// (numbers as decimal text, a position as three raw fixed-point integers, an object as its ID). It never reaches the world, the
+// replay, a save or a hash; the viewer plays or draws it.
+inline constexpr std::string_view verb_presentation_call = "foc.presentation_call";
 inline constexpr std::string_view verb_campaign_retreat = "foc.campaign_retreat"; // issuer, owning campaign translates
 
 // Event producer of the engine side (EventKey::producer).
@@ -107,6 +112,7 @@ struct AiType {
     sim::tactical::TypeId type_id{};
     std::string name;                 // XML name, upper case (Get_Name)
     bool decoration{};
+    bool lookup_only{}; // SSU-09: loaded only because a script names it; no category team draws on it
     std::string lua_script; // SOS-01: resolved object attachment; independent of type metadata
     // L-32: scaled collidable model bounds, for the wrapper's box query.
     // Get_Bone_Position: the model's skeleton bones (rest pose) in the unit's frame (scaled and turned), skeleton order.

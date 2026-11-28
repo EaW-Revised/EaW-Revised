@@ -53,7 +53,7 @@ class UiGalleryStructure(unittest.TestCase):
     def test_the_skin_comes_from_game_data_and_fonts_from_the_cache(self):
         mode = source_text("apps/viewer/src/ui_gallery_mode.cpp")
         self.assertIn("load_dialog_catalog(", mode)
-        self.assertIn("load_mega_texture_atlas(", mode)
+        self.assertIn("UiTextures::load_atlas(", mode)
         self.assertIn("load_font_cache(", mode)
         for path in [SRC / "ui_gallery_mode.cpp", *KIT.glob("*.cpp")]:
             text = source_text(path.relative_to(ROOT).as_posix())

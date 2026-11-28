@@ -5,6 +5,7 @@
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/core/json_text.hpp"
 
+#include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/font.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
@@ -53,6 +54,8 @@ const std::locale& search_locale() {
     return locale;
 }
 }
+
+bool PlanetSearchWidget::owned_only() const { return owned_ && owned_->is_pressed(); }
 
 bool PlanetSearchWidget::visible() const { return root_ && root_->is_visible(); }
 
@@ -115,7 +118,7 @@ void PlanetSearchWidget::open(GalacticMode::State& state) {
     root_->show();
     if (!dialog_ || size_ != state.hud->get_size()) rebuild();
     if (!edit_ || !list_) { close(); return; }
-    if (!was_visible) edit_->set_text("");
+    if (!was_visible) { edit_->set_text(""); if (owned_) owned_->set_pressed_no_signal(false); } // PS-10: default off
     dirty_ = true;
     service(state);
     edit_->grab_focus();
@@ -124,7 +127,7 @@ void PlanetSearchWidget::open(GalacticMode::State& state) {
 
 void PlanetSearchWidget::rebuild() {
     if (dialog_ && dialog_->frame) { dialog_->frame->hide(); dialog_->frame->queue_free(); }
-    dialog_.reset(); edit_ = nullptr; list_ = nullptr; emblems_.clear();
+    dialog_.reset(); edit_ = nullptr; list_ = nullptr; owned_ = nullptr; emblems_.clear();
     size_ = state_->hud->get_size();
     auto built = state_->battle_dialog_builder("IDD_EAWR_PLANET_SEARCH", size_);
     if (!built.frame) return;
@@ -134,6 +137,7 @@ void PlanetSearchWidget::rebuild() {
         if (!gadget.control) continue;
         if (gadget.id == "IDC_PLANET_SEARCH_TEXT") edit_ = Object::cast_to<LineEdit>(gadget.control);
         if (gadget.id == "IDC_PLANET_SEARCH_RESULTS") list_ = Object::cast_to<ItemList>(gadget.control);
+        if (gadget.id == "IDC_PLANET_SEARCH_OWNED") owned_ = Object::cast_to<BaseButton>(gadget.control);
         if (gadget.id == "IDC_PLANET_SEARCH_CLOSE") {
             if (const auto* button = Object::cast_to<EawrUiButton>(gadget.control)) close_text_ = utf8(button->get_text());
             gadget.control->connect("pressed", callable_mp_static(+[](int64_t self) {
@@ -145,8 +149,12 @@ void PlanetSearchWidget::rebuild() {
     edit_->connect("text_changed", callable_mp_static(+[](String, int64_t self) {
         reinterpret_cast<PlanetSearchWidget*>(self)->dirty_ = true;
     }).bind(reinterpret_cast<int64_t>(this)));
-    for (Control* control : {static_cast<Control*>(edit_), static_cast<Control*>(list_)})
-        control->connect("gui_input", callable_mp_static(+[](Ref<InputEvent> event, int64_t self) {
+    if (owned_) owned_->connect("toggled", callable_mp_static(+[](bool, int64_t self) {
+        reinterpret_cast<PlanetSearchWidget*>(self)->dirty_ = true;
+    }).bind(reinterpret_cast<int64_t>(this)));
+    // The check box routes Escape/Enter like the field and the list (a click on it leaves focus there).
+    for (Control* control : {static_cast<Control*>(edit_), static_cast<Control*>(list_), static_cast<Control*>(owned_)})
+        if (control) control->connect("gui_input", callable_mp_static(+[](Ref<InputEvent> event, int64_t self) {
             reinterpret_cast<PlanetSearchWidget*>(self)->key(event);
         }).bind(reinterpret_cast<int64_t>(this)));
     list_->connect("item_clicked", callable_mp_static(+[](int64_t row, Vector2, int64_t button, int64_t self) {
@@ -176,14 +184,18 @@ void PlanetSearchWidget::key(const Ref<InputEvent>& event) {
     const auto code = pressed->get_keycode();
     if (code == KEY_F3 && !pressed->is_echo()) {
         edit_->accept_event();
-        if (pressed->is_shift_pressed() && !pressed->is_ctrl_pressed() && !pressed->is_alt_pressed() && !pressed->is_meta_pressed()) { core::perf_diag::FeedWriter::request_capture_active(); return; } // #8058 P6
-        state_->set_perf_overlay(state_->perf == nullptr || !state_->perf->shown());
+        if (pressed->is_shift_pressed()) { // #8058 P6: a plain Shift+F3 asks for a capture, any other chord with Shift does nothing
+            if (!pressed->is_ctrl_pressed() && !pressed->is_alt_pressed() && !pressed->is_meta_pressed()) core::perf_diag::FeedWriter::request_capture_active();
+            return;
+        }
+        if (!pressed->is_ctrl_pressed() && !pressed->is_alt_pressed() && !pressed->is_meta_pressed())
+            state_->set_perf_overlay(state_->perf == nullptr || !state_->perf->shown());
         return;
     }
     if (code != KEY_ESCAPE && code != KEY_ENTER && code != KEY_KP_ENTER && code != KEY_UP && code != KEY_DOWN) return;
     // Mark handled before close/selection can change focus, so Escape never
     // also opens the options menu and Enter never activates another control.
-    if (edit_->has_focus()) edit_->accept_event(); else list_->accept_event();
+    if (edit_->has_focus()) edit_->accept_event(); else if (owned_ && owned_->has_focus()) owned_->accept_event(); else list_->accept_event();
     if (code == KEY_ESCAPE) { close(); return; }
     if (dirty_) refresh();
     const auto selected = list_->get_selected_items();
@@ -223,7 +235,7 @@ void PlanetSearchWidget::choose(const int64_t row) {
 
 void PlanetSearchWidget::refresh() {
     if (!edit_ || !list_) return;
-    matches_ = index_.filter(utf8(edit_->get_text().to_lower()));
+    matches_ = index_.filter(utf8(edit_->get_text().to_lower()), owned_only());
     list_->clear();
     // PS-04: Row_Scale enlarges the row text; both icons keep the measured text height. The kit list draws
     // with its List_Box role (and re-applies it on theme changes), so the role is overridden on the list
@@ -255,8 +267,9 @@ void PlanetSearchWidget::refresh() {
     // The emblem keeps a quarter text height clear of the scroll-bar column.
     list_->set_fixed_column_width(static_cast<int32_t>(std::max(1.0F, room - (emblem ? height + emblem_gap(height) : 0))));
     const auto query = utf8(edit_->get_text().to_lower());
+    const bool owned = owned_only();
     for (const auto& name : index_.entries()) {
-        if (name.folded.find(query) == std::string::npos) continue;
+        if (!galactic_view::PlanetSearchIndex::accepts(name, query, owned)) continue;
         const auto picture = pictures_.find(name.id);
         Ref<Texture2D> texture;
         if (state_->planet_search_layout->picture) {
@@ -313,7 +326,9 @@ void PlanetSearchWidget::service(GalacticMode::State& state) {
             label = art->second.label;
         const auto name = galactic_view::planet_search_name(planet.discovered, fact->second.display_name,
             label, source->second->name);
-        names.push_back({planet.id, name, utf8(String::utf8(name.c_str()).to_lower()), planet.discovered});
+        // PS-10: the observer's own planets only: known ownership by the local seat, never the true owner.
+        names.push_back({planet.id, name, utf8(String::utf8(name.c_str()).to_lower()), planet.discovered,
+            planet.discovered && fact->second.discovered && fact->second.locally_controlled});
         if (planet.discovered && !pictures_.contains(planet.id) && state.audio_catalog) {
             // A mod may supply a 2D GUI/encyclopedia icon. Stock planet data
             // usually supplies only a model; those rows use the provider seam.
@@ -382,7 +397,8 @@ void PlanetSearchWidget::service(GalacticMode::State& state) {
 
 std::string PlanetSearchWidget::report_json() const {
     std::ostringstream out;
-    out << "{\"visible\":" << (visible() ? "true" : "false") << ",\"opens\":" << opens_
+    out << "{\"visible\":" << (visible() ? "true" : "false") << ",\"owned_control\":" << (owned_ ? "true" : "false")
+        << ",\"owned_only\":" << (owned_only() ? "true" : "false") << ",\"opens\":" << opens_
         << ",\"picks\":" << picks_ << ",\"last_pick\":" << last_pick_
         << ",\"close_text\":" << core::json_quote(close_text_) << ",\"matches\":[";
     for (std::size_t row = 0; row < matches_.size(); ++row) { if (row) out << ','; out << matches_[row]; }

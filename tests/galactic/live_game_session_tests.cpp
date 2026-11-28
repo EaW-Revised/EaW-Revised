@@ -4,6 +4,7 @@
 #include "eawr/campaign/setup.hpp"
 #include "eawr/core/gc_tick_trace.hpp"
 #include "eawr/core/perf_diag/sim_feed.hpp"
+#include "eawr/platform/live_game_lockstep.hpp"
 #include "eawr/platform/live_game_session.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/platform/campaign_battle_view.hpp"
@@ -182,6 +183,64 @@ void runtime_note_publication() {
         expect(received.size() == 1, "later ticks and repeated frame reads do not republish old notes");
         live.stop(); expect(!live.failure(), "runtime note publication leaves the session healthy");
     }
+}
+// #8432: the solo viewer's policy. Ticks skip their hash, the last entry is filled from the final state and equals the
+// every-tick run's, the recorded input is the same; a step driver (lockstep, co-op) keeps hashing every tick whatever the option says.
+std::vector<std::string> hash_policy_run(const eawr::sim::StateHashPolicy policy, std::vector<galactic::GameCommand>* record_out = nullptr) {
+    const auto initial = setup();
+    const auto input = script(initial, 50);
+    LiveGameSession::Options options; options.workers = 2; options.pacing = LiveGameSession::Pacing::driven;
+    options.state_hash_policy = policy;
+    auto started = LiveGameSession::start(initial, std::move(options));
+    expect(static_cast<bool>(started), "hash policy: live session starts");
+    if (!started) return {};
+    auto& live = *started.value();
+    for (const auto& command : input) live.submit(command);
+    live.advance_to(50);
+    expect(live.wait_for(50, 10s), "hash policy: the run reaches its target");
+    live.stop();
+    if (record_out) *record_out = live.record().commands;
+    return live.tick_hashes();
+}
+void solo_hash_policy_on_demand() {
+    std::vector<galactic::GameCommand> always_record, lazy_record;
+    const auto always = hash_policy_run(eawr::sim::StateHashPolicy::always, &always_record);
+    const auto lazy = hash_policy_run(eawr::sim::StateHashPolicy::on_demand, &lazy_record);
+    expect(always.size() == 50 && lazy.size() == 50, "hash policy: one entry per tick");
+    if (always.size() != 50 || lazy.size() != 50) return;
+    expect(std::none_of(always.begin(), always.end(), [](const auto& hash) { return hash.empty(); }), "every tick hashes by default");
+    expect(std::all_of(lazy.begin(), lazy.end() - 1, [](const auto& hash) { return hash.empty(); }), "an on_demand tick carries no hash");
+    expect(lazy.back() == always.back(), "the last entry is filled from the final state and equals the every-tick hash");
+    expect(always_record == lazy_record, "the recorded input does not depend on the hash policy");
+}
+void step_driver_keeps_hashing_every_tick() {
+    class Probe final : public eawr::platform::LiveGameStepDriver {
+    public:
+        std::atomic<std::uint64_t> ticks{}, hashed{};
+        std::atomic<bool> policy_always{true};
+        eawr::core::Result<std::optional<eawr::campaign::GameTick>> step(
+            eawr::platform::LiveGameStepContext& context, std::span<const LiveGameOrder>, std::uint64_t) override {
+            using Result = eawr::core::Result<std::optional<eawr::campaign::GameTick>>;
+            if (!context.advance_allowed) return Result::success({});
+            if (context.game.state_hash_policy() != eawr::sim::StateHashPolicy::always) policy_always = false;
+            auto tick = context.game.step(context.executor);
+            if (!tick) return Result::failure(tick.error());
+            ++ticks;
+            if (!tick.value().state_hash.get().empty()) ++hashed;
+            return Result::success(std::move(tick).value());
+        }
+    };
+    auto probe = std::make_shared<Probe>();
+    LiveGameSession::Options options; options.workers = 1; options.pacing = LiveGameSession::Pacing::driven;
+    options.step_driver = probe; options.state_hash_policy = eawr::sim::StateHashPolicy::on_demand;
+    auto started = LiveGameSession::start(setup(), std::move(options));
+    expect(static_cast<bool>(started), "step driver: live session starts");
+    if (!started) return;
+    started.value()->advance_to(10);
+    expect(started.value()->wait_for(10, 10s), "step driver: the run reaches its target");
+    started.value()->stop();
+    expect(probe->policy_always.load() && probe->ticks.load() >= 10 && probe->hashed.load() == probe->ticks.load(),
+        "a step driver (lockstep, co-op) hashes every tick whatever the solo option says");
 }
 void replay_parity() {
     const auto initial = setup();
@@ -1225,6 +1284,23 @@ bool reach_ready_choice(LiveGameSession& live) {
 
 // #7003: the headless tool answers with Resolve (fight = false, the default). A conflict that admits Resolve is answered
 // with Resolve; one that refuses it (forced tactical) is answered with Fight instead of stalling and ending the run.
+// #8589: a session that failed ends the unattended wait at once (failure() names why); it used to spin until the timeout.
+void unattended_advance_returns_when_the_session_fails() {
+    auto broken = LiveGameSession::start(setup(), {.pacing = LiveGameSession::Pacing::driven,
+        .command_source = [](const std::uint64_t tick) -> std::vector<galactic::GameCommand> {
+            if (tick == 2) throw std::runtime_error("injected failure");
+            return {};
+        }, .entries = {}}).value();
+    eawr::sim::EntityId answered{};
+    const auto began = std::chrono::steady_clock::now();
+    const auto advanced = eawr::platform::advance_unattended(*broken, 10, 30s, answered);
+    const auto waited = std::chrono::steady_clock::now() - began;
+    expect(!advanced.reached && !advanced.timed_out && !advanced.stalled, "a failed session is neither reached, timed out nor stalled");
+    expect(broken->failure() && broken->failure()->code == galactic::diagnostic_codes::worker_failure, "the failure is named");
+    expect(waited < 10s, "the unattended wait ends with the failure, not at its timeout");
+    broken->stop();
+}
+
 void unattended_advance_resolves_then_falls_back_to_fight() {
     {
         PendingChoiceFixture fixture{false};
@@ -1839,6 +1915,8 @@ int case_galactic_live_game_session_tests() {
     summary_startup_reconciliation();
     pending_choice_publication();
     replay_parity();
+    solo_hash_policy_on_demand();
+    step_driver_keeps_hashing_every_tick();
     perf_feed_keeps_hashes();
     tick_trace_keeps_hashes();
     tick_trace_stop_path();
@@ -1847,6 +1925,7 @@ int case_galactic_live_game_session_tests() {
     resume_and_failure();
     awaited_input_names_the_wait();
     unattended_advance_answers_and_names();
+    unattended_advance_returns_when_the_session_fails();
     unattended_advance_resolves_then_falls_back_to_fight();
     child_untimed_input_after_drain();
     child_health_warning_publication();

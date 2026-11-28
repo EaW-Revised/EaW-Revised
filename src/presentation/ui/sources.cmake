@@ -39,6 +39,7 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_model.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_geometry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_files.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/income_breakdown.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hero_tray.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/unit_cards.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/world_ui.cpp"

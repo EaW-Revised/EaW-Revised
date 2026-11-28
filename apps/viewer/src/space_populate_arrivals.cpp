@@ -231,6 +231,14 @@ void SpacePopulation::prepare_compose_slots(bool appending) {
     backdrop_ships_.resize(options_.placed_ships.size(), false);
 }
 
+// #8799: one godot.log line for a live unit left without a drawn placement (see undrawn_live_log.hpp for the throttle).
+void SpacePopulation::log_undrawn(const Options::PlacedShip& ship, const UndrawnRow row, const std::string& detail) {
+    const char* kind = ship.projectile_slot ? "projectile slot" : ship.launch_slot ? "launch slot" : "unit";
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (const auto line = undrawn_log_.note(kind, row, ship.object_id, ship.live_entity, detail, now))
+        godot::UtilityFunctions::print(godot::String::utf8(line->c_str()));
+}
+
 bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_t ship_index) {
     auto& [renderer, map, filesystem, camera, environment_records, cache, input, resolve] = context;
     const data::Catalog& catalog = *options_.catalog;
@@ -244,6 +252,7 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
     auto effective = catalog.resolve(ship.object_id, data::Category::game_object);
     if (live && (definition == nullptr || !effective)) {
         (ship.projectile_slot ? projectile_slots_undrawn_ : ship.launch_slot ? launch_slots_undrawn_ : live_undrawn_).push_back(live_name + ": not in the catalog");
+        log_undrawn(ship, UndrawnRow::not_in_catalog, "not in the catalog");
         return true;
     }
     if (!live && (definition == nullptr || !effective || effective.value().type_name != "SpaceUnit")) {
@@ -280,6 +289,12 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
                 && scene::drawable_projectile_effects(placed_scene.placements.front())))) {
         if (live) {
             (ship.projectile_slot ? projectile_slots_undrawn_ : ship.launch_slot ? launch_slots_undrawn_ : live_undrawn_).push_back(live_name + ": no drawable FoC model");
+            // A unit that names no model is model-free by design (a squadron container, a marker): only a named model that
+            // cannot be drawn is worth a line. A model file that does not exist leaves no model path on the placement, so the
+            // object's own Space_Model_Name decides.
+            if (effective && (!effective.value().single_text("Space_Model_Name").empty()
+                              || (live_models_[ship_index].has_value() && *live_models_[ship_index])))
+                log_undrawn(ship, UndrawnRow::no_drawable_model, "no drawable FoC model");
             return true;
         }
         failure_ = "--eawr-space-place-at: " + ship.object_id + " has no drawable FoC model";
@@ -309,6 +324,7 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
     if (decision.role != scene::SpaceRole::drawn) {
         if (live) {
             (ship.projectile_slot ? projectile_slots_undrawn_ : ship.launch_slot ? launch_slots_undrawn_ : live_undrawn_).push_back(live_name + ": " + std::string(scene::to_string(decision.role)));
+            log_undrawn(ship, UndrawnRow::role_not_drawn, std::string("role ") + std::string(scene::to_string(decision.role)));
             scene_->placements.pop_back();
             return true;
         }

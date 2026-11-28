@@ -56,8 +56,12 @@ namespace tactical = sim::tactical;
     return core::to_lower(core::trim_view(text, core::xml_whitespace));
 }
 
-[[nodiscard]] std::uint32_t position(const std::vector<std::string>& names, const std::string& name) {
-    const auto found = std::lower_bound(names.begin(), names.end(), name);
+[[nodiscard]] std::uint32_t position(const std::vector<std::string>& names, const std::size_t ordinary, const std::string& name) {
+    // Two sorted runs: the ordinary names, then (SSU-09) the names only lookup-only types use.
+    const auto split = names.begin() + static_cast<std::ptrdiff_t>(std::min(ordinary, names.size()));
+    auto found = std::lower_bound(names.begin(), split, name);
+    if (found != split && *found == name) return static_cast<std::uint32_t>(found - names.begin());
+    found = std::lower_bound(split, names.end(), name);
     return found != names.end() && *found == name ? static_cast<std::uint32_t>(found - names.begin())
                                                   : tactical::no_type_index;
 }
@@ -85,11 +89,11 @@ namespace tactical = sim::tactical;
 } // namespace
 
 std::uint32_t DamageTypeIndex::damage(const std::string_view name) const {
-    return position(damage_types, name.empty() ? std::string("damage_default") : lower(name));
+    return position(damage_types, damage_ordinary, name.empty() ? std::string("damage_default") : lower(name));
 }
 
 std::uint32_t DamageTypeIndex::armor(const std::string_view name) const {
-    return position(armor_types, lower(name));
+    return position(armor_types, armor_ordinary, lower(name));
 }
 
 DamageTypeIndex damage_type_index(const UnitTables& tables) {
@@ -114,6 +118,19 @@ DamageTypeIndex damage_type_index(const UnitTables& tables) {
         std::sort(names->begin(), names->end());
         names->erase(std::unique(names->begin(), names->end()), names->end());
     }
+    // SSU-09: the names only a lookup-only type uses go after the rest (damage_default always stays with the rest), so the
+    // indices the ordinary content uses are the ones it would have without those types.
+    const auto place = [](std::vector<std::string>& names, const std::vector<std::string>& only, std::size_t& ordinary,
+                           const bool keep_default) {
+        if (only.empty()) return;
+        const auto lookup_only = [&](const std::string& name) {
+            return std::binary_search(only.begin(), only.end(), name) && !(keep_default && name == "damage_default");
+        };
+        ordinary = static_cast<std::size_t>(std::stable_partition(names.begin(), names.end(),
+            [&](const std::string& name) { return !lookup_only(name); }) - names.begin());
+    };
+    place(index.damage_types, tables.lookup_only_damage_types, index.damage_ordinary, true);
+    place(index.armor_types, tables.lookup_only_armor_types, index.armor_ordinary, false);
     return index;
 }
 

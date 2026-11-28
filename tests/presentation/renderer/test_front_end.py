@@ -323,8 +323,14 @@ class FrontEndGpu(unittest.TestCase):
         main, single, multi = "main_menu", "single_player", "multiplayer"
         for entry in ("IDC_MAIN_MENU_SINGLE_PLAYER_GAMES", "IDC_MAIN_MENU_MULTIPLAYER", "IDC_OPTIONS", "IDC_MAIN_MENU_EXIT2", "IDC_LOAD_GAME_MAIN"):
             expect(main, entry, "enabled", True)
-        for entry in ("IDC_MAIN_MENU_TUTORIAL", "IDC_MENU_CREDITS"):
-            expect(main, entry, "disabled", stock)
+        # FES-15: the tutorial gadget follows the data: stock lists a tutorial set, so it opens the picker.
+        # A mod without a tutorial set (the Remake) leaves it to its data: either state is fine there.
+        if stock:
+            expect(main, "IDC_MAIN_MENU_TUTORIAL", "enabled", True)
+        else:
+            self.assertIn(states[main].get("IDC_MAIN_MENU_TUTORIAL", "disabled"), ("enabled", "disabled", "hidden"))
+        # FES-08: the crest (a mod's text button) opens the credits screen on every menu.
+        expect(main, "IDC_MENU_CREDITS", "enabled", stock)
         expect(main, "IDC_MAIN_MENU_PLAY_DEMO", "hidden", stock)
         expect(main, "IDC_MENU_PETRO_LOGO", "hidden", stock)
         expect(single, "IDC_SKIRMISH_GAMES_BUTTON", "enabled", True)
@@ -566,6 +572,26 @@ class FrontEndGpu(unittest.TestCase):
             result, capture = run_front_end(output, "remake", ("--eawr-mod-root", os.environ["EAWR_REMAKE_MOD_ROOT"],
                                                                "--eawr-audio", "off"))
             self.check_flow(result, capture, stock=False)
+
+    @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires a mod host (--needs-mod)")
+    def test_credits_roll_and_return_on_a_total_conversion_menu(self):
+        # FES-08: the credits button of Thrawn's Revenge (a sibling workshop item of the Remake) opens the roll
+        # and a click returns to the menu that opened it, on both the main and the single-player menu.
+        mod = Path(os.environ["EAWR_REMAKE_MOD_ROOT"]).parent / "1125571106"
+        if not mod.is_dir():
+            self.skipTest("the Thrawn's Revenge workshop item is not on this host")
+        output = Path(tempfile.mkdtemp(prefix="front-end-credits-"))
+        result, capture = run_front_end(output, "credits", ("--eawr-front-end-test-credits", "--eawr-attract", "off",
+                                                           "--eawr-audio", "off", "--eawr-mod-root", str(mod)))
+        print("credits walk output:", output)
+        log = result.stdout
+        self.assertEqual(result.returncode, 0, log[-6000:])
+        self.assertIn("EAWR front end credits credits_main_menu", log, log[-6000:])
+        self.assertIn("EAWR front end quit", log, log[-6000:])
+        self.assertGreater((output / "credits.credits_main_menu.png").stat().st_size, 5000)
+        # The single-player menu of the mod may have no credits gadget: the walk then skips that half.
+        if "credits_single_player: no gadget" not in log:
+            self.assertGreater((output / "credits.credits_single_player.png").stat().st_size, 5000)
 
 
 if __name__ == "__main__":

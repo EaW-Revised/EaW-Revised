@@ -242,7 +242,8 @@ void numeric_campaign_load() {
         <Additional_Population_Capacity>2.9</Additional_Population_Capacity></Planet>
         <SpaceUnit Name="NumericShip"><Behavior>DUMMY_STARSHIP</Behavior><Hyperspace_Speed>1</Hyperspace_Speed>
         <Squadron_Capacity>-1.9</Squadron_Capacity><Tech_Level>text</Tech_Level>
-        <Build_Advances_Tech_Level>-1</Build_Advances_Tech_Level></SpaceUnit></Types>)xml");
+        <Build_Advances_Tech_Level>-1</Build_Advances_Tech_Level></SpaceUnit>
+        <UpgradeObject Name="TechUpgrade"><Tech_Level>7</Tech_Level></UpgradeObject></Types>)xml");
     write("Factions.xml", R"xml(<Factions><Faction Name="Side"><Is_Playable>Yes</Is_Playable>
         <Base_Population_Capacity>2.9</Base_Population_Capacity></Faction>
         <Faction Name="Neutral"><Is_Neutral>Yes</Is_Neutral></Faction></Factions>)xml");
@@ -255,6 +256,16 @@ void numeric_campaign_load() {
     const auto catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc).value();
     const auto loaded = dg::load_galactic_data(files, catalog.catalog).value();
     const auto parsed = eawr::units::galactic_type_table(catalog.catalog);
+    const auto* upgrade = parsed.find("TechUpgrade");
+    expect(upgrade && upgrade->tech_level == 7, "authored logical upgrade tech reaches the galactic type table");
+    if (upgrade) {
+        cp::ProductionPreparation factors;
+        factors.price_multiplier = f(1); factors.corruption_price_multiplier = f(1); factors.tech_purchase_multiplier = f(1);
+        factors.time_multiplier = f(1); factors.base_tech_multiplier = f(1); factors.ai_time_multiplier = f(1);
+        factors.corruption_time_multiplier = f(1); factors.factory_count = 1;
+        const auto offer = cp::prepare_production_offer(*upgrade, {}, factors);
+        expect(offer && offer.value().tech == 7, "galactic production offer consumes the upgrade's authored tech level");
+    }
     cp::CampaignSetupOptions opts;
     opts.players = {{{1, 1, 0}, "Side", true}, {{2, 2, 0}, "Neutral", true}};
     opts.types = {{1, "NumericShip"}};
@@ -371,6 +382,30 @@ void victory_authoring_contracts() {
     expect(static_cast<bool>(complete), "WGS-83 every sourced authored victory enum is accepted by campaign setup");
     if (complete) expect(complete.value().galaxy().victory->installed[10].kind == gc::VictoryKind::superweapon_kill_leader,
         "WGS-83 authored order reaches the last event condition before defaults");
+}
+// WGS-15/16: every authored Human_/AI_Victory_* parameter tag reaches the installed conditions of its own side: the human list's
+// parameters from the Human_* tags, the AI list's from the AI_* tags; an unauthored galactic control defaults to the whole galaxy.
+void victory_parameter_tags() {
+    auto d = data();
+    d.campaigns[0].human_victory_conditions = {"Galactic_Credits_Accrued"};
+    d.campaigns[0].ai_victory_conditions = {"Galactic_Credits_Accrued"};
+    d.campaigns[0].human_victory_credit_target = 17; d.campaigns[0].ai_victory_credit_target = 19;
+    d.campaigns[0].human_victory_cycle_limit = 23; d.campaigns[0].ai_victory_cycle_limit = 29;
+    d.campaigns[0].human_victory_galactic_control = Fixed::from_raw(Fixed::scale / 4);
+    d.campaigns[0].human_victory_faction_names = {"EMPIRE"}; d.campaigns[0].ai_victory_faction_names = {"REBEL"};
+    d.campaigns[0].human_victory_leader_names = {"LeaderA"}; d.campaigns[0].ai_victory_leader_names = {"LeaderB"};
+    const auto p = cp::plan_campaign_setup(d, types(), "Ordinary", options(2)).value();
+    const auto& rows = p.galaxy().victory->installed;
+    const auto side = [&](const gc::PlayerId player) {
+        const auto at = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.player == player; });
+        return at == rows.end() ? gc::VictoryParameters{} : at->parameters;
+    };
+    gc::VictoryParameters human, ai;
+    human.credits = 17; human.cycles = 23; human.control_fraction = Fixed::from_raw(Fixed::scale / 4);
+    human.factions = {"EMPIRE"}; human.leaders = {"LeaderA"};
+    ai.credits = 19; ai.cycles = 29; ai.factions = {"REBEL"}; ai.leaders = {"LeaderB"}; // no AI_Victory_Galactic_Control: the whole galaxy
+    expect(side(1) == human, "the starting faction's conditions carry exactly the Human_Victory_* parameter tags");
+    expect(side(2) == ai, "the other factions' conditions carry exactly the AI_Victory_* parameter tags");
 }
 void campaign_rules_flavour() {
     auto d = data();
@@ -1077,6 +1112,6 @@ void installed() {
 }
 } // namespace
 int case_galactic_campaign_setup_tests(int argc, const char* const[]) {
-    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); }
+    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); }
     return galactic_test::failures == 0 ? 0 : 1;
 }

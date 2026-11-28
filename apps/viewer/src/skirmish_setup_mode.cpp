@@ -517,10 +517,10 @@ bool SkirmishSetupMode::State::load() {
     }
     MenuTimeline::mark("text_database_loaded");
     resolve_factions();
-    auto page = assets::load_mega_texture_atlas(*filesystem, "data/art/textures/" + dialogs->skin.texture_file + ".mtd");
+    auto page = UiTextures::load_atlas(*filesystem, "data/art/textures/" + dialogs->skin.texture_file + ".mtd");
     if (!page) { failure = page.error().message; return false; }
-    atlas.emplace(std::move(page).value());
-    textures = std::make_unique<UiTextures>(*atlas, *filesystem);
+    atlas.emplace(std::move(page.value().atlas));
+    textures = std::move(page.value().textures);
     if (!textures->page_failure().empty()) { failure = textures->page_failure(); return false; }
     MenuTimeline::mark("ui_atlas_loaded");
     std::filesystem::path cache;
@@ -2214,5 +2214,9 @@ void SkirmishSetupMode::enable_back(const std::string&) { route_cancel(); }
 BaseButton* SkirmishSetupMode::back_button() const { return state_->staging_cancel; }
 
 bool SkirmishSetupMode::take_back() { return take_cancel(); }
+
+std::uint64_t SkirmishSetupMode::release_for_campaign() {
+    return state_->textures ? state_->textures->release_images() : 0;
+}
 
 } // namespace eawr::presentation::godot_backend

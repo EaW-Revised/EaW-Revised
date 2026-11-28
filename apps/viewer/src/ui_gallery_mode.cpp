@@ -122,12 +122,13 @@ bool UiGalleryMode::State::load() {
     }
     catalog.emplace(std::move(loaded_catalog.value()));
     const std::string mtd = "Data/Art/Textures/" + catalog->skin.texture_file + ".mtd";
-    auto loaded_atlas = assets::load_mega_texture_atlas(*filesystem, mtd);
+    auto loaded_atlas = UiTextures::load_atlas(*filesystem, mtd);
     if (!loaded_atlas) {
         failure = core::format_diagnostic(loaded_atlas.error());
         return false;
     }
-    atlas.emplace(std::move(loaded_atlas.value()));
+    atlas.emplace(std::move(loaded_atlas.value().atlas));
+    textures = std::move(loaded_atlas.value().textures);
     if (auto loaded_text = data::load_language_text_database(*filesystem, "ENGLISH")) {
         text_database.emplace(std::move(loaded_text.value()));
         text_lookup.emplace(*text_database);
@@ -149,7 +150,6 @@ bool UiGalleryMode::State::load() {
         return model::match_system_face(face, families).has_value();
     };
     theme_model.emplace(model::build_theme_model(sources, model::reference_space({width, height}, rules)));
-    textures = std::make_unique<UiTextures>(*atlas, *filesystem);
     if (!textures->page_failure().empty()) {
         failure = "atlas page: " + textures->page_failure();
         return false;

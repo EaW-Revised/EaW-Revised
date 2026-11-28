@@ -7,7 +7,7 @@ host (tools/release/signing_host/) or as a dry run anywhere, and never on a buil
   plan    <release-dir>                       classify every Windows executable in the archives; check the hashes
   sign    <release-dir> --out <signed-dir>    sign the allowlisted executables with Azure Artifact Signing (jsign)
   sign-test <eawr-signing-test.exe> --out <dir>  sign one throwaway binary with the same profile, to prove the route
-  finish  <release-dir> --signed <dir> --out <final-dir>
+  finish  <release-dir> --signed <dir> --out <final-dir> [--notes-file <release body>]
                                               put the signed files back, rewrite runtime.json, the folder SHA256SUMS,
                                               update-manifest.json and SHA256SUMS.txt (no credentials needed)
   verify  <release-dir> --final <final-dir>   prove the final set: same code bytes, every allowlisted file signed,
@@ -497,7 +497,9 @@ def _replace_hashes(node: Any, mapping: dict[str, str]) -> Any:
     return node
 
 
-def finish(release_dir: Path, signed_dir: Path, out_dir: Path) -> int:
+def finish(release_dir: Path, signed_dir: Path, out_dir: Path, notes_file: Path | None = None) -> int:
+    """Put the signed files back and rebuild the manifest and sums. `notes_file` (the release body) replaces the notes the
+    packager wrote: the launcher shows them, so a release packaged without notes can still carry them."""
     receipt_file = signed_dir / RECEIPT
     if not receipt_file.is_file():
         raise SigningError(f"{signed_dir}: no {RECEIPT}; nothing was signed (dry run?)")
@@ -541,7 +543,13 @@ def finish(release_dir: Path, signed_dir: Path, out_dir: Path) -> int:
     if manifest_file.is_file():
         old = json.loads(manifest_file.read_text(encoding="utf-8"))
         update_manifest.validate(old)
-        manifest = update_manifest.build(out_dir / old["archive"]["name"], old["version"], old["build_id"], old["channel"], old["notes"])
+        notes = old["notes"]
+        if notes_file is not None:
+            try:
+                notes = notes_file.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError) as error:
+                raise SigningError(f"cannot read --notes-file: {error}") from error
+        manifest = update_manifest.build(out_dir / old["archive"]["name"], old["version"], old["build_id"], old["channel"], notes)
         (out_dir / update_manifest.MANIFEST_NAME).write_text(update_manifest.render(manifest), encoding="utf-8", newline="\n")
     lines = []
     for name in old_sums:
@@ -752,6 +760,7 @@ def main(argv: list[str] | None = None, environ: dict[str, str] | None = None) -
     f.add_argument("release_dir", type=Path)
     f.add_argument("--signed", type=Path, required=True)
     f.add_argument("--out", type=Path, required=True)
+    f.add_argument("--notes-file", type=Path, help="release notes (the release body) for the final update-manifest.json")
     v = sub.add_parser("verify")
     v.add_argument("release_dir", type=Path)
     v.add_argument("--final", type=Path, required=True)
@@ -768,7 +777,7 @@ def main(argv: list[str] | None = None, environ: dict[str, str] | None = None) -
         if args.command == "sign-test":
             return sign_test(args.binary, args.out, environ, args.jar, None, args.osslsigncode or shutil.which("osslsigncode") or "")
         if args.command == "finish":
-            return finish(args.release_dir, args.signed, args.out)
+            return finish(args.release_dir, args.signed, args.out, args.notes_file)
         exe = args.osslsigncode or shutil.which("osslsigncode") or ""
         problems = verify(args.release_dir, args.final, exe, args.require_osslsigncode,
                           args.subject or environ.get("SIGNING_SUBJECT", ""))

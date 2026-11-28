@@ -358,7 +358,8 @@ void GalacticSession::defer_victory_tail(bool deferred) { impl_->victory_tail_de
 void GalacticSession::finish_victory_frame() {
     auto events = std::vector<GalacticEvent>(impl_->snapshot->events().begin(), impl_->snapshot->events().end());
     impl_->service_victory_tail(impl_->completed_tick ? impl_->completed_tick - 1 : 0, events);
-    impl_->snapshot = impl_->make_snapshot(std::move(events));
+    // Deferred inside a batch (#8524): the frame timer that follows republishes before anything reads this one.
+    impl_->publish_snapshot(std::move(events));
 }
 
 core::Result<bool> GalacticSession::apply_story_victory(PlayerId winner, bool suppress,

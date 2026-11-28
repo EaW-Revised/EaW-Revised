@@ -502,6 +502,7 @@ sim::tactical::VictoryRules victory_rules(const sim::tactical::TacticalSetup& se
     sim::tactical::VictoryRules rules;
     rules.condition = condition;
     for (const auto& type : tables.units) {
+        if (tables.is_script_named(type.id)) continue; // SSU-09: a lookup-only type is no roster member and decides no victory
         if (type.kind == units::UnitKind::station && type.victory_relevant) rules.starbase_types.push_back(type_id(type.id));
         if (type.victory_relevant) rules.relevant_types.push_back(type_id(type.id));
     }

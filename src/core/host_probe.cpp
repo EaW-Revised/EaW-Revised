@@ -12,6 +12,12 @@
 #endif
 #include <windows.h>
 #include <winioctl.h>
+#include <psapi.h>
+#elif defined(__linux__)
+#include <unistd.h>
+
+#include <fstream>
+#include <string>
 #endif
 
 namespace eawr::core::host {
@@ -28,6 +34,40 @@ std::uint64_t physical_memory_bytes() noexcept {
     if (GlobalMemoryStatusEx(&memory)) return memory.ullTotalPhys;
 #endif
     return 0;
+}
+
+ProcessMemory process_memory_bytes() noexcept {
+    ProcessMemory memory;
+#ifdef _WIN32
+    // K32GetProcessMemoryInfo lives in kernel32 on every supported Windows; looked up by name so no import library is added.
+    using Query = BOOL(WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    static const Query query = reinterpret_cast<Query>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo")));
+    if (query == nullptr) return memory;
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!query(GetCurrentProcess(), reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&counters), sizeof(counters))) return memory;
+    memory.resident_bytes = static_cast<std::uint64_t>(counters.WorkingSetSize);
+    memory.private_bytes = static_cast<std::uint64_t>(counters.PrivateUsage);
+#elif defined(__linux__)
+    std::ifstream in("/proc/self/statm", std::ios::binary);
+    std::uint64_t size = 0, resident = 0;
+    if (!(in >> size >> resident)) return memory;
+    const long page = sysconf(_SC_PAGESIZE);
+    const std::uint64_t bytes = page > 0 ? static_cast<std::uint64_t>(page) : 4096;
+    memory.resident_bytes = resident * bytes;
+    static_cast<void>(size);
+    // Linux has no private-bytes counter: the anonymous resident pages (RssAnon, kB) are the closest, the process's own heap and stacks.
+    std::ifstream status("/proc/self/status", std::ios::binary);
+    for (std::string line; std::getline(status, line);) {
+        if (line.rfind("RssAnon:", 0) != 0) continue;
+        std::uint64_t kib = 0;
+        for (const char c : line) if (c >= '0' && c <= '9') kib = kib * 10 + static_cast<std::uint64_t>(c - '0');
+        memory.private_bytes = kib * 1024;
+        break;
+    }
+#endif
+    return memory;
 }
 
 std::optional<bool> volume_seek_penalty(const wchar_t drive_letter) noexcept {

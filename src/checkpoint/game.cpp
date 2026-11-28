@@ -399,7 +399,7 @@ core::Result<campaign::BattleResult> decode_result(std::span<const std::uint8_t>
     const auto forces = count(gc::galactic_max_objects, 14);
     for (std::uint32_t i = 0; i < forces; ++i) {
         campaign::ForceResult row; row.id = in.u64(); const auto disposition = in.u8();
-        if (disposition > static_cast<std::uint8_t>(campaign::ForceDisposition::destroy_after_tactical))
+        if (disposition > static_cast<std::uint8_t>(campaign::ForceDisposition::despawned))
             return fail<Result>("section tactical return: invalid disposition", path);
         row.disposition = static_cast<campaign::ForceDisposition>(disposition); row.final_blow_player = in.u32();
         row.hero_defeated = flag(); result.forces.push_back(row);

@@ -303,6 +303,15 @@ core::Result<void> GalacticSession::Impl::finish_corruption_mission(std::uint64_
         ++usage->uses[static_cast<std::size_t>(mission->choice.type)];
     }
     mission->state = state;
+    // WGM-81, SND-69: a corruption mission's result voices the chosen slot's authored speech to the local acting owner,
+    // the same filter as the direct path (WGCH-09/128). A cancelled request voices nothing. "When permitted" is unverified.
+    if (feedback_notice_handler && observer && state != CorruptionMissionState::cancelled && std::find(observer->human_observers.begin(),
+            observer->human_observers.end(), mission->player) != observer->human_observers.end()) {
+        GalacticFeedbackNotice notice{state == CorruptionMissionState::succeeded ? GalacticFeedbackNotice::Kind::corruption_success_voiced
+            : GalacticFeedbackNotice::Kind::corruption_failure_voiced, mission->player, mission->planet, 0};
+        notice.slot = static_cast<std::uint8_t>(mission->choice.slot);
+        feedback_notice_handler(notice);
+    }
     if (corruption_result_handler) {
         auto notified = corruption_result_handler(*mission);
         if (!notified) return notified;
@@ -786,6 +795,13 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
         if (!queued) { failed = true; return; }
         if (!queued.value()) { touch_abilities(); return reject(); }
         ability_host->missions.push_back(mission);
+        // An accepted mission begins: the chosen slot's authored commencing speech reaches the local acting owner.
+        if (feedback_notice_handler && observer && std::find(observer->human_observers.begin(), observer->human_observers.end(),
+                actor.owner) != observer->human_observers.end()) {
+            GalacticFeedbackNotice notice{GalacticFeedbackNotice::Kind::corruption_commencing_voiced, actor.owner, prepared.planet, events.size()};
+            notice.slot = static_cast<std::uint8_t>(prepared.corruption.slot);
+            feedback_notice_handler(notice);
+        }
     } else {
         if (usage->uses[static_cast<std::size_t>(choice.type)] == std::numeric_limits<std::uint32_t>::max()) { touch_abilities(); return reject(); }
         auto started = begin_corruption(prepared.planet, choice.type, Fixed::from_integer(5).value());

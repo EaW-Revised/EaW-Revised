@@ -561,8 +561,9 @@ void EawrProductionPanel::_draw() {
     const float timer_scale = static_cast<float>(timer_space.scale);
     Vector2 timer_centre(30.0F * timer_scale, 60.0F * timer_scale);
     if (setup_.garrison_respawn_counter) {
-        garrison_timer_.draw(*this, *setup_.garrison_respawn_counter, timer_centre,
-            timer_space.scale, view_.garrison_progress);
+        // HCB-62 (legacy #3808): the original creates, places, shows and updates the garrison respawn
+        // indicator but never renders it, so nothing is drawn here. Its row slot stays: once the
+        // indicator exists, the next timer sits one scaled icon width (plus 5) to its right.
         garrison_timer_created_ = garrison_timer_created_ || view_.garrison_progress.has_value();
         if (garrison_timer_created_ && garrison_timer_.icon.is_valid()) timer_centre.x +=
             (static_cast<float>(garrison_timer_.icon->get_width()) * setup_.garrison_respawn_counter->button.scale + 5.0F) * timer_scale;
@@ -734,7 +735,6 @@ std::string EawrProductionPanel::report_json() const {
            << ", \"tactical_tech\": " << json(tech_text_)
            << ", \"tactical_tech_rect\": " << rect_json(tactical_tech_.text_rect)
            << ", \"garrison_timer_progress\": " << (view_.garrison_progress ? std::to_string(*view_.garrison_progress) : "null")
-           << ", \"garrison_timer_rect\": " << rect_json(garrison_timer_.icon_rect)
            << ", \"reinforcement_timer_progress\": " << (view_.reinforcement_progress ? std::to_string(*view_.reinforcement_progress) : "null")
            << ", \"reinforcement_timer_rect\": " << rect_json(reinforcement_timer_.icon_rect)
            << ", \"queue\": [";

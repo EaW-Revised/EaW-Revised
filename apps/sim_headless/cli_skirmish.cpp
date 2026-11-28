@@ -236,9 +236,13 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
     sk::drop_skipped_menu_options(economy.value(), skipped_types, &dropped);
     for (const auto& line : dropped) std::cerr << line << '\n';
     std::map<tactical::PlayerId, std::string> factions;
-    for (const auto& player : start.players) factions.emplace(player.player.player_id, player.faction);
+    std::set<tactical::PlayerId> human_seats;
+    for (const auto& player : start.players) {
+        factions.emplace(player.player.player_id, player.faction);
+        if (player.human) human_seats.insert(player.player.player_id);
+    }
     auto scoring = eawr::platform::BattleScoring::create(*loaded.filesystem, loaded.catalog->catalog,
-        tables, std::move(factions), fixture.map);
+        tables, std::move(factions), fixture.map, inputs.local_player, std::move(human_seats));
     if (!scoring) return fail(scoring.error());
     const bool tracing = !options.ai_trace_path.empty();
     auto journal = tracing ? std::make_shared<eawr::script::foc::AiJournal>() : nullptr;

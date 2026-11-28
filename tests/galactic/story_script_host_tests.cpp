@@ -1,6 +1,7 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
@@ -539,6 +540,31 @@ bool nil_global(auth::ScriptScheduler& scripts, std::uint64_t instance, std::str
 const auto n7 = eawr::script::numeric::LuaNumber(7).repr;
 const auto n11 = eawr::script::numeric::LuaNumber(11).repr;
 const auto n9 = eawr::script::numeric::LuaNumber(9).repr;
+
+// #8532: the scoring module's Galactic mode-start event runs after its definitions, with the campaign's name; what its handler
+// publishes through GlobalValue.Set is a starting value too. No campaign name: the event does not run.
+void scoring_mode_start(const std::filesystem::path& root) {
+    auth::SessionConfig config;
+    config.seed = 78; config.galactic_clock = true; config.tick_duration = {1, 30};
+    const std::string module =
+        "function Base_Definitions() GlobalValue.Set(\"BASE_MARK\", 1) end\n"
+        "function Game_Mode_Starting_Event(mode, map)\n"
+        "  if StringCompare(mode, \"GALACTIC\") then GlobalValue.Set(\"MODE_MAP\", tostring(map)) else GlobalValue.Set(\"WRONG_MODE\", 1) end\n"
+        "end\n";
+    const auto named = scoring_fixture(root, "mode-named", std::string(scoring_constants), module);
+    cpn::GalacticStoryPlayers players;
+    players.campaign_name = "Test_Campaign";
+    take(cpn::create_galactic_story_scheduler(*named.content, config, false, players));
+    const auto found = named.content->initial_globals().find("MODE_MAP");
+    expect(named.content->scoring_notes().empty() && found != named.content->initial_globals().end()
+        && std::get_if<std::string>(&found->second.data) && *std::get_if<std::string>(&found->second.data) == "TEST_CAMPAIGN"
+        && named.content->initial_globals().contains("BASE_MARK") && !named.content->initial_globals().contains("WRONG_MODE"),
+        "the scoring module's Galactic mode start publishes the campaign name, upper case as the engine passes it, next to the definitions' values");
+    const auto unnamed = scoring_fixture(root, "mode-unnamed", std::string(scoring_constants), module);
+    take(cpn::create_galactic_story_scheduler(*unnamed.content, config, false, {}));
+    expect(unnamed.content->initial_globals().contains("BASE_MARK") && !unnamed.content->initial_globals().contains("MODE_MAP"),
+        "without a campaign name only the definitions run");
+}
 
 void scoring_definitions(const std::filesystem::path& root) {
     auth::SessionConfig config;
@@ -1179,6 +1205,107 @@ end
         newer.id = 41;
     }
 }
+// #7132: Player.Get_Credits / Get_Tech_Level read the published economy; Set_Tech_Level / Lock_Tech / Unlock_Tech stage one story-effect
+// command each (the session applies it through the story reward provider, tested in story_player_effects_tests). A bad argument is a
+// named fault of that script thread and stages nothing. A restored scheduler carries on from the same point on every worker count.
+std::string effect_line(const auth::ScriptCommand& command) {
+    std::string out;
+    for (const auto& argument : command.arguments) {
+        const auto* text = std::get_if<std::string>(&argument.data);
+        out += (text ? *text : std::string("?")) + "|";
+    }
+    return out;
+}
+std::vector<std::string> effect_lines(const auth::ServiceReport& report) {
+    std::vector<std::string> lines;
+    for (const auto& command : report.commands)
+        if (command.verb == cpn::verb_story_effect) lines.push_back(effect_line(command));
+    return lines;
+}
+void player_economy_and_effects(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
+    auto setup = gc::synthetic_galaxy(shape);
+    const auto whole = [](std::int64_t n) { return take(Fixed::from_integer(n)); };
+    setup.player_economy = gc::PlayerEconomySetup{{{1, whole(700), whole(10000), 2, 5}, {2, whole(900), whole(10000), 4, 5}}};
+    auto world = take(gc::GalacticSession::create(setup));
+    const auto published = world.snapshot();
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Copper", "Indigo"};
+    players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
+    players.types = {{"Hero_Probe", 70}};
+    const auto reader = [&] { return published; };
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "effects_" + std::to_string(workers), R"LUA(
+function main()
+    local player = Find_Player("Copper")
+    Credits = player.Get_Credits()
+    Tech = player.Get_Tech_Level()
+    OtherCredits = Find_Player("Indigo").Get_Credits()
+    OtherTech = Find_Player("Indigo").Get_Tech_Level()
+    player.Set_Tech_Level(Tech + 1)
+    player.Lock_Tech(Find_Object_Type("Hero_Probe"))
+    player.Unlock_Tech(Find_Object_Type("Hero_Probe"))
+    coroutine.yield(true)
+    player.Set_Tech_Level(Tech + 3)
+end
+)LUA", false, 4242, executor, players, reader);
+        expect(run.first.diagnostics.empty() && integer_global(run, "Credits") == 700 && integer_global(run, "Tech") == 2
+            && integer_global(run, "OtherCredits") == 900 && integer_global(run, "OtherTech") == 4,
+            "Get_Credits and Get_Tech_Level answer the published economy of each player, case " + std::to_string(workers));
+        const auto first = effect_lines(run.first);
+        expect(first == (std::vector<std::string>{"SET_TECH_LEVEL|1|Copper|3|", "LOCK_UNIT|1|Hero_Probe||", "BUILDABLE_UNIT|1|Hero_Probe||"}),
+            "the three effects stage the story reward of their name, in script order, for the calling player");
+        const auto saved = take(run.scripts.save());
+        auto restored = take(cpn::create_galactic_story_scheduler(*run.content, story_config(4242), false, players, reader));
+        take(restored.load(saved));
+        expect(take(restored.state_hash()) == take(run.scripts.state_hash()), "a restored scheduler matches after the effects were staged");
+        auth::ServiceOptions options; options.time_tick = 2;
+        const auto next = take(run.scripts.service(executor, options));
+        const auto loaded = take(restored.service(executor, options));
+        expect(effect_lines(next) == std::vector<std::string>{"SET_TECH_LEVEL|1|Copper|5|"} && effect_lines(loaded) == effect_lines(next),
+            "the restored script continues with the one effect it had left, and the staged ones do not repeat");
+        const auto hash = take(run.scripts.state_hash());
+        expect(take(restored.state_hash()) == hash, "restored continuation matches");
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "effects and reads agree across worker counts");
+    }
+
+    // Faults: each is one thread's fault, named by the call; nothing is staged; the other threads run on.
+    auto bad = run_scripted(root, "effects_faults", R"LUA(
+function F1() Find_Player("Copper").Set_Tech_Level(-1) end
+function F2() Find_Player("Copper").Set_Tech_Level(1.5) end
+function F3() Find_Player("Copper").Set_Tech_Level("two") end
+function F4() Find_Player("Copper").Lock_Tech(nil) end
+function F5() Find_Player("Copper").Unlock_Tech(5) end
+function F6() Find_Player("Copper").Lock_Tech(Find_Player("Indigo")) end
+function F7() Find_Player("Copper").Set_Tech_Level() end
+function F8() Find_Player("Copper").Unlock_Tech(Find_Object_Type("Absent_Type")) end
+function main()
+    for i = 1, 8 do Create_Thread("F" .. i) end
+    coroutine.yield(true)
+    Alive = true
+end
+)LUA", false, 4242, eawr::sim::InlineExecutor{}, players, reader);
+    std::size_t named{};
+    for (const auto& row : bad.first.diagnostics)
+        for (const auto* api : {"Set_Tech_Level", "Lock_Tech", "Unlock_Tech"})
+            if (row.message.find(api) != std::string::npos) { ++named; break; }
+    expect(named >= 8 && effect_lines(bad.first).empty(), "each bad argument is a fault named by its call and stages nothing");
+    auth::ServiceOptions options; options.time_tick = 2;
+    static_cast<void>(take(bad.scripts.service(eawr::sim::InlineExecutor{}, options)));
+    expect(flag_global(bad, "Alive"), "the main thread runs on after the faulty threads");
+
+    // No economy published: the read is a named fault, not a made-up zero.
+    auto none = run_scripted(root, "effects_no_economy", R"LUA(
+function main() Credits = Find_Player("Copper").Get_Credits() end
+)LUA", false, 4242, eawr::sim::InlineExecutor{}, players, {});
+    std::size_t unavailable{};
+    for (const auto& row : none.first.diagnostics) if (row.message.find("Get_Credits") != std::string::npos) ++unavailable;
+    expect(unavailable == 1 && !number_global(none, "Credits"), "Get_Credits without a published economy is one named fault and no value");
+}
 void advisor_hints_stub(const std::filesystem::path& root) {
     cpn::GalacticStoryPlayers players{}; players.factions = {"Copper"}; players.players = {{1, "Copper", "Normal"}};
     std::string reference;
@@ -1346,6 +1473,13 @@ function Base_Definitions()
     First_Weight = Types.Weights[1]
     Second_Weight = Types.Weights[2]
     Other_Count = table.getn(Other.Names)
+    Surplus = WeightedTypeList.Create()
+    Surplus_Ok = pcall(Surplus.Parse, {"a", "b", "c"}, {1, 2, 3, 4})
+    Surplus_Count = table.getn(Surplus.Names)
+    Short = WeightedTypeList.Create()
+    Short_Ok = pcall(Short.Parse, {"a", "b", "c", "d"}, {5, 6, 7})
+    Short_Count = table.getn(Short.Names)
+    Short_Weight = Short.Weights[2]
 end
 function main() Done = 1; coroutine.yield(true) end
 )LUA");
@@ -1369,7 +1503,10 @@ function main() Done = 1; coroutine.yield(true) end
     const eawr::sim::InlineExecutor executor;
     take(content->reconcile(scripts, std::vector{actor}, executor));
     const auto report = take(content->service(scripts, 1, executor));
-    expect(report.diagnostics.empty(), "start-time object bindings run Base_Definitions without a diagnostic");
+    // The one diagnostic is the Short list's mismatch warning below (GOL-18): logged once, nonfatal, nothing else.
+    expect(report.diagnostics.size() == 1 && report.diagnostics.front().code == std::string(auth::codes::script_warning)
+        && report.diagnostics.front().message.find("types and weights are mismatched") != std::string::npos,
+        "start-time object bindings run Base_Definitions with only the one weight-mismatch warning");
     const auto instance = (std::uint64_t{1} << 40) + 40;
     const auto handle_id = [&](const char* name, std::uint32_t kind) -> std::optional<std::uint64_t> {
         const auto value = take(scripts.read_global(instance, name));
@@ -1410,6 +1547,17 @@ function main() Done = 1; coroutine.yield(true) end
     const auto second_name = take(scripts.read_global(instance, "Second_Name"));
     expect(first_name && std::get<std::string>(first_name->data) == "FIGHTER" && second_name
         && std::get<std::string>(second_name->data) == "BOMBER", "WeightedTypeList.Parse retains upper-case names in order");
+    // GOL-18: the names drive the pass. Surplus weights are ignored; a name with no weight logs one warning, keeps the pairs
+    // before it and the call returns normally (the script is not stopped).
+    const auto truth = [&](const char* name) -> std::optional<bool> {
+        const auto value = take(scripts.read_global(instance, name));
+        const auto* flag = value ? std::get_if<bool>(&value->data) : nullptr;
+        return flag ? std::optional<bool>(*flag) : std::nullopt;
+    };
+    expect(truth("Surplus_Ok") == true && number("Surplus_Count") == Num(3),
+        "WeightedTypeList.Parse ignores weights beyond the last name without an error");
+    expect(truth("Short_Ok") == true && number("Short_Count") == Num(3) && number("Short_Weight") == Num(6),
+        "WeightedTypeList.Parse keeps the pairs before a name without a weight and the call does not fail");
 }
 
 void object_binding_primitives() {
@@ -1780,7 +1928,12 @@ void story_world_reads(const std::filesystem::path& root) {
     std::filesystem::remove_all(root / "equations");
     write(data / "xml" / "ai" / "perceptualequations" / "probe.xml", "<?xml version=\"1.0\" ?>\n<Equations>\n"
         "\t<Probe_Wealthy>\n\t\tVariable_Target.BaseIncome > 0.5\n\t</Probe_Wealthy>\n"
-        "\t<Probe_Surface>\n\t\tVariable_Target.IsSurfaceAccessible\n\t</Probe_Surface>\n</Equations>\n");
+        "\t<Probe_Surface>\n\t\tVariable_Target.IsSurfaceAccessible\n\t</Probe_Surface>\n"
+        // WGA-288: the player's own original identities, a requested count, a complete-only flag and a type nothing carries.
+        "\t<Probe_Has>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"Probe_Ship\", Parameter_Only_Consider_Complete = 1.0})\n\t</Probe_Has>\n"
+        "\t<Probe_Has_Two>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"Probe_Ship\", Parameter_Count = 2})\n\t</Probe_Has_Two>\n"
+        "\t<Probe_Has_None>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"No_Such_Type\"})\n\t</Probe_Has_None>\n"
+        "\t<Probe_Has_Zero>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"No_Such_Type\", Parameter_Count = 0})\n\t</Probe_Has_Zero>\n</Equations>\n");
     eawr::vfs::MountSpec mount; mount.layer_id = "story-world-equations"; mount.data_root = data;
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
 
@@ -1813,6 +1966,19 @@ function main()
     SurfaceFails = not pcall(EvaluatePerception, "Probe_Surface", owner, planets[1])
     NoIncomeFails = not pcall(EvaluatePerception, "Probe_Wealthy", owner, planets[3])
     DestroyedFails = not pcall(planets[1].Is_Planet_Destroyed)
+    local indigo, copper = Find_Player("Indigo"), Find_Player("Copper")
+    HasError = ""
+    local function ask(name, who)
+        local ok, value = pcall(EvaluatePerception, name, who)
+        if ok then return value end
+        HasError = HasError .. name .. ": " .. tostring(value) .. "; "
+        return -1
+    end
+    OwnHas = ask("Probe_Has", indigo)
+    OtherHas = ask("Probe_Has", copper)
+    NeedTwo = ask("Probe_Has_Two", indigo)
+    NoType = ask("Probe_Has_None", indigo)
+    ZeroMet = ask("Probe_Has_Zero", copper)
     Done = true
 end
 )LUA";
@@ -1834,10 +2000,169 @@ end
             "EvaluatePerception reads the campaign's base income for a planet, and for a unit its planet (GA-13)");
         expect(flag_global(run, "SurfaceFails") && flag_global(run, "NoIncomeFails") && flag_global(run, "DestroyedFails"),
             "a lookup the completed world cannot answer is a script error, never a made-up number (GA-11, GA-13)");
+        const auto has_error = take(run.scripts.read_global(run.instance, "HasError"));
+        expect(integer_global(run, "OwnHas") == 1 && integer_global(run, "OtherHas") == 0 && integer_global(run, "NeedTwo") == 0
+            && integer_global(run, "NoType") == 0 && integer_global(run, "ZeroMet") == 1,
+            std::string("script said [") + (has_error && std::get_if<std::string>(&has_error->data) ? *std::get_if<std::string>(&has_error->data) : std::string("-")) + "]; Variable_Self.HasUnit counts the player's own original identities against the requested count; an unknown type matches nothing; a count of zero is met (WGA-288)");
         const auto hash = take(run.scripts.state_hash());
         if (reference.empty()) reference = hash;
         expect(hash == reference, "story world reads agree across worker counts");
     }
+}
+
+// #7132 (legacy #6825, #7066, #6826): Create_Thread.Is_Thread_Active (L-50) and Assemble_Fleet (WST-98).
+std::string text_global(Scripted& run, std::string_view name) {
+    const auto value = take(run.scripts.read_global(run.instance, name));
+    const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
+    return text ? *text : std::string{};
+}
+
+void thread_and_fleet_assembly(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    // One player, two planets, three fleets of two members: fleets 0 and 2 orbit one planet, fleet 1 the other.
+    gc::SyntheticGalaxyOptions shape; shape.players = 1; shape.planets = 2; shape.fleets_per_player = 3; shape.members_per_fleet = 2;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const auto base = world.snapshot();
+    const std::vector<gc::Fleet> fleets(base->fleets().begin(), base->fleets().end());
+    expect(fleets.size() == 3 && fleets[0].orbit == fleets[2].orbit && fleets[0].orbit != fleets[1].orbit,
+        "the fixture galaxy has two fleets at one planet and one at another");
+    const auto actor_of = [&](const gc::Fleet& fleet, std::size_t member, gc::TypeId type) {
+        gc::CensusObject row{}; row.id = fleet.members.at(member).id; row.original_type = row.current_type = type; row.owner = 1;
+        row.planet = fleet.orbit; row.container = fleet.id;
+        return row;
+    };
+    gc::CensusObject landed{}; landed.id = 900; landed.original_type = landed.current_type = 75; landed.owner = 1; landed.planet = fleets[0].orbit;
+    gc::NativeSnapshotChanges changes;
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{
+        actor_of(fleets[0], 0, 71), actor_of(fleets[0], 1, 72), actor_of(fleets[1], 0, 73), actor_of(fleets[2], 0, 74), landed});
+    const std::shared_ptr<const gc::GalacticSnapshot> published = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Copper"};
+    players.players = {{1, "Copper", "Normal"}};
+    players.types = {{"Unit_A1", 71}, {"Unit_A2", 72}, {"Unit_B1", 73}, {"Unit_C1", 74}, {"Unit_L", 75}};
+    players.planets = {{"Planet_Probe", fleets[0].orbit}};
+    const std::string body = R"LUA(
+function Worker() end
+function main()
+    local id = Create_Thread("Worker")
+    SlotId = id
+    IsActive = Create_Thread.Is_Thread_Active(id)
+    BeyondActive = Create_Thread.Is_Thread_Active(id + 50)
+    NegativeActive = Create_Thread.Is_Thread_Active(-1)
+    Create_Thread.Kill(id)
+    EndedActive = Create_Thread.Is_Thread_Active(id)
+    BadTypeFails = not pcall(Create_Thread.Is_Thread_Active, "x")
+    BadCountFails = not pcall(Create_Thread.Is_Thread_Active, 1, 2)
+    local a1 = Find_First_Object("Unit_A1")
+    local a2 = Find_First_Object("Unit_A2")
+    local b1 = Find_First_Object("Unit_B1")
+    local c1 = Find_First_Object("Unit_C1")
+    local landed = Find_First_Object("Unit_L")
+    Single = Assemble_Fleet({a1})
+    Pair = Assemble_Fleet({a2, a1})
+    WithPlanet = Assemble_Fleet({FindPlanet("Planet_Probe"), a1})
+    OnlyPlanet = Assemble_Fleet({FindPlanet("Planet_Probe")})
+    local ok, err = pcall(Assemble_Fleet, {a1, b1})
+    ApartFails = not ok
+    ApartMessage = err
+    ok, err = pcall(Assemble_Fleet, {a1, c1})
+    MergeFails = not ok
+    MergeMessage = err
+    ok, err = pcall(Assemble_Fleet, {landed})
+    LandedFails = not ok
+    LandedMessage = err
+    NotTableFails = not pcall(Assemble_Fleet, a1)
+    EmptyFails = not pcall(Assemble_Fleet, {})
+    CountFails = not pcall(Assemble_Fleet, {a1}, {a2})
+    Done = true
+end
+)LUA";
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "assemble_" + std::to_string(workers), body, false, 4242, executor, players, [&] { return published; });
+        expect(run.first.diagnostics.empty() && flag_global(run, "Done"), "the thread and fleet script runs to its end without a diagnostic");
+        expect(flag_global(run, "IsActive") && !flag_global(run, "BeyondActive") && !flag_global(run, "NegativeActive")
+            && flag_global(run, "EndedActive") && flag_global(run, "BadTypeFails") && flag_global(run, "BadCountFails"),
+            "Is_Thread_Active is false below zero and at or beyond the slots ever created, true in range even after the thread ended (L-50)");
+        const auto fleet_id = [&](std::string_view name) -> std::uint64_t {
+            const auto value = take(run.scripts.read_global(run.instance, name));
+            const auto* handle = value ? std::get_if<auth::Handle>(&value->data) : nullptr;
+            return handle ? handle->id : 0;
+        };
+        expect(fleet_id("Single") == fleets[0].id && fleet_id("Pair") == fleets[0].id,
+            "Assemble_Fleet of one unit, or of units of one fleet, answers that fleet (WST-98)");
+        expect(fleet_id("WithPlanet") == fleets[0].id && fleet_id("OnlyPlanet") == 0 && !flag_global(run, "OnlyPlanet"),
+            "a planet takes no part in the assembly: beside a unit it is skipped, alone the call answers nothing");
+        expect(flag_global(run, "ApartFails") && text_global(run, "ApartMessage").find("same planet") != std::string::npos,
+            "units at different planets are refused with the debug build's reason");
+        expect(flag_global(run, "MergeFails") && text_global(run, "MergeMessage").find("merging fleets is not hosted") != std::string::npos,
+            "units of two fleets at one planet are a named unsupported fault, never a half assembly");
+        expect(flag_global(run, "LandedFails") && text_global(run, "LandedMessage").find("landed unit") != std::string::npos,
+            "a unit outside every fleet is a named unsupported fault");
+        expect(flag_global(run, "NotTableFails") && flag_global(run, "EmptyFails") && flag_global(run, "CountFails"),
+            "a non-table, an empty table and a wrong parameter count are script errors");
+        const auto hash = take(run.scripts.state_hash());
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "thread and fleet answers agree across worker counts");
+    }
+}
+
+// #7132: Player.Give_Money and a game object's Despawn reach the ordered immediate effects, like Spawn_Unit and Prevent_AI_Usage.
+void story_money_and_despawn(const std::filesystem::path& root) {
+    const std::string body = R"LUA(
+function main()
+    local player = Find_Player("Copper")
+    player.Give_Money(250)
+    player.Give_Money(-50)
+    local list = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), player)
+    list[1].Despawn()
+    Done = true
+end
+)LUA";
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto log = std::make_shared<SpawnLog>();
+        auto run = run_spawn(root, "money_" + std::to_string(workers), body, log, executor);
+        expect(run.first.diagnostics.empty() && flag_global(run, "Done"), "Give_Money and Despawn raise no diagnostic");
+        expect(log->actions == (std::vector<std::string>{"galactic.give_money:2/1", "galactic.give_money:2/1",
+            "galactic.spawn_unit:2/1:1/9:3/70", "galactic.object_despawn:1/500"}),
+            "Give_Money names the player and Despawn the object, in script order, through the immediate effects");
+        const auto hash = take(run.scripts.state_hash());
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "Give_Money and Despawn scripts agree across worker counts");
+    }
+    // Bad arguments are named faults of that thread and ask the world for nothing.
+    auto bad_log = std::make_shared<SpawnLog>();
+    auto bad = run_spawn(root, "money_bad", R"LUA(
+function F1() Find_Player("Copper").Give_Money() end
+function F2() Find_Player("Copper").Give_Money("five") end
+function F3() Find_Player("Copper").Give_Money(1, 2) end
+function F4() FindPlanet("Planet_Probe").Despawn(1) end
+function main()
+    for i = 1, 4 do Create_Thread("F" .. i) end
+    coroutine.yield(true)
+    Alive = true
+end
+)LUA", bad_log);
+    std::size_t named{};
+    for (const auto& row : bad.first.diagnostics)
+        if (row.message.find("Give_Money requires") != std::string::npos || row.message.find("Despawn requires") != std::string::npos) ++named;
+    expect(named == 4 && bad_log->actions.empty(), "each bad Give_Money or Despawn call is a named fault and stages nothing");
+    // The story scripts' world host gets the removal verb the object scripts' host has (the AI runtime adds it for a story that asks for immediate effects).
+    cpn::GalacticWorldImmediateRules rules;
+    cpn::add_galactic_despawn_rule(rules);
+    expect(rules.verbs.contains("galactic.object_despawn"), "the despawn rule adds the script removal verb to a world host's rules");
+    // A story naming Give_Money asks for the ordered native service (the scan has no other way to know a script needs it).
+    const auto data = root / "money_scope" / "loose";
+    std::filesystem::remove_all(root / "money_scope");
+    write(data / "scripts" / "story" / "Rand_Script.lua", "function main() Find_Player('Copper').Give_Money(5) end");
+    eawr::vfs::MountSpec mount; mount.layer_id = "story-money-scope"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const std::vector<st::SubPlotDef> plots{sub("R.xml", "Rand_Script", {})};
+    expect(take(cpn::GalacticStoryScripts::load(files, plots))->uses_immediate_effects(),
+        "a story naming Give_Money asks for the ordered native service");
 }
 } // namespace
 
@@ -1849,6 +2174,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         host(root);
         pending_call_checkpoint(root);
         scoring_definitions(root / "scoring");
+        scoring_mode_start(root / "scoring-mode");
         scoring_restore(root / "scoring-restore");
         distribution_draw_bits(root / "random");
         distribution_contract(root / "random");
@@ -1859,9 +2185,12 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         game_mode_and_human(root / "human-mode");
         planet_lookup(root / "planets");
         live_object_and_difficulty(root / "objects");
+        player_economy_and_effects(root / "effects");
         advisor_hints_stub(root / "hints");
         spawn_bindings(root / "spawn");
         story_world_reads(root / "world-reads");
+        thread_and_fleet_assembly(root / "assemble");
+        story_money_and_despawn(root / "money");
         object_binding_primitives();
         object_perception_unavailable();
         object_sale_bindings();

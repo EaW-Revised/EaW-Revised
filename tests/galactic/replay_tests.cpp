@@ -250,7 +250,7 @@ void payloads() {
     const galactic::CommandPayload tactical = galactic::TacticalLayerCommand{99, 3, {1, 2, 3}};
     const galactic::CommandPayload leave = galactic::SeatLeave{};
     const galactic::CommandPayload rejoin = galactic::SeatRejoin{};
-    const galactic::CommandPayload role = galactic::AssignBattleTeamRole{99, galactic::BattleTeamRole::spectate};
+    const galactic::CommandPayload role = galactic::JoinBattleSide{99, galactic::BattleJoinSide::second};
     expect(galactic::layer_of(set_owner) == CommandLayer::session && galactic::opcode_of(set_owner) == 62,
         "debug set-owner is session opcode 62");
     expect(galactic::layer_of(set_orbit) == CommandLayer::session && galactic::opcode_of(set_orbit) == 63,

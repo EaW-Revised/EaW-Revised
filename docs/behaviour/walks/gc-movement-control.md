@@ -137,7 +137,7 @@ Integration: **new GC result reconciliation**, existing tactical victory/retreat
 
 | ID | Rule and conditions, in return order | Source | Ours |
 |---|---|---|---|
-| WGM-55 | Ordinary land return reflects tactical losses, reoptimizes transports and applies explicit player surface retreat. Ordinary space return snapshots the two fleet groups before cleanup, reflects losses, removes deleted fleet references, reoptimizes groups, then retreats the explicit retreat player or the nonwinner when no explicit retreat player exists. Local-player linked-sandbox exceptions skip part of ordinary loss processing; corruption missions use WGM-81. | debug build EGM-24 | missing |
+| WGM-55 | Ordinary land return reflects tactical losses, reoptimizes transports and applies explicit player surface retreat. Ordinary space return snapshots the two fleet groups before cleanup, reflects losses, removes deleted fleet references, reoptimizes groups, then retreats the explicit retreat player or the nonwinner when no explicit retreat player exists. Local-player linked-sandbox exceptions skip part of ordinary loss processing; corruption missions use WGM-81. | debug build EGM-24 | applied for the tactical space return (legacy EAWR-8672): `src/campaign/tactical_return.cpp#plan_tactical_return` designates the nonwinner when no explicit retreat player exists and it still has a mobile live fleet in orbit; the fleet filter (a member that is hyperspace-eligible and not combat-skipping, so an orbital structure stand-in stays) is our reading of the rule, not retail evidence; the auto-resolve return and a land return are unchanged (WGM-201) |
 | WGM-56 | Loss reconciliation first sends health-zero notifications for marked nonheroes and empty/marked fleet or transport containers. It next destroys marked non-container objects with hero-defeat/story hooks; destroy-after-tactical objects can be removed even without a death mark. Destroy marked containers in a final pass, then remove escort objects. Surviving GC identities remain rather than being rebuilt from winning unit types. | debug build EGM-25 | missing |
 | WGM-57 | Reevaluate parent bases outside the corruption-mission branch. Land attacker victory clears ground specials, hostile starbase/space specials, stops both production queues and fixes built tactical persistence. Space return with no tactical dummy station clears galactic starbase; otherwise recalculate level from the tactical station, clamp to **min(old level, recalculated level)** and walk predecessor base types down to that level. Combat cannot upgrade the station. | debug build EGM-26 | missing |
 | WGM-58 | Before ending the ordinary conflict, revalidate ground and space production against returned base state; attacker-win base reevaluation additionally checks the affected layer at level **0**. A departing space-side owner can clear its starbase/space-special state. No direct assignment of planet political owner to winner occurs in the inspected base reevaluation; control uses WGM-65 onward. | debug build EGM-24, EGM-26 | missing |
@@ -995,8 +995,11 @@ The session publishes its alert to such a player only while a human side is voti
 (neither Begin nor Auto-Resolve nor the timeout default). The prompt closes when the battle starts, the fight is
 auto-resolved or a side retreats; the passive progress dialog for a fight being auto-resolved is unchanged (WAR-66/67).
 
-For this deterministic session policy, any no choice selects auto-resolve and yes choices from every
-voting (human) side select Begin. A side can vote once; stale/conflicting/unauthorized choices are execution refusals
+For this deterministic session policy (owner rule of 2026-11-28, "Fight trumps Auto-Resolve"), the first Begin choice
+from any voting (human) side starts the battle at once, with no other vote needed; Auto-Resolve is selected only when every
+voting side chose it, and until then the side that chose it keeps waiting for its opponent. The timeout is unchanged: a
+side that has not voted by then counts as Begin. A side can vote once (a co-op teammate's later choice is refused: the
+first choice of a side is that side's vote); stale/conflicting/unauthorized choices are execution refusals
 shared by every peer. This aggregation is the GCMP-06 implementation policy, not additional retail
 evidence for the still-qualified WGM-BP-U02 boundary. The existing result shell consumes WAR-68
 notices only for active involved human seats, without a shared modal pause; a solo session keeps every notice. Both owner defaults

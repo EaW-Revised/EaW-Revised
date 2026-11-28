@@ -179,6 +179,8 @@ struct Planet {
     std::vector<std::string> encyclopedia_text{};
     // Corruption_N_Success_Speech_Event / _Bink_Hologram_Name for choice slots 1..3 (WGCH-09/128; presentation only).
     std::array<std::string, 3> corruption_success_speech_event{}, corruption_success_hologram_name{};
+    // Corruption_N_Failure_Speech_Event / _Failure_Bink_Hologram_Name / Corruption_N_Mission_Commencing_Speech_Event (WGM-81, SND-69).
+    std::array<std::string, 3> corruption_failure_speech_event{}, corruption_failure_hologram_name{}, corruption_commencing_speech_event{};
     std::string destroyed_galactic_model_name;
     std::optional<Fixed> scale_factor; // WGM-128: effective model/world bounds scale
     std::string space_tactical_map;

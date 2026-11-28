@@ -426,6 +426,7 @@ int main(const int argc, char** argv) {
             if (unit.kind == eawr::units::UnitKind::squadron) continue;
             eawr::units::LoadInput single = input;
             single.types = {unit.id};
+            single.script_named_types = false; // SSU-09: the census wants the closure, not one scan per unit
             single.obstacles.clear();
             auto one = eawr::units::load_unit_tables(single);
             if (!one) continue;

@@ -39,8 +39,8 @@ gc::GalacticSetup setup(bool two_saboteurs = false) {
     auto& profile = s.ability_host->profiles[0]; profile.has_market = false;
     profile.sabotage = gc::SabotageAbilityProfile{"SAB", true, f(2)};
     s.ability_host->activated_sabotage_abilities = {"SAB"};
-    // Type 2002 authors no sabotage price, so it is never a target (WGCH-97).
-    s.ability_host->sabotage_costs = {{2000, f(100)}, {2001, f(50)}};
+    // Type 2002 authors a zero price (a negative authored price loads as no entry at all, legacy #8529), so it is never a target (WGCH-97).
+    s.ability_host->sabotage_costs = {{2000, f(100)}, {2001, f(50)}, {2002, Fixed{}}};
     for (const gc::TypeId type : {2000U, 2001U, 2002U}) s.census->types.push_back({type, {}, 0});
     auto& control = ability_fixture::add_control(s);
     control.types = {{1000, 0, false, false}};
@@ -153,6 +153,22 @@ void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& h
         expect(take(gc::hero_actions::sabotage_price(f(100), f(2), 3)) == f(800), "escalation is cost times factor to the prior count");
     }
 }
+// WGP-204: a carried-out sabotage voices the owner faction's Sabotage_Success cue, to a local human owner only.
+void voiced(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&) {
+    std::vector<std::string> scratch; // the observer-seat variants are not part of the worker-count hash comparison
+    for (const gc::PlayerId local : {2U, 1U}) {
+        auto config = setup(); ability_fixture::add_observer(config, local, {1000, 2000, 2001, 2002});
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto first = prepare(game, saboteur(config), config, pool, scratch);
+        order(game, 2, gc::ExecutePreparedAbility{first}); static_cast<void>(take(game.step(pool)));
+        const auto heard = std::count_if(notices.begin(), notices.end(), [](const auto& n) {
+            return n.kind == gc::GalacticFeedbackNotice::Kind::sabotage_success; });
+        expect(structures(game).size() == 3, "the sabotage was carried out");
+        expect(heard == (local == 2 ? 1 : 0), "a carried-out sabotage voices its cue to the local owner only");
+    }
+}
 void lifecycle(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     const auto config = setup(); auto game = take(eawr::campaign::GameSession::create(config));
     const auto first = prepare(game, saboteur(config), config, pool, hashes);
@@ -169,7 +185,7 @@ int case_galactic_ability_sabotage_tests() {
     try {
         std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline);
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); lifecycle(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); lifecycle(pool, hashes);
             expect(hashes == baseline, "sabotage effects and restore hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

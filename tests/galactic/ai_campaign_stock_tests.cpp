@@ -573,17 +573,26 @@ int installed(bool release, const std::filesystem::path& directory, bool benchma
                 galactic_learning_gate::probe(directory / "learning.json"), human_encounter_only, hash_baseline,
                 !benchmark && !human_encounter_only && !hash_baseline);
             report.write(std::cout);
-            // W1 floors A for digest_mature, async, seed 42. Measured at main a7fecba11381 on 11-18 after the
-            // WGA-496 startup-order correction (#7415): starting free-store delivery precedes AI initialization.
-            // The former 11-12 trajectory predates that corrected startup order.
+            // Floors from the ORIGINAL game (stock Equal Footing, Underworld human seat idle, Rebel and Empire AI at Medium, debug build
+            // with its AI log on, normal speed, human battles auto-resolved), game clock 0..900 s = 27000 frames. Two full runs on
+            // two different retail hosts (gc-8549 runs A2 and A3b, 2026-11-26) agree to the frame on every count below (the original
+            // is deterministic in this setup), so the tolerances are the test's own windows, not a measured spread. Sources and per-run
+            // values: out/gc/ai-floors-original-1125/table.md. The earlier floors (86/81, 86/78, movements 403/464, Rebel tech 3 at
+            // 20749) were measured on one of our own builds and are replaced.
             // Floors: builds 10 % (min 2); expansions, attacks, defences and battles within 2; movements 10 %; maximum tech exact;
             // first tech-3 frame within 300.
+            // Measure notes: builds = production starts and completions per owner; expansions = owner changes TO the AI; attacks and
+            // defences = conflicts with the AI as invader / defender (the game's own conflict log lines, space and land counted
+            // separately); movements = one per issued fleet move step (the original's AI issues its fleet moves one adjacent hop at a
+            // time, as our AI does); maximum tech and first tech-3 frame from the player's tech level. Within the 27000-frame window the
+            // original Rebel stays at tech 2 (maximum tech 2, first tech-3 frame 0 = not reached): its tech 3 comes at game second 991
+            // (frame 29730 in both runs, after the window); the original Empire reaches tech 3 at frame 5160.
             bool floors = true;
             if (benchmark) {
                 struct FloorBase { eawr::sim::galactic::PlayerId id; std::uint64_t started, completed, expansions, attacks, defences, movements;
                     std::int64_t tech; std::uint64_t tech3; };
-                constexpr std::array<FloorBase, 2> floor_base{{{1, 86, 81, 3, 5, 0, 403, 3, 20749}, {2, 86, 78, 2, 4, 1, 464, 5, 5164}}};
-                constexpr std::uint64_t base_frames = 27000, base_battles = 9;
+                constexpr std::array<FloorBase, 2> floor_base{{{1, 84, 79, 2, 4, 0, 823, 2, 0}, {2, 79, 77, 2, 4, 1, 297, 5, 5160}}};
+                constexpr std::uint64_t base_frames = 27000, base_battles = 8;
                 const auto within = [](std::uint64_t value, std::uint64_t base, std::uint64_t floor_value) {
                     return (value > base ? value - base : base - value) <= floor_value;
                 };
@@ -1349,6 +1358,189 @@ int orbit_workers_probe(std::uint64_t ticks, const std::string& campaign_name, c
     expect(reference_dummies > 0, "the Remake planet holds stand-in units");
     return failures ? 1 : 0;
 }
+// #8492: a Remake 'dummy method' orbital structure pays its AI owner. The native AI admission queues, for an AI player, an
+// Administrative Office (a SpecialStructure whose object script spawns `<name>_ORBITAL_DUMMY`, admin_station.xml); the
+// test then follows the whole chain on the installed mod data: the structure is created, its script spawns the dummy,
+// both survive the following income cycles, the planet's income rises by exactly the office's authored +150, and every
+// income cycle credits the AI owner exactly its planets' income times its difficulty Credit_Multiplier. The native AI is
+// not installed, so no other purchase moves the AI's credits between the cycles.
+int orbital_pay_probe(std::uint64_t limit, const std::string& campaign_name) {
+    namespace math = eawr::sim::math;
+    using Fixed = math::Fixed;
+    const auto leaf = environment_or("EAWR_REMAKE_MOD_ROOT", "");
+    if (leaf.empty()) { std::cout << "SKIPPED: Remake mod host required\n"; return 77; }
+    InstalledLive fixture(leaf, campaign_name);
+    auto prepared = fixture.prepare(false);
+    auto& game = eawr::platform::AgreedCampaignAccess::session(*prepared);
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    std::map<std::string, galactic::TypeId> ids;
+    for (const auto& row : fixture.setup.types) ids.emplace(row.original_type, row.id);
+    // The mod's office types: a name ending in _Admin_Offices that has its own _ORBITAL_DUMMY type (the dummy method).
+    std::vector<std::pair<galactic::TypeId, galactic::TypeId>> offices;
+    for (const auto& [name, id] : ids) {
+        constexpr std::string_view suffix = "_Admin_Offices";
+        if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        if (const auto dummy = ids.find(name + "_ORBITAL_DUMMY"); dummy != ids.end()) offices.emplace_back(id, dummy->second);
+    }
+    expect(!offices.empty(), "the Remake defines dummy-method Administrative Offices");
+    const auto income_of = [](const galactic::GalacticSnapshot& snapshot, galactic::PlanetId planet) -> std::optional<Fixed> {
+        const auto& generation = snapshot.economy_input_generation();
+        if (!generation || !generation->income) return std::nullopt;
+        for (const auto& [id, value] : *generation->income) if (id == planet) return value;
+        return std::nullopt;
+    };
+    const auto credits_of = [](const galactic::GalacticSnapshot& snapshot, galactic::PlayerId player) {
+        for (const auto& row : snapshot.player_economy()->players) if (row.player == player) return row;
+        throw std::runtime_error("player has no economy row");
+    };
+    const auto count_actors = [](const galactic::GalacticSnapshot& snapshot, galactic::TypeId type, galactic::PlanetId planet,
+                                 galactic::PlayerId owner) {
+        std::size_t found = 0;
+        for (const auto& actor : snapshot.actor_records())
+            found += actor.current_type == type && actor.planet == planet && actor.owner == owner && !actor.dead && !actor.delete_pending;
+        return found;
+    };
+    const auto count_in_orbit = [](const galactic::GalacticSnapshot& snapshot, galactic::TypeId type, galactic::PlanetId planet,
+                                   galactic::PlayerId owner) {
+        std::size_t found = 0;
+        for (const auto& fleet : snapshot.fleets()) if (fleet.orbit == planet && fleet.owner == owner)
+            for (const auto& member : fleet.members) found += member.type == type;
+        return found;
+    };
+    std::map<galactic::PlayerId, galactic::SeatId> ai_seats;
+    for (const auto& seat : prepared->plan().galaxy().seats)
+        if (seat.kind == galactic::SeatKind::ai && fixture.ai_players.contains(seat.player)) ai_seats.emplace(seat.player, seat.seat_id);
+    std::uint64_t ticks = 0;
+    const auto step = [&] { ++ticks; return must(game.step(executor)); };
+    (void)step();
+    // Order the office through the native AI's own admission (the entry its production goal uses at the native barrier;
+    // the player command path admits human buyers only): the first AI planet and office type the admission allows
+    // (faction, starbase level and the one-per-planet limit are the data's rules). The AI ledger is stood in by a
+    // handler that approves every bill from the builder's own account, so the office is paid by the AI as it builds.
+    galactic::PlanetId target{};
+    galactic::PlayerId owner{};
+    galactic::TypeId office{}, dummy{};
+    Fixed baseline{}, price{};
+    std::uint64_t billed_raw = 0;
+    std::size_t reported_refusals = 0;
+    must(game.configure_native_replay_owners([&](galactic::GalacticSession& world) {
+        world.set_native_production_handler([&billed_raw](const galactic::GalacticSession::NativeProductionNotice& notice) {
+            using Payment = galactic::GalacticSession::NativeProductionPayment;
+            if (notice.kind == galactic::GalacticSession::NativeProductionNotice::Kind::billed)
+                billed_raw += static_cast<std::uint64_t>(notice.amount.raw());
+            return eawr::core::Result<Payment>::success({true, notice.player,
+                notice.kind == galactic::GalacticSession::NativeProductionNotice::Kind::billed ? notice.amount : Fixed{}});
+        });
+        const auto snapshot = world.snapshot();
+        for (const auto& planet : snapshot->planets()) {
+            if (target || !ai_seats.contains(planet.owner)) continue;
+            const auto income = income_of(*snapshot, planet.id);
+            if (!income) continue;
+            const auto* producer = [&]() -> const galactic::PlanetProduction* {
+                for (const auto& row : snapshot->production()->planets) if (row.planet == planet.id) return &row;
+                return nullptr;
+            }();
+            if (!producer) continue;
+            for (const auto& [structure, stand_in] : offices) {
+                if (count_actors(*snapshot, structure, planet.id, planet.owner)) continue;
+                const galactic::ProductionOffer* offer = nullptr;
+                for (const auto& row : producer->offers) if (row.type == structure) offer = &row;
+                if (!offer) continue;
+                const auto mark = Fixed::from_raw(offer->price.raw() / Fixed::scale * Fixed::scale);
+                const auto receipt = must(world.admit_native_production({planet.owner, planet.id, structure, mark}, executor));
+                if (receipt.admission != galactic::ProductionAdmission::allowed) {
+                    if (++reported_refusals <= 12)
+                        std::cout << "  refused planet=" << planet.id << " owner=" << planet.owner << " type=" << structure
+                                  << " admission=" << static_cast<unsigned>(receipt.admission) << std::endl;
+                    continue;
+                }
+                target = planet.id; owner = planet.owner; office = structure; dummy = stand_in; baseline = *income; price = receipt.price;
+                break;
+            }
+        }
+        return eawr::core::Result<void>::success();
+    }));
+    expect(target != 0, "an AI player's production queue accepts a dummy-method Administrative Office");
+    if (!target) return 1;
+    std::string office_name, dummy_name;
+    for (const auto& [name, id] : ids) { if (id == office) office_name = name; if (id == dummy) dummy_name = name; }
+    const auto* fiscal = game.galaxy().setup().fiscal ? &*game.galaxy().setup().fiscal : nullptr;
+    expect(fiscal != nullptr, "the campaign has a fiscal setup");
+    if (!fiscal) return 1;
+    Fixed multiplier{};
+    for (const auto& row : fiscal->players) if (row.player == owner) multiplier = row.positive_credit_multiplier;
+    std::cout << "ORBITAL-PAY ordered " << office_name << " at planet " << target << " for AI player " << owner
+              << " seat " << ai_seats.at(owner).value << " base_income_raw=" << baseline.raw()
+              << " credit_multiplier_raw=" << multiplier.raw() << " tick=" << ticks << std::endl;
+    const Fixed bonus = Fixed::from_raw(150 * Fixed::scale); // admin_station.xml Absolute_Income_Modifier
+    Fixed expected_income{};
+    expect(math::try_add(baseline, bonus, expected_income), "the expected planet income is representable");
+    // Before completion the planet's income stays at its baseline (no other source there moves while we wait).
+    std::uint64_t built_at = 0, dummy_at = 0;
+    unsigned paid_cycles = 0;
+    std::size_t script_errors = 0;
+    while (ticks < limit && paid_cycles < 2) {
+        const auto before = game.galaxy().snapshot();
+        const auto stepped = step();
+        // A script warning is no error: with no native AI installed, the mod's Prevent_AI_Usage call on a fresh dummy
+        // reports that the object is in no AI pool and the script continues.
+        for (const auto& diagnostic : stepped.diagnostics)
+            if (diagnostic.message.find("object script") != std::string::npos && diagnostic.code != auth::codes::script_warning
+                && ++script_errors <= 5)
+                std::cout << "  diag@" << ticks << " " << diagnostic.code << " " << diagnostic.message.substr(0, 300) << std::endl;
+        const auto after = game.galaxy().snapshot();
+        const bool built = count_actors(*after, office, target, owner) > 0;
+        if (built && !built_at) {
+            built_at = ticks;
+            std::cout << "ORBITAL-PAY structure created tick=" << ticks << " frame=" << after->clock().galactic_frame << std::endl;
+        }
+        if (!built_at) {
+            const auto income = income_of(*after, target);
+            expect(income && *income == baseline, "the planet's income stays at its baseline until the office exists");
+        }
+        if (built_at && !dummy_at && count_in_orbit(*after, dummy, target, owner) > 0) {
+            dummy_at = ticks;
+            std::cout << "ORBITAL-PAY " << dummy_name << " created tick=" << ticks << std::endl;
+        }
+        if (after->clock().fiscal_cycle == before->clock().fiscal_cycle || !dummy_at) continue;
+        // One income cycle after the office and its dummy exist: the planet pays the office's +150, and the owner is
+        // credited exactly the sum of its planets' income times its Credit_Multiplier.
+        const auto planet_income = income_of(*before, target);
+        expect(planet_income && *planet_income == expected_income, "the planet's income includes exactly the office's +150");
+        Fixed gross{};
+        for (const auto& planet : before->planets()) if (planet.owner == owner) {
+            const auto income = income_of(*before, planet.id);
+            expect(income.has_value(), "every owned planet publishes its income");
+            if (income) expect(math::try_add(gross, *income, gross), "the owner's gross income is representable");
+        }
+        Fixed paid{};
+        expect(math::try_multiply(gross, multiplier, paid), "the owner's paid income is representable");
+        const auto old_account = credits_of(*before, owner), new_account = credits_of(*after, owner);
+        Fixed expected_credits{};
+        expect(math::try_add(old_account.credits, paid, expected_credits), "the expected account is representable");
+        expected_credits = std::clamp(expected_credits, Fixed{}, new_account.credit_cap);
+        std::cout << "ORBITAL-PAY cycle " << after->clock().fiscal_cycle << " tick=" << ticks
+                  << " planet_income_raw=" << (planet_income ? planet_income->raw() : 0) << " gross_raw=" << gross.raw()
+                  << " credits_raw " << old_account.credits.raw() << " -> " << new_account.credits.raw()
+                  << " expected_raw=" << expected_credits.raw() << std::endl;
+        expect(new_account.credits == expected_credits, "the income cycle credits the AI owner exactly its planets' income times its multiplier");
+        expect(new_account.credits.raw() - old_account.credits.raw() >= Fixed::scale * 150,
+            "the cycle's credit includes at least the office's +150");
+        ++paid_cycles;
+    }
+    const auto last = game.galaxy().snapshot();
+    expect(built_at != 0, "the AI's production queue completes the office");
+    expect(dummy_at != 0, "the office's object script spawns its _ORBITAL_DUMMY in orbit");
+    expect(paid_cycles == 2, "two income cycles pass with the office and its dummy in place");
+    expect(count_actors(*last, office, target, owner) == 1, "the office survives the following income cycles");
+    expect(count_in_orbit(*last, dummy, target, owner) == 1, "exactly one dummy stays in orbit through the following income cycles");
+    expect(script_errors == 0, "the orbital object scripts run without an error");
+    std::cout << "ORBITAL-PAY billed_raw=" << billed_raw << " price_raw=" << price.raw() << std::endl;
+    expect(billed_raw > 0 && billed_raw <= static_cast<std::uint64_t>(price.raw()), "the AI owner paid the office as it was built");
+    std::cout << "ORBITAL-PAY result=" << (failures ? "FAIL" : "PASS") << " ticks=" << ticks << " built_at=" << built_at
+              << " dummy_at=" << dummy_at << " paid_cycles=" << paid_cycles << std::endl;
+    return failures ? 1 : 0;
+}
 // #6345/#6473: which stock object scripts run in the galactic game: per script module, the attached and live instances
 // at some ticks, and every distinct step diagnostic once. Census only (prints).
 int object_script_census_probe(std::uint64_t ticks, const std::string& campaign_name) {
@@ -1685,6 +1877,8 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "--space-entry-stand-ins")
             return space_entry_stand_in_probe(argc > 2 ? std::stoull(argv[2]) : 300, argc > 3 ? argv[3] : "GC_Standard_Web_Way_Imperial",
                 argc > 4 ? argv[4] : "Coruscant_WW");
+        if (argc > 1 && std::string_view(argv[1]) == "--orbital-pay")
+            return orbital_pay_probe(argc > 2 ? std::stoull(argv[2]) : 8000, argc > 3 ? argv[3] : "GC_Standard_Web_Way_Imperial");
         if (argc > 1 && std::string_view(argv[1]) == "--orbit-census")
             return orbit_census_probe(argc > 2 ? std::stoull(argv[2]) : 600, argc > 3 ? argv[3] : "GC_Standard_Web_Way_Imperial",
                 argc > 4 ? argv[4] : "Coruscant_WW");
@@ -1710,10 +1904,17 @@ int main(int argc, char** argv) {
             const std::filesystem::path directory = argc > 2 ? argv[2] : "out/galactic-ai-profile";
             const auto frames = argc > 3 ? std::stoull(argv[3]) : 600;
             ProfileEvidence off, on;
-            eawr::gc_profile::enabled.store(false, std::memory_order_relaxed);
-            live_production(directory / "off", frames, true, true, ga::retail_service_periods, &off);
-            eawr::gc_profile::enabled.store(true, std::memory_order_relaxed);
-            live_production(directory / "on", frames, true, true, ga::retail_service_periods, &on);
+            // The cost of the counters: prints the wall time of the same live run with them off and on, in this process, for the review (no time is asserted; the
+            // arms must only produce the same hashes).
+            const auto timed_arm = [&](const char* name, const bool enabled_arm, ProfileEvidence& evidence) {
+                eawr::gc_profile::enabled.store(enabled_arm, std::memory_order_relaxed);
+                const auto began = std::chrono::steady_clock::now();
+                live_production(directory / name, frames, true, true, ga::retail_service_periods, &evidence);
+                const auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+                std::cout << "GC-AI-PROFILE-COST " << name << " frames=" << frames << " wall_ms=" << took << std::endl;
+            };
+            timed_arm("off", false, off);
+            timed_arm("on", true, on);
             check_path_table_prepass(on, frames >= 200);
             expect(off.hashes == on.hashes && !off.hashes.empty(), "profile off/on preserves every live tick hash at 1/2/4/8 workers");
             expect(off.galaxy_sha == on.galaxy_sha && !off.galaxy_sha.empty(), "profile off/on preserves canonical galaxy SHA at 1/2/4/8 workers");

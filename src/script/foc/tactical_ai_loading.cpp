@@ -84,17 +84,27 @@ core::Result<void> load_contrast(Host& host, const std::map<std::string, std::st
         lists->lists.emplace_back();
         return one(handle(handle_type_list, lists->lists.size()));
     }));
-    check(scripts.value().register_method(handle_type_list, "Parse", [lists](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+    check(scripts.value().register_method(handle_type_list, "Parse", [lists](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 3) return fail("Parse expects names and weights");
         const auto* names = std::get_if<std::vector<Value>>(&arguments[1].data);
         const auto* weights = std::get_if<std::vector<Value>>(&arguments[2].data);
-        if (names == nullptr || weights == nullptr || names->size() != weights->size()) return fail("Parse expects two lists of one length");
+        if (names == nullptr || weights == nullptr) return fail("Parse expects two lists");
         auto& list = lists->lists.at(std::get<Handle>(arguments[0].data).id - 1);
         list = {};
+        // Debug build (GOL-18): the names drive the pass; surplus weights are ignored. The first name without a weight logs one
+        // warning, keeps the pairs before it and the script goes on; an entry that is not a text name and a number is
+        // reported and skipped.
         for (std::size_t index = 0; index < names->size(); ++index) {
+            if (index >= weights->size()) {
+                context.report(authoritative::codes::script_warning, "WeightedTypeList.Parse: types and weights are mismatched");
+                break;
+            }
             const std::string* name = as_text((*names)[index]);
             const auto* weight = std::get_if<LuaNumber>(&(*weights)[index].data);
-            if (name == nullptr || weight == nullptr) return fail("Parse expects names and numbers");
+            if (name == nullptr || weight == nullptr) {
+                context.report(authoritative::codes::script_warning, "WeightedTypeList.Parse: invalid entry " + std::to_string(index + 1));
+                continue;
+            }
             list.first.push_back(upper(*name));
             list.second.push_back(*weight);
         }

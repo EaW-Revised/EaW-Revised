@@ -38,7 +38,7 @@ constexpr int total_ticks = 60;
 // policy identity, the manifest digest, every instance's memory baseline (the new globals count toward the logical
 // memory the save records), the protected-name list and the saved globals (print, gcinfo and loadstring are plain C
 // functions now, newproxy is gone). No script of this battle calls any of those names.
-constexpr std::string_view golden_final_hash = "32ed7de6daec7d3032344e5abcceb20e0daaebeb0333c51e63427d5b0616ac0e";
+constexpr std::string_view golden_final_hash = "ecd70d068c528bbd82f55f1dcd6d3bfde91228dbfd4200cc9ed4ab8506d0011f";
 
 // Each instance commands the player with its ID. Numbers go through parsing,
 // formatting and division before they reach the Q24 boundary.

@@ -6,6 +6,7 @@
 // caller has them, the draw calls and visible units. It reads wall-clock timers only, ignores
 // the pointer and never touches the simulation or its hashes. While hidden it does nothing.
 
+#include "eawr/core/perf_diag/hub.hpp"
 #include "eawr/presentation/ui/net_perf.hpp"
 #include "eawr/presentation/ui/perf_stats.hpp"
 
@@ -54,6 +55,10 @@ public:
     // Empty draws no row. The caller refreshes it (at most once a second); the overlay only shows it.
     void set_degradation(std::string line) { degradation_ = std::move(line); }
 
+    // #8058 P4: the diagnostics hub's read-only view (verdict, hitches, pattern rows). The owner passes it while the overlay
+    // is shown and null otherwise; the overlay only formats it and never reads a ring or a session itself.
+    void set_diag(const core::perf_diag::HubView* view) noexcept { diag_ = view; }
+
     // The report's "perf_overlay" object.
     [[nodiscard]] std::string report_json() const;
     [[nodiscard]] presentation::ui::PerfSummary summary() const { return stats_.summary(); }
@@ -79,6 +84,7 @@ private:
     presentation::ui::PerfStats stats_;
     std::optional<presentation::ui::NetPerfReport> network_;
     std::string degradation_;
+    const core::perf_diag::HubView* diag_{};
     std::optional<Clock::time_point> last_frame_;
     double since_refresh_{1.0};
     double since_redraw_{1.0};

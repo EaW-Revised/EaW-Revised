@@ -417,6 +417,69 @@ void object_script_checkpoint() {
     expect(take(game.step(executor)).state_hash.get() == take(restored.session.step(executor)).state_hash.get(),
         "object scripts continue equally after checkpoint restore");
 }
+// #8432: StateHashPolicy::on_demand on a session with galactic scripts (the sync digest and the frame-end composition are
+// what a skipped tick leaves out). 60 ticks with an always and an on_demand session: the skipped ticks carry no hash, the
+// bytes any later hash takes are the every-tick bytes, and a checkpoint taken after skipped ticks is the one the every-tick
+// session writes and restores to the same hash. The restored session continues equally, under either policy.
+void on_demand_scripted_session() {
+    auto config = setup(); config.seats.push_back({{99}, config.players.front().player_id, galactic::SeatKind::script, 0, true, 0});
+    const auto identities = cp::game_identities(config); const eawr::sim::InlineExecutor executor;
+    const auto build = [&] {
+        auto game = take(campaign::GameSession::create(config));
+        check(game.install_galactic_scripts(gc_scheduler(1), gc_scheduler(2), {}, gc_scheduler(3)));
+        check(configure_gc(*game.galactic_scripts()));
+        check(game.galactic_scripts()->set_object_engine(std::make_shared<ObjectCheckpointEngine>()));
+        return game;
+    };
+    auto options = scripted_options();
+    options.prepare_galactic = [] {
+        using Prepared = cp::GameLoadOptions::PreparedGalacticScripts;
+        Prepared out{{gc_scheduler(1), gc_scheduler(2)}, [](campaign::GameSession& session) {
+            return session.galactic_scripts()->set_object_engine(std::make_shared<ObjectCheckpointEngine>());
+        }, {}, {}, {}};
+        out.object_scheduler.emplace(gc_scheduler(3));
+        return eawr::core::Result<Prepared>::success(std::move(out));
+    };
+    auto always = build(); auto lazy = build();
+    lazy.set_state_hash_policy(eawr::sim::StateHashPolicy::on_demand);
+    constexpr int ticks = 60;
+    std::string last_every_tick;
+    for (int tick = 0; tick < ticks; ++tick) {
+        const auto full = take(always.step(executor));
+        const auto skipped = take(lazy.step(executor));
+        last_every_tick = full.state_hash.get();
+        expect(!last_every_tick.empty() && skipped.state_hash.get().empty(),
+            "scripted tick " + std::to_string(tick) + ": always hashes, on_demand skips");
+        expect(skipped.galaxy->sha256() == full.galaxy->sha256(), "scripted on_demand publishes the same snapshot");
+        if (tick % 9 == 8) expect(lazy.state_sha256() == last_every_tick,
+            "scripted session: a hash taken after skipped ticks has the every-tick bytes");
+    }
+    expect(always.completed_tick() == static_cast<std::uint64_t>(ticks) && lazy.completed_tick() == always.completed_tick()
+        && lazy.state_sha256() == always.state_sha256() && lazy.state_sha256() == last_every_tick,
+        "scripted session: both sessions end on the same hash");
+    const auto reference = take(cp::save_game_checkpoint(always, identities));
+    const auto saved = take(cp::save_game_checkpoint(lazy, identities));
+    expect(saved == reference, "a checkpoint after skipped ticks has the every-tick bytes");
+    auto restored = take(cp::load_game_checkpoint(saved, identities, options, executor));
+    expect(restored.session.state_sha256() == always.state_sha256(), "the restored on_demand checkpoint is accepted and hashes equal");
+    expect(take(cp::save_game_checkpoint(restored.session, identities)) == saved, "scripted restore recaptures exactly");
+    restored.session.set_state_hash_policy(eawr::sim::StateHashPolicy::on_demand);
+    for (int tick = 0; tick < 20; ++tick) {
+        const auto full = take(always.step(executor));
+        const auto skipped = take(lazy.step(executor));
+        const auto resumed = take(restored.session.step(executor));
+        expect(skipped.state_hash.get().empty() && resumed.state_hash.get().empty() && !full.state_hash.get().empty(),
+            "scripted continuation: on_demand still skips");
+        if (tick % 5 == 4) expect(lazy.state_sha256() == always.state_sha256() && restored.session.state_sha256() == always.state_sha256(),
+            "scripted continuation after restore: hashes taken later equal the every-tick session");
+    }
+    lazy.set_state_hash_policy(eawr::sim::StateHashPolicy::always);
+    restored.session.set_state_hash_policy(eawr::sim::StateHashPolicy::always);
+    const auto full = take(always.step(executor));
+    expect(take(lazy.step(executor)).state_hash.get() == full.state_hash.get()
+        && take(restored.session.step(executor)).state_hash.get() == full.state_hash.get(),
+        "scripted switch back to always: the next tick's hash equals the every-tick hash");
+}
 void attached_object_script_checkpoint() {
     auto config = ability_fixture::base_setup();
     config.debug_commands = true;
@@ -1939,6 +2002,80 @@ void child_casualty_return() {
         }
     }
 }
+// #8670 / WGT-12: a unit the battle's script despawns (a mod's stand-in for an orbital structure) is not a casualty. A unit that is
+// really destroyed in the same battle still is. The despawn survives a save in the middle of the battle.
+void child_despawn_return() {
+    const auto config = setup(true); auto conflict = child(config);
+    conflict.forces.clear(); conflict.tactical.units.clear();
+    for (const auto& fleet : config.fleets) for (const auto& member : fleet.members) {
+        conflict.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+        tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = fleet.owner;
+        conflict.tactical.units.push_back(unit);
+    }
+    const auto content = fight_content(conflict); const auto identities = cp::game_identities(config);
+    const auto stand_in = conflict.forces[2].id; const auto last_enemy = conflict.forces[3].id;
+    const auto kill = [&](eawr::sim::EntityId id) { return input(conflict,
+        {{0, 1, 1}, {id}, tactical::DamagePayload{eawr::sim::math::Fixed::from_integer(1000).value()}}); };
+    const auto despawn = [&](eawr::sim::EntityId id) { return input(conflict, {{0, 1, 1}, {id}, tactical::ScriptDespawnPayload{}}); };
+    const auto make = [&] {
+        auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(conflict, content, eawr::campaign::ScriptRequirement::none));
+        const eawr::sim::InlineExecutor serial; (void)take(game.step(serial));
+        check(game.submit({{2, {1}, 1}, despawn(stand_in)})); check(game.submit({{12, {1}, 2}, kill(last_enemy)}));
+        return game;
+    };
+    const eawr::sim::InlineExecutor serial; auto reference = make(); std::vector<std::string> hashes;
+    std::optional<campaign::BattleResult> expected_result;
+    while (reference.completed_tick() < 24) {
+        const auto tick = take(reference.step(serial)); hashes.push_back(tick.state_hash.get());
+        if (tick.result) expected_result = tick.result;
+    }
+    expect(expected_result.has_value(), "the battle with a despawned stand-in returns to its retained galaxy");
+    if (!expected_result) return;
+    const auto forced = [&](const campaign::BattleResult& result, eawr::sim::EntityId id) {
+        for (const auto& row : result.forces) if (row.id == id) return row;
+        return campaign::ForceResult{};
+    };
+    expect(forced(*expected_result, stand_in).disposition == campaign::ForceDisposition::despawned
+        && forced(*expected_result, stand_in).final_blow_player == 0 && !forced(*expected_result, stand_in).hero_defeated,
+        "the despawned force returns as despawned: no final blow, no hero defeat");
+    expect(forced(*expected_result, last_enemy).disposition == campaign::ForceDisposition::destroyed,
+        "a force destroyed in the same battle still returns as destroyed");
+    expect(std::none_of(expected_result->casualties.begin(), expected_result->casualties.end(),
+            [&](const auto& row) { return row.id == stand_in; }),
+        "the despawned stand-in is not on the results screen's loss list");
+    expect(std::any_of(expected_result->casualties.begin(), expected_result->casualties.end(),
+            [&](const auto& row) { return row.id == last_enemy; }),
+        "the really destroyed unit is still on the loss list");
+    const auto expected_ledger = reference.galaxy().score_ledger();
+    std::uint64_t scored_deaths = 0;
+    for (const auto& [key, count] : expected_ledger.deaths) scored_deaths += count;
+    expect(scored_deaths == expected_result->casualties.size(),
+        "only the casualties are scoring deaths: the despawned stand-in scores none");
+    for (const auto& fleet : reference.galaxy().snapshot()->fleets())
+        for (const auto& member : fleet.members)
+            expect(member.id != stand_in && member.id != last_enemy, "both leave the galaxy: the stand-in and the destroyed unit");
+    cp::GameLoadOptions options; options.script_requirement = eawr::campaign::ScriptRequirement::none;
+    options.content = [content](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success(content); };
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        for (const auto barrier : {3, 8}) {
+            auto game = make(); while (game.completed_tick() < static_cast<std::uint64_t>(barrier)) (void)take(game.step(pool));
+            const auto saved = take(cp::save_game_checkpoint(game, identities));
+            auto restored = take(cp::load_game_checkpoint(saved, identities, options, GalaxyOnlyExecutor{}));
+            expect(take(cp::save_game_checkpoint(restored.session, identities)) == saved,
+                "a battle with a despawned stand-in restores canonically");
+            std::optional<campaign::BattleResult> actual;
+            for (std::size_t tick = barrier; tick < 24; ++tick) {
+                const auto stepped = take(restored.session.step(pool));
+                expect(stepped.state_hash.get() == hashes[tick - 1], "the restored battle continues like the uninterrupted one");
+                if (stepped.result) actual = stepped.result;
+            }
+            expect(actual == expected_result, "a save in the middle keeps the despawn out of the casualties");
+            expect(restored.session.galaxy().score_ledger() == expected_ledger,
+                "the restored galaxy reaches the same scoring ledger on 1/2/4/8 workers");
+        }
+    }
+}
 eawr::sim::math::Fixed f(std::int64_t value) { return take(eawr::sim::math::Fixed::from_integer(value)); }
 galactic::GalacticSetup tech_setup() {
     galactic::SyntheticGalaxyOptions options; options.players = 1; options.planets = 4;
@@ -2711,9 +2848,9 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--other-build-battle-records") {
             other_build_battle_records(argv[2]); other_build_pending_record(argv[2]); return failures == 0 ? 0 : 1;
         }
-        pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); nested_child_commands(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); object_script_checkpoint(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
+        pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); nested_child_commands(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
         admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); observer_load_clock(); child_return_and_future_input();
-        scripted_child_barriers(); child_casualty_return();
+        scripted_child_barriers(); child_casualty_return(); child_despawn_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");
         corpus(argv[1]);
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

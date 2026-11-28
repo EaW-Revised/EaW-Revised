@@ -494,6 +494,7 @@ private:
     std::optional<SpacePopulateResult> populate_result_;
     bool effects_released_{};
     std::shared_ptr<const sim::RenderSnapshot> snapshot_;
+    bool snapshot_stale_{};  // the instances changed since snapshot_ was built; rebuilt once before the next submit
     double submit_ms_{};
     std::uint64_t submit_sent_{};
     std::map<std::string, std::pair<std::string, std::optional<assets::Texture>>> textures_;

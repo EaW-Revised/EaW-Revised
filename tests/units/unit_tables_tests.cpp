@@ -1013,6 +1013,8 @@ int main(const int argc, char** argv) {
     }
     if (argc == 2 && (std::string_view(argv[1]) == "--name-index-stock" || std::string_view(argv[1]) == "--name-index-mod"))
         return unit_name_index_installed(std::string_view(argv[1]) == "--name-index-mod");
+    if (argc == 2 && (std::string_view(argv[1]) == "--script-named-stock" || std::string_view(argv[1]) == "--script-named-mod"))
+        return unit_script_named_installed(std::string_view(argv[1]) == "--script-named-mod");
     if (argc == 2 && (std::string_view(argv[1]) == "--ability-lists-stock" || std::string_view(argv[1]) == "--ability-lists-remake"))
         return unit_ability_lists_installed(std::string_view(argv[1]) == "--ability-lists-remake");
     if (argc == 2 && (std::string_view(argv[1]) == "--name-index-gc-stock" || std::string_view(argv[1]) == "--name-index-gc-mod"))
@@ -1297,6 +1299,7 @@ int main(const int argc, char** argv) {
     synthetic_tables();
     unit_name_index_contracts();
     community_structure_tables();
+    script_named_lookup_types();
     for (const std::string value : {"", "Yes", "true", "1", "no", "0"}) {
         TempTree tree;
         auto xml = units_xml("3600", "Unit_Select_Test");

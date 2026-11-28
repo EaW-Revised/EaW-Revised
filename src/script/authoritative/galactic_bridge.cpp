@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <limits>
 #include <set>
 #include <type_traits>
@@ -118,6 +119,10 @@ core::Result<void> register_galactic_first_object(ScriptScheduler& scripts,
 }
 
 struct ScriptedGalacticSession::Impl {
+    // Declared first so they are destroyed last: the AI window body runs on the lane thread and reads both (the handle-root callback), and
+    // the lane is joined only when `ai_engine` is destroyed, which must happen before these go.
+    std::vector<ScriptCommand> pending;
+    std::mutex pending_mutex; // guards `pending` against the AI scheduler's handle-root callback on the lane thread
     gc::GalacticSession world;
     ScriptScheduler ai;
     ScriptScheduler story;
@@ -129,7 +134,6 @@ struct ScriptedGalacticSession::Impl {
     std::map<std::string, GalacticCommandTranslator, std::less<>> translators;
     std::map<gc::SeatId, std::uint64_t> next_sequence;
     std::set<gc::SeatId> exhausted_seats;
-    std::vector<ScriptCommand> pending;
     std::optional<core::Diagnostic> failure;
     struct CachedScriptHash {
         std::uint64_t routing_revision{}, story_revision{}, object_revision{}, ai_revision{};
@@ -171,6 +175,8 @@ struct ScriptedGalacticSession::Impl {
     std::uint64_t ai_ids_revision{std::numeric_limits<std::uint64_t>::max()};
     std::uint64_t ai_instance_list_reads{};
     const std::vector<std::uint64_t>& ai_ids() {
+        // A window body the AI engine runs on its lane thread owns the AI scheduler meanwhile: the list is read again after the join.
+        if (ai_engine && ai_engine->body_in_flight() && ai_ids_revision != std::numeric_limits<std::uint64_t>::max()) return ai_ids_copy;
         if (const auto revision = ai.instance_revision(); revision != ai_ids_revision) {
             ai_ids_copy = ai.instances(); ai_ids_revision = revision; ++ai_instance_list_reads;
         }
@@ -182,6 +188,8 @@ struct ScriptedGalacticSession::Impl {
         : world(std::move(world_in)), ai(std::move(ai_in)), story(std::move(story_in)), objects(std::move(objects_in)) {
         world.defer_history_service(true);
         ai.set_managed_handle_roots([this] {
+            // The AI window body can run on the lane thread while the session steps: `pending` changes only under this lock.
+            const std::lock_guard<std::mutex> lock(pending_mutex);
             ValueList roots;
             for (const auto& command : pending) roots.insert(roots.end(), command.arguments.begin(), command.arguments.end());
             return roots;
@@ -243,8 +251,9 @@ struct ScriptedGalacticSession::Impl {
     }
 
     core::Result<ServiceReport> service_once(const sim::PartitionExecutor& executor, const gc::GalacticTick& tick,
-        ScriptScheduler& scripts, const std::shared_ptr<GalacticScriptEngine>& engine, const bool is_story) {
-        const auto frame = world.clock().galactic_frame + (engine && !is_story ? engine->frame_offset() : 0);
+        ScriptScheduler& scripts, const std::shared_ptr<GalacticScriptEngine>& engine, const bool is_story, const bool lane = false) {
+        // The lane thread never reads the live session: the engine answers the frame from its cut.
+        const auto frame = engine && !is_story ? engine->service_frame(lane ? 0 : world.clock().galactic_frame) : world.clock().galactic_frame;
         if (auto clock = scripts.set_galactic_frame(frame); !clock)
             return core::Result<ServiceReport>::failure(clock.error());
         ServiceOptions options;
@@ -516,6 +525,12 @@ core::Result<void> ScriptedGalacticSession::register_verb(std::string_view verb,
 core::Result<void> ScriptedGalacticSession::set_ai_engine(std::shared_ptr<GalacticScriptEngine> engine) {
     if (impl_->stepped) return core::Result<void>::failure(error(codes::invalid_request, "set the engine before stepping"));
     impl_->ai_engine = std::move(engine);
+    if (impl_->ai_engine) {
+        Impl* impl = impl_.get();
+        impl_->ai_engine->bind_lane_runner([impl](const sim::PartitionExecutor& executor) {
+            return impl->service_once(executor, gc::GalacticTick{}, impl->ai, impl->ai_engine, false, true);
+        });
+    }
     return core::Result<void>::success();
 }
 core::Result<void> ScriptedGalacticSession::set_story_engine(std::shared_ptr<GalacticScriptEngine> engine) {
@@ -547,6 +562,9 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
         impl.failure = std::move(diagnostic);
         return core::Result<ScriptedGalacticTick>::failure(*impl.failure);
     };
+    if (impl.ai_engine) {
+        if (auto joined = impl.ai_engine->before_step(impl.ai); !joined) return abort(joined.error());
+    }
     try {
         ScriptedGalacticTick out;
         for (const auto& command : input) {
@@ -554,8 +572,12 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             else impl.accepted(command.key);
         }
         impl.invalidate_routing();
-        auto pending = std::move(impl.pending);
-        impl.pending.clear();
+        std::vector<ScriptCommand> pending;
+        {
+            const std::lock_guard<std::mutex> lock(impl.pending_mutex);
+            pending = std::move(impl.pending);
+            impl.pending.clear();
+        }
         for (auto& command : pending) out.script_input.push_back(impl.route(std::move(command)));
         const auto history_tick = impl.world.clock().galactic_frame;
         auto stepped = gc_profile::timed(gc_profile::Phase::tick_galaxy_step, [&] { return impl.world.step(executor, local_conflict_pending); });
@@ -578,7 +600,10 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             if (!serviced) return abort(serviced.error());
             out.ai = std::move(serviced).value();
             impl.invalidate_routing();
-            impl.pending = out.ai->commands;
+            {
+                const std::lock_guard<std::mutex> lock(impl.pending_mutex);
+                impl.pending = out.ai->commands;
+            }
             // WGP-146: one admitted History turn after all committed player AI,
             // outside its parallel phases, before the global story reader.
             if (auto recorded = gc_profile::timed(gc_profile::Phase::tick_history, [&] {
@@ -601,7 +626,10 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
             }
             impl.world.add_runtime_load_notes(out.objects->load_notes);
             impl.invalidate_routing();
-            impl.pending.insert(impl.pending.end(), out.objects->commands.begin(), out.objects->commands.end());
+            {
+                const std::lock_guard<std::mutex> lock(impl.pending_mutex);
+                impl.pending.insert(impl.pending.end(), out.objects->commands.begin(), out.objects->commands.end());
+            }
             out.world.snapshot = impl.world.snapshot();
             if (!unique_instances(impl.ai_ids(), *impl.objects) || !unique_instances(impl.story, *impl.objects))
                 return abort(error(codes::invalid_request, "object instance IDs overlap another galactic host"));
@@ -609,10 +637,20 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
         if (!unique_instances(impl.ai_ids(), impl.story))
             return abort(error(codes::invalid_request, "AI and story instance IDs must be disjoint"));
         impl.invalidate_routing();
-        impl.pending.insert(impl.pending.end(), out.story.commands.begin(), out.story.commands.end());
-        std::sort(impl.pending.begin(), impl.pending.end(), [](const ScriptCommand& a, const ScriptCommand& b) {
-            return std::pair(a.issuer, a.sequence) < std::pair(b.issuer, b.sequence);
-        });
+        {
+            const std::lock_guard<std::mutex> lock(impl.pending_mutex);
+            impl.pending.insert(impl.pending.end(), out.story.commands.begin(), out.story.commands.end());
+            std::sort(impl.pending.begin(), impl.pending.end(), [](const ScriptCommand& a, const ScriptCommand& b) {
+                return std::pair(a.issuer, a.sequence) < std::pair(b.issuer, b.sequence);
+            });
+        }
+        // #8432: a world that skips its per-tick hash (solo play, StateHashPolicy::on_demand) skips the scripts' digest with it:
+        // nothing here reads the digest to decide anything (the async AI lane takes its own window digests), and the caches
+        // behind it (graph fingerprints, reuse keys) key on their own revisions, so the next hash taken is the same bytes.
+        if (impl.world.state_hash_policy() == sim::StateHashPolicy::on_demand && !impl.verify_hash_reuse) {
+            out.state_hash = sim::StateHash{};
+            return core::Result<ScriptedGalacticTick>::success(std::move(out));
+        }
         gc_profile::Scope profile_scope(gc_profile::Phase::scripted_hash_wall);
         auto scripts = impl.script_hash(impl.ai_engine && impl.ai_engine->uses_sync_hash(), executor);
         if (!scripts) return abort(scripts.error());
@@ -656,7 +694,17 @@ std::uint64_t ScriptedGalacticSession::completed_tick() const noexcept { return 
 std::size_t ScriptedGalacticSession::pending_script_commands() const noexcept { return impl_->pending.size(); }
 std::uint64_t ScriptedGalacticSession::script_routing_revision() const noexcept { return impl_->routing_revision; }
 gc::GalacticReplay ScriptedGalacticSession::record() const { return impl_->world.record(); }
-core::Result<std::string> ScriptedGalacticSession::script_state_hash() { return impl_->script_hash(); }
+core::Result<std::string> ScriptedGalacticSession::script_state_hash() {
+    if (auto settled = settle_ai(); !settled) return core::Result<std::string>::failure(settled.error());
+    return impl_->script_hash();
+}
+core::Result<void> ScriptedGalacticSession::settle_ai() {
+    Impl& impl = *impl_;
+    if (!impl.ai_engine) return core::Result<void>::success();
+    return impl.ai_engine->settle(impl.world, impl.ai, [&impl](const sim::PartitionExecutor& executor) {
+        return impl.service_once(executor, gc::GalacticTick{}, impl.ai, impl.ai_engine, false);
+    });
+}
 core::Result<std::string> ScriptedGalacticSession::script_sync_hash() { return impl_->script_hash(true); }
 core::Result<std::string> ScriptedGalacticSession::script_hash_for_final_barrier(bool sync_ai) {
     return impl_->script_hash(sync_ai, sim::InlineExecutor{}, true);
@@ -667,6 +715,7 @@ bool ScriptedGalacticSession::uses_sync_hash() const noexcept { return impl_->ai
 core::Result<std::string> ScriptedGalacticSession::save_story() { return impl_->story.save(); }
 core::Result<GalacticScriptSave> ScriptedGalacticSession::save_scripts() {
     if (impl_->failure) return core::Result<GalacticScriptSave>::failure(*impl_->failure);
+    if (auto settled = settle_ai(); !settled) return core::Result<GalacticScriptSave>::failure(settled.error());
     auto a = impl_->ai.save();
     if (!a) return core::Result<GalacticScriptSave>::failure(a.error());
     auto s = impl_->story.save();

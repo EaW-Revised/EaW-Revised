@@ -30,7 +30,7 @@ class AtlasOverlayContract(unittest.TestCase):
         source = mode_source("viewer_host")
         self.assertIn('argument == "--eawr-atlas"', source)
         self.assertIn('argument == "--eawr-icon"', source)
-        self.assertIn("load_mega_texture_atlas(*filesystem, options_->atlas_path)", source)
+        self.assertIn("UiTextures::load_atlas(*filesystem, options_->atlas_path)", source)
         self.assertIn("directory.find(options_->icon_name)", source)
 
     def test_overlay_is_presentation_only_screen_space_work(self):

@@ -69,8 +69,26 @@ int main() {
     {
         std::vector<gc::ProductionEntry> queue{entry(10, 2, 1, 40, 657), entry(11, 1, 2, 5, 657), entry(12, 2, 3, 20, 700)};
         sd::native_production_start_next(queue, rows, 900);
-        check(queue.front().build_id == 3 || queue.front().build_id == 1, "only AI entries compete");
+        check(queue.front().build_id == 1, "only AI entries compete");
         check(queue.front().build_id != 2, "a human's entry is not promoted ahead of AI entries");
+    }
+    // The retained waiting-work approximation ties the final entry with a later single order.
+    {
+        std::vector<gc::ProductionEntry> queue{entry(10, 2, 1, 40, 657), entry(20, 2, 2, 10, 669)};
+        sd::native_production_start_next(queue, rows, 900);
+        check((ids(queue) == std::vector<eawr::sim::EntityId>{1, 2}), "last waiting entry ties later single order");
+    }
+    // A non-AI entry is a barrier even when a later AI entry has a lower key.
+    {
+        std::vector<gc::ProductionEntry> queue{entry(10, 2, 1, 40, 657), entry(11, 2, 2, 30, 657), entry(12, 1, 3, 5, 658), entry(20, 2, 4, 10, 669)};
+        sd::native_production_start_next(queue, rows, 900);
+        check((ids(queue) == std::vector<eawr::sim::EntityId>{1, 2, 3, 4}), "human entry blocks later AI promotion");
+    }
+    // Distinct goals admitted in the same frame are indistinguishable to this approximation.
+    {
+        std::vector<gc::ProductionEntry> queue{entry(10, 2, 1, 20, 500), entry(20, 2, 2, 50, 500)};
+        sd::native_production_start_next(queue, rows, 700);
+        check(queue.front().build_id == 2, "same-frame entries share a waiting-work estimate");
     }
     // One entry: just started.
     {

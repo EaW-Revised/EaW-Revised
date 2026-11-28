@@ -323,6 +323,53 @@ void technology_options() {
     mod.select_maximum_tech(9); mod.select_starting_tech(8); mod.close_options(true);
     expect(mod.start_request()->economy->starting_tech == 8, "full mod display offset cancels exactly once at launch");
 }
+// FES-15: the tutorial picker lists the tutorial sets and plays one as the side its entry names.
+void tutorial_picker() {
+    std::vector<ui::CampaignFacts> data = stock_like();
+    data.push_back(entry("Menu_Rebel", "Set_Menu", "Wardens", "Selection Menu", 1));
+    data.back().tutorial = true;
+    data.push_back(entry("Basics_Raiders", "Set_Basics", "Raiders", "Basics", 0));
+    data.back().tutorial = true;
+    data.push_back(entry("Hidden_Raiders", "Set_Hidden", "Raiders", "Hidden", 0));
+    data.back().tutorial = true;
+    data.back().listed = false;
+    // A stock-shaped tutorial set: listed and flagged tutorial, played as the faction its entry names.
+    data.push_back(entry("Tutorial_Syndicate", "Set_Tutorial", "Syndicate", "Syndicate Tutorial", 2000));
+    data.back().tutorial = true;
+    ui::CampaignSetupModel picker(data, factions(), {}, ui::CampaignListKind::tutorial);
+    expect(picker.rows().size() == 3, "FES-15: only the listed tutorial sets, none of the custom ones");
+    expect(picker.rows()[0].title == "Basics" && picker.rows()[1].title == "Selection Menu"
+               && picker.rows()[2].title == "Syndicate Tutorial",
+           "FES-15: the picker sorts as the custom list does");
+    expect(!picker.can_start() && !picker.start_disabled_reason().empty(), "FES-15: Start is off with no row");
+    picker.select_row(2);
+    {
+        const auto stock = picker.start_request();
+        expect(stock && stock->campaign == "Tutorial_Syndicate" && stock->faction == "Syndicate"
+                   && !picker.options_visible(),
+               "FES-15: a stock-shaped set starts as its entry's side and shows no options button");
+    }
+    picker.select_row(1);
+    expect(picker.can_start() && picker.start_disabled_reason().empty(), "FES-15: a row is enough to start");
+    const auto request = picker.start_request();
+    expect(request && request->campaign == "Menu_Rebel" && request->faction == "Wardens"
+               && request->difficulty == "normal" && !request->custom_options,
+           "FES-15: the set is played as its entry's own side at normal difficulty");
+    expect(!picker.options_available() && !picker.options_disabled_reason().empty() && !picker.options_visible(),
+           "FES-15: a tutorial has no custom options");
+    // The main-menu gadget: off with no listed tutorial set, on with one (the shell asks listed_rows()).
+    ui::CampaignSetupModel none_listed(stock_like(), factions(), {}, ui::CampaignListKind::tutorial);
+    expect(none_listed.rows().empty() && !ui::tutorial_entry_disabled_reason(none_listed.rows().size(), {}).empty(),
+           "FES-15: no listed tutorial set turns the gadget off with its reason");
+    expect(ui::tutorial_entry_disabled_reason(picker.rows().size(), {}).empty(),
+           "FES-15: a listed tutorial set turns the gadget on");
+    // The custom list still leaves tutorial sets out.
+    ui::CampaignSetupModel custom(data, factions());
+    expect(custom.rows().size() == 3, "WGP-65: the custom list is unchanged by the tutorial sets");
+    expect(!ui::tutorial_entry_disabled_reason(0, {}).empty() && ui::tutorial_entry_disabled_reason(2, {}).empty()
+               && !ui::tutorial_entry_disabled_reason(2, "bad data").empty(),
+           "FES-15: the main menu gadget is off with no tutorial set or unreadable data");
+}
 } // namespace
 
 int main() {
@@ -333,6 +380,7 @@ int main() {
     campaign_side_filter();
     difficulty_and_options();
     technology_options();
+    tutorial_picker();
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " campaign setup contract(s) failed\n";
         return 1;

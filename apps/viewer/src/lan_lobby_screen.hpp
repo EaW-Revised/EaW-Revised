@@ -140,6 +140,7 @@ public:
         bool host{};
         std::uint64_t room_revision{};
         std::uint32_t room_capacity{};       // the room's seats
+        std::uint32_t listed_capacity{};     // the seat count the host announces to the room list (what the campaign admits, LAN)
         bool local_ready{}, preparing{};
         std::size_t ready_seats{};
         std::size_t dialog_rows{};
@@ -266,11 +267,6 @@ private:
     void finish_pending_galactic();
     // `preset` is the room's options when the host re-opens it for another campaign; without it the room opens on the first hostable one.
     [[nodiscard]] std::optional<std::string> host_galactic_game(const net::GalacticLobbyOptions* preset = nullptr);
-    // D8: the humans a room for `campaign` opens with: the host's own pick while the campaign can start with it, else the campaign's default.
-    [[nodiscard]] std::uint32_t galactic_wanted_humans(const sim::galactic::MpLobbyCampaign& campaign) const;
-    // The host switched the campaign while nobody else is in the room: the room is closed and opened again for the new campaign with its
-    // own number of seats (the connections of a campaign room are fixed when it opens).
-    void reopen_galactic_room(net::GalacticLobbyOptions options, std::uint32_t humans);
     void refresh_galactic_staging();
     void refresh_checkpoint_staging();
     void open_checkpoint_list();

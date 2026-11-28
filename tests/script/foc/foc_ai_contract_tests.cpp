@@ -857,6 +857,33 @@ std::shared_ptr<Host> make_tactical_host() {
         static_cast<void>(engine.after_service(report));
     }
     bool EngineContractAccess::positioning_on(const Engine& engine, sim::EntityId unit) { return fixture_owner(engine).positioning.contains(unit); }
+    void EngineContractAccess::lock_orders(Engine& engine, std::int64_t frame, sim::EntityId unit) {
+        engine.frame_ = frame;
+        authoritative::ServiceReport report;
+        authoritative::ScriptCommand command;
+        command.issuer = first_plan_instance;
+        command.verb = std::string(verb_ai);
+        using authoritative::Value;
+        command.arguments = {Value::text("lock_orders"), Value{authoritative::Handle{handle_game_object, unit}}};
+        report.commands.push_back(std::move(command));
+        static_cast<void>(engine.after_service(report));
+    }
+    void EngineContractAccess::release_unit(Engine& engine, std::int64_t frame, std::uint64_t taskforce, sim::EntityId unit) {
+        engine.frame_ = frame;
+        authoritative::ServiceReport report;
+        authoritative::ScriptCommand command;
+        command.issuer = first_plan_instance;
+        command.verb = std::string(verb_ai);
+        using authoritative::Value;
+        command.arguments = {Value::text("release"), Value{authoritative::Handle{handle_taskforce, taskforce}},
+            Value{authoritative::Handle{handle_game_object, unit}}};
+        report.commands.push_back(std::move(command));
+        static_cast<void>(engine.after_service(report));
+    }
+    void EngineContractAccess::order_lock_service(Engine& engine, std::int64_t frame) {
+        engine.frame_ = frame;
+        engine.service_order_locks();
+    }
     void EngineContractAccess::threat(Engine& engine, sim::EntityId victim, sim::EntityId attacker, std::int64_t amount) {
         engine.threats_[victim][attacker] = Real(static_cast<int>(amount));
     }
@@ -1609,6 +1636,26 @@ void scoring_startup_contract() {
         host->ai_suspended = false; ++mode->frame;
         expect(engine.before_service(*mode, scripts.value(), sequence, &executor).has_value(), "FSC-78: story release admits next turn");
     }
+    // A mod's freestore requires a sibling module of its own folder by bare name (a mod freestore that
+    // requires a helper sitting beside it): the freestore folder is a search root.
+    {
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        foc::AiSetup ai_setup;
+        ai_setup.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, true, ""}};
+        ai_setup.freestore_module = "Data/Scripts/FreeStore/Probe.lua";
+        const std::map<std::string, std::string> modules{
+            {"Data/Scripts/FreeStore/Probe.lua", "require(\"SiblingStore\")\n"
+                "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; pumps=0 end\n"
+                "function main() while true do pumps=pumps+1; coroutine.yield(true) end end"},
+            {"Data/Scripts/FreeStore/SiblingStore.lua", "sibling_loaded=true"},
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+        auto new_world = tactical::TacticalSession::create(setup);
+        auto session = foc::create_session(std::move(new_world).value(), ai_setup, modules);
+        expect(session.has_value(), "a freestore that requires a sibling module of its own folder starts");
+        if (!session) return;
+        auto tick = session.value().step(executor);
+        expect(tick.has_value(), "the sibling-requiring freestore completes a turn");
+    }
     // Cheap production-seam fixture: scoring holds real AI freestores before
     // their first turn, releases early, then holds again. No retail assets.
     std::vector<std::string> freestore_golden;
@@ -1891,7 +1938,9 @@ void tactical_player_streams() {
                 for (std::size_t index = 0; index < 8; ++index)
                     bytes.at(offset + index) = static_cast<std::uint8_t>(value >> (index * 8));
             };
-            const auto trailer = exited.value().size() - 40;
+            // v11 adds the order-lock rows after the positioning rows; this engine holds no lock, so they are one count word.
+            const std::size_t locks_tail = 8;
+            const auto trailer = exited.value().size() - 40 - locks_tail;
             const auto refused = [&](const std::vector<std::uint8_t>& bytes, const std::string& name) {
                 auto destination = make_engine();
                 const auto before = destination->save_tactical_native(identity, scripts.value());
@@ -1914,9 +1963,10 @@ void tactical_player_streams() {
             }
             for (const auto key : {9U, 10U}) {
                 auto bytes = exited.value();
-                const std::vector<std::uint8_t> row(bytes.end() - 32, bytes.end());
+                const std::vector<std::uint8_t> row(bytes.end() - locks_tail - 32, bytes.end() - locks_tail);
                 word(bytes, trailer, 2);
-                const auto second_row_offset = bytes.size(); bytes.insert(bytes.end(), row.begin(), row.end());
+                const auto second_row_offset = bytes.size() - locks_tail;
+                bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(second_row_offset), row.begin(), row.end());
                 word(bytes, second_row_offset, key);
                 refused(bytes, key == 9 ? "descending unit keys" : "duplicate unit keys");
             }
@@ -2291,7 +2341,7 @@ int main(int argc, char** argv) {
         else if (mode == "--spending-pad-states") spending_pad_states();
         else if (mode == "--spending-wallet") spending_wallet_reservations();
         else if (mode == "--spending-pad-refunds") spending_pad_refunds();
-        else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); }
+        else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); }
         else if (mode == "--installed-galactic-freestore") installed_galactic_freestore();
         else if (mode == "--installed-tsw-plan") installed_stock_fire_death_star();
         else if (mode == "--script-evaluators") script_evaluator_contracts();
@@ -2336,6 +2386,8 @@ int main(int argc, char** argv) {
     manual_special_weapon_binding();
     tactical_superweapon_bindings();
     hint_radar_bindings();
+    lookup_helper_bindings();
+    object_presentation_calls();
     special_weapon_attachment();
     selection_team_starts();
     threat_grid();
@@ -2372,8 +2424,11 @@ int main(int argc, char** argv) {
     guard_block_lifecycle();
     refused_attack_block();
     attack_positioning();
+    order_locks();
+    order_locks_suspended();
     target_choice();
     reachable_target_contract();
+    retail_soft_error_contract();
     find_target_reach_contract();
     threat_decay_constant();
     faction_controller_inventory();

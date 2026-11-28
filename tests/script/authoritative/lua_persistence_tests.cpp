@@ -78,7 +78,7 @@ bool trace_attempts = false;
 // manifest digest, every instance's memory baseline (the new globals count toward the logical memory the save
 // records), the protected-name list and the saved globals (print, gcinfo and loadstring are plain C functions
 // now, newproxy is gone). No script of this scenario calls any of those names.
-constexpr std::string_view golden_final_hash = "b6c67326bff554b037ed06e9a5c09e347b7ce67f21b4d18be9d15b6c3551ac1e";
+constexpr std::string_view golden_final_hash = "98d737c6a279328caeff52e4b867bdcd03ffec0f218f19d769e5580550c0eb04";
 
 auth::SessionConfig persistence_config() {
     auth::SessionConfig config = default_config();

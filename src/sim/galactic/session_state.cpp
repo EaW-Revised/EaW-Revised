@@ -431,7 +431,10 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::publish_native_sn
     return make_snapshot(std::move(events));
 }
 std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std::vector<GalacticEvent> events,
-    const PartitionExecutor* executor, ObserverViewContext view) const {
+    const PartitionExecutor* executor, ObserverViewContext view, const bool presentation) const {
+    // Inside a tick scope only the session's own publication is lean; a player's view is always full.
+    const bool lean = !presentation || (tick_scope_depth != 0 && !view.player);
+    if (!view.player) published_lean = lean;
     const auto view_player = view.player ? view.player : observer ? observer->solo_reference_human : 0;
     auto& cache = view_publications[view.player];
     auto& observer_projection_generation = cache.observer_projection_generation;
@@ -617,7 +620,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
     }
     part.emplace(gc_profile::Phase::snap_forecast);
     std::optional<EconomyForecast> forecast;
-    if (setup.fiscal && observer) {
+    if (!lean && setup.fiscal && observer) {
         InlineExecutor startup_executor;
         const auto& workers = executor ? *executor : static_cast<const PartitionExecutor&>(startup_executor);
         const auto& fiscal = *setup.fiscal;
@@ -632,7 +635,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
             bool complete = true;
             for (std::size_t i = 0; complete && i < fiscal.planets.size(); ++i) {
                 const auto& row = contributions.value()[i];
-                value.planets.push_back({fiscal.planets[i].planet, planet_base_credits(i), row.total, {}, {}, {}});
+                value.planets.push_back({fiscal.planets[i].planet, planet_base_credits(i), row.total, {}, {}, {}, {}});
                 value.planets.back().trade = fiscal.contributions ? std::optional(row.trade) : std::nullopt;
                 // WGSI-11: the view player's own siphon on this planet, by the same WGEP-12 rule the payment applies.
                 if (economy_corruption && i < economy_corruption->planets.size()) {
@@ -669,6 +672,8 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
                 // GREF-13: retain each admitted source before presentation rounding.
                 // This read-only publication neither samples income nor changes its cadence.
                 publish_income_modifiers(value, current_planets);
+                publish_income_breakdown(value, contributions.value(), current_planets, workers);
+                value.credit_multiplier = player->positive_credit_multiplier;
                 if (economy) for (const auto& account : economy->players) {
                     if (account.player != value.player) continue;
                     auto adjusted = adjusted_credits(account.credits, value.gross_total,
@@ -709,23 +714,25 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
     // Hash verification independently recomputes every reused result.
     InlineExecutor offer_inline_executor;
     const auto& offer_workers = executor ? *executor : static_cast<const PartitionExecutor&>(offer_inline_executor);
-    auto offer_inputs = production_offer_inputs(observations_for_offers, live_fleets, current_planets, view_player);
-    std::optional<gc_profile::Scope> offer_step(std::in_place, gc_profile::Phase::off_compare);
-    const bool offers_stale = !published_production_offers || published_offer_inputs != offer_inputs;
-    offer_step.emplace(gc_profile::Phase::off_rebuild);
-    if (offers_stale) {
-        // Producers whose own inputs did not change keep the previous publication's rows (#6933).
-        const OfferReuse reuse{&published_offer_inputs, published_production_offers.get()};
-        auto rebuilt = observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player, &reuse);
-        if (verify_cached_hash && rebuilt != observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player))
-            throw std::runtime_error("galactic incremental production offers differ from an independent recomputation");
-        published_production_offers = std::make_shared<const std::vector<ObservedProductionOffer>>(std::move(rebuilt));
-        published_offer_inputs = std::move(offer_inputs);
-        ++production_offer_rebuilds;
-    } else if (verify_cached_hash && *published_production_offers != observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player)) {
-        throw std::runtime_error("galactic cached production offers differ from an independent recomputation");
+    // An intermediate publication keeps the previous rows (never on the first one): its successor rebuilds them first.
+    if (!lean || !published_production_offers) {
+        auto offer_inputs = production_offer_inputs(observations_for_offers, live_fleets, current_planets, view_player);
+        std::optional<gc_profile::Scope> offer_step(std::in_place, gc_profile::Phase::off_compare);
+        const bool offers_stale = !published_production_offers || published_offer_inputs != offer_inputs;
+        offer_step.emplace(gc_profile::Phase::off_rebuild);
+        if (offers_stale) {
+            // Producers whose own inputs did not change keep the previous publication's rows (#6933).
+            const OfferReuse reuse{&published_offer_inputs, published_production_offers.get()};
+            auto rebuilt = observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player, &reuse);
+            if (verify_cached_hash && rebuilt != observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player))
+                throw std::runtime_error("galactic incremental production offers differ from an independent recomputation");
+            published_production_offers = std::make_shared<const std::vector<ObservedProductionOffer>>(std::move(rebuilt));
+            published_offer_inputs = std::move(offer_inputs);
+            ++production_offer_rebuilds;
+        } else if (verify_cached_hash && *published_production_offers != observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player)) {
+            throw std::runtime_error("galactic cached production offers differ from an independent recomputation");
+        }
     }
-    offer_step.reset();
     const auto offers = published_production_offers;
     (void)actor_inputs();
     if (!published_production_originals) {
@@ -797,6 +804,11 @@ void GalacticSession::Impl::rebuild_pending_snapshot() {
     // rebuild would. The pending events are kept until the build succeeded.
     snapshot = make_snapshot(snapshot_pending_events);
     snapshot_pending_events.clear();
+}
+void GalacticSession::Impl::end_tick_scope(const PartitionExecutor* executor) {
+    if (tick_scope_depth == 0 || --tick_scope_depth != 0) return;
+    // The step's last publication may be lean or still pending: publish the full one from the events it carries.
+    if (snapshot.pending() || published_lean) snapshot = make_snapshot(current_snapshot_events(), executor);
 }
 void GalacticSession::Impl::end_snapshot_batch() {
     if (snapshot_batch_depth == 0 || --snapshot_batch_depth != 0) return;
@@ -1231,7 +1243,7 @@ StateHash GalacticSession::Impl::refresh_hash(GalacticTick::Work* work) {
     refresh_economy_input_generation();
     bool changed = !cached_hash_present;
     for (const auto section : section_ids()) {
-        if (!dirty[section]) {
+        if (!dirty[section] && !hash_pending[section]) {
             if (work) ++work->sections_reused;
             continue;
         }
@@ -1241,7 +1253,7 @@ StateHash GalacticSession::Impl::refresh_hash(GalacticTick::Work* work) {
         // Only the ordinary world step consumes these flags: it also uses
         // them to invalidate population preparation. Barrier reads must leave
         // native writes visible to that next service.
-        if (work) dirty[section] = false;
+        if (work) { dirty[section] = false; hash_pending[section] = false; }
         changed = true;
         if (work) ++work->sections_encoded;
     }
@@ -1265,6 +1277,14 @@ StateHash GalacticSession::Impl::refresh_hash(GalacticTick::Work* work) {
     cached_hash_present = true;
     verify_hash();
     return cached_hash;
+}
+void GalacticSession::Impl::defer_hash() {
+    refresh_economy_input_generation();
+    for (const auto section : section_ids()) {
+        if (!dirty[section]) continue;
+        hash_pending[section] = true;
+        dirty[section] = false;
+    }
 }
 void GalacticSession::Impl::verify_hash() const {
     if (!verify_cached_hash) return;

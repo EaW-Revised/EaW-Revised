@@ -7,6 +7,7 @@
 // one cached bool test per tick. When on, the row is built under the trace's own small mutex and handed to a writer thread:
 // no file write or flush ever runs on the simulation thread or under the session mutex.
 
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/gc_profile.hpp"
 
 #include <atomic>
@@ -94,10 +95,15 @@ public:
             const std::lock_guard lock(mutex_);
             if (closing_) return;
             const auto now = std::chrono::steady_clock::now();
-            if (!started_) { started_ = true; origin_ = now; previous_ = snapshot(); }
+            if (!started_) { started_ = true; origin_ = now; previous_ = snapshot(); previous_roles_ = role_snapshot(); previous_copy_ = copy_snapshot(); }
             const Snapshot current = snapshot();
             const Snapshot delta = difference(previous_, current);
             previous_ = current;
+            const RoleSnapshot roles_now = role_snapshot();
+            RoleSnapshot roles_delta{};
+            for (std::size_t role = 0; role < role_count; ++role) roles_delta[role] = difference(previous_roles_[role], roles_now[role]);
+            previous_roles_ = roles_now;
+            const CopySnapshot copies_now = copy_snapshot();
             const double at_ms = std::chrono::duration<double, std::milli>(now - origin_).count();
             char head[192];
             std::snprintf(head, sizeof(head), "{\"tick\":%llu,\"t_ms\":%.3f,\"total_ms\":%.3f,\"source_ms\":%.3f,\"step_ms\":%.3f,\"phases\":{",
@@ -116,7 +122,56 @@ public:
                 line += item;
                 first = false;
             }
-            line += "}}\n"; // the open object (phases or cpu_summed) and the row
+            line += '}'; // the open object (phases or cpu_summed)
+            // The same phases split by the role of the thread that ran them: {"phase":{"role":[calls,inclusive_ms],...}}. A phase with no
+            // entry ran on the game thread only. Only phases that ran off the game thread this tick are listed.
+            bool roles_first = true;
+            for (std::size_t i = 0; i < delta.size(); ++i) {
+                bool off_game = false;
+                for (std::size_t role = 1; role < role_count; ++role) off_game = off_game || roles_delta[role][i].calls != 0;
+                if (!off_game) continue;
+                line += roles_first ? ",\"by_role\":{" : ",";
+                roles_first = false;
+                line += '"'; line.append(names[i]); line += "\":{";
+                bool role_first = true;
+                for (std::size_t role = 0; role < role_count; ++role) {
+                    if (roles_delta[role][i].calls == 0) continue;
+                    char item[96];
+                    std::snprintf(item, sizeof(item), "%s\"%.*s\":[%llu,%.3f]", role_first ? "" : ",",
+                        static_cast<int>(role_names[role].size()), role_names[role].data(),
+                        static_cast<unsigned long long>(roles_delta[role][i].calls), static_cast<double>(roles_delta[role][i].inclusive_ns) / 1.0e6);
+                    line += item;
+                    role_first = false;
+                }
+                line += '}';
+            }
+            if (!roles_first) line += '}';
+            // The AI's world copy by table and role: {"table":{"role":[calls,rows,shallow_bytes,ms],...}}, tables that ran this tick only.
+            bool copy_first = true;
+            for (std::size_t i = 0; i < copy_count; ++i) {
+                bool any = false;
+                for (std::size_t role = 0; role < role_count; ++role) any = any || copies_now[role][i].calls != previous_copy_[role][i].calls;
+                if (!any) continue;
+                line += copy_first ? ",\"copy\":{" : ",";
+                copy_first = false;
+                line += '"'; line.append(copy_names[i]); line += "\":{";
+                bool role_first = true;
+                for (std::size_t role = 0; role < role_count; ++role) {
+                    const auto& before = previous_copy_[role][i]; const auto& after = copies_now[role][i];
+                    if (after.calls == before.calls) continue;
+                    char item[160];
+                    std::snprintf(item, sizeof(item), "%s\"%.*s\":[%llu,%llu,%llu,%.3f]", role_first ? "" : ",",
+                        static_cast<int>(role_names[role].size()), role_names[role].data(),
+                        static_cast<unsigned long long>(after.calls - before.calls), static_cast<unsigned long long>(after.rows - before.rows),
+                        static_cast<unsigned long long>(after.bytes - before.bytes), static_cast<double>(after.ns - before.ns) / 1.0e6);
+                    line += item;
+                    role_first = false;
+                }
+                line += '}';
+            }
+            if (!copy_first) line += '}';
+            previous_copy_ = copies_now;
+            line += "}\n"; // the row
             if (queue_.size() < max_queued_rows) queue_.push_back(std::move(line));
         }
         wake_.notify_one();
@@ -199,6 +254,8 @@ private:
     bool started_{};
     std::chrono::steady_clock::time_point origin_{};
     Snapshot previous_{};
+    RoleSnapshot previous_roles_{};
+    CopySnapshot previous_copy_{};
 };
 
 } // namespace eawr::gc_profile

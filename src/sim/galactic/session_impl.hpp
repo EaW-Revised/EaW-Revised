@@ -197,6 +197,7 @@ public:
     void refresh_ability_actor(const CensusObject&);
     void lose_ability_actor(EntityId);
     void sync_auto_spies(EntityId, TypeId, const CensusObject*); // WGUI-101 automatic unit/structure spies
+    void resync_auto_spy_group(EntityId transport); // WGUI-180/181: a transport linked to or left a surface: it and its cargo again
     const CensusObject* movement_actor(EntityId id) const {
         const auto at = actor_records.find(id); return at == actor_records.end() ? nullptr : &at->second;
     }
@@ -211,6 +212,8 @@ public:
     [[nodiscard]] bool sabotage_admitted(const CensusObject& actor, PlanetId) const;
     void prepare_sabotage(const GameCommand&, const CensusObject&, std::uint64_t, std::vector<GalacticEvent>&);
     void execute_sabotage(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
+    // WGP-204: the acting owner's faction cue for an ability result, delivered to a local human owner only.
+    void voice_ability_result(GalacticFeedbackNotice::Kind, PlayerId owner, PlanetId planet, std::size_t preceding_events);
     void prepare_neutralization(const GameCommand&, const CensusObject&, std::uint64_t, std::vector<GalacticEvent>&);
     void execute_neutralization(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     void prepare_theft(const GameCommand&, const CensusObject&, const GalacticAbilityProfile&, std::uint64_t, std::vector<GalacticEvent>&);
@@ -262,6 +265,11 @@ public:
     mutable std::uint64_t income_modifier_generation{}, income_modifier_rebuilds{};
     mutable std::vector<std::optional<std::vector<PlanetIncomeForecast::Modifier>>> income_modifiers;
     void publish_income_modifiers(EconomyForecast&, const std::vector<Planet>&) const;
+    // #6680: per-planet income rows, rebuilt only when the forecast contributions were rebuilt.
+    mutable std::uint64_t income_breakdown_key{std::numeric_limits<std::uint64_t>::max()};
+    mutable std::vector<std::optional<std::vector<PlanetIncomeForecast::Line>>> income_breakdowns;
+    void publish_income_breakdown(EconomyForecast&, std::span<const PlanetIncomeContribution>,
+        const std::vector<Planet>&, const PartitionExecutor&) const;
     [[nodiscard]] core::Result<std::span<const PlanetIncomeContribution>> forecast_contributions(
         const PartitionExecutor&, const std::vector<Planet>&) const;
     std::vector<CensusObject> production_originals; // live nested originals; tick-zero setup stays immutable
@@ -498,10 +506,17 @@ public:
     // Each section's digest as of its last change, and whether a commit changed it since.
     std::array<StateHash, state_section_count> digests;
     std::array<bool, state_section_count> dirty{};
+    // #8432: sections whose change a skipped tick (StateHashPolicy::on_demand) took out of dirty (dirty also drives the
+    // publication generations and the population refresh, so the hash keeps its own pending set). A hash encodes
+    // dirty or pending sections and clears both.
+    std::array<bool, state_section_count> hash_pending{};
+    StateHashPolicy hash_policy{StateHashPolicy::always};
     StateHash cached_hash;
     bool cached_hash_present{};
     bool verify_cached_hash{}; // test runtime option, never authoritative state
     [[nodiscard]] StateHash refresh_hash(GalacticTick::Work* work = nullptr);
+    // A tick that skips its hash: counts the dirty flags for publication as refresh_hash does, then parks them in hash_pending.
+    void defer_hash();
     void verify_hash() const;
     // The published snapshot; inside a batch a republication only marks it stale and the next read rebuilds it (#6933).
     SnapshotSlot snapshot;
@@ -621,7 +636,9 @@ public:
     // mutable derived projection cache. Never call from partition workers.
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> publish_native_snapshot(std::vector<GalacticEvent> events) const;
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> make_snapshot(std::vector<GalacticEvent> events,
-        const PartitionExecutor* executor = nullptr, ObserverViewContext view = {}) const;
+        const PartitionExecutor* executor = nullptr, ObserverViewContext view = {}, bool presentation = true) const;
+    // `presentation` false (#8524): an intermediate publication of the step, whose successor is built before anything
+    // presents it, keeps the previous production offers and builds no income forecast; every sim-facing section is built.
     // Republish the snapshot: immediately, or inside a batch (no partition executor, no player view) only mark the slot
     // stale so a run of writes costs one rebuild. `refresh_snapshot` republishes with the events the snapshot carries now.
     void publish_snapshot(std::vector<GalacticEvent> events, const PartitionExecutor* executor = nullptr, ObserverViewContext view = {});
@@ -630,6 +647,10 @@ public:
     void rebuild_pending_snapshot();
     void begin_snapshot_batch() noexcept { ++snapshot_batch_depth; }
     void end_snapshot_batch();
+    unsigned tick_scope_depth{}; // nested tick scopes: publications inside leave out the presented columns
+    mutable bool published_lean{}; // the last session publication left them out
+    void begin_tick_scope() noexcept { ++tick_scope_depth; }
+    void end_tick_scope(const PartitionExecutor* executor);
 };
 
 } // namespace eawr::sim::galactic

@@ -30,6 +30,7 @@ int main(int argc, char* argv[]) {
         test_super_laser();
         test_super_laser_controls();
         test_leech_shields();
+        test_leech_hit_saturation();
         test_beam_autofire();
         test_arriving_beam_autofire();
         if (failures != 0) return EXIT_FAILURE;
@@ -78,6 +79,7 @@ int main(int argc, char* argv[]) {
     test_squadron_stealth();
     test_squadron_stealth_orders();
     test_leech_shields();
+    test_leech_hit_saturation();
     test_redirect_blaster();
     test_targeted_autofire();
     test_laser_defence();
@@ -87,6 +89,7 @@ int main(int argc, char* argv[]) {
     test_fire_range_bonus();
     test_script_invulnerable();
     test_script_despawn();
+    test_script_despawn_return_record();
     test_script_despawn_cleanup();
     test_script_hold_fire();
     test_script_layering();
@@ -122,6 +125,7 @@ int main(int argc, char* argv[]) {
     test_concentrate_sparse_lifecycle();
     test_timers();
     test_multipliers();
+    test_damage_ability_limits();
     test_turbo_session();
     test_expiry_snapshot_keeps_timed_duration();
     test_defend_stand_in();

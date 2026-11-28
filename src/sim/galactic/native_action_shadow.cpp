@@ -11,6 +11,7 @@
 #include "eawr/sim/galactic/production.hpp"
 #include "eawr/sim/galactic/control.hpp"
 #include "eawr/sim/galactic/victory.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/gc_profile.hpp"
 
 #include <atomic>
@@ -105,6 +106,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         if (const auto* fleet = this->fleet(id)) touched.push_back(fleet->orbit);
     }
     if (production_projection && inherited->production()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_production, inherited->production()->planets.size(), sizeof(inherited->production()->planets[0]));
         changes.production = *inherited->production(); changes.production->players = *production_projection;
     }
     if (population_projection) changes.population = *population_projection;
@@ -114,6 +116,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         else rows.insert(at, row);
     };
     if (!fleet_rows.empty()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_fleets, inherited->fleets().size(), sizeof(Fleet));
         changes.fleets.emplace(inherited->fleets().begin(), inherited->fleets().end());
         for (const auto& [id, row] : fleet_rows) {
             if (row) patch(*changes.fleets, *row, [](const auto& item) { return item.id; });
@@ -121,6 +124,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         }
     }
     if (!actor_rows.empty()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_actors, inherited->actor_records().size(), sizeof(CensusObject));
         auto rows = std::make_shared<std::vector<CensusObject>>(inherited->actor_records().begin(), inherited->actor_records().end());
         for (const auto& [id, row] : actor_rows) {
             if (row) patch(*rows, *row, [](const auto& item) { return item.id; });
@@ -129,6 +133,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         changes.actors = std::move(rows);
     }
     if (!detached_rows.empty() && inherited->fleet_control()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_detached, inherited->fleet_control()->detached_units.size(), sizeof(DetachedUnit));
         changes.fleet_control = *inherited->fleet_control();
         for (const auto& [id, row] : detached_rows) {
             if (row) patch(changes.fleet_control->detached_units, *row, [](const auto& item) { return item.member.id; });
@@ -136,13 +141,20 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         }
     }
     if (!accounts.empty() && inherited->player_economy()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_economy, inherited->player_economy()->players.size(), sizeof(inherited->player_economy()->players[0]));
         changes.economy = *inherited->player_economy();
         for (auto& row : changes.economy->players)
             if (const auto at = accounts.find(row.player); at != accounts.end()) row.credits = at->second;
     }
     if (!locations.empty()) {
-        if (inherited->control()) changes.control = *inherited->control();
-        if (!changes.production && inherited->production()) changes.production = *inherited->production();
+        if (inherited->control()) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_control, inherited->control()->planets.size(), sizeof(inherited->control()->planets[0]));
+            changes.control = *inherited->control();
+        }
+        if (!changes.production && inherited->production()) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_production, inherited->production()->planets.size(), sizeof(inherited->production()->planets[0]));
+            changes.production = *inherited->production();
+        }
         for (const auto& [id, location] : locations) {
             (void)id;
             if (changes.control) patch(changes.control->planets, location->presence, [](const auto& row) { return row.planet; });
@@ -150,32 +162,47 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         }
     }
     if (!forces.empty()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_originals, inherited->commissioned_originals().size(), sizeof(CensusObject));
         auto originals = std::make_shared<std::vector<CensusObject>>(inherited->commissioned_originals().begin(), inherited->commissioned_originals().end());
         for (const auto& force : forces) for (const auto& row : force->placement.originals)
             patch(*originals, row, [](const auto& item) { return item.id; });
         changes.originals = std::move(originals);
     }
     if (!production_rows.empty() && inherited->production()) {
-        if (!changes.production) changes.production = *inherited->production();
+        if (!changes.production) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_production, inherited->production()->planets.size(), sizeof(inherited->production()->planets[0]));
+            changes.production = *inherited->production();
+        }
         for (const auto& [id, row] : production_rows) { (void)id; patch(changes.production->planets, row, [](const auto& item) { return item.planet; }); }
     }
     if (!control_rows.empty() && inherited->control()) {
-        if (!changes.control) changes.control = *inherited->control();
+        if (!changes.control) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_control, inherited->control()->planets.size(), sizeof(inherited->control()->planets[0]));
+            changes.control = *inherited->control();
+        }
         for (const auto& [id, row] : control_rows) { (void)id; patch(changes.control->planets, row, [](const auto& item) { return item.planet; }); }
     }
     if (!actor_rows.empty() && inherited->control() && !inherited->control()->ability_types.empty()) {
-        if (!changes.control) changes.control = *inherited->control();
+        if (!changes.control) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_control, inherited->control()->planets.size(), sizeof(inherited->control()->planets[0]));
+            changes.control = *inherited->control();
+        }
         for (const auto& [id, row] : actor_rows) {
             if (row) update_control_actor(*changes.control, *row);
             else erase_control_actor(*changes.control, id);
         }
     }
     if (!observer_rows.empty() && inherited->observer()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_observer, inherited->observer()->planets.size(), sizeof(inherited->observer()->planets[0]));
         changes.observer = *inherited->observer();
         for (const auto& [id, row] : observer_rows) { (void)id; patch(changes.observer->planets, row, [](const auto& item) { return item.planet; }); }
     }
     if (!fleet_blockers.empty() && inherited->production() && inherited->production()->fleet_blockers) {
-        if (!changes.production) changes.production = *inherited->production();
+        if (!changes.production) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_production, inherited->production()->planets.size(), sizeof(inherited->production()->planets[0]));
+            changes.production = *inherited->production();
+        }
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_blockers, inherited->production()->fleet_blockers->size(), sizeof((*inherited->production()->fleet_blockers)[0]));
         for (auto& row : *changes.production->fleet_blockers)
             if (const auto at = fleet_blockers.find(row.fleet); at != fleet_blockers.end()) row.skips_space_combat = at->second;
         for (const auto id : created_blockers)
@@ -183,6 +210,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
                 changes.production->fleet_blockers->push_back({id, false, fleet_blockers.at(id), true});
     }
     if (!actor_rows.empty() && inherited->victory()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_victory, 1, sizeof(*inherited->victory()));
         auto projected = victory ? *victory : *inherited->victory();
         for (const auto& [id, row] : actor_rows) {
             if (row) static_cast<void>(session_detail::update_native_victory_actor(projected, *row));
@@ -195,12 +223,14 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
     if (!accounts.empty() && victory && (immediate_batch || actor_rows.empty())) changes.victory = *victory;
     if (movement && movement.get() != inherited->movement()) changes.movement = movement;
     if (!events.empty()) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_events, inherited->events().size(), sizeof(inherited->events()[0]));
         changes.events.emplace(inherited->events().begin(), inherited->events().end());
         changes.events->insert(changes.events->end(), events.begin(), events.end());
     }
     if (observer_generation != inherited->observer_input_generation()) {
         changes.observer_generation = observer_generation;
         if (inherited->observer()) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_observations, inherited->observer()->planets.size(), sizeof(ObservedPlanet)); // the observed-planet projection
             const auto fleets = changes.fleets ? std::span<const Fleet>(*changes.fleets) : inherited->fleets();
             const auto actors = changes.actors ? std::span<const CensusObject>(*changes.actors) : inherited->actor_records();
             auto observed = observed_planets(changes.observer ? *changes.observer : *inherited->observer(), fleets, {}, movement ? movement.get() : inherited->movement(), actors);
@@ -220,6 +250,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         if (physical_changes) ++generation.census;
         if (!accounts.empty()) ++generation.accounts;
         if (physical_changes && fiscal_schema && base_income && income_edges) {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::view_income, inherited->planets().size(), sizeof(inherited->planets()[0])); // the income projection (compute, not a copy)
             const auto fleets = changes.fleets ? std::span<const Fleet>(*changes.fleets) : inherited->fleets();
             const auto actors = changes.actors ? std::span<const CensusObject>(*changes.actors) : inherited->actor_records();
             const auto* control = changes.control ? &*changes.control : (inherited->control() ? &*inherited->control() : nullptr);
@@ -250,6 +281,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
         last_generation = std::make_shared<const EconomyInputGeneration>(std::move(generation));
         changes.economy_generation = last_generation;
     }
+    const gc_profile::CopyScope assemble_scope(gc_profile::Copy::view_assemble, 1, 0); // the view's assembly from the changes
     publication = GalacticSnapshot::native_view(inherited, std::move(changes));
     return publication;
 }

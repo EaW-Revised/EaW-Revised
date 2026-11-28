@@ -47,6 +47,7 @@ def main(argv=None):
     parser.add_argument('--allow-missing-revised-layer', action='store_true')
     parser.add_argument('--public', action='store_true')
     parser.add_argument('--debug', action='store_true', help='package the Debug build with same-commit release launcher inputs')
+    parser.add_argument('--notes-file', help='release notes for the update manifest: a path inside this source checkout')
     parser.add_argument('--inputs-dir', type=Path, help='directory with the four same-commit Release launcher and manager binaries')
     args = parser.parse_args(argv)
     try:
@@ -96,7 +97,8 @@ def main(argv=None):
                 version=args.version, out=args.out, symbol_store=args.symbol_store, godot=godot, launcher=launcher,
                 mods_service=service, launcher_artifact=args.launcher_artifact, revised_layer=args.revised_layer,
                 allow_missing_revised_layer=args.allow_missing_revised_layer, public=args.public, debug=args.debug,
-                linux_import_godot=args.linux_import_godot)
+                linux_import_godot=args.linux_import_godot,
+                notes_file=host_package.tree_notes_file(ROOT, args.notes_file) if args.notes_file else None)
             subprocess.run(command, check=True)
         for line in host_package.release_file_lines(args.out):
             print(line)

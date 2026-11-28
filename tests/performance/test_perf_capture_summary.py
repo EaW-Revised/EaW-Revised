@@ -118,6 +118,8 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(v(delivered=0.8, cpu=0.3, others=0.31), "external: other processes 31 %")   # rule 4
         self.assertEqual(v(delivered=0.8, cpu=0.3), "coupled: sim thread starved of CPU (own threads)")  # rule 5
         self.assertEqual(v(delivered=0.8, cpu=0.7), "sim-bound (unattributed)")                      # rule 6
+        self.assertEqual(v(delivered=0.8, cpu=0.3, lane=4.0), "sim-bound: waiting on the AI lane 4.0 ms per tick")  # rule 11
+        self.assertEqual(v(delivered=0.8, cpu=0.3, lane=0.5), "coupled: sim thread starved of CPU (own threads)")  # small wait
         self.assertEqual(v(frame_p95=20.0, gpu=18.0), "render-bound: GPU 18.0 ms")                   # rule 7
         self.assertEqual(v(frame_p95=20.0, render=18.0), "render-bound: render thread 18.0 ms")      # rule 8
         self.assertTrue(v(frame_p95=20.0, ui_lock_ms=5.0, mean_frame=20.0).startswith("coupled: frame waits on sim"))  # rule 9

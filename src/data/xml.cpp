@@ -71,8 +71,12 @@ void census_resolved(Census& output, const std::unordered_map<std::string, Effec
             if (!output.step(Census::xml_resolved)) break;
             census_node(output, Census::xml_resolved, value.value);
             output.string(Census::xml_resolved, value.source_object_id);
-            if (value.displaced_value) census_node(output, Census::xml_resolved, *value.displaced_value);
+            if (value.displaced_value) {
+                output.range(Census::xml_resolved, &*value.displaced_value, sizeof(XmlNode));
+                census_node(output, Census::xml_resolved, *value.displaced_value);
+            }
             if (value.inherited_real) {
+                output.range(Census::xml_resolved, &*value.inherited_real, sizeof(InheritedValue));
                 census_node(output, Census::xml_resolved, value.inherited_real->value);
                 output.string(Census::xml_resolved, value.inherited_real->source_object_id);
             }

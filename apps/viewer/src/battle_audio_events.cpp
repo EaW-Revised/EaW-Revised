@@ -99,6 +99,9 @@ std::optional<audio::EventQueue::Handle> BattleAudio::play(const audio::SfxEvent
     ++requested_[reason + ":" + sfx->name];
     auto& allocation = allocations_[reason];
     ++allocation.requested;
+    auto& pressure = pressure_event(*sfx);
+    ++pressure.requested;
+    ++pressure_second().requested;
     const auto backend = event_backend();
     // SND-19: replacement detaches before any gate and cannot be undone by refusal.
     if (attached != sim::invalid_entity_id && sfx->kills_previous_object_sfx) events_.detach(attached, backend);
@@ -121,8 +124,18 @@ std::optional<audio::EventQueue::Handle> BattleAudio::play(const audio::SfxEvent
         log.add_u64(static_cast<std::uint64_t>(accepted.result));
         log.add_u64(accepted.handle.value_or(0U));
     }
-    if (accepted.handle) { ++allocation.admitted; ++events_admitted_; tally(audio_trace::Count::play_admitted); }
-    else ++allocation.refused;
+    if (accepted.handle) {
+        ++allocation.admitted; ++events_admitted_; tally(audio_trace::Count::play_admitted);
+        ++pressure.admitted;
+        ++pressure_second().admitted;
+    } else {
+        ++allocation.refused;
+        ++pressure.admission_refused[std::string(audio::to_string(accepted.result))];
+        if (accepted.result == audio::Start::Result::instance_limit) {
+            ++pressure.refused_instance_limit;
+            ++pressure_second().refused_instance_limit;
+        }
+    }
     ++results_[reason][std::string(audio::to_string(accepted.result))];
     if (accepted.handle) {
         // PA-01: the project data marks the events that carry the distance-gain floor; no call site names one.
@@ -140,8 +153,8 @@ audio::EventQueue::Backend BattleAudio::event_backend() {
             tally(audio_trace::Count::playing_probes);
             const auto& state = voice_states_[voice];
             const bool playing = state.started && (state.paused || clock_ - state.started_at <= start_grace_seconds
-                || (audio::Voices::is_3d_voice(voice) ? players_3d_[voice]->is_playing()
-                    : players_2d_[voice - audio::Voices::voices_3d]->is_playing()));
+                || (voices_.in_3d_pool(voice) ? players_3d_[voice]->is_playing()
+                    : players_2d_[voice - voices_.pool_3d()]->is_playing()));
             lap(audio_trace::Lap::v_playing);
             return playing;
         },
@@ -152,8 +165,9 @@ audio::EventQueue::Backend BattleAudio::event_backend() {
                 log.add_u64(voice_states_[voice].event_handle);
                 log.add_u64(0U);
             }
-            if (audio::Voices::is_3d_voice(voice)) players_3d_[voice]->stop();
-            else players_2d_[voice - audio::Voices::voices_3d]->stop();
+            note_pressure_cut(voice, false);
+            if (voices_.in_3d_pool(voice)) players_3d_[voice]->stop();
+            else players_2d_[voice - voices_.pool_3d()]->stop();
             voices_.finished(voice);
             end_voice(voice);
         },
@@ -214,18 +228,31 @@ audio::Start BattleAudio::start_sample(const audio::EventQueue::Sample& cue) {
     if (start.result != audio::Start::Result::playing) {
         ++allocation.samples_failed;
         ++results_[reason]["allocation_" + std::string(audio::to_string(start.result))];
+        if (start.result == audio::Start::Result::no_voice) {
+            ++pressure_event(*sfx).refused_no_voice;
+            ++pressure_second().refused_no_voice;
+            tally(audio_trace::Count::voices_refused);
+        } else if (start.result == audio::Start::Result::instance_limit) {
+            ++pressure_event(*sfx).refused_instance_limit;
+            ++pressure_second().refused_instance_limit;
+            tally(audio_trace::Count::voices_refused);
+        }
         lap(audio_trace::Lap::v_start);
         return start;
     }
     ++allocation.allocated;
     if (speech_class(*sfx)) ++speech_class_starts_;
-    if (audio::Voices::is_3d_voice(start.voice)) ++spatial_starts_;
+    if (voices_.in_3d_pool(start.voice)) ++spatial_starts_;
     else ++two_d_starts_;
     if (start.stopped) {
         ++stolen_;
         ++allocation.stolen;
-        if (audio::Voices::is_3d_voice(*start.stopped)) players_3d_[*start.stopped]->stop();
-        else players_2d_[*start.stopped - audio::Voices::voices_3d]->stop();
+        note_pressure_cut(*start.stopped, true, sfx);
+        ++pressure_event(*sfx).stole;
+        ++pressure_second().stolen;
+        tally(audio_trace::Count::voices_stolen);
+        if (voices_.in_3d_pool(*start.stopped)) cut_stolen_3d(*start.stopped);
+        else players_2d_[*start.stopped - voices_.pool_3d()]->stop();
         end_voice(*start.stopped);
     }
     const Sample& loaded = sample(start.sample);
@@ -239,7 +266,7 @@ audio::Start BattleAudio::start_sample(const audio::EventQueue::Sample& cue) {
     }
     ++played_samples_[start.sample];
     ++allocation.audible;
-    const double gain = (audio::Voices::is_3d_voice(start.voice) || (!spatial_audio_available_ && sfx->is_3d))
+    const double gain = (voices_.in_3d_pool(start.voice) || (!spatial_audio_available_ && sfx->is_3d))
         && attached && hidden ? 0.0
         : audio::speech_sfx_gain(start.volume, speech_stream_.active(), gui_dialog_);
     if (gain < start.volume) ++ducked_starts_;
@@ -257,10 +284,27 @@ audio::Start BattleAudio::start_sample(const audio::EventQueue::Sample& cue) {
     state.fade_started = clock_;
     state.fade_seconds = engine_loop && cue.stage == audio::EventQueue::Stage::main ? sfx->loop_fade_in_seconds : 0.0;
     state.event_handle = cue.handle;
-    state.paused = paused_ && audio::pauses_with_game(*sfx, audio::Voices::is_3d_voice(start.voice));
+    state.event = sfx;
+    // A continuous cue loops until stopped; a one-shot lasts its sample's length at its pitch.
+    state.duration = cue.continuous || sfx->play_count == -1 ? 0.0
+        : loaded.stream->get_length() / std::max(0.05, start.pitch);
+    ++pressure_event(*sfx).started;
+    {
+        auto& second = pressure_second();
+        ++second.started;
+        std::uint64_t live_3d = 0, live_2d = 0;
+        for (std::size_t index = 0; index < voice_states_.size(); ++index) {
+            if (!voice_states_[index].started && index != start.voice) continue;
+            if (voices_.in_3d_pool(index)) ++live_3d;
+            else ++live_2d;
+        }
+        second.peak_3d = std::max(second.peak_3d, live_3d);
+        second.peak_2d = std::max(second.peak_2d, live_2d);
+    }
+    state.paused = paused_ && audio::pauses_with_game(*sfx, voices_.in_3d_pool(start.voice));
     lap(audio_trace::Lap::v_start);
     if (cue.continuous) tally(audio_trace::Count::continuous_starts);
-    if (audio::Voices::is_3d_voice(start.voice)) {
+    if (voices_.in_3d_pool(start.voice)) {
         godot::AudioStreamPlayer3D* player = players_3d_[start.voice];
         player->set_bus(buses_[sfx->localized ? 1 : 0].name);
         player->set_stream(loaded.stream);
@@ -284,8 +328,8 @@ audio::Start BattleAudio::start_sample(const audio::EventQueue::Sample& cue) {
         player->play();
         player->set_stream_paused(state.paused);
     } else {
-        godot::AudioStreamPlayer* player = players_2d_[start.voice - audio::Voices::voices_3d];
-        const auto slot = start.voice - audio::Voices::voices_3d;
+        godot::AudioStreamPlayer* player = players_2d_[start.voice - voices_.pool_3d()];
+        const auto slot = start.voice - voices_.pool_3d();
         panners_[slot]->set_pan(static_cast<float>(start.pan * 2.0 - 1.0));
         godot::AudioServer::get_singleton()->set_bus_send(pan_buses_[slot], buses_[sfx->localized ? 1 : 0].name);
         player->set_stream(loaded.stream);
@@ -327,18 +371,21 @@ void BattleAudio::update_pause(const bool paused, const double delta) {
         auto& state = voice_states_[voice];
         const auto* sfx = voices_.playing(voice);
         if (!state.started || !sfx) continue;
-        const bool spatial = audio::Voices::is_3d_voice(voice);
+        const bool spatial = voices_.in_3d_pool(voice);
         const bool hold = paused && audio::pauses_with_game(*sfx, spatial);
         double position{};
-        tally(audio_trace::Count::pause_godot, 2U);
-        if (spatial) {
-            auto* player = players_3d_[voice];
-            player->set_stream_paused(hold);
-            position = player->get_playback_position();
-        } else {
-            auto* player = players_2d_[voice - audio::Voices::voices_3d];
-            player->set_stream_paused(hold);
-            position = player->get_playback_position();
+        // #8667: a voice that neither is nor becomes held needs no Godot call (the position only feeds the pause report).
+        if (hold || state.paused) {
+            tally(audio_trace::Count::pause_godot, 2U);
+            if (spatial) {
+                auto* player = players_3d_[voice];
+                player->set_stream_paused(hold);
+                position = player->get_playback_position();
+            } else {
+                auto* player = players_2d_[voice - voices_.pool_3d()];
+                player->set_stream_paused(hold);
+                position = player->get_playback_position();
+            }
         }
         if (hold) {
             if (state.paused) pause_position_drift_ = std::max(pause_position_drift_, std::abs(position - state.paused_position));
@@ -368,7 +415,41 @@ void BattleAudio::update_pause(const bool paused, const double delta) {
     }
 }
 
+void BattleAudio::release_soft_cuts() {
+    std::erase_if(releasing_, [this](const SoftCut& cut) {
+        if (clock_ < cut.release_at) return false;
+        cut.player->stop();
+        spare_3d_.push_back(cut.player);
+        return true;
+    });
+}
+
+// A stolen voice that has been playing is not stopped mid-sample: its player is muted (Godot ramps the volume over one mix
+// buffer) and kept for soft_cut_seconds, and the voice gets a spare player for the new sound. A voice that started in this
+// very frame never sounded, and without a spare the cut is the retail hard stop.
+void BattleAudio::cut_stolen_3d(const std::size_t voice) {
+    godot::AudioStreamPlayer3D* const victim = players_3d_[voice];
+    const VoiceState& state = voice_states_[voice];
+    if (!state.started || state.frame == frames_ || state.paused) {
+        victim->stop();
+        ++hard_cuts_;
+        return;
+    }
+    if (spare_3d_.empty()) {
+        ++soft_cut_exhausted_;
+        victim->stop();
+        ++hard_cuts_;
+        return;
+    }
+    victim->set_volume_db(-80.0F);
+    releasing_.push_back({victim, clock_ + soft_cut_seconds});
+    players_3d_[voice] = spare_3d_.back();
+    spare_3d_.pop_back();
+    ++soft_cuts_;
+}
+
 void BattleAudio::update_voices(const audio::Vec3& listener, const LiveSessionView& live) {
+    release_soft_cuts();
     const auto backend = event_backend();
     const auto latest = live.battle_frame().latest;
     // SND-19: a chain's source is independent of the primary's attachment. Check the
@@ -421,7 +502,7 @@ void BattleAudio::update_voices(const audio::Vec3& listener, const LiveSessionVi
         VoiceState& state = voice_states_[voice];
         if (!state.started) continue;
         if (state.paused) continue; // SND-13: retain the slot, chain and fade while playback is held.
-        const bool three_d = audio::Voices::is_3d_voice(voice);
+        const bool three_d = voices_.in_3d_pool(voice);
         // SND-61: ordinary ongoing 2D and attached 3D gain writes are capped;
         // fixed-position spatial voices retain the gain chosen at their start.
         const double gain = audio::speech_sfx_gain(state.volume, speech_stream_.active(), gui_dialog_);
@@ -438,8 +519,11 @@ void BattleAudio::update_voices(const audio::Vec3& listener, const LiveSessionVi
                 log.add_u64(voice);
                 log.add_f64(static_cast<double>(level));
             }
-            players_2d_[voice - audio::Voices::voices_3d]->set_volume_db(level);
-            tally(audio_trace::Count::voice_godot);
+            if (level != state.last_level) {
+                players_2d_[voice - voices_.pool_3d()]->set_volume_db(level);
+                state.last_level = level;
+                tally(audio_trace::Count::voice_godot);
+            }
             continue;
         }
         const auto metadata = event_states_.find(state.event_handle);
@@ -460,9 +544,12 @@ void BattleAudio::update_voices(const audio::Vec3& listener, const LiveSessionVi
                     log.add_u64(voice);
                     for (const double axis : state.position) log.add_f64(axis);
                 }
-                players_3d_[voice]->set_position(render(state.position));
+                if (state.position != state.last_position) {
+                    players_3d_[voice]->set_position(render(state.position));
+                    state.last_position = state.position;
+                    tally(audio_trace::Count::voice_godot);
+                }
                 voices_.set_position(voice, state.position);
-                tally(audio_trace::Count::voice_godot);
             }
         }
         const audio::SfxEvent* sfx = voices_.playing(voice);
@@ -486,8 +573,11 @@ void BattleAudio::update_voices(const audio::Vec3& listener, const LiveSessionVi
             log.add_u64(voice);
             log.add_f64(static_cast<double>(level));
         }
-        players_3d_[voice]->set_volume_db(level);
-        tally(audio_trace::Count::voice_godot);
+        if (level != state.last_level) {
+            players_3d_[voice]->set_volume_db(level);
+            state.last_level = level;
+            tally(audio_trace::Count::voice_godot);
+        }
     }
     lap(audio_trace::Lap::v_voices);
     const auto chains = events_.service(event_delta_ms_, paused_, listener, random_, registry_, backend);
@@ -1604,7 +1694,7 @@ void BattleAudio::present_reached_audio(const LiveSessionView& live, const LiveS
                 TypeSounds* const type = type_of(instance.type_id);
                 if (type == nullptr || type->squadron) continue;
                 bool busy = false;
-                for (std::size_t voice = audio::Voices::voices_3d; voice < voice_states_.size(); ++voice) {
+                for (std::size_t voice = voices_.pool_3d(); voice < voice_states_.size(); ++voice) {
                     busy = busy || voices_.playing(voice) != nullptr;
                 }
                 // The retained setup distinguishes battle parties from map owners.
@@ -2238,6 +2328,40 @@ void BattleAudio::trace_tail(const std::uint64_t starts_before, const sim::tacti
     at(audio_trace::Count::ambient_timers) = ambient_timers_.size();
     at(audio_trace::Count::engine_states) = engine_states_.size();
     at(audio_trace::Count::snapshot_units) = latest ? latest->instances().size() : 0U;
+}
+
+BattleAudio::PressureSecond& BattleAudio::pressure_second() {
+    const auto second = static_cast<std::uint64_t>(std::max(0.0, clock_));
+    constexpr std::size_t row_limit = 36000; // ten hours; later seconds fold into the last row
+    while (pressure_seconds_.size() <= second && pressure_seconds_.size() < row_limit) {
+        pressure_seconds_.push_back({});
+        pressure_seconds_.back().second = pressure_seconds_.size() - 1;
+    }
+    return pressure_seconds_.back();
+}
+
+BattleAudio::PressureEvent& BattleAudio::pressure_event(const audio::SfxEvent& event) {
+    auto& row = pressure_events_[event.name];
+    row.priority = event.priority;
+    return row;
+}
+
+// A voice that stops while its one-shot sample still has time left was cut: stolen by a newer sound, or stopped by a
+// rule (the object died, a chain ended). Loops end by design and are not counted.
+void BattleAudio::note_pressure_cut(const std::size_t voice, const bool stolen, const audio::SfxEvent* const by) {
+    const VoiceState& state = voice_states_[voice];
+    if (!state.started || !state.event || state.duration <= 0.0) return;
+    const double remaining = state.duration - (clock_ - state.started_at);
+    if (remaining <= 0.1) return;
+    auto& row = pressure_event(*state.event);
+    row.cut_remaining_seconds += remaining;
+    const double age = clock_ - state.started_at;
+    ++row.cut_age[age < 0.05 ? 0 : age < 0.2 ? 1 : age < 0.5 ? 2 : 3];
+    if (stolen && by == state.event) ++row.replaced_same_event;
+    auto& second = pressure_second();
+    ++second.cut_early;
+    if (stolen) ++row.stolen_from;
+    else { ++row.stopped_early; ++second.stopped_early; }
 }
 
 void BattleAudio::end_voice(const std::size_t voice) {

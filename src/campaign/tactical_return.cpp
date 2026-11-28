@@ -116,6 +116,17 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
     }
     out.destroyed.assign(parent_losses.begin(), parent_losses.end());
     {
+        // #8670: the same parent rule as the losses; a parent that is also destroyed stays a loss.
+        std::set<sim::EntityId> parent_despawns;
+        for (std::size_t i = 0; i < conflict.forces.size(); ++i) {
+            if (out.result.forces[i].disposition != ForceDisposition::despawned) continue;
+            const auto& force = conflict.forces[i];
+            const auto parent = force.role == ForceRole::orbital ? force.parent : force.id;
+            if (!parent_losses.contains(parent)) parent_despawns.insert(parent);
+        }
+        out.despawned.assign(parent_despawns.begin(), parent_despawns.end());
+    }
+    {
         // WGP-98: an orbital parent shares its destroyed child's final blow.
         std::map<sim::EntityId, gc::PlayerId> blows;
         for (const auto& [id, killer] : losses) {
@@ -126,20 +137,56 @@ core::Result<TacticalReturnPlan> plan_tactical_return(const ConflictRecord& conf
     }
     const bool losing_raid = conflict.layer == BattleLayer::land && conflict.raid && out.result.winner != conflict.invader;
     if (losing_raid) out.result.retreat_player = conflict.invader;
+    // WGM-55 / WGT-77 (#8672): an ordinary space return retreats the nonwinner when no explicit retreat player exists (an escaped
+    // tactical retreat names its own). Survivors of the losing side that the win did not require (units that are not victory
+    // relevant, undeployed reserves, fleets that never entered the battle) leave with their fleets instead of staying parked
+    // in the winner's orbit. A loser with nothing mobile left at the planet is not designated, so a battle that destroyed
+    // everything of it reports no retreat. A fleet whose members cannot hyperspace or skip combat (an orbital structure
+    // stand-in) stays: that filter is our reading of the rule's 'fleets' (the movement-type flags the movement and conflict
+    // code already use), not retail evidence.
+    const auto mobile_fleet = [&](const gc::Fleet& fleet) {
+        return std::any_of(fleet.members.begin(), fleet.members.end(), [&](const gc::FleetMember& member) {
+            if (losses.contains(member.id)) return false;
+            if (!snapshot.movement()) return false; // no movement setup: no fleet can depart, so nobody is designated
+            const auto& types = snapshot.movement()->types;
+            const auto type = std::find_if(types.begin(), types.end(), [&](const auto& row) { return row.type == member.type; });
+            return type != types.end() && type->hyperspace_eligible && !type->skips_combat;
+        });
+    };
+    bool nonwinner_retreat{};
+    if (!out.result.retreat_player && conflict.layer == BattleLayer::space) {
+        const auto loser = out.result.winner == conflict.invader ? conflict.defender : conflict.invader;
+        const bool survivor = std::any_of(snapshot.fleets().begin(), snapshot.fleets().end(), [&](const auto& fleet) {
+            return fleet.owner == loser && fleet.orbit == conflict.planet && !fleet.motion.transit && mobile_fleet(fleet);
+        });
+        if (survivor) { nonwinner_retreat = true; out.result.retreat_player = loser; }
+    }
     // WGM-201 / WAR-57: a surface loss leaves unrelated space fleets in orbit.
     const bool retained_raid = losing_raid && std::any_of(snapshot.fleets().begin(), snapshot.fleets().end(),
         [&](const auto& fleet) { return fleet.owner == conflict.invader && fleet.raid_destination == conflict.planet; });
     if (out.result.retreat_player && (conflict.layer == BattleLayer::space || losing_raid))
         for (auto at = snapshot.fleets().rbegin(); at != snapshot.fleets().rend(); ++at)
         if (at->owner == *out.result.retreat_player && at->orbit == conflict.planet && !at->motion.transit
-            && (!retained_raid || at->raid_destination == conflict.planet))
+            && (!retained_raid || at->raid_destination == conflict.planet) && (!nonwinner_retreat || mobile_fleet(*at)))
             out.retreat_fleets.push_back(at->id);
+    // The loser's survivors that leave with a retreating fleet are reported as retreated, as an escaped retreat does (GameSession::result).
+    if (nonwinner_retreat) for (std::size_t i = 0; i < conflict.forces.size(); ++i)
+        if (conflict.forces[i].owner == *out.result.retreat_player && out.result.forces[i].disposition == ForceDisposition::survived
+            && std::find(out.retreat_fleets.begin(), out.retreat_fleets.end(), conflict.forces[i].parent) != out.retreat_fleets.end())
+            out.result.forces[i].disposition = ForceDisposition::retreated;
     return core::Result<TacticalReturnPlan>::success(std::move(out));
 }
 core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const ConflictRecord& conflict,
     const TacticalReturnPlan& plan, TacticalReturnState& state, const sim::PartitionExecutor& executor) {
     auto applied = galaxy.apply_battle_losses(plan.destroyed, plan.killers);
     if (!applied) return applied;
+    {
+        // #8670: the hero return may have added destroyed identities after the plan; those stay losses.
+        std::vector<sim::EntityId> gone;
+        for (const auto id : plan.despawned)
+            if (!std::binary_search(plan.destroyed.begin(), plan.destroyed.end(), id)) gone.push_back(id);
+        if (!gone.empty()) { applied = galaxy.apply_battle_despawns(gone); if (!applied) return applied; }
+    }
     // TSW-10: the battle's planet fact reaches the galaxy exactly once, here, as the planet's ruins. The request refuses a
     // planet that is already destroyed, so a second return of the same planet cannot commit it twice.
     if (plan.result.planet_destroyed) {

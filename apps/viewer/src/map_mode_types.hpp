@@ -20,6 +20,7 @@
 #include "map_mode_assets.hpp"
 #include "options_screen.hpp"
 #include "load_job.hpp"
+#include "diag_hub_host.hpp"
 #include <chrono>
 #include <map>
 #include <set>
@@ -276,6 +277,8 @@ struct MapMode::State final {
     EawrPerfOverlay* perf{};
     std::shared_ptr<FontProvider> perf_fonts;
     std::uint64_t perf_last_tick{};
+    // #8058 P4: ties the battle's diagnostics feed to the hub; declared after live_session so it detaches first.
+    DiagBinding diag_binding{DiagOwner::tactical};
     void set_perf_overlay(bool shown);
     // #4043: the network model behind the overlay's network section, the 5 s godot.log summary and the report. Runs for
     // every online or LAN match whether or not the overlay is shown; it reads wall-clock timers and local transport

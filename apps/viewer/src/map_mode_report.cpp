@@ -3,6 +3,7 @@
 #include "viewer_path.hpp"
 #include "map_mode_internal.hpp"
 #include "frame_diag.hpp"
+#include "diag_hub_host.hpp"
 #include "land_battle_camera.hpp"
 #include "startup_trace.hpp"
 #include "gpu_memory_trace.hpp"
@@ -158,6 +159,7 @@ bool MapMode::State::write_report() const {
     if (hud) output << "  \"hud\": " << hud->report_json() << ",\n";
     output << "  \"perf_overlay\": " << perf_report_json() << ",\n";
     output << "  \"frame_diag\": " << FrameDiag::instance().report_json() << ",\n";
+    output << "  \"diag_hub\": " << DiagHubHost::instance().report_json() << ",\n";
     output << "  \"net_perf\": " << net_perf_json() << ",\n";
     write_report_scene(output);
     write_shader_activation_report(output, shader_receipt.get());

@@ -433,6 +433,14 @@ struct UnitTables final {
     std::optional<Fixed> pad_ai_build_multiplier; // WBP-15: difficulty data, only with live capture content
     std::vector<std::uint64_t> pad_neutral_factions; // WHZ-51: authored Is_Neutral, sorted faction type CRCs
     std::vector<UnitType> units; // pinned types, then craft, in first-reference order
+    // SSU-09: ids of the units loaded only because a mounted script names them to Find_Object_Type (sorted). They are
+    // lookup-only: no AI category team, attract pool, roster or build list draws on them.
+    std::vector<std::string> script_named;
+    // SSU-09: the damage and armor type names (lower case, sorted) that only lookup-only units and what they bring in use.
+    // damage_type_index lists them after every other name, so the indices the ordinary content uses do not move.
+    std::vector<std::string> lookup_only_damage_types;
+    std::vector<std::string> lookup_only_armor_types;
+    [[nodiscard]] bool is_script_named(std::string_view id) const noexcept; // exact unit id
     std::vector<LandCompany> land_companies; // L2a (#1450): land company objects of a land load, in first-reference order
     std::vector<LandTraversalDefinition> land_movement_classes;
     std::vector<LandStaticObject> land_static_objects;
@@ -484,6 +492,8 @@ struct LoadInput final {
     std::string difficulty{"Normal_Default"}; // SK-42 default; alternate difficulties use their XML values
     std::vector<CampaignAbilityLock> campaign_ability_locks;
     std::string space_map; // WHZ-01: load effective profiles for this map's actual placed types
+    // SSU-09: also load the declared game object types the mounted scripts name to Find_Object_Type (after the closure).
+    bool script_named_types{true};
 };
 
 // Fails only when an input is missing (no catalog or filesystem); every data
@@ -518,6 +528,9 @@ struct LoadInput final {
 struct DamageTypeIndex final {
     std::vector<std::string> damage_types;
     std::vector<std::string> armor_types;
+    // SSU-09: the first `*_ordinary` names are sorted; the names only lookup-only types use follow, sorted again.
+    std::size_t damage_ordinary{static_cast<std::size_t>(-1)};
+    std::size_t armor_ordinary{static_cast<std::size_t>(-1)};
     // no_type_index (sim::tactical) for a name that is not listed; an empty name is Damage_Default.
     [[nodiscard]] std::uint32_t damage(std::string_view name) const;
     [[nodiscard]] std::uint32_t armor(std::string_view name) const;

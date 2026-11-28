@@ -496,7 +496,9 @@ core::Result<Map> load_map_header(const std::span<const std::byte> bytes, Source
     if (source.stored_size != 0 && source.stored_size != bytes.size()) return core::Result<Map>::failure(detail::error(source, diagnostic_codes::source_mismatch, "provenance size does not match supplied TED bytes"));
     Reader root_reader(bytes);
     std::uint32_t root_id{}, root_size{};
-    if (!root_reader.u32(root_id) || !root_reader.u32(root_size)) return fail<Map>(source, "TED is missing special root header", 0, diagnostic_codes::truncated);
+    if (!root_reader.u32(root_id) || !root_reader.u32(root_size)) return fail<Map>(source, bytes.empty()
+        ? "TED is empty (0 bytes); a zero-byte file in this layer hides the map (WSS-07b)"
+        : "TED is missing special root header", 0, diagnostic_codes::truncated);
     if (root_id != 0) return fail<Map>(source, "TED special root ID must be zero", 0);
     std::span<const std::byte> root_payload;
     if (!root_reader.bytes(root_size, root_payload)) return fail<Map>(source, "TED special root payload crosses file bound", 0, diagnostic_codes::bounds);
@@ -573,7 +575,9 @@ core::Result<Map> load_map(const std::span<const std::byte> bytes, Source source
     if (source.stored_size != 0 && source.stored_size != bytes.size()) return core::Result<Map>::failure(detail::error(source, diagnostic_codes::source_mismatch, "provenance size does not match supplied TED bytes"));
     Reader root_reader(bytes);
     std::uint32_t root_id{}, root_size{};
-    if (!root_reader.u32(root_id) || !root_reader.u32(root_size)) return fail<Map>(source, "TED is missing special root header", 0, diagnostic_codes::truncated);
+    if (!root_reader.u32(root_id) || !root_reader.u32(root_size)) return fail<Map>(source, bytes.empty()
+        ? "TED is empty (0 bytes); a zero-byte file in this layer hides the map (WSS-07b)"
+        : "TED is missing special root header", 0, diagnostic_codes::truncated);
     if (root_id != 0) return fail<Map>(source, "TED special root ID must be zero", 0);
     std::span<const std::byte> root_payload;
     if (!root_reader.bytes(root_size, root_payload)) return fail<Map>(source, "TED special root payload crosses file bound", 0, diagnostic_codes::bounds);

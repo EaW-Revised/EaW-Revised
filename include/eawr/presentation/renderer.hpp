@@ -122,6 +122,23 @@ struct FixedCamera final {
     std::array<float, 3> up{0.0F, 1.0F, 0.0F};
 };
 
+// The deepest far/near ratio the renderer hands Godot (EAWR-RENDER-0009). Godot builds the projection in float32, where
+// (far + near) / (far - near) rounds to exactly 1 once far / near passes about 1.6e7: the far plane then has no normal, and
+// the light culler rejects the camera on every frame (the log floods with "!res" errors, the scene draws grey with the units
+// missing). Thrawn's Revenge authors near 1 and far 6e8 for its space camera, and the original takes that straight into a
+// 24-bit depth buffer; the Godot camera keeps the authored near plane and ends the frustum at this ratio instead. At 4e6 the
+// far plane's normal (2 near / (far - near)) is 5e-7, four float32 steps, so it still exists and sits within about 12 percent of
+// where it is asked; a mod that authors 2e6 (workshop 3460641869) is not changed.
+inline constexpr float max_depth_ratio = 4.0e6F;
+
+// The far plane Godot is given for an authored depth range. Anything not finite or not ordered is returned unchanged (the
+// camera validators refuse it earlier).
+[[nodiscard]] constexpr float godot_far_plane(const float near_plane, const float far_plane) noexcept {
+    if (!(near_plane > 0.0F) || !(far_plane > near_plane)) return far_plane;
+    const float limit = near_plane * max_depth_ratio;
+    return far_plane > limit ? limit : far_plane;
+}
+
 struct CaptureResult final {
     // The renderer owns capture/encoding only. Platform applications decide
     // where (or whether) these PNG bytes are persisted and hashed.
@@ -174,6 +191,8 @@ inline constexpr std::string_view upload_failed = "EAWR-RENDER-0005";
 inline constexpr std::string_view capture_failed = "EAWR-RENDER-0006";
 inline constexpr std::string_view shader_compile_failed = "EAWR-RENDER-0007";
 inline constexpr std::string_view invalid_skin_pose = "EAWR-RENDER-0008";
+// An authored camera depth range deeper than max_depth_ratio was ended at the ratio (a warning, once per renderer).
+inline constexpr std::string_view camera_depth_clamped = "EAWR-RENDER-0009";
 } // namespace diagnostic_codes
 
 // Fails closed with one bounded EAWR-RENDER-0001 error naming the first

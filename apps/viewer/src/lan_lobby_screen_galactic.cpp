@@ -852,23 +852,20 @@ bool EawrLanLobby::galactic_item_selected(const int64_t index, const std::string
             auto fresh = net::default_galactic_lobby_options(campaign, impl.galactic_options->difficulty, impl.galactic_options->seed,
                 impl.galactic_options->input_delay);
             if (!fresh) { note_chat(model::ChatKind::error, fresh.error().message); break; }
-            // The room's seats follow the campaign's playable rows (a co-op campaign: its side's human slots, #8497). Nobody else is in
-            // the room: it is opened again with the new number (its connections are fixed when it opens). With guests seated the number
-            // stays, and the host is told once when the campaign has room for more players than the room holds. A room opened again,
-            // also after leaving, opens on this campaign, so it keeps the mode the host chose.
-            impl.galactic_host_campaign = campaign.name;
-            const auto wanted = galactic_wanted_humans(campaign);
-            const bool online = impl.join_selection.source() == model::LobbySourceKind::online;
-            if (wanted != impl.human_owners.size() && room->snapshot.seats.size() == 1 && !online) {
-                reopen_galactic_room(std::move(fresh).value(), wanted);
-                return true;
+            // A LAN room's transport reserves the catalog maximum and admission follows the selected campaign. An ONLINE room is sized to the
+            // campaign it opened on (as before): the host is told once when the picked campaign has room for more players than it holds.
+            if (impl.join_selection.source() == model::LobbySourceKind::online) {
+                const auto wanted = net::galactic_lobby_max_humans(campaign, impl.galactic_seat_limit, impl.staging_dialog_rows);
+                const auto held = static_cast<std::uint32_t>(impl.human_owners.size());
+                if (const auto note = viewer::room_capacity_note(true, held, wanted, impl.capacity_noted); !note.empty())
+                    note_chat(model::ChatKind::normal, note);
             }
-            const auto held = static_cast<std::uint32_t>(impl.human_owners.size());
-            if (viewer::room_capacity_note_due(held, wanted, impl.capacity_noted))
-                note_chat(model::ChatKind::normal, "This room holds " + std::to_string(held) + " players; the campaign has room for "
-                    + std::to_string(wanted) + ". Open the room again to hold more.");
             if (!match_->lobby_galactic_game(fresh.value())) {
                 if (const auto lobby = match_->lobby_state(); lobby && lobby->notice) note_chat(model::ChatKind::error, lobby->notice->message);
+            } else {
+                // Only a pick the room took: a refused one must not make the room list differ from what it admits (a saved game lists
+                // and admits by the host's picked campaign).
+                impl.galactic_host_campaign = campaign.name;
             }
             break;
         }

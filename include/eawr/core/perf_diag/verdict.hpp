@@ -20,11 +20,12 @@ struct WindowStats final {
     float sim_cpu{-1.0F};     // U_sim: share of tick wall time the sim thread ran
     float session_lock_ms{};     // mean per tick wait for the session mutex
     float mean_tick_ms{};        // for W_sim
+    float lane_wait_ms{-1.0F};   // mean per tick wait of the sim thread for the async AI lane (-1: not measured)
     PhaseId top_phase{no_phase}; // phase with the largest share of the p95 ticks
     float top_phase_ms{};
     float frame_budget_ms{16.7F}; // B
     float frame_p95_ms{};         // F
-    float main_ms{};              // M: viewer + engine work on the main thread (limiter sleep excluded)
+    float main_ms{-1.0F};         // M: viewer + engine work on the main thread (limiter sleep excluded); -1: not measured
     float main_viewer_ms{};
     float render_cpu_ms{-1.0F};   // RT
     float gpu_ms{-1.0F};          // G
@@ -56,16 +57,16 @@ enum class VerdictKind : std::uint8_t {
 
 struct Verdict final {
     VerdictKind kind{VerdictKind::idle};
-    int sim_rule{};   // 0 none, else 1..6 of the table
+    int sim_rule{};   // 0 none, else 1..6 or 11 of the table
     int frame_rule{}; // 0 none, else 7..10
     bool sim_unknown{}; // the sim is slow but the on-CPU share was not measured: no sim cause is claimed
     bool picture_holds{}; // visible consequence of a sim verdict: the presented picture stayed on the newest tick
     // Inputs echoed for the text line.
     PhaseId phase{no_phase};
     float phase_ms{};
-    float sim_value{};   // lock ms (rule 3), others share (rule 4)
+    float sim_value{};   // lock ms (rule 3), others share (rule 4), AI lane wait ms per tick (rule 11)
     float frame_value{}; // GPU / render-thread / lock ms (rules 7-9), main viewer ms (rule 10)
-    float engine_ms{};   // rule 10: main work outside the viewer
+    float engine_ms{-1.0F}; // rule 10: main work outside the viewer (-1: the engine share was not measured)
 };
 
 [[nodiscard]] inline Verdict evaluate_verdict(const WindowStats& s, const VerdictThresholds& t = {}) noexcept {
@@ -80,6 +81,7 @@ struct Verdict final {
     }
     const float load = s.interval_ms > 0.0F ? s.tick_p95_ms / s.interval_ms : 0.0F;
     const float w_sim = s.mean_tick_ms > 0.0F ? s.session_lock_ms / s.mean_tick_ms : 0.0F;
+    const float w_lane = s.mean_tick_ms > 0.0F && s.lane_wait_ms > 0.0F ? s.lane_wait_ms / s.mean_tick_ms : 0.0F;
     const float w_ui = s.mean_frame_ms > 0.0F ? s.ui_lock_ms / s.mean_frame_ms : 0.0F;
     const bool u_known = s.sim_cpu >= 0.0F;
     if (sim_slow) {
@@ -87,6 +89,9 @@ struct Verdict final {
         v.phase_ms = s.top_phase_ms;
         if (load >= t.sim_load && u_known && s.sim_cpu >= t.sim_busy) v.sim_rule = 2;
         else if (w_sim >= t.wait_share) { v.sim_rule = 3; v.sim_value = s.session_lock_ms; }
+        // The sim thread idles while the async AI lane computes: a wait inside the simulation (not on the frame), so it
+        // must not read as starvation (rule 5) or as an unattributed cost.
+        else if (w_lane >= t.wait_share) { v.sim_rule = 11; v.sim_value = s.lane_wait_ms; }
         else if (u_known && s.sim_cpu < t.sim_starved && s.others_cpu >= t.external_cpu) { v.sim_rule = 4; v.sim_value = s.others_cpu; }
         else if (u_known && s.sim_cpu < t.sim_starved) v.sim_rule = 5;
         else if (u_known) v.sim_rule = 6;
@@ -100,7 +105,7 @@ struct Verdict final {
         else {
             v.frame_rule = 10;
             v.frame_value = s.main_viewer_ms;
-            v.engine_ms = s.main_ms > s.main_viewer_ms ? s.main_ms - s.main_viewer_ms : 0.0F;
+            v.engine_ms = s.main_ms < 0.0F ? -1.0F : (s.main_ms > s.main_viewer_ms ? s.main_ms - s.main_viewer_ms : 0.0F);
         }
     }
     if (v.sim_unknown && v.frame_rule == 0) {
@@ -138,6 +143,9 @@ template <class NameOf>
             return text;
         case 5: return "coupled: sim thread starved of CPU (own threads)";
         case 6: return "sim-bound (unattributed)";
+        case 11:
+            std::snprintf(text, sizeof text, "sim-bound: waiting on the AI lane %.1f ms per tick", static_cast<double>(v.sim_value));
+            return text;
         default: return {};
         }
     };
@@ -147,8 +155,12 @@ template <class NameOf>
         case 8: std::snprintf(text, sizeof text, "render-bound: render thread %.1f ms", static_cast<double>(v.frame_value)); return text;
         case 9: std::snprintf(text, sizeof text, "coupled: frame waits on sim (lock %.1f ms)", static_cast<double>(v.frame_value)); return text;
         case 10:
-            std::snprintf(text, sizeof text, "render-bound: main thread (viewer %.1f ms, engine %.1f ms)",
-                          static_cast<double>(v.frame_value), static_cast<double>(v.engine_ms));
+            if (v.engine_ms < 0.0F)
+                std::snprintf(text, sizeof text, "render-bound: main thread (viewer %.1f ms, engine not measured)",
+                              static_cast<double>(v.frame_value));
+            else
+                std::snprintf(text, sizeof text, "render-bound: main thread (viewer %.1f ms, engine %.1f ms)",
+                              static_cast<double>(v.frame_value), static_cast<double>(v.engine_ms));
             return text;
         default: return {};
         }

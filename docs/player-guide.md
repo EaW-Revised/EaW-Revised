@@ -56,6 +56,8 @@ The red no-drop grid appears during placement and disappears when placement ends
 Turn it off to follow the retail/mod panel-or-drag rule. Accept saves the choice; Cancel discards edits; Defaults enables it.
 This changes presentation only and takes effect without restarting.
 
+**Battle sound channels** (**Options > Tweaks**) sets how many sounds can play at once in a battle. The original games had 32; in a big battle that cuts many sounds short. Auto uses 128, and you can pick 32 (the original), 64, 128 or 256. The two choices marked scaled sound limits also let each kind of sound play more than once at a time (not in the original). The choice applies when the next battle starts.
+
 ### Render thread update
 
 Separate rendering is the default. The Safe render thread is unsupported (it may be slow or wrong) and no

@@ -823,6 +823,9 @@ void GalacticMode::State::rebuild_fleet_projection() {
     mixed_fleet_planets.clear();
     for (const auto& row : aware_other) mixed_fleet_planets.insert(row.first);
     for (const auto& card : fleet_intelligence.cards) if (!card.local) mixed_fleet_planets.insert(card.planet);
+    split_fleet_planets.clear();
+    for (const auto& [planet, cards] : by_planet)
+        if (viewer::galactic::foreign_card_owners(cards).size() >= 2) split_fleet_planets.insert(planet);
     // #8428: a planet's icons read only its own cards and presence, so only the planets a projection update changed
     // since the last pass are recomputed (every planet after a full projection or another stack texture count).
     if (stacks.size() != fleet_icon_textures) { fleet_icon_textures = stacks.size(); fleet_icons_all_dirty = true; }

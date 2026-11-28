@@ -319,9 +319,10 @@ void encode_seat_control_state(std::vector<std::uint8_t>& bytes, const SeatContr
     encode_seat_control(bytes, state.control); put_u8(bytes, state.battle ? 1 : 0);
     if (!state.battle) return;
     const auto& battle = *state.battle;
-    put_u64(bytes, battle.conflict); put_u32(bytes, battle.human_player); put_u32(bytes, battle.ai_player);
-    put_u32(bytes, battle.choosing_side); put_u32(bytes, battle.observer_player);
-    put_u8(bytes, static_cast<std::uint8_t>(battle.role));
+    put_u64(bytes, battle.conflict); put_u32(bytes, battle.first_player); put_u32(bytes, battle.second_player);
+    put_u64(bytes, battle.started_tick); put_u64(bytes, battle.deadline_tick); put_u8(bytes, battle.resolved ? 1 : 0);
+    put_u32(bytes, static_cast<std::uint32_t>(battle.joins.size()));
+    for (const auto& join : battle.joins) { put_u32(bytes, join.seat.value); put_u8(bytes, static_cast<std::uint8_t>(join.side)); }
 }
 
 core::Diagnostic diagnostic(const std::string_view code, std::string message) {

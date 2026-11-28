@@ -25,6 +25,174 @@ using numeric::LuaNumber;
 
 using namespace detail;
 
+namespace {
+
+// OPC-01: one presentation request of the verb_presentation_call verb: the Lua call name, then its words as text. It never reaches
+// the world, the replay, a save or a hash (ScriptedTacticalSession::register_presentation_verb).
+void stage_call(BindingContext& context, std::string_view name, std::vector<std::string> words) {
+    ValueList arguments;
+    arguments.reserve(words.size() + 1);
+    arguments.push_back(Value::text(std::string(name)));
+    for (auto& word : words) arguments.push_back(Value::text(std::move(word)));
+    context.issue_command(std::string(verb_presentation_call), std::move(arguments));
+}
+
+void warn(BindingContext& context, const std::string& name, const std::string& what) {
+    context.report(authoritative::codes::script_warning, name + " -- " + what);
+}
+
+// OPC-02: the Lua presentation calls of the original take what the stock scripts pass (a Boolean, a name string or nothing). A call
+// of another shape is a warning that stages nothing, never a script error: the original's answer for a wrong shape was not
+// confirmed in the debug build (unverified), and a raised error would retire the script that calls it.
+bool no_arguments(BindingContext& context, const std::string& name, const ValueList& arguments) {
+    if (arguments.empty()) return true;
+    warn(context, name, "expected no parameters, got " + std::to_string(arguments.size()) + "; the call is ignored.");
+    return false;
+}
+
+std::optional<bool> one_flag(BindingContext& context, const std::string& name, const ValueList& arguments) {
+    if (arguments.size() != 1) {
+        warn(context, name, "expected 1 parameter, got " + std::to_string(arguments.size()) + "; the call is ignored.");
+        return std::nullopt;
+    }
+    if (const auto* flag = std::get_if<bool>(&arguments[0].data)) return *flag;
+    if (const auto* value = std::get_if<LuaNumber>(&arguments[0].data)) return *value > LuaNumber(0);
+    warn(context, name, "parameter 1 is not a Boolean; the call is ignored.");
+    return std::nullopt;
+}
+
+std::optional<std::string> one_name(BindingContext& context, const std::string& name, const ValueList& arguments) {
+    if (arguments.size() != 1) {
+        warn(context, name, "expected 1 parameter, got " + std::to_string(arguments.size()) + "; the call is ignored.");
+        return std::nullopt;
+    }
+    if (const auto* text = as_text(arguments[0])) return *text;
+    warn(context, name, "parameter 1 is not a string; the call is ignored.");
+    return std::nullopt;
+}
+
+// A call without arguments that stages one request (Stop_All_Music and its kind).
+Binding bare_call(std::string name) {
+    return [name = std::move(name)](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (no_arguments(context, name, arguments)) stage_call(context, name, {});
+        return none();
+    };
+}
+
+// A call with one Boolean (Allow_Localized_SFX and its kind): the request words are "1" or "0".
+Binding flag_call(std::string name) {
+    return [name = std::move(name)](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (const auto flag = one_flag(context, name, arguments)) stage_call(context, name, {*flag ? "1" : "0"});
+        return none();
+    };
+}
+
+// A call with one name string (Play_Music, Play_Bink_Movie): the request word is the name as written.
+Binding name_call(std::string name) {
+    return [name = std::move(name)](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (const auto text = one_name(context, name, arguments)) stage_call(context, name, {*text});
+        return none();
+    };
+}
+
+// An integer written without a locale: a fixed-point coordinate as its raw value, so the viewer reads it back exactly.
+std::string raw_text(const math::Fixed value) { return std::to_string(value.raw()); }
+
+// A call whose argument form the debug build has not confirmed and the viewer has no consumer for (the GUI component calls): it
+// accepts any arguments, stages nothing and notes the gap once per call.
+Binding inert_call(std::string name) {
+    return [name = std::move(name)](BindingContext& context, const ValueList&) -> core::Result<ValueList> {
+        context.report(authoritative::codes::unsupported_api, name + ": the battle GUI component layer is not hosted; the call is ignored");
+        return none();
+    };
+}
+
+void register_object_presentation_calls(authoritative::ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors) {
+    const auto add = [&](std::string_view name, Binding binding) {
+        if (auto added = scripts.register_binding(name, std::move(binding)); !added) errors.push_back(added.error());
+    };
+    // OPC-03..OPC-09 (#8640): the audio, music, movie and speech calls. Each is a presentation request the viewer plays; none is a world
+    // command. Written out (not looped) so the coverage scan reads each name from its registration.
+    add("Allow_Localized_SFX", flag_call("Allow_Localized_SFX"));
+    add("Weather_Audio_Pause", flag_call("Weather_Audio_Pause"));
+    add("Stop_All_Music", bare_call("Stop_All_Music"));
+    add("Play_Music", name_call("Play_Music"));
+    add("Resume_Mode_Based_Music", bare_call("Resume_Mode_Based_Music"));
+    add("Play_Bink_Movie", name_call("Play_Bink_Movie"));
+    add("Stop_Bink_Movie", bare_call("Stop_Bink_Movie"));
+    add("Stop_All_Speech", bare_call("Stop_All_Speech"));
+    add("Master_Volume_Restore", bare_call("Master_Volume_Restore"));
+    add("SFXManager.Allow_Ambient_VO", flag_call("SFXManager.Allow_Ambient_VO"));
+    add("SFXManager.Allow_Enemy_Sighted_VO", flag_call("SFXManager.Allow_Enemy_Sighted_VO"));
+    add("SFXManager.Allow_HUD_VO", flag_call("SFXManager.Allow_HUD_VO"));
+    add("SFXManager.Allow_Localized_SFXEvents", flag_call("SFXManager.Allow_Localized_SFXEvents"));
+    add("SFXManager.Allow_Unit_Reponse_VO", flag_call("SFXManager.Allow_Unit_Reponse_VO")); // the original's spelling
+    // OPC-13 (#8640): Point_Camera_At(object or position) moves the battle camera to it (presentation only). The words are the three raw
+    // coordinates and the object ID or "-". A first parameter without a position is a warning that stages nothing (the original's answer
+    // was not confirmed: unverified).
+    add("Point_Camera_At", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() != 1) {
+            warn(context, "Point_Camera_At", "expected 1 parameter, got " + std::to_string(arguments.size()) + "; the call is ignored.");
+            return none();
+        }
+        const auto position = position_of(*host, arguments[0]);
+        if (!position) {
+            warn(context, "Point_Camera_At", "could not deduce a position from parameter 1; the call is ignored.");
+            return none();
+        }
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        stage_call(context, "Point_Camera_At", {raw_text(position->x), raw_text(position->y), raw_text(position->z),
+            unit != nullptr ? std::to_string(unit->id) : std::string("-")});
+        return none();
+    });
+    // OPC-14 (#8640): Enable_Fog(flag) sets the map's fog master flag and re-applies the environment (R-FOG-03, docs/behaviour/
+    // p1-effective-environment.md); it is valid only in a land battle. In a space battle the call is a warning and stages nothing.
+    add("Enable_Fog", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const auto flag = one_flag(context, "Enable_Fog", arguments);
+        if (!flag) return none();
+        if (host->setup.domain == tactical::BattleDomain::space) {
+            warn(context, "Enable_Fog", "only valid in a land tactical game; the call is ignored.");
+            return none();
+        }
+        stage_call(context, "Enable_Fog", {*flag ? "1" : "0"});
+        return none();
+    });
+    // OPC-15 (#8640): the GUI component and button-icon calls (Halo and TR scripts). Their argument forms are not confirmed in the debug
+    // build (unverified) and the battle has no GUI component layer to address, so each accepts any arguments, does nothing and notes the
+    // gap once per call.
+    add("GUI_Component_Enable", inert_call("GUI_Component_Enable"));
+    add("GUI_Component_Visibility", inert_call("GUI_Component_Visibility"));
+    add("GUI_Component_Text", inert_call("GUI_Component_Text"));
+    add("GUI_Button_Icon", inert_call("GUI_Button_Icon"));
+    // OPC-10 (#8636): Attach_Particle_Effect(name[, bone]) puts a named particle effect on the object. The effect name is looked up in
+    // the particle data by the viewer; the bone is optional (unverified: no stock script passes one). Nothing is answered: no stock
+    // script keeps a result. A dead receiver is ignored.
+    const auto method = [&](std::string_view name, Binding binding) {
+        if (auto added = scripts.register_method(handle_game_object, name, std::move(binding)); !added) errors.push_back(added.error());
+    };
+    method("Attach_Particle_Effect", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        const std::size_t count = arguments.size() - 1;
+        if (count < 1 || count > 2) {
+            warn(context, "Attach_Particle_Effect", "expected 1 or 2 parameters, got " + std::to_string(count) + "; the call is ignored.");
+            return none();
+        }
+        const std::string* effect = as_text(arguments[1]);
+        const std::string* bone = count == 2 ? as_text(arguments[2]) : nullptr;
+        if (effect == nullptr || (count == 2 && bone == nullptr)) {
+            warn(context, "Attach_Particle_Effect", "the parameters are not strings; the call is ignored.");
+            return none();
+        }
+        std::vector<std::string> words{std::to_string(unit->id), *effect};
+        if (bone != nullptr) words.push_back(*bone);
+        stage_call(context, "Attach_Particle_Effect", std::move(words));
+        return none();
+    });
+}
+
+} // namespace
+
 // Registered only for a battle scheduler (a galactic goal mode binds none of them), beside register_battle_object_bindings.
 void register_tactical_presentation(authoritative::ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors) {
     if (host->ai_world && host->ai_world->goal_mode() == "GALACTIC") return;
@@ -89,6 +257,7 @@ void register_tactical_presentation(authoritative::ScriptScheduler& scripts, con
     add("Fade_Off", authoritative::story_fade_binding("Fade_Off", authoritative::StoryRequestKind::fade_off));
     add("Set_New_Environment", authoritative::story_environment_binding("Set_New_Environment", authoritative::StoryRequestKind::environment_index));
     add("Set_Cinematic_Environment", authoritative::story_environment_binding("Set_Cinematic_Environment", authoritative::StoryRequestKind::environment_cinematic));
+    register_object_presentation_calls(scripts, host, errors);
     // The Lua camera-effects lock is distinct from the tutorial reward lock.
     add("Lock_Controls", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 1) return fail("Lock_Controls expects one flag");

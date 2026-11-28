@@ -170,30 +170,45 @@ look like secrets. If a maintainer configures an exclusion for those dependency 
 keep it confined to `out/build/**/_deps/**`; never exclude project sources or archive
 payloads. Independently scan the final extracted archives and SHA256SUMS before upload.
 
+## Release notes in the update manifest
+
+The launcher shows `update-manifest.json`'s `notes` next to an available update; when they are empty it falls back to the
+release body of the GitHub listing (launcher 0.1.38 and later), and v0.3.7's manifest has `"notes": ""`. To have the manifest
+carry the notes itself, write the release body (the text of the draft release, template below) to a file and pass it:
+
+- **At packaging.** Commit the file inside the tagged tree (for example `release-notes/v<version>.md`), then add
+  `"notes_file": "release-notes/v<version>.md"` to the cut's package config (the Windows pool route:
+  `-NotesFile` on `Package-OnHost.ps1`; the Linux cross route: `--notes-file` on `package_cross.py`). Both end in
+  `host_package.py package --notes-file`, which accepts only a file inside the source tree and hands it to
+  `package_release.py --notes-file`. The manifest is delivered byte for byte, so the notes can only be set here or at signing.
+- **At signing.** `python tools/release/sign_release.py finish <release dir> --signed <dir> --out <final dir> --notes-file <file>`
+  rebuilds the final manifest with that text (without the flag it keeps the notes the packager wrote).
+
+The notes are the file's text with surrounding whitespace removed (a test kit's "symbols: none" line stays in front of them).
+A release without either still shows the release body through the launcher fallback.
+
 ## Release-notes template
 
 Copy the download guide below into the draft release notes. Replace `<version>` with
 its full tag (for example, `v0.3.1`); list only assets actually uploaded. Add the release's
 changes, known issues and feedback links alongside it. Do not carry sizes from an older release.
+Standing line while the project is before 1.0 (no save compatibility) (legacy EAWR-8648): "Saves from earlier builds are not loadable."
+The game says so itself: a save from another version is refused with "made by an older (or newer) version of EAWR".
 
 ### Which file do I need?
 
-**To play, download only the Windows player zip.** The other files are for bug reports,
-modders and testers. Every game download needs your own Forces of Corruption installation.
+**To play, download only the Windows player zip.** The developer zip is for modders
+and developers. Every game download needs your own Forces of Corruption installation.
 
 | File | Who needs it |
 | --- | --- |
 | `eaw-revised-<version>-windows-x64-player.zip` | **Everyone who wants to play on Windows.** Extract into a writable folder and double-click `EAWR.exe`. Includes the bundled Godot 4.7.2 engine, game, mod launcher (`EAWR Mods.exe`), `eawr_loadcheck.exe` to check a mod chain. |
-| `eaw-revised-<version>-windows-x64-debug.zip` | **Crash and bug reports.** The game with Debug checks, symbols and debug menu entries, plus the command-line tools in Debug mode. It is much slower: use the player zip to play or measure performance. Players in one match should use the same kind of build. See `DEBUG-BUILD.md` inside. |
-| `eaw-revised-<version>-windows-x64-tools.zip` | **Modders and testers.** Eleven command-line simulation, asset/XML/scene/unit/sky scan, script check, HUD movie preparation and benchmark programs. See the archive's `README.md` for each program. Windows may need the Microsoft Visual C++ runtime. |
-| `eaw-revised-<version>-windows-x64-viewer.zip` | **Testers with their own engine.** Bare game project for standard Godot 4.7.2 and Python 3.8+. Developer/tester route on a stock Godot engine, Safe render thread (the stock engine cannot do Separate); not a supported way to play or to measure performance; use the player zip. Start with `play-demo.cmd`; Safe render thread only. The player zip already includes the game and engine. |
+| `eaw-revised-<version>-windows-x64-developer.zip` | **Modders and developers.** Eleven command-line simulation, asset/XML/scene/unit/sky scan, script check, HUD movie preparation and benchmark programs. See the archive's `README.md` for each program. Windows may need the Microsoft Visual C++ runtime. |
 | `eaw-revised-<version>-linux-x64-player.zip` | **Everyone who wants to play on Linux x64.** Extract with `unzip` (it keeps the executable bits) and run `./play.sh`. Includes the bundled patched Godot 4.7.2 engine and the game; no launcher or mod manager yet. Needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 or newer), OpenSSL 3, a Vulkan driver (or Mesa software rendering) and your own copy of the game. Tested with software rendering on Ubuntu 24.04; hardware reports welcome. |
-| `eaw-revised-<version>-linux-x64-tools.zip` | **Linux modders and testers.** The same eleven command-line tools built for Linux x64. See `README.md` inside. |
-| `eaw-revised-<version>-linux-x64-viewer.zip` | **Linux testers with their own engine.** Bare game project for standard Godot 4.7.2 and Python 3.8+. Developer/tester route on a stock Godot engine, Safe render thread (the stock engine cannot do Separate); not a supported way to play or to measure performance; use the player zip. Start with `sh ./play-demo.sh`; Safe render thread only. No bundled Linux player runtime. |
+| `eaw-revised-<version>-linux-x64-developer.zip` | **Linux modders and developers.** The same eleven command-line tools built for Linux x64. See `README.md` inside. |
 | `update-manifest.json` | **Launcher updater.** Metadata and hashes for the Windows player download; keep it beside the other release assets. |
-| `SHA256SUMS.txt` | Checksums of the Windows player, tools and viewer zips. |
-| `SHA256SUMS-debug.txt` | Checksum of the Windows Debug zip. |
-| `SHA256SUMS-linux-x64.txt` | Checksums of the Linux x64 player, tools and viewer zips. |
+| `SHA256SUMS.txt` | Checksums of the Windows player and developer zips. |
+| `SHA256SUMS-linux-x64.txt` | Checksums of the Linux x64 player and developer zips. |
 
 To check a Windows download, open PowerShell in its folder and run
 `Get-FileHash .\eaw-revised-<version>-windows-x64-player.zip` (use your downloaded file's name).
@@ -206,13 +221,15 @@ For Windows x64 and Linux x64 (`tools/release/package_release.py`):
 
 macOS support remains experimental; these release archives do not provide a macOS viewer.
 
+A release publishes only the player and developer archives per platform. The separate viewer zip is no longer
+published (the player folder already contains the viewer project; developers build the viewer themselves), and
+the Debug package is not published.
+
 | Archive | Contents |
 |---|---|
-| `eaw-revised-<version>-<platform>-tools.zip` | The headless tools: `sim_headless`, `sim_bench`, `path_bench`, the asset, XML, scene, sky and unit scanners, `asset_validate`, `script_smoke`, `hud_movie_prepare` |
+| `eaw-revised-<version>-<platform>-developer.zip` | The headless tools: `sim_headless`, `sim_bench`, `path_bench`, the asset, XML, scene, sky and unit scanners, `asset_validate`, `script_smoke`, `hud_movie_prepare` |
 | `eaw-revised-<version>-windows-x64-player.zip` | The portable player folder for players (below) |
 | `eaw-revised-<version>-linux-x64-player.zip` | The Linux x64 player folder: the patched Linux engine (`godot/godot.linuxbsd.editor.x86_64`, pinned in `tools/engine_pins.json`), `play.sh`, the viewer project with the Linux extension, `runtime.json`, `SHA256SUMS`, licences and the player guide. Written by `package_release.py --platform linux-x64 --godot <engine> --linux-viewer <extension.so>`: the extension comes from the native Linux viewer build (the cross route builds only the Windows one), the engine and `play.sh` get mode 0755 in the zip, no launcher, symbols or mods manager are involved, and the project metadata is imported with the shipped Linux engine. `package_cross.py --linux-player` is the same step on the packaging host. |
-| `eaw-revised-<version>-windows-x64-debug.zip` | The same folder built in the Debug configuration, with PDBs, asserts and the debug tools (below) |
-| `eaw-revised-<version>-<platform>-viewer.zip` | The Godot viewer project with its built GDExtension, `play-demo.cmd` / `play-demo.sh`, and the Python launcher and font extractor (testers and developers with their own Godot) |
 | `SHA256SUMS.txt` | The SHA-256 of every archive |
 | `update-manifest.json` | Written beside the Windows player zip for the launcher's updater (schema 1): archive name, size and SHA-256, every file of the player folder with size, SHA-256 and component (`game`, `launcher`, `service`, `layers`), tag, version, channel (`stable`, or `preview` for a `-suffix` version; `--channel` overrides), build id (the packaged commit), `min_updater` 1 and `signature` fixed to the empty string (the manifest itself is not signed; integrity is HTTPS plus these hashes, and the executables carry Authenticode signatures once a release is signed, see Code signing). Deterministic, validated against the client's rules before it is written. Its SHA-256 is listed in `SHA256SUMS.txt`. Upload it as a release asset like the zips; the packager never uploads. |
 
@@ -281,8 +298,8 @@ Debug, then `apps/viewer` with clang-cl, lld-link and `--config Debug` (see `Bui
 Visual Studio. It is the release runtime (`EAWR_DEBUG_CRT=OFF`, iterator debug level 0), so asserts and full PDBs stay on while no Microsoft Debug runtime library is linked or shipped. The Debug archive is not performance-representative. Fresh-user 10/10 on BOTH the player
 and Debug archives is a publication gate.
 
-Each archive carries `LICENSE`, `THIRD_PARTY_NOTICES.md` and `README.md`. Tools and viewer archives use
-`tools/release/readme-tools.md` and `tools/release/readme-viewer.md` respectively; the player and Debug
+Each archive carries `LICENSE`, `THIRD_PARTY_NOTICES.md` and `README.md`. The developer archive uses
+`tools/release/readme-developer.md`; the player and Debug
 archives keep the player guide, with the separate Debug guide in the Debug archive. Pool assets
 carry a source/build/hash receipt; do not claim a hosted attestation for these bytes.
 
@@ -462,11 +479,11 @@ Exit codes: 0 done, 2 usage, 3 a check refused, 4 a `gh` call failed, 5 created 
   Corruption expansion; the tools and the viewer read it with `--eawr-game-root` (or
   `EAWR_EAW_GAME_ROOT`). No models, textures, sounds, fonts, scripts or shader source from the
   original game are ever included.
-- **No Godot in the tools and viewer zips.** The player and debug zips bundle the pinned runtime
-  (`tools/release/fetch_pinned_godot.ps1` downloads and checks it). With the viewer zip, download the
+- **No Godot in the developer zip.** The player and debug zips bundle the pinned runtime
+  (`tools/release/fetch_pinned_godot.ps1` downloads and checks it). To run the viewer without the player zip (built from source: the viewer is no longer a release asset), download the
   pinned patched Godot 4.7.2 binary (or the stock official 4.7.2 for the viewer alone) and install Python
   3.8 or newer, then run `play-demo.cmd` (Windows) or `sh ./play-demo.sh` (Linux)
-  from the extracted viewer archive. The launcher discovers or asks for the game
+  from the viewer project folder. The launcher discovers or asks for the game
   and Godot paths and extracts validated fonts into its local `out/fonts/` before
   opening space skirmish setup. (The player folder does this in user data instead.) Choose a map, factions and teams to start a
   battle with the lit interactive camera, audio and HUD enabled; `--m2` keeps
@@ -516,6 +533,7 @@ The details of each step follow.
    than the signature, and writes `signing-receipt.json`. `finish` (no credentials) puts the signed files back, rewrites
    `runtime.json`, the folder `SHA256SUMS`, `update-manifest.json` (its `signature` stays `""`) and `SHA256SUMS.txt`.
    `verify` proves the final set. Without the `SIGNING_*` account variables `sign` is a dry run that signs nothing.
+   `finish --notes-file <release body>` puts the release notes into the final `update-manifest.json` (see "Release notes in the update manifest").
 4. The maintainer fetches the result and runs `python tools/release/sign_release.py verify <release dir> --final <final dir> --subject <name>`
    (and the fresh-user gate on the signed bytes), uploads the final archives to the draft, and the rest of the recipe applies unchanged.
 

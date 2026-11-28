@@ -3,6 +3,7 @@
 #include "eawr/core/text.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/platform/scoring_environment.hpp"
 #include "eawr/script/authoritative/manifest_pins.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/sim/world.hpp"
@@ -96,16 +97,32 @@ std::map<sim::galactic::TypeId, TypeFacts> type_facts(const CampaignScoringSourc
     return out;
 }
 
-struct Host {
+struct Host final : ScoringLookups {
     std::optional<lua::ScriptScheduler> scheduler;
     std::map<sim::galactic::TypeId, TypeFacts> types;
     std::map<sim::galactic::PlayerId, std::string> factions;
+    std::optional<sim::galactic::PlayerId> local_player;
     std::map<sim::galactic::PlanetId, std::string> planet_types;
+    // Every declared game object by upper-case name (#6899): the campaign's own bound types keep their ids, a declared
+    // type outside the campaign gets an id in the high half, which is never a campaign type id.
+    std::map<std::string, std::uint64_t> declared;
+    std::map<std::uint64_t, std::string> declared_names;
+    ScoringEnvironment environment; // GlobalValue registry and the shared scoring names
     std::vector<DeathFacts> deaths;
     std::vector<PlanetFacts> planets;
     std::uint64_t sequence{};
     std::size_t queued{};
 
+    std::optional<std::uint64_t> object_type(const std::string& upper) const override {
+        const auto found = declared.find(upper);
+        if (found == declared.end()) return std::nullopt;
+        return found->second;
+    }
+    std::optional<std::uint64_t> player_by_faction(const std::string& upper) const override {
+        for (const auto& [player, faction] : factions)
+            if (scoring_upper(faction) == upper) return player;
+        return std::nullopt;
+    }
     Void event(const std::uint64_t tick, std::string name, lua::ValueList args,
         const lua::ScriptEvent::Kind kind = lua::ScriptEvent::Kind::call) {
         return scheduler->submit_event({.key = {tick, lua::first_simulation_producer, 1, sequence++}, .target = scoring_instance,
@@ -121,10 +138,12 @@ struct Host {
             return Void::failure(error(diagnostic.code + ": " + diagnostic.message));
         }
         for (const auto& command : result.value().commands) {
-            // The only scoring side effect of the stock module is its tactical fog policy, which a
-            // campaign end never reads; refuse any other so a mod's effect is never dropped silently.
-            if (command.verb != "results-fog-policy")
+            // The scoring phase's one side effect is the GlobalValue registry, which the environment keeps
+            // (the tactical fog policy a campaign end never reads included); refuse any other so a mod's
+            // effect is never dropped silently.
+            if (!environment.owns(command))
                 return Void::failure(error("unsupported scoring-host side effect: " + command.verb));
+            if (auto stored = environment.apply(command); !stored) return Void::failure(stored.error());
         }
         if (!result.value().removed_instances.empty()) return Void::failure(error("mounted scoring instance stopped"));
         return Void::success();
@@ -147,13 +166,14 @@ Void bind_host(Host& host) {
     for (const auto name : {"_ScriptMessage", "_OuputDebug"}) {
         if (auto bound = bind(name, [](lua::BindingContext&, const lua::ValueList&) { return Values::success({}); }); !bound) return bound;
     }
-    if (auto bound = bind("GlobalValue.Set", [](lua::BindingContext& context, const lua::ValueList& args) {
-        const auto* key = args.size() == 2 ? std::get_if<std::string>(&args[0].data) : nullptr;
-        if (key == nullptr || *key != "Allow_AI_Controlled_Fog_Reveal" || !std::holds_alternative<Number>(args[1].data))
-            return Values::failure(error("unsupported scoring GlobalValue.Set key or value"));
-        context.issue_command("results-fog-policy", {args[1]});
-        return Values::success({});
-    }); !bound) return bound;
+    Host* state = &host;
+    ScoringEnvironment::Handles handles;
+    handles.type_kind = type_handle;
+    handles.player_kind = player_handle;
+    handles.mode = "Galactic";
+    handles.lookups = state;
+    if (host.local_player && host.factions.contains(*host.local_player)) handles.local_player = *host.local_player;
+    if (auto bound = host.environment.bind(scheduler, std::move(handles)); !bound) return bound;
     if (auto bound = bind("StringCompare", [](lua::BindingContext&, const lua::ValueList& args) {
         if (args.size() != 2) return Values::failure(error("StringCompare expects two strings"));
         const auto* left = std::get_if<std::string>(&args[0].data);
@@ -167,7 +187,6 @@ Void bind_host(Host& host) {
         if (auto bound = method(kind, "Is_Valid", [](lua::BindingContext&, const lua::ValueList&) { return one(lua::Value{true}); }); !bound)
             return bound;
     }
-    Host* state = &host;
     if (auto bound = method(player_handle, "Get_ID", [](lua::BindingContext&, const lua::ValueList& args) {
         return one(lua::Value::number(Number(id(args))));
     }); !bound) return bound;
@@ -180,9 +199,12 @@ Void bind_host(Host& host) {
     for (const auto name : {"Get_Name", "Get_Score_Cost_Credits", "Get_Combat_Rating", "Get_Build_Cost", "Get_Tactical_Build_Cost"}) {
         if (auto bound = method(type_handle, name, [state, name](lua::BindingContext&, const lua::ValueList& args) {
             const auto found = state->types.find(id(args));
-            // A type outside the mounted closure keeps the debug-build defaults (zero).
+            // A type outside the mounted closure keeps the debug-build defaults (zero); a declared one keeps its name.
             static const TypeFacts unknown{"Unknown", {}, {}, {}, Number(0)};
-            const auto& type = found == state->types.end() ? unknown : found->second;
+            const auto declared = state->declared_names.find(id(args));
+            const TypeFacts named{declared == state->declared_names.end() ? std::string("Unknown") : declared->second, {}, {}, {}, Number(0)};
+            const auto& type = found != state->types.end() ? found->second
+                : declared != state->declared_names.end() ? named : unknown;
             if (std::string_view(name) == "Get_Name") return one(lua::Value::text(type.name));
             if (std::string_view(name) == "Get_Combat_Rating") return one(lua::Value::number(type.power));
             const Fixed value = std::string_view(name) == "Get_Score_Cost_Credits" ? type.score
@@ -257,11 +279,26 @@ core::Result<std::optional<CampaignScoringOutcome>> evaluate_campaign_scoring(
     host.types = type_facts(source);
     host.planet_types = source.planet_types;
     for (const auto& row : players) host.factions[row.player] = row.faction;
+    if (std::any_of(players.begin(), players.end(), [&](const CampaignScoringPlayer& row) { return row.player == local; })) host.local_player = local;
+    {
+        std::map<std::string, std::uint64_t> bound;
+        for (const auto& [type_id, name] : source.type_names) bound.emplace(scoring_upper(name), type_id);
+        std::uint64_t synthetic = std::uint64_t{1} << 63U;
+        for (const auto& definition : source.catalog->definitions()) {
+            if (definition.category != data::Category::game_object || !definition.active) continue;
+            auto key = scoring_upper(definition.id);
+            if (host.declared.contains(key)) continue;
+            const auto known = bound.find(key);
+            const auto handle_id = known != bound.end() ? known->second : synthetic++;
+            host.declared.emplace(std::move(key), handle_id);
+            host.declared_names.emplace(handle_id, definition.id);
+        }
+    }
     if (auto bound = bind_host(host); !bound) return Result::failure(bound.error());
     if (auto instance = host.scheduler->create_instance(scoring_instance, "eawr/campaign_scoring_adapter.lua"); !instance)
         return Result::failure(instance.error());
     for (const auto& [name, args] : std::vector<std::pair<std::string, lua::ValueList>>{
-        {"Base_Definitions", {}}, {"Game_Mode_Starting_Event", {lua::Value::text("Galactic"), lua::Value::text(source.campaign_name)}}}) {
+        {"Base_Definitions", {}}, {"Game_Mode_Starting_Event", {lua::Value::text("Galactic"), lua::Value::text(scoring_upper(source.campaign_name))}}}) {
         if (auto posted = host.event(1, name, args); !posted) return Result::failure(posted.error());
     }
     if (auto posted = host.event(1, "main", {}, lua::ScriptEvent::Kind::start_thread); !posted) return Result::failure(posted.error());

@@ -518,7 +518,7 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                 || ability.charged_blast != handler->charged_blast || ability.team || !ability.recharge_at_activation
                 || ability.expiration_frames != 0 || ability.charged_blast->charge_frames > max_ability_frames
                 || ability.charged_blast->damage_multiplier.raw() < 0
-                || ability.charged_blast->damage_multiplier.raw() > max_ability_multiplier * one_raw)
+                || ability.charged_blast->damage_multiplier.raw() > max_damage_factor_raw)
                 return invalid("invalid BLAST handler, charge or multiplier" + type);
         } else if (ability.charged_blast) return invalid("charged profile belongs to BLAST" + type);
         if (ability.kind == AbilityKind::corrupt_systems) {
@@ -567,7 +567,10 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                 || weaken.duration_frames == 0 || weaken.duration_frames > max_ability_frames || weaken.categories == 0
                 || weaken.take_damage_increase.raw() < 0 || weaken.take_damage_increase.raw() > 4 * one_raw
                 // WHE-62: negate the signed percentage at application; negative reductions raise damage.
-                || !bounded(weaken.cause_damage_reduction, false)))
+                // WAB-66: a positive reduction floors the victim's damage at zero, so it only needs the representation
+                // bound; a negative one raises the victim's damage and keeps the 64 ceiling.
+                || weaken.cause_damage_reduction.raw() < -max_ability_multiplier * one_raw
+                || weaken.cause_damage_reduction.raw() > max_damage_factor_raw))
                 return invalid("invalid weaken radius, duration, categories or contribution" + type);
         }
         // WSD-01: the countdown needs an authored expiration, and the blast object an enabled area blast.
@@ -594,7 +597,7 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
             if (ability.kind == AbilityKind::leech_shields && (!ability.recharge_at_activation
                 || handler->leech_duration_frames == 0 || handler->leech_duration_frames > max_ability_frames
                 || ability.expiration_frames != handler->leech_duration_frames
-                || handler->leech_damage_bonus.raw() <= 0 || handler->leech_damage_bonus.raw() > max_ability_multiplier * one_raw))
+                || handler->leech_damage_bonus.raw() <= 0 || handler->leech_damage_bonus.raw() > max_damage_factor_raw))
                 return invalid("invalid shield leech duration or damage contribution" + type);
         }
         if (ability.kind == AbilityKind::concentrate_fire) {
@@ -603,7 +606,7 @@ core::Result<void> validate_ability_profile(const UnitAbilityProfile& profile) {
                     && special.kind == SpecialAbilityKind::concentrate_fire;
             });
             if (ability.effective_radius.raw() < 0 || handler == profile.special.end()
-                || handler->target_damage_increase.raw() < 0 || handler->target_damage_increase.raw() > max_ability_multiplier * one_raw
+                || handler->target_damage_increase.raw() < 0 || handler->target_damage_increase.raw() > max_damage_factor_raw
                 || handler->target_speed_decrease.raw() < 0 || handler->target_speed_decrease.raw() > one_raw) {
                 return invalid("invalid concentrate-fire radius, handler or target modifiers" + type);
             }

@@ -535,7 +535,6 @@ void Loader::load_body(Object& object, UnitType& unit) {
         if (mask_flags(object, unit).empty()) report_.missing(unit.id, "CategoryMask", {}, "required tag is absent");
         unit.ai_combat_power = object.fixed("AI_Combat_Power", report_, station || mobile);
         unit.has_space_evaluator = flag(object, "Has_Space_Evaluator", false).value_or(false);
-        unit.tech_level = count(object, "Tech_Level", false).value_or(0);
         unit.base_level = count(object, "Base_Level", false).value_or(0);
         if (unit.star_base) {
             // SAE-02: only level metadata is needed for the AI's surviving-station query;

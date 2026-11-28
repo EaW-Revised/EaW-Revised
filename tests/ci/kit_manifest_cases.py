@@ -4,10 +4,12 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -43,7 +45,8 @@ class KitRepo:
             self.write(name, f'content of {name}\n')
         self.write('tools/engine_pins.json', (ROOT / 'tools/engine_pins.json').read_text(encoding='utf-8'))  # the real pins
         for name in ('finish_kit.py', 'kit_manifest.py'):  # finish refuses to run unless these are the kit commit's own bytes
-            self.write('tools/release/' + name, (ROOT / 'tools/release' / name).read_text(encoding='utf-8'))
+            path = self.root / 'tools/release' / name
+            path.write_bytes((ROOT / 'tools/release' / name).read_bytes())
         self.write('tools/release/revised-layer-manifest.json', json.dumps(
             {'schema': 1, 'files': {'Data/XML/A.xml': {'size': 1, 'sha256': hashlib.sha256(b'a').hexdigest()}}}))
         self.write('tools/offload/windows_build.py', 'windows\n')
@@ -570,7 +573,7 @@ class FinishManifestTests(unittest.TestCase):
             work.mkdir()
             player = work / 'kit-player.zip'
             player.write_bytes(b'original')
-            changes = work / 'changes.md'
+            changes = work / kit_manifest.OWNER_CHANGES
             changes.write_text('- change')
             manifest = kit_manifest.new_manifest(repo.plan(changes_sha256=hashlib.sha256(b'- change').hexdigest()))
             kit_manifest.add_host(manifest, {'host': 'h', 'received_from': 'log', 'outputs': [
@@ -588,6 +591,96 @@ class FinishManifestTests(unittest.TestCase):
             self.assertIn('player archive SHA-256 differs', out.getvalue())
             self.assertEqual([p.name for p in work.iterdir() if p.is_dir()], [])
             self.assertFalse((root / 'out').exists())
+
+    def test_finish_accepts_updated_changes_and_records_delivered_readme(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            (root / 'repo').mkdir()
+            repo = KitRepo(root / 'repo')
+            work = root / 'work'
+            work.mkdir()
+            changes = work / kit_manifest.OWNER_CHANGES
+            changes.write_text('old', encoding='utf-8')
+            player = work / 'kit-player.zip'
+            with zipfile.ZipFile(player, 'w') as z:
+                z.writestr('kit/README.md', 'guide\n')
+                z.writestr('kit/app.exe', ('0.3.3+' + repo.kit).encode())
+                z.writestr('kit/launcher-pin.json', json.dumps(repo.pin))
+                z.writestr('kit/launcher/a', 'launcher')
+            manifest = kit_manifest.new_manifest(repo.plan(changes_sha256=kit_manifest.sha256_file(changes)))
+            kit_manifest.add_host(manifest, {'host': 'h', 'received_from': 'log', 'outputs': [
+                {'name': player.name, 'size': player.stat().st_size, 'sha256': kit_manifest.sha256_file(player)}]})
+            kit_manifest.write(work / kit_manifest.MANIFEST_NAME, manifest)
+            (work / 'cut.json').write_text(json.dumps({'ok': True, 'kit_sha': repo.kit, 'plan_sha256': manifest['plan_sha256'],
+                                                       'player_zip': str(player), 'changes': str(changes)}))
+            changes.write_text('new owner text', encoding='utf-8')
+            payload = root / 'payload'
+            (payload / 'tools/release').mkdir(parents=True)
+            (payload / 'tools/release/kit-readme.template.md').write_text('@CHANGES@\n', encoding='utf-8')
+            layer = root / 'layer'
+            layer.mkdir()
+            reference = root / 'reference'
+            reference.mkdir()
+
+            def add_layer(top, _layer, _pre):
+                (top / 'Revised').mkdir()
+                (top / 'Revised/a').write_text('a')
+                names = sorted(p for p in top.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')
+                (top / 'SHA256SUMS').write_text(''.join(f'{kit_manifest.sha256_file(p)}  {p.relative_to(top).as_posix()}\n' for p in names))
+
+            modules = {'kit_engine': types.SimpleNamespace(verify_kit=lambda top: []),
+                       'add_revised_layer': types.SimpleNamespace(add_layer=add_layer),
+                       'package_release': types.SimpleNamespace(PLAYER_SUMS='SHA256SUMS')}
+            argv = ['finish_kit.py', '--work', str(work), '--out-root', str(root / 'out'), '--reference', str(reference),
+                    '--layer', str(layer), '--repo', str(repo.root)]
+            with patch.object(sys, 'argv', argv), patch.dict(sys.modules, modules), \
+                 patch.object(kit_manifest, 'extract_payload', return_value=payload), \
+                 patch.object(finish_kit, 'pdb_link', return_value='x.pdb'), \
+                 patch.object(finish_kit, 'check_launcher', return_value=[]), \
+                 patch.object(finish_kit, 'repo_layer_table', return_value={}), \
+                 patch.object(finish_kit, 'check_layer', return_value={'mode': 'reviewed', 'problems': []}), \
+                 patch.object(finish_kit, 'compare_layout', return_value={'reference': 'reference', 'reference_files': 0,
+                     'added': [], 'removed': [], 'allowed_differences': [], 'changed_content': [], 'changed_binaries': [],
+                     'reference_unlisted': [], 'reference_missing': [], 'pinned_binaries_changed': []}), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                (work / 'pkg.json').write_text(json.dumps({'local_inputs': {'launcher_artifact': 'unused'}}))
+                self.assertEqual(finish_kit.main(), 0, output.getvalue())
+            result = kit_manifest.read(work / kit_manifest.MANIFEST_NAME)
+            readme = root / 'out/kit/README.md'
+            self.assertIn('new owner text', readme.read_text(encoding='utf-8'))
+            self.assertEqual(result['finish']['owner_text']['changes_sha256'], kit_manifest.sha256_file(changes))
+            self.assertEqual(result['finish']['owner_text']['readme_sha256'], kit_manifest.sha256_file(readme))
+            archive = root / 'out/kit.zip'
+            with zipfile.ZipFile(archive) as delivered:
+                self.assertIn('new owner text', delivered.read('kit/README.md').decode())
+            self.assertIn(kit_manifest.sha256_file(archive), (root / 'out/kit.zip.sha256').read_text())
+
+    def test_owner_changes_refuses_redirects_and_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            work = root / 'work'
+            work.mkdir()
+            changes = work / kit_manifest.OWNER_CHANGES
+            changes.write_text('owner')
+            outside = root / 'outside'
+            outside.write_text('other')
+            other = work / 'other'
+            other.write_text('other')
+            for redirected in (outside, other, work / kit_manifest.OWNER_CHANGES.upper()):
+                with self.subTest(redirected=redirected), self.assertRaises(ValueError):
+                    kit_manifest.read_owner_changes(work, str(redirected))
+            changes.unlink()
+            os.link(outside, changes)
+            with self.assertRaises(ValueError):
+                kit_manifest.read_owner_changes(work, str(changes))
+            changes.unlink()
+            try:
+                changes.symlink_to(outside)
+            except OSError:
+                self.skipTest('symlink creation unavailable')
+            with self.assertRaises(ValueError):
+                kit_manifest.read_owner_changes(work, str(changes))
+
 
 
 if __name__ == '__main__':

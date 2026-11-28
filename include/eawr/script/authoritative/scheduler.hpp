@@ -592,5 +592,8 @@ private:
 using GlobalValueReader = std::function<std::optional<Value>(const std::string&)>;
 inline constexpr std::string_view global_value_command = "foc.global-value";
 [[nodiscard]] core::Result<void> register_shared_global_values(ScriptScheduler&, GlobalValueReader);
+// StringCompare(a, b): the case-insensitive string equality of the original (SC-01), for every host that has no
+// scoring-specific one.
+[[nodiscard]] core::Result<void> register_string_compare(ScriptScheduler&);
 
 } // namespace eawr::script::authoritative

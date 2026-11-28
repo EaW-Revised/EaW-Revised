@@ -76,8 +76,9 @@ bool GodotRenderer::Impl::rest_pose(const sim::EntityId entity, const Instance& 
 }
 
 GodotRenderer::Impl::BatchReject GodotRenderer::Impl::batch_reject(const sim::EntityId entity, const Instance& instance) const {
+    // A reserved proxy (a pooled projectile or fighter model) joins like any other piece while it is shown; its show, hide
+    // and pose copy mark it, so a hidden or posed proxy leaves its group in the same submit (#8472).
     if (!instance.visible) return BatchReject::hidden;
-    if (instance.reserved_proxy) return BatchReject::reserved_proxy;
     if (!instance.rid.is_valid()) return BatchReject::no_rid;
     const auto found = resources_.find(instance.asset_id);
     if (found == resources_.end()) return BatchReject::no_resource;
@@ -333,7 +334,6 @@ void GodotRenderer::Impl::batch_census(render_categories::BatchCensus& census) c
             if (batching && state == hull_batching::Registry::State::grouped) reason = Reason::batched;
             else switch (batch_reject(entity, instance)) {
             case BatchReject::hidden: reason = Reason::hidden; break;
-            case BatchReject::reserved_proxy: reason = Reason::reserved_proxy; break;
             case BatchReject::no_rid: reason = Reason::no_rid; break;
             case BatchReject::no_resource: reason = Reason::no_resource; break;
             case BatchReject::no_mesh: reason = Reason::no_mesh; break;

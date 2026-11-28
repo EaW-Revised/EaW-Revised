@@ -1,243 +1,276 @@
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iostream>
 #include <map>
 #include <set>
 #include <span>
+#include <string>
 
+// Owner rule 11-28 (#8822, table v3): a viewer sees the colour split of its OWN battle side, in that side's FACTION colour order;
+// the opponent stays plain. Players: 1 Rebels, 2 Underworld, 3 Empire, 4 a faction with no `Color`.
 int main() {
     using namespace eawr;
     namespace ui = presentation::ui;
     using namespace sim::galactic;
-    // Seats: 1 and 2 are two humans of player 1 on side 2 (seat 1 is the local seat), 3 is an enemy human on side 5,
-    // 4 is an AI seat of player 3 that the caller reports as allied, 5 is an enemy AI seat.
-    const std::array<Seat, 5> seats{{
-        {{1}, 1, sim::SeatKind::human, 0, true, 2}, {{2}, 1, sim::SeatKind::human, 1, true, 2},
-        {{3}, 2, sim::SeatKind::human, 2, true, 5}, {{4}, 3, sim::SeatKind::ai, 3, true, 0},
-        {{5}, 4, sim::SeatKind::ai, 4, true, 0}}};
-    const std::array<TeamLead, 2> teams{{{2, {1}, false}, {5, {3}, false}}};
-    const std::array<ui::BattleRgb, 3> palette{{{100, 0, 0}, {0, 100, 0}, {0, 0, 100}}};
+    namespace tactical = sim::tactical;
+    const auto human = [](unsigned seat, PlayerId player, unsigned slot) {
+        return Seat{{seat}, player, sim::SeatKind::human, slot, true, player};
+    };
+    const auto ai = [](unsigned seat, PlayerId player) { return Seat{{seat}, player, sim::SeatKind::ai, 9, true, 0}; };
+    const ui::BattleRgb rebel_red{200, 30, 30};
+    const ui::BattleRgb rebel_off{100, 100, 100};
+    const std::array<ui::BattleRgb, 2> rebel_list{{{0, 128, 128}, {255, 0, 128}}};
+    const ui::BattleRgb under_gold{220, 180, 20};
+    const ui::BattleRgb under_off{90, 60, 10};
+    const std::array<ui::BattleRgb, 1> under_list{{{10, 200, 10}}};
+    const ui::BattleRgb empire_blue{20, 40, 220};
+    const ui::BattleRgb empire_off{50, 50, 50};
+    const std::map<PlayerId, ui::GcSideLook> looks{
+        {1, {rebel_red, rebel_off, {rebel_list.begin(), rebel_list.end()}}},
+        {2, {under_gold, under_off, {under_list.begin(), under_list.end()}}},
+        {3, {empire_blue, empire_off, {}}},
+        {4, {std::nullopt, ui::BattleRgb{150, 150, 150}, {}}}};
+    const std::map<PlayerId, tactical::TeamId> teams{{1, 1}, {3, 1}, {2, 2}, {4, 2}};
+    const auto bind = [](unsigned seat, PlayerId player, sim::SeatKind kind = sim::SeatKind::human, bool active = true) {
+        return tactical::ControllerBinding{{seat}, player, kind, active};
+    };
+    const auto policy_of = [](std::vector<tactical::ControllerBinding> seats, std::vector<PlayerId> factions) {
+        tactical::BattleControllerPolicy policy;
+        policy.seats = std::move(seats);
+        for (const auto player : factions) policy.factions.push_back({player, tactical::FactionController::humans});
+        return policy;
+    };
+    const auto unit = [](unsigned owner, unsigned seat) {
+        tactical::TacticalInstance instance;
+        instance.owner = owner;
+        instance.controller_seat = {seat};
+        return instance;
+    };
     const ui::BattleRgb faction{30, 40, 50};
-    const std::array<sim::SeatId, 1> ai_mates{{{4}}};
-    const auto participant = [&](unsigned seat, bool shades, unsigned local = 1) {
-        return ui::gc_participant_colour(sim::SeatId{seat}, seats, teams, palette, shades, sim::SeatId{local}, faction, ai_mates);
-    };
-    const auto distance = [](const ui::BattleRgb& a, const ui::BattleRgb& b) {
-        int total = 0;
-        for (std::size_t i = 0; i < 3; ++i) total += std::abs(int{a[i]} - int{b[i]});
-        return total;
-    };
-    const auto mate = participant(2, true);
-    const auto ai_mate = participant(4, true);
-    // Own units and every enemy (human or AI) keep the faction's own look: no entry.
-    bool ok = !participant(1, true) && !participant(3, true) && !participant(5, true) && !participant(9, true)
-        && !participant(1, false) && !participant(3, false);
-    // A human mate gets a clear shade of the local faction colour; an allied AI mate another one.
-    ok = ok && mate == ui::BattleRgb{97, 104, 111} && ai_mate.has_value() && mate != ai_mate
-        && distance(*mate, faction) >= 150 && distance(*ai_mate, faction) >= 150 && distance(*mate, *ai_mate) >= 100;
-    // Workshop switch: the mate takes a palette colour of its own.
-    ok = ok && participant(2, false) == palette[0];
-    // A palette entry equal to the local faction's colour is skipped for the mates' own colours.
-    ok = ok && ui::gc_participant_colour({2}, seats, teams, palette, false, {1}, ui::BattleRgb{100, 0, 0}) == palette[1];
-    // Seen from the enemy side (no allied AI reported): seat 3 is untinted and everyone else has no entry.
-    ok = ok && !ui::gc_participant_colour({3}, seats, teams, palette, true, {3}, ui::BattleRgb{9, 9, 9})
-        && !ui::gc_participant_colour({1}, seats, teams, palette, true, {3}, ui::BattleRgb{9, 9, 9})
-        && !ui::gc_participant_colour({2}, seats, teams, palette, true, {3}, ui::BattleRgb{9, 9, 9});
-    // A white faction still gets a distinct mate; without a local seat or faction nothing is overridden.
-    ok = ok && ui::gc_participant_colour({2}, seats, teams, palette, true, {1}, ui::BattleRgb{255, 255, 255})
-        != ui::BattleRgb{255, 255, 255}
-        && !ui::gc_participant_colour({2}, seats, teams, palette, true) && !participant(2, true, 0);
-
-    // Without a team colour (no Color in the data) the main seat has no entry: a gift moves the unit between the colour-off
-    // look and the mate's shade.
-    const std::map<sim::SeatId, ui::BattleRgb> live_colours{{sim::SeatId{2}, *mate}, {sim::SeatId{4}, *ai_mate}};
-    sim::tactical::TacticalInstance gifted;
-    gifted.owner = 1;
-    gifted.controller_seat = {1};
-    const auto before_b = ui::gc_instance_model_colour(false, gifted, faction, seats, live_colours);
-    const auto before_c = ui::gc_instance_model_colour(true, gifted, faction, seats, live_colours);
-    gifted.controller_seat = {2}; // Gift keeps owner 1 but changes the controlling seat.
-    const auto after_b = ui::gc_instance_model_colour(false, gifted, faction, seats, live_colours);
-    const auto after_c = ui::gc_instance_model_colour(true, gifted, faction, seats, live_colours);
-    gifted.controller_seat = {3}; // An enemy controller keeps the faction look.
-    const auto enemy_colour = ui::gc_instance_model_colour(true, gifted, faction, seats, live_colours);
-    gifted.controller_seat = {}; // Rosterless / single-player fallback resolves the owner's first human seat: seat 1.
-    const auto owner_colour = ui::gc_instance_model_colour(true, gifted, faction, seats, live_colours);
-    gifted.owner = 3; // An allied AI's units have no human seat to resolve, so the AI seat stands in.
-    const auto ai_colour = ui::gc_instance_model_colour(true, gifted, faction, seats, live_colours);
-    ok = ok && before_b == faction && after_b == faction && before_c == faction && after_c == mate
-        && before_c != after_c && enemy_colour == faction && owner_colour == faction && ai_colour == ai_mate
-        && ui::gc_model_colour(false, faction, mate) == faction && ui::gc_model_colour(true, faction, mate) == mate
-        && ui::gc_model_colour(true, faction, std::nullopt) == faction && !ui::gc_model_colour(false, {}, mate);
-
-    // Eight humans on one side, seen from seat 3: the main seat 1 (#1 of the slot, untinted without a team colour) and seven
-    // mates are all distinct, in both modes.
-    std::array<Seat, 9> many_seats{};
-    std::array<TeamLead, 1> many_teams{{{1, {1}, false}}};
-    std::array<ui::BattleRgb, 9> many_colours{};
-    for (std::uint32_t i = 0; i < 8; ++i) {
-        many_seats[i] = {{i + 1}, 1, sim::SeatKind::human, i, true, 1};
-        many_colours[i] = {static_cast<std::uint8_t>(40 * i), static_cast<std::uint8_t>(255 - 30 * i), 60};
-    }
-    many_seats[8] = {{9}, 9, sim::SeatKind::ai, 8, true, 0};
-    for (const bool shades : {true, false}) {
-        std::set<ui::BattleRgb> seen;
-        for (std::uint32_t i = 0; i < 8; ++i) {
-            const auto colour = ui::gc_participant_colour({i + 1}, many_seats, many_teams, many_colours, shades,
-                {3}, ui::BattleRgb{100, 0, 0});
-            if (i == 0) ok = ok && !colour; // the main seat
-            else if (colour) seen.insert(*colour);
+    bool ok = true;
+    const auto expect = [&](const bool condition, const char* what) {
+        if (!condition) {
+            std::cerr << "GC side colours: " << what << " failed\n";
+            ok = false;
         }
-        ok = ok && seen.size() == 7;
-        for (const auto& colour : seen) ok = ok && colour != ui::BattleRgb{100, 0, 0};
-    }
-    ok = ok && !ui::gc_participant_colour({9}, many_seats, many_teams, many_colours, true, {3}, ui::BattleRgb{100, 0, 0});
-    // PROVISIONAL (legacy #8359): the faction's Coop_Player_Colours list. Entry n is the n-th mate (humans first, then
-    // allied AI); a shorter list falls back to shades past its end; no list is the default; the local seat and enemies
-    // stay untinted.
-    const std::array<ui::BattleRgb, 2> listed{{{0, 128, 128}, {200, 10, 10}}};
-    const auto with_list = [&](unsigned seat, std::span<const ui::BattleRgb> list, bool shades = true) {
-        return ui::gc_participant_colour(sim::SeatId{seat}, seats, teams, palette, shades, sim::SeatId{1}, faction, ai_mates, list);
     };
-    ok = ok && with_list(2, listed) == listed[0] && with_list(4, listed) == listed[1] // human mate 1st, allied AI 2nd
-        && with_list(2, listed, false) == listed[0]                                   // beats the workshop palette switch
-        && !with_list(1, listed) && !with_list(3, listed) && !with_list(5, listed);
-    const std::span<const ui::BattleRgb> one{listed.data(), 1};
-    ok = ok && with_list(2, one) == listed[0] && with_list(4, one) == ai_mate;        // shorter list: shade past its end
-    ok = ok && with_list(2, {}) == mate && with_list(4, {}) == ai_mate;               // absent list = today's default
-    // Seven mates and a list of seven: every mate gets its own entry in slot order (main seat 1 untinted).
-    std::array<ui::BattleRgb, 7> seven{};
-    for (std::size_t i = 0; i < 7; ++i)
-        seven[i] = {static_cast<std::uint8_t>(10 + 30 * i), 200, static_cast<std::uint8_t>(250 - 30 * i)};
-    std::set<ui::BattleRgb> listed_seen;
-    for (std::uint32_t i = 0; i < 8; ++i) {
-        if (i == 0) continue;
-        const auto colour = ui::gc_participant_colour({i + 1}, many_seats, many_teams, many_colours, true, {3},
-            ui::BattleRgb{100, 0, 0}, {}, seven);
-        ok = ok && colour.has_value() && *colour == seven[i - 1];
-        if (colour) listed_seen.insert(*colour);
-    }
-    ok = ok && listed_seen.size() == 7;
 
-    // Owner correction (legacy #8359, 11-25): the main player (local seat) takes the faction's COLOURED main team colour
-    // (Factions.xml Color, e.g. Rebel red); mates keep their shades / list entries; enemies keep the colour-off look.
-    const ui::BattleRgb team{200, 30, 30};
-    const auto coloured = [&](unsigned seat, std::span<const ui::BattleRgb> list = {}, bool shades = true) {
-        return ui::gc_participant_colour(sim::SeatId{seat}, seats, teams, palette, shades, sim::SeatId{1}, faction,
-            ai_mates, list, team);
-    };
-    ok = ok && coloured(1) == team && coloured(1, {}, false) == team && coloured(1, listed) == team  // main
-        && coloured(2) == mate && coloured(4) == ai_mate                                             // mates 1..n as before
-        && coloured(2, listed) == listed[0] && coloured(4, listed) == listed[1]
-        && coloured(2, {}, false) == palette[0]
-        && !coloured(3) && !coloured(5) && !coloured(9);                                             // enemies untinted
-    // Seen from the enemy seat 3, the team colour argument is that seat's own faction: seat 3 is main, the rest stay out.
-    ok = ok && ui::gc_participant_colour({3}, seats, teams, palette, true, {3}, ui::BattleRgb{9, 9, 9}, {}, {}, team) == team
-        && !ui::gc_participant_colour({1}, seats, teams, palette, true, {3}, ui::BattleRgb{9, 9, 9}, {}, {}, team);
-    // No colour-off faction colour (own_colour off): nothing is overridden, the team colour included.
-    ok = ok && !ui::gc_participant_colour({1}, seats, teams, palette, true, {1}, {}, ai_mates, {}, team);
-    // Gifts re-tint by the same rule: a unit given to the main seat takes the team colour, one given to a mate its shade.
-    const std::map<sim::SeatId, ui::BattleRgb> main_colours{
-        {sim::SeatId{1}, team}, {sim::SeatId{2}, *mate}, {sim::SeatId{4}, *ai_mate}};
-    sim::tactical::TacticalInstance given;
-    given.owner = 1;
-    given.controller_seat = {2};
-    const auto at_mate = ui::gc_instance_model_colour(true, given, faction, seats, main_colours);
-    given.controller_seat = {1}; // mate gives it to the main player
-    const auto at_main = ui::gc_instance_model_colour(true, given, faction, seats, main_colours);
-    given.controller_seat = {}; // no controller recorded: the owner's first human seat (the main seat 1)
-    const auto at_owner = ui::gc_instance_model_colour(true, given, faction, seats, main_colours);
-    given.controller_seat = {3}; // given to an enemy seat: colour-off look
-    const auto at_enemy = ui::gc_instance_model_colour(true, given, faction, seats, main_colours);
-    ok = ok && at_mate == mate && at_main == team && at_owner == team && at_enemy == faction
-        && ui::gc_instance_model_colour(false, given, faction, seats, main_colours) == faction;
-    // Eight humans seen from seat 3: the main seat 1 is the team colour, the seven mates distinct shades, none equal to it.
-    std::set<ui::BattleRgb> main_seen;
-    for (std::uint32_t i = 0; i < 8; ++i) {
-        const auto colour = ui::gc_participant_colour({i + 1}, many_seats, many_teams, many_colours, true, {3},
-            ui::BattleRgb{100, 0, 0}, {}, {}, team);
-        ok = ok && colour.has_value();
-        if (i == 0) ok = ok && colour == team;
-        if (colour) main_seen.insert(*colour);
+    // (d) One human per side: nobody has an entry from either viewer and every unit keeps the faction look.
+    {
+        const std::array<Seat, 2> seats{{human(1, 1, 0), human(3, 2, 1)}};
+        const auto policy = policy_of({bind(1, 1), bind(3, 2)}, {1, 2});
+        for (const PlayerId view : {PlayerId{0}, PlayerId{1}, PlayerId{2}}) {
+            const auto table = ui::gc_side_colours(seats, policy, view, looks, teams);
+            expect(table.seats.empty() && table.leads.empty(), "solo sides have no table");
+        }
+        const auto table = ui::gc_side_colours(seats, policy, 1, looks, teams);
+        expect(ui::gc_unit_model_colour(true, unit(1, 1), faction, table) == faction, "solo model keeps the faction look");
+        expect(!ui::gc_unit_minimap_colour(true, unit(1, 1), table), "solo minimap keeps the player colour");
+        expect(!ui::gc_seat_colour(table, {1}, 1) && !ui::gc_seat_colour(table, {0}, 1), "solo icon frame keeps the owner colour");
+        // The one switch for a single human: on, the lone human takes the side's colour 1, still only for its own viewer.
+        const auto lone = ui::gc_side_colours(seats, policy, 1, looks, teams, true);
+        expect(lone.seats.size() == 1 && lone.seats.at({1}) == rebel_red, "single-human switch tints colour 1");
     }
-    ok = ok && main_seen.size() == 8;
 
-    // GCC-08 (owner decision 11-25, legacy #8359): the main player is #1 of the FACTION's lobby slot, never the host and
-    // never the local seat, the same on every peer. Seat 1 is the host's seat but sits at lobby position #2 (lobby_slot 1);
-    // seat 2, the guest, is #1 (lobby_slot 0). Seat 6 is an enemy human.
-    std::array<Seat, 3> slot_seats{{
-        {{1}, 1, sim::SeatKind::human, 1, true, 1}, {{2}, 1, sim::SeatKind::human, 0, true, 1},
-        {{6}, 2, sim::SeatKind::human, 2, true, 2}}};
-    const std::array<TeamLead, 2> slot_teams{{{1, {1}, false}, {2, {6}, false}}};
-    const auto view = [&](std::span<const Seat> table, unsigned local, std::span<const ui::BattleRgb> list = {}) {
-        std::map<sim::SeatId, ui::BattleRgb> out;
-        for (const auto& row : table)
-            if (const auto colour = ui::gc_participant_colour(row.seat_id, table, slot_teams, palette, true,
-                    sim::SeatId{local}, faction, {}, list, team)) out.emplace(row.seat_id, *colour);
-        return out;
-    };
-    const auto host_view = view(slot_seats, 1);
-    const auto guest_view = view(slot_seats, 2);
-    ok = ok && ui::gc_main_seat(slot_seats, 1) == sim::SeatId{2} && ui::gc_main_seat(slot_seats, 2) == sim::SeatId{6}
-        && host_view == guest_view && host_view.size() == 2 && host_view.at({2}) == team    // the guest (#1) is main
-        && host_view.at({1}) == ui::detail::gc_shade(faction, 1) && !host_view.contains({6}); // the host (#2) a shade
-    // A unit with no recorded controller belongs to the faction's #1; a gift re-tints it by the same table.
-    sim::tactical::TacticalInstance unit;
-    unit.owner = 1;
-    const auto unit_colour = [&](const std::map<sim::SeatId, ui::BattleRgb>& table, std::span<const Seat> rows,
-                                 unsigned seat) {
-        unit.controller_seat = {seat};
-        return ui::gc_instance_model_colour(true, unit, faction, rows, table);
-    };
-    ok = ok && unit_colour(host_view, slot_seats, 0) == team && unit_colour(host_view, slot_seats, 1) == host_view.at({1})
-        && unit_colour(host_view, slot_seats, 2) == team;
-    // #1 leaves mid-game (its seat turns inactive in the shared seat table): #2, the host, becomes main on every peer, the
-    // seat that left has no entry, and units given to or owned by the new #1 take the team colour.
-    auto after_leave = slot_seats;
-    after_leave[1].active = false;
-    const auto host_after = view(after_leave, 1);
-    ok = ok && ui::gc_main_seat(after_leave, 1) == sim::SeatId{1} && host_after.size() == 1 && host_after.at({1}) == team
-        && unit_colour(host_after, after_leave, 1) == team && unit_colour(host_after, after_leave, 0) == team
-        && unit_colour(host_after, after_leave, 2) == faction; // still on the leaver's seat: colour-off look
-    // Three players: #1 leaves, #2 becomes main and #3 moves up to the 1st mate's colour (here the list entry).
-    std::array<Seat, 4> three{{
-        {{1}, 1, sim::SeatKind::human, 2, true, 1}, {{2}, 1, sim::SeatKind::human, 0, true, 1},
-        {{3}, 1, sim::SeatKind::human, 1, true, 1}, {{6}, 2, sim::SeatKind::human, 3, true, 2}}};
-    const auto before3 = view(three, 1, listed);
-    ok = ok && before3 == view(three, 3, listed) && before3.at({2}) == team && before3.at({3}) == listed[0]
-        && before3.at({1}) == listed[1];
-    three[1].active = false;
-    const auto after3 = view(three, 1, listed);
-    ok = ok && after3 == view(three, 3, listed) && !after3.contains({2}) && after3.at({3}) == team
-        && after3.at({1}) == listed[0];
-    // A co-op seat admitted mid-campaign shares the faction's lobby slot and joins behind it (seat ID breaks the tie).
-    const std::array<Seat, 2> admitted{{{{7}, 1, sim::SeatKind::human, 4, true, 1}, {{5}, 1, sim::SeatKind::human, 4, true, 1}}};
-    ok = ok && ui::gc_main_seat(admitted, 1) == sim::SeatId{5} && ui::gc_main_seat(admitted, 3).value == 0;
-    // Models require two active human seats of the local faction; minimap's existing colour lookup does not.
-    auto solo = seats;
-    solo[1].active = false;
-    sim::tactical::TacticalInstance subject;
-    subject.owner = 1;
-    subject.controller_seat = {1};
-    ok = ok && ui::gc_coop_model_colour(true, subject, faction, solo, main_colours, 1) == faction
-        && ui::gc_instance_model_colour(true, subject, faction, solo, main_colours) == team
-        && ui::gc_coop_model_colour(false, subject, faction, seats, main_colours, 1) == faction
-        && ui::gc_coop_model_colour(true, subject, faction, seats, main_colours, 1) == team;
-    // A spectator follows view player 1, independent of their unrelated seat 3. Following player 2 (one human) is off.
-    const auto spectator_view = ui::gc_main_seat(seats, 1);
-    ok = ok && spectator_view == sim::SeatId{1}
-        && ui::gc_participant_colour({1}, seats, teams, palette, true, spectator_view, faction, ai_mates, {}, team) == team
-        && ui::gc_coop_model_colour(true, subject, faction, seats, main_colours, 1) == team
-        && ui::gc_coop_model_colour(true, subject, faction, seats, main_colours, 2) == faction;
-    subject.controller_seat = {2};
-    ok = ok && ui::gc_coop_model_colour(true, subject, faction, seats, main_colours, 1) == mate
-        && ui::gc_instance_model_colour(true, subject, faction, seats, main_colours) == mate;
-    subject.owner = 3;
-    subject.controller_seat = {4};
-    ok = ok && ui::gc_coop_model_colour(true, subject, faction, solo, main_colours, 1) == faction
-        && ui::gc_instance_model_colour(true, subject, faction, solo, main_colours) == ai_mate;
-    if (!ok) std::cerr << "GC participant colours failed\n";
+    // (b) Same-faction co-op: #1 the main colour, #2 the faction's first co-op entry, whatever the span order. The opponent's
+    // viewer sees the Rebel pair plain, and the lone Underworld seat is plain from both.
+    {
+        std::array<Seat, 3> seats{{human(2, 1, 1), human(1, 1, 0), human(3, 2, 2)}};
+        const auto policy = policy_of({bind(1, 1), bind(2, 1), bind(3, 2)}, {1, 2});
+        const auto table = ui::gc_side_colours(seats, policy, 1, looks, teams);
+        expect(table.seats.size() == 2 && table.seats.at({1}) == rebel_red && table.seats.at({2}) == rebel_list[0],
+            "co-op order");
+        expect(table.leads.at(1).value == 1, "co-op #1 speaks for a unit with no controller");
+        std::reverse(seats.begin(), seats.end());
+        expect(ui::gc_side_colours(seats, policy, 1, looks, teams) == table, "table independent of the seat order");
+        const auto opponent_view = ui::gc_side_colours(seats, policy, 2, looks, teams);
+        expect(opponent_view.seats.empty()
+                && ui::gc_unit_model_colour(true, unit(1, 2), faction, opponent_view) == faction
+                && !ui::gc_unit_minimap_colour(true, unit(1, 2), opponent_view)
+                && !ui::gc_seat_colour(opponent_view, {2}, 1),
+            "the opponent sees the Rebel split plain");
+        // Hull, minimap and icon frame read the same entry.
+        const auto mate_unit = unit(1, 2);
+        expect(ui::gc_unit_model_colour(true, mate_unit, faction, table) == rebel_list[0]
+                && ui::gc_unit_minimap_colour(true, mate_unit, table) == rebel_list[0]
+                && ui::gc_seat_colour(table, mate_unit.controller_seat, 1) == rebel_list[0],
+            "hull, minimap and icon agree");
+        expect(ui::gc_unit_model_colour(true, unit(1, 0), faction, table) == rebel_red
+                && ui::gc_unit_model_colour(true, unit(2, 3), faction, table) == faction
+                && !ui::gc_unit_minimap_colour(true, unit(2, 3), table),
+            "no controller: the side's #1; the opponent: the faction look");
+        expect(ui::gc_unit_model_colour(false, mate_unit, faction, table) == faction
+                && !ui::gc_unit_minimap_colour(false, mate_unit, table),
+            "participant colours off");
+        // #1 leaves: one human is left, so the side is plain again.
+        const auto leaver = std::find_if(seats.begin(), seats.end(), [](const auto& row) { return row.seat_id.value == 1; });
+        leaver->active = false;
+        expect(ui::gc_side_colours(seats, policy, 1, looks, teams).seats.empty(), "one human left: the side is plain again");
+    }
+
+    // (b2) Three Rebels: #1 leaves mid-battle, #2 becomes #1 and #3 moves up one colour, on every peer of the side.
+    {
+        std::array<Seat, 3> seats{{human(1, 1, 2), human(2, 1, 0), human(3, 1, 1)}};
+        const auto policy = policy_of({bind(1, 1), bind(2, 1), bind(3, 1)}, {1});
+        const auto before = ui::gc_side_colours(seats, policy, 1, looks, teams);
+        expect(before.seats.at({2}) == rebel_red && before.seats.at({3}) == rebel_list[0] && before.seats.at({1}) == rebel_list[1],
+            "lobby slot order");
+        seats[1].active = false;
+        const auto after = ui::gc_side_colours(seats, policy, 1, looks, teams);
+        expect(!after.seats.contains({2}) && after.seats.at({3}) == rebel_red && after.seats.at({1}) == rebel_list[0]
+                && after.leads.at(1).value == 3,
+            "the next human becomes #1");
+    }
+
+    // (a) A Rebel main and an Empire joiner on the Rebel side against a lone Underworld human. The main and the joiner both see
+    // the split in the REBEL order (main = colour 1, joiner = colour 2, never Empire blue); the Underworld viewer sees all plain.
+    {
+        const std::array<Seat, 3> seats{{human(1, 1, 0), human(5, 3, 2), human(3, 2, 1)}};
+        const auto policy = policy_of({bind(1, 1), bind(5, 1), bind(3, 2)}, {1, 2});
+        // The joiner's own viewer is on the side it joined (view side 1), as the main's is.
+        const auto table = ui::gc_side_colours(seats, policy, 1, looks, teams);
+        expect(table.seats.size() == 2 && table.seats.at({1}) == rebel_red && table.seats.at({5}) == rebel_list[0]
+                && !table.seats.contains({3}),
+            "joiner takes the joined faction's colour 2");
+        expect(table.seats.at({5}) != empire_blue && table.seats.at({5}) != empire_off, "the joiner's home colour is never used");
+        expect(ui::gc_unit_model_colour(true, unit(1, 5), faction, table) == rebel_list[0]
+                && ui::gc_unit_minimap_colour(true, unit(1, 5), table) == rebel_list[0]
+                && ui::gc_seat_colour(table, {5}, 1) == rebel_list[0]
+                && ui::gc_unit_model_colour(true, unit(2, 3), faction, table) == faction,
+            "joiner hull, minimap and icon");
+        const auto opponent = ui::gc_side_colours(seats, policy, 2, looks, teams);
+        expect(opponent.seats.empty() && ui::gc_unit_model_colour(true, unit(1, 5), faction, opponent) == faction
+                && !ui::gc_unit_minimap_colour(true, unit(1, 5), opponent) && !ui::gc_seat_colour(opponent, {5}, 1),
+            "the opponent sees the joiner's units plain");
+        // A viewer from the Empire's lobby faction has no side of its own in the battle.
+        expect(ui::gc_side_colours(seats, policy, 3, looks, teams).seats.empty(), "a faction outside the battle has no side");
+        // A joiner who sits before the faction's own human in seat order still comes after it.
+        const std::array<Seat, 2> early{{human(1, 3, 0), human(9, 1, 5)}};
+        const auto ordered = ui::gc_side_colours(early, policy_of({bind(1, 1), bind(9, 1)}, {1}), 1, looks, teams);
+        expect(ordered.seats.at({9}) == rebel_red && ordered.seats.at({1}) == rebel_list[0], "own humans first, then joiners");
+        // Two joiners follow by seat ID.
+        const std::array<Seat, 3> two{{human(1, 1, 0), human(8, 3, 3), human(6, 4, 2)}};
+        const auto joined = ui::gc_side_colours(two, policy_of({bind(1, 1), bind(8, 1), bind(6, 1)}, {1}), 1, looks, teams);
+        expect(joined.seats.at({6}) == rebel_list[0] && joined.seats.at({8}) == rebel_list[1], "joiners by seat id");
+        // A spectator has no binding and a stood-down binding drops out: neither takes a colour nor splits the side.
+        const auto spectator = ui::gc_side_colours(seats, policy_of({bind(1, 1), bind(3, 2)}, {1, 2}), 1, looks, teams);
+        const auto stood_down = ui::gc_side_colours(seats,
+            policy_of({bind(1, 1), bind(5, 1, sim::SeatKind::human, false)}, {1}), 1, looks, teams);
+        expect(spectator.seats.empty() && stood_down.seats.empty(), "no binding or inactive binding: no entry");
+    }
+
+    // The opponent's own split is plain for the other team and tinted in ITS faction order for its own viewers.
+    {
+        const std::array<Seat, 3> seats{{human(1, 1, 0), human(3, 2, 0), human(7, 2, 1)}};
+        const auto policy = policy_of({bind(1, 1), bind(3, 2), bind(7, 2)}, {1, 2});
+        const auto own = ui::gc_side_colours(seats, policy, 2, looks, teams);
+        expect(own.seats.size() == 2 && own.seats.at({3}) == under_gold && own.seats.at({7}) == under_list[0],
+            "a split side sees its own faction order");
+        expect(ui::gc_side_colours(seats, policy, 1, looks, teams).seats.empty(), "the Rebel viewer sees the Underworld plain");
+    }
+
+    // (c) A joiner who took over an AI side's units: the AI seat stands down. With a human of that faction in the battle the
+    // joiner is colour 2; alone it is the side's only human, so it keeps the plain look until the single-human switch is on.
+    {
+        const std::array<Seat, 4> seats{{human(1, 1, 0), ai(4, 3), human(5, 7, 1), human(6, 3, 2)}};
+        const auto with_own = ui::gc_side_colours(seats,
+            policy_of({bind(1, 1), bind(4, 3, sim::SeatKind::ai, false), bind(6, 3), bind(5, 3)}, {1, 3}), 3, looks, teams);
+        expect(with_own.seats.at({6}) == empire_blue && with_own.seats.at({5}) == ui::detail::gc_shade(empire_off, 1),
+            "AI side: a human of the faction is #1, the joiner follows (no co-op list: a shade)");
+        const auto policy_alone = policy_of({bind(1, 1), bind(4, 3, sim::SeatKind::ai, false), bind(5, 3)}, {1, 3});
+        expect(ui::gc_side_colours(seats, policy_alone, 3, looks, teams).seats.empty(),
+            "a lone joiner on an AI side is a single-human side: plain");
+        const auto alone_on = ui::gc_side_colours(seats, policy_alone, 3, looks, teams, true);
+        expect(alone_on.seats.size() == 1 && alone_on.seats.at({5}) == empire_blue,
+            "a lone joiner is the side's #1 once single humans are tinted");
+    }
+
+    // (e) A gift between the two humans of a side: the unit follows its live controller; a unit given to the opponent's seat
+    // takes the plain look.
+    {
+        const std::array<Seat, 3> seats{{human(1, 1, 0), human(2, 1, 1), human(3, 2, 2)}};
+        const auto table = ui::gc_side_colours(seats, policy_of({bind(1, 1), bind(2, 1), bind(3, 2)}, {1, 2}), 1, looks, teams);
+        auto gifted = unit(1, 1);
+        const auto before = ui::gc_unit_model_colour(true, gifted, faction, table);
+        gifted.controller_seat = {2};
+        const auto after = ui::gc_unit_model_colour(true, gifted, faction, table);
+        expect(before == rebel_red && after == rebel_list[0] && before != after, "a gift re-tints the unit");
+        gifted.controller_seat = {3};
+        expect(ui::gc_unit_model_colour(true, gifted, faction, table) == faction, "a gift to the opponent is plain");
+    }
+
+    // (f) A modded faction's own palette: the order comes from the data, shades follow past the list, a faction without
+    // a main colour has no #1 entry.
+    {
+        std::array<Seat, 5> seats{};
+        for (unsigned i = 0; i < 5; ++i) seats[i] = human(i + 1, 1, i);
+        std::vector<tactical::ControllerBinding> bindings;
+        for (unsigned i = 0; i < 5; ++i) bindings.push_back(bind(i + 1, 1));
+        const auto table = ui::gc_side_colours(seats, policy_of(bindings, {1}), 1, looks, teams);
+        std::set<ui::BattleRgb> seen;
+        for (const auto& [seat, colour] : table.seats) seen.insert(colour);
+        expect(table.seats.at({1}) == rebel_red && table.seats.at({2}) == rebel_list[0] && table.seats.at({3}) == rebel_list[1]
+                && table.seats.at({4}) == ui::detail::gc_shade(rebel_off, 3) && table.seats.at({5}) == ui::detail::gc_shade(rebel_off, 4)
+                && seen.size() == 5,
+            "palette order then shades");
+        auto modded = looks;
+        modded[1] = {ui::BattleRgb{1, 2, 3}, ui::BattleRgb{4, 5, 6}, {ui::BattleRgb{7, 8, 9}}};
+        const auto changed = ui::gc_side_colours(seats, policy_of(bindings, {1}), 1, modded, teams);
+        expect(changed.seats.at({1}) == ui::BattleRgb{1, 2, 3} && changed.seats.at({2}) == ui::BattleRgb{7, 8, 9},
+            "a mod's palette replaces the list");
+        const std::array<Seat, 2> pair{{human(1, 4, 0), human(2, 4, 1)}};
+        const auto no_main = ui::gc_side_colours(pair, policy_of({bind(1, 4), bind(2, 4)}, {4}), 4, looks, teams);
+        expect(!no_main.seats.contains({1}) && no_main.seats.at({2}) == ui::detail::gc_shade({150, 150, 150}, 1),
+            "no main colour: #1 keeps the plain look");
+        expect(ui::gc_side_colours(pair, policy_of({bind(1, 4), bind(2, 4)}, {4}), 4, {}, teams).seats.empty(),
+            "a side with no faction look has no table");
+    }
+
+    // AI seats on a split side follow the humans in the same palette order: the allied AI of another faction on the same team.
+    // An AI seat of the enemy team never joins.
+    {
+        const std::array<Seat, 4> seats{{human(1, 1, 0), human(2, 1, 1), ai(4, 3), ai(6, 4)}};
+        const auto table = ui::gc_side_colours(seats,
+            policy_of({bind(1, 1), bind(2, 1), bind(4, 3, sim::SeatKind::ai), bind(6, 4, sim::SeatKind::ai)}, {1, 3, 4}), 1,
+            looks, teams);
+        expect(table.seats.at({1}) == rebel_red && table.seats.at({2}) == rebel_list[0] && table.seats.at({4}) == rebel_list[1]
+                && !table.seats.contains({6}),
+            "allied AI follows the humans");
+        // One human plus an AI: the side is not split, so the AI is plain too.
+        const auto plain = ui::gc_side_colours(seats, policy_of({bind(1, 1), bind(4, 3, sim::SeatKind::ai)}, {1, 3}), 1,
+            looks, teams);
+        expect(plain.seats.empty(), "AI alone does not split a side");
+    }
+
+    // The AI seats of a side with a human of its own never follow another side: Empire (player 3) has one human and its own AI
+    // seat, so that AI stays plain beside the Rebels' split.
+    {
+        const std::array<Seat, 5> seats{{human(1, 1, 0), human(2, 1, 1), human(5, 3, 0), ai(4, 3), ai(8, 3)}};
+        const auto table = ui::gc_side_colours(seats,
+            policy_of({bind(1, 1), bind(2, 1), bind(5, 3), bind(4, 3, sim::SeatKind::ai), bind(8, 3, sim::SeatKind::ai)}, {1, 3}), 1,
+            looks, teams);
+        expect(table.seats.size() == 2 && !table.seats.contains({4}) && !table.seats.contains({8}),
+            "an AI of a side that has its own human does not join another side");
+    }
+
+    // No published policy: the saved seats fight for their own lobby faction (the co-op room of #8554 keeps its colours).
+    {
+        const std::array<Seat, 5> seats{{human(2, 1, 1), human(1, 1, 0), human(3, 2, 2), ai(4, 3), human(9, 0, 5)}};
+        const auto policy = ui::gc_lobby_policy(seats);
+        expect(policy.seats.size() == 4 && policy.factions.size() == 3, "lobby policy: one binding per seat, one faction per player");
+        const auto table = ui::gc_side_colours(seats, policy, 1, looks, teams);
+        expect(table.seats.at({1}) == rebel_red && table.seats.at({2}) == rebel_list[0] && table.seats.at({4}) == rebel_list[1]
+                && !table.seats.contains({3}) && !table.seats.contains({9}),
+            "lobby fallback keeps the co-op order, allied AI after");
+        expect(ui::gc_side_colours(seats, policy, 2, looks, teams).seats.empty(), "the opponent stays plain on the fallback too");
+    }
+
+    expect(ui::gc_model_colour(false, faction, ui::BattleRgb{1, 1, 1}) == faction
+            && ui::gc_model_colour(true, faction, ui::BattleRgb{1, 1, 1}) == ui::BattleRgb{1, 1, 1}
+            && ui::gc_model_colour(true, faction, std::nullopt) == faction,
+        "participant model helper");
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

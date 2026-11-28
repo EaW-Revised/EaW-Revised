@@ -167,6 +167,7 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 0x8000 | presentation-hints | camera and selection per seat; never hashed | player saves |
 | 0x8001 | live-input | deferred local orders and future command envelopes outside the completed simulation frontier | live player saves, v3; v4 when its two recordings reference the offer pool (every live save of a galaxy checkpoint) |
 | 0x8002 | campaign-identity | authored campaign/set/difficulty, saving seat/faction and optional custom startup economy/hero values (WGP-190) | player saves of authored campaigns, v2 |
+| 0x8003 | build-identity | UTF-8 `core::build_identity()` of the build that wrote the save (legacy EAWR-8648); a restore refusal reads it to say older, newer or different version; absent = made before the section | player saves from the live session, v1 |
 
 ### Seats (ID 2, version 1)
 
@@ -603,7 +604,7 @@ Tactical sessions with a goals owner publish this payload in both standalone and
 authoritative scoring provider or a used suspension gate also publishes it, including skirmish,
 MP and freestore-only sessions. Goal-free sessions without these providers retain their Lua-only contract.
 The tactical-host-v3 envelope retains the gate, scoring-provider continuation and freestore hold clock.
-When a goals owner is present, its eawr-tactical-ai-v10 inventory additionally retains the goal engine's enabled service clock
+When a goals owner is present, its eawr-tactical-ai-v11 inventory additionally retains the goal engine's enabled service clock
 and whether its first staggered deadlines have been seeded, plus the proposal-block holders
 owned by each goal. It also retains each AI player's synchronized stream (GFS-A24). The threat grid also retains each session player's per-cell last fully-fogged frames and the setup station limit (PE-25, PG-03); its previous fog rows are derived and are re-recorded from the restored tick. The immutable
 controller configuration includes its authored goal-set extension. Pending holds survive restore.
@@ -613,7 +614,7 @@ The child's script digest composes the Lua digest and SHA-256 of these native by
 serialization remains a full prepared-barrier inventory, with no incremental performance
 claim. Parent galactic goal components use `eawr-galactic-goals-v4` to include explicit selected
 template identity, complete immutable template/constants configuration and all eight learning
-tables. The shared tactical engine inventory uses `eawr-tactical-ai-v10`; restore retains
+tables. The shared tactical engine inventory uses `eawr-tactical-ai-v11` (v11 adds each player's locked units, WTA-24: unit, commit frame, whether the locked order is bound and its issue tick); restore retains
 outcomes, expiries, cumulative counters and synchronized RNG without reevaluating them.
 
 Exact runtime/resync restoration preserves nested pause counts and emits no load prologue.

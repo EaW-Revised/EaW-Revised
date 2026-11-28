@@ -48,9 +48,15 @@ public:
 
     // Reads the campaign data and builds the dialog under `root`, hidden. A false return leaves the
     // screen unusable with the reason in failure(); the entry that opens it stays off.
+    // `kind` picks the dialog and the sets listed: the custom-campaign staging, or the tutorial picker (FES-15), whose
+    // dialog has no faction drop-down, difficulty radios or options button.
     [[nodiscard]] bool build(godot::Control& root, const Resources& resources,
-                             presentation::ui::CampaignHostSupport support);
+                             presentation::ui::CampaignHostSupport support,
+                             presentation::ui::CampaignListKind kind = presentation::ui::CampaignListKind::custom);
     [[nodiscard]] const std::string& failure() const noexcept { return failure_; }
+    // The text key of the dialog's own heading (the refusal notice of a failed start carries it as its title); empty when
+    // the dialog has none.
+    [[nodiscard]] const std::string& title_key() const noexcept { return title_key_; }
     // Rows the list shows; 0 keeps the single-player menu's entry off (data that lists none).
     [[nodiscard]] std::size_t listed_rows() const noexcept;
     // Opening resets the selection and the working choices (WGP-40, WGP-66).
@@ -78,6 +84,7 @@ private:
 
     Resources resources_;
     std::string failure_;
+    std::string title_key_;
     std::optional<data::galactic::GalacticData> tables_;
     std::unique_ptr<presentation::ui::CampaignSetupModel> model_;
     std::optional<BuiltDialog> built_;

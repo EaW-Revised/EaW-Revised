@@ -106,7 +106,7 @@ techniques do not count):
 | BatchMeshGloss, MeshAlphaGloss, BatchMeshAlpha | `sph_t0` DX8, SPH vertex lighting | same (legacy gloss and alpha shader paths, [rendering.md](rendering.md#dx8-mesh-programs)) | — |
 | Planet | `sph_t3` DX9 | reduced | Atmosphere, city lights and normal map (fidelity list) |
 | TerrainRenderBump | `bump` DX8ATI | no normal or specular | fidelity list |
-| MeshBumpReflectColorize, RSkinBumpReflectColorize, RSkinAdditive(VColor), RSkinAlpha(Gloss), MeshAdditiveVColor, MeshAlphaScroll, MeshAdditiveReflection, TerrainMeshBump/Gloss, MeshShield, Mesh/RSkinOccludedUnit, TerrainClouds, TerrainLava/Ice, BlobStencilMasked, FrameEffect* | various | fail closed with a diagnostic | Not implemented |
+| RSkinAdditive(VColor), RSkinAlpha(Gloss), MeshAdditiveVColor, MeshAlphaScroll, MeshAdditiveReflection, TerrainMeshBump/Gloss, MeshShield, Mesh/RSkinOccludedUnit, TerrainClouds, TerrainLava/Ice, BlobStencilMasked, FrameEffect* | various | fail closed with a diagnostic | Not implemented |
 
 ## 3. Forward+ extras
 

@@ -1,0 +1,54 @@
+{
+  "schema": "eawr.eaw-scenario-plan/1",
+  "name": "gc-fondor-empire-webway-lite",
+  "description": "Remake chain (leaf first), Imperial Web Way Lite as the Empire, galaxy view at Fondor, 30 s interval capture every 2.5 s.",
+  "screens": "scenario/remake-chain",
+  "steps": [
+    {
+      "step": "launch",
+      "modChain": ["3229239424", "2794270450", "1770851727"],
+      "maxSessionSeconds": 1500
+    },
+    {
+      "step": "start_gc",
+      "campaign": "Imperial Web Way Lite",
+      "faction": "Empire",
+      "difficulty": "first difficulty button",
+      "original": {
+        "menu": [
+          { "label": "Single Player", "at": [1105, 531], "expect": ["main"], "expectTimeoutSeconds": 420 },
+          { "label": "Galactic Conquest", "at": [1105, 531], "waitSeconds": 3 },
+          { "label": "Imperial Web Way Lite", "at": [322, 238], "expect": ["gc_setup"], "expectTimeoutSeconds": 60 },
+          { "label": "Choose your side list", "at": [642, 424] },
+          { "label": "Empire", "at": [571, 462] },
+          { "label": "First difficulty button", "at": [778, 423] },
+          { "label": "Start Game", "at": [933, 563], "waitSeconds": 5 }
+        ]
+      },
+      "viewer": { "campaign": "GC_Mini_Web_Way_Imperial" }
+    },
+    {
+      "step": "wait_galaxy",
+      "expect": ["galaxy_hud"],
+      "timeoutSeconds": 420,
+      "dismiss": [
+        { "label": "Close story objectives", "at": [936, 646], "when": "story_dialog", "times": 3 }
+      ]
+    },
+    { "step": "guard", "expect": ["galaxy_hud"], "refuse": ["story_dialog", "main"] },
+    {
+      "step": "focus_planet",
+      "planet": "Fondor",
+      "original": { "at": [640, 322], "expect": ["fondor_selected"] },
+      "viewer": { "home": true }
+    },
+    { "step": "guard", "expect": ["galaxy_hud"], "refuse": ["story_dialog", "main"] },
+    {
+      "step": "set_game_speed",
+      "speed": "normal",
+      "original": { "toggle": [47, 509], "normalScreen": "speed_normal" }
+    },
+    { "step": "interval_capture", "label": "fondor", "seconds": 30, "everySeconds": 2.5, "refuse": ["story_dialog", "main"] },
+    { "step": "teardown" }
+  ]
+}

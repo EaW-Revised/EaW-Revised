@@ -772,7 +772,9 @@ core::Result<PreparedAiSession> prepare_session(
     authoritative::SessionConfig config;
     config.seed = setup.seed;
     config.tick_duration = authoritative::TickDuration{tactical::tick_numerator, tactical::tick_denominator};
-    config.script_directories = {"Data/Scripts/Library/", "Data/Scripts/GameObject/", std::string(ai::ai_mode(setup.domain).script_directory)};
+    // The freestore's own directory is a search root too: a mod's freestore requires its sibling modules by bare name.
+    config.script_directories = {"Data/Scripts/Library/", "Data/Scripts/GameObject/", std::string(ai::ai_mode(setup.domain).script_directory),
+        "Data/Scripts/FreeStore/"};
     auto scripts = ScriptScheduler::create(std::move(config), std::move(manifest));
     if (!scripts) return SessionResult::failure(scripts.error());
     std::vector<core::Diagnostic> errors;
@@ -837,6 +839,7 @@ core::Result<PreparedAiSession> prepare_session(
         for (const std::string_view verb : {authoritative::verb_story_camera, authoritative::verb_story_fade, authoritative::verb_story_environment})
             if (auto added = session.register_presentation_verb(verb); !added) return added;
         if (auto added = session.register_presentation_verb(verb_lock_controls); !added) return added;
+        if (auto added = session.register_presentation_verb(verb_presentation_call); !added) return added;
         if (host->setup.perception.campaign_game && host->setup.campaign_can_retreat && host->setup.campaign_retreat_order) {
             auto translate = [host](const authoritative::ScriptCommand& command) -> core::Result<authoritative::TacticalOrder> {
                 using OrderResult = core::Result<authoritative::TacticalOrder>;

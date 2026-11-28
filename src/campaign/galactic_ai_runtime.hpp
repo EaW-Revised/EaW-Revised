@@ -47,6 +47,13 @@ struct GalacticAiRuntimeSetup {
     std::size_t immediate_instances{}, immediate_requests{};
     std::map<sim::galactic::PlanetId, script::foc::ai::Real> route_z_adjust;
 };
+// Async step 4: the platform registers where the AI lane thread gets its own worker pool (never the sim's); without one the window
+// bodies stay on the main thread. Register before the first campaign starts.
+using GalacticAiLaneExecutorFactory = std::function<std::shared_ptr<const sim::PartitionExecutor>()>;
+void set_galactic_ai_lane_executor_factory(GalacticAiLaneExecutorFactory);
+[[nodiscard]] GalacticAiLaneExecutorFactory galactic_ai_lane_executor_factory();
+// Test seam: a false result simulates failure to create the lane thread. Empty uses the normal thread start.
+void set_galactic_ai_lane_start_test_hook(std::function<bool()>);
 using GalacticAiUsability = std::function<core::Result<bool>(sim::galactic::PlayerId,
     const sim::galactic::GalacticSnapshot&, sim::galactic::PlanetId)>;
 using GalacticAiActorFactsReader = std::function<core::Result<script::foc::galactic_ai::FreestoreFacts>(
@@ -71,10 +78,20 @@ void bind_galactic_ai_actor_changes(script::foc::galactic_ai::NativeActions&,
 [[nodiscard]] core::Result<void> initialize_freestore_with_world_usage(
     script::foc::galactic_ai::QualifiedFreestore&, sim::galactic::PlayerId,
     std::span<const sim::EntityId> offers, std::span<const sim::galactic::CensusObject> actors);
+// The async lane may admit a missing unsourced birth; callers collect admissions only after the whole batch succeeds.
 [[nodiscard]] core::Result<void> apply_galactic_ai_actor_changes(
     script::foc::galactic_ai::QualifiedFreestore&,
     std::span<const sim::galactic::GalacticSession::NativeActorChange>,
-    const GalacticAiActorFactsReader&, const sim::PartitionExecutor&);
+    const GalacticAiActorFactsReader&, const sim::PartitionExecutor&,
+    bool allow_missing_birth = false,
+    std::vector<script::foc::galactic_ai::FreestoreFacts>* admitted = nullptr,
+    std::vector<sim::EntityId>* ignored = nullptr);
+// A missing unsourced birth whose delivered facts have no location (no planet and no container) is not admitted: a live actor always
+// has one of the two, so such a row is an actor the stage already destroyed and a later stage view handed out again. It is ignored
+// and reported through `ignored` (same publication rule as `admitted`).
+// Process totals of the admissions and of the ignored changes above (diagnostic; nothing in the simulation reads them).
+[[nodiscard]] std::uint64_t galactic_ai_changed_without_birth_admitted() noexcept;
+[[nodiscard]] std::uint64_t galactic_ai_changed_without_birth_ignored() noexcept;
 [[nodiscard]] core::Result<script::foc::galactic_ai::ExecutionRouteInput> copy_stock_execution_input(
     const GalacticAiRuntimeSetup&, sim::galactic::PlayerId, const sim::galactic::GalacticSnapshot&,
     const script::foc::ai::GalacticWorld&, const script::foc::ai::Engine&, const GalacticAiUsability&,

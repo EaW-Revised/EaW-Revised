@@ -197,6 +197,8 @@ struct UniformDeclaration final {
         if (!is_sampler(uniform) || engine_supplied_sampler(tokens, uniform.name)) continue;
         if (uniform.name == GodotFogBackend::texture_parameter) continue;
         if (legacy_route && uniform.name == "BaseTexture") continue;
+        // The renderer binds the scene's sky cube itself (apply_sky_cube_params); no material binding names it.
+        if (legacy_route && uniform.name == "eawr_sky_cube") continue;
         const bool bound = std::any_of(source.bindings.begin(), source.bindings.end(),
             [&uniform](const MaterialBinding& binding) {
                 return binding.name == uniform.name && std::holds_alternative<std::string>(binding.value);

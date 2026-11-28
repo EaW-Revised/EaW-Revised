@@ -14,6 +14,27 @@
 namespace eawr::tests::data_contracts {
 void inheritance_contracts(const eawr::data::Catalog& catalog, const eawr::core::Result<eawr::vfs::Vfs>& mounted,
                            const eawr::data::LoadOptions& options) {
+    // #8578: the two rarely used provenance slots of every resolved value live on the heap only while they hold a value.
+    // They were inline optionals, which made one value (and every record of every resolved object) three XmlNodes wide.
+    static_assert(sizeof(eawr::data::EffectiveValue) < 2 * sizeof(eawr::data::XmlNode),
+                  "an empty provenance slot must not reserve a whole XmlNode in every resolved value");
+    {
+        eawr::data::EffectiveValue plain;
+        expect(!plain.displaced_value && !plain.inherited_real, "a new value holds no displaced or inherited value");
+        plain.displaced_value.emplace().raw_text = "first";
+        eawr::data::EffectiveValue copy = plain;
+        copy.displaced_value->raw_text = "second";
+        expect(plain.displaced_value && plain.displaced_value->raw_text == "first" &&
+                   copy.displaced_value && copy.displaced_value->raw_text == "second",
+               "a copied value owns its own displaced value");
+        copy.displaced_value = std::nullopt;
+        eawr::data::EffectiveValue moved = std::move(plain);
+        expect(!copy.displaced_value && moved.displaced_value && moved.displaced_value->raw_text == "first",
+               "resetting one copy and moving another leave the right values");
+        moved.inherited_real = eawr::data::InheritedValue{eawr::data::XmlNode{}, "PARENT"};
+        expect(moved.inherited_real && moved.inherited_real->source_object_id == "PARENT",
+               "an inherited value assigns and reads back");
+    }
     auto effective = catalog.resolve("TOP");
     expect(static_cast<bool>(effective), "three-level inheritance resolves base-first");
     if (effective) {

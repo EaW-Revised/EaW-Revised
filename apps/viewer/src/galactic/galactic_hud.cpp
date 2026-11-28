@@ -14,6 +14,7 @@
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/layout.hpp"
+#include "eawr/presentation/ui/tooltip_panel.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "ui/tactical_hud_internal.hpp"
 #include "ui/input_routing.hpp"
@@ -32,7 +33,9 @@
 #include <godot_cpp/classes/theme.hpp>
 #include <godot_cpp/classes/text_server.hpp>
 #include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/style_box_flat.hpp>
 #include <godot_cpp/classes/style_box_texture.hpp>
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 
@@ -1512,24 +1515,52 @@ bool GalacticMode::State::configure_command_bar_encyclopedia() {
 }
 
 void GalacticMode::State::build_command_bar_tooltip() {
-    // The native tooltip is a named text/layout adapter (GPH-01), but its
-    // background and font still come from the authored command-bar components.
+    // The native tooltip is a named text/layout adapter (GPH-01), but its panel and font still come from the authored
+    // command-bar components. #8601: retail draws every hover label as one shared panel (near-black back, blue edge,
+    // dialog-tooltip text), never per faction; the colours are read from the centre of the authored back and first frame textures.
     Ref<Theme> tooltip_theme;
     tooltip_theme.instantiate();
-    if (const auto* background = command_catalog.find("tooltip_back")) {
-        const auto textures = background->list(data::ui::Field::blank_texture_name);
-        if (!textures.empty()) {
+    const auto art = presentation::ui::tooltip_panel_art(command_catalog);
+    const auto first_pixel = [&](const std::string& name) -> std::optional<data::ui::Rgba8> {
+        if (name.empty()) return std::nullopt;
+        const auto texture = command_texture(name);
+        const Ref<Image> image = texture.is_valid() ? texture->get_image() : Ref<Image>{};
+        if (image.is_null() || image->is_empty()) return std::nullopt;
+        // The centre pixel: the loaded art keeps a faded rim (the corner pixel of the 4x4 frame reads transparent).
+        const Color colour = image->get_pixel(image->get_width() / 2, image->get_height() / 2);
+        const auto byte = [](const float channel) { return static_cast<std::uint8_t>(std::lround(std::clamp(channel, 0.0F, 1.0F) * 255.0F)); };
+        return data::ui::Rgba8{byte(colour.r), byte(colour.g), byte(colour.b), byte(colour.a)};
+    };
+    const auto panel_style = presentation::ui::tooltip_panel_style(first_pixel(art.back), first_pixel(art.frame), camera.height);
+    if (panel_style.fill) {
+        Ref<StyleBoxFlat> panel;
+        panel.instantiate();
+        const auto colour = [](const data::ui::Rgba8& value) { return Color(value.r / 255.0F, value.g / 255.0F, value.b / 255.0F, value.a / 255.0F); };
+        panel->set_bg_color(colour(*panel_style.fill));
+        if (panel_style.edge) {
+            panel->set_border_color(colour(*panel_style.edge));
+            panel->set_border_width_all(panel_style.edge_pixels);
+        }
+        panel->set_content_margin_all(static_cast<float>(panel_style.padding_pixels));
+        tooltip_theme->set_stylebox("panel", "TooltipPanel", panel);
+    } else if (!art.back.empty()) {
+        if (const auto texture = command_texture(art.back); texture.is_valid()) {
             Ref<StyleBoxTexture> panel;
-            panel.instantiate(); panel->set_texture(command_texture(textures.front()));
+            panel.instantiate(); panel->set_texture(texture);
             tooltip_theme->set_stylebox("panel", "TooltipPanel", panel);
         }
     }
-    if (const auto* style = command_catalog.find("tooltip_left_text")) {
+    const auto* style = command_catalog.find(presentation::ui::tooltip_text_component);
+    if (style == nullptr || style->text(data::ui::Field::font_name).empty()) style = command_catalog.find("tooltip_left_text");
+    if (style != nullptr) {
         const auto face = hud_fonts->resolve({std::string(style->text(data::ui::Field::font_name)),
             style->integer(data::ui::Field::font_point_size).value_or(0)}, "english");
         tooltip_theme->set_font("font", "TooltipLabel", hud_fonts->font(face));
         tooltip_theme->set_font_size("font_size", "TooltipLabel",
             std::max(1, presentation::ui::font_pixel_height(face.point_size, camera.height)));
+        if (const auto tint = style->color(data::ui::Field::text_color)) {
+            tooltip_theme->set_color("font_color", "TooltipLabel", Color(tint->r / 255.0F, tint->g / 255.0F, tint->b / 255.0F, tint->a / 255.0F));
+        }
     }
     hud->set_theme(tooltip_theme);
     production_tooltip = memnew(Control);
@@ -1762,6 +1793,7 @@ void GalacticMode::State::build_command_bar_labels(const data::ui::TextDatabase*
         if (text && !keys.empty()) if (const auto* entry = text->find(keys.front())) {
             label->set_mouse_filter(Control::MOUSE_FILTER_PASS);
             label->set_tooltip_text(String::utf8(data::ui::to_utf8(entry->value).c_str()));
+            if (std::string_view(name) == "Text_Planetary_Income") planet_income_authored_tooltip = data::ui::to_utf8(entry->value);
         }
         command_labels.emplace(name, label);
         if (!style->list(data::ui::Field::icon_texture_name).empty()) {
@@ -2195,19 +2227,21 @@ bool GalacticMode::State::build_command_bar() {
     // WGUI-80: the local seat's faction selects the shell, never selected ownership.
     command_faction = presentation::ui::hud_faction_from(galaxy->local.faction)
         .value_or(presentation::ui::HudFaction::underworld);
-    auto atlas = assets::load_mega_texture_atlas(*filesystem,
+    auto atlas = UiTextures::load_atlas(*filesystem,
         presentation::ui::command_bar_mega_texture(command_catalog));
-    if (atlas) command_atlas.emplace(std::move(atlas).value());
-    else {
+    if (atlas) {
+        command_atlas.emplace(std::move(atlas.value().atlas));
+        command_textures = std::move(atlas.value().textures);
+    } else {
         UtilityFunctions::push_warning(String::utf8(core::format_diagnostic(atlas.error()).c_str()));
         pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(
             presentation::ui::command_bar_mega_texture(command_catalog)));
         command_atlas.emplace();
+        command_textures = std::make_unique<UiTextures>(*command_atlas, *filesystem);
     }
     command_atlas_texture_cache.clear();
     command_icon_atlas_cache.clear();
     shell_texture_cache.clear();
-    command_textures = std::make_unique<UiTextures>(*command_atlas, *filesystem);
     if (!command_textures->page_failure().empty()) {
         UtilityFunctions::push_warning(String::utf8(command_textures->page_failure().c_str()));
     }
@@ -2631,6 +2665,52 @@ bool GalacticMode::State::update_command_bar_economy(const sim::galactic::Galact
     return true;
 }
 
+// #6680 (GIB-05..07): the planet's published income rows formatted by the Revised layer's RevisedIncomeBreakdown.xml.
+// Rebuilt only when the displayed publication or the selected planet changes; the authored tooltip when the planet
+// has no breakdown the local player may see (WGUI-13 income_breakdown knowledge) or the file disables it.
+const std::string& GalacticMode::State::planet_income_tooltip(const galactic_view::ObjectId planet, const bool own_planet) {
+    namespace breakdown = eawr::presentation::ui::income_breakdown;
+    if (!income_breakdown_loaded && filesystem) {
+        income_breakdown_loaded = true;
+        const auto loaded = breakdown::load(*filesystem);
+        income_breakdown_definition = loaded.value;
+        if (loaded.invalid)
+            UtilityFunctions::push_warning(String::utf8((std::string(loaded.value
+                ? "EAWR-UI-INCOME-BREAKDOWN: invalid file; retaining the last valid one: "
+                : "EAWR-UI-INCOME-BREAKDOWN: invalid file and no valid one below it; no breakdown: ") + loaded.first_error).c_str()));
+    }
+    if (income_breakdown_snapshot == displayed_snapshot && income_breakdown_planet == planet) return income_breakdown_text;
+    income_breakdown_snapshot = displayed_snapshot;
+    income_breakdown_planet = planet;
+    income_breakdown_text = planet_income_authored_tooltip;
+    const auto* forecast = displayed_snapshot ? displayed_snapshot->economy_forecast() : nullptr;
+    if (!income_breakdown_definition || !forecast || forecast->player != galaxy->local.player) return income_breakdown_text;
+    const auto row = std::lower_bound(forecast->planets.begin(), forecast->planets.end(), planet,
+        [](const auto& value, auto id) { return value.planet < id; });
+    if (row == forecast->planets.end() || row->planet != planet) return income_breakdown_text;
+    struct Labels final : breakdown::Labels {
+        const State& state;
+        explicit Labels(const State& owner) : state(owner) {}
+        std::string text(std::string_view key) const override {
+            return state.battle_text ? state.battle_text(key) : std::string{};
+        }
+        std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type) const override {
+            const auto name = state.production_names.find(type);
+            if (name == state.production_names.end()) return std::nullopt;
+            const auto art = state.production_art.find(name->second);
+            return std::pair{name->second, art == state.production_art.end() ? std::string{} : art->second.text};
+        }
+    } labels{*this};
+    breakdown::Inputs inputs;
+    inputs.planet = &*row;
+    if (own_planet) inputs.credit_multiplier = forecast->credit_multiplier;
+    inputs.labels = &labels;
+    inputs.fallback_header = planet_income_authored_tooltip;
+    if (const auto tooltip = breakdown::build_tooltip(*income_breakdown_definition, inputs))
+        income_breakdown_text = breakdown::tooltip_text(*tooltip);
+    return income_breakdown_text;
+}
+
 void GalacticMode::State::update_command_bar_labels(const presentation::ui::ShellPlacement& placement,
     const std::map<galactic_view::ObjectId, galactic_view::PlanetHudFacts>::iterator selected) {
     for (const auto& [name, label] : command_labels) {
@@ -2687,6 +2767,16 @@ void GalacticMode::State::update_command_bar_labels(const presentation::ui::Shel
         else if (name == "Text_Pop_Cap") value = player_hud.population;
         else if (name == "Text_Day_Counter") value = player_hud.cycle;
         else if (name == "Text_Tech_Level") value = player_hud.technology;
+        // #6680 GIB-06: the selected planet's income readout carries its breakdown; the authored tooltip otherwise.
+        if (name == "Text_Planetary_Income") {
+            const auto& tip = selected != hud_facts.end()
+                ? planet_income_tooltip(selected->first, selected->second.observed_owner
+                    && *selected->second.observed_owner == galaxy->local.player)
+                : planet_income_authored_tooltip;
+            const auto wanted = String::utf8(tip.c_str());
+            if (label->get_tooltip_text() != wanted) label->set_tooltip_text(wanted);
+            label->set_mouse_filter(tip.empty() ? Control::MOUSE_FILTER_IGNORE : Control::MOUSE_FILTER_PASS);
+        }
         // gc_economy_hover_routing: native mouse-stop is the current input
         // adapter for WGUI-51; retail economic label hit shape is unqualified.
         if (name == "Text_Day_Credits") {

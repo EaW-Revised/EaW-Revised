@@ -117,6 +117,7 @@ core::Result<std::unique_ptr<NativeActions::PhaseSavepoint>> NativeActions::begi
     return core::Result<std::unique_ptr<PhaseSavepoint>>::success(std::move(phase));
 }
 void NativeActions::retain_record(std::uint32_t kind, std::uint64_t id) {
+    galactic_ai_lane_trip(); // audit S9: uses phase_ and root_ outside bound()
     if (!phase_) return;
     if (kind == 1 && !phase_->purchases.contains(id)) {
         const auto at = root_.purchases_.find(id);
@@ -187,9 +188,13 @@ NativeActions::~NativeActions() {
 core::Result<void> NativeActions::probe_births(const gc::GalacticSnapshot& base, const gc::GalacticSession::NativeActionShadow& shadow,
     std::span<const gc::GalacticSession::NativeActorChange> births, const sim::PartitionExecutor& workers) const {
     if (births.empty() || !freestore_births_ || !qualified_freestore_available()) return core::Result<void>::success();
-    auto staged = bound().freestore_->clone();
+    // #8599: never clone the live store while the lane body may be writing it (a torn std::map copy): the frozen view, when one is up.
+    auto staged = probe_view_ ? probe_view_->clone() : bound().freestore_->clone();
     auto quiet = staged.suspend_intents();
     return freestore_births_(staged, base, shadow, births, workers);
+}
+void NativeActions::begin_probe_view() {
+    probe_view_ = std::make_shared<const QualifiedFreestore>(bound().freestore_->clone());
 }
 void NativeActions::bind_handlers() {
     if (actor_changes_) world_.write().set_native_actor_changes_handler([lifetime = lifetime_](const auto& snapshot, auto changes) {
@@ -753,7 +758,7 @@ core::Result<void> NativeActions::advance_movement(Movement& movement, bool task
     });
     const auto no_hop = [&]() -> core::Result<void> {
         return at != snapshot->fleets().end() && at->orbit && !at->motion.transit
-            ? (lane_session_ ? lane_session_->recheck_native_orbit(movement.player, movement.actor)
+            ? (lane_session_.get() ? lane_session_.get()->recheck_native_orbit(movement.player, movement.actor)
                              : no_hop_(movement.player, movement.actor)) : core::Result<void>::success();
     };
     // WGA-229: global conflict gate precedes actor/source/path terminal tests.

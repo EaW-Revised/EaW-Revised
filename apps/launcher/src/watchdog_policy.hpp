@@ -111,4 +111,77 @@ inline void note_probe(ProbeTiming& timing, bool answered, std::uint64_t latency
     return timing.last_answer_at_ms != 0 && now_ms > timing.last_answer_at_ms ? now_ms - timing.last_answer_at_ms : 0;
 }
 
+// --- waits: events first, timers only as a floor ---------------------------------------------------
+// The wrapper sleeps on handles (child process, folder change, stop, session close) instead of waking on a fixed
+// short timer. These constants are the longest it may sleep without an event.
+
+// The hung-window sample and the watchdog.json refresh.
+inline constexpr std::uint64_t kSampleIntervalMs = 1000;
+// While the window answers, one sample every two seconds is enough (the prompt needs a hang that lasts
+// kHungPromptAfterMs, and a gap above kHungSampleGapMs resets the tracker); a suspect window is sampled every second.
+inline constexpr std::uint64_t kIdleSampleIntervalMs = 2000;
+static_assert(kIdleSampleIntervalMs < kHungSampleGapMs, "the idle cadence must stay inside the hang tracker's gap limit");
+[[nodiscard]] constexpr std::uint64_t sample_interval_ms(bool suspect) {
+    return suspect ? kSampleIntervalMs : kIdleSampleIntervalMs;
+}
+// With no folder notification (it could not be created) the watchdog falls back to polling the request file this often.
+inline constexpr std::uint64_t kRequestPollFallbackMs = 100;
+// A manager-poll wake with no event: a safety net only (a launch request normally arrives as a folder change).
+inline constexpr std::uint64_t kManagerSafetyPollMs = 5000;
+// A child with no poll (a running game) is waited for on its handle; the session-close event wakes the wait.
+inline constexpr std::uint64_t kChildSafetyWaitMs = 10000;
+
+// Pure: how long until something is due at `last_ms + interval_ms` (0 when it is due now, never negative).
+[[nodiscard]] constexpr std::uint64_t ms_until_due(std::uint64_t now_ms, std::uint64_t last_ms, std::uint64_t interval_ms) {
+    if (now_ms < last_ms) return interval_ms; // The clock went backwards: wait one interval, never spin or stall.
+    const std::uint64_t elapsed = now_ms - last_ms;
+    return elapsed >= interval_ms ? 0 : interval_ms - elapsed;
+}
+
+// Pure: the watchdog thread's sleep. It wakes for the next sample, and for a request-file poll only when it has no
+// folder notification to wake it. `have_notification`: the folder watch exists.
+[[nodiscard]] constexpr std::uint64_t watchdog_wait_ms(std::uint64_t now_ms, std::uint64_t last_sample_ms, bool have_notification,
+                                                       std::uint64_t interval_ms = kSampleIntervalMs) {
+    const std::uint64_t until_sample = ms_until_due(now_ms, last_sample_ms, interval_ms);
+    return have_notification || until_sample < kRequestPollFallbackMs ? until_sample : kRequestPollFallbackMs;
+}
+
+// watchdog.json is rewritten only when what a reader acts on changed (the hung / prompt / auto_end flags, who ended
+// the launcher, the hung process), while the window is hung (its timings move every sample), and as a slow heartbeat
+// so the probe timings stay fresh for a report. Each rewrite is a file create + rename (and, with a folder watch, a
+// wake-up), which dominated an idle wrapper's CPU (#8659).
+inline constexpr std::uint64_t kStatusHeartbeatMs = 10000;
+
+struct StatusSignature {
+    bool hung = false;
+    bool prompt = false;
+    bool auto_end = false;
+    char ended = 0;   // First letter of how the launcher was last ended ("force" / "auto"), 0 for none.
+    std::uint32_t pid = 0;
+    friend constexpr bool operator==(const StatusSignature&, const StatusSignature&) = default;
+};
+
+// Pure: should this sample rewrite watchdog.json? `last_write_ms` 0 = never written.
+[[nodiscard]] constexpr bool should_write_status(const StatusSignature& now_state, const StatusSignature& written,
+                                                 std::uint64_t now_ms, std::uint64_t last_write_ms) {
+    if (last_write_ms == 0) return true;
+    if (now_state.hung || written.hung) return true; // Timings move each sample while it is hung.
+    if (!(now_state == written)) return true;
+    return now_ms >= last_write_ms && now_ms - last_write_ms >= kStatusHeartbeatMs;
+}
+
+// A folder notification is re-armed after every wake-up. If that fails (the folder is gone or the handle is bad) the
+// handle stays signalled and a loop waiting on it would spin, so the watch is dropped and the old timer poll takes over.
+enum class WatchOutcome { keep_watching, fall_back_to_poll };
+[[nodiscard]] constexpr WatchOutcome watch_after_rearm(bool rearm_succeeded) {
+    return rearm_succeeded ? WatchOutcome::keep_watching : WatchOutcome::fall_back_to_poll;
+}
+
+// Pure: how long the launch loop sleeps on the child's handle. A manager (has a poll) wakes on a folder change and
+// otherwise only on the safety interval; a game has no poll and sleeps until its handle or the session-close event.
+[[nodiscard]] constexpr std::uint64_t child_wait_ms(bool has_poll, bool have_request_notification) {
+    if (!has_poll) return kChildSafetyWaitMs;
+    return have_request_notification ? kManagerSafetyPollMs : 100;
+}
+
 } // namespace eawr::launcher

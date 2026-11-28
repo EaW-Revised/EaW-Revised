@@ -67,6 +67,9 @@ struct GalacticSelectionInput {
     // Authored force attachment gates, in the original taskforce order.
     std::vector<std::pair<bool, bool>> attachment_allowed; // hero, special weapon
     std::map<sim::galactic::TypeId, sim::galactic::TypeId> proposal_substitutions; // WGA-481, before dedup/team binding
+    // WGA-510: the ships that carry an authored team type at the player's tech level, in load order (galactic mode only);
+    // each is proposed for the same team as the type that pulled it in.
+    std::map<sim::galactic::TypeId, std::vector<sim::galactic::TypeId>> proposal_carriers;
 };
 using GalacticSelectionProvider = std::function<core::Result<std::shared_ptr<const GalacticSelectionInput>>(
     sim::galactic::PlayerId, sim::galactic::PlanetId, const GoalType&, const PlanDef&)>;

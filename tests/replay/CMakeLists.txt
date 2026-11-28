@@ -290,6 +290,12 @@ add_test(
 )
 
 set(EAWR_REPLAY_EVIDENCE_DIR "${CMAKE_BINARY_DIR}/replay-evidence")
+# The skirmish fixture carries a match identity, so its evidence run needs a game root (EAWR-MATCH-0002).
+# CI hands the runner's verified mirror in through EAWR_CI_GAME_ROOT; without it the target fails visibly.
+set(EAWR_REPLAY_EVIDENCE_GAME_ROOT_ARGS "")
+if(NOT "$ENV{EAWR_CI_GAME_ROOT}" STREQUAL "")
+    set(EAWR_REPLAY_EVIDENCE_GAME_ROOT_ARGS --game-root "$ENV{EAWR_CI_GAME_ROOT}")
+endif()
 add_custom_target(
     replay_evidence
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${EAWR_REPLAY_EVIDENCE_DIR}"
@@ -327,6 +333,7 @@ foreach(workers IN ITEMS 1 2 4)
             --snapshot-out "${EAWR_REPLAY_EVIDENCE_DIR}/skirmish-workers-${workers}.snapshots.csv"
             --census-out "${EAWR_REPLAY_EVIDENCE_DIR}/skirmish-workers-${workers}.census.json"
             --workers ${workers}
+            ${EAWR_REPLAY_EVIDENCE_GAME_ROOT_ARGS}
         VERBATIM)
 endforeach()
 add_executable(tactical_health_warning_tests health_warning_tests.cpp)

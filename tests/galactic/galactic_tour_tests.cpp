@@ -59,15 +59,18 @@ int case_galactic_tour_tests() {
         {
             GalaxyModals pending;
             pending.battle_prompt = pending.battle_choice = true;
+            assert(!pending.blocks_build_tray()); // #8665: Tab opens the tray under a pending choice
             assert(pending.any() && !pending.blocks_camera() && !tour_may_play({true, false, pending.any()}));
             GalaxyModals result;
             result.battle_prompt = true;
             assert(result.any() && result.blocks_camera());
+            assert(result.blocks_build_tray());
             for (const auto member : members) {
                 GalaxyModals modals;
                 modals.*member = true;
                 modals.battle_choice = true; // the choice flag never frees a different modal
                 assert(modals.blocks_camera() == (member != &GalaxyModals::battle_prompt));
+                assert(modals.blocks_build_tray() == modals.blocks_camera());
             }
         }
     }

@@ -9,6 +9,7 @@
 #include <godot_cpp/variant/transform2d.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -108,11 +109,146 @@ Ref<Image> texture_image(const assets::Texture& texture, std::string& failure) {
     return image;
 }
 
-UiTextures::UiTextures(assets::MegaTextureAtlas& atlas, const vfs::Vfs& filesystem) : filesystem_(filesystem) {
-    page_ = texture_image(atlas.page, page_failure_);
-    // The engine image now owns the page pixels; the decoded copy is never read again.
+namespace {
+
+std::atomic<std::size_t> live_ui_textures{0};
+
+[[nodiscard]] detail::SharedPageCache<UiTextures::SharedPage>& page_cache() {
+    static detail::SharedPageCache<UiTextures::SharedPage> cache;
+    return cache;
+}
+
+// --eawr-memory-attribution (the same switch as the other memory diagnostics): one line per UiTextures.
+[[nodiscard]] bool memory_attribution_enabled() {
+    static const bool enabled = [] {
+        OS* os = OS::get_singleton();
+        return os != nullptr && os->get_cmdline_user_args().has("--eawr-memory-attribution");
+    }();
+    return enabled;
+}
+
+} // namespace
+
+UiTextures::InstanceToken::InstanceToken() noexcept { live_ui_textures.fetch_add(1, std::memory_order_relaxed); }
+UiTextures::InstanceToken::InstanceToken(const InstanceToken&) noexcept { live_ui_textures.fetch_add(1, std::memory_order_relaxed); }
+UiTextures::InstanceToken::~InstanceToken() { live_ui_textures.fetch_sub(1, std::memory_order_relaxed); }
+
+std::size_t UiTextures::live_instances() noexcept { return live_ui_textures.load(std::memory_order_relaxed); }
+std::size_t UiTextures::live_pages() { return page_cache().live_pages(); }
+
+UiTextures::UiTextures(std::shared_ptr<const SharedPage> page, const vfs::Vfs& filesystem, const std::string_view page_path)
+    : filesystem_(filesystem), page_(std::move(page)), page_failure_(page_->failure) {
+    if (!page_failure_.empty()) page_failure_ = std::string(page_path) + ": " + page_failure_;
+}
+
+namespace {
+
+[[nodiscard]] std::shared_ptr<const UiTextures::SharedPage> private_page(assets::MegaTextureAtlas& atlas) {
+    auto page = std::make_shared<UiTextures::SharedPage>();
+    page->image = texture_image(atlas.page, page->failure);
+    // The engine image owns the page pixels; the decoded copy is never read again.
     atlas.page.mips = std::vector<assets::MipLevel>();
-    if (!page_failure_.empty()) page_failure_ = atlas.page.source.logical_path + ": " + page_failure_;
+    return page;
+}
+
+} // namespace
+
+UiTextures::UiTextures(assets::MegaTextureAtlas& atlas, const vfs::Vfs& filesystem)
+    : UiTextures(private_page(atlas), filesystem, atlas.page.source.logical_path) {}
+
+namespace {
+
+// One engine image per atlas file (#8579): the first screen decodes it, later screens of the same file (same
+// source, layer and stored bytes, so another mod's page never matches) share it without decoding it again.
+[[nodiscard]] std::shared_ptr<const UiTextures::SharedPage> shared_page(const assets::EncodedMegaTextureAtlas& stored,
+                                                                        bool& built) {
+    const detail::AtlasPageKey key = detail::atlas_page_key(stored.page_source, stored.page_bytes);
+    return page_cache().acquire(key, [&] {
+        built = true;
+        UiTextures::SharedPage decoded;
+        auto texture = assets::decode_page(stored);
+        if (!texture) {
+            decoded.decode_error = texture.error();
+            return decoded;
+        }
+        decoded.image = texture_image(texture.value(), decoded.failure);
+        // The engine image owns the page pixels; the decoded copy is never read again.
+        texture.value().mips = std::vector<assets::MipLevel>();
+        decoded.header = std::move(texture.value());
+        return decoded;
+    });
+}
+
+} // namespace
+
+core::Result<UiTextures::Loaded> UiTextures::load_atlas(const vfs::Vfs& filesystem, const std::string_view mtd_path) {
+    auto stored = assets::read_mega_texture_atlas(filesystem, mtd_path);
+    if (!stored) return core::Result<Loaded>::failure(stored.error());
+    bool built = false;
+    std::shared_ptr<const SharedPage> page = shared_page(stored.value(), built);
+    if (page->decode_error) return core::Result<Loaded>::failure(*page->decode_error);
+    const std::string page_path = stored.value().page_source.logical_path;
+    // The stored bytes are no longer needed: the page is decoded or shared.
+    stored.value().page_bytes = std::vector<std::byte>();
+    auto bound = assets::bind_mega_texture(std::move(stored.value().directory), page->header);
+    if (!bound) return core::Result<Loaded>::failure(bound.error());
+    std::unique_ptr<UiTextures> textures(new UiTextures(page, filesystem, page_path));
+    textures->mtd_path_ = std::string(mtd_path);
+    if (memory_attribution_enabled()) {
+        const Ref<Image> image = page->image;
+        const int64_t wide = image.is_valid() ? image->get_width() : 0;
+        const int64_t tall = image.is_valid() ? image->get_height() : 0;
+        UtilityFunctions::print("EAWR ui_page path=", text(page_path),
+            " size=", wide, "x", tall, " bytes=", wide * tall * 4, // RGBA8
+            " shared=", built ? "new" : "reused",
+            " holders=", static_cast<int64_t>(page.use_count()),
+            " live_instances=", static_cast<int64_t>(live_instances()),
+            " live_pages=", static_cast<int64_t>(live_pages()));
+    }
+    return core::Result<Loaded>::success(Loaded{std::move(bound.value()), std::move(textures)});
+}
+
+std::uint64_t UiTextures::release_images() {
+    // Every image here is RGBA8 (texture_image converts), so its size is width * height * 4.
+    const auto size_of = [](const Ref<Image>& image) {
+        return static_cast<std::uint64_t>(image->get_width()) * static_cast<std::uint64_t>(image->get_height()) * 4U;
+    };
+    std::uint64_t bytes = 0;
+    // A private page (no atlas file to read it back from) stays.
+    if (page_ && !mtd_path_.empty()) {
+        if (page_.use_count() == 1 && page_->image.is_valid()) bytes += size_of(page_->image);
+        page_.reset();
+    }
+    for (auto entry = standalone_.begin(); entry != standalone_.end();) {
+        // A picture that failed stays recorded as failed, so it is not asked for again.
+        if (entry->second.is_null()) { ++entry; continue; }
+        bytes += size_of(entry->second);
+        entry = standalone_.erase(entry);
+    }
+    return bytes;
+}
+
+bool UiTextures::reload_page() {
+    // #8590: the page was released for a running campaign; read it again (from the shared cache when another screen
+    // holds it, else from the data).
+    const auto began = std::chrono::steady_clock::now();
+    auto stored = assets::read_mega_texture_atlas(filesystem_, mtd_path_);
+    if (!stored) {
+        problems_.push_back(mtd_path_ + ": " + core::format_diagnostic(stored.error()));
+        page_failure_ = problems_.back(); // not asked for again
+        return false;
+    }
+    bool built = false;
+    page_ = shared_page(stored.value(), built);
+    if (!page_->usable()) {
+        page_failure_ = mtd_path_ + ": " + (page_->decode_error ? core::format_diagnostic(*page_->decode_error) : page_->failure);
+        problems_.push_back(page_failure_);
+        return false;
+    }
+    UtilityFunctions::print("EAWR ui textures page reloaded in ",
+        static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()),
+        " ms (", built ? "decoded" : "shared", ")");
+    return true;
 }
 
 Ref<Texture2D> UiTextures::empty() {
@@ -131,15 +267,17 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
     Rect2i region;
     std::string key;
     if (slot.origin == model::TextureOrigin::atlas) {
-        if (page_.is_null()) return missing_fallback_;
+        if (!page_ && !mtd_path_.empty() && page_failure_.empty()) reload_page();
+        const Ref<Image> atlas_page = page();
+        if (atlas_page.is_null()) return missing_fallback_;
         const assets::AtlasRectangle& rect = slot.rectangle;
         region = Rect2i(static_cast<int32_t>(rect.x), static_cast<int32_t>(rect.y), static_cast<int32_t>(rect.width),
                         static_cast<int32_t>(rect.height));
-        if (rect.width == 0 || rect.height == 0 || region.get_end().x > page_->get_width()
-            || region.get_end().y > page_->get_height()) {
+        if (rect.width == 0 || rect.height == 0 || region.get_end().x > atlas_page->get_width()
+            || region.get_end().y > atlas_page->get_height()) {
             return missing_fallback_;
         }
-        source = page_;
+        source = atlas_page;
         key = "atlas:" + lower(slot.texture);
     } else if (slot.origin == model::TextureOrigin::standalone) {
         auto found = standalone_.find(slot.logical_path);

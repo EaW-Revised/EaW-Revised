@@ -14,6 +14,11 @@ namespace eawr::core::perf_diag {
 // overwritten and counted in dropped(). Each slot is a seqlock over relaxed atomic words, so a consumer that reads a
 // slot while the producer overwrites it detects that and skips the record instead of returning a torn value.
 // Write-only diagnostics: nothing in the simulation reads these records.
+// C4324: head_/tail_ are padded to a cache line on purpose (avoids false sharing).
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 template <class T>
 class SpscRing final {
     static_assert(std::is_trivially_copyable_v<T>, "ring records are copied word by word");
@@ -95,5 +100,8 @@ private:
     alignas(64) std::uint64_t tail_{0};
     std::atomic<std::uint64_t> dropped_{0};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace eawr::core::perf_diag

@@ -1990,6 +1990,28 @@ void installed_guard_load_notes(bool production_guard = false) {
         "<Respawn_Tied_To_Structure>Missing_Guard_Structure</Respawn_Tied_To_Structure></HeroUnit>");
     std::filesystem::create_directories(directory / "xml");
     { std::ofstream out(directory / "xml/namedherounits.xml"); out << text; }
+    // legacy #8529: authored sabotage costs of -1 and 0 load (no refusal) and leave no target; a positive cost is kept (WGCH-97).
+    std::vector<std::string> sabotage_probe_types;
+    {
+        const auto structures = base.open("data/xml/specialstructures.xml").value();
+        std::string sabotage_text(reinterpret_cast<const char*>(structures.data()), structures.size());
+        const std::regex sabotage_cost("<Sabotage_Cost_Credits>[^<]*</Sabotage_Cost_Credits>", std::regex::icase);
+        std::vector<std::pair<std::size_t, std::size_t>> sabotage_costs;
+        for (auto it = std::sregex_iterator(sabotage_text.begin(), sabotage_text.end(), sabotage_cost); it != std::sregex_iterator(); ++it)
+            sabotage_costs.emplace_back(static_cast<std::size_t>(it->position()), static_cast<std::size_t>(it->length()));
+        if (sabotage_costs.size() < 3) throw std::runtime_error("sabotage fixture needs three authored costs");
+        const char* replacements[] = {"-1", "0", "7"};
+        for (int i = 2; i >= 0; --i) {
+            const auto at = sabotage_costs[static_cast<std::size_t>(i)];
+            const auto name_at = sabotage_text.rfind("Name=\"", at.first);
+            const auto name_end = sabotage_text.find('"', name_at + 6);
+            if (name_at == std::string::npos || name_end == std::string::npos) throw std::runtime_error("sabotage fixture owner name missing");
+            sabotage_probe_types.insert(sabotage_probe_types.begin(), sabotage_text.substr(name_at + 6, name_end - name_at - 6));
+            sabotage_text.replace(at.first, at.second, std::string("<Sabotage_Cost_Credits>") + replacements[i] + "</Sabotage_Cost_Credits>");
+        }
+        std::filesystem::create_directories(directory / "xml");
+        std::ofstream out(directory / "xml/specialstructures.xml"); out << sabotage_text;
+    }
     std::string guarded_initial_base;
     if (production_guard) {
         const auto originals = eawr::data::load_catalog(base, eawr::data::Profile::foc).value();
@@ -2165,6 +2187,17 @@ void installed_guard_load_notes(bool production_guard = false) {
                 && target == abilities.neutralization_targets.end(), "nonnumeric cost is reported as retail zero and has no target");
         }
     }
+    for (std::size_t i = 0; i < sabotage_probe_types.size(); ++i) {
+        const auto binding = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(),
+            [&](const auto& b) { return b.original_type == sabotage_probe_types[i]; });
+        if (binding == plan.type_bindings().end()) continue; // not bound into this campaign: nothing to check
+        const auto entry = std::find_if(abilities.sabotage_costs.begin(), abilities.sabotage_costs.end(),
+            [&](const auto& c) { return c.type == binding->id; });
+        if (i < 2) expect(entry == abilities.sabotage_costs.end(), "a sabotage cost below one loads and leaves no sabotage target");
+        else expect(entry != abilities.sabotage_costs.end() && entry->cost == Fixed::from_integer(7).value(), "a positive sabotage cost is kept");
+    }
+    expect(std::none_of(abilities.sabotage_costs.begin(), abilities.sabotage_costs.end(), [](const auto& c) { return c.cost.raw() <= 0; }),
+        "no stored sabotage cost is below one");
     expect(abilities.ruined_income.empty(), "invalid ruined income retains ordinary income");
     bool theft_seen{};
     for (const auto& profile : abilities.profiles) {

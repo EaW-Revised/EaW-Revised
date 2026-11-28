@@ -199,6 +199,12 @@ struct EngineContractAccess {
     static void positioning_point_order(Engine& engine, const math::Vec3& point);
     static void positioning_script_point_order(Engine& engine, const math::Vec3& point);
     static bool positioning_on(const Engine& engine, sim::EntityId unit);
+    // WTA-24: a script's lock of a unit's movement through the ordered commit (a plan or an object script), and the
+    // service that ends the locks of finished movement.
+    static void lock_orders(Engine& engine, std::int64_t frame, sim::EntityId unit);
+    static void order_lock_service(Engine& engine, std::int64_t frame);
+    // The plan script's Release_Unit of one member, as after_service takes it.
+    static void release_unit(Engine& engine, std::int64_t frame, std::uint64_t taskforce, sim::EntityId unit);
     static void threat(Engine& engine, sim::EntityId victim, sim::EntityId attacker, std::int64_t amount);
 };
 }
@@ -336,6 +342,8 @@ void special_weapon_bindings();
 void manual_special_weapon_binding();
 void tactical_superweapon_bindings();
 void hint_radar_bindings();
+void lookup_helper_bindings();
+void object_presentation_calls();
 void installed_stock_fire_death_star();
 void special_weapon_attachment();
 void running_target_contrast();
@@ -401,8 +409,11 @@ void guard_block_lifecycle();
 void refused_attack_block();
 void find_target_reach_contract();
 void reachable_target_contract();
+void retail_soft_error_contract();
 void installed_galactic_freestore();
 void attack_positioning();
+void order_locks();
+void order_locks_suspended();
 void target_choice();
 void threat_decay_constant();
 void proximity_contracts();

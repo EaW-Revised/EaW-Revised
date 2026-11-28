@@ -18,6 +18,7 @@
 
 #include <limits>
 #include <exception>
+#include <functional>
 
 namespace {
 using namespace galactic_test;
@@ -392,6 +393,89 @@ void preview(bool trade = false) {
     auto missing = take(galactic::GalacticSession::create(config));
     expect(!missing.snapshot()->economy_forecast(), "no observer means no local forecast");
 }
+// #8524 follow-up: the tick scope (lean publications, one full snapshot at the end) is invisible to a reader of the finished tick.
+galactic::GalacticSetup observed_setup(const bool fiscal) {
+    auto config = setup();
+    config.observer.emplace();
+    auto& observer = *config.observer;
+    observer.human_observers = {1}; observer.solo_reference_human = 1;
+    for (const auto& player : config.players) observer.players.push_back({player.player_id});
+    for (const auto& planet : config.planets) {
+        galactic::ObserverPlanet row;
+        row.planet = planet.id;
+        row.allegiance = row.target_owner = row.current_owner = row.current_controller = planet.owner;
+        observer.planets.push_back(row);
+    }
+    for (const auto& fleet : config.fleets) for (const auto& member : fleet.members)
+        observer.types.push_back({member.type});
+    std::sort(observer.types.begin(), observer.types.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
+    observer.types.erase(std::unique(observer.types.begin(), observer.types.end()), observer.types.end());
+    for (const auto& player : config.players) for (const auto& planet : config.planets)
+        observer.records.push_back({player.player_id, planet.id, true});
+    for (auto& account : config.player_economy->players) account.credit_cap = f(20000);
+    if (!fiscal) config.fiscal.reset();
+    return config;
+}
+// The AI reads a planet's income from the economy input and falls back to the forecast only when that has no income rows.
+// That fallback never sees a lean snapshot's missing forecast because a snapshot without income rows has no forecast either.
+void forecast_implies_income_rows() {
+    eawr::sim::InlineExecutor serial;
+    for (const bool fiscal : {true, false}) {
+        auto world = take(galactic::GalacticSession::create(observed_setup(fiscal)));
+        for (unsigned tick = 0; tick < 4; ++tick) {
+            for (const bool lean : {false, true}) {
+                if (lean) world.begin_tick_scope();
+                const auto result = take(world.step(serial));
+                const auto* input = result.snapshot->economy_input_generation().get();
+                const bool income = input && input->income;
+                if (fiscal) expect(income, "a fiscal setup publishes income rows in every snapshot, lean or full");
+                expect(result.snapshot->economy_forecast() == nullptr || income,
+                    "a snapshot with a forecast carries the income rows the AI reads first");
+                expect(!fiscal || lean == (result.snapshot->economy_forecast() == nullptr),
+                    "inside the scope the forecast is omitted, outside it is presented");
+                if (lean) world.end_tick_scope(&serial);
+            }
+        }
+    }
+}
+// An executor that refuses its first partition run once armed, to fail a GameSession step after the tick scope opened.
+class FailOnceExecutor final : public eawr::sim::PartitionExecutor {
+public:
+    bool armed{};
+    mutable bool fired{};
+    [[nodiscard]] std::size_t worker_count() const noexcept override { return inline_.worker_count(); }
+    [[nodiscard]] eawr::core::Result<void> execute(const std::size_t count, const std::function<void(std::size_t)>& partition) const override {
+        if (armed && !fired) {
+            fired = true;
+            eawr::core::Diagnostic error; error.code = "INJECTED-STEP-FAILURE";
+            return eawr::core::Result<void>::failure(std::move(error));
+        }
+        return inline_.execute(count, partition);
+    }
+private:
+    eawr::sim::InlineExecutor inline_;
+};
+void game_tick_publishes_full_snapshot() {
+    const auto config = observed_setup(true);
+    FailOnceExecutor executor;
+    auto reference = take(galactic::GalacticSession::create(config));
+    auto game = take(campaign::GameSession::create(config));
+    for (unsigned tick = 0; tick < 4; ++tick) {
+        const auto expected = take(reference.step(executor)).snapshot;
+        const auto actual = take(game.step(executor));
+        expect(actual.galaxy && actual.galaxy == game.galaxy().snapshot(), "the tick carries the session's published snapshot");
+        expect(actual.galaxy->economy_forecast() != nullptr && *actual.galaxy->economy_forecast() == *expected->economy_forecast(),
+            "the tick's snapshot presents the forecast of an unscoped step");
+        expect(std::equal(actual.galaxy->production_offers().begin(), actual.galaxy->production_offers().end(),
+            expected->production_offers().begin(), expected->production_offers().end()),
+            "and its offer rows");
+    }
+    // A step that fails after the scope opened closes it: the session's snapshot is the full one, not the lean one.
+    executor.armed = true;
+    const auto failed = game.step(executor);
+    expect(executor.fired && !failed, "the injected failure fails the step");
+    expect(game.galaxy().snapshot()->economy_forecast() != nullptr, "a failed step leaves a snapshot with its forecast");
+}
 void runtime_saturation() {
     std::vector<std::string> reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -638,7 +722,7 @@ void replay_and_checkpoint() {
 }
 }
 int case_galactic_fiscal_tests() {
-    try { runtime_saturation(); retail_c01(); contribution_math(); unclamped_alignment(); trade_and_alignment(); malformed_static_tail(); preview(); preview(true); accounts(); signed_planet_income(); boundaries(); ownership_at_deadline(); combined_extensions(); replay_and_checkpoint(); }
+    try { runtime_saturation(); forecast_implies_income_rows(); game_tick_publishes_full_snapshot(); retail_c01(); contribution_math(); unclamped_alignment(); trade_and_alignment(); malformed_static_tail(); preview(); preview(true); accounts(); signed_planet_income(); boundaries(); ownership_at_deadline(); combined_extensions(); replay_and_checkpoint(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;
 }
