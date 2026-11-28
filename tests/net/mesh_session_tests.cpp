@@ -201,6 +201,31 @@ void departure_encoding_remains_required_after_setup() {
     expect(!pumped && pumped.error().code == net::mesh_errors::options, "a gate cannot defer missing departure encoding after tick zero");
 }
 
+// #8892: a LOADED room's setup session starts at the checkpoint's tick. Its first tick is pumped behind the monitor gate before
+// departure encoding is installed, exactly as a new room's tick zero is; one tick later, or with the gate open, it still fails closed.
+void loaded_room_setup_pumps_before_departure_encoding() {
+    PairNetwork network(3);
+    PairTransport transport(network, 0);
+    CounterAdapter adapter;
+    adapter.tick = 137;
+    SetupGate gate;
+    net::SessionOptions options; options.mesh.emplace(); options.initial_tick = 137;
+    const std::vector<net::PeerSeat> seats{{sim::SeatId{1}, true}, {sim::SeatId{2}, true}, {sim::SeatId{3}, true}};
+    auto session = require(net::LockstepSession::create(adapter, transport, seats, options, &gate));
+    require(session.pump(0));
+    expect(adapter.tick == 137, "a gated loaded room pumps its first tick before departure encoding is installed (#8892)");
+    gate.open = true;
+    const auto opened = session.pump(1);
+    expect(!opened && opened.error().code == net::mesh_errors::options, "opening the gate without a departure encoder still fails closed at the loaded tick");
+    CounterAdapter advanced;
+    advanced.tick = 137;
+    gate.open = false;
+    auto past_first = require(net::LockstepSession::create(advanced, transport, seats, options, &gate));
+    advanced.tick = 138;
+    const auto pumped = past_first.pump(0);
+    expect(!pumped && pumped.error().code == net::mesh_errors::options, "a gate cannot defer missing departure encoding after the first tick of a loaded room");
+}
+
 struct Options {
     std::uint64_t input_delay{4}, final_tick{80};
     std::chrono::milliseconds grace{2000};
@@ -721,6 +746,7 @@ int main() {
         }
         test_workers = 1; worker_evidence.clear();
         departure_encoding_remains_required_after_setup();
+        loaded_room_setup_pumps_before_departure_encoding();
         unsupported_monitor_fails_before_play();
         partitioned_pair_loss();
         no_decider_ends_the_match();

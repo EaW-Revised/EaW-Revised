@@ -57,6 +57,8 @@ struct GalacticSetupPayload {
 // room choices. For a campaign the message may continue with ": <part>" naming the first differing part of the payload,
 // found by galactic_setup_difference (text only: the refusal frame is unchanged).
 inline constexpr std::string_view setup_offer_differs_message = "host offer differs from frozen room choices";
+// #8892: a setup-time failure of the lockstep core itself (not a difference between the players' games) carries its code after this prefix.
+inline constexpr std::string_view setup_network_error_prefix = "network setup error ";
 inline constexpr std::string_view setup_difference_ai_configuration = "ai-configuration";
 inline constexpr std::string_view setup_difference_start_state = "start-state";
 // The part two canonical campaign payloads disagree on, or empty when they decode equal in the named parts, cannot be

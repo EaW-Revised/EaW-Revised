@@ -552,7 +552,7 @@ core::Result<void> SetupSession::pump(std::uint64_t now) {
         if (auto mismatch = value.providers.tick_zero_mismatch())
             return value.refuse({SetupReason::tick_zero, mismatch->channel, "tick-zero state differs",
                 mismatch->local_hash, mismatch->remote_hash});
-        if (!pumped) return value.fail(SetupReason::local_build, pumped.error().message);
+        if (!pumped) return value.fail(SetupReason::local_build, std::string(setup_network_error_prefix) + pumped.error().code + ": " + pumped.error().message);
         const bool all = value.transport->self() != 0
             || std::all_of(value.accepted.begin(), value.accepted.end(), [](bool accepted) { return accepted; });
         if (all) value.phase = SetupPhase::barrier;

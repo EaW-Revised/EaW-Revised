@@ -122,9 +122,10 @@ core::Result<void> LockstepSession::restore_mesh_controls(PeerIndex peer) {
 
 core::Result<void> LockstepSession::service_mesh(std::uint64_t now_ms, bool receive_drained) {
     if (!mesh_) return core::Result<void>::success();
-    // Setup pumps tick zero behind its monitor gate before the committed game
-    // installs departure encoding. Pair loss there still aborts setup itself.
-    if (!encode_departure_ && adapter_->completed_tick() == 0 && monitor_ && !monitor_->may_step())
+    // Setup pumps the session's first tick behind its monitor gate before the committed game installs departure encoding.
+    // Pair loss there still aborts setup itself. The first tick is this session's own initial tick: 0 for a new room, the
+    // checkpoint's tick for a loaded one (#8892: comparing with 0 failed every loaded 3+ seat room at its first setup pump).
+    if (!encode_departure_ && adapter_->completed_tick() == initial_tick_ && monitor_ && !monitor_->may_step())
         return core::Result<void>::success();
     if (!encode_departure_) return refused<void>(mesh_errors::options, "room mesh pair-loss agreement requires enabled departures");
     mesh_->set_active(mesh_active());
