@@ -1,5 +1,6 @@
 #pragma once
 #include "galactic_memory.hpp"
+#include "../diag_hub_host.hpp"
 #include "../camera_pointer_hold.hpp"
 #include "../battle_cursor.hpp"
 #include <iosfwd>
@@ -22,6 +23,7 @@
 #include "scene_content.hpp"
 #include "scene_refresh.hpp"
 #include "eawr/presentation/ui/settings.hpp"
+#include "eawr/presentation/ui/income_breakdown.hpp"
 #include "route_lines.hpp"
 #include "planet_hud.hpp"
 #include "planet_info_card.hpp"
@@ -358,6 +360,14 @@ struct GalacticMode::State final {
     std::string technology_label;
     std::string account_text;
     std::string income_tooltip;
+    // #6680 (GIB-05..07): the selected planet's income breakdown on Text_Planetary_Income, from the Revised layer file.
+    bool income_breakdown_loaded{};
+    std::optional<eawr::presentation::ui::income_breakdown::Definition> income_breakdown_definition;
+    std::string planet_income_authored_tooltip;
+    std::shared_ptr<const sim::galactic::GalacticSnapshot> income_breakdown_snapshot;
+    std::optional<galactic_view::ObjectId> income_breakdown_planet;
+    std::string income_breakdown_text;
+    [[nodiscard]] const std::string& planet_income_tooltip(galactic_view::ObjectId planet, bool own_planet);
     std::shared_ptr<const sim::galactic::GalacticSnapshot> economy_hud_snapshot;
     bool income_layer_visible{};
     std::shared_ptr<const sim::galactic::GalacticSnapshot> income_labels_snapshot;
@@ -868,6 +878,8 @@ struct GalacticMode::State final {
     godot::Vector2 fleet_drag_pointer;
     void show_fleet_drag_highlight(godot::Vector2 point, galactic_view::ObjectId planet);
     std::set<galactic_view::ObjectId> mixed_fleet_planets;
+    // Planets where two or more other owners have fleet cards: one stack icon per owner, local fleets in the centre.
+    std::set<galactic_view::ObjectId> split_fleet_planets;
     std::vector<galactic_view::ObjectId> dragged_stack;
     galactic_view::ObjectId dragged_fleet{}, last_fleet_drag_source{}, last_fleet_drag_target{}, last_fleet_drag_destination{};
     std::uint64_t fleet_drag_begins{}, fleet_drag_ends{}, fleet_drag_orders{};
@@ -1553,6 +1565,7 @@ struct GalacticMode::State final {
     bool perf_requested{};
     EawrPerfOverlay* perf{};
     std::uint64_t perf_last_tick{};
+    DiagBinding diag_binding{DiagOwner::galactic}; // #8058 P4: after `game`, so the hub lets go of its feed first
     std::chrono::steady_clock::time_point perf_degradation_at{}; // #6846: the overlay's degradation line is refreshed once a second
     void set_perf_overlay(bool shown);
     void sync_perf_overlay();

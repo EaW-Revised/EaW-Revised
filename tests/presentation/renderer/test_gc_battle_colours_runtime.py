@@ -41,7 +41,7 @@ def distance(a, b):
 @unittest.skipUnless(RUNTIME and GAME_ROOT and os.environ.get("EAWR_GODOT_EXECUTABLE"),
                      "requires installed game and GPU viewer")
 class GcBattleColoursRuntime(unittest.TestCase):
-    def run_case(self, directory, label, mode, own=False, toggle=None, seat=None, full=False):
+    def run_case(self, directory, label, mode, toggle=None, seat=None, full=False):
         case = directory / label
         case.mkdir()
         settings = case / "settings.cfg"
@@ -50,11 +50,8 @@ class GcBattleColoursRuntime(unittest.TestCase):
         driver.write_text(DRIVER % (json.dumps(early.as_posix() if toggle else ""), json.dumps(capture.as_posix())),
                           encoding="utf-8")
         environment = dict(os.environ)
-        environment.pop("EAWR_GC_ALLY_OWN_COLOURS", None)
         environment.pop("EAWR_GC_COLOURS_TOGGLE", None)
         environment["EAWR_GC_COLOURS_FOLLOW_MATE"] = "1"  # frame the team mate's ship in the stills
-        if own:
-            environment["EAWR_GC_ALLY_OWN_COLOURS"] = "1"
         if toggle:
             environment["EAWR_GC_COLOURS_TOGGLE"] = toggle
         result = subprocess.run([
@@ -85,30 +82,21 @@ class GcBattleColoursRuntime(unittest.TestCase):
 
     def test_coop_colours(self):
         directory = Path(tempfile.mkdtemp(prefix="eawr-gc-colours-"))
-        b, b_other, _ = self.run_case(directory, "b", 0)
-        shades, shades_other, _ = self.run_case(directory, "c_shades", 1)
-        own, own_other, _ = self.run_case(directory, "c_own", 1, own=True)
-        on, on_other, on_before = self.run_case(directory, "toggle_on", 0, toggle="60:1")
-        off, off_other, off_before = self.run_case(directory, "toggle_off", 1, toggle="60:0")
-        self.assertGreaterEqual(len(b), 2, b)
-        # B: both of the side's ships keep the colour-off faction look. C (#8359, 11-25): my own ship takes the faction's
-        # coloured team colour (Factions.xml Color), the team mate's is a tint; none keeps the colour-off look.
-        self.assertEqual(len(set(b.values())), 1, b)
-        faction = next(iter(b.values()))
-        for label, rows in (("shades", shades), ("own colours", own)):
-            self.assertEqual(set(rows), set(b), label)
-            self.assertNotIn(faction, rows.values(), (label, rows))
-            self.assertGreaterEqual(len(set(rows.values())), 2, (label, rows))
-            self.assertTrue(any(distance(rgb, faction) >= 90 for rgb in rows.values()), (label, rows))
-        self.assertNotEqual(shades, own)
-        # Enemies always keep their faction look, with the option off or on.
-        for rows in (shades_other, own_other, on_other, off_other):
-            self.assertEqual(rows, b_other)
-        # The option applies to units already on the field, in both directions.
-        self.assertEqual(on_before, b)
-        self.assertEqual(on, shades)
-        self.assertEqual(off_before, shades)
-        self.assertEqual(off, b)
+        off, off_other, _ = self.run_case(directory, "setting_off", 0)
+        on, on_other, _ = self.run_case(directory, "setting_on", 1)
+        flip_on, flip_on_other, flip_on_before = self.run_case(directory, "toggle_on", 0, toggle="60:1")
+        flip_off, flip_off_other, flip_off_before = self.run_case(directory, "toggle_off", 1, toggle="60:0")
+        self.assertGreaterEqual(len(off), 2, off)
+        # #8822 (owner rule 11-28): the viewer's own co-op side is tinted at DEFAULT settings, whatever the participant-colours
+        # setting says: the side's #1 takes the faction's coloured main colour, the mate the next colour in its order.
+        self.assertGreaterEqual(len(set(off.values())), 2, off)
+        for label, rows in (("setting on", on), ("toggle on", flip_on), ("toggle off", flip_off)):
+            self.assertEqual(rows, off, label)
+        self.assertEqual(flip_on_before, off)
+        self.assertEqual(flip_off_before, off)
+        # The opponent keeps its faction look in every case.
+        for rows in (on_other, flip_on_other, flip_off_other):
+            self.assertEqual(rows, off_other)
 
     def test_main_player_same_from_both_seats(self):
         # GCC-08 (owner decision 11-25, legacy #8359): the main colour goes to #1 of the faction's lobby slot, the same on

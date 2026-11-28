@@ -49,7 +49,6 @@ class HudReadoutsGraphical(unittest.TestCase):
                 if mode == "expired":
                     self.assertIsNone(panel["garrison_timer_progress"])
                     self.assertIsNone(panel["reinforcement_timer_progress"])
-                    self.assertEqual(panel["garrison_timer_rect"], [0, 0, 0, 0])
                     self.assertEqual(panel["reinforcement_timer_rect"], [0, 0, 0, 0])
                 else:
                     self.assert_timer_row(panel)
@@ -145,14 +144,15 @@ class HudReadoutsGraphical(unittest.TestCase):
     def assert_timer_row(self, panel):
         self.assertEqual(panel["garrison_timer_progress"], 0.5)
         self.assertEqual(panel["reinforcement_timer_progress"], 0.25)
-        gx, gy, gw, gh = panel["garrison_timer_rect"]
+        # HCB-62 (legacy #3808): the original never renders the garrison respawn indicator, so no
+        # rectangle is reported for it; its row slot (one icon width plus 5, both timers share
+        # the same icon art and scale) still moves the reinforcement timer to the right.
+        self.assertNotIn("garrison_timer_rect", panel)
         rx, ry, rw, rh = panel["reinforcement_timer_rect"]
-        self.assertAlmostEqual(gx + gw / 2, 30 * 720 / 768, places=2)
-        self.assertAlmostEqual(gy + gh / 2, 60 * 720 / 768, places=2)
-        self.assertGreater(gw, 0)
-        self.assertGreater(gh, 0)
-        self.assertAlmostEqual(rx + rw / 2 - (gx + gw / 2), gw + 5 * 720 / 768, places=2)
-        self.assertEqual((gw, gh), (rw, rh))
+        self.assertGreater(rw, 0)
+        self.assertGreater(rh, 0)
+        self.assertAlmostEqual(rx + rw / 2 - 30 * 720 / 768, rw + 5 * 720 / 768, places=2)
+        self.assertAlmostEqual(ry + rh / 2, 60 * 720 / 768, places=2)
 
 
 if __name__ == "__main__":

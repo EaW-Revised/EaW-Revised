@@ -1,5 +1,7 @@
 #include "eawr/core/load_profile.hpp"
 #include "battle_audio.hpp"
+
+#include <godot_cpp/classes/os.hpp>
 #include "audio_output.hpp"
 #include "audio_buses.hpp"
 
@@ -62,18 +64,21 @@ BattleAudio::BattleAudio(godot::Node3D& host, std::shared_ptr<const vfs::Vfs> fi
         buses_[index].capture = captures[index];
     }
     set_mix_levels(options_.levels);
-    for (std::size_t index = 0; index < audio::Voices::voices_3d; ++index) {
-        auto* player = memnew(godot::AudioStreamPlayer3D);
-        // BA-11: the falloff is FoC's, applied as the player's volume; Godot only pans.
-        player->set_attenuation_model(godot::AudioStreamPlayer3D::ATTENUATION_DISABLED);
-        player->set_max_distance(0.0F);
-        player->set_attenuation_filter_cutoff_hz(20500.0F);
-        player->set_attenuation_filter_db(0.0F);
-        player->set_doppler_tracking(godot::AudioStreamPlayer3D::DOPPLER_TRACKING_DISABLED);
-        player->set_bus(buses_[0].name);
-        host_->add_child(player);
-        players_3d_.push_back(player);
+    // Diagnostic knob for the pool-size curve (#8667): EAWR_AUDIO_VOICES_3D sets the 3D voice count (default: retail's 32).
+    {
+        std::size_t pool = std::clamp<std::size_t>(options_.voices_3d, 1, 1024);
+        const godot::String text = godot::OS::get_singleton()->get_environment("EAWR_AUDIO_VOICES_3D");
+        if (text.is_valid_int()) pool = static_cast<std::size_t>(std::clamp<std::int64_t>(text.to_int(), 1, 1024));
+        voices_ = audio::Voices(pool);
+        std::size_t scale = std::max<std::size_t>(1, options_.instance_scale);
+        const godot::String scale_text = godot::OS::get_singleton()->get_environment("EAWR_AUDIO_INSTANCE_SCALE");
+        if (scale_text.is_valid_int()) scale = static_cast<std::size_t>(std::clamp<std::int64_t>(scale_text.to_int(), 1, 64));
+        voices_.set_instance_scale(scale);
+        voice_states_.assign(voices_.total(), VoiceState{});
     }
+    for (std::size_t index = 0; index < voices_.pool_3d(); ++index) players_3d_.push_back(make_player_3d());
+    // #8667: spare players for soft cuts; a stolen voice's player lingers silent while its replacement starts on a spare.
+    for (std::size_t index = 0; index < soft_cut_spares; ++index) spare_3d_.push_back(make_player_3d());
     for (std::size_t index = 0; index < audio::Voices::voices_2d; ++index) {
         auto* player = memnew(godot::AudioStreamPlayer);
         const godot::String name = godot::String("EAWR_Pan_") + godot::String::num_int64(static_cast<std::int64_t>(index));
@@ -139,6 +144,16 @@ void BattleAudio::release() {
         player->stop();
         player->queue_free();
     }
+    for (godot::AudioStreamPlayer3D* player : spare_3d_) {
+        player->stop();
+        player->queue_free();
+    }
+    for (const SoftCut& cut : releasing_) {
+        cut.player->stop();
+        cut.player->queue_free();
+    }
+    spare_3d_.clear();
+    releasing_.clear();
     for (godot::AudioStreamPlayer* player : players_2d_) {
         player->stop();
         player->queue_free();
@@ -152,6 +167,19 @@ void BattleAudio::release() {
     listener_viewport_->queue_free();
     players_3d_.clear();
     players_2d_.clear();
+}
+
+godot::AudioStreamPlayer3D* BattleAudio::make_player_3d() {
+    auto* player = memnew(godot::AudioStreamPlayer3D);
+    // BA-11: the falloff is FoC's, applied as the player's volume; Godot only pans.
+    player->set_attenuation_model(godot::AudioStreamPlayer3D::ATTENUATION_DISABLED);
+    player->set_max_distance(0.0F);
+    player->set_attenuation_filter_cutoff_hz(20500.0F);
+    player->set_attenuation_filter_db(0.0F);
+    player->set_doppler_tracking(godot::AudioStreamPlayer3D::DOPPLER_TRACKING_DISABLED);
+    player->set_bus(buses_[0].name);
+    host_->add_child(player);
+    return player;
 }
 
 } // namespace eawr::presentation::godot_backend

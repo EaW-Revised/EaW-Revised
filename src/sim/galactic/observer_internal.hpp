@@ -22,7 +22,8 @@ inline bool allied(const ObserverPlayer& player, PlayerId other) {
     return other == player.player || std::binary_search(player.allies.begin(), player.allies.end(), other);
 }
 // WGUI-04: compare exact squared raw coordinates, never a rounded length.
-inline bool nearby(const math::Vec3& a, const math::Vec3& b, math::Fixed range) {
+// inclusive: WGUI-181 compares a landed transport's source with `<=` against its own range (an exact-range planet is admitted).
+inline bool nearby(const math::Vec3& a, const math::Vec3& b, math::Fixed range, bool inclusive = false) {
     if (range == math::Fixed{}) return true;
     math::detail::UInt192 sum;
     const auto add = [&](math::Fixed x, math::Fixed y) {
@@ -34,7 +35,8 @@ inline bool nearby(const math::Vec3& a, const math::Vec3& b, math::Fixed range) 
     // WGUI-04: this consumer compares range squared, so either sign has the same radius.
     const auto bits = static_cast<std::uint64_t>(range.raw());
     const auto r = range.raw() < 0 ? std::uint64_t{0} - bits : bits;
-    return math::detail::compare(sum, math::detail::multiply_u64(r, r)) < 0;
+    const auto order = math::detail::compare(sum, math::detail::multiply_u64(r, r));
+    return inclusive ? order <= 0 : order < 0;
 }
 struct Presence { bool fleet{}, reveal_force{}, superweapon{}; };
 struct PresenceTable : std::map<std::pair<PlayerId, PlanetId>, Presence> {

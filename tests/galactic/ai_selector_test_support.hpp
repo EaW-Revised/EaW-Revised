@@ -180,6 +180,12 @@ struct EngineContractAccess {
         e.host_->types.clear();
         for (const auto& row : e.host_->setup.content.types) e.host_->types.emplace(row.type_id, &row);
     }
+    static void carrier_fixture(Engine& e) {
+        auto type = e.host_->setup.content.types.front(); type.type_id = 102; type.name = "CARRIER";
+        e.host_->setup.content.types.push_back(type);
+        e.host_->types.clear();
+        for (const auto& row : e.host_->setup.content.types) e.host_->types.emplace(row.type_id, &row);
+    }
     static void base_preference_fixture(Engine& e) {
         base_fixture(e, false);
         e.plans_.front().taskforces.front().teams.front().types = {200, 100};
@@ -344,6 +350,14 @@ struct EngineContractAccess {
         spawned.combat_power = real(10); spawned.category_bits = 1; types.push_back(spawned);
         e.host_->types.clear(); for (const auto& type : types) e.host_->types.emplace(type.type_id, &type);
         e.host_->contrast[1] = {{0, 200, real(1)}};
+    }
+    static void total_force_fixture(Engine& e, bool attempted) {
+        auto& definition = e.plans_.front();
+        definition.ignore_target = false;
+        definition.max_contrast = definition.min_contrast = real(1);
+        definition.galactic_contrast_qualified = true;
+        definition.galactic_contrast[0] = {{0, 100, attempted ? real(1) : Real{}}};
+        e.host_->setup.content.types.front().combat_power = real(1);
     }
     static void plan_contrast_fixture(Engine& e) {
         auto& definition = e.plans_.front();

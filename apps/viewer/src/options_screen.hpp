@@ -104,6 +104,9 @@ public:
     void set_game_actions(Options options);
     void show(godot::Node& parent, Page start = Page::hub);
     [[nodiscard]] bool shown() const noexcept { return shown_; }
+    // #8590: a screen built ahead (the main menu's prewarm) drops the CPU copies of its atlas page and pictures while a
+    // campaign runs; the next texture it needs reloads them. Returns the bytes released; 0 while shown.
+    std::uint64_t release_images();
     [[nodiscard]] Page page() const noexcept { return page_; }
     // The game menu's Quit Game was confirmed; the screen closed itself on it. Cleared by show().
     [[nodiscard]] bool quit_requested() const noexcept { return quit_requested_; }

@@ -477,3 +477,17 @@ Other effects audit: terminal impact admission tests the supplied render
 frustum, including its far clip. Its retail clip authority remains unverified,
 so this fix preserves that admission. Particle camera frames use eye, target
 and up only; particle lifetimes and fog fades use their clocks, not clip planes.
+
+### Depth range handed to Godot (EAWR-RENDER-0009)
+
+A tactical camera's Near_Clip and Far_Clip are authored data and the original takes them as they are (only near > 0 and
+far > near are asserted; no clamp). Thrawn's Revenge authors near 1 and far 600000000 for Space_Mode (6000000 for Unlocked).
+The original builds its projection from the same float32 terms as Godot ((far + near) / (far - near) and
+2 * far * near / (far - near)); beyond a far / near of about 1.6e7 both round to 1 and 2, so the projection has no usable far
+plane and the original draws without a far limit. In Godot the same collapse gives the far frustum plane a zero normal, the
+light culler rejects the camera on every frame and the scene draws grey. The renderer therefore ends the Godot camera's
+frustum at near x 4e6 (`godot_far_plane`, `max_depth_ratio`). The authored near plane and the authored constants (laser depth,
+picking, the minimap) are untouched, and ranges within the ratio (stock 10/7000, 1/15000, 1/60000, 1/450000, 1/2000000) pass unchanged.
+One `EAWR-RENDER-0009` warning per renderer names the authored and the clamped values. At 4e6 the far-plane normal is 5e-7
+(four float32 steps), so the plane sits within about 12 percent of where it is asked; the live space sky ends at 95000.
+

@@ -310,6 +310,80 @@ struct ModelRecipeProbe final {
             check(renderer.release(813).has_value(), "skeleton-free fixture release failed");
             check(renderer.release(814).has_value(), "plain fixture release failed");
         }
+        {
+            // Reserved proxies (pooled projectile and fighter models, #8472): a shown proxy at rest joins a hull group
+            // like any piece; hiding it (the sweep), posing it or copying a pose onto it makes it leave in that submit.
+            auto pooled = eawr_resource_churn_probe::two_bone_plate(60.0F);
+            pooled.meshes[0].submeshes[0].shader = "Engine/Invented.fx";
+            pooled.meshes[1].submeshes[0].shader = "Engine/Invented.fx";
+            check(impl.upload_resource(815, pooled, texture, material, {}, {}).has_value(), "proxy fixture upload failed");
+            const std::array<GodotRenderer::ProxyInstance, 3> proxies{
+                GodotRenderer::ProxyInstance{60, 59, 815}, GodotRenderer::ProxyInstance{61, 59, 815},
+                GodotRenderer::ProxyInstance{62, 59, 815}};
+            check(renderer.reserve_proxy_instances(proxies).outcome == GodotRenderer::ProxyOutcome::reserved,
+                  "proxy reservation failed");
+            const auto scene_of = [&](const std::uint64_t tick, std::initializer_list<sim::EntityId> ids) {
+                std::vector<eawr_resource_churn_probe::Member> placed;
+                std::int64_t x = -100;
+                for (const auto id : ids) { placed.push_back({id, 815, x}); x += 100; }
+                return eawr_resource_churn_probe::scene(tick, placed);
+            };
+            const auto grouped = [&](const sim::EntityId id) {
+                const auto found = impl.instances_.find(id);
+                return found != impl.instances_.end() && found->second.batch_group != 0;
+            };
+            const auto drawn_slots = [&]() -> std::int64_t {
+                std::int64_t total{};
+                for (const auto& [id, group] : impl.batch_groups_) {
+                    static_cast<void>(id);
+                    total += RenderingServer::get_singleton()->multimesh_get_visible_instances(group.multimesh);
+                }
+                return total;
+            };
+            for (int i = 0; i < 4; ++i) renderer.submit(scene_of(60 + i, {60, 61, 62}));
+            check(grouped(60) && grouped(61) && grouped(62) && impl.batch_groups_.size() == 1 && drawn_slots() == 3,
+                  "shown rest-pose proxies must join one hull group");
+            check(impl.instances_.at(60).reserved_proxy && impl.instances_.at(60).skeleton.is_valid(),
+                  "a grouped proxy keeps its reservation and its skeleton");
+            check(!impl.instances_.at(60).applied_visible && !impl.instances_.at(61).applied_visible
+                      && !impl.instances_.at(62).applied_visible,
+                  "a grouped proxy must keep its own engine instance hidden (no double draw)");
+            renderer.submit(scene_of(64, {60, 62}));
+            check(!grouped(61) && !impl.instances_.at(61).visible && impl.instances_.at(61).reserved_proxy
+                      && grouped(60) && grouped(62) && drawn_slots() == 2,
+                  "a proxy the snapshot no longer carries must be hidden and leave its group in the same submit");
+            for (int i = 0; i < 4; ++i) renderer.submit(scene_of(65 + i, {60, 61, 62}));
+            check(grouped(61) && drawn_slots() == 3, "a proxy shown again must rejoin its group");
+            // Three proxies tinted the same share one coloured group (the key carries the colour bits).
+            for (const sim::EntityId id : std::initializer_list<sim::EntityId>{60, 61, 62})
+                renderer.set_unit_colorization(id, {0.25F, 0.5F, 0.75F});
+            for (int i = 0; i < 4; ++i) renderer.submit(scene_of(69 + i, {60, 61, 62}));
+            check(grouped(60) && grouped(61) && grouped(62) && impl.batch_groups_.size() == 1 && drawn_slots() == 3,
+                  "proxies with one tint must share one coloured hull group");
+            {
+                presentation::animation::BonePose bone, other;
+                bone.skin_asset = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 25.0F, 0, 0, 1};
+                other.skin_asset = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                const std::array<presentation::animation::BonePose, 2> bones{bone, other};
+                check(renderer.set_skin_pose(60, 815, bones).has_value(), "proxy pose bind failed");
+            }
+            renderer.submit(scene_of(73, {60, 61, 62}));
+            check(!grouped(60) && impl.instances_.at(60).visible && impl.instances_.at(60).applied_visible && grouped(61) && grouped(62) && drawn_slots() == 2,
+                  "a proxy that starts animating must leave its group in the same submit and draw on its own");
+            // A pooled proxy taking the next shot copies its owner's pose without passing a pose setter.
+            renderer.copy_instance_pose(60, 62, 1.0F);
+            renderer.submit(scene_of(74, {60, 61, 62}));
+            check(!grouped(62) && grouped(61) && drawn_slots() == 1,
+                  "a posed copy onto a grouped proxy must leave its group in the same submit");
+            renderer.set_unit_colorization(61, {0.75F, 0.5F, 0.25F});
+            renderer.submit(scene_of(75, {60, 61, 62}));
+            check(impl.batch_registry_.member_total() == 0 && impl.batch_groups_.empty(),
+                  "a recoloured proxy leaves the group of the uncoloured key");
+            check(renderer.release(815).has_value(), "proxy fixture release failed");
+            check(impl.instances_.empty() && impl.batch_groups_.empty() && renderer.lifecycle_counts().skeletons == 0,
+                  "releasing the asset frees grouped and ungrouped proxies");
+            for (const sim::EntityId id : std::initializer_list<sim::EntityId>{60, 61, 62}) renderer.clear_skin_pose(id);
+        }
         // Leave batching in its production state so the churn and leak steps that follow run with it on.
         hull_batching::enabled = batching_before;
         return failures;

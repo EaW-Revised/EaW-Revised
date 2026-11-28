@@ -15,6 +15,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include "eawr/script/foc/galactic_ai_lane_role.hpp"
 #include "eawr/script/foc/galactic_ai_write_probe.hpp"
 
 namespace eawr::script::foc::galactic_ai {
@@ -70,9 +71,9 @@ public:
     };
     // Bound only for the body scope, cleared before its window input is released.
     const WorldReader* bind_world_reader(const WorldReader* reader) noexcept {
-        return std::exchange(world_reader_, reader);
+        return std::exchange(world_reader_.get(), reader);
     }
-    gc::GalacticSession* bind_lane_session(gc::GalacticSession* session) noexcept { return std::exchange(lane_session_, session); }
+    gc::GalacticSession* bind_lane_session(gc::GalacticSession* session) noexcept { return std::exchange(lane_session_.get(), session); }
     // Called on the sim side at the cut, before any body service can query the game owner.
     void capture_conflict_inputs() {
         cut_admission_ = admission_pending_ && admission_pending_();
@@ -182,6 +183,11 @@ public:
     using RefusalSink = std::function<void(const std::string&)>;
     void bind_bill_refusal_sink(RefusalSink sink) { bill_refusal_sink_ = std::move(sink); }
     void report_bill_refusal(const std::string& line) const { if (bill_refusal_sink_) bill_refusal_sink_(line); }
+    // A runtime warning line, already prefixed with its EAWR code (the runtime forwards it as an AI runtime line).
+    void bind_async_lane_enabled(std::function<bool()> enabled) { async_lane_enabled_ = std::move(enabled); }
+    [[nodiscard]] bool async_lane_enabled() const { return async_lane_enabled_ && async_lane_enabled_(); }
+    void bind_runtime_warning_sink(RefusalSink sink) { runtime_warning_sink_ = std::move(sink); }
+    void report_runtime_warning(const std::string& line) const { if (runtime_warning_sink_) runtime_warning_sink_(line); }
     void bind_funding_sinks(BillingSink billing, CreditSink credits) { billing_sink_ = std::move(billing); credit_sink_ = std::move(credits); }
     [[nodiscard]] static BillRow bill_row(const Purchase&);
     [[nodiscard]] std::map<sim::EntityId, BillRow> bill_rows() const;
@@ -198,7 +204,15 @@ public:
     // actor-change handler does at publication, without touching the AI. Success when no AI reads births.
     [[nodiscard]] core::Result<void> probe_births(const gc::GalacticSnapshot&, const gc::GalacticSession::NativeActionShadow&,
         std::span<const gc::GalacticSession::NativeActorChange>, const sim::PartitionExecutor&) const;
-    void set_executor(const sim::PartitionExecutor* executor) noexcept { executor_ = executor; }
+    // #8599: while the lane thread may mutate the retained free store (from the start of a window body to its join), the sim thread's
+    // probe reads this frozen copy instead of the live store. The sim thread takes it with the lane idle, right before the body is
+    // handed over (begin), and drops it after the body is joined (end); both run on the sim thread only. Without a view (no body in
+    // flight) the probe reads the live store, which the sim thread then owns alone. During a flight the live store holds the state the
+    // window was cut at (world deliveries wait in the inbox until the window starts), so the view and the live store agree whatever
+    // thread runs the body: the probe's verdict depends on the tick alone.
+    void begin_probe_view();
+    void end_probe_view() noexcept { probe_view_.reset(); }
+    void set_executor(const sim::PartitionExecutor* executor) noexcept { executor_.get() = executor; }
     // A decision chain selects its inline adapter without changing the barrier's shared adapter.
     class ExecutorScope {
     public:
@@ -336,7 +350,7 @@ public:
     [[nodiscard]] core::Result<ai::GalacticBuildStatus> build_status(gc::PlayerId, sim::EntityId build) const;
     [[nodiscard]] core::Result<sim::EntityId> build_actor(gc::PlayerId, sim::EntityId build) const;
     [[nodiscard]] core::Result<sim::math::Fixed> generic_build_cost(gc::TypeId type) const;
-    [[nodiscard]] std::shared_ptr<const gc::GalacticSnapshot> snapshot() const { return world_reader_ ? read_input().snapshot() : read_live().snapshot(); }
+    [[nodiscard]] std::shared_ptr<const gc::GalacticSnapshot> snapshot() const { return world_reader_.get() ? read_input().snapshot() : read_live().snapshot(); }
     // W1 S6 (async lane): a sink that takes a runtime load note raised inside the AI window (published with it and appended by
     // the world at its apply tick). False: not taken, the note goes to the world at once.
     using LoadNoteSink = std::function<bool(core::LoadNote&)>;
@@ -353,7 +367,7 @@ public:
         admission_session().add_runtime_load_notes(std::span<const core::LoadNote>(&note, 1));
     }
     // Direct native actions can allocate after the AI perception view was bound.
-    [[nodiscard]] sim::EntityId next_entity_id() const { return world_reader_ ? read_input().next_entity_id() : read_live().next_entity_id(); }
+    [[nodiscard]] sim::EntityId next_entity_id() const { return world_reader_.get() ? read_input().next_entity_id() : read_live().next_entity_id(); }
     struct BuildHead {
         gc::PlanetId producer{};
         gc::ProductionDomain channel{};
@@ -435,48 +449,50 @@ private:
     class LiveWorld {
     public:
         LiveWorld(gc::GalacticSession& session, const NativeActions& owner) : session_(session), owner_(owner) {}
-        [[nodiscard]] const gc::GalacticSession& read() const {
-            if (owner_.world_reader_ || owner_.lane_session_) owner_.live_reads_.fetch_add(1, std::memory_order_relaxed);
+        [[nodiscard]] const gc::GalacticSession& read(std::source_location where = std::source_location::current()) const {
+            galactic_ai_sim_trip(where);
+            if (owner_.world_reader_.get() || owner_.lane_session_.get()) owner_.live_reads_.fetch_add(1, std::memory_order_relaxed);
             return session_;
         }
-        [[nodiscard]] gc::GalacticSession& write() const {
-            if (owner_.world_reader_ || owner_.lane_session_) owner_.live_writes_.fetch_add(1, std::memory_order_relaxed);
+        [[nodiscard]] gc::GalacticSession& write(std::source_location where = std::source_location::current()) const {
+            galactic_ai_sim_trip(where);
+            if (owner_.world_reader_.get() || owner_.lane_session_.get()) owner_.live_writes_.fetch_add(1, std::memory_order_relaxed);
             return session_;
         }
     private:
         gc::GalacticSession& session_;
         const NativeActions& owner_;
     } world_;
-    const WorldReader* world_reader_{};
-    gc::GalacticSession* lane_session_{};
+    LaneRole<const WorldReader*> world_reader_{};
+    LaneRole<gc::GalacticSession*> lane_session_{};
     bool cut_admission_{}, cut_conflict_{};
     mutable std::atomic<std::uint64_t> live_reads_{}, live_writes_{}, native_window_reads_{};
     [[nodiscard]] const WorldReader& read_input() const {
         native_window_reads_.fetch_add(1, std::memory_order_relaxed);
-        return *world_reader_;
+        return *world_reader_.get();
     }
     [[nodiscard]] const gc::GalacticSession& read_live() const { return world_.read(); }
     [[nodiscard]] gc::GalacticSession& admission_session() const {
-        if (lane_session_) return *lane_session_;
+        if (lane_session_.get()) return *lane_session_.get();
         return world_.write();
     }
-    [[nodiscard]] bool admission_pending() const { return lane_session_ ? cut_admission_ : admission_pending_(); }
-    [[nodiscard]] bool conflict_pending() const { return lane_session_ ? cut_conflict_ : conflict_pending_(); }
-    [[nodiscard]] const gc::PlanetGraph* graph() const { return world_reader_ ? read_input().graph() : read_live().graph(); }
-    [[nodiscard]] const gc::GalacticSetup& setup() const { return world_reader_ ? read_input().setup() : read_live().setup(); }
-    [[nodiscard]] std::uint64_t completed_tick() const { return world_reader_ ? read_input().completed_tick() : read_live().completed_tick(); }
-    [[nodiscard]] std::uint64_t pause_depth() const { return world_reader_ ? read_input().pause_depth() : read_live().clock().pause_depth; }
+    [[nodiscard]] bool admission_pending() const { return lane_session_.get() ? cut_admission_ : admission_pending_(); }
+    [[nodiscard]] bool conflict_pending() const { return lane_session_.get() ? cut_conflict_ : conflict_pending_(); }
+    [[nodiscard]] const gc::PlanetGraph* graph() const { return world_reader_.get() ? read_input().graph() : read_live().graph(); }
+    [[nodiscard]] const gc::GalacticSetup& setup() const { return world_reader_.get() ? read_input().setup() : read_live().setup(); }
+    [[nodiscard]] std::uint64_t completed_tick() const { return world_reader_.get() ? read_input().completed_tick() : read_live().completed_tick(); }
+    [[nodiscard]] std::uint64_t pause_depth() const { return world_reader_.get() ? read_input().pause_depth() : read_live().clock().pause_depth; }
     std::shared_ptr<ai::GalacticFunding> funding_;
     Placement placement_;
     ReconciliationPlacement reconciliation_placement_;
     std::map<gc::PlayerId, sim::math::Fixed> multipliers_;
     GoalResolver goal_resolver_;
     BaseCost base_cost_;
-    const sim::PartitionExecutor* executor_{};
+    LaneRole<const sim::PartitionExecutor*> executor_{};
     static thread_local const NativeActions* executor_owner_;
     static thread_local const sim::PartitionExecutor* scoped_executor_;
     [[nodiscard]] const sim::PartitionExecutor* current_executor() const noexcept {
-        return executor_owner_ == this ? scoped_executor_ : executor_;
+        return executor_owner_ == this ? scoped_executor_ : executor_.get();
     }
     std::shared_ptr<NativeActions*> lifetime_;
     FreestoreRestoreValidator freestore_validation_;
@@ -492,6 +508,8 @@ private:
     DeliverySink delivery_sink_;
     BillingSink billing_sink_;
     RefusalSink bill_refusal_sink_;
+    RefusalSink runtime_warning_sink_;
+    std::function<bool()> async_lane_enabled_;
     CreditSink credit_sink_;
     LoadNoteSink load_note_sink_;
     void apply_production_outcome(const gc::GalacticSession::NativeProductionOutcome&);
@@ -533,10 +551,12 @@ private:
     mutable BoundState root_;
     struct Frontier { BoundState state; std::recursive_mutex mutex; };
     std::map<gc::PlayerId, Frontier> frontiers_;
+    std::shared_ptr<const QualifiedFreestore> probe_view_; // sim thread only (#8599)
     std::vector<gc::PlayerId> prepared_players_;
     static thread_local const NativeActions* frontier_owner_;
     static thread_local BoundState* active_frontier_;
-    [[nodiscard]] BoundState& bound() const noexcept {
+    [[nodiscard]] BoundState& bound(std::source_location where = std::source_location::current()) const noexcept {
+        galactic_ai_lane_trip(where);
         return frontier_owner_ == this ? *active_frontier_ : root_;
     }
     [[nodiscard]] bool pending_admission() const noexcept;

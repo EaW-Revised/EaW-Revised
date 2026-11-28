@@ -364,7 +364,6 @@ public:
             sample.t1_collapsed_shadow_surfaces += self.diagnostic_groups_.t1_collapsed_shadow_surfaces;
             sample.t1_excluded_pass += self.diagnostic_groups_.t1_excluded_pass;
             sample.t1_excluded_billboard += self.diagnostic_groups_.t1_excluded_billboard;
-            sample.t1_excluded_proxy += self.diagnostic_groups_.t1_excluded_proxy;
             sample.t1_excluded_pose += self.diagnostic_groups_.t1_excluded_pose;
         }
         self.batch_fill_sample(sample);
@@ -415,6 +414,9 @@ public:
     void set_lighting(const GodotRenderer::LightingState& lighting);
     [[nodiscard]] const std::optional<GodotRenderer::LightingState>& lighting() const noexcept { return lighting_; }
     void apply_wind_params(RenderingServer& rendering, const RID& material, const MaterialDescription& source) const;
+    // Binds the scene's sky cube as eawr_sky_cube on a material of a family that reads it (#8037). A scene that supplied
+    // none gets a black one, created on first use, so the reflection term adds nothing.
+    void apply_sky_cube_params(RenderingServer& rendering, const RID& material, const MaterialDescription& source) const;
     void set_wind(const GodotRenderer::WindState& wind);
 
     void set_shadows_enabled(const bool enabled);
@@ -646,7 +648,7 @@ private:
                                                               bool* pose_exit = nullptr) const;
     [[nodiscard]] bool rest_pose(sim::EntityId entity, const Instance& instance, const Resource& resource) const;
     // First reason a piece cannot join a hull group, in the order of the batching key; `eligible` means it can.
-    enum class BatchReject : std::uint8_t { eligible, hidden, reserved_proxy, no_rid, no_resource, no_mesh, translated,
+    enum class BatchReject : std::uint8_t { eligible, hidden, no_rid, no_resource, no_mesh, translated,
         non_opaque, billboard, opacity, posed };
     [[nodiscard]] BatchReject batch_reject(sim::EntityId entity, const Instance& instance) const;
     void batch_fill_sample(render_categories::Sample& sample) const;
@@ -789,6 +791,8 @@ private:
     bool scene_bloom_active_{};
     RID sun_light_;
     RID sun_instance_;
+    bool depth_clamp_noted_{};  // EAWR-RENDER-0009 is printed once
+    mutable RID sky_cube_;
     std::set<sim::AssetId> non_casting_;
     std::size_t shadow_receiving_{};
     std::size_t shadow_variant_failures_{};

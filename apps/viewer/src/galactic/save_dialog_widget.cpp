@@ -105,11 +105,11 @@ bool GalacticSaveControls::build_widgets() {
     if (!loaded || !database) { widget_failure_ = "Save dialog resources unavailable."; return false; }
     auto catalog = std::make_shared<data::ui::DialogCatalog>(std::move(loaded).value());
     auto text = std::make_shared<data::ui::TextDatabase>(std::move(database).value());
-    auto loaded_atlas = assets::load_mega_texture_atlas(*state_.filesystem,
+    auto loaded_atlas = UiTextures::load_atlas(*state_.filesystem,
         "data/art/textures/" + catalog->skin.texture_file + ".mtd");
     if (!loaded_atlas) { widget_failure_ = "Save dialog skin unavailable."; return false; }
-    auto atlas = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_atlas).value());
-    auto textures = std::make_shared<UiTextures>(*atlas, *state_.filesystem);
+    auto atlas = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_atlas.value().atlas));
+    std::shared_ptr<UiTextures> textures = std::move(loaded_atlas.value().textures);
     lookup_ = [text](std::string_view key) {
         const auto* value = text->find(key);
         return value ? data::ui::to_utf8(value->value) : std::string(key);

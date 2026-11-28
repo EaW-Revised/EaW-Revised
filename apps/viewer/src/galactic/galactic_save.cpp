@@ -237,6 +237,7 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     }
     options.pacing = state_.interactive ? platform::LiveGameSession::Pacing::real_time : platform::LiveGameSession::Pacing::driven;
     options.await_presentation = true;
+    configure_galactic_tick_hash(options, options.pacing == platform::LiveGameSession::Pacing::real_time, false); // #8432
     // The recorded interactive seat is retained by the restored owner.
 
     auto started = platform::LiveGameSession::start(std::move(prepared), options);

@@ -1,6 +1,7 @@
 #include "galactic_support.hpp"
 #include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "../../src/campaign/galactic_ai_runtime.hpp"
+#include "eawr/core/degradation_ledger.hpp"
 
 #include <cstdint>
 #include <exception>
@@ -8,9 +9,13 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -331,6 +336,7 @@ void story_globals_split() {
 void stage_losses_reconcile() {
     using Source = cp::GalacticAiStageLosses::Source;
     using Kind = Change::Kind;
+    const cp::GalacticAiStageLosses::Held no_held; // the freestore holds none of the actors this case reconciles
     cp::GalacticAiStageLosses losses;
     std::vector<std::uint8_t> nothing; losses.encode(nothing);
     expect(nothing.empty() && losses.empty(), "an empty set adds no bytes (saves and digests without a pending stage loss do not move)");
@@ -360,33 +366,54 @@ void stage_losses_reconcile() {
         "without the set a change of an actor the AI dropped is refused (the #6337 failure)");
     const auto still = [](const Source& source) { return source.virtual_tick != 4; }; // slice 4 of batch 900 has applied
     // (b) the slice still waits: the world's change is ignored, the entry stays, and the world's later `lost` settles it.
-    const auto ignored = losses.reconcile(std::vector<Change>{change(Kind::changed, 100)}, still);
+    const auto ignored = losses.reconcile(std::vector<Change>{change(Kind::changed, 100)}, still, no_held);
     expect(ignored.empty() && losses.size() == 3, "a change while the loss is pending is ignored and the entry stays");
     expect(static_cast<bool>(apply(store, ignored)) && !store.facts(100), "the freestore still lacks it");
-    const auto settled = losses.reconcile(std::vector<Change>{change(Kind::lost, 100)}, still);
+    const auto settled = losses.reconcile(std::vector<Change>{change(Kind::lost, 100)}, still, no_held);
     expect(settled.size() == 1 && settled.front().kind == Kind::lost && losses.size() == 2 && static_cast<bool>(apply(store, settled)) && !store.facts(100),
         "the world's lost clears the entry and is a no-op for the dropped actor");
     // (c) the slice applied but the world kept the actor: it is born again in the AI, from the delivery's facts.
-    const auto reborn = losses.reconcile(std::vector<Change>{change(Kind::changed, 101)}, still);
+    const auto reborn = losses.reconcile(std::vector<Change>{change(Kind::changed, 101)}, still, no_held);
     expect(reborn.size() == 1 && reborn.front().kind == Kind::created && losses.size() == 1, "a change after a refused loss is a fresh birth and clears the entry");
     expect(static_cast<bool>(apply(store, reborn)) && store.facts(101) && store.facts(101)->object.id == 101, "the AI knows the live actor again");
-    expect(static_cast<bool>(apply(store, losses.reconcile(std::vector<Change>{change(Kind::lost, 101)}, still))) && !store.facts(101),
+    // #8760: the actor born again in the AI (its identity was in the lost set) must leave that set, or the state main writes
+    // names the id as live and lost and main's own restore refuses it.
+    {
+        const std::array players{gc::GalacticPlayer{1, 1, 0}};
+        const auto written = store.encode();
+        ga::QualifiedFreestore read_back;
+        const auto restored = read_back.restore(written, 1000, players);
+        expect(static_cast<bool>(restored) && read_back.encode() == written && read_back.facts(101),
+            "a freestore with a refused-loss actor born again writes a state its own restore accepts");
+    }
+    expect(static_cast<bool>(apply(store, losses.reconcile(std::vector<Change>{change(Kind::lost, 101)}, still, no_held))) && !store.facts(101),
         "a world lost after the re-introduction removes it again (applied later in the same tick, after the relocation)");
     // Not relaxed: an actor without an entry still refuses; an AI-usage write alone is left to the applier; a pure query copy never mutates.
-    const auto unknown = apply(store, losses.reconcile(std::vector<Change>{change(Kind::changed, 555)}, still));
+    const auto unknown = apply(store, losses.reconcile(std::vector<Change>{change(Kind::changed, 555)}, still, no_held));
     expect(!unknown, "an unknown actor without an entry still refuses");
     Change usage = change(Kind::changed, 102); usage.prevent_ai_usage = true;
-    const auto kept = losses.reconcile(std::vector<Change>{usage}, still);
+    const auto kept = losses.reconcile(std::vector<Change>{usage}, still, no_held);
     expect(kept.size() == 1 && kept.front().kind == Kind::changed && losses.size() == 1, "an AI-usage write alone is passed on untouched");
     const auto applied_slice = [](const Source&) { return false; }; // the slice of 102 has applied: the world kept the actor
-    const auto pure = losses.reconciled(std::vector<Change>{change(Kind::changed, 102)}, applied_slice);
+    const auto pure = losses.reconciled(std::vector<Change>{change(Kind::changed, 102)}, applied_slice, no_held);
     expect(pure.size() == 1 && pure.front().kind == Kind::created && losses.size() == 1, "the replay view rewrites a copy and keeps the set");
     // A newer window losing the same actor again replaces the source; an abandoned attempt gives back what it recorded.
     losses.begin_batch(); losses.record(102, {915, 2}); losses.record(103, {915, 2});
     losses.abandon_batch();
     expect(losses.size() == 1 && losses.entries().at(102) == Source{900, 5}, "an abandoned attempt restores the set it began with");
     losses.begin_batch(); losses.record(102, {915, 2}); losses.end_batch(); losses.abandon_batch();
-    expect(losses.entries().at(102) == Source{915, 2}, "a finished batch's records stay (the newest source wins)");
+    expect(losses.entries().at(102) == Source{900, 5} && losses.batch_waiting(),
+        "a finished batch's records wait beside the set, and a late abandon leaves them");
+    // Async step 3 exit: the finished window's records are not in what the world hashes; they save as v2 and join the set at adoption.
+    std::vector<std::uint8_t> adopted_view, full_view; losses.encode_adopted(adopted_view); losses.encode(full_view);
+    expect(adopted_view != full_view && full_view.size() > adopted_view.size(), "a waiting batch adds bytes to the save and none to the hashed set");
+    cp::GalacticAiStageLosses waiting;
+    expect(waiting.restore_prefix(full_view) && waiting.batch_waiting() && waiting.entries() == losses.entries(), "the waiting batch reloads with the set");
+    std::vector<std::uint8_t> again; waiting.encode(again);
+    expect(again == full_view, "a reloaded waiting batch saves the same bytes");
+    waiting.adopt_batch(); losses.adopt_batch();
+    expect(!losses.batch_waiting() && losses.entries().at(102) == Source{915, 2} && waiting.entries() == losses.entries(),
+        "adoption joins the batch's records to the set (the newest source wins)");
     // Saved after the story globals: the block round-trips, stops where it ends, and refuses a damaged frame.
     losses.record(104, {915, 7});
     std::vector<std::uint8_t> bytes; losses.encode(bytes);
@@ -396,7 +423,7 @@ void stage_losses_reconcile() {
     expect(used && used.value() == bytes.size() && reloaded.entries() == losses.entries(), "the block saves and reloads, reading only its own bytes");
     std::vector<std::uint8_t> other = {1, 0, 0, 0, 0, 0, 0, 0, 'x'};
     expect(reloaded.restore_prefix(other) && reloaded.empty(), "bytes of another block (or none) mean an empty set: an older save loads with no pending stage loss");
-    auto damaged = bytes; damaged[8 + 22] = 2; // the version word
+    auto damaged = bytes; damaged[8 + 22] = 3; // the version word
     expect(!reloaded.restore_prefix(damaged), "an unknown version is refused");
     auto empty_count = bytes; for (unsigned i = 0; i < 8; ++i) empty_count[8 + 22 + 8 + i] = 0;
     expect(!reloaded.restore_prefix(empty_count), "a block with no entries is refused (an empty set writes no block)");
@@ -404,13 +431,13 @@ void stage_losses_reconcile() {
     // A world birth of the same identity clears the entry; the birth applies as sent.
     cp::GalacticAiStageLosses births;
     births.record(200, {900, 3}); births.record(201, {900, 3});
-    const auto world_birth = births.reconcile(std::vector<Change>{change(Kind::created, 200)}, still);
+    const auto world_birth = births.reconcile(std::vector<Change>{change(Kind::created, 200)}, still, no_held);
     expect(world_birth.size() == 1 && world_birth.front().kind == Kind::created && births.size() == 1 && !births.entries().contains(200),
         "a world birth clears the stage-loss entry of its actor");
     // The refused path keeps the AI-usage writes of the change: the actor is born again, then the writes apply to it.
     // A change that carries usage writes next to another field (a usage-only change alone passes through untouched).
     Change carrying = change(Kind::changed, 201); carrying.dead = false; carrying.prefer_ground = false; carrying.prevent_ai_usage = true;
-    const auto reborn_with_usage = births.reconcile(std::vector<Change>{carrying}, applied_slice);
+    const auto reborn_with_usage = births.reconcile(std::vector<Change>{carrying}, applied_slice, no_held);
     expect(reborn_with_usage.size() == 2 && reborn_with_usage[0].kind == Kind::created && !reborn_with_usage[0].prefer_ground
             && !reborn_with_usage[0].prevent_ai_usage && reborn_with_usage[1].kind == Kind::changed && reborn_with_usage[1].actor == 201
             && reborn_with_usage[1].prefer_ground == false && reborn_with_usage[1].prevent_ai_usage == true && births.empty(),
@@ -419,16 +446,301 @@ void stage_losses_reconcile() {
     expect(static_cast<bool>(apply(usage_store, reborn_with_usage)) && usage_store.facts(201),
         "the re-birth and its usage write apply to the freestore");
 
-    // The set is bounded: over its capacity the oldest source is evicted, and an abandoned attempt gives its evictions back.
+    // The set is bounded: over its capacity the oldest source is evicted when a batch's records join the set, and an abandoned attempt
+    // never touched it.
     cp::GalacticAiStageLosses bounded(3);
     bounded.record(1, {10, 1}); bounded.record(2, {10, 2}); bounded.record(3, {11, 1});
     bounded.begin_batch(); bounded.record(4, {12, 1});
-    expect(bounded.size() == 3 && !bounded.entries().contains(1) && bounded.entries().contains(4), "over capacity the oldest source is evicted");
+    expect(bounded.size() == 3 && bounded.entries().contains(1) && !bounded.entries().contains(4), "a batch's record waits outside the set");
     bounded.abandon_batch();
-    expect(bounded.size() == 3 && bounded.entries().contains(1) && !bounded.entries().contains(4),
-        "an abandoned attempt restores the evicted entry and drops its own");
+    expect(bounded.size() == 3 && bounded.entries().contains(1) && !bounded.entries().contains(4) && !bounded.batch_waiting(),
+        "an abandoned attempt leaves the set as it was");
+    bounded.begin_batch(); bounded.record(4, {12, 1}); bounded.end_batch(); bounded.adopt_batch();
+    expect(bounded.size() == 3 && !bounded.entries().contains(1) && bounded.entries().contains(4), "over capacity the oldest source is evicted at adoption");
     bounded.record(5, {12, 2});
-    expect(bounded.size() == 3 && !bounded.entries().contains(1) && bounded.entries().contains(5), "a kept record evicts the oldest again");
+    expect(bounded.size() == 3 && bounded.entries().contains(5) && bounded.entries().contains(4), "a kept record evicts the oldest again");
+}
+// #8765: the stage lost an actor (the loss is recorded), a later change of it re-admitted it into the AI freestore (the async
+// missing-birth admission), then the world's refused-loss change arrives. The rewrite used to turn that change into a second birth, which
+// met the actor the freestore held and stopped the campaign ("fresh actor constructor rather than a repeated birth"). With the freestore's
+// held test the change stays an ordinary change; an actor the AI really lacks is still born again, and a real repeated birth still refuses.
+void stage_loss_rebirth_after_readmission() {
+    using Kind = Change::Kind;
+    using Source = cp::GalacticAiStageLosses::Source;
+    const cp::GalacticAiStageLosses::Held no_held;
+    const auto facts = [](eawr::sim::EntityId id) {
+        ga::FreestoreFacts row; row.object.id = id; row.object.type = 3457; row.object.owner = 15; row.object.planet = 2;
+        row.object.kind = ga::FreestoreKind::fleet; row.object.safe = true; row.current_type = 3457; row.parent = 2;
+        row.parent_is_planet = true; row.object.directly_parented_to_planet = true; row.ai_usable = true; row.qualified = true;
+        return row;
+    };
+    const eawr::sim::InlineExecutor executor;
+    const auto reader = [&](eawr::sim::EntityId actor) { return eawr::core::Result<ga::FreestoreFacts>::success(facts(actor)); };
+    const auto change = [](Kind kind, eawr::sim::EntityId actor) { return Change{kind, actor, 0, {}, {}, {}, {}, {}}; };
+    const auto applied_slice = [](const Source&) { return false; }; // the slice of the loss has applied: the world kept the actor
+    ga::QualifiedFreestore store;
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::created, 700), change(Kind::created, 701)}, reader, executor)),
+        "the AI freestore holds the actors");
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::lost, 700), change(Kind::lost, 701)}, reader, executor))
+        && !store.facts(700) && !store.facts(701), "the stage loses both at once");
+    cp::GalacticAiStageLosses losses;
+    losses.record(700, {900, 3}); losses.record(701, {900, 3});
+    // 700 is admitted again by a later change (a missing-birth admission of the async lane); 701 stays gone.
+    std::vector<ga::FreestoreFacts> admitted; std::vector<eawr::sim::EntityId> ignored;
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::changed, 700)}, reader, executor, true,
+            &admitted, &ignored)) && store.facts(700) && !store.facts(701) && admitted.size() == 1,
+        "the lane re-admits 700 after the stage loss");
+    const auto held = [&store](eawr::sim::EntityId actor) { return store.facts(actor) != nullptr; };
+    // Without the held test (the old behaviour) the refused-loss change becomes a second birth and the apply refuses it.
+    const auto old_rewrite = losses.reconciled(std::vector<Change>{change(Kind::changed, 700)}, applied_slice, no_held);
+    auto probe = store.clone();
+    const auto old_apply = cp::apply_galactic_ai_actor_changes(probe, old_rewrite, reader, executor);
+    expect(old_rewrite.size() == 1 && old_rewrite.front().kind == Kind::created && !old_apply
+            && old_apply.error().message.find("repeated birth") != std::string::npos,
+        "negative control: a refused-loss change of a re-held actor, rewritten as a birth, is the #8765 refusal");
+    // With the held test the change stays a change and applies.
+    const auto kept = losses.reconcile(std::vector<Change>{change(Kind::changed, 700)}, applied_slice, held);
+    expect(kept.size() == 1 && kept.front().kind == Kind::changed && !losses.entries().contains(700) && losses.entries().contains(701),
+        "a re-held actor keeps its change as an ordinary change and the entry settles");
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, kept, reader, executor)) && store.facts(700),
+        "the ordinary change applies to the retained actor");
+    // N1 (review): the held actor's delivered facts may differ (another owner and type): the change still applies as an ordinary change
+    // (the owner-change operation moves the pool membership); a mismatch is not hidden, the restore references check and the census
+    // fingerprints compare the freestore with the world, which this change does not touch.
+    {
+        const auto other_reader = [&](eawr::sim::EntityId actor) {
+            auto row = facts(actor); row.object.owner = 16; row.object.type = 3458; row.current_type = 3458;
+            return eawr::core::Result<ga::FreestoreFacts>::success(row);
+        };
+        cp::GalacticAiStageLosses different; different.record(700, {900, 3});
+        const auto moved = different.reconcile(std::vector<Change>{change(Kind::changed, 700)}, applied_slice, held);
+        expect(moved.size() == 1 && moved.front().kind == Kind::changed, "a re-held actor with other delivered facts stays an ordinary change");
+        auto before = store.clone();
+        expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(before, moved, other_reader, executor))
+            && before.facts(700) && before.facts(700)->object.owner == 16 && before.facts(700)->current_type == 3458,
+            "the ordinary change moves the owner and the current type of the held actor");
+    }
+    // An actor the AI really lacks is still born again from the delivery's facts.
+    const auto reborn = losses.reconcile(std::vector<Change>{change(Kind::changed, 701)}, applied_slice, held);
+    expect(reborn.size() == 1 && reborn.front().kind == Kind::created && losses.empty(), "an actor the AI lacks is born again");
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, reborn, reader, executor)) && store.facts(701), "and the birth applies");
+    // Not relaxed: a real repeated birth still refuses.
+    expect(!cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::created, 700)}, reader, executor),
+        "a repeated birth of a held actor still refuses");
+}
+// #8535 (masked fault, root cause open): a world `changed` of an actor the freestore never heard born is admitted as a fresh
+// birth from the delivered facts and counted on the authoritative path, instead of failing the world's own commit. A normal
+// change of a held actor is untouched (its retained flags survive), and a change that names a source still refuses.
+void changed_without_birth_admitted() {
+    using Kind = Change::Kind;
+    const auto facts = [](eawr::sim::EntityId id) {
+        ga::FreestoreFacts row; row.object.id = id; row.object.type = 3457; row.object.owner = 17; row.object.planet = 2;
+        row.object.kind = ga::FreestoreKind::fleet; row.object.safe = true; row.current_type = 3457; row.parent = 2;
+        row.parent_is_planet = true; row.object.directly_parented_to_planet = true; row.ai_usable = true; row.qualified = true;
+        return row;
+    };
+    const eawr::sim::InlineExecutor executor;
+    const auto reader = [&](eawr::sim::EntityId actor) { return eawr::core::Result<ga::FreestoreFacts>::success(facts(actor)); };
+    const auto change = [](Kind kind, eawr::sim::EntityId actor) { return Change{kind, actor, 0, {}, {}, {}, {}, {}}; };
+    ga::QualifiedFreestore store;
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::created, 300)}, reader, executor)),
+        "the AI holds actor 300 from its birth");
+    auto held = *store.facts(300); held.ai_usable = false;
+    expect(static_cast<bool>(store.update(held)), "actor 300 carries a retained flag (story: not AI-usable)");
+    // Exercise the actual delivery callback in both modes, including the ledger adapter.
+    auto world_result = gc::GalacticSession::create(gc::synthetic_galaxy());
+    if (!world_result) throw std::runtime_error(world_result.error().message);
+    auto world = std::move(world_result).value();
+    ga::NativeActions actions(world, std::make_shared<eawr::script::foc::ai::GalacticFunding>(), {}, {}, {}, &executor);
+    bool lane = false;
+    actions.bind_async_lane_enabled([&] { return lane; });
+    cp::bind_galactic_ai_actor_changes(actions, [&](const auto&, auto actor) { return reader(actor); }, [&] { return &executor; });
+    std::vector<std::string> warnings;
+    actions.bind_runtime_warning_sink([&](const std::string& line) { warnings.push_back(line); });
+    auto delivery = [&](std::vector<Change> changes) {
+        ga::NativeActions::ActorChangesDelivery batch; batch.changes = std::move(changes);
+        for (const auto& item : batch.changes) batch.facts.emplace_back(item.actor, facts(item.actor));
+        return actions.apply_delivery(ga::NativeActions::Delivery{std::move(batch)});
+    };
+    const auto before = cp::galactic_ai_changed_without_birth_admitted();
+    expect(!delivery({change(Kind::changed, 400)}) && !actions.qualified_freestore().facts(400)
+        && warnings.empty() && cp::galactic_ai_changed_without_birth_admitted() == before,
+        "classic delivery refuses a missing birth without diagnostics or count");
+    lane = true;
+    Change sourced = change(Kind::changed, 500); sourced.source = 300;
+    expect(!delivery({change(Kind::changed, 400), sourced}) && !actions.qualified_freestore().facts(400)
+        && warnings.empty() && cp::galactic_ai_changed_without_birth_admitted() == before,
+        "failed async batch publishes no admission, warning or count");
+    expect(static_cast<bool>(delivery({change(Kind::changed, 400)})) && actions.qualified_freestore().facts(400)
+        && warnings.size() == 1 && cp::galactic_ai_changed_without_birth_admitted() == before + 1,
+        "async delivery admits and counts one missing birth only after publication");
+    eawr::core::degradation::reset_for_tests();
+    expect(warnings.size() == 1 && eawr::core::degradation::record_runtime_line(warnings[0], "stock"),
+        "published warning is accepted by the runtime ledger adapter");
+    const auto ledger = eawr::core::degradation::snapshot();
+    expect(ledger.classes.size() == 1 && ledger.classes[0].code == "EAWR-GCAI-RUNTIME-0002"
+        && ledger.classes[0].occurrences == 1, "the ledger counts the admission warning");
+    eawr::core::degradation::reset_for_tests();
+    std::vector<ga::FreestoreFacts> admitted;
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::changed, 300)}, reader, executor, true, &admitted))
+        && admitted.empty() && store.facts(300) && !store.facts(300)->ai_usable,
+        "a held actor keeps its flags on normal change");
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::changed, 401)}, reader, executor, true))
+        && store.facts(401) && cp::galactic_ai_changed_without_birth_admitted() == before + 1,
+        "view replay admits without counting");
+
+}
+// #8547 (root cause narrowed): the stage created a fleet shell and destroyed it inside its own view, so the world never had the
+// actor; a later stage view hands the same id out again as a `changed` whose facts have no location. The freestore took the loss,
+// so it holds nothing for the actor. Admitting the row as a fresh birth would put an actor into the pool that does not exist: the
+// change is ignored, counted and reported instead. A located missing-birth change is still admitted, and the classic path still refuses.
+void changed_without_birth_unplaced_ignored() {
+    using Kind = Change::Kind;
+    const auto facts = [](eawr::sim::EntityId id) {
+        ga::FreestoreFacts row; row.object.id = id; row.object.type = 3457; row.object.owner = 17; row.object.planet = 2;
+        row.object.kind = ga::FreestoreKind::fleet; row.object.safe = true; row.current_type = 3457; row.parent = 2;
+        row.parent_is_planet = true; row.object.directly_parented_to_planet = true; row.ai_usable = true; row.qualified = true;
+        if (id >= 700 && id < 900) { row.object.planet = 0; row.parent = 0; row.parent_is_planet = false; row.object.directly_parented_to_planet = false; }
+        // 800..899: a top-level fleet in hyperspace transit (no container, no planet, its own motion row says it is en route).
+        if (id >= 800 && id < 900) { row.enroute = true; row.object.transit = true; }
+        return row;
+    };
+    const eawr::sim::InlineExecutor executor;
+    const auto reader = [&](eawr::sim::EntityId actor) { return eawr::core::Result<ga::FreestoreFacts>::success(facts(actor)); };
+    const auto change = [](Kind kind, eawr::sim::EntityId actor) { return Change{kind, actor, 0, {}, {}, {}, {}, {}}; };
+    ga::QualifiedFreestore store;
+    // The stage-only shell: born in the pool, destroyed (the loss reaches the pool), then handed out again without a location.
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::created, 700)}, reader, executor)) && store.facts(700),
+        "the pool holds the stage-created shell 700");
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::lost, 700)}, reader, executor)) && !store.facts(700),
+        "the stage's destruction of shell 700 reaches the pool");
+    const auto bytes_before = store.encode();
+    std::vector<ga::FreestoreFacts> admitted; std::vector<eawr::sim::EntityId> ignored;
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::changed, 700)}, reader, executor, true, &admitted, &ignored))
+        && admitted.empty() && ignored == std::vector<eawr::sim::EntityId>{700} && !store.facts(700) && store.encode() == bytes_before,
+        "an unplaced change of the destroyed shell is ignored: nothing admitted, pool bytes unchanged");
+    admitted.clear(); ignored.clear();
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::changed, 800)}, reader, executor, true, &admitted, &ignored))
+        && admitted.size() == 1 && admitted[0].object.id == 800 && ignored.empty() && store.facts(800),
+        "a missing-birth change of a fleet in transit (no planet, no container, but en route) is admitted, not ignored");
+    admitted.clear(); ignored.clear();
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(store, std::vector<Change>{change(Kind::changed, 400), change(Kind::changed, 701)}, reader, executor, true, &admitted, &ignored))
+        && admitted.size() == 1 && admitted[0].object.id == 400 && ignored == std::vector<eawr::sim::EntityId>{701}
+        && store.facts(400) && !store.facts(701),
+        "in one batch a located missing-birth change is still admitted and the unplaced one ignored");
+    // Delivery callback: classic mode still refuses, lane mode ignores with one warning and the counters.
+    auto world_result = gc::GalacticSession::create(gc::synthetic_galaxy());
+    if (!world_result) throw std::runtime_error(world_result.error().message);
+    auto world = std::move(world_result).value();
+    ga::NativeActions actions(world, std::make_shared<eawr::script::foc::ai::GalacticFunding>(), {}, {}, {}, &executor);
+    bool lane = false;
+    actions.bind_async_lane_enabled([&] { return lane; });
+    cp::bind_galactic_ai_actor_changes(actions, [&](const auto&, auto actor) { return reader(actor); }, [&] { return &executor; });
+    std::vector<std::string> warnings;
+    actions.bind_runtime_warning_sink([&](const std::string& line) { warnings.push_back(line); });
+    auto delivery = [&](std::vector<Change> changes) {
+        ga::NativeActions::ActorChangesDelivery batch; batch.changes = std::move(changes);
+        for (const auto& item : batch.changes) batch.facts.emplace_back(item.actor, facts(item.actor));
+        return actions.apply_delivery(ga::NativeActions::Delivery{std::move(batch)});
+    };
+    const auto admitted_before = cp::galactic_ai_changed_without_birth_admitted();
+    const auto ignored_before = cp::galactic_ai_changed_without_birth_ignored();
+    expect(!delivery({change(Kind::changed, 702)}) && warnings.empty() && cp::galactic_ai_changed_without_birth_ignored() == ignored_before,
+        "classic delivery still refuses an unplaced missing birth, without warning or count");
+    lane = true;
+    Change sourced = change(Kind::changed, 500); sourced.source = 300;
+    expect(!delivery({change(Kind::changed, 702), sourced}) && warnings.empty() && cp::galactic_ai_changed_without_birth_ignored() == ignored_before,
+        "a failed async batch publishes no ignore, warning or count");
+    expect(static_cast<bool>(delivery({change(Kind::changed, 702)})) && !actions.qualified_freestore().facts(702)
+        && warnings.size() == 1 && warnings[0].find("ignored") != std::string::npos && warnings[0].find("702") != std::string::npos
+        && cp::galactic_ai_changed_without_birth_ignored() == ignored_before + 1
+        && cp::galactic_ai_changed_without_birth_admitted() == admitted_before,
+        "async delivery ignores the unplaced change: one warning, ignored counter +1, nothing admitted, pool unchanged");
+    expect(static_cast<bool>(delivery({change(Kind::changed, 702)})) && !actions.qualified_freestore().facts(702) && warnings.size() == 1
+        && cp::galactic_ai_changed_without_birth_ignored() == ignored_before + 2,
+        "the same actor ignored again in the session: counted again, warned only once");
+    expect(static_cast<bool>(delivery({change(Kind::changed, 401)})) && actions.qualified_freestore().facts(401)
+        && warnings.size() == 2 && cp::galactic_ai_changed_without_birth_admitted() == admitted_before + 1,
+        "async delivery still admits a located missing birth (warning, admitted counter +1)");
+    eawr::core::degradation::reset_for_tests();
+    expect(warnings.size() == 2 && eawr::core::degradation::record_runtime_line(warnings[0], "stock"),
+        "the ignore warning is accepted by the runtime ledger adapter");
+    const auto ledger = eawr::core::degradation::snapshot();
+    expect(ledger.classes.size() == 1 && ledger.classes[0].code == "EAWR-GCAI-RUNTIME-0002" && ledger.classes[0].occurrences == 1,
+        "the ledger counts the ignore warning under the same class");
+    eawr::core::degradation::reset_for_tests();
+}
+// #8599: the world's Spawn_Unit probe (NativeActions::probe_births) runs on the sim thread; while the lane body may write the AI's
+// retained free store, the probe must read the frozen view the sim thread took before the body was handed over, never the live store
+// (a torn std::map copy was the startup access violation). With the view up the probe sees the state the window was cut at whatever
+// the live store does meanwhile; with no view (no body in flight) it reads the live store, which the sim thread owns alone.
+void probe_reads_frozen_view_while_the_lane_writes() {
+    using Kind = Change::Kind;
+    const auto facts = [](eawr::sim::EntityId id) {
+        ga::FreestoreFacts row; row.object.id = id; row.object.type = 3457; row.object.owner = 17; row.object.planet = 2;
+        row.object.kind = ga::FreestoreKind::fleet; row.object.safe = true; row.current_type = 3457; row.parent = 2;
+        row.parent_is_planet = true; row.object.directly_parented_to_planet = true; row.ai_usable = true; row.qualified = true;
+        return row;
+    };
+    const eawr::sim::InlineExecutor executor;
+    const auto reader = [&](eawr::sim::EntityId actor) { return eawr::core::Result<ga::FreestoreFacts>::success(facts(actor)); };
+    const auto change = [](Kind kind, eawr::sim::EntityId actor) { return Change{kind, actor, 0, {}, {}, {}, {}, {}}; };
+    auto world_result = gc::GalacticSession::create(gc::synthetic_galaxy());
+    if (!world_result) throw std::runtime_error(world_result.error().message);
+    auto world = std::move(world_result).value();
+    ga::NativeActions actions(world, std::make_shared<eawr::script::foc::ai::GalacticFunding>(), {}, {}, {}, &executor);
+    struct Seen { bool held_300{}; bool held_301{}; std::size_t actors{}; };
+    std::vector<Seen> seen;
+    actions.bind_freestore_validation([](const ga::QualifiedFreestore&) { return eawr::core::Result<void>::success(); });
+    actions.bind_freestore_births([&](ga::QualifiedFreestore& retained, const gc::GalacticSnapshot&, const gc::GalacticSession::NativeActionShadow&,
+        std::span<const Change>, const eawr::sim::PartitionExecutor&) {
+        seen.push_back({retained.facts(300) != nullptr, retained.facts(301) != nullptr, retained.inventory().size()});
+        return eawr::core::Result<void>::success();
+    });
+    auto shadow = world.begin_native_actions(4);
+    if (!shadow) throw std::runtime_error(shadow.error().message);
+    const auto base = world.snapshot();
+    const std::vector<Change> births{change(Kind::created, 900)};
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(actions.qualified_freestore(), std::vector<Change>{change(Kind::created, 300)}, reader, executor)),
+        "the AI's store holds actor 300");
+    // 1. The window body is handed over: the sim thread freezes the store; the body (here: this test) then changes the live store.
+    actions.begin_probe_view();
+    expect(static_cast<bool>(cp::apply_galactic_ai_actor_changes(actions.qualified_freestore(), std::vector<Change>{change(Kind::lost, 300), change(Kind::created, 301)}, reader, executor))
+        && !actions.qualified_freestore().facts(300) && actions.qualified_freestore().facts(301), "the body replaced actor 300 by 301 in the live store");
+    expect(static_cast<bool>(actions.probe_births(*base, shadow.value(), births, executor)) && seen.size() == 1,
+        "the probe runs while the body is in flight");
+    expect(seen[0].held_300 && !seen[0].held_301 && seen[0].actors == 1, "the probe saw the store as the window was cut (300 held, 301 not), not the live store");
+    // 2. The body is joined: no view, the probe reads the live store again.
+    actions.end_probe_view();
+    expect(static_cast<bool>(actions.probe_births(*base, shadow.value(), births, executor)) && seen.size() == 2
+        && !seen[1].held_300 && seen[1].held_301, "after the join the probe reads the live store (301 held, 300 gone)");
+    // 3. A body that keeps writing AND publishing the player's pool while the sim thread probes: every probe sees the identical frozen
+    //    state (and never faults). Player 17 has an initialized store, so the probe's own births write (detach) the very Store the lane
+    //    publishes into: the cached published pool of a shared Store must not be copied or assigned unsynchronized.
+    seen.clear();
+    expect(static_cast<bool>(actions.qualified_freestore().initialize(17, std::span<const eawr::sim::EntityId>{})), "player 17 has an initialized store");
+    actions.begin_probe_view();
+    std::atomic<bool> stop{false}; std::atomic<int> written{0};
+    std::thread lane([&] {
+        for (eawr::sim::EntityId id = 1000; !stop.load(std::memory_order_relaxed) && id < 1000 + 6000; ++id) {
+            auto done = cp::apply_galactic_ai_actor_changes(actions.qualified_freestore(), std::vector<Change>{change(Kind::created, id)}, reader, executor);
+            if (!done) break;
+            static_cast<void>(actions.qualified_freestore().publish(17, executor));
+            written.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    // The writer must be running while the sim thread probes: wait (bounded) until it has written, then probe while it keeps writing.
+    for (int spin = 0; spin < 5000 && written.load(std::memory_order_relaxed) < 20; ++spin) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const int written_before_probes = written.load(std::memory_order_relaxed);
+    bool all_probes_ok = true;
+    for (int i = 0; i < 200; ++i) all_probes_ok = static_cast<bool>(actions.probe_births(*base, shadow.value(), births, executor)) && all_probes_ok;
+    stop.store(true, std::memory_order_relaxed); lane.join();
+    actions.end_probe_view();
+    bool frozen = all_probes_ok && seen.size() == 200;
+    for (const auto& one : seen) frozen = frozen && one.actors == seen.front().actors && one.held_301 == seen.front().held_301;
+    expect(written_before_probes > 0, "the writer thread wrote while the probes ran");
+    expect(all_probes_ok && seen.size() == 200, "all 200 probes during a writing lane body succeeded and ran the births callback");
+    expect(frozen, "200 probes during a writing lane body all saw the one frozen state");
 }
 // #6842 / CGS-19: while the view is the AI's budget, one AI player's refused fiscal cycle (here a tactical credit switch under a
 // parent fiscal service, and a negative balance) is that player's: it is reported, skipped for that player (its ledger unchanged),
@@ -529,6 +841,10 @@ int case_galactic_ai_lane_inbox_tests() {
         billing_view_isolates_fiscal_refusal();
         story_globals_split();
         stage_losses_reconcile();
+        stage_loss_rebirth_after_readmission();
+        changed_without_birth_admitted();
+        changed_without_birth_unplaced_ignored();
+        probe_reads_frozen_view_while_the_lane_writes();
         finished_window_save();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;

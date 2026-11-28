@@ -69,6 +69,10 @@ struct PlanetSearchLayout {
         if (core::iequals(type, "Text_Field")) control.statement = "EDITTEXT";
         else if (core::iequals(type, "List")) control.statement = "LISTBOX";
         else if (core::iequals(type, "TextButton")) control.statement = "PUSHBUTTON";
+        else if (core::iequals(type, "Check_Box")) { // PS-10: optional owned-only toggle
+            control.statement = "CONTROL"; control.class_name = "Button";
+            control.style = {"WS_VISIBLE", "WS_TABSTOP", "BS_AUTOCHECKBOX"};
+        }
         else return {};
         if (control.id_name.empty() || !pair(field(node, "Offset"), control.rect.x, control.rect.y)
             || !pair(field(node, "Size"), control.rect.width, control.rect.height)
@@ -76,7 +80,7 @@ struct PlanetSearchLayout {
             || static_cast<std::int64_t>(control.rect.x) + control.rect.width > result.dialog.rect.width
             || static_cast<std::int64_t>(control.rect.y) + control.rect.height > result.dialog.rect.height) return {};
         control.text = field(node, "Caption");
-        control.style = {"WS_VISIBLE", "WS_TABSTOP"};
+        if (control.style.empty()) control.style = {"WS_VISIBLE", "WS_TABSTOP"};
         result.dialog.controls.push_back(std::move(control));
     }
     const auto has = [&](std::string_view name, std::string_view type) {

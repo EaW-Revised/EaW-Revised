@@ -84,12 +84,22 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
     // setups without campaign metadata keep their faction command model.
     if (record.tactical.campaign) {
         const auto& seats = impl_->world().seats();
+        // D11/D12: a human seat of another faction joins a side before the battle starts. Until it chooses, the roster
+        // counts it on the player team (the side it joins by default), so the policy is valid and the split enabled; the
+        // effective mapping replaces the provisional rows once the join is resolved (refresh_battle_seats).
+        const auto uninvolved = [&](const auto& seat) {
+            return impl_->world().seat_control() && seat.active && seat.kind == sim::SeatKind::human
+                && seat.player != record.invader && seat.player != record.defender;
+        };
+        const auto team = galactic::battle_player_team(seats, record.invader, record.defender);
         const auto humans = [&](const auto player) {
             return std::count_if(seats.begin(), seats.end(), [&](const auto& seat) {
-                return seat.player == player && seat.active && seat.kind == sim::SeatKind::human;
+                return (seat.player == player && seat.active && seat.kind == sim::SeatKind::human) || (player == team && uninvolved(seat));
             });
         };
         record.tactical.controllers.reset();
+        // D12 (#8182 note): the joiners count when deciding whether the co-op split is enabled; the split itself is
+        // redone once their join is resolved.
         if (humans(record.invader) >= 2 || humans(record.defender) >= 2) {
             tactical::BattleControllerPolicy policy;
             for (const auto& player : record.tactical.players) {
@@ -101,6 +111,7 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
                 if ((seat.player == record.invader || seat.player == record.defender)
                     && (seat.kind == sim::SeatKind::human || seat.kind == sim::SeatKind::ai))
                     policy.seats.push_back({seat.seat_id, seat.player, seat.kind, seat.active});
+                else if (uninvolved(seat)) policy.seats.push_back({seat.seat_id, team, seat.kind, true});
             }
             std::sort(policy.factions.begin(), policy.factions.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
             std::sort(policy.seats.begin(), policy.seats.end(), [](const auto& a, const auto& b) { return a.seat < b.seat; });
@@ -458,6 +469,8 @@ struct GameSession::StepContext {
     bool has_tick_input{};
     bool save_only{true};
     bool agreed_child_pacing{};
+    bool tick_scope_open{}; // #8524: the galaxy's tick scope, closed by finish_step before the tick's snapshot is read
+    bool hash_skipped{}; // #8432: this tick's galaxy step skipped its hash (StateHashPolicy::on_demand)
     std::vector<galactic::GameCommand> routed_battle_input;
 };
 
@@ -642,7 +655,7 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 || std::holds_alternative<galactic::SaveRequest>(command.payload)
                 || std::holds_alternative<galactic::SeatLeave>(command.payload)
                 || std::holds_alternative<galactic::SeatRejoin>(command.payload)
-                || std::holds_alternative<galactic::AssignBattleTeamRole>(command.payload)) {
+                || std::holds_alternative<galactic::JoinBattleSide>(command.payload)) {
                 const auto leaving_player = impl.player(command.key.seat);
                 const auto* leaving = impl.seat(command.key.seat);
                 const bool departure = impl.child->conflict.tactical.controllers
@@ -756,6 +769,12 @@ core::Result<void> GameSession::step_child(StepContext& tick_context, const sim:
     if (controls_applied) for (const auto& event : impl.world().snapshot()->events())
         if (event.kind == galactic::GalacticEventKind::save_requested || event.kind == galactic::GalacticEventKind::save_rejected)
             out.save_events.push_back(event);
+    // D11: the join is decided when every active uninvolved seat has chosen or the countdown ended, the same tick on every
+    // peer (commands of this tick were applied above); the effective seat mapping and the initial split follow at once.
+    if (impl.role_pending() && impl.world().resolve_battle_roles(impl.tick)) {
+        if (auto refreshed = impl.refresh_battle_seats(); !refreshed) { impl.failure = refreshed.error(); return core::Result<void>::failure(*impl.failure); }
+        impl.child->galaxy_hash = impl.galaxy_hash().value();
+    }
     if (impl.restoring_child || impl.role_pending() || (has_tick_input && save_only)
         || (tick_context.agreed_child_pacing && child_paused())) {
         // Recorded SaveRequest-only barriers reproduce paused-child saves without
@@ -837,7 +856,7 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
         auto decorated = impl.services(context).decorate(context, impl.child->session.world(), *out.result);
         if (!decorated) { impl.failure = decorated.error(); return core::Result<void>::failure(*impl.failure); }
     }
-    auto planned = context.corruption_mission ? core::Result<TacticalReturnPlan>::success({*out.result, {}, {}, {}})
+    auto planned = context.corruption_mission ? core::Result<TacticalReturnPlan>::success({*out.result, {}, {}, {}, {}})
         : plan_tactical_return(context, *out.result, *impl.world().snapshot());
     if (!planned) { impl.failure = planned.error(); return core::Result<void>::failure(*impl.failure); }
     out.result = planned.value().result;
@@ -867,7 +886,9 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
         auto returned = build_control_battle_return(conflict, *out.result, parties, station_level);
         for (std::size_t i = 0; i < conflict.forces.size(); ++i) {
             const auto& force = conflict.forces[i]; const auto& result = out.result->forces[i];
-            if (result.disposition == ForceDisposition::destroyed || result.disposition == ForceDisposition::destroy_after_tactical)
+            // #8670: a despawned stand-in leaves the control layer like a destroyed one (the casualty list never names it).
+            if (result.disposition == ForceDisposition::destroyed || result.disposition == ForceDisposition::destroy_after_tactical
+                || result.disposition == ForceDisposition::despawned)
                 returned.destroyed.push_back(force.id);
             else if (returned.land && force.owner == conflict.invader && result.disposition == ForceDisposition::survived) {
                 const auto& traits = impl.world().setup().fleet_control;
@@ -1106,6 +1127,11 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
     impl.world().set_prebattle_autosave_window(impl.admission.has_value() && impl.conflict_pause && !impl.staged && !impl.child);
     // WGM-07 deviation: the battle-summary (and any child) hold is a system hold, never a player pause.
     impl.refresh_system_hold();
+    // #8432: a solo session that compares no tick hash skips the galaxy hash on an ordinary tick. A tick that starts or
+    // holds a battle, and any run with the native oracle trace, keeps it; the world and the script bridge read the policy.
+    tick_context.hash_skipped = impl.hash_policy == sim::StateHashPolicy::on_demand && !impl.child && !impl.staged
+        && !game_session_detail::native_oracle_requested();
+    impl.world().set_state_hash_policy(tick_context.hash_skipped ? sim::StateHashPolicy::on_demand : sim::StateHashPolicy::always);
     auto stepped = [&]() -> core::Result<galactic::GalacticTick> {
         if (!impl.scripts) return impl.world().step(executor, impl.staged.has_value() || impl.admission.has_value());
         auto hosted = impl.scripts->step(executor, galaxy_inputs, impl.staged.has_value() || impl.admission.has_value());
@@ -1204,11 +1230,12 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
         }
         if (impl.conflict_pause) out.conflict_events.push_back({impl.tick, galactic::GalacticEventKind::child_battle_selected,
             {}, impl.child->conflict.id, 0, impl.child->conflict.planet, galactic::GalacticRejectReason::none});
-        // #8182: a network game never leaves the role pending. The choice dialog (#8082 part B) does not exist yet, so nothing
-        // could ever assign it and the battle would stay held for every peer. With or without a vote timeout, the side that
-        // is not in the battle spectates by default: decided here from agreed session state, the same tick on every peer.
+        // D11 (owner 11-23, legacy #8082): every active human seat whose faction is not in the battle must join a side before
+        // the battle starts. The countdown is the room's battle vote timeout in session ticks (a session that has none uses
+        // join_default_timeout_ticks); the deadline is part of the agreed session state, so every peer applies the default
+        // (the player team) at the same tick. The child stays at tick zero until the join is resolved.
         auto role = impl.world().begin_battle_roles(impl.child->conflict.id, impl.child->conflict.invader, impl.child->conflict.defender,
-            impl.multiplayer_vote_timeout.has_value() || impl.world().multiplayer());
+            impl.tick, impl.tick + impl.join_timeout_ticks());
         if (!role) { impl.failure = role.error(); return core::Result<void>::failure(*impl.failure); }
         if (auto refreshed = impl.refresh_battle_seats(); !refreshed) { impl.failure = refreshed.error(); return core::Result<void>::failure(*impl.failure); }
         impl.child->galaxy_hash = impl.galaxy_hash().value();
@@ -1297,8 +1324,20 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
     if (parent_mode_serviced && !impl.child) if (auto served = impl.service_story(); !served) {
         impl.failure = served.error(); return core::Result<GameTick>::failure(*impl.failure);
     }
-    if (parent_mode_serviced && !impl.child && impl.world().victory()) impl.world().finish_victory_frame();
-    if (parent_mode_serviced && (impl.conflict_services || impl.world().victory()) && !impl.child) impl.world().finish_conflict_frame_timer();
+    {
+        // #8524: the victory tail and the frame timer both republish; the first publication is never read, so the pair
+        // costs one snapshot build, made when the batch ends (or on the first read, whichever comes first).
+        struct FrameBatch {
+            galactic::GalacticSession& world; bool open{true};
+            explicit FrameBatch(galactic::GalacticSession& value) noexcept : world(value) { world.begin_snapshot_batch(); }
+            void finish() { if (open) { open = false; world.end_snapshot_batch(); } }
+            ~FrameBatch() { if (open) { try { world.end_snapshot_batch(); } catch (...) {} } }
+        } frame_batch(impl.world());
+        if (parent_mode_serviced && !impl.child && impl.world().victory()) impl.world().finish_victory_frame();
+        if (parent_mode_serviced && (impl.conflict_services || impl.world().victory()) && !impl.child) impl.world().finish_conflict_frame_timer();
+        frame_batch.finish();
+    }
+    if (tick_context.tick_scope_open) { tick_context.tick_scope_open = false; impl.world().end_tick_scope(impl.executor); }
     ++impl.tick; out.completed_tick = impl.tick; out.galaxy = impl.world().snapshot();
     // The tick carries canonical human publications; the platform selects the requested seat.
     if (out.galaxy->observer()) for (const auto player : out.galaxy->observer()->human_observers) {
@@ -1306,6 +1345,8 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
         out.hero_returns.insert(out.hero_returns.end(), rows.begin(), rows.end());
     }
     gc_profile::Scope profile_scope(gc_profile::Phase::frame_end_hash_wall);
+    // #8432: a battle that began during this tick's step hashes as usual.
+    const bool hash_skipped = tick_context.hash_skipped && !impl.child;
     if (impl.child) out.battle_seats = impl.child->conflict.seats;
     if (impl.child) {
         const auto& galaxy = impl.child->galaxy_hash;
@@ -1321,6 +1362,9 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
             out.state_sha256 = Impl::with_native(combined_hash(galaxy, world_hash.get(), impl.child->script_hash, impl.child_context_hash()), native.value());
             out.state_hash = sim::StateHash(out.state_sha256);
         }
+    } else if (hash_skipped) {
+        // #8432: nothing hashes this tick; the world and the scripts skipped theirs, so there is nothing to compose either.
+        out.state_sha256.clear(); out.state_hash = sim::StateHash{};
     } else if (out.mode == SessionMode::battle || impl.conflict_services || impl.world().victory() || impl.admission || !impl.waiting_admissions.empty() || impl.conflict_pause || out.result || impl.return_state != TacticalReturnState{}) {
         auto digest = impl.base_hash(true);
         if (digest) {
@@ -1345,14 +1389,14 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
             out.state_hash = sim::StateHash(out.state_sha256);
         }
     }
-    if (impl.story_engine) { // #683: the plot state joins the session digest (domain eawr-game-story-v1)
+    if (impl.story_engine && !hash_skipped) { // #683: the plot state joins the session digest (domain eawr-game-story-v1)
         const auto story = impl.story_engine->digest();
         if (impl.hasher) out.state_hash = impl.hasher->derive(out.state_hash, [story](const std::string& base) { return Impl::with_story(base, story); });
         else { out.state_sha256 = Impl::with_story(out.state_hash.get(), story); out.state_hash = sim::StateHash(out.state_sha256); }
     }
     // Capture the scalar inputs by value for asynchronous hashing. No reader
     // can accidentally hash the next completed publication.
-    if (impl.interactive_seat.value) {
+    if (impl.interactive_seat.value && !hash_skipped) {
         const auto observer = impl.interactive_seat;
         const auto conflict = impl.summary_conflict;
         if (impl.hasher) out.state_hash = impl.hasher->derive(out.state_hash, [observer, conflict](const std::string& base) {
@@ -1362,7 +1406,9 @@ core::Result<GameTick> GameSession::finish_step(StepContext& tick_context) {
     }
     const auto publication = *impl.timelines;
     const bool ai_sync = bool(impl.native_ai.state);
-    if (impl.hasher) {
+    if (hash_skipped) {
+        // #8432: no per-tick hash on this tick (see above).
+    } else if (impl.hasher) {
         out.state_sha256.clear();
         out.state_hash = impl.hasher->derive(out.state_hash, [publication, ai_sync](const std::string& base) { return Impl::with_timeline(base, publication, ai_sync); });
     } else {
@@ -1411,6 +1457,12 @@ core::Result<GameTick> GameSession::step(const sim::PartitionExecutor& executor)
     impl.executor = &executor; // rewards of the plot engine apply inside this step (#683)
     const struct ExecutorScope { GameSession::Impl& owner; ~ExecutorScope() { owner.executor = nullptr; } } executor_scope{impl};
     StepContext context; context.out.mode = mode();
+    // #8524: publications inside the step leave out the presented columns; finish_step publishes the one full snapshot.
+    impl.world().begin_tick_scope(); context.tick_scope_open = true;
+    const struct TickScopeGuard {
+        GameSession::Impl& owner; const StepContext& context; const sim::PartitionExecutor& executor;
+        ~TickScopeGuard() { if (context.tick_scope_open) try { owner.world().end_tick_scope(&executor); } catch (...) {} }
+    } tick_scope_guard{impl, context, executor};
     context.agreed_child_pacing = impl.world().multiplayer();
     impl.story_notices.clear();
     if (auto applied = apply_restore_prologue(); !applied) return core::Result<GameTick>::failure(applied.error());
@@ -1708,7 +1760,7 @@ core::Result<void> GameSession::load_checkpoint_state(std::span<const std::uint8
                 attempts -= sequence;
             }
             for (const auto& [id, killer] : saved->killers)
-                if (id == 0 || (killer != 0 && std::none_of(saved->log.setup.players.begin(), saved->log.setup.players.end(),
+                if (id == 0 || (killer != 0 && killer != tactical::despawned_marker && std::none_of(saved->log.setup.players.begin(), saved->log.setup.players.end(),
                     [&](const auto& row) { return row.player_id == killer; })))
                     return fail<void>("invalid child death attribution");
             auto content = impl_->services(saved->conflict).content(saved->conflict);
@@ -2068,7 +2120,7 @@ core::Result<void> GameSession::restore_battle_checkpoint(const BattleCheckpoint
     if (saved.controller_inputs) impl_->child->controller_inputs = *saved.controller_inputs;
     if (impl_->child->sequences != saved.sequences) return fail<void>("child command cursors differ from recording");
     for (const auto& [id, killer] : saved.killers) {
-        if (id == 0 || (killer != 0 && std::none_of(log.setup.players.begin(), log.setup.players.end(),
+        if (id == 0 || (killer != 0 && killer != tactical::despawned_marker && std::none_of(log.setup.players.begin(), log.setup.players.end(),
             [&](const auto& row) { return row.player_id == killer; }))) return fail<void>("invalid child death attribution");
     }
     hosted.value().set_shared_mode_service([owner = impl_.get()] { return owner->update_child_timeline(); });

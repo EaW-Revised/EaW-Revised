@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "note": "Names the debug build registers on its Lua states that no script of the scanned stack calls (stock plus the nine mod profiles of tools/lua_api_scan/scan_config.json, static scan, 2026-11-23 run). A member name counts as called when any receiver's script call uses that name, so the member list is a lower bound. bound_in lists our script hosts that bind the name now; empty means no host does. Names only: a registration says a name exists, not what it does (docs/behaviour/lua-api-declarations.md D-04).",
+ "note": "Names the debug build registers on its Lua states that no script of the scanned stack calls (stock plus the nine mod profiles of tools/lua_api_scan/scan_config.json, static scan, 2026-11-23 run; the Halo hr profile added 2026-11-26 now calls GUI_Component_Flash and the members Get and Set, so they are not listed). A member name counts as called when any receiver's script call uses that name, so the member list is a lower bound. bound_in lists our script hosts that bind the name now; empty means no host does. Names only: a registration says a name exists, not what it does (docs/behaviour/lua-api-declarations.md D-04).",
  "never_called_globals": [
   {
    "name": "Activate_Retry_Dialog",
@@ -24,10 +24,6 @@
   },
   {
    "name": "GUI_Component_Color",
-   "bound_in": []
-  },
-  {
-   "name": "GUI_Component_Flash",
    "bound_in": []
   },
   {
@@ -373,16 +369,6 @@
    "bound_in": []
   },
   {
-   "name": "Get",
-   "receiver": "GlobalValue",
-   "bound_in": []
-  },
-  {
-   "name": "Set",
-   "receiver": "GlobalValue",
-   "bound_in": []
-  },
-  {
    "name": "Get_Clan_ID",
    "receiver": "PlayerWrapper",
    "bound_in": []
@@ -410,17 +396,9 @@
   {
    "name": "Set_Tech_Level",
    "receiver": "PlayerWrapper",
-   "bound_in": []
-  },
-  {
-   "name": "Get",
-   "receiver": "ThreadValue",
-   "bound_in": []
-  },
-  {
-   "name": "Set",
-   "receiver": "ThreadValue",
-   "bound_in": []
+   "bound_in": [
+    "galactic_story"
+   ]
   },
   {
    "name": "Is_Object_On_Free_Store",

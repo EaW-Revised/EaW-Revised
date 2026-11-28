@@ -82,13 +82,25 @@ struct SeatControlSetup {
     std::vector<FactionController> controllers; // every player, ascending player ID
     friend bool operator==(const SeatControlSetup&, const SeatControlSetup&) = default;
 };
-enum class BattleTeamRole : std::uint8_t { pending = 0, ai_side = 1, spectate = 2, ally = 3 };
+// Join choice of an uninvolved human seat (owner rules D11-D13, legacy #8082): a seat whose faction is not in the battle
+// joins one of the two fighting sides before the battle starts. There is no spectate choice (D13).
+enum class BattleJoinSide : std::uint8_t { pending = 0, first = 1, second = 2 };
+struct BattleJoin {
+    SeatId seat{};
+    BattleJoinSide side{BattleJoinSide::pending};
+    friend constexpr bool operator==(const BattleJoin&, const BattleJoin&) noexcept = default;
+};
+// The conflict-scoped join state. `first_player` is the player team: the friendly side every seat that has not chosen
+// joins when the deadline passes (the human fighting faction; with two human fighting factions the one whose human side
+// has the lower id; with none, the invader). `deadline_tick` is a session tick, agreed by every peer. `joins` holds one
+// row per active uninvolved human seat at the start of the conflict, ascending by seat; `resolved` is set when every
+// active row is decided or the deadline has passed, and the battle starts only then.
 struct BattleRoleChoice {
     EntityId conflict{};
-    PlayerId human_player{}, ai_player{};
-    HumanSideId choosing_side{};
-    PlayerId observer_player{};
-    BattleTeamRole role{BattleTeamRole::pending};
+    PlayerId first_player{}, second_player{};
+    std::uint64_t started_tick{}, deadline_tick{};
+    bool resolved{};
+    std::vector<BattleJoin> joins;
     friend bool operator==(const BattleRoleChoice&, const BattleRoleChoice&) = default;
 };
 struct SeatControlState {

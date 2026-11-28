@@ -2,6 +2,7 @@
 
 #include "eawr/campaign/conflict.hpp"
 #include "eawr/script/foc/galactic_ai.hpp"
+#include "eawr/script/foc/galactic_ai_lane_role.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 
@@ -111,10 +112,12 @@ public:
     [[nodiscard]] bool full_verification_enabled() const noexcept;
     // Quiescent test diagnostics only; never saved, hashed, or read by gameplay.
     void measure_sync_owners(bool enabled) const { measure_sync_owners_ = enabled; }
-    [[nodiscard]] const auto& last_sync_owner_nanoseconds() const noexcept { return sync_owner_nanoseconds_; }
+    [[nodiscard]] const auto& last_sync_owner_nanoseconds() const noexcept { return sync_owner_nanoseconds_.get(); }
 private:
     mutable bool measure_sync_owners_{};
-    mutable std::map<std::string, std::uint64_t, std::less<>> sync_owner_nanoseconds_;
+    // The sync digest caches below are touched by the sim thread (the live lane component, every tick) and by the AI lane thread (the
+    // window publication, once per window): each thread has its own copy so the two never share a container.
+    mutable script::foc::LaneRole<std::map<std::string, std::uint64_t, std::less<>>> sync_owner_nanoseconds_;
     using Contributor = std::shared_ptr<script::foc::galactic_ai::StateContributor>;
     explicit ComposedGalacticAiState(std::array<Contributor, 6>);
     // Empty `only`: every owner and external contributor; otherwise that one external contributor alone.
@@ -133,10 +136,10 @@ private:
     std::map<std::string, Contributor, std::less<>> external_;
     std::function<core::Result<void>()> after_restore_;
     mutable std::map<std::string, OwnerCache, std::less<>> external_cache_;
-    mutable std::map<std::string, OwnerCache, std::less<>> sync_cache_;
+    mutable script::foc::LaneRole<std::map<std::string, OwnerCache, std::less<>>> sync_cache_;
     mutable std::string cached_sync_digest_;
     mutable std::uint64_t sync_generations_{};
-    mutable bool sync_validation_pending_{true};
+    mutable script::foc::LaneRole<bool> sync_validation_pending_{true};
     mutable std::array<std::uint64_t, 6> owner_encodes_{};
     bool verify_hash_{};
     mutable std::string cached_digest_;

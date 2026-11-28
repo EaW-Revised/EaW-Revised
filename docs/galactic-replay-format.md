@@ -454,14 +454,16 @@ legacy replay, state and snapshot bytes.
 
 SESSION opcodes **11** (seat leave) and **12** (seat rejoin) have empty payloads;
 the envelope's seat is the transition subject. Coordinator-reserved opcode **14**
-(battle team role) is u64 conflict ID followed by u8 role (1 AI-side control,
-2 spectate, 3 temporary ally). There is no subset/seat-list field. Admission and
-rejection use the existing command events and reasons.
+(join a battle side) is u64 conflict ID followed by u8 side (1 the player team, 2 the other
+fighting side; 0 pending is service state and is refused on the wire). The envelope's seat is
+the joiner: every uninvolved human seat decides for itself, there is no subset/seat-list field.
+Admission and rejection use the existing command events and reasons.
 
 With extension 5 enabled, galaxy session section 0 appends u16 tag 5 and the
 current seat-control payload, followed by u8 battle presence. When present,
-its battle context is u64 conflict, u32 human player, u32 AI player, u32 choosing
-side, u32 observer player and u8 role (0 pending, or 1..3 above). The ordinary
+its battle context is u64 conflict, u32 player-team player, u32 other-side player, u64
+start tick, u64 deadline tick, u8 resolved, u32 join count, then per join (ascending seat)
+the u32 seat and u8 side (0 pending, 1 player team, 2 other side). The ordinary
 session seat rows carry live active flags. Existing checkpoint session/seats and
 child-log sections retain this state and the effective conflict seat mapping;
 no new checkpoint section or state-section ID is used. The opt-in child hash

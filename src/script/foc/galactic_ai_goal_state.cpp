@@ -216,6 +216,7 @@ struct Archive {
     void item(TickCost& v) { fields(v.tick, v.freestore, v.plans, v.plan_instances, v.freestore_runs, v.goals_evaluated, v.maintenances, v.plans_attached, v.plans_deferred, v.plans_pumped, v.reinforcement_candidates, v.reinforcement_search_ns); }
     void item(PendingAttach& v) { fields(v.player, v.goal); }
     void item(AttackPositioning& v) { fields(v.instance, v.next, v.target); }
+    void item(OrderLock& v) { fields(v.frame, v.bound, v.issued); }
     void item(authoritative::Handle& v) { fields(v.kind, v.id); }
     void item(authoritative::Value& v) {
         check(depth < static_cast<std::size_t>(authoritative::max_value_list_depth)); ++depth;
@@ -668,6 +669,15 @@ struct GoalStateCodec {
     }
     static void publish(Engine& destination, Engine& staged, bool positioning_restored = false, bool preserve_reports = false) {
         if (!positioning_restored) {
+            // Galactic bytes omit tactical order locks, so restore retains those as it does the positioning rows.
+            for (const auto& old : destination.players_) if (!old.order_locks.empty()) {
+                auto* owner = staged.player_ai(old.player);
+                if (!owner && !staged.players_.empty()) owner = &staged.players_.front();
+                if (!owner) throw std::runtime_error("cannot retain order locks without an AI owner");
+                for (const auto& [unit, row] : old.order_locks)
+                    if (!owner->order_locks.emplace(unit, row).second)
+                        throw std::runtime_error("duplicate retained order lock identity");
+            }
             // Galactic bytes omit tactical positioning, so restore must retain those
             // rows just as the former engine-wide container did.
             for (const auto& old : destination.players_) if (!old.positioning.empty()) {
@@ -744,6 +754,21 @@ struct GoalStateCodec {
         for (const auto& cell : g.cells_) for (const auto& [id, index] : cell)
             ar.check(g.tracked_.contains(id) && index < g.tracked_.at(id).entries.size());
     }
+    // WTA-24: the locked units of each player, beside the positioning rows. A lock changes the free store, so it is part
+    // of the saved and hashed state; the owner is chosen as for positioning.
+    static void order_locks(Archive& ar, Engine& v) {
+        rows<OrderLock>(ar, v, &PlayerAi::order_locks,
+            [&](auto unit, const auto&) { return v.positioning_owner(unit); });
+        const auto limit = v.host_->ai_world->next_entity_id();
+        ar.check(v.frame_ >= 0);
+        for (const auto& [unit, entry] : v.ordered_runtime(&PlayerAi::order_locks)) {
+            const auto& row = *entry;
+            // The lock is committed at or before the current frame; an unbound lock has seen no order yet, a bound one
+            // names an order issued no later than the next tick.
+            ar.check(unit && unit < limit && row.frame >= 0 && row.frame <= v.frame_
+                && (row.bound ? row.issued <= static_cast<std::uint64_t>(v.frame_) + 1 : row.issued == 0));
+        }
+    }
     static void positioning(Archive& ar, Engine& v) {
         // A row's storage shard is derived, never a service-order or decision input.
         // Creation, re-enabling and decode all use the current AI unit owner, else the lowest AI.
@@ -780,6 +805,7 @@ void Engine::enable_native_records() {
 }
 // A player turn stages its invalidations (S-T3b); the commit publishes them in ascending player order.
 void Engine::native_records_changed(std::uint32_t owner, std::initializer_list<std::uint32_t> kinds) {
+    galactic_ai_lane_trip(); // race hunt: a game-thread caller of the engine's record bookkeeping while the lane runs
     if (!native_records_enabled_) return;
     // An empty list still touches the owner's group and the header, as a direct call always did.
     if (auto* turn = staged()) {
@@ -826,6 +852,7 @@ bool Engine::native_record_owner_kind_selected(std::uint32_t owner, std::uint32_
     return selected(owner) || selected(native_all_players);
 }
 void Engine::refresh_native_records() noexcept {
+    galactic_ai_lane_trip();
     if (!native_records_enabled_ || (!native_records_all_dirty_ && !native_record_header_dirty_
         && native_record_dirty_groups_.empty() && native_record_dirty_keys_.empty())) return;
     gc_profile::Scope profile_scope(gc_profile::Phase::goal_record_maintenance);
@@ -1007,17 +1034,19 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
         std::map<std::uint64_t, std::uint64_t> instances;
         for (const auto& owner : e.players_) for (const auto& [id, row] : owner.plan_of_instance)
             check(instances.emplace(id, row).second);
-        std::size_t plan_count{}, force_count{}, block_count{}, positioning_count{};
+        std::size_t plan_count{}, force_count{}, block_count{}, positioning_count{}, lock_count{};
         for (const auto& owner : e.players_) {
             plan_count += owner.running.size(); force_count += owner.taskforces.size();
             block_count += owner.blocks.size(); positioning_count += owner.positioning.size();
+            lock_count += owner.order_locks.size();
             for (const auto& [id, row] : owner.running) { check(row.player == owner.player); (void)id; }
             for (const auto& [id, row] : owner.taskforces) { check(owner.running.contains(row.plan)); (void)id; }
             for (const auto& [id, row] : owner.blocks) { check(owner.plan_of_instance.contains(row.instance)); (void)id; }
         }
 
         check(plan_count == running.size() && force_count == taskforces.size() && block_count == blocks.size()
-            && positioning_count == e.ordered_runtime(&PlayerAi::positioning).size());
+            && positioning_count == e.ordered_runtime(&PlayerAi::positioning).size()
+            && lock_count == e.ordered_runtime(&PlayerAi::order_locks).size());
         check(e.host_ && e.host_->ai_world && digest(content_identity_));
         const bool galactic = e.host_->ai_world->goal_mode() == "GALACTIC";
         check(galactic || e.host_->ai_world->goal_mode() == ai_mode(e.host_->setup.domain).goal_mode);
@@ -1355,7 +1384,7 @@ core::Result<Bytes> Engine::save_tactical_native(std::string_view identity,
         if (!host_ || !host_->ai_world || host_->ai_world->goal_mode() == "GALACTIC") return fail<Bytes>("native child requires the tactical provider");
         GoalStateContributor validation({}, std::string(identity));
         if (auto valid = validation.validate(*this); !valid) return core::Result<Bytes>::failure(valid.error());
-        Archive ar; std::string tag = "eawr-tactical-ai-v10", content(identity);
+        Archive ar; std::string tag = "eawr-tactical-ai-v11", content(identity);
         auto& source = const_cast<Engine&>(*this);
         auto configuration = GoalStateCodec::configuration(source);
         auto barrier = scripts.completed_tick(); ar.fields(tag, content, configuration, barrier);
@@ -1364,6 +1393,7 @@ core::Result<Bytes> Engine::save_tactical_native(std::string_view identity,
         GoalStateCodec::runtime(ar, source, credits);
         GoalStateCodec::grid(ar, source.grid_, source.data_.constants);
         GoalStateCodec::positioning(ar, source);
+        GoalStateCodec::order_locks(ar, source);
         global_scalar_tail(ar, source.globals_);
         return core::Result<Bytes>::success(std::move(ar.bytes));
     } catch (const std::exception& error) { return fail<Bytes>(error.what()); }
@@ -1376,7 +1406,7 @@ core::Result<void> Engine::restore_tactical_native(std::span<const std::uint8_t>
         Engine staged(host_, data_, plans_); Archive ar(bytes);
         std::string tag, content, configuration; std::uint64_t barrier{};
         ar.fields(tag, content, configuration, barrier);
-        ar.check(tag == "eawr-tactical-ai-v10" && content == identity && barrier == scripts.completed_tick()
+        ar.check(tag == "eawr-tactical-ai-v11" && content == identity && barrier == scripts.completed_tick()
             && configuration == GoalStateCodec::configuration(staged));
         ar.fields(staged.staggered_clock_.paused_frames, staged.staggered_clock_.held_since, staged.staggered_seeded_);
         ar.check(staged.staggered_clock_.paused_frames <= barrier
@@ -1387,6 +1417,7 @@ core::Result<void> Engine::restore_tactical_native(std::span<const std::uint8_t>
         std::map<tactical::PlayerId, math::Fixed> credits;
         GoalStateCodec::runtime(ar, staged, credits); GoalStateCodec::grid(ar, staged.grid_, data_.constants);
         GoalStateCodec::positioning(ar, staged);
+        GoalStateCodec::order_locks(ar, staged);
         global_scalar_tail(ar, staged.globals_);
         ar.check(ar.input.empty() && (!staged.initialized_ || staged.frame_ == static_cast<std::int64_t>(barrier)));
         // PE-25: the stamps are per session player; a world with another player count cannot own them.

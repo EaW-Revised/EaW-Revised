@@ -140,20 +140,31 @@ GalacticSnapshot::GalacticSnapshot(const std::uint64_t completed_tick, const Gal
     if (economy_forecast && *observer_ && economy_forecast->player == view_player_) {
         // WGUI-13: discovered planets expose basic income; actual income
         // requires its own knowledge predicate, independently of ownership.
+        // Observer input order is unconstrained; readers use binary lookup. Order the observation rows (pointers),
+        // not the forecast rows: GCC 14 -Wmaybe-uninitialized flags the optional member of the row temporary that
+        // std::sort's swap creates, once the rows move into the shared vector below (#8569).
+        std::vector<const ObservedPlanet*> discovered;
+        for (const auto& observation : *observations_)
+            if (observation.player == economy_forecast->player && observation.discovered) discovered.push_back(&observation);
+        std::stable_sort(discovered.begin(), discovered.end(), [](const auto* a, const auto* b) { return a->planet < b->planet; });
         std::vector<PlanetIncomeForecast> admitted;
-        for (const auto& observation : *observations_) {
-            if (observation.player != economy_forecast->player || !observation.discovered) continue;
+        admitted.reserve(discovered.size());
+        for (const auto* observed : discovered) {
+            const auto& observation = *observed;
             const auto row = std::lower_bound(economy_forecast->planets.begin(), economy_forecast->planets.end(),
                 observation.planet, [](const auto& value, PlanetId id) { return value.planet < id; });
             if (row == economy_forecast->planets.end() || row->planet != observation.planet) continue;
-            admitted.push_back({row->planet, row->basic, {}, {}, {}, {}});
+            admitted.push_back({row->planet, row->basic, {}, {}, {}, {}, {}});
             auto& value = admitted.back();
             if (observation.knowledge.income || observation.knowledge.income_breakdown) value.actual = row->actual;
-            if (observation.knowledge.income_breakdown) { value.trade = row->trade; value.modifiers = row->modifiers; }
+            if (observation.knowledge.income_breakdown) {
+                value.trade = row->trade; value.modifiers = row->modifiers;
+                value.breakdown = row->breakdown; // #6680 GIB-04: the same knowledge predicate as the components
+            }
             value.siphoned = row->siphoned; // WGSI-11: the view player's own siphon, not an income-knowledge fact
         }
-        // Observer input order is unconstrained; readers use binary lookup.
-        std::sort(admitted.begin(), admitted.end(), [](const auto& a, const auto& b) { return a.planet < b.planet; });
+        // The full rows move aside for the fog-off reveal view (no copy); the observer-filtered rows stay the published ones.
+        unfiltered_income_rows_ = std::make_shared<const std::vector<PlanetIncomeForecast>>(std::move(economy_forecast->planets));
         economy_forecast->planets = std::move(admitted);
         economy_forecast_ = std::move(economy_forecast);
     }

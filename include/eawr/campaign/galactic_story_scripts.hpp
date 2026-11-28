@@ -71,6 +71,8 @@ struct GalacticStoryPlayers {
     std::shared_ptr<const GalacticObjectPerception> perception{};
     std::map<sim::galactic::PlanetId, script::numeric::LuaNumber> planet_base_income{};
     std::uint64_t seed{};
+    // The campaign's authored name: the map name of the scoring module's Galactic mode-start event (#8532).
+    std::string campaign_name{};
 };
 
 struct GalacticObjectQueryType {
@@ -116,6 +118,8 @@ void assign_unplaced_object_types(const data::Catalog& catalog, sim::galactic::T
 // `perception` answers EvaluatePerception for the scripts (GOL-17); without it the call is refused as unavailable.
 void add_galactic_object_world_rules(GalacticWorldImmediateRules&, GalacticObjectQueryCatalog,
     const sim::PartitionExecutor&, std::shared_ptr<const GalacticObjectPerception> perception = {});
+// #7132: the script removal verb (`galactic.object_despawn`) alone, for the story scripts' world host; the object-script rules above add it too.
+void add_galactic_despawn_rule(GalacticWorldImmediateRules&);
 
 // Mounted GameObject modules and their authored type bindings. This inventory
 // is independent of story plots and of the galactic AI scheduler.
@@ -205,7 +209,7 @@ public:
     // Runs the pinned scoring module's definitions once for a scheduler about to be made (called by the factory; deterministic in
     // the content and the players). Replaces initial_globals() and scoring_notes().
     void evaluate_scoring_definitions(const script::authoritative::SessionConfig& base, bool multiplayer, const GalacticStoryPlayers& players) const;
-    // True when any pinned module names Spawn_Unit or Prevent_AI_Usage (a lexical scan at load, comments included, so
+    // True when any pinned module names Spawn_Unit, Prevent_AI_Usage or Give_Money (a lexical scan at load, comments included, so
     // it only errs toward true). Only such a campaign runs its story instances through the ordered native shadow;
     // every other campaign keeps the partitioned story service and its previous hashes.
     [[nodiscard]] bool uses_immediate_effects() const noexcept { return uses_immediate_effects_; }
@@ -252,6 +256,12 @@ public:
 // text). Not a plot-engine verb: the session turns it into a local presentation request for the plot owner's seat, in the
 // ordered commit of the story service (see GameSession::connect_story_link).
 inline constexpr std::string_view verb_letter_box = "galactic.letter_box";
+
+// #7132: the verb a story script's Player.Set_Tech_Level / Lock_Tech / Unlock_Tech stages. Arguments (all text): the story reward type
+// the effect is (SET_TECH_LEVEL, LOCK_UNIT, BUILDABLE_UNIT), the owning player's id, then the reward's first and second parameter
+// (a faction and a level, or a type name, or empty). The session applies it through the story reward provider, the same code, journal
+// entries and place in the step as the story reward of that name; the scripts never write the state themselves.
+inline constexpr std::string_view verb_story_effect = "galactic.story_effect";
 
 class GalacticStoryLink final {
 public:

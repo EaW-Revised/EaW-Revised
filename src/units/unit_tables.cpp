@@ -1,5 +1,6 @@
 #include "unit_tables_decode.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/units/script_type_names.hpp"
 #include "eawr/core/load_profile.hpp"
 
 #include <algorithm>
@@ -52,17 +53,49 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             if (has_behavior(*object, "CAPTURE_POINT") || damageable) enqueue(id, UnitKind::ship);
         }
         // Preserve the pinned fleet/craft and capture-point order before expanding production.
-        while (loaded < queue_.size() || !production_ids_.empty()) {
-            if (loaded == queue_.size()) {
-                const auto pending = std::move(production_ids_);
-                production_ids_.clear();
-                for (const auto& name : pending) enqueue(name, UnitKind::ship);
-                if (loaded == queue_.size()) break;
+        const auto drain = [&] {
+            while (loaded < queue_.size() || !production_ids_.empty()) {
+                if (loaded == queue_.size()) {
+                    const auto pending = std::move(production_ids_);
+                    production_ids_.clear();
+                    for (const auto& name : pending) enqueue(name, UnitKind::ship);
+                    if (loaded == queue_.size()) break;
+                }
+                if (cancelled()) return false;
+                const auto [id, kind] = queue_[loaded++];
+                load_unit(id, kind);
+                release_hint(id);
             }
-            if (cancelled()) return;
-            const auto [id, kind] = queue_[loaded++];
-            load_unit(id, kind);
-            release_hint(id);
+            return true;
+        };
+        if (!drain()) return;
+        // SSU-09: the projectiles the ordinary closure reaches (what the lookup-only types add comes after them).
+        const auto ordinary_projectile_count = projectile_ids_.size();
+        // SSU-09: a type the mounted scripts name to Find_Object_Type is found even when nothing else reaches it. Load
+        // those after the ordinary closure (which keeps its order and bytes) and mark what only they brought in.
+        // Space battles only: the land loads (pads, land starts) keep their closure.
+        if (input_.script_named_types && input_.domain == sim::tactical::BattleDomain::space) {
+            const auto mark = queue_.size();
+            auto scan = [&] {
+                core::load_profile::Scope scan_scope(core::load_profile::Phase::script_type_scan);
+                return script_type_names(*input_.filesystem, false);
+            }();
+            if (!scan) {
+                report_.missing("Data/Scripts", "Find_Object_Type", "", scan.error().message);
+            } else {
+                for (const auto& name : scan.value().names) {
+                    const auto* definition = input_.catalog->find(name, data::Category::game_object);
+                    if (definition != nullptr) enqueue(definition->id, UnitKind::ship);
+                }
+            }
+            if (!drain()) return;
+            std::set<std::string> added;
+            for (std::size_t index = mark; index < queue_.size(); ++index) added.insert(lower(queue_[index].first));
+            for (const auto& unit : tables_.units)
+                if (added.contains(lower(unit.id))) tables_.script_named.push_back(unit.id);
+            std::sort(tables_.script_named.begin(), tables_.script_named.end());
+            tables_.script_named.erase(std::unique(tables_.script_named.begin(), tables_.script_named.end()),
+                tables_.script_named.end());
         }
         core::load_profile::count(core::load_profile::Counter::queue_final, queue_.size());
         {
@@ -77,6 +110,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             // (ground abilities, kinds the sim does not model) stay out of the content, and so out of its identity.
             std::set<std::string> handlers;
             for (const auto& unit : tables_.units) {
+                if (tables_.is_script_named(unit.id)) continue; // SSU-09: a lookup-only type shapes no rule for the ordinary types
                 for (const auto& special : unit.special_abilities) {
                     if (special.kind == sim::tactical::SpecialAbilityKind::redirect_blaster) handlers.insert(lower(special.name));
                 }
@@ -101,6 +135,29 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             }
         }
         for (const auto& projectile : tables_.projectiles) add(damage, projectile.damage_type);
+        if (!tables_.script_named.empty()) {
+            // SSU-09: which of these names only the lookup-only units (and the projectiles only they reach) use. They are
+            // indexed after the others (damage_type_index), so the ordinary content keeps its indices.
+            std::set<std::string> ordinary_projectiles;
+            for (std::size_t index = 0; index < ordinary_projectile_count && index < projectile_ids_.size(); ++index)
+                ordinary_projectiles.insert(lower(projectile_ids_[index]));
+            std::set<std::string> ordinary_damage;
+            std::set<std::string> ordinary_armor;
+            for (const auto& unit : tables_.units) {
+                if (tables_.is_script_named(unit.id)) continue;
+                add(ordinary_armor, unit.armor_type);
+                add(ordinary_armor, unit.shield_armor_type);
+                add(ordinary_damage, unit.damage_type);
+                if (unit.weapon) add(ordinary_damage, unit.weapon->damage_type);
+                for (const auto& hardpoint : unit.hardpoints) {
+                    if (hardpoint.weapon) add(ordinary_damage, hardpoint.weapon->damage_type);
+                }
+            }
+            for (const auto& projectile : tables_.projectiles)
+                if (ordinary_projectiles.contains(lower(projectile.id))) add(ordinary_damage, projectile.damage_type);
+            for (const auto& name : damage) if (!ordinary_damage.contains(name)) tables_.lookup_only_damage_types.push_back(name);
+            for (const auto& name : armor) if (!ordinary_armor.contains(name)) tables_.lookup_only_armor_types.push_back(name);
+        }
         if (std::any_of(tables_.units.begin(), tables_.units.end(), [](const UnitType& unit) {
                 return unit.footprint.hazard.asteroid_damage;
             })) damage.insert("damage_default");
@@ -283,6 +340,11 @@ const UnitType* first_unit_scan(const std::vector<UnitType>& units, const std::s
     return nullptr;
 }
 } // namespace
+
+bool UnitTables::is_script_named(const std::string_view id) const noexcept {
+    return std::binary_search(script_named.begin(), script_named.end(), id,
+        [](const auto& a, const auto& b) { return std::string_view(a) < std::string_view(b); });
+}
 
 const UnitType* UnitTables::find(const std::string_view id) const noexcept {
     if (unit_names.built_for == units.size() && !units.empty()) {

@@ -212,7 +212,7 @@ class FixtureScanTests(unittest.TestCase):
 
     def test_tactical_hosts_are_read_and_ground_stays_parked(self):
         # The tactical lane's rows read the shared tactical scheduler's registration sites.
-        self.assertIn(("tactical_story", "global", "Point_Camera_At"), self.rows)
+        self.assertIn(("tactical_story", "global", "Scroll_Camera_To"), self.rows)
         self.assertNotIn(("tactical_story", "global", "Find_Nearest"), self.rows)  # bound by the tactical host
         self.assertFalse([r for r in self.result["demand_for_unread_hosts"] if r["host"] != "tactical_plan_land"])
 

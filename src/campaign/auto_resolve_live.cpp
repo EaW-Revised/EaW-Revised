@@ -403,6 +403,7 @@ void mark_profile(const core::load_profile::Recording& recording, const std::str
 }
 core::Result<void> load_inputs(Prepared& p, const vfs::Vfs& filesystem, const SharedUnitTables* shared) {
     units::LoadInput input; input.catalog = &p.catalog; input.filesystem = &filesystem;
+    input.script_named_types = false; // SSU-09 applies to scripted tactical sessions; auto-resolve runs no battle scripts
     if (p.plan.type_bindings().empty()) return fail<void>("missing bound types");
     for (const auto& type : p.types.types) input.types.push_back(type.name);
     std::optional<core::gc_load::Scope> step(std::in_place, "prep.resolver_inputs.load_unit_tables"); // ends at once when the shared load answers

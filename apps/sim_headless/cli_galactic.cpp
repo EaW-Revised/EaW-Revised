@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -21,6 +22,92 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <cstdio>
+#include <cstring>
+
+#ifdef _WIN32
+// Async AI lane race hunt (diagnostic only): a heap corruption (0xC0000374) prints the stack of the thread that detected it and of every
+// other thread of the process (the lane thread and the sim thread among them), with function names from the PDB beside the exe
+// (EAWR_DEBUG_SYMBOLS builds). Output goes straight to stdout through WriteFile: the heap may already be damaged.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dbghelp.h>
+#include <tlhelp32.h>
+#pragma comment(lib, "dbghelp.lib")
+namespace {
+void crash_out(const char* text) {
+    DWORD written{};
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
+}
+void crash_frame(HANDLE process, DWORD64 address, unsigned index) {
+    char line[400];
+    alignas(SYMBOL_INFO) char storage[sizeof(SYMBOL_INFO) + 256]{};
+    auto* symbol = reinterpret_cast<SYMBOL_INFO*>(storage);
+    symbol->SizeOfStruct = sizeof(SYMBOL_INFO); symbol->MaxNameLen = 255;
+    DWORD64 displacement{};
+    const bool named = SymFromAddr(process, address, &displacement, symbol) != FALSE;
+    std::snprintf(line, sizeof(line), "  #%u %p %s+0x%llx\n", index, reinterpret_cast<void*>(address), named ? symbol->Name : "?",
+        static_cast<unsigned long long>(displacement));
+    crash_out(line);
+}
+void crash_thread(HANDLE process, HANDLE thread, CONTEXT context, const char* label, DWORD id) {
+    char head[96];
+    std::snprintf(head, sizeof(head), "EAWR-CRASH-THREAD %s id=%lu\n", label, static_cast<unsigned long>(id));
+    crash_out(head);
+    STACKFRAME64 frame{};
+    frame.AddrPC.Offset = context.Rip; frame.AddrPC.Mode = AddrModeFlat;
+    frame.AddrFrame.Offset = context.Rbp; frame.AddrFrame.Mode = AddrModeFlat;
+    frame.AddrStack.Offset = context.Rsp; frame.AddrStack.Mode = AddrModeFlat;
+    for (unsigned i = 0; i < 40; ++i) {
+        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, thread, &frame, &context, nullptr, SymFunctionTableAccess64,
+                SymGetModuleBase64, nullptr)) break;
+        if (!frame.AddrPC.Offset) break;
+        crash_frame(process, frame.AddrPC.Offset, i);
+    }
+}
+LONG CALLBACK crash_trace_handler(PEXCEPTION_POINTERS info) {
+    const auto code = info->ExceptionRecord->ExceptionCode;
+    if (code != 0xC0000374UL && code != 0xC0000005UL) return EXCEPTION_CONTINUE_SEARCH;
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
+    const HANDLE process = GetCurrentProcess();
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+    SymInitialize(process, nullptr, TRUE);
+    {
+        char head[160];
+        std::snprintf(head, sizeof(head), "EAWR-CRASH exception %08lx at %p (access %llu address %p)\n", static_cast<unsigned long>(code),
+            info->ExceptionRecord->ExceptionAddress, static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[0]),
+            reinterpret_cast<void*>(info->ExceptionRecord->ExceptionInformation[1]));
+        crash_out(head);
+        std::snprintf(head, sizeof(head), "EAWR-CRASH image base %p\n", static_cast<void*>(GetModuleHandleW(nullptr)));
+        crash_out(head);
+    }
+    crash_thread(process, GetCurrentThread(), *info->ContextRecord, "faulting", GetCurrentThreadId());
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 entry{}; entry.dwSize = sizeof(entry);
+        for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+            if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
+            const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+            if (!thread) continue;
+            if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+                CONTEXT context{}; context.ContextFlags = CONTEXT_FULL;
+                if (GetThreadContext(thread, &context)) crash_thread(process, thread, context, "other", entry.th32ThreadID);
+            }
+            CloseHandle(thread);
+        }
+        CloseHandle(snapshot);
+    }
+    crash_out("EAWR-CRASH end\n");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void install_crash_trace() { AddVectoredExceptionHandler(1, crash_trace_handler); }
+} // namespace
+#else
+namespace { void install_crash_trace() {} }
+#endif
 
 namespace sim_headless::cli {
 
@@ -52,6 +139,9 @@ struct GalacticOptions {
     bool lobby_prepare{};
     bool live_ai_given{};
     std::string perception_trace;
+    std::string gcai_diag; // --gcai-diag noapply,delay:N: sets EAWR_GCAI_DIAG (race hunt switches)
+    std::string gcai_stats_skip; // --gcai-stats-skip-windows N: sets EAWR_PROFILE_GALACTIC_AI_SKIP_WINDOWS (the AI counters leave out the first N windows)
+    std::string gcai_lane; // --gcai-lane on|off|classic: sets EAWR_GCAI_LANE for this run (the AI lane thread, the async AI experiment)
     std::string tick_trace; // --gc-tick-trace: per-tick phase series of the live run (#6933), diagnostic only
     bool fingerprint{}; // --live-fingerprint on: one SHA-256 of the live run's end state, for A/B equality of two builds (#6933)
     std::uint64_t goals_every{}; // --live-goals: print the native AI's goals every n ticks (0 = off)
@@ -105,6 +195,16 @@ struct GalacticOptions {
             options.perception_trace = value;
         } else if (argument == "--gc-tick-trace") {
             options.tick_trace = value;
+        } else if (argument == "--gcai-lane") {
+            if (value != "on" && value != "off" && value != "classic" && value != "sync" && value != "step" && value != "tick" && value != "inline"
+                && value.rfind("step:", 0) != 0 && value.rfind("tick:", 0) != 0 && value.rfind("end:", 0) != 0) return std::nullopt;
+            options.gcai_lane = value;
+        } else if (argument == "--gcai-stats-skip-windows") {
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos || value.size() > 9) return std::nullopt;
+            options.gcai_stats_skip = value;
+        } else if (argument == "--gcai-diag") {
+            if (value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789:,") != std::string::npos) return std::nullopt;
+            options.gcai_diag = value;
         } else if (argument == "--live-fingerprint") {
             if (value != "on") return std::nullopt;
             options.fingerprint = true;
@@ -362,6 +462,28 @@ int run_galactic(const int argc, const char* const argv[]) {
     if (std::filesystem::path(options->campaign_path).extension() != ".json") {
         if (!options->tick_trace.empty() && !eawr::gc_profile::TickTrace::instance().open(options->tick_trace))
             return report_io_error(options->tick_trace, "could not open the tick trace for writing", 3);
+        install_crash_trace();
+        if (!options->gcai_diag.empty()) {
+#ifdef _WIN32
+            _putenv_s("EAWR_GCAI_DIAG", options->gcai_diag.c_str());
+#else
+            setenv("EAWR_GCAI_DIAG", options->gcai_diag.c_str(), 1);
+#endif
+        }
+        if (!options->gcai_stats_skip.empty()) {
+#ifdef _WIN32
+            _putenv_s("EAWR_PROFILE_GALACTIC_AI_SKIP_WINDOWS", options->gcai_stats_skip.c_str());
+#else
+            setenv("EAWR_PROFILE_GALACTIC_AI_SKIP_WINDOWS", options->gcai_stats_skip.c_str(), 1);
+#endif
+        }
+        if (!options->gcai_lane.empty()) {
+#ifdef _WIN32
+            _putenv_s("EAWR_GCAI_LANE", options->gcai_lane.c_str());
+#else
+            setenv("EAWR_GCAI_LANE", options->gcai_lane.c_str(), 1);
+#endif
+        }
         InstalledCampaignRequest request;
         request.campaign = options->campaign_path;
         request.game_root = options->game_root;

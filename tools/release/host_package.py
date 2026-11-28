@@ -239,7 +239,8 @@ def toolchain(build_dir: Path | None = None) -> dict:
 
 def packager_command(packager, *, expect_identity: str, build_dir, version: str, out, symbol_store, godot, launcher,
                      mods_service, launcher_artifact, revised_layer=None, allow_missing_revised_layer=False,
-                     public=False, no_symbols=False, debug=False, python=None, linux_import_godot=None) -> list[str]:
+                     public=False, no_symbols=False, debug=False, python=None, linux_import_godot=None,
+                     notes_file=None) -> list[str]:
     """The one command line of the player packager. The routes differ in where they find the built binaries, how they stage
     the tree and which runner runs the engine; none of them builds this line itself."""
     if no_symbols and public:
@@ -252,6 +253,8 @@ def packager_command(packager, *, expect_identity: str, build_dir, version: str,
         command += ["--revised-layer", str(revised_layer)]
     if linux_import_godot:
         command += ["--linux-import-godot", str(linux_import_godot)]
+    if notes_file:
+        command += ["--notes-file", str(notes_file)]
     for flag, enabled in (("--allow-missing-revised-layer", allow_missing_revised_layer), ("--public", public),
                           ("--no-symbols", no_symbols), ("--debug", debug)):
         if enabled:
@@ -288,6 +291,18 @@ def run_packager(command: list[str], out) -> int:
     return code
 
 
+def tree_notes_file(tree, name: str) -> Path:
+    """The release notes file of a package: a path inside the kit commit's tree (the receipt checks the tree is untouched, so
+    the notes are part of what the cut verified). Refuses a path outside the tree or a file the tree does not have."""
+    root = Path(tree).resolve()
+    path = (root / name).resolve()
+    if root != path and root not in path.parents:
+        raise HostPackageError("--notes-file must be a path inside the source tree")
+    if not path.is_file():
+        raise HostPackageError(f"--notes-file is not in the source tree: {name}")
+    return path
+
+
 def package(args) -> int:
     packager = Path(args.packager) if args.packager else Path(args.tree) / "tools" / "release" / "package_release.py"
     command = packager_command(
@@ -295,7 +310,7 @@ def package(args) -> int:
         symbol_store=args.symbol_store, godot=args.godot, launcher=args.launcher, mods_service=args.mods_service,
         launcher_artifact=args.launcher_artifact, revised_layer=args.revised_layer,
         allow_missing_revised_layer=args.allow_missing_revised_layer, public=args.public, no_symbols=args.no_symbols,
-        debug=args.debug)
+        debug=args.debug, notes_file=tree_notes_file(args.tree, args.notes_file) if args.notes_file else None)
     print("python " + " ".join(command[1:]), flush=True)
     return run_packager(command, args.out)
 
@@ -374,6 +389,7 @@ def main(argv=None) -> int:
     for name in ("build-dir", "version", "out", "symbol-store", "godot", "launcher", "mods-service", "launcher-artifact"):
         pack.add_argument("--" + name, required=True)
     pack.add_argument("--revised-layer")
+    pack.add_argument("--notes-file", help="release notes for the update manifest: a path inside --tree")
     for flag in ("allow-missing-revised-layer", "public", "no-symbols", "debug"):
         pack.add_argument("--" + flag, action="store_true")
     for name in ("verify", "receipt"):

@@ -62,6 +62,13 @@ inline core::Result<ValueList> fail(std::string message) {
 
 inline core::Result<ValueList> none() { return core::Result<ValueList>::success(ValueList{}); }
 
+// RS-01: an argument or lookup error the original logs and then returns nil from. The call reports the
+// original's text as a nonfatal script warning and answers nothing; the thread runs on.
+inline core::Result<ValueList> soft_error(authoritative::BindingContext& context, std::string message) {
+    context.report(authoritative::codes::script_warning, std::move(message));
+    return none();
+}
+
 inline core::Result<ValueList> one(Value value) {
     ValueList values;
     values.push_back(std::move(value));
@@ -121,6 +128,10 @@ struct Host {
     // WST-56: the loaded plots and the sink for Lua plot requests; null where no plot engine is hosted. Set by the
     // campaign before the first service and then only read.
     std::shared_ptr<const StoryPlotLink> story_plots;
+    // The galactic planets by upper-cased authored name (the lowest ID of a repeated name), for FindPlanet in the galactic
+    // AI hosts. Null in a battle, which answers FindPlanet from its own objects. Set by the campaign before the first
+    // service and then only read.
+    std::shared_ptr<const std::map<std::string, std::uint64_t>> galactic_planets_by_name;
     // SAE-02/03: borrowed immutable world during the barrier's script service.
     const tactical::TacticalSession* world{};
     std::shared_ptr<const tactical::TacticalSnapshot> snapshot;

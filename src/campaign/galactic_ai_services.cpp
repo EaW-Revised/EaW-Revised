@@ -155,8 +155,9 @@ core::Result<void> ComposedGalacticAiState::restore(const ai::NativeState& state
     // Includes failed/throwing restore and rollback, even for external owners.
     for (auto& cache : owner_cache_) cache.revision.reset();
     for (auto& [name, cache] : external_cache_) { static_cast<void>(name); cache.revision.reset(); }
-    for (auto& [name, cache] : sync_cache_) { static_cast<void>(name); cache.revision.reset(); }
-    sync_validation_pending_ = true;
+    for (auto* caches : {&sync_cache_.sim_side(), &sync_cache_.lane_side()})
+        for (auto& [name, cache] : *caches) { static_cast<void>(name); cache.revision.reset(); }
+    sync_validation_pending_.sim_side() = true; sync_validation_pending_.lane_side() = true;
     // External owners (the async outbox) restore first: goal validation asks whether a lane-decided invasion is pending.
     std::vector<Contributor> restore_order;
     for (const auto& [name, owner] : external_) { static_cast<void>(name); restore_order.push_back(owner); }
@@ -204,7 +205,7 @@ core::Result<ai::NativeDigests> ComposedGalacticAiState::collect_sync_digests(st
         else total_bytes += bytes + overhead;
     };
     const auto append = [&](std::string name, const Contributor& owner) -> core::Result<void> {
-        auto& cache = sync_cache_[name];
+        auto& cache = sync_cache_.get()[name];
         const auto revision = owner->state_revision();
         auto records = owner->record_sync_hash();
         if (!records) return core::Result<void>::failure(records.error());
@@ -214,7 +215,7 @@ core::Result<ai::NativeDigests> ComposedGalacticAiState::collect_sync_digests(st
                 if (!cold) return core::Result<void>::failure(cold.error());
                 if (records.value() != cold.value()) return fail<void>("native record sum differs from cold recompute: " + name);
             }
-            if ((name == components[2] || name == components[3]) && cache.digest != records.value()) sync_validation_pending_ = true;
+            if ((name == components[2] || name == components[3]) && cache.digest != records.value()) sync_validation_pending_.get() = true;
             const auto upper = owner->record_byte_upper_bound();
             account_bytes(upper ? upper : ai::native_state_max_bytes + 1, name);
             cache.digest = std::move(records).value(); cache.revision = revision;
@@ -228,7 +229,7 @@ core::Result<ai::NativeDigests> ComposedGalacticAiState::collect_sync_digests(st
                 || !saved.value().components.contains(name)) return fail<void>("unexpected sync component: " + name);
             auto bytes = std::move(saved.value().components.begin()->second);
             if (bytes.empty() || bytes.size() > ai::native_state_max_bytes) return fail<void>("invalid sync component byte count");
-            if ((name == components[2] || name == components[3]) && cache.bytes != bytes) sync_validation_pending_ = true;
+            if ((name == components[2] || name == components[3]) && cache.bytes != bytes) sync_validation_pending_.get() = true;
             cache.digest = core::sync_state_digest(bytes); cache.bytes = std::move(bytes); cache.revision = revision;
             ++cache.encodes;
         }
@@ -247,7 +248,7 @@ core::Result<ai::NativeDigests> ComposedGalacticAiState::collect_sync_digests(st
         const auto begin = std::chrono::steady_clock::now();
         auto result = append(name, owner);
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count();
-        sync_owner_nanoseconds_[name] = static_cast<std::uint64_t>(elapsed);
+        sync_owner_nanoseconds_.get()[name] = static_cast<std::uint64_t>(elapsed);
         return result;
     };
     if (!only.empty()) {
@@ -264,10 +265,10 @@ core::Result<ai::NativeDigests> ComposedGalacticAiState::collect_sync_digests(st
     if (total_bytes > ai::native_state_max_bytes) {
         auto exact = capture(); if (!exact) return Digests::failure(exact.error());
     }
-    if (sync_validation_pending_) {
+    if (sync_validation_pending_.get()) {
         if (auto valid = static_cast<const FundingContributor&>(*owners_[3]).validate_current(); !valid)
             return Digests::failure(valid.error());
-        sync_validation_pending_ = false;
+        sync_validation_pending_.get() = false;
     }
     return Digests::success(std::move(digests));
 }
@@ -426,7 +427,7 @@ std::map<std::string, std::uint64_t, std::less<>> ComposedGalacticAiState::exter
 }
 std::map<std::string, std::uint64_t, std::less<>> ComposedGalacticAiState::sync_encodes() const {
     std::map<std::string, std::uint64_t, std::less<>> counts;
-    for (const auto& [name, cache] : sync_cache_) counts.emplace(name, cache.encodes);
+    for (const auto& [name, cache] : sync_cache_.get()) counts.emplace(name, cache.encodes);
     return counts;
 }
 bool ComposedGalacticAiState::full_verification_enabled() const noexcept {

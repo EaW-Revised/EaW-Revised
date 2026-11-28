@@ -50,6 +50,9 @@ public:
     [[nodiscard]] virtual std::shared_ptr<const LiveFog> fog_at(std::uint64_t tick) const = 0;
     [[nodiscard]] virtual LiveEvents events_after(std::uint64_t after, std::uint64_t through) const = 0;
     [[nodiscard]] virtual std::vector<LiveTickCost> tick_costs_after(std::uint64_t after) const = 0;
+    // #8058: the diagnostics feed of the simulation behind this view (null for a feed without its own session, such as a
+    // borrowed campaign child battle: the owning galactic session's feed covers it).
+    [[nodiscard]] virtual core::perf_diag::SimFeed* perf_feed() noexcept { return nullptr; }
     [[nodiscard]] virtual std::uint64_t completed_tick() const = 0;
     [[nodiscard]] virtual std::optional<core::Diagnostic> failure() const = 0;
     [[nodiscard]] virtual std::vector<core::Diagnostic> rejected_orders() const = 0;
@@ -65,6 +68,7 @@ public:
     [[nodiscard]] virtual std::vector<LiveSubObjectHideRequest> take_sub_object_hide_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LiveStoryRequest> take_story_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() { return {}; }
+    [[nodiscard]] virtual std::vector<LivePresentationCall> take_presentation_calls() { return {}; }
     virtual void stop() = 0;
     [[nodiscard]] virtual std::vector<std::string> tick_hashes() const = 0;
     [[nodiscard]] virtual sim::tactical::TacticalReplay record() const = 0;
@@ -107,6 +111,7 @@ public:
     std::shared_ptr<const LiveFog> fog_at(std::uint64_t tick) const override { return session_->fog_at(tick); }
     LiveEvents events_after(std::uint64_t after, std::uint64_t through) const override { return session_->events_after(after, through); }
     std::vector<LiveTickCost> tick_costs_after(std::uint64_t after) const override { return session_->tick_costs_after(after); }
+    core::perf_diag::SimFeed* perf_feed() noexcept override { return &session_->perf_feed(); }
     std::uint64_t completed_tick() const override { return session_->completed_tick(); }
     std::optional<core::Diagnostic> failure() const override { return session_->failure(); }
     std::vector<core::Diagnostic> rejected_orders() const override { return session_->rejected_orders(); }
@@ -117,6 +122,7 @@ public:
     std::vector<LiveSubObjectHideRequest> take_sub_object_hide_requests() override { return session_->take_sub_object_hide_requests(); }
     std::vector<LiveStoryRequest> take_story_requests() override { return session_->take_story_requests(); }
     std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() override { return session_->take_story_presentation_requests(); }
+    std::vector<LivePresentationCall> take_presentation_calls() override { return session_->take_presentation_calls(); }
     void stop() override { session_->stop(); }
     bool request_save(LiveSession::SaveSink sink) override { session_->request_save(std::move(sink)); return true; }
     std::vector<std::string> tick_hashes() const override { return session_->tick_hashes(); }

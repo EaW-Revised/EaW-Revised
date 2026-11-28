@@ -190,13 +190,10 @@ struct ShotProfileBuilder final {
                 shot.disable_engines_frames = frames.value();
             }
         }
-        // IS-01: a stun on detonation. IS-08: a stun with a radius is not modelled (no M2
-        // projectile authors one); the loader refuses it rather than stun only the unit hit.
+        // IS-01: a stun on detonation. IS-08: a positive Projectile_Ion_Stun_Radius stuns the enemies within it.
         if (projectile.ion_stun) {
-            if (projectile.ion_stun_radius && projectile.ion_stun_radius->raw() != 0) {
-                return ShotResult::failure(failure("projectile '" + projectile.id + "' has an ion stun radius (IS-08)"));
-            }
             tactical::IonStunShot stun;
+            stun.radius = Fixed::from_raw(std::max<std::int64_t>(projectile.ion_stun_radius.value_or(Fixed{}).raw(), 0));
             const auto seconds = projectile.ion_stun_duration.value_or(Fixed{});
             stun.frames = static_cast<std::uint32_t>(std::max<std::int64_t>(seconds.raw(), 0) * 30 / Fixed::scale);
             // IS-10: FoC range-checks neither reduction; only an absurd magnitude saturates here.

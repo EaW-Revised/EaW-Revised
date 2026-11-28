@@ -5,6 +5,7 @@
 #include "native_control_admission.hpp"
 #include "native_production_admission.hpp"
 #include "eawr/sim/galactic/production.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/gc_profile.hpp"
 
 #include <algorithm>
@@ -960,7 +961,11 @@ core::Result<void> GalacticSession::NativeActionBarrier::commit() {
 core::Result<void> GalacticSession::NativeActionBarrier::discard() {
     if (!state_ || state_->finished || state_->provider_active || !state_->independent_players.empty()
         || native_action_barrier_context.lock().get() != state_.get() || state_->world->impl_->failed) {
-        return invalid<void>("native phase discard requires its healthy unpublished serial barrier");
+        // Which precondition failed (diagnostic): a barrier after the per-player join keeps its joined players.
+        const std::string why = !state_ ? "no barrier" : state_->finished ? "finished" : state_->provider_active ? "provider active"
+            : !state_->independent_players.empty() ? (state_->independent_committed ? "after the per-player join (tail)" : "inside the per-player phase")
+            : native_action_barrier_context.lock().get() != state_.get() ? "not the owning thread's barrier" : "world failed";
+        return invalid<void>("native phase discard requires its healthy unpublished serial barrier (" + why + ")");
     }
     native_action_barrier_context.reset(); state_->finished = true;
     state_->world->impl_->native_barrier_active.store(false, std::memory_order_release);
@@ -1304,6 +1309,15 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::begin_native_
     if (state->base->victory()) state->victory = std::shared_ptr<const VictoryState>(state->base, &*state->base->victory());
     return core::Result<NativeActionShadow>::success(NativeActionShadow(std::move(state)));
 }
+namespace {
+// Diagnostics only: the (source, target) pairs an income edge table holds; walked only while the profile is on.
+std::size_t income_edge_rows(const session_detail::NativeIncomeEdges& edges) noexcept {
+    if (!gc_profile::enabled.load(std::memory_order_relaxed)) return 0;
+    std::size_t rows{};
+    for (const auto& row : edges) rows += row.size();
+    return rows;
+}
+}
 core::Result<GalacticSession::NativeActionShadow> GalacticSession::begin_native_actions(
     PlayerId player, std::size_t max_requests) const {
     if (native_shadow()) return invalid<NativeActionShadow>("explicit native player roots require a completed world barrier");
@@ -1315,12 +1329,20 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::begin_native_
     shadow.value().data_->player = player;
     shadow.value().data_->fiscal_schema = impl_->native_fiscal_schema;
     if (impl_->setup.fiscal) {
-        auto base_income = std::make_shared<std::vector<math::Fixed>>(); base_income->reserve(impl_->setup.planets.size());
-        for (std::size_t i = 0; i < impl_->setup.planets.size(); ++i) base_income->push_back(impl_->planet_base_credits(i));
-        shadow.value().data_->base_income = std::move(base_income);
+        {
+            const gc_profile::CopyScope copy_scope(gc_profile::Copy::shadow_base_income, impl_->setup.planets.size(), sizeof(math::Fixed));
+            auto base_income = std::make_shared<std::vector<math::Fixed>>(); base_income->reserve(impl_->setup.planets.size());
+            for (std::size_t i = 0; i < impl_->setup.planets.size(); ++i) base_income->push_back(impl_->planet_base_credits(i));
+            shadow.value().data_->base_income = std::move(base_income);
+        }
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::shadow_income_edges, income_edge_rows(impl_->income_edges),
+            sizeof(std::pair<std::size_t, std::size_t>));
         shadow.value().data_->income_edges = std::make_shared<const session_detail::NativeIncomeEdges>(impl_->income_edges);
     }
-    shadow.value().data_->graph = impl_->graph ? std::make_shared<const PlanetGraph>(*impl_->graph) : nullptr;
+    {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::shadow_graph, impl_->graph ? impl_->graph->nodes().size() : 0, sizeof(GraphNode));
+        shadow.value().data_->graph = impl_->graph ? std::make_shared<const PlanetGraph>(*impl_->graph) : nullptr;
+    }
     return shadow;
 }
 core::Result<GalacticSession> GalacticSession::create_lane_shell(const GalacticSession& live) {
@@ -1334,7 +1356,11 @@ core::Result<void> GalacticSession::refresh_lane(const GalacticSession& live) {
     const auto& src = *live.impl_; auto& dst = *impl_;
     dst.snapshot = src.snapshot.current(); dst.completed_tick = src.completed_tick; dst.clock = src.clock;
     dst.next_id = src.next_id; dst.next_native_invasion = src.next_native_invasion;
-    dst.native_invasions_enabled = src.native_invasions_enabled; dst.native_invasions = src.native_invasions;
+    dst.native_invasions_enabled = src.native_invasions_enabled;
+    {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_invasions, src.native_invasions.size(), sizeof(src.native_invasions.begin()->second));
+        dst.native_invasions = src.native_invasions;
+    }
     dst.native_invasion_transport_count = src.native_invasion_transport_count;
     // Deliveries decided by the lane reach the same AI-owned sinks; world application later suppresses duplicate delivery.
     dst.native_actor_changes_handler = src.native_actor_changes_handler;
@@ -1343,12 +1369,23 @@ core::Result<void> GalacticSession::refresh_lane(const GalacticSession& live) {
     dst.credit_notification_handler = src.credit_notification_handler;
     dst.native_movement_listener = src.native_movement_listener;
     dst.live_object_count = src.live_object_count; dst.system_hold = src.system_hold;
-    dst.population = src.population; dst.population_stale = src.population_stale;
+    {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_population, src.population.size(), sizeof(PopulationTotal));
+        dst.population = src.population; dst.population_stale = src.population_stale;
+    }
     dst.native_population_schema = src.native_population_schema; dst.native_income_schema = src.native_income_schema;
-    dst.native_fiscal_schema = src.native_fiscal_schema; dst.income_edges = src.income_edges;
-    if (src.production && dst.production) dst.production->players = src.production->players;
+    dst.native_fiscal_schema = src.native_fiscal_schema;
+    {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_income_edges, income_edge_rows(src.income_edges), sizeof(std::pair<std::size_t, std::size_t>));
+        dst.income_edges = src.income_edges;
+    }
+    if (src.production && dst.production) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_production_players, src.production->players.size(), sizeof(src.production->players[0]));
+        dst.production->players = src.production->players;
+    }
     dst.lane_base_credits.clear();
     if (src.setup.fiscal) {
+        const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_base_credits, src.setup.planets.size(), sizeof(math::Fixed));
         dst.lane_base_credits.reserve(src.setup.planets.size());
         for (std::size_t i = 0; i < src.setup.planets.size(); ++i) dst.lane_base_credits.push_back(src.planet_base_credits(i));
     }

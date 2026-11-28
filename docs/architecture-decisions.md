@@ -281,12 +281,15 @@ validation retains its original capacity; the common tactical router and checkpo
 seat representation retain shared-owner support for Galactic Conquest. See
 [seats and coop](galactic-architecture.md#seats-and-coop-galactic-conquest).
 
-In versus battles against AI, the other team's lead assigns all its active seats to control
-the AI units, share the fighting team's control as temporary allies, or spectate read-only;
-the fighting team retains auto-resolve. The conflict-scoped session command, effective
-battle assignment and observer perspective are replay/checkpoint state, with every peer
-participating in lockstep. Tactical admission uses the battle mapping; reconciliation uses
-original owners and clears temporary roles. Galactic ownership and diplomacy do not change.
+Every human seat whose faction is not in a battle must join one of its two sides before it
+starts (owner rules D11-D13; there is no spectate choice yet) (legacy EAWR-8082). Each seat decides for
+itself with a conflict-scoped session command; a seat that has not decided when the countdown
+ends joins the player team. A joiner shares the units of the side it joined with that side's
+players like a co-op teammate; the joiners of an AI side take all of that side's units, split
+among them, and the AI stops commanding it. The conflict-scoped command, the effective battle
+assignment and the deadline are replay/checkpoint state, with every peer participating in
+lockstep. Tactical admission uses the battle mapping; reconciliation uses original owners and
+clears the temporary assignments. Galactic ownership and diplomacy do not change.
 
 ## ADR-021: Galactic extension points are explicit contracts
 

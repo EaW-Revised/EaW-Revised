@@ -99,7 +99,7 @@ void BattleAudio::write_report(std::ostream& output) const {
            << space_.listener_z << ", \"available\": " << (spatial_audio_available_ ? "true" : "false")
            << ", \"spatial_starts\": " << spatial_starts_ << ", \"two_d_starts\": " << two_d_starts_
            << ", \"max_distance\": " << space_.max_distance << "}, \"listener\": "
-           << json(listener_text_) << ", \"voices_3d\": " << audio::Voices::voices_3d << ", \"max_voices\": " << max_voices_
+           << json(listener_text_) << ", \"voices_3d\": " << voices_.pool_3d() << ", \"max_voices\": " << max_voices_
            << ", \"stolen\": " << stolen_ << ", \"attacks\": " << attacks_
            << ", \"attached_moves\": " << attached_moves_;
     output << ", \"lifecycle\": {\"retained\": " << events_.size()
@@ -120,6 +120,37 @@ void BattleAudio::write_report(std::ostream& output) const {
         allocation_first = false;
     }
     output << "}";
+    // #8667: the voice pool's pressure, one row per second of battle and one per sound event.
+    output << ", \"voice_pressure\": {\"pool_3d\": " << voices_.pool_3d() << ", \"pool_2d\": " << audio::Voices::voices_2d
+           << ", \"soft_cuts\": " << soft_cuts_ << ", \"hard_cuts\": " << hard_cuts_ << ", \"soft_cut_exhausted\": " << soft_cut_exhausted_
+           << ", \"soft_cut_seconds\": " << soft_cut_seconds
+           << ", \"seconds\": [";
+    for (std::size_t index = 0; index < pressure_seconds_.size(); ++index) {
+        const auto& row = pressure_seconds_[index];
+        output << (index ? ", " : "") << "[" << row.second << ", " << row.requested << ", " << row.admitted << ", " << row.started
+               << ", " << row.stolen << ", " << row.refused_no_voice << ", " << row.refused_instance_limit << ", " << row.cut_early
+               << ", " << row.stopped_early << ", " << row.peak_3d << ", " << row.peak_2d << "]";
+    }
+    output << "], \"seconds_columns\": [\"second\", \"requested\", \"admitted\", \"started\", \"stolen\", \"refused_no_voice\", "
+           << "\"refused_instance_limit\", \"cut_early\", \"stopped_early\", \"peak_3d\", \"peak_2d\"], \"events\": {";
+    bool pressure_first = true;
+    for (const auto& [name, row] : pressure_events_) {
+        output << (pressure_first ? "" : ", ") << json(name) << ": {\"priority\": " << row.priority << ", \"requested\": " << row.requested
+               << ", \"admitted\": " << row.admitted << ", \"started\": " << row.started
+               << ", \"refused_no_voice\": " << row.refused_no_voice << ", \"refused_instance_limit\": " << row.refused_instance_limit
+               << ", \"stole\": " << row.stole << ", \"stolen_from\": " << row.stolen_from << ", \"stopped_early\": " << row.stopped_early
+               << ", \"cut_remaining_seconds\": " << row.cut_remaining_seconds << ", \"replaced_same_event\": " << row.replaced_same_event
+               << ", \"cut_age\": [" << row.cut_age[0] << ", " << row.cut_age[1] << ", " << row.cut_age[2] << ", " << row.cut_age[3]
+               << "], \"admission_refused\": {";
+        bool refused_first = true;
+        for (const auto& [result, count] : row.admission_refused) {
+            output << (refused_first ? "" : ", ") << json(result) << ": " << count;
+            refused_first = false;
+        }
+        output << "}}";
+        pressure_first = false;
+    }
+    output << "}}";
     std::uint64_t cinematic_focus_active = 0;
     for (const auto& [handle, state] : event_states_)
         if (state.reason == "engine_cinematic_focus" && events_.active(handle)) ++cinematic_focus_active;

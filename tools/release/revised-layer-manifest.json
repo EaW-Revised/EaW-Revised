@@ -142,8 +142,8 @@
       "sha256": "130d4580f2f5b385a3fdbbdd838aede58cd6a5e3e760ebd73b12a4866e38f314"
     },
     "Data/XML/RevisedPlanetSearch.xml": {
-      "size": 985,
-      "sha256": "29ff3bf55e44d831f9da07c212b7c2253921f494cf718a8bcfebfb4f00533059"
+      "size": 1203,
+      "sha256": "d4c0dc2125bd528de275c1e65d42e731a47b3afaa4ecfa75c461e57887834916"
     },
     "Data/XML/RevisedTweaks.xml": {
       "size": 261,
@@ -216,6 +216,10 @@
     "Data/XML/RevisedGiftSFX.xml": {
       "size": 1337,
       "sha256": "8b48b40d93f22e387a8214d729a0198f22137088914f188807a0851c78e75859"
+    },
+    "Data/XML/RevisedIncomeBreakdown.xml": {
+      "size": 1401,
+      "sha256": "50720d6db672d6b557bf611e8b2e2e2c9ede49af88e26b40c5fe191a9ca2d672"
     }
   }
 }

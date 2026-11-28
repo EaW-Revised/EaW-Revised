@@ -167,6 +167,7 @@ struct GameplaySettings final {
     bool fit_radar_to_galaxy{true}; // WGUI-177 / DEV-9: galactic radar expansion, on by default (the original's fixed frame is the opt-out).
     bool space_pauses_galactic{true}; // DEV-13: off restores Space as the cinematic tour.
     int gc_battle_colours{0}; // 0: faction-coloured units, 1: participant-coloured units.
+    int battle_audio_voices{0}; // #8667: 0 Auto, 1 the original's 32 3D voices, 2 64, 3 128, 4 256, 5 128 and 6 256 with scaled per-sound limits (deviations above 32).
     int galactic_build_tray{-1}; // GBT-13: -1 follows the layer's default (untouched), 0 off, 1 on (a player's choice).
     int hover_owner_names{1}; // -1 retains the saved mode-dependent choice (MP on, solo off), 0 off, 1 on.
     bool right_button_scroll{false};
@@ -339,6 +340,18 @@ struct SettingsLoad final {
 
 // What a battle takes from the settings: the four bus gains (0..1) and the tactical speed step.
 // The viewer's audio buses and live session read these, so the mapping has one definition.
+// #8667: the 3D voice pool a battle opens with for a `gameplay.battle_audio_voices` choice (0 Auto, 1 32, 2 64, 3 128, 4 256).
+// The original has 32 on every sound path (the debug build); larger pools are a project deviation.
+// Choices 5 and 6 are 128 and 256 voices with the per-sound instance limits of 3D sounds scaled by the pool over 32: a
+// project deviation on top of the larger pool, off in every other choice.
+inline constexpr int battle_audio_voice_choices = 7;
+inline constexpr std::size_t battle_audio_auto_voices = 128;
+[[nodiscard]] constexpr std::size_t battle_audio_voice_pool(const int choice) noexcept {
+    constexpr std::size_t sizes[battle_audio_voice_choices] = {battle_audio_auto_voices, 32, 64, 128, 256, 128, 256};
+    return sizes[choice < 0 || choice >= battle_audio_voice_choices ? 0 : choice];
+}
+[[nodiscard]] constexpr bool battle_audio_scaled_limits(const int choice) noexcept { return choice >= 5 && choice < battle_audio_voice_choices; }
+
 struct SessionValues final {
     double master_gain{};
     double sfx_gain{};

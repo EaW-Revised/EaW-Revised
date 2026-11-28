@@ -71,6 +71,7 @@ void GalacticSession::Impl::publish_surface_arrivals(const PlanetId planet,
     for (const auto& row : arrivals)
         target->landed_transports.push_back({row.id, row.owner, false, false});
     dirty[static_cast<std::size_t>(StateSection::observer)] = true;
+    for (const auto& row : arrivals) resync_auto_spy_group(row.id); // WGUI-181: the linked group's range compare
 }
 
 void GalacticSession::Impl::sync_observer_control(const std::size_t control_index) {
@@ -129,7 +130,10 @@ void GalacticSession::Impl::unpublish_surface_departures(const PlanetId planet,
     std::erase_if(target->landed_transports, [&](const auto& row) {
         return std::find(departures.begin(), departures.end(), row.id) != departures.end();
     });
-    if (target->landed_transports.size() != count) dirty[static_cast<std::size_t>(StateSection::observer)] = true;
+    if (target->landed_transports.size() != count) {
+        dirty[static_cast<std::size_t>(StateSection::observer)] = true;
+        for (const auto id : departures) resync_auto_spy_group(id); // WGUI-181: the group is no longer linked
+    }
 }
 
 std::optional<PlayerId> GalacticSession::Impl::intelligence_source_owner(EntityId source) const {

@@ -6,6 +6,7 @@
 // simulation) is.
 
 #include "ai_engine_internal.hpp"
+#include "eawr/script/foc/galactic_ai_lane_role.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -330,7 +331,34 @@ bool Engine::in_freestore(const ViewUnit& unit, tactical::PlayerId player) const
     const PlayerAi* ai = player_ai(player);
     // SAE-11: an admitted purchase stays reserved until its TaskForce attaches it.
     if (ai != nullptr && unit.purchase_token != 0 && ai->reserved_pool_tokens.contains(unit.purchase_token)) return false;
+    // WTA-24: a unit with locked movement is not the free store's until the locked order is over. Every player's locks
+    // count: the lock is filed under the owner at commit time (and, after a restore, under the owner at that time),
+    // so a unit that changed owner since is still held.
+    if (order_locked(unit.id)) return false;
     return ai == nullptr || !ai->assigned.contains(unit.id);
+}
+
+bool Engine::order_locked(sim::EntityId unit) const {
+    for (const PlayerAi& listed : players_) {
+        const PlayerAi* player = player_ai(listed.player);
+        if (player != nullptr && player->order_locks.contains(unit)) return true;
+    }
+    return false;
+}
+
+// WTA-24 (L-57): the lock acts on an AI player's mobile object that is not locked already (locks do not stack). A craft
+// is locked through its squadron. The caller resolves the lock key with the same rule (squadron container else the unit).
+OrderLockCheck Engine::order_lock_check(sim::EntityId unit) const {
+    const ViewUnit* actor = host_->view ? host_->view->find(unit) : nullptr;
+    if (actor == nullptr) return OrderLockCheck::dead;
+    if (actor->craft) {
+        actor = host_->view->find(actor->squadron);
+        if (actor == nullptr) return OrderLockCheck::dead;
+    }
+    if (!runs_player(actor->owner)) return OrderLockCheck::not_ai;
+    const AiType* type = host_->type(actor->type);
+    if (type == nullptr || !type->locomotor) return OrderLockCheck::immobile;
+    return order_locked(actor->id) ? OrderLockCheck::already_locked : OrderLockCheck::ok;
 }
 
 bool Engine::unit_service(const ViewUnit& unit, tactical::PlayerId player) const {
@@ -679,6 +707,7 @@ void Engine::apply_operation(const CrossOwnerOp& op) {
 }
 
 void Engine::apply_native_records_changed(const std::uint32_t owner, const std::uint32_t kind) {
+    galactic_ai_lane_trip();
     auto& bits = native_record_dirty_groups_[owner];
     if (kind == touch_only_kind) { native_record_header_dirty_ = true; return; }
     bits |= std::uint64_t{1} << kind;
@@ -687,6 +716,7 @@ void Engine::apply_native_records_changed(const std::uint32_t owner, const std::
 }
 
 void Engine::apply_native_record_changed(const std::uint32_t owner, const std::uint32_t kind, const std::uint64_t key) {
+    galactic_ai_lane_trip();
     core::RecordDigest::Bytes bytes;
     core::RecordDigest::append(bytes, key);
     native_record_dirty_keys_.emplace(owner, kind, std::move(bytes));

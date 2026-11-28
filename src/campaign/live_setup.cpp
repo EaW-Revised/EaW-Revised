@@ -997,7 +997,8 @@ void install_live_ability_services(CampaignSetupServices& services,
             const auto& original = original_for(binding.original_type);
 #endif
             auto sabotage_cost = number(data::retail::single(original, "Sabotage_Cost_Credits"), Fixed{});
-            if (!sabotage_cost || sabotage_cost.value().raw() < 0) return refuse<gc::GalacticAbilitySetup>("invalid sabotage cost");
+            // WGCH-97: the loader keeps any authored signed cost; a cost below one is simply not a sabotage target (legacy #8529).
+            if (!sabotage_cost) return refuse<gc::GalacticAbilitySetup>("invalid sabotage cost");
             if (sabotage_cost.value().raw() > 0) result.sabotage_costs.push_back({binding.id, sabotage_cost.value()});
             const auto* cost_node = data::retail::single(original, "Neutralization_Cost");
             const auto parsed_cost = cost_node ? data::retail::float_value(cost_node->raw_text) : std::nullopt;

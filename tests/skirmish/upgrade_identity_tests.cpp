@@ -311,7 +311,14 @@ int stock_contract() {
     for(const auto& entry:stock) input.types.push_back(entry.name);
     for(const auto* name: {"US_Cloaking_Generator_L1_Upgrade","US_Cloaking_Generator_L2_Upgrade"}) input.types.push_back(name);
     auto tables=eawr::units::load_unit_tables(input); if(!tables) return 2;
-    auto rules=eawr::skirmish::economy_rules({}, {}, tables.value());
+    // SSU-09: the stock Lua names capture points, which the load now carries as lookup-only types; as in every real start
+    // (skirmish and campaign), the match declares its neutral player.
+    eawr::skirmish::SkirmishStart neutral_start;
+    neutral_start.setup.players={{1,0,eawr::skirmish::faction_id("Underworld"),1},{2,1,eawr::skirmish::faction_id("Neutral"),1}};
+    eawr::skirmish::StartInputs inputs;
+    eawr::skirmish::StartFaction neutral_faction; neutral_faction.name="Neutral"; neutral_faction.neutral=true;
+    inputs.factions.push_back(neutral_faction);
+    auto rules=eawr::skirmish::economy_rules(neutral_start, inputs, tables.value());
     if(!rules) {std::cerr<<rules.error().message<<'\n'; return 2;}
     expect(std::none_of(rules.value().load_notes.pending.begin(), rules.value().load_notes.pending.end(), [](const auto& note) {
         return note.code == "EAWR-LOAD-0355";
@@ -375,8 +382,8 @@ int stock_contract() {
         const auto station=eawr::skirmish::type_id("Skirmish_Underworld_Star_Base_"+std::to_string(level));
         std::erase_if(economy.income,[station](const auto& stream){return stream.source==station;});
     }
-    economy.players={{1,Fixed::from_raw(50000*Fixed::scale),25,false,{},5,5}};
-    t::TacticalSetup setup; setup.seed=1034; setup.players={{1,0,faction,1}};
+    economy.players={{1,Fixed::from_raw(50000*Fixed::scale),25,false,{},5,5},{2,Fixed::from_raw(0),25,false,{},5,5}};
+    t::TacticalSetup setup; setup.seed=1034; setup.players={{1,0,faction,1},{2,1,eawr::skirmish::faction_id("Neutral"),1}};
     setup.units={{1,eawr::skirmish::type_id("Skirmish_Underworld_Star_Base_5"),1,{},eawr::sim::math::identity_quat(),{}}};
     auto session=t::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, {}, economy);
     expect(static_cast<bool>(session),"stock purchase fixture creates");

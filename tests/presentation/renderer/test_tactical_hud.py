@@ -122,7 +122,7 @@ class TacticalHudStructure(unittest.TestCase):
 
     def test_the_shell_comes_from_game_data(self):
         hud = source_text("src/presentation/godot/ui/tactical_hud.cpp")
-        for call in ("load_command_bar(", "load_shell_anchors(", "load_mega_texture_atlas(",
+        for call in ("load_command_bar(", "load_shell_anchors(", "load_atlas(",
                      "hud_view_model(", "load_language_text_database("):
             self.assertIn(call, hud)
         # src/presentation/godot never touches std::filesystem (asset_io_boundary): the

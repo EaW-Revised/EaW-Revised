@@ -112,6 +112,9 @@ public:
     // Instance n >= 2 sets it around the game start so the game's user:// is its own. Default: ignored.
     virtual void set_appdata(const std::optional<fs::path>&) {}
     virtual void configure_watchdog(const fs::path&, bool) {}
+    // The folder where the manager drops its launch requests: a monitored child's poll runs when that folder changes
+    // (and on a slow safety timer), never on a fast fixed one. Default: ignored (the runner then polls on a timer).
+    virtual void watch_requests(const fs::path&) {}
     [[nodiscard]] virtual std::string watchdog_token() const { return {}; }
     [[nodiscard]] virtual bool session_closed() const { return false; }
     virtual bool start_detached(const fs::path&, const std::vector<std::wstring>&, const fs::path&) { return false; }

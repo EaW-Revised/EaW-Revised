@@ -31,9 +31,11 @@
 #include "eawr/campaign/live_conflict.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/foc/galactic_ai_lane_role.hpp"
 #include "eawr/core/perf_diag/feed_writer.hpp"
 #include "eawr/core/perf_diag/sim_feed.hpp"
 #include "eawr/core/perf_diag/thread_cpu.hpp"
+#include "eawr/core/build_identity.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "save_repository.hpp"
 #include "live_save_transport.hpp"
@@ -62,6 +64,12 @@
 namespace eawr::platform {
 namespace galactic = sim::galactic;
 using Clock = std::chrono::steady_clock;
+void configure_galactic_ai_lane_executor() {
+    campaign::set_galactic_ai_lane_executor_factory([]() -> std::shared_ptr<const sim::PartitionExecutor> {
+        const auto workers = std::clamp<std::size_t>(ThreadWorkerAdapter::hardware_worker_count() / 2, 1, 4);
+        return std::make_shared<ThreadWorkerAdapter>(workers, ThreadWorkerAdapter::Dispatch::by_cost);
+    });
+}
 
 namespace {
 // Fine feeds share the existing process-wide GC profiler. One session must not disable it while another is recording.
@@ -181,6 +189,18 @@ std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame& frame,
         || (issuer->player != pending->conflict.invader && issuer->player != pending->conflict.defender)
         || (pending->alert && pending->alert->local != issuer->player)) return std::nullopt;
     return LiveGameOrder{seat, galactic::BattleChoice{conflict, tactical}, {}};
+}
+
+std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame& frame, galactic::SeatId seat,
+    sim::EntityId conflict, bool first) {
+    const auto& join = frame.battle_join;
+    if (!frame.latest || !join || join->resolved || join->conflict != conflict
+        || std::find(join->pending.begin(), join->pending.end(), seat) == join->pending.end()) return std::nullopt;
+    const auto seats = frame.latest->seats();
+    const auto issuer = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat; });
+    if (issuer == seats.end() || !issuer->active || issuer->kind != galactic::SeatKind::human) return std::nullopt;
+    return LiveGameOrder{seat, galactic::JoinBattleSide{conflict,
+        first ? galactic::BattleJoinSide::first : galactic::BattleJoinSide::second}, {}};
 }
 
 std::string LiveAwaitedInput::describe() const {
@@ -492,6 +512,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
             }
             campaign::assign_unplaced_object_types(catalog, next, players);
             units::LoadInput input; input.catalog = &catalog; input.filesystem = &filesystem;
+            input.script_named_types = false; // SSU-09 applies to tactical sessions; this load only names galactic types
             for (const auto& [name, id] : players.types) { (void)id; input.types.push_back(name); }
             // The shared load answers only when it was made from these files and catalog and requested with exactly this list; otherwise load for this step.
             std::optional<units::UnitTables> own_vocabulary;
@@ -563,9 +584,15 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
         // Startup/reconstruction uses an inline adapter; live frame phases use
         // the session's actual worker adapter through the existing runtime seam.
         // These are resource ceilings, not gameplay pacing or stock-data limits.
+        // Async AI on its own thread: the window body runs on a lane thread with its own small worker pool. EAWR_GCAI_LANE=off keeps the body
+        // on the main thread (same schedule, same results); EAWR_GCAI_LANE=classic is a developer diagnostic with the pre-lane schedule (the
+        // body at the cut). It is not bitwise equal to builds before the lane and desyncs from default peers (galactic_ai_lane_setting).
+        const bool classic_schedule = script::foc::galactic_ai_lane_setting() == "classic";
+        configure_galactic_ai_lane_executor();
         auto runtime = campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, campaign_plan, {},
             std::make_shared<sim::InlineExecutor>(), *uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
-            ai_service_periods, script::foc::galactic_ai::standard_async_schedule, shared_tables);
+            ai_service_periods, classic_schedule ? script::foc::galactic_ai::standard_async_schedule : script::foc::galactic_ai::lane_async_schedule,
+            shared_tables);
         shared_tables.reset();
         if (!runtime) return Result::failure(runtime.error());
         installed_runtime = runtime.value();
@@ -783,7 +810,7 @@ public:
         if (const auto* conflict = session_->conflict()) {
             active_conflict_ = std::make_shared<const campaign::ConflictRecord>(*conflict);
             frame_.conflict = active_conflict_;
-            publish_battle_spectators();
+            publish_battle_join();
             frame_.battle = session_->battle()->snapshot();
             frame_.battle_lifetime = session_->battle_lifetime();
             battle_frame_ = {frame_.battle, frame_.battle, Clock::now()};
@@ -798,6 +825,7 @@ public:
         if (const auto progress = session_->auto_resolve_progress()) publish_progress(frame_, *progress);
         for (const auto& planet : snapshot->planets()) published_owners_.emplace(planet.id, planet.owner);
         session_->set_state_hasher(std::make_shared<ThreadStateHasher>());
+        session_->set_state_hash_policy(options_.step_driver ? sim::StateHashPolicy::always : options_.state_hash_policy); // #8432
         session_->set_technology_notice_handler([this](const auto& notice) {
             // SND-68/WGEP-130: the setter has already qualified a new unlock
             // batch and its local recipient. Never infer it from build choices.
@@ -820,21 +848,24 @@ public:
         if (!recovering) publish_preparation();
     }
 
-    // Seats whose whole human side took the spectate role of the active battle: they have no battle player and watch
-    // through the agreed observer perspective. Owner thread, beside the publication of the active conflict.
-    void publish_battle_spectators() {
-        frame_.battle_spectators.clear();
+    // The open join choice of the active battle (D11), or none once it is decided or when no seat has to choose. Owner
+    // thread, beside the publication of the active conflict.
+    void publish_battle_join() {
+        frame_.battle_join.reset();
         if (!frame_.conflict) return;
         const auto& state = session_->galaxy().seat_control();
-        if (!state || !state->battle || state->battle->conflict != frame_.conflict->id
-            || state->battle->role != galactic::BattleTeamRole::spectate || state->battle->observer_player == 0) return;
-        for (const auto& seat : session_->galaxy().seats()) {
-            if (!seat.active || seat.kind != galactic::SeatKind::human || seat.human_side_id != state->battle->choosing_side) continue;
-            const auto binding = std::find_if(frame_.conflict->seats.begin(), frame_.conflict->seats.end(),
-                [&](const auto& row) { return row.seat == seat.seat_id; });
-            if (binding != frame_.conflict->seats.end() && binding->player == 0)
-                frame_.battle_spectators.push_back({seat.seat_id, state->battle->observer_player});
+        if (!state || !state->battle || state->battle->conflict != frame_.conflict->id) return;
+        const auto& battle = *state->battle;
+        auto join = std::make_shared<LiveBattleJoin>();
+        join->conflict = battle.conflict; join->first_player = battle.first_player; join->second_player = battle.second_player;
+        join->started_tick = battle.started_tick; join->deadline_tick = battle.deadline_tick; join->resolved = battle.resolved;
+        if (!battle.resolved) for (const auto& row : battle.joins) {
+            if (row.side != galactic::BattleJoinSide::pending) continue;
+            const auto seat = std::find_if(session_->galaxy().seats().begin(), session_->galaxy().seats().end(),
+                [&](const auto& value) { return value.seat_id == row.seat; });
+            if (seat != session_->galaxy().seats().end() && seat->active) join->pending.push_back(row.seat);
         }
+        frame_.battle_join = std::move(join);
     }
 
     void publish_view_frames() {
@@ -975,6 +1006,7 @@ public:
         // of this process, and nothing joins its writer at process exit; #7109).
         // A bounded wait: a stuck trace file never holds the session end.
         if (auto& trace = gc_profile::TickTrace::instance(); trace.active()) static_cast<void>(trace.flush());
+        gc_profile::write_ai_stats_report_from_environment(); // diagnostics only: the AI counters of a live run (EAWR_PROFILE_GALACTIC_AI_REPORT)
     }
 
     core::Result<std::shared_ptr<const CampaignEndView>> consume_campaign_result(
@@ -1188,8 +1220,13 @@ public:
                 battle_pause_requests_.clear();
                 battle_base_types_.clear();
             }
+            else if (active_conflict_->seats != conflict->seats || active_conflict_->tactical.controllers != conflict->tactical.controllers) {
+                // D11: a join decided at the countdown's end changes the effective seat mapping and the controller roster of
+                // the running conflict; the published copy follows (the heavy per-battle state above is kept).
+                active_conflict_ = std::make_shared<const campaign::ConflictRecord>(*conflict);
+            }
             frame_.conflict = active_conflict_;
-            publish_battle_spectators();
+            publish_battle_join();
             if (options_.step_driver) {
                 battle_paused_ = session_->child_paused();
                 // A request ends when the agreed state equals it, a refusal of its seat is published (below), or one
@@ -1647,6 +1684,13 @@ public:
                 // #3035: ascending after the queued input section; outside every state hash.
                 if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat);
                     captured && identity) { saved.value().sections.push_back(save_detail::encode_campaign(*identity)); extended = true; }
+                // #8648: which build wrote the save, so a refusal later can say "another version" instead of blaming mods. Last: id 0x8003.
+                if (captured) {
+                    const auto build = core::build_identity();
+                    saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
+                        std::vector<std::uint8_t>(build.begin(), build.end())});
+                    extended = true;
+                }
                 if (captured && extended) captured = checkpoint::write_checkpoint(saved.value());
             }
             if (!captured) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = captured.error(); }
@@ -2401,15 +2445,9 @@ std::shared_ptr<TacticalFeed> LiveGameSession::battle_feed(sim::EntityId conflic
     if (!record || record->id != conflict) return {};
     const auto binding = std::find_if(record->seats.begin(), record->seats.end(), [seat](const auto& row) { return row.seat == seat; });
     if (binding == record->seats.end()) return {};
-    // A spectating seat commands nothing (player 0: every submit, source and observer hook of the feed stays inert) but
-    // reads the agreed observer perspective's fog, like the observer view of the simulation (seat_battle_view).
-    auto view = binding->player;
-    if (view == 0) {
-        const auto& watching = impl_->frame_.battle_spectators;
-        const auto found = std::find_if(watching.begin(), watching.end(), [seat](const auto& row) { return row.seat == seat; });
-        if (found != watching.end()) view = found->observer;
-    }
-    return std::make_shared<Impl::Feed>(impl_, record, seat, binding->player, view);
+    // A seat whose join is still open has no battle player yet and gets no feed.
+    if (binding->player == 0) return {};
+    return std::make_shared<Impl::Feed>(impl_, record, seat, binding->player, binding->player);
 }
 void LiveGameSession::battle_ready(sim::EntityId conflict) {
     { const std::lock_guard lock(impl_->mutex_);
@@ -2676,7 +2714,14 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
         options.reserved_autosave = player_load && name == "Auto Save"; // WGS-64/142: marks the restore prologue
         const ThreadWorkerAdapter executor(impl_->options_.workers);
         auto restored = checkpoint::load_game_checkpoint(bytes, identities, options, executor, name);
-        if (!restored) return Result::failure(restored.error());
+        if (!restored) {
+            auto refusal = restored.error();
+            // #8648: a restore refused (config, settings, content) for a save another build wrote is a version difference.
+            if (!refusal.source_id)
+                if (const auto saved = checkpoint::parse_checkpoint(bytes, name); saved)
+                    checkpoint::attribute_build(refusal, saved.value(), core::build_identity());
+            return Result::failure(std::move(refusal));
+        }
         // #8171: a multiplayer restore settles an unenterable battle through the auto-resolver on every peer.
         if (restored.value().session.galaxy().multiplayer() && !restored.value().session.has_auto_resolver())
             return Result::failure(diagnostic("EAWR-SAVE-0104", "A multiplayer game needs an auto-resolver to settle a battle that cannot be entered."));
@@ -2721,6 +2766,9 @@ UnattendedAdvance advance_unattended(LiveGameSession& live, const std::uint64_t 
     while (!(out.reached = live.wait_for(tick, std::chrono::milliseconds(200)))) {
         const auto now = Clock::now();
         if (now - began >= timeout) { out.timed_out = true; return out; }
+        // #8589: a failed session never publishes again, and wait_for then returns at once without reaching the tick: without
+        // this the loop spun hot until the timeout (30 minutes in the headless tool) before the failure was reported.
+        if (live.failure()) return out;
         const auto frame = live.frame();
         if (frame.session_tick != last_tick) { last_tick = frame.session_tick; moved_at = now; }
         const auto waiting = awaited_input(frame);
@@ -2797,10 +2845,8 @@ std::shared_ptr<const CampaignLoadingView> LiveGameSession::loading(sim::galacti
     if (local == seats.end() || !local->active || local->kind != galactic::SeatKind::human) return {};
     const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
         [seat](const auto& row) { return row.seat == seat; });
-    // A spectating seat (its side took the spectate role) loads the same battle, so it gets the same loading view.
-    const bool watching = std::any_of(frame.battle_spectators.begin(), frame.battle_spectators.end(),
-        [seat](const auto& row) { return row.seat == seat; });
-    if (binding == frame.conflict->seats.end() || (!watching && (!binding->player || binding->player != local->player))) return {};
+    // A seat that joined a side loads the same battle as the side's own seats (its battle player is the joined side).
+    if (binding == frame.conflict->seats.end() || !binding->player) return {};
     return impl_->loading_.view();
 }
 LiveSaveMenuFacts LiveGameSession::save_menu_facts() const {
@@ -2878,6 +2924,8 @@ std::vector<std::string> LiveGameSession::tick_hashes() const {
     std::vector<std::string> result;
     result.reserve(impl_->hashes_.size());
     for (const auto& hash : impl_->hashes_) result.push_back(hash.get());
+    // #8432: a skipped tick has no hash and the state moved on, but the current state is the last tick's state.
+    if (!result.empty() && result.back().empty() && impl_->session_) result.back() = impl_->session_->state_sha256();
     return result;
 }
 galactic::GalacticReplay LiveGameSession::record() const {

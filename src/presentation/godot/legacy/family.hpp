@@ -51,6 +51,9 @@ struct Family final {
     // The vertex stage reads the scene wind and clock (#147), which the
     // renderer binds as eawr_wind and eawr_scene_time.
     bool reads_wind{};
+    // The pixel stage samples the scene's sky cube (a reflection of the background), which the renderer binds as
+    // eawr_sky_cube on every material of the family; a scene without one binds a black cube.
+    bool reads_sky_cube{};
     // Texture bindings besides BaseTexture that the adapter samples. Each
     // must reach the upload as its own per-binding texture; the renderer
     // never substitutes the base texture for one (gate MULTITEX-01).

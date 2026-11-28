@@ -839,9 +839,23 @@ void ion_stun_content_errors() {
             && notes.front().message.find("skipped unit type") == std::string::npos,
         "IS-10: saturation leaves a warning that is not a skipped type");
 
-    // One bad object: a radius stun is refused (IS-08) on every projectile.
+    // IS-08: a stun radius binds (it is no longer a refusal) and the shot carries it.
+    {
+        auto radial = changed;
+        for (auto& projectile : radial.projectiles) projectile.ion_stun_radius = Fixed::from_raw(raw(50));
+        const auto bound = eawr::units::combat_table(radial);
+        expect(static_cast<bool>(bound), "IS-08: a projectile with an ion stun radius loads");
+        bool carried = false;
+        if (bound) {
+            for (const auto& profile : bound.value().profiles)
+                for (const auto& weapon : profile.weapons)
+                    if (weapon.shot && weapon.shot->ion_stun) carried = carried || weapon.shot->ion_stun->radius == Fixed::from_raw(raw(50));
+        }
+        expect(carried, "IS-08: the shot's stun carries the authored radius");
+    }
+    // One bad object: a stun longer than the supported hour is refused (IS-01) on every projectile.
     for (auto& projectile : changed.projectiles) {
-        projectile.ion_stun_radius = Fixed::from_raw(raw(50));
+        projectile.ion_stun_duration = Fixed::from_raw(raw(4000));
     }
     expect(!eawr::units::combat_table(changed), "content errors: strict (default) refuses the table");
     std::vector<eawr::core::Diagnostic> skipped;
@@ -850,7 +864,7 @@ void ion_stun_content_errors() {
         "content errors: a lenient load skips the bad types and reports them");
     if (!lenient || skipped.empty()) return;
     expect(skipped.front().message.find("skipped unit type") != std::string::npos
-            && skipped.front().message.find("IS-08") != std::string::npos,
+            && skipped.front().message.find("IS-01") != std::string::npos,
         "content errors: the report names the type and the cause");
     expect(lenient.value().profiles.size() + skipped.size() <= changed.units.size()
             && lenient.value().profiles.size() < combat.value().profiles.size(),

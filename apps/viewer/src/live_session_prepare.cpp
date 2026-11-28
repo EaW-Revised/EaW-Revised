@@ -16,6 +16,7 @@
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/presentation/ui/battle_colorization.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/units/unit_tables.hpp"
 
@@ -127,9 +128,7 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
     for (const auto& diagnostic : minimap_settings.diagnostics) // PROVISIONAL (#8359): a rejected Coop_Player_Colours list
         if (diagnostic.code == ui::diagnostic_codes::coop_player_colours)
             godot::UtilityFunctions::printerr(godot::String(core::format_diagnostic(diagnostic).c_str()));
-    gc_palette_.clear();
-    gc_seat_colours_.clear();
-    gc_model_seat_colours_.clear();
+    gc_side_colours_ = {};
     gc_seat_colours_ready_ = false;
     gc_colour_toggle_.reset();
     gc_follow_mate_ = options_.borrowed_battle
@@ -141,12 +140,8 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
         if (colon != std::string::npos && colon != 0 && colon + 1 < toggle.size())
             gc_colour_toggle_ = {std::strtod(toggle.c_str(), nullptr), toggle[colon + 1] == '1' ? 1 : 0};
     }
-    if (options_.borrowed_battle) {
-        if (auto palette = skirmish::read_lobby_colours(filesystem))
-            for (const auto& entry : palette.value()) gc_palette_.push_back(entry.rgb);
-    }
     // #3076: FoC enables unit colorization for the skirmish game mode only; a campaign battle runs without it.
-    colorization_enabled_ = !options_.borrowed_battle;
+    colorization_enabled_ = ui::battle_colorization_enabled(static_cast<bool>(options_.borrowed_battle), options_.fixture == "attract");
     const skirmish::Fixture& fixture = skirmish::m2_fixture();
     if (!options_.borrowed_battle && (options_.fixture == "replay") != !options_.replay_input.empty()) {
         failure = "--eawr-live-replay goes with --eawr-live-session replay, which needs it";
@@ -229,7 +224,8 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
     std::map<tactical::PlayerId, std::string> scoring_factions;
     for (const auto& player : setup_->players) scoring_factions.emplace(player.player_id, player_faction(player.player_id));
     if (!scoring_) {
-        auto scoring = BattleScoring::create(filesystem, catalog, *tables_, std::move(scoring_factions), std::string(map_path));
+        auto scoring = BattleScoring::create(filesystem, catalog, *tables_, std::move(scoring_factions), std::string(map_path), player_,
+            std::set<tactical::PlayerId>{player_});
         if (scoring) scoring_ = std::move(scoring).value();
         else scoring_failure_ = core::format_diagnostic(scoring.error());
     }
@@ -557,7 +553,7 @@ bool LiveSessionView::start(std::string& failure) {
             if (container) if (const auto* section = container.value().find(eawr::checkpoint::SectionId::presentation_hints)) {
                 const auto hints = viewer::decode_skirmish_save_hints(section->bytes);
                 if (hints && !hints->scoring.empty()) {
-                    auto candidate = scoring_->fresh();
+                    auto candidate = scoring_->fresh(true);
                     if (!candidate) {
                         godot::UtilityFunctions::printerr("EAWR battle scoring restore: ", godot::String::utf8(core::format_diagnostic(candidate.error()).c_str()));
                     } else if (auto restored = candidate.value()->load(hints->scoring); !restored) {

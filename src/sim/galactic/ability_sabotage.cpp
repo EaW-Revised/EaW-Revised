@@ -135,6 +135,7 @@ void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const C
     result.kind = AbilityKind::structure_sabotage;
     put(ability_host->results, std::move(result), [](const auto& p) { return p.actor; });
     touch_abilities();
+    voice_ability_result(GalacticFeedbackNotice::Kind::sabotage_success, actor.owner, prepared.planet, events.size()); // WGP-204
     event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event);
 }
 } // namespace eawr::sim::galactic

@@ -111,6 +111,52 @@ void routing_and_hash() {
     expect(!GameSession::from_replay(broken), "an invalid replay creates no game");
 }
 
+// #8432: StateHashPolicy::on_demand (solo play that compares no tick hash). A skipped tick returns no hash but the same
+// state, snapshot and record; any hash taken later (a save or checkpoint takes state_sha256(), a switch back to always
+// takes the next tick's) has the bytes the every-tick session produced for that tick, with and without a hasher.
+void hash_policy_on_demand() {
+    auto campaign = coop_campaign();
+    campaign.galaxy.debug_commands = true;
+    const auto setup = eawr::campaign::build_synthetic_campaign(campaign).value();
+    const auto commands = script(setup, 50);
+    const eawr::sim::InlineExecutor executor;
+    for (const bool hasher : {false, true}) {
+        const auto label = std::string(hasher ? "hasher: " : "inline: ");
+        auto always = GameSession::create(setup).value();
+        auto lazy = GameSession::create(setup).value();
+        expect(always.state_hash_policy() == eawr::sim::StateHashPolicy::always
+            && lazy.state_hash_policy() == eawr::sim::StateHashPolicy::always, label + "every tick hashes by default");
+        if (hasher) {
+            always.set_state_hasher(std::make_shared<eawr::platform::ThreadStateHasher>());
+            lazy.set_state_hasher(std::make_shared<eawr::platform::ThreadStateHasher>());
+        }
+        for (const auto& command : commands)
+            expect(static_cast<bool>(always.submit(command)) && static_cast<bool>(lazy.submit(command)), label + "command routed");
+        lazy.set_state_hash_policy(eawr::sim::StateHashPolicy::on_demand);
+        expect(lazy.state_hash_policy() == eawr::sim::StateHashPolicy::on_demand, label + "the policy is set");
+        std::vector<std::string> every;
+        for (int index = 0; index < 50; ++index) {
+            const auto full = always.step(executor).value();
+            const auto skipped = lazy.step(executor).value();
+            every.push_back(full.state_hash.get());
+            expect(!every.back().empty(), label + "an always tick carries its hash");
+            expect(skipped.state_hash.get().empty() && skipped.state_sha256.empty(),
+                label + "tick " + std::to_string(skipped.completed_tick) + ": an on_demand tick carries no hash");
+            expect(skipped.galaxy->sha256() == full.galaxy->sha256(), label + "the published snapshot is the same");
+            if (index % 7 == 6 || index == 49)
+                expect(lazy.state_sha256() == every.back(), label + "a hash taken after skipped ticks has the every-tick bytes");
+        }
+        expect(lazy.record().commands == always.record().commands, label + "the record is the same");
+        lazy.set_state_hash_policy(eawr::sim::StateHashPolicy::always);
+        for (int index = 0; index < 8; ++index) {
+            const auto full = always.step(executor).value();
+            const auto resumed = lazy.step(executor).value();
+            expect(resumed.state_hash.get() == full.state_hash.get() && !full.state_hash.get().empty(),
+                label + "back on always, the next tick's hash equals the every-tick hash");
+        }
+    }
+}
+
 namespace tactical = eawr::sim::tactical;
 namespace campaign = eawr::campaign;
 
@@ -690,6 +736,7 @@ int case_galactic_game_session_tests() {
     }
     synthetic_campaigns();
     routing_and_hash();
+    hash_policy_on_demand();
     allocator_extension();
     auto_resolve_seam();
     tactical_nesting();

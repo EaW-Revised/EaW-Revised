@@ -785,6 +785,7 @@ int main(int argc, char** argv) {
     test_arrival_vulnerability();
     test_recharge();
     test_recharge_limits();
+    test_hit_saturation();
     test_energy();
     test_segment();
     test_hostile_projectile_filter();

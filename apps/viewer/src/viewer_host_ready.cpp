@@ -519,6 +519,10 @@ void ViewerHost::ready_battle_setup() {
             if (slot->skirmish) return queue_saved_battle(request);
             auto campaign_options = GalacticMode::from_command_line();
             campaign_options.restore_save = GalacticMode::Options::RestoreSave{request.directory, request.name};
+            // #8577: the restore shares the menu's immutable content when the chain matches (mount() falls
+            // back to a fresh mount otherwise); a second Vfs + catalogue copy would stay resident beside it.
+            if (!viewer_profile_arguments().has("--eawr-gc-fresh-content"))
+                campaign_options.setup_content = skirmish_setup_->content();
             return start_galactic(std::move(campaign_options));
         };
         // MNU-34: the staging screen's chosen campaign entry (WGP-29: the set's entry of the chosen

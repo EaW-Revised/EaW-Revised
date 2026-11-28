@@ -32,6 +32,7 @@ void check(const bool condition, const std::string_view message);
 [[nodiscard]] const legacy::Uniform* uniform(const std::vector<legacy::Uniform>& uniforms, const std::string_view name);
 void registry_contracts();
 void source_contracts();
+void depth_range_contracts();
 void selector_contracts();
 void binding_contracts();
 void gloss_colorize_contracts();

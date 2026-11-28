@@ -964,4 +964,22 @@ void Engine::service_blocks() {
     clear_native_fault_context();
 }
 
+// WTA-24: a locked unit returns to the free store once the locked order is over: its movement ends, another order
+// replaces it (a cancel), or the unit is gone. From the grace on, the lock binds to the order the unit carries; the
+// order's issue tick tells a later order from the locked one. Units are judged in ascending ID; a squadron is locked
+// through its container, whose formation travel counts as its movement (EX-31).
+void Engine::service_order_locks() {
+    const WorldView& view = *host_->view;
+    for (const auto& [id, row] : ordered_runtime(&PlayerAi::order_locks)) {
+        const ViewUnit* unit = view.find(id);
+        bool over = unit == nullptr;
+        if (!over && frame_ >= row->frame + order_lock_grace_frames) {
+            if (!row->bound) { row->bound = true; row->issued = unit->order_issued; }
+            over = row->issued != unit->order_issued || (!unit->moving && !unit->formation_moving);
+        }
+        if (!over) continue;
+        for (auto& owner : players_) owner.order_locks.erase(id);
+    }
+}
+
 } // namespace eawr::script::foc::ai

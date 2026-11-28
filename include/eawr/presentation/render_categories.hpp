@@ -116,11 +116,11 @@ inline void begin_fighter_frame(std::uint64_t frame) noexcept {
 // but not yet seen by the registry (changed since the last batch update); `batch_off`: eligible while instanced hulls
 // are off (launch argument or a drawtype ablation), where no registry exists.
 enum class BatchReason : std::uint8_t {
-    batched, hidden, reserved_proxy, no_rid, no_resource, no_mesh, translated, non_opaque, billboard, opacity, posed,
+    batched, hidden, no_rid, no_resource, no_mesh, translated, non_opaque, billboard, opacity, posed,
     sticky, maturing, alone, unobserved, batch_off, count };
 inline constexpr std::size_t batch_reason_count = static_cast<std::size_t>(BatchReason::count);
 inline constexpr std::array<std::string_view, batch_reason_count> batch_reason_names{
-    "batched", "hidden", "reserved_proxy", "no_rid", "no_resource", "no_mesh", "translated", "non_opaque", "billboard",
+    "batched", "hidden", "no_rid", "no_resource", "no_mesh", "translated", "non_opaque", "billboard",
     "opacity", "posed", "sticky", "maturing", "alone", "unobserved", "batch_off"};
 inline constexpr std::size_t census_bucket_count = 5; // 1, 2, 3-4, 5-8, 9+
 [[nodiscard]] constexpr std::size_t census_bucket(const std::uint64_t value) noexcept {
@@ -164,7 +164,7 @@ struct Sample final {
     // colour-pass surfaces that one draw per group would remove; shadow figure is per cascade.
     std::uint64_t t1_visible_pieces{}, t1_visible_surfaces{}, t1_eligible_pieces{}, t1_groups{};
     std::uint64_t t1_collapsed_surfaces{}, t1_collapsed_shadow_surfaces{};
-    std::uint64_t t1_excluded_pass{}, t1_excluded_billboard{}, t1_excluded_proxy{}, t1_excluded_pose{};
+    std::uint64_t t1_excluded_pass{}, t1_excluded_billboard{}, t1_excluded_pose{};
     // Instanced hulls (opt-in): live groups, pieces drawn through them and the colour surfaces that saves.
     bool batch_enabled{}, batch_active{};
     std::uint64_t batch_groups{}, batch_members{}, batch_collapsed_surfaces{}, batch_joins{}, batch_leaves{};
@@ -293,7 +293,7 @@ inline void write_json(std::ostream& out, const Sample& sample) {
         << ",\"collapsed_surfaces\":" << sample.t1_collapsed_surfaces
         << ",\"collapsed_shadow_surfaces\":" << sample.t1_collapsed_shadow_surfaces
         << ",\"excluded_pass\":" << sample.t1_excluded_pass << ",\"excluded_billboard\":" << sample.t1_excluded_billboard
-        << ",\"excluded_proxy\":" << sample.t1_excluded_proxy << ",\"excluded_pose\":" << sample.t1_excluded_pose << "}}";
+        << ",\"excluded_pose\":" << sample.t1_excluded_pose << "}}";
     out << "}";
 }
 class Source final {

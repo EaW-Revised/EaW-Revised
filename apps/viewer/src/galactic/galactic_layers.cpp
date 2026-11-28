@@ -222,12 +222,14 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
             [](const auto& surface) { return surface.idle.has_value(); });
         if (idle == surfaces.end()) continue;
         bool loop = true;
+        presentation::animation::RateMod rate{};
         if (content) {
             const auto art = content->art.find(planet.id);
-            if (art != content->art.end()) loop = art->second.loop_idle;
+            if (art != content->art.end()) { loop = art->second.loop_idle; rate = art->second.idle_rate; }
         }
-        // WGP-09: the cursor keeps its own restart clock.
-        const double clock = planet.id == selection_cursor_id ? animation_time - selection_cursor.started : animation_time;
+        // WGP-09: the cursor keeps its own restart clock. Idle_Anim_00_Rate_Mod scales the clip clock of either.
+        const double clock = viewer::galactic::idle_rate_clock(
+            planet.id == selection_cursor_id ? animation_time - selection_cursor.started : animation_time, rate);
         auto sample_timer = measure_frame(FramePhase::sample);
         auto pose = idle->idle->sample({static_cast<float>(clock),
             loop ? animation::PlaybackMode::loop : animation::PlaybackMode::clamp, 0.0F});

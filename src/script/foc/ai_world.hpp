@@ -50,6 +50,7 @@ struct ViewUnit {
     bool formation_moving{};             // formation point travel for Lua order queries
     tactical::OrderKind order{tactical::OrderKind::none};
     sim::EntityId order_target{};
+    std::uint64_t order_issued{};        // the tick the current order was issued: names the order a lock holds (WTA-24)
     bool ai_excluded{};                  // TL-08: Prevent_AI_Usage(true); the AI's unit selection skips it
     bool container{};                    // a squadron's team container
     bool craft{};                        // a squadron member

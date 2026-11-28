@@ -315,6 +315,8 @@ struct LiveSessionView {
     void add_launch_slot(const vfs::Vfs&, const data::Catalog&, const std::string&, const skirmish::StartUnit&,
         const std::optional<skirmish::LobbyColour>&, tactical::TypeId = 0, bool = false, std::string_view = "launch");
     void note_spawned(tactical::TypeId) const {}
+    void note_slotless(sim::EntityId, tactical::TypeId, tactical::PlayerId) {}
+    void note_growth_failed(const std::string&, sim::EntityId) {}
     void note_preload_fallback(tactical::PlayerId, const std::string&, std::string_view);
     std::optional<std::size_t> grow_launch_slot(sim::EntityId, tactical::TypeId, tactical::PlayerId,
                                                 std::optional<std::uint64_t> stepped = std::nullopt);

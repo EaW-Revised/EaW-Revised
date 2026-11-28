@@ -66,6 +66,17 @@ struct PlanetIncomeForecast {
     // WGSI-11 / WGEP-12: the credits the view player's own siphon takes from this planet per income calculation (the
     // planet's income before the siphon times the siphon fraction); absent without an active siphon of the view player.
     std::optional<math::Fixed> siphoned;
+    // #6680 (GIB-01..03, docs/ui/income-breakdown.md): the planet's income as the fiscal cycle computes it, one row per
+    // mechanism and per income source object. The rows sum exactly to `actual`; a difference the named mechanisms do
+    // not explain is an `other` row. Derived from the same pure contribution the cycle pays; never encoded or hashed.
+    struct Line {
+        enum class Kind : std::uint8_t { base, black_market, source, gambling, alignment, political, trade, other, blocked };
+        Kind kind{};
+        TypeId source_type{}; // source and gambling rows: the income object's type
+        math::Fixed income;
+        friend bool operator==(const Line&, const Line&) = default;
+    };
+    std::optional<std::vector<Line>> breakdown;
     friend bool operator==(const PlanetIncomeForecast&, const PlanetIncomeForecast&) = default;
 };
 struct EconomyForecast {
@@ -77,8 +88,15 @@ struct EconomyForecast {
     std::optional<math::Fixed> adjusted_payment;
     std::optional<math::Fixed> trade_routes, alignment, political, corruption;
     std::vector<PlanetIncomeForecast> planets;
+    // #6680 GIB-03: the view player's positive-net credit multiplier (difficulty), applied to the faction aggregate.
+    std::optional<math::Fixed> credit_multiplier;
     friend bool operator==(const EconomyForecast&, const EconomyForecast&) = default;
 };
+// #6680 GIB-01/02: one planet's rows from its paid contribution, its basic income and its per-source rows (in summing
+// order). Every row is kept, zeros included; an `other` row carries what the named rows leave unexplained, so the rows
+// sum to `row.total`. Absent only on arithmetic overflow.
+[[nodiscard]] std::optional<std::vector<PlanetIncomeForecast::Line>> income_breakdown_rows(
+    const PlanetIncomeContribution& row, math::Fixed basic, std::span<const PlanetIncomeForecast::Line> sources);
 
 // Immutable columns written by a native player layer; absent columns borrow the
 // completed snapshot. This is a read adapter, never an authoritative owner.
@@ -288,6 +306,12 @@ public:
         }
         return economy_forecast_ ? &*economy_forecast_ : nullptr;
     }
+    // Draw-only read for the fog-off reveal view (a documented deviation): the per-planet rows the observer filter
+    // withheld (actual income and its breakdown for planets without income knowledge). Never consulted by the sim or the AI.
+    [[nodiscard]] const std::vector<PlanetIncomeForecast>* unfiltered_income_rows() const noexcept {
+        if (native_base_) return native_base_->unfiltered_income_rows();
+        return unfiltered_income_rows_ ? unfiltered_income_rows_.get() : nullptr;
+    }
     [[nodiscard]] const PoliticalControlSetup* control() const noexcept {
         if (native_base_) {
             if (const auto* changes = native_column(NativeColumn::control)) return &*changes->control;
@@ -419,6 +443,7 @@ private:
     // Derived observer-local presentation data, excluded from canonical bytes.
     std::shared_ptr<const std::vector<ObservedProductionOffer>> production_offers_;
     std::optional<EconomyForecast> economy_forecast_;
+    std::shared_ptr<const std::vector<PlanetIncomeForecast>> unfiltered_income_rows_;
     // Derived observer-local prepared facts; the campaign host remains a seam.
     std::optional<HeroActionMenus> hero_action_menus_;
     std::shared_ptr<const HeroActionMenus> live_hero_action_menus_;

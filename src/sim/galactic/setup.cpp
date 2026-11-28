@@ -56,13 +56,6 @@ void update_seat_control_policy(SeatControlState& state, const std::span<const S
             controller.kind = active ? FactionControl::human : controller.dropout;
         }
     }
-    // WGS-P08 (owner policy, #2115): an empty choosing team has no readiness vote to await.
-    if (state.battle && state.battle->role == BattleTeamRole::pending) {
-        const auto team = std::find_if(state.control.teams.begin(), state.control.teams.end(), [&](const auto& value) {
-            return value.side == state.battle->choosing_side;
-        });
-        if (team != state.control.teams.end() && team->lead.value == 0) state.battle->role = BattleTeamRole::spectate;
-    }
 }
 
 core::Result<void> validate_setup(const GalacticSetup& setup) {

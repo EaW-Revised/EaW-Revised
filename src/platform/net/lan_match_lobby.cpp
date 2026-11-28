@@ -175,6 +175,7 @@ bool TcpLanMatch::set_galactic_game(net::GalacticLobbyOptions options) {
         if (lobby_ || !galactic_ || !net::encode_galactic_lobby_game(options)) return false;
         const auto human = std::find_if(options.rows.begin(), options.rows.end(), [](const auto& row) { return row.human; });
         if (human == options.rows.end()) return false;
+        galactic_pick_ = options.campaign;
         galactic_host_game_ = std::move(options);
         return true;
     }
@@ -217,7 +218,9 @@ bool TcpLanMatch::lobby_galactic_game(const net::GalacticLobbyOptions& requested
         proposed.game = encoded.value(); proposed.seats = assignments;
         if (auto valid = net::validate_galactic_lobby(proposed, false, galactic_->campaigns(), galactic_->dialog_rows()); !valid)
             return lobby_feedback(std::move(valid));
-        return lobby_feedback(lobby_->configure_game(std::move(encoded).value(), std::move(assignments), lobby_->snapshot().revision));
+        const bool configured = lobby_feedback(lobby_->configure_game(std::move(encoded).value(), std::move(assignments), lobby_->snapshot().revision));
+        if (configured) galactic_pick_ = options.campaign;
+        return configured;
     }
 
 bool TcpLanMatch::lobby_galactic_checkpoint(const net::GalacticLobbyOptions& options,
@@ -765,7 +768,7 @@ void TcpLanMatch::reset_lobby() {
         gate_.reset();
         lobby_.reset(); lobby_result_.reset(); lobby_stream_ = nullptr; prepared_setup_.reset(); prepare_failed_game_.reset(); lobby_setup_accepted_ = false; lobby_room_committed_ = false;
         removed_peers_.clear(); known_edges_.clear(); mod_review_edges_.clear(); mod_review_state_sent_.clear(); closing_peers_.clear(); lobby_notice_.reset(); last_lobby_state_.reset(); identity_retry_at_ms_ = 0;
-        galactic_host_game_.reset(); galactic_start_.reset(); galactic_flush_started_.reset(); galactic_pending_start_.reset();
+        galactic_host_game_.reset(); galactic_pick_.clear(); galactic_start_.reset(); galactic_flush_started_.reset(); galactic_pending_start_.reset();
         if (galactic_) galactic_->release_prepare();
     }
 
@@ -1092,23 +1095,26 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
                     if (galactic_ && !galactic_->checkpoint_view())
                         for (const auto& candidate : galactic_->campaigns())
                             if (candidate.name == galactic_options->campaign) campaign = &candidate;
+                    // A LAN room reserves transport peers for the catalog maximum, so the selected campaign (or, for a saved game, the host's
+                    // picked campaign: what the room list shows) bounds admission. An online room's transport is sized as before and bounds itself.
+                    const bool staged = !online_options_ && io_->transport.tcp && io_->transport.tcp->staging_capacity();
                     if (campaign) {
-                        const auto row = net::galactic_lobby_newcomer_row(*galactic_options, *campaign, lobby_->snapshot(), galactic_->dialog_rows());
+                        const auto row = net::galactic_lobby_admission_row(*galactic_options, *campaign, lobby_->snapshot(), staged, galactic_->dialog_rows());
                         if (row) for (const auto& candidate : galactic_options->rows) if (candidate.player == *row) best = &candidate;
                     } else {
-                        std::ptrdiff_t best_count = 0;
-                        for (const auto& candidate : galactic_options->rows) {
-                            if (!candidate.human) continue;
-                            const auto count = std::count_if(lobby_->snapshot().seats.begin(), lobby_->snapshot().seats.end(),
-                                [&](const auto& seat) { return seat.selection.slot == candidate.player; });
-                            if (!best || count < best_count) { best = &candidate; best_count = count; }
-                        }
+                        const std::vector<sim::galactic::MpLobbyCampaign> none;
+                        const auto row = net::galactic_lobby_saved_admission_row(*galactic_options, galactic_ ? galactic_->campaigns() : none,
+                            galactic_pick_, lobby_->snapshot(), staged && galactic_, galactic_ ? galactic_->dialog_rows() : 0);
+                        if (row) for (const auto& candidate : galactic_options->rows) if (candidate.player == *row) best = &candidate;
                     }
                     // A row that is still an AI faction has no side yet: the room plans it when the seat is admitted.
                     const auto side = best ? net::galactic_lobby_side(*galactic_options, best->player) : std::nullopt;
                     if (!best) {
                         if (online_options_) { set_failure(diagnostic("EAWR-NET-1535", "Online staging has no player faction for this seat.")); return; }
-                        continue;
+                        auto rejected = net::encode_lobby_frame(net::LobbyRejected{{lobby_->snapshot().room, lobby_->snapshot().revision,
+                            net::LobbyReason::full, "This campaign has no room for another player."}});
+                        if (rejected) (void)io_->transport.send(peer, rejected.value());
+                        closing_peers_.insert(peer); removed_peers_.insert(peer); continue;
                     }
                     auto admitted = lobby_->admit(peer, admission_identity(peer, edge),
                         {lan_admission_name(lobby_->snapshot(), peer), best->faction, 0, side ? *side : 0U, best->player}, best->player, lobby_->snapshot().revision);

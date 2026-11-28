@@ -2107,7 +2107,8 @@ function Spawn()
     local e = members[5].Get_Parent_Object()
     grouping_ok = a == b and c == d and a ~= c and e ~= c and e ~= a and a.Get_Type() == wing and a.Is_Valid()
     lookup_ok = Find_First_Object('CRAFT') == members[1] and Find_First_Object('WING') == a
-    ship = Spawn_Unit(Find_Object_Type('SHIPX'), members[1], p)[1]
+    -- SSU-06: extra trailing arguments are ignored, as in the original
+    ship = Spawn_Unit(Find_Object_Type('SHIPX'), members[1], p, true, 'extra')[1]
     ship.Teleport({50, 60, 0})
     ship.Make_Invulnerable(true)
     weapon = Spawn_Special_Weapon('WEAPONX', p)
@@ -2273,10 +2274,10 @@ void mod_ai_calls() {
         function AnimBadIndex(object) object.Play_Animation('Idle', false, 'x') end
         function SkippedMethods(tf, object)
             skipped_tf_priorities = tf.Set_Targeting_Priorities('Custom_Set') == nil
-            skipped_tf_lock = tf.Lock_Current_Orders(true) == nil
-            skipped_object_lock = object.Lock_Current_Orders(true) == nil
             methods_continued = true
         end
+        function LockOne(object) lock_done = object.Lock_Current_Orders() == nil end
+        function LockForce(tf) tf.Lock_Current_Orders() lock_force_done = true end
         function InvulnOk(object, dead)
             invuln_on = object.Make_Invulnerable(true) == nil
             invuln_again = object.Make_Invulnerable(true) == nil
@@ -2514,11 +2515,12 @@ void mod_ai_calls() {
         expect(report && report.value().diagnostics.size() == 1,
             "RGC-112/125: invalid filters and unavailable cost metadata report a Lua error");
         if (std::string_view(query) == "InvalidQuery" && report && !report.value().diagnostics.empty())
-            expect(report.value().diagnostics.front().message.find("argument 1 'UNDEFINED_FILTER'") != std::string::npos,
-                "RGC-112: rejected filters identify the argument and authored name");
+            expect(report.value().diagnostics.front().message == "FindAllObjectsOfType -- unknown filter parameter 1."
+                && report.value().diagnostics.front().code == auth::codes::script_warning,
+                "RGC-112/RS-01: rejected filters identify the argument position in the original's text");
         if (report && !report.value().diagnostics.empty()) {
-            const std::string_view late_filter = std::string_view(query) == "LateCategoryAllQuery" ? "argument 2 'ALL'"
-                : std::string_view(query) == "LatePropertyAllQuery" ? "argument 2 'PROP_ALL'" : "";
+            const std::string_view late_filter = std::string_view(query) == "LateCategoryAllQuery" ? "unknown filter parameter 2."
+                : std::string_view(query) == "LatePropertyAllQuery" ? "unknown filter parameter 2." : "";
             if (!late_filter.empty()) expect(report.value().diagnostics.front().message.find(late_filter) != std::string::npos,
                 "RGC-112: a finite mask prevents decoding a later sentinel in the same namespace");
         }
@@ -2561,11 +2563,11 @@ void mod_ai_calls() {
             && report.value().diagnostics.front().message.find("Play_Animation") != std::string::npos,
             "TL-02: a wrong argument count or type is a script error naming Play_Animation");
     }
-    invoke(1, "SkippedMethods", {force(1), auth::Value{auth::Handle{foc::handle_game_object, 10}}}, 3);
-    for (const auto* name : {"skipped_tf_priorities", "skipped_tf_lock", "skipped_object_lock", "methods_continued"}) {
+    invoke(1, "SkippedMethods", {force(1), auth::Value{auth::Handle{foc::handle_game_object, 10}}}, 1);
+    for (const auto* name : {"skipped_tf_priorities", "methods_continued"}) {
         const auto value = scripts.value().read_global(1, name);
         expect(value && value.value() && std::get_if<bool>(&value.value()->data) && std::get<bool>(value.value()->data),
-            "EX-59: TaskForce targeting and object/TaskForce locks diagnose each skip, return no result and continue");
+            "EX-59: TaskForce targeting diagnoses its skip, returns no result and continues");
     }
     // TL-03: Make_Invulnerable(bool) queues one replay command per valid call (a dead object queues none);
     // every other argument shape is a script error naming the call and queues nothing.
@@ -2858,6 +2860,38 @@ void mod_ai_calls() {
             && bad_report.value().diagnostics.front().message.find("Despawn") != std::string::npos,
             "#7886: an argument is a script error naming Despawn and queues no command");
     }
+
+    // WTA-24, L-57 (legacy #732): Lock_Current_Orders queues the lock of an AI player's mobile object, warns on a second
+    // lock and raises for an object of a player without an AI; the TaskForce form locks each member that takes a lock.
+    {
+        const auto call = [&](std::uint64_t instance, const char* name, auth::ValueList arguments) {
+            expect(scripts.value().create_instance(instance, "CALLS.LUA").has_value(), "WTA-24: lock call instance");
+            auth::ScriptEvent event;
+            event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, instance, sequence++};
+            event.target = instance; event.kind = auth::ScriptEvent::Kind::call; event.name = name;
+            event.arguments = std::move(arguments);
+            expect(scripts.value().submit_event(std::move(event)).has_value(), "WTA-24: lock call queues");
+            return scripts.value().service(executor);
+        };
+        const auto not_ai = auth::Value{auth::Handle{foc::handle_game_object, 13}};
+        auto refused = call(9010, "LockOne", {not_ai});
+        expect(refused && refused.value().diagnostics.size() == 1 && refused.value().commands.empty()
+            && refused.value().diagnostics.front().message.find("Lock_Current_Orders") != std::string::npos,
+            "L-57: the lock of an object whose player has no AI is a script error naming Lock_Current_Orders");
+        auto first = call(9011, "LockOne", {object_handle});
+        expect(first && first.value().diagnostics.empty() && first.value().commands.size() == 1
+            && first.value().commands.front().verb == std::string(ai::verb_ai),
+            "WTA-24: a valid lock queues one ordered command and answers nothing");
+        if (first) expect(engine.after_service(first.value()).has_value(), "WTA-24: the lock commits");
+        expect(engine.order_locked(10), "WTA-24: the committed lock holds the object's movement");
+        auto again = call(9012, "LockOne", {object_handle});
+        expect(again && again.value().diagnostics.size() == 1 && again.value().commands.empty()
+            && again.value().diagnostics.front().code == auth::codes::script_warning,
+            "L-57: a second lock warns and queues nothing");
+        auto members = call(9013, "LockForce", {force(1)});
+        expect(members && members.value().diagnostics.empty() && members.value().commands.size() == 2,
+            "WTA-24: the TaskForce lock queues one lock per member that takes it (the locked one is left alone)");
+    }
 }
 
 
@@ -3010,6 +3044,53 @@ void named_team_authored_order() {
 // decide nothing. The engine reads content.types as the table; ai_setup builds it from the tables'
 // table_order, so a type-id sort of either reverses the list here.
 void category_team_table_order() {
+    // PL-20: logical purchase types keep their authored tech in ai_setup, and
+    // that metadata changes the existing selector's winner, not its proposal order.
+    for (const auto later_level : {0U, 8U}) {
+        World tech_world;
+        eawr::units::UnitTables tech_tables;
+        const auto low_id = skirmish::type_id("Tech_First");
+        const auto high_id = skirmish::type_id("Tech_Later");
+        for (const auto& [name, level] : std::array{
+                std::pair{"Tech_First", 2U}, std::pair{"Tech_Later", later_level}}) {
+            eawr::units::UnitType type;
+            type.id = name;
+            type.kind = eawr::units::UnitKind::squadron;
+            type.unit_ai = true;
+            type.tech_level = level;
+            tech_tables.units.push_back(std::move(type));
+        }
+        tech_world.host->setup.content.types = skirmish::ai_setup({}, {}, tech_tables).content.types;
+        tech_world.host->types.clear();
+        tech_world.host->types_by_name.clear();
+        for (const auto& type : tech_world.host->setup.content.types) {
+            tech_world.host->types.emplace(type.type_id, &type);
+            tech_world.host->types_by_name.emplace(type.name, &type);
+        }
+        const auto first = tech_world.view->units.front();
+        tech_world.view->units.clear();
+        auto unit = first;
+        unit.type = low_id;
+        tech_world.view->units.push_back(unit);
+        unit.id = 11;
+        unit.type = high_id;
+        tech_world.view->units.push_back(unit);
+        ai::TeamDef team;
+        team.types = {low_id, high_id};
+        team.min_count = 1;
+        team.max_count = 1;
+        ai::TaskForceDef force;
+        force.teams.push_back(std::move(team));
+        ai::PlanDef plan;
+        plan.taskforces.push_back(std::move(force));
+        ai::Engine engine(tech_world.host, {}, {plan});
+        ai::PlayerAi player;
+        player.player = 2;
+        ai::PotentialPlan potential;
+        expect(ai::EngineContractAccess::selection(engine, player, potential, 7)
+            && potential.units == std::vector<eawr::sim::tactical::TypeId>{later_level > 2 ? high_id : low_id},
+            "PL-20: authored logical-type tech reaches selection and outweighs earlier proposal order");
+    }
     World world;
     world.host->setup.content.types.clear();
     world.host->setup.content.categories = {{"FIGHTER", 1}, {"CORVETTE", 2}};
@@ -3121,6 +3202,16 @@ void required_category_unions() {
     auto plan = ai::build_plan(*world.host, "hide", "hide.lua", globals, notes);
     expect(plan && plan.value().required_categories == std::vector<std::uint64_t>{1, 6} && notes.size() == 2,
         "PL-14: separate rows stay separate; malformed unions are reported and omitted in full");
+    // A mod row that carries a TaskForce-style count suffix after the union is not a category list: the
+    // conversion reads "=", "1" and "30" as category names, so the whole row is reported and omitted while the
+    // plan itself still loads (#8622).
+    globals[9] = auth::Value{std::vector<auth::Value>{
+        auth::Value::text("Corvette | Fighter | Bomber = 1, 30")}};
+    std::vector<std::string> suffix_notes;
+    const auto suffixed = ai::build_plan(*world.host, "destroyunit", "destroyunit.lua", globals, suffix_notes);
+    expect(suffixed && suffixed.value().required_categories.empty() && suffix_notes.size() == 1
+            && suffix_notes.front().find("unknown required category") != std::string::npos,
+        "PL-14: a union row with a count suffix is reported and omitted in full, the plan still loads");
     if (!plan) return;
     ai::Engine engine(world.host, {}, {plan.value()});
     world.host->engine = &engine;
@@ -3671,6 +3762,124 @@ void reachable_target_contract() {
             expect(produce.size() == 2 && std::get<std::string>(produce[0].data) == "produce",
                 "FT-02: force production accepts the unconverted staging target");
         }
+    }
+}
+
+
+// RS-01: argument and lookup errors the original logs and answers nil from. The binding reports the original's
+// text as a nonfatal warning, answers nil and the Lua function runs on to its next line (the RaW BurnUnits
+// sequence: FindTarget with an undefined name, Find_Nearest with "SpaceStructure | Capital", then the plain
+// Find_Nearest that gives the plan its target).
+void retail_soft_error_contract() {
+    const auto count_warning = [](const auth::ServiceReport& report, const std::string& text) {
+        return std::count_if(report.diagnostics.begin(), report.diagnostics.end(), [&](const auto& diagnostic) {
+            return diagnostic.code == auth::codes::script_warning && diagnostic.message == text;
+        });
+    };
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        World world;
+        auto destination = world.view->units.front();
+        destination.id = 11;
+        destination.position.x = eawr::sim::math::Fixed::from_integer(25).value();
+        world.view->units.push_back(destination);
+        auto enemy = world.view->units.front();
+        enemy.id = 12; enemy.owner = 1;
+        enemy.position.x = eawr::sim::math::Fixed::from_integer(40).value();
+        world.view->units.push_back(enemy);
+        const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> {
+            return std::nullopt;
+        };
+        auto equations = ai::EquationSet::parse({{"query.xml", "<Root><Positive>1</Positive></Root>"}}, converters);
+        expect(equations.has_value(), "RS-01: equations parse");
+        if (!equations) return;
+        ai::AiData data;
+        data.equations = std::move(equations).value();
+        ai::Engine engine(world.host, std::move(data), {});
+        world.host->engine = &engine;
+        auto query_provider = std::make_shared<FindTargetFixture>();
+        query_provider->engine = &engine;
+        world.host->find_target_queries = query_provider;
+        ai::EngineContractAccess::find_target_fixture(engine);
+        auth::ModuleManifest modules;
+        expect(modules.add("SOFT.LUA",
+            "function Check(player, tf, object, requester)\n"
+            " first = FindTarget(tf, 'Prevent_Retreat_On_Priority_Target', 'Enemy_Unit | Enemy_Structure', 1.0)\n"
+            " second = Find_Nearest(object, 'SpaceStructure | Capital', player, false)\n"
+            " third = Find_Nearest(object, requester, false)\n"
+            " bogus = Find_Nearest(object, 'Zzz_Bogus | Capital', player, false)\n"
+            " accepted = Find_Nearest(object, 'Corvette | Fighter', requester, false)\n"
+            " wrong_kind = Find_Nearest(5, 'Corvette', player, false)\n"
+            " no_first = Find_Nearest(missing_value, player, false)\n"
+            " no_force = FindTarget(missing_value, 'Positive', 'Friendly_Unit', 1)\n"
+            " wrong_force = FindTarget(7, 'Positive', 'Friendly_Unit', 1)\n"
+            " known = FindTarget(tf, 'Positive', 'Friendly_Unit', 1)\n"
+            " no_name = Find_Player()\n"
+            " wrong_name = Find_Player(5)\n"
+            " unknown_faction = Find_Player('Zzz_Faction')\n"
+            " bad_filter = Find_All_Objects_Of_Type('Zzz_Filter')\n"
+            " no_filter = Find_All_Objects_Of_Type()\n"
+            " reached = true\n"
+            "end\n").has_value(), "RS-01: module loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+        if (!scripts) { expect(false, "RS-01: scheduler starts"); return; }
+        std::vector<eawr::core::Diagnostic> errors;
+        // register_globals installs the plan bindings (FindTarget, Find_Player, ...) as well.
+        foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+        expect(errors.empty() && scripts.value().create_instance(1, "SOFT.LUA").has_value(), "RS-01: bindings register");
+        auth::ScriptEvent event;
+        event.key = {1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_player, 2}},
+            auth::Value{auth::Handle{ai::handle_taskforce, 1}}, auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_player, 1}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "RS-01: call queues");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto report = scripts.value().service(executor);
+        expect(static_cast<bool>(report), "RS-01: the service completes");
+        if (!report) return;
+        const auto& answered = report.value();
+        expect(count_warning(answered, "FindTarget -- unrecognized perception function Prevent_Retreat_On_Priority_Target.") == 1,
+            "RS-01: FindTarget with an undefined perception name logs the original's text");
+        expect(count_warning(answered, "Find_Nearest - unknown game object type, properties mask or catefory SpaceStructure | Capital.") == 1,
+            "RS-01: Find_Nearest with SpaceStructure logs the original's text");
+        expect(count_warning(answered, "Find_Nearest - unknown game object type, properties mask or catefory Zzz_Bogus | Capital.") == 1,
+            "RS-01: Find_Nearest with a made-up mask logs the same text");
+        expect(count_warning(answered, "Find_Nearest - invalid type for parameter 1; expected game object, ai target or taskforce.") == 2,
+            "RS-01: Find_Nearest with a first argument of no object kind logs the original's text (number, nil)");
+        expect(count_warning(answered, "FindTarget -- Parameter 1 is not a valid taskforce.") == 2,
+            "RS-01: FindTarget with no task force logs the original's text (nil, number)");
+        expect(count_warning(answered, "Find_Player -- invalid number of parameters.  Expected 1, got 0.") == 1,
+            "RS-01: Find_Player without an argument logs the original's text");
+        expect(count_warning(answered, "Find_Player -- invalid type for parameter 1.  Expected string.") == 1,
+            "RS-01: Find_Player with a number logs the original's text");
+        expect(count_warning(answered, "FindAllObjectsOfType -- unknown filter parameter 1.") == 1,
+            "RS-01: Find_All_Objects_Of_Type with an unknown filter logs the original's text");
+        expect(count_warning(answered, "FindAllObjectsOfType -- Expected a filter parameter.") == 1,
+            "RS-01: Find_All_Objects_Of_Type without a filter logs the original's text");
+        expect(answered.diagnostics.size() == 11, "RS-01: the accepted mask, the valid FindTarget and an unknown faction log nothing else");
+        const auto is_nil = [&](const char* name) {
+            const auto value = scripts.value().read_global(1, name);
+            return value && value.value() && std::holds_alternative<std::monostate>(value.value()->data);
+        };
+        for (const char* name : {"first", "second", "bogus", "wrong_kind", "no_first", "no_force", "wrong_force", "no_name", "wrong_name",
+                                 "unknown_faction", "bad_filter", "no_filter"})
+            expect(is_nil(name), std::string("RS-01: the failing call answers nil: ") + name);
+        // The handle is copied out: read_global answers a temporary, so a pointer into it would dangle.
+        const auto handle_of = [&](const char* name) -> std::optional<auth::Handle> {
+            const auto value = scripts.value().read_global(1, name);
+            const auth::Handle* found = value && value.value() ? std::get_if<auth::Handle>(&value.value()->data) : nullptr;
+            return found != nullptr ? std::optional<auth::Handle>(*found) : std::nullopt;
+        };
+        const auto fallback = handle_of("third");
+        expect(fallback && fallback->id == 11,
+            "RS-01: the plain Find_Nearest after the failed ones still answers the target (BurnUnits third fallback)");
+        expect(handle_of("known").has_value(), "RS-01: a defined perception still answers");
+        const auto kept = handle_of("accepted");
+        expect(kept && kept->id == 11, "RS-01: a stock category mask is accepted");
+        const auto reached = scripts.value().read_global(1, "reached");
+        expect(reached && reached.value() && std::holds_alternative<bool>(reached.value()->data)
+            && std::get<bool>(reached.value()->data), "RS-01: the Lua function runs on past every failed call");
     }
 }
 

@@ -140,6 +140,24 @@ void EawrLanLobby::announce() {
         presence.game_type = impl_->host_options.game_type;
         presence.tcp_port = match_ ? match_->view().port : 0;
         presence.max_players = static_cast<std::uint32_t>(impl_->human_owners.size());
+        // A LAN campaign room reserves the catalog maximum but lists what the selected campaign admits (its playable factions, or a co-op
+        // campaign's human slots), so a multiplayer room reads N/3 as before. A saved game's room lists what a room of the host's own
+        // picked campaign listed before (the save's roster is its own). An online room lists its real transport size: the relay requires
+        // the published capacity to equal the room's.
+        if (match_->galactic_room() && impl_->join_selection.source() == model::LobbySourceKind::lan && impl_->galactic_backend
+            && impl_->galactic_backend->content_ready()) {
+            const auto& campaigns = impl_->galactic_backend->campaigns();
+            const bool saved = impl_->checkpoint_candidate.has_value() || impl_->galactic_backend->checkpoint_view().has_value();
+            if (saved) {
+                presence.max_players = net::galactic_lobby_saved_room_humans(campaigns, impl_->galactic_host_campaign, presence.max_players,
+                    impl_->staging_dialog_rows);
+            } else {
+                for (const auto& campaign : campaigns)
+                    if (campaign.name == impl_->galactic_campaign)
+                        presence.max_players = net::galactic_lobby_max_humans(campaign, presence.max_players, impl_->staging_dialog_rows);
+            }
+        }
+        impl_->listed_capacity = presence.max_players;
         if (!match_->galactic_room() && impl_->join_selection.source() == model::LobbySourceKind::lan) if (const auto room = match_->lobby_state()) {
             if (const auto choices = decode_lan_lobby_game(room->snapshot); choices)
                 presence.max_players = static_cast<std::uint32_t>(room->snapshot.seats.size() + choices.value().open_slots.size());

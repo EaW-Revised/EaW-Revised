@@ -73,7 +73,7 @@ std::optional<std::uint64_t> mask_of(const std::map<std::string, std::uint64_t, 
 }
 
 // FH-20: Find_Nearest.
-core::Result<ValueList> find_nearest(const Host& host, const ValueList& arguments) {
+core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, const ValueList& arguments) {
     if (arguments.empty() || arguments.size() > 4) return fail("Find_Nearest expects 1 to 4 arguments");
     // Parameter 1: a game object, an AI target or a TaskForce (#449), the source position; an
     // object source is left out of the search.
@@ -115,7 +115,14 @@ core::Result<ValueList> find_nearest(const Host& host, const ValueList& argument
             }
         }
     }
-    if (!origin) return fail("Find_Nearest - parameter 1 is already dead; cannot extract a position from it.");
+    if (!origin) {
+        // RS-01 (debug build): a first argument that is no game object, AI target or TaskForce at all is logged and
+        // answers nil. A handle of the right kind that no longer resolves keeps its own error (unverified).
+        if (as_handle(arguments[0], handle_game_object) == nullptr && as_handle(arguments[0], ai::handle_ai_target) == nullptr
+            && as_handle(arguments[0], ai::handle_taskforce) == nullptr)
+            return soft_error(context, "Find_Nearest - invalid type for parameter 1; expected game object, ai target or taskforce.");
+        return fail("Find_Nearest - parameter 1 is already dead; cannot extract a position from it.");
+    }
     const AiType* type_filter = nullptr;
     std::uint64_t property_mask = 0;
     std::uint64_t category_mask = ~std::uint64_t{0};
@@ -132,7 +139,8 @@ core::Result<ValueList> find_nearest(const Host& host, const ValueList& argument
             } else if (const auto type = host.types_by_name.find(key); type != host.types_by_name.end()) {
                 type_filter = type->second;
             } else {
-                return fail("Find_Nearest: unknown game object type, properties mask or category " + *name);
+                // RS-01 (debug build): the unknown name is logged (the original's spelling of the text) and answers nil.
+                return soft_error(context, "Find_Nearest - unknown game object type, properties mask or catefory " + *name + ".");
             }
             next = 2;
         }
@@ -275,6 +283,19 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         };
         if (auto added = scripts.register_binding(name, std::move(binding)); !added) errors.push_back(added.error());
     };
+    // FindPlanet(name) in a galactic AI host: the planet of that authored name (case does not matter; a repeated name
+    // answers its lowest ID), or nil when none matches. A missing or non-string name is a script error. The battle host
+    // answers FindPlanet from its own objects instead (register_battle_object_bindings).
+    if (host->galactic_planets_by_name) {
+        add("FindPlanet", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+            if (arguments.empty()) return fail("FindPlanet -- No planet name set");
+            const std::string* name = as_text(arguments[0]);
+            if (name == nullptr) return fail("FindPlanet -- Parameter 1 is not a valid string");
+            const auto found = host->galactic_planets_by_name->find(ai::upper_case(*name));
+            if (found == host->galactic_planets_by_name->end()) return none();
+            return one(handle(handle_game_object, found->second));
+        });
+    }
     add("Suspend_AI", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const auto* value = arguments.size() == 1 ? std::get_if<LuaNumber>(&arguments[0].data) : nullptr;
         if (value == nullptr) return fail("Suspend_AI expects one number");
@@ -330,18 +351,20 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         context.report(authoritative::codes::unsupported_api, "Remove_All_Text: no script text is hosted; script continues");
         return none();
     });
+    if (auto added = authoritative::register_string_compare(scripts); !added) errors.push_back(added.error());
     add("Get_Game_Mode", [host](BindingContext&, const ValueList&) {
         const auto domain = host->world != nullptr ? host->world->domain() : tactical::BattleDomain::space;
         return one(Value::text(domain == tactical::BattleDomain::land ? "Land" : "Space"));
     });
-    add("Find_Nearest", [host](BindingContext&, const ValueList& arguments) { return find_nearest(*host, arguments); });
+    add("Find_Nearest", [host](BindingContext& context, const ValueList& arguments) { return find_nearest(*host, context, arguments); });
     // legacy #1713 (RGC-119): the first live object whose current type is the named one, any owner. The view lists
     // objects in ascending identity (creation order; the retail active-object order is unverified), so the first match
     // is the lowest. nil when nothing matches or the name is unknown; a missing or non-string first argument is an
     // error and extra arguments are ignored.
     if (tactical_world_queries) add("Find_First_Object", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const std::string* name = arguments.empty() ? nullptr : as_text(arguments[0]);
-        if (name == nullptr) return fail("Find_First_Object expects an original type name");
+        // RS-01 (debug build): a first argument that is no string is logged (under the original's lookup name) and answers nil.
+        if (name == nullptr) return soft_error(context, "FindPlanet -- Parameter 1 is not a valid string");
         return first_object_of_type(*host, context, *name);
     });
     add("EvaluatePerception", [host](BindingContext& context, const ValueList& arguments) {
@@ -460,6 +483,28 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
     // and Parse only checks its arguments (the host's own contrast weights, FH-30, come from
     // the same function through load_contrast).
     if (install_type_lists) add("WeightedTypeList.Create", [](BindingContext&, const ValueList&) { return one(handle(handle_type_list, 1)); });
+    // OPC-C2 (#8641): EvaluateTypeList(player, AI target, weighted type list) answers, in the original, a table of one Boolean per list
+    // entry (the perception system's enemy-units bitfield at the target for the entry's type or category). The argument checks follow
+    // the original (debug build): a count other than three, a first parameter that is no player, a target whose object is gone and a
+    // third parameter that is no weighted type list are script errors; a second parameter that is no AI target answers nothing without an
+    // error. The type lists of this host are opaque (Parse keeps no entries) and the perception bitfield is not hosted, so the call
+    // notes that and answers nil, which the stock hero-plan scripts read as a weight of zero (Get_Target_Weight). Open on the fidelity
+    // list: real entries and the bitfield, with the hero plan attachment that is their only consumer.
+    if (install_type_lists) add("EvaluateTypeList", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() != 3)
+            return fail("Evaluate_Type_List: Invalid number of parameters.  Expected 3, got " + std::to_string(arguments.size()) + ".");
+        if (as_handle(arguments[0], handle_player) == nullptr)
+            return fail("Evaluate_Type_List: Invalid parameter type for parameter 1. Expected Player Wrapper.");
+        const Handle* target = as_handle(arguments[1], ai::handle_ai_target);
+        if (target == nullptr) return none();
+        if (host->engine != nullptr && host->engine->target(target->id) == nullptr)
+            return fail("Evaluate_Type_List: AI target location is defunct.");
+        if (as_handle(arguments[2], handle_type_list) == nullptr)
+            return fail("Evaluate_Type_List: Invalid parameter type for parameter 3. Expected weighted type list.");
+        context.report(authoritative::codes::unsupported_api,
+            "EvaluateTypeList: the type lists and the perception bitfield are not hosted; the call answers nil (a weight of zero)");
+        return none();
+    });
 }
 
 void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors, bool install_type_lists) {
@@ -1113,12 +1158,30 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (!serviced) return core::Result<ValueList>::failure(serviced.error());
         return none();
     });
-    for (const char* name : {"Lock_Current_Orders"}) {
-        object(name, [name = std::string(name)](BindingContext& context, const ValueList&) {
-            context.report(authoritative::codes::unsupported_api, name + " skipped: per-unit order locks are not hosted");
+    // WTA-24, L-57: Lock_Current_Orders() holds the unit's current movement: the free store and the plans do not take the unit
+    // back until the movement ends. Only an AI player's mobile object takes it (any other draws a script error) and a second
+    // lock only warns. The lock itself lands in the ordered commit, in order with the unit's own move.
+    object("Lock_Current_Orders", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        if (host->engine == nullptr) {
+            context.report(authoritative::codes::unsupported_api, "Lock_Current_Orders skipped: this host runs no AI player");
             return none();
-        });
-    }
+        }
+        switch (host->engine->order_lock_check(unit->id)) {
+        case ai::OrderLockCheck::ok: break;
+        case ai::OrderLockCheck::dead: return none();
+        case ai::OrderLockCheck::not_ai:
+            return fail("Lock_Current_Orders -- only an AI player's objects can lock their orders.");
+        case ai::OrderLockCheck::immobile:
+            return fail("Lock_Current_Orders -- this object cannot move, so it has no orders to lock.");
+        case ai::OrderLockCheck::already_locked:
+            context.report(authoritative::codes::script_warning, "Lock_Current_Orders -- the object's orders are already locked.");
+            return none();
+        }
+        context.issue_command(std::string(ai::verb_ai), {Value::text("lock_orders"), arguments[0]});
+        return none();
+    });
     // WTA-34: a team answers for its leader. Get_Current_Projectile_Type is the object weapon's
     // projectile (index 0 of Projectile_Types, the only one the tables keep); a unit without an
     // object weapon has no current projectile and answers nil.
@@ -1339,6 +1402,11 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const auto found = host->players.find(self);
         return one(boolean(found != host->players.end() && !host->ai(self) && !found->second->neutral));
     });
+    // OPC-C1 (#8641): Is_Neutral() answers the player's faction neutral flag (FH-20; the same flag Is_Human and Is_Enemy read). A
+    // player the battle does not know answers false, as Is_Human does.
+    player("Is_Neutral", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        return one(boolean(host->neutral(static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id))));
+    });
     player("Is_Ally", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const auto self = static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id);
         const Handle* other = arguments.size() == 2 ? as_handle(arguments[1], handle_player) : nullptr;
@@ -1467,11 +1535,20 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return core::Result<ValueList>::success(ValueList{number(ai::binary32_value(static_cast<std::uint32_t>(wrapper.id >> 32U))),
             number(ai::binary32_value(static_cast<std::uint32_t>(wrapper.id & 0xffffffffU))), number(ai::binary32_value(wrapper.aux))});
     });
-    if (install_type_lists) if (auto added = scripts.register_method(handle_type_list, "Parse", [](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+    if (install_type_lists) if (auto added = scripts.register_method(handle_type_list, "Parse", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
             const auto* names = arguments.size() == 3 ? std::get_if<std::vector<Value>>(&arguments[1].data) : nullptr;
             const auto* weights = arguments.size() == 3 ? std::get_if<std::vector<Value>>(&arguments[2].data) : nullptr;
-            if (names == nullptr || weights == nullptr || names->size() != weights->size()) {
-                return fail("WeightedTypeList.Parse expects two lists of one length");
+            // Debug build (GOL-18): the names drive the pass, so surplus weights are ignored; a name without a weight logs one
+            // warning and ends the pass, an entry that is not a text name with a number logs a warning and is skipped, and the
+            // script goes on. This host keeps no entries; the warnings are the contract (the same texts as the other two hosts).
+            if (names == nullptr || weights == nullptr) return fail("WeightedTypeList.Parse expects two lists");
+            for (std::size_t index = 0; index < names->size(); ++index) {
+                if (index >= weights->size()) {
+                    context.report(authoritative::codes::script_warning, "WeightedTypeList.Parse: types and weights are mismatched");
+                    break;
+                }
+                if (as_text((*names)[index]) == nullptr || !std::get_if<LuaNumber>(&(*weights)[index].data))
+                    context.report(authoritative::codes::script_warning, "WeightedTypeList.Parse: invalid entry " + std::to_string(index + 1));
             }
             return none();
         });

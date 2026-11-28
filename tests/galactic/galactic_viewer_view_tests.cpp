@@ -1839,6 +1839,66 @@ void pathfinder_slot_contracts() {
     assert(!ui::fleet_pathfinder(snapshot(), 1, 101, slots));
 }
 
+// Owner decision B (11-25): fog off (the reveal view) shows an enemy planet's ACTUAL income; fog on keeps the
+// observer filter (basic only unless the faction knows the income). Own planets show actual in both.
+void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
+    namespace gc = eawr::sim::galactic;
+    const auto whole = [](std::int64_t value) { return eawr::sim::math::Fixed::from_raw(value * eawr::sim::math::Fixed::scale); };
+    auto setup = synthetic_live_setup();
+    for (auto& planet : setup.planets) if (planet.id == 102) planet.owner = 2;
+    setup.observer.emplace();
+    setup.observer->human_observers = {1}; setup.observer->solo_reference_human = 1;
+    setup.observer->players.push_back({1, false, false, 0, 0, {}});
+    setup.observer->types.push_back({1, false, false, false});
+    for (const auto& planet : setup.planets) {
+        gc::ObserverPlanet row; row.planet = planet.id;
+        setup.observer->planets.push_back(row);
+        gc::ObserverRecord record{1, planet.id, planet.id == 101 || planet.id == 102};
+        // The own planet knows its income; the enemy planet is discovered without income knowledge.
+        if (planet.id == 101) record.mask |= gc::bit(gc::Intelligence::income);
+        setup.observer->records.push_back(record);
+    }
+    gc::EconomyForecast forecast;
+    forecast.player = 1;
+    for (const gc::PlanetId id : {gc::PlanetId{101}, gc::PlanetId{102}}) {
+        gc::PlanetIncomeForecast row;
+        row.planet = id; row.basic = whole(40); row.actual = whole(190);
+        // The sim's breakdown of that figure: the basic income plus the planet's structure sources.
+        row.breakdown = std::vector<gc::PlanetIncomeForecast::Line>{
+            {gc::PlanetIncomeForecast::Line::Kind::base, 0, whole(40)},
+            {gc::PlanetIncomeForecast::Line::Kind::source, 7, whole(150)}};
+        forecast.planets.push_back(row);
+    }
+    // The constructor derives observations for player 0 when none are given, so hand it the view player's.
+    const auto observations = std::make_shared<const std::vector<gc::ObservedPlanet>>(
+        gc::observed_planets(*setup.observer, setup.fleets, {1}));
+    const std::shared_ptr<const gc::GalacticSnapshot> truth(new gc::GalacticSnapshot(10, {}, setup.players,
+        setup.planets, setup.routes, setup.fleets, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, setup.observer, {}, {},
+        {}, observations, forecast));
+    const auto row_of = [](const gc::GalacticSnapshot& snapshot, gc::PlanetId id) -> const gc::PlanetIncomeForecast* {
+        const auto* value = snapshot.economy_forecast();
+        if (!value) return nullptr;
+        const auto row = std::find_if(value->planets.begin(), value->planets.end(), [id](const auto& item) { return item.planet == id; });
+        return row == value->planets.end() ? nullptr : &*row;
+    };
+    // Fog on: the enemy planet shows its basic income only, the own planet its actual income.
+    const auto* fogged_enemy = row_of(*truth, 102);
+    assert(fogged_enemy && fogged_enemy->basic == whole(40) && !fogged_enemy->actual && !fogged_enemy->breakdown);
+    const auto* fogged_own = row_of(*truth, 101);
+    assert(fogged_own && fogged_own->actual && *fogged_own->actual == whole(190));
+    // Fog off: both planets carry the actual figure, and the truth publication is untouched.
+    const auto revealed = reveal_snapshot(truth);
+    const auto* open_enemy = row_of(*revealed, 102);
+    assert(open_enemy && open_enemy->basic == whole(40) && open_enemy->actual && *open_enemy->actual == whole(190));
+    // The enemy row equals the owner's own row (actual and breakdown), and its breakdown rows sum to the actual figure.
+    assert(open_enemy->breakdown && open_enemy->breakdown->size() == 2);
+    assert((*open_enemy->breakdown)[0].income.raw() + (*open_enemy->breakdown)[1].income.raw() == open_enemy->actual->raw());
+    assert(open_enemy->actual == row_of(*revealed, 101)->actual && open_enemy->breakdown == row_of(*revealed, 101)->breakdown);
+    const auto* open_own = row_of(*revealed, 101);
+    assert(open_own && open_own->actual && *open_own->actual == whole(190));
+    assert(row_of(*truth, 102) && !row_of(*truth, 102)->actual);
+}
+
 int main() {
     invading_transports_leave_the_orbit_card_until_resolution();
     ggs_02_known_ground_counts_and_ggs_04_local_launches();
@@ -1861,6 +1921,7 @@ int main() {
     live_fleets_follow_observer_presence_and_transit_visibility();
     transit_reveal_range_and_path_context();
     galaxy_reveal_is_a_draw_only_omniscient_view();
+    fog_off_reveals_enemy_actual_income_fog_on_does_not();
     galaxy_reveal_leaves_a_seeded_session_untouched();
     transit_fixture_moves_before_repausing();
     live_transit_overrides_orbit_and_synthetic_interpolation();

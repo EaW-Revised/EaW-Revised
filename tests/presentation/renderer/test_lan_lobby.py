@@ -307,7 +307,7 @@ class LanLobbyStructure(unittest.TestCase):
         # room opens with staged capacity like a skirmish room, and it starts with the humans present.
         staging = (SRC / "lan_lobby_screen_staging.cpp").read_text(encoding="utf-8")
         internal = (SRC / "lan_lobby_screen_internal.hpp").read_text(encoding="utf-8")
-        self.assertIn("net::galactic_lobby_max_humans(*hostable, seat_limit, impl_->staging_dialog_rows)", staging)
+        self.assertIn("net::galactic_lobby_room_capacity(campaigns, impl_->galactic_host_campaign, online, seat_limit, impl_->staging_dialog_rows)", staging)
         self.assertIn("match_->configure_staging_capacity(true);", staging)
         self.assertNotIn("configure_staging_capacity(false)", staging)
         self.assertNotIn("configure_staging_capacity(impl.host_options.game_type != galactic_game_type)", staging)
@@ -322,13 +322,20 @@ class LanLobbyStructure(unittest.TestCase):
         # capacity follows the staging dialog's rows; the "has room for N" line goes through the once-per-room check.
         staging = (SRC / "lan_lobby_screen_staging.cpp").read_text(encoding="utf-8")
         galactic = (SRC / "lan_lobby_screen_galactic.cpp").read_text(encoding="utf-8")
-        self.assertIn("net::galactic_lobby_host_campaign(impl_->galactic_backend->campaigns(), impl_->galactic_host_campaign)", staging)
         self.assertIn("net::galactic_lobby_host_campaign(campaigns, impl.galactic_host_campaign)", galactic)
         self.assertNotIn("first_hostable_lobby_campaign", staging + galactic)
         self.assertIn("impl.galactic_host_campaign = campaign.name;", galactic)
         self.assertIn("impl.staging_dialog_rows = state.dialog_rows;", staging)
-        self.assertIn("impl.capacity_noted = 0;", staging)
-        self.assertIn("viewer::room_capacity_note_due(held, wanted, impl.capacity_noted)", galactic)
+        # Online rooms keep main's capacity note; LAN rooms (reserved catalog maximum) never show it.
+        self.assertIn("viewer::room_capacity_note(true, held, wanted, impl.capacity_noted)", galactic)
+        gate = "if (impl.join_selection.source() == model::LobbySourceKind::online) {"
+        self.assertIn(gate, galactic)
+        self.assertLess(galactic.index(gate), galactic.index("viewer::room_capacity_note(true"))
+        # The host campaign is remembered only for a pick the room took.
+        self.assertGreater(galactic.index("impl.galactic_host_campaign = campaign.name;"), galactic.index("if (!match_->lobby_galactic_game(fresh.value()))"))
+        # The pump bounds a saved game's room by the host's last pick the room took, the same number the room list shows.
+        lobby = (ROOT / "src" / "platform" / "net" / "lan_match_lobby.cpp").read_text(encoding="utf-8")
+        self.assertIn("galactic_pick_, lobby_->snapshot(), staged && galactic_", lobby)
 
     def test_the_host_tells_the_room_how_many_rows_its_dialog_draws(self):
         # The room plans no human row the dialog cannot draw: the host hands its dialog's row count to the backend before it pumps.
@@ -1284,7 +1291,7 @@ class LanLobbyGraphical(unittest.TestCase):
         name = "gc-rows-switch"
         # The wait is on the room's own seats: the room is opened again for each campaign, and its capacity is what changes.
         steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Switch rows", "wait:capacity:8@60", "sleep:10",
-                 "snapshot", "campaign:Small_Room_Test", "wait:capacity:3@60", "sleep:10", "snapshot",
+                 "snapshot", "campaign:Small_Room_Test", "wait:capacity:8@60", "sleep:10", "snapshot",
                  "campaign:Wide_Room_Test", "wait:capacity:8@60", "sleep:10", "snapshot", "cancel", "cancel")
         completed = subprocess.run(
             command(self.cache, name, self.pictures, self.pictures / (name + ".png"), "--eawr-lan-name", "Solo",
@@ -1294,8 +1301,12 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stdout[-3000:])
         wide, small, wide_again = load(self, self.pictures, name, completed.stdout)["snapshots"]
         self.assertEqual(wide["room_capacity"], 8, "eight playable factions: a room for eight")
-        self.assertEqual(small["room_capacity"], 3, "the three faction campaign: a room for three")
+        self.assertEqual(small["room_capacity"], 8, "transport capacity stays reserved across mode changes")
         self.assertEqual(wide_again["room_capacity"], 8)
+        # The room list shows what the selected campaign admits, not the reserved transport.
+        self.assertEqual(wide["listed_capacity"], 8)
+        self.assertEqual(small["listed_capacity"], 3, "the three faction campaign is listed as a room for three")
+        self.assertEqual(wide_again["listed_capacity"], 8)
         small_shown = [row["kind"] for row in small["rows"] if row["visible"]]
         self.assertEqual(small_shown[:3], ["human", "ai", "ai"], small_shown)
         self.assertEqual(sum(row["kind"] == "ai" for row in wide_again["rows"][:8]), 7)
@@ -1916,8 +1927,8 @@ class LanLobbyGraphical(unittest.TestCase):
                 available.bind(("127.0.0.1", 0))
                 game_port = available.getsockname()[1]
             ports = free_udp_ports(count)
-            host_script = ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", f"humans:{count}",
-                           "host:Stacked slot", "wait:staging@60", "click:EAWR_GC_TAB_COOP", "campaign:coop", "wait:capacity:" + str(count) + "@60",
+            host_script = ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN",
+                           "host:Stacked slot", "wait:staging@60", "click:EAWR_GC_TAB_COOP", "campaign:coop", "sleep:10",
                            "sleep:10", "snapshot",
                            *["wait:room_player:" + player + "@180" for player in names[1:]], "sleep:40", "snapshot",
                            "shot:result-" + tag, "chat:stack shots done", "sleep:20", "leave"]
@@ -1955,6 +1966,10 @@ class LanLobbyGraphical(unittest.TestCase):
                 self.assertEqual(process.returncode, 0, log[-6000:])
             host_log = (self.pictures / f"{tag}-0.log").read_text(encoding="utf-8")
             alone, full = load(self, self.pictures, f"{tag}-0", host_log)["snapshots"]
+            self.assertGreaterEqual(alone["room_capacity"], count, "co-op uses reserved transport capacity")
+            self.assertEqual(full["room_capacity"], alone["room_capacity"], "picking co-op keeps the room")
+            self.assertGreaterEqual(full["listed_capacity"], count, "the co-op room is listed with the campaign's human slots")
+            self.assertLessEqual(full["listed_capacity"], full["room_capacity"])
             shared = next(row for row in full["rows"] if row["cells"] > 1)
             # One cell and one line per human, each name once and whole (the room seats guests in the order they connect, which no
             # test orders); the stack ends on the mods state of each.

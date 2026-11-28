@@ -7,6 +7,7 @@
 
 #include "attract_runner.hpp"
 #include "menu_timeline.hpp"
+#include "memory_attribution.hpp"
 #include "audio_buses.hpp"
 #include "battle_content.hpp"
 #include "campaign_setup_screen.hpp"
@@ -15,6 +16,7 @@
 #include "lan_lobby_screen.hpp"
 #include "saved_games.hpp"
 #include "settings_store.hpp"
+#include "ui/credits_view.hpp"
 #include "ui/load_game_view.hpp"
 #include "skirmish_setup_mode.hpp"
 #include "viewer_path.hpp"
@@ -350,7 +352,8 @@ bool is_menu(const model::FrontEndScreen screen) { return !model::dialog_name(sc
 // stay up behind them.
 bool over_backdrop(const model::FrontEndScreen screen) {
     return is_menu(screen) || screen == model::FrontEndScreen::options || screen == model::FrontEndScreen::network_options || screen == model::FrontEndScreen::load_game
-        || screen == model::FrontEndScreen::campaign_setup;
+        || screen == model::FrontEndScreen::campaign_setup || screen == model::FrontEndScreen::tutorial_picker
+        || screen == model::FrontEndScreen::credits;
 }
 
 } // namespace
@@ -383,12 +386,18 @@ struct FrontEndMode::State final {
     bool options_prewarm_failed{};
     EawrLoadGameScreen* load_screen{};
     int64_t load_id{};
+    // FES-08: the credits screen the crest button opens (freed by the engine when it closes).
+    EawrCreditsScreen* credits_screen{};
+    int64_t credits_id{};
     bool campaign_started{};
     bool campaign_launching{}; // the delegated mode owns its report during synchronous startup
     // MNU-34: the custom-campaign staging screen, built from the loaded data; null when its data or
     // dialog could not be read (the single-player menu's entry is then off with the reason).
     std::unique_ptr<CampaignSetupScreen> campaign_screen;
     std::string campaign_problem;
+    // FES-15: the tutorial-set picker, the same screen over the tutorial dialog; null when its data or dialog could not be read.
+    std::unique_ptr<CampaignSetupScreen> tutorial_screen;
+    std::string tutorial_problem;
     // Reasons shown as tooltips of entries the shell turns off at run time; the rules hold views.
     std::deque<std::string> reasons;
     // A one-button notice box over the screen (a refused campaign or saved game start).
@@ -432,17 +441,24 @@ struct FrontEndMode::State final {
     std::uint32_t frames_after_battle{};
 
     bool build();
+    void release_for_campaign();
     bool prepare_options(bool finish, bool data_only = false);
     void build_campaign_screen();
     void refresh_single_player();
+    void refresh_main_menu();
+    void build_tutorial_screen();
     std::filesystem::path save_directory() const;
     std::string restore_saved(const model::SavedGameRequest& request);
     void begin_campaign();
-    void start_campaign(const model::CampaignStartRequest& request);
+    void start_campaign(const model::CampaignStartRequest& request, const std::string& notice_title = "TEXT_BUTTON_CUSTOM_CAMPAIGN");
     void show_notice(const char* caption_key, const std::string& reason, const std::string& scrollable = {});
     [[nodiscard]] bool notice_open() const;
     std::optional<int> poll_campaign();
+    std::optional<int> poll_tutorial();
     std::optional<int> run_campaign_test();
+    std::optional<int> run_credits_test();
+    std::uint8_t credits_stage{};
+    std::optional<int> run_tutorial_test();
     void build_menu(model::FrontEndScreen screen);
     void build_fallback(Menu& menu, model::FrontEndScreen screen);
     void apply_rule(Entry& entry, std::string_view dialog);
@@ -525,6 +541,7 @@ std::string FrontEndMode::State::caption(const std::string_view key) {
 bool FrontEndMode::State::attract_wanted() const {
     if (!options.attract || campaign_started) return false;
     const auto screen = nav.current();
+    if (screen == model::FrontEndScreen::credits) return false; // MNU-07: the credits stop the demo battle
     if (over_backdrop(screen)) return true;
     return setup != nullptr && setup->visible() && !setup->start_pending();
 }
@@ -825,6 +842,7 @@ void FrontEndMode::State::show_screen() {
     const bool was_setup = shown && !over_backdrop(*shown);
     // MNU-34: the campaign staging screen closes when the shell leaves it (Back or Start).
     if (shown && *shown == model::FrontEndScreen::campaign_setup && campaign_screen) campaign_screen->close();
+    if (shown && *shown == model::FrontEndScreen::tutorial_picker && tutorial_screen) tutorial_screen->close();
     shown = screen;
     UtilityFunctions::print("EAWR front end screen: ", text(model::to_string(screen)));
     for (Menu& menu : menus) {
@@ -832,7 +850,8 @@ void FrontEndMode::State::show_screen() {
     }
     backdrop->set_visible(over_backdrop(screen));
     // FES-03, WGP-40: request the event on open, preserving an already playing track.
-    if (audio && (is_menu(screen) || screen == model::FrontEndScreen::campaign_setup)) audio->start_music();
+    if (audio && (is_menu(screen) || screen == model::FrontEndScreen::campaign_setup
+                  || screen == model::FrontEndScreen::tutorial_picker)) audio->start_music();
     if (was_setup) setup->leave();
     switch (screen) {
     case model::FrontEndScreen::skirmish_setup:
@@ -846,6 +865,10 @@ void FrontEndMode::State::show_screen() {
         break;
     case model::FrontEndScreen::single_player:
         refresh_single_player();
+        break;
+    case model::FrontEndScreen::tutorial_picker:
+        if (tutorial_screen) tutorial_screen->open();
+        else static_cast<void>(nav.back());
         break;
     case model::FrontEndScreen::campaign_setup:
         if (campaign_screen) campaign_screen->open();
@@ -881,6 +904,24 @@ void FrontEndMode::State::show_screen() {
         }
         break;
     }
+    case model::FrontEndScreen::credits: {
+        // FES-08, MNU-07: the credits roll over the menus' place; its end or a skip pops back to the menu that
+        // opened it. The front end keeps no movie cache, so the roll plays over the plain backdrop.
+        CreditsContext context;
+        context.filesystem = resources.filesystem;
+        context.fonts = resources.fonts;
+        context.language = options.language;
+        context.viewport_size = host->get_viewport()->get_visible_rect().size;
+        credits_screen = memnew(EawrCreditsScreen);
+        credits_id = static_cast<int64_t>(credits_screen->get_instance_id());
+        if (!credits_screen->show(*host, context)) {
+            UtilityFunctions::printerr("EAWR front end credits: ", text(credits_screen->failure()));
+            memdelete(credits_screen);
+            credits_screen = nullptr;
+            static_cast<void>(nav.back());
+        }
+        break;
+    }
     case model::FrontEndScreen::network_options:
     case model::FrontEndScreen::options: {
         options_prewarm_failed = false;
@@ -905,6 +946,18 @@ std::filesystem::path FrontEndMode::State::save_directory() const {
         ? ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "saves" : options.save_directory;
 }
 
+// #8590: the shell and the setup screen stay alive behind a campaign, hidden. What they hold only for drawing the menu
+// (the CPU copy of the UI atlas page, one in the setup screen and one in the settings screen's prewarm) is released
+// before the campaign builds; the first screen that needs it afterwards reads it again from the data.
+void FrontEndMode::State::release_for_campaign() {
+    MemoryAttribution::load_detail("menu.release.before", 0, 0);
+    std::uint64_t bytes = setup != nullptr ? setup->release_for_campaign() : 0;
+    // A settings screen the player has open is in use; the prewarmed one is idle.
+    if (live_options() != nullptr) bytes += options_screen->release_images();
+    MemoryAttribution::load_detail("menu.release.after", 0, 0);
+    UtilityFunctions::print("EAWR front end released menu images: ", static_cast<int64_t>(bytes), " bytes");
+}
+
 // The demo battle ends and the menus leave the frame once a campaign owns it.
 void FrontEndMode::State::begin_campaign() {
     campaign_started = true;
@@ -917,6 +970,7 @@ void FrontEndMode::State::begin_campaign() {
 // MNU-39: Load hands a saved game to the host's launcher; an empty answer accepts it.
 std::string FrontEndMode::State::restore_saved(const model::SavedGameRequest& request) {
     stop_attract("saved game restore");
+    release_for_campaign();
     campaign_launching = true;
     const std::string refusal = options.saved_game_launcher
         ? options.saved_game_launcher(request) : "The saved game launcher is unavailable.";
@@ -927,10 +981,11 @@ std::string FrontEndMode::State::restore_saved(const model::SavedGameRequest& re
 }
 
 // MNU-34, WGP-29: the demo battle stops, then the host starts the chosen campaign.
-void FrontEndMode::State::start_campaign(const model::CampaignStartRequest& request) {
+void FrontEndMode::State::start_campaign(const model::CampaignStartRequest& request, const std::string& notice_title) {
     core::gc_load::trace.begin("sp_start", true);
     core::gc_load::detail = OS::get_singleton()->get_cmdline_user_args().has("--eawr-load-detail");
     stop_attract("campaign start");
+    release_for_campaign();
     campaign_launching = true;
     const std::string refusal = options.campaign_launcher
         ? options.campaign_launcher(request) : "The campaign launcher is unavailable.";
@@ -943,7 +998,7 @@ void FrontEndMode::State::start_campaign(const model::CampaignStartRequest& requ
     }
     UtilityFunctions::print("EAWR front end campaign refused: ", text(refusal));
     core::gc_load::trace.cancel();
-    show_notice("TEXT_BUTTON_CUSTOM_CAMPAIGN", refusal);
+    show_notice(notice_title.c_str(), refusal);
 }
 
 bool FrontEndMode::State::notice_open() const {
@@ -994,6 +1049,35 @@ void FrontEndMode::State::build_campaign_screen() {
     campaign_screen = std::move(screen);
 }
 
+void FrontEndMode::State::build_tutorial_screen() {
+    auto screen = std::make_unique<CampaignSetupScreen>();
+    CampaignSetupScreen::Resources inputs;
+    inputs.filesystem = resources.filesystem;
+    inputs.catalog = resources.catalog;
+    inputs.dialogs = resources.dialogs;
+    inputs.theme_model = resources.theme_model;
+    inputs.text = text_lookup ? &*text_lookup : nullptr;
+    // A tutorial set starts at the authored normal difficulty with no custom options.
+    if (!screen->build(*root, inputs, model::CampaignHostSupport{}, model::CampaignListKind::tutorial)) {
+        tutorial_problem = screen->failure();
+        notes.push_back("tutorial picker: " + tutorial_problem);
+        return;
+    }
+    tutorial_screen = std::move(screen);
+}
+
+// FES-15: the tutorial picker over the tutorial dialog, then the main menu's tutorial gadget follows what it lists.
+void FrontEndMode::State::refresh_main_menu() {
+    Menu& menu = menus[menu_index(model::FrontEndScreen::main_menu)];
+    Entry* entry = find_entry(menu, "IDC_MAIN_MENU_TUTORIAL");
+    if (entry == nullptr || entry->button == nullptr || entry->rule.kind != model::GadgetKind::open) return;
+    const std::string reason = model::tutorial_entry_disabled_reason(tutorial_screen ? tutorial_screen->listed_rows() : 0,
+                                                                     tutorial_problem);
+    entry->button->set_disabled(!reason.empty());
+    entry->control->set_tooltip_text(text(reason));
+    if (!reason.empty()) UtilityFunctions::print("EAWR front end: ", text(entry->id), " disabled: ", text(reason));
+}
+
 // FES-13: Custom Campaign is off while the data lists no campaign.
 void FrontEndMode::State::refresh_single_player() {
     Menu& menu = menus[menu_index(model::FrontEndScreen::single_player)];
@@ -1019,6 +1103,24 @@ std::optional<int> FrontEndMode::State::poll_campaign() {
     case CampaignSetupScreen::Action::start:
         if (audio) audio->play(press_event);
         if (const auto request = campaign_screen->take_start()) start_campaign(*request);
+        break;
+    case CampaignSetupScreen::Action::none: break;
+    }
+    return std::nullopt;
+}
+
+std::optional<int> FrontEndMode::State::poll_tutorial() {
+    if (!tutorial_screen) return std::nullopt;
+    switch (tutorial_screen->poll()) {
+    case CampaignSetupScreen::Action::back:
+        if (audio) audio->play(press_event);
+        static_cast<void>(nav.back());
+        break;
+    case CampaignSetupScreen::Action::start:
+        if (audio) audio->play(press_event);
+        if (const auto request = tutorial_screen->take_start())
+            start_campaign(*request, tutorial_screen->title_key().empty() ? std::string("TEXT_BUTTON_CUSTOM_CAMPAIGN")
+                                                                          : tutorial_screen->title_key());
         break;
     case CampaignSetupScreen::Action::none: break;
     }
@@ -1150,7 +1252,9 @@ std::optional<int> FrontEndMode::State::run_lan_soak() {
 
 std::optional<int> FrontEndMode::State::run_test() {
     if (options.battle_round_trip) return run_battle_test();
+    if (options.campaign_test == "tutorial") return run_tutorial_test();
     if (!options.campaign_test.empty()) return run_campaign_test();
+    if (options.credits_test) return run_credits_test();
     // This walk proves the live art behind the menus. Its scripted gestures
     // begin after reveal; the campaign/battle routes above can leave mid-load.
     if (attract && attract->running() && (!attract->visible() || attract->reveal_fraction() < 1.0F))
@@ -1331,6 +1435,70 @@ std::optional<int> FrontEndMode::State::run_test() {
     return std::nullopt;
 }
 
+// FES-08: the crest button of the main and the single-player menu opens the credits screen; a click on it skips
+// the roll and the shell is back on the menu that opened it. Then the run quits from the main menu.
+std::optional<int> FrontEndMode::State::run_credits_test() {
+    using S = model::FrontEndScreen;
+    const auto press_gadget = [&](model::FrontEndScreen screen, const char* id) {
+        Menu& menu = menus[menu_index(screen)];
+        if (Entry* entry = find_entry(menu, id); entry != nullptr && entry->button != nullptr)
+            click(entry->button->get_global_rect().get_center());
+        else UtilityFunctions::printerr("EAWR front end test: no gadget ", id);
+    };
+    const auto roll_then_skip = [&](const char* label) {
+        if (nav.current() != S::credits || credits_screen == nullptr || credits_screen->elapsed() < 3.0) return false;
+        UtilityFunctions::print("EAWR front end credits ", label, ": lines ", static_cast<int64_t>(credits_screen->line_count()),
+                                "; rolling ", credits_screen->rolling(), "; moved ", credits_screen->scroll_moved(),
+                                "; movie ", credits_screen->movie_player() != nullptr);
+        capture(label);
+        click(host->get_viewport()->get_visible_rect().size * 0.5F);
+        return true;
+    };
+    switch (credits_stage) {
+    case 0:
+        if (frames < 8) break;
+        log_menu("main_menu", menus[0]);
+        press_gadget(S::main_menu, "IDC_MENU_CREDITS");
+        credits_stage = 1;
+        break;
+    case 1:
+        if (roll_then_skip("credits_main_menu")) credits_stage = 2;
+        break;
+    case 2:
+        if (nav.current() != S::main_menu) break;
+        press_gadget(S::main_menu, "IDC_MAIN_MENU_SINGLE_PLAYER_GAMES");
+        credits_stage = 3;
+        break;
+    case 3:
+        if (nav.current() != S::single_player) break;
+        log_menu("single_player", menus[1]);
+        // A mod's single-player dialog may carry no credits gadget (Thrawn's Revenge): the walk then goes straight back.
+        if (find_entry(menus[1], "IDC_MENU_CREDITS") == nullptr) {
+            UtilityFunctions::print("EAWR front end credits credits_single_player: no gadget on this menu");
+            credits_stage = 5;
+            break;
+        }
+        press_gadget(S::single_player, "IDC_MENU_CREDITS");
+        credits_stage = 4;
+        break;
+    case 4:
+        if (roll_then_skip("credits_single_player")) credits_stage = 5;
+        break;
+    case 5:
+        if (nav.current() != S::single_player) break;
+        press_gadget(S::single_player, "IDC_BACK_BUTTON_MAIN");
+        credits_stage = 6;
+        break;
+    case 6:
+        if (nav.current() != S::main_menu) break;
+        press_gadget(S::main_menu, "IDC_MAIN_MENU_EXIT2");
+        credits_stage = 7;
+        break;
+    default: break;
+    }
+    return std::nullopt;
+}
+
 // MNU-34: the single-player menu to the campaign staging screen, a campaign row, Start. The campaign
 // itself is the galactic mode's; this only watches the way in.
 std::optional<int> FrontEndMode::State::run_campaign_test() {
@@ -1468,6 +1636,52 @@ std::optional<int> FrontEndMode::State::run_campaign_test() {
     return std::nullopt;
 }
 
+// FES-15 walk: main menu -> the tutorial gadget -> the picker -> its first row -> Start. A refused start opens a
+// notice, a started one reaches the campaign launcher; both are logged and captured.
+std::optional<int> FrontEndMode::State::run_tutorial_test() {
+    using S = model::FrontEndScreen;
+    if (returned_to_menu) return std::nullopt;
+    const auto press_picker = [&](const char* id) {
+        if (auto* button = Object::cast_to<BaseButton>(tutorial_screen ? tutorial_screen->gadget(id) : nullptr))
+            click(button->get_global_rect().get_center());
+        else UtilityFunctions::printerr("EAWR front end test: no tutorial gadget ", id);
+    };
+    switch (frames) {
+    case 8: {
+        Menu& menu = menus[menu_index(S::main_menu)];
+        log_menu("main_menu", menu);
+        capture("tutorial_main_menu");
+        if (Entry* entry = find_entry(menu, "IDC_MAIN_MENU_TUTORIAL"); entry != nullptr && entry->button != nullptr && !entry->button->is_disabled())
+            click(entry->button->get_global_rect().get_center());
+        else { UtilityFunctions::printerr("EAWR front end test: the tutorial gadget is off"); return 2; }
+        break;
+    }
+    case 24: {
+        UtilityFunctions::print("EAWR front end screen check: ", text(model::to_string(nav.current())));
+        if (nav.current() != S::tutorial_picker || !tutorial_screen) return 2;
+        UtilityFunctions::print("EAWR front end tutorial picker: ", text(tutorial_screen->summary()));
+        capture("tutorial_picker");
+        auto* list = Object::cast_to<ItemList>(tutorial_screen->gadget("IDC_STAGING_MAP_LIST"));
+        if (list == nullptr || list->get_item_count() == 0) return 2;
+        click(list->get_global_position() + list->get_item_rect(0, true).get_center());
+        break;
+    }
+    case 32:
+        UtilityFunctions::print("EAWR front end tutorial selected: ", text(tutorial_screen->summary()));
+        press_picker("IDC_PLAY_BUTTON");
+        break;
+    case 64:
+        if (!campaign_started) {
+            UtilityFunctions::print("EAWR front end tutorial not started");
+            capture("tutorial_refused");
+            return 2;
+        }
+        break;
+    default: break;
+    }
+    return std::nullopt;
+}
+
 // MNU-45: skirmish setup -> battle -> the end dialog's Continue -> the setup screen again -> Back to
 // the main menu -> quit. The battle itself is driven by the live-session flags of the same command
 // line (a station damage order, the Begin and Continue gestures); this only watches the way back.
@@ -1569,6 +1783,7 @@ FrontEndMode::Options FrontEndMode::from_command_line(const std::filesystem::pat
         if (argument == "--eawr-front-end-test-battle") options.battle_round_trip = true;
         if (argument == "--eawr-front-end-test-load-battle") { options.battle_round_trip = true; options.load_battle_test = true; }
         if (argument == "--eawr-front-end-test-start") options.start_battle = true;
+        if (argument == "--eawr-front-end-test-credits") { options.test = true; options.credits_test = true; }
         if (argument == "--eawr-front-end-test-campaign" && i + 1 < arguments.size())
             options.campaign_test = utf8(arguments[i + 1]);
         if (argument == "--eawr-front-end-test-lan-soak" && i + 1 < arguments.size()) {
@@ -1656,6 +1871,8 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
     if (!state.build()) return false;
     MenuTimeline::mark("fe_built");
     state.build_campaign_screen();
+    state.build_tutorial_screen();
+    state.refresh_main_menu();
     MenuTimeline::mark("fe_campaign_screen");
     static_cast<void>(state.prepare_options(true, true));
     if (state.live_options()) static_cast<void>(state.options_screen->prewarm_theme(host, false, true));
@@ -1697,6 +1914,7 @@ void FrontEndMode::window_activated() {
 // campaign runs, so sync_attract would never stop the demo battle behind the campaign's own battles (#4561).
 void FrontEndMode::campaign_started_by_host() {
     state_->stop_attract("campaign start");
+    state_->release_for_campaign();
     state_->begin_campaign();
 }
 
@@ -1760,6 +1978,11 @@ std::optional<int> FrontEndMode::process() {
         if (!state.campaign_started && state.nav.current() == model::FrontEndScreen::load_game)
             static_cast<void>(state.nav.back());
     }
+    if (state.credits_screen != nullptr && !UtilityFunctions::is_instance_id_valid(state.credits_id)) {
+        // The roll ended or was skipped: back to the menu that opened it.
+        state.credits_screen = nullptr;
+        if (state.nav.current() == model::FrontEndScreen::credits) static_cast<void>(state.nav.back());
+    }
     if (state.options_open && state.nav.current() == model::FrontEndScreen::network_options && state.live_options()
         && state.options_screen->page() == EawrOptionsScreen::Page::hub) static_cast<void>(state.options_screen->press("IDC_OK_MAIN"));
     if (state.options_open && (state.live_options() == nullptr || !state.options_screen->shown())) {
@@ -1793,6 +2016,7 @@ std::optional<int> FrontEndMode::process() {
         const auto current = state.nav.current();
         state.audio->set_music(is_menu(current) || current == model::FrontEndScreen::options
             || current == model::FrontEndScreen::load_game || current == model::FrontEndScreen::campaign_setup
+            || current == model::FrontEndScreen::tutorial_picker
             || state.setup->visible());
         state.music_playing = state.audio->music_playing();
     }
@@ -1833,6 +2057,14 @@ std::optional<int> FrontEndMode::process() {
             return std::nullopt;
         }
         return state.poll_campaign();
+    }
+    if (current == model::FrontEndScreen::tutorial_picker) {
+        // FES-15: Escape is Cancel, as on the menus it came from.
+        if (escape_edge) {
+            if (const auto result = state.step(model::escape(state.nav)); result) return result;
+            return std::nullopt;
+        }
+        return state.poll_tutorial();
     }
     if (!is_menu(current)) return std::nullopt;
     // FES-03: Escape is Back on the sub-menus and quit on the main menu.

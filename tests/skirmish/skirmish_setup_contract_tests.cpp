@@ -860,6 +860,25 @@ void setup_contract(const std::filesystem::path& fixtures) {
         archive.close();
         // Different capacity proves the loose winner supplies decoded metadata.
         write("../../custommaps/loose.ted", 2, 8, true);
+        // WSS-07b: a zero-byte loose map shadows an archived valid copy of the same name (what a mod does to hide a stock map).
+        {
+            std::ifstream official_file(directory / "art/maps/unrelated_name.ted", std::ios::binary);
+            const std::string valid((std::istreambuf_iterator<char>(official_file)), std::istreambuf_iterator<char>());
+            official_file.close();
+            std::ofstream shadow_archive(directory / "blank.meg", std::ios::binary);
+            const auto shadow_integer = [&](std::uint32_t value) {
+                for (unsigned i = 0; i < 4; ++i) shadow_archive.put(static_cast<char>((value >> (8U * i)) & 255U));
+            };
+            const std::string shadow_name = "DATA\\ART\\MAPS\\BLANKED.TED";
+            shadow_integer(1); shadow_integer(1);
+            shadow_archive.put(static_cast<char>(shadow_name.size())); shadow_archive.put(0);
+            shadow_archive << shadow_name;
+            shadow_integer(0); shadow_integer(0); shadow_integer(static_cast<std::uint32_t>(valid.size()));
+            shadow_integer(8 + 2 + static_cast<std::uint32_t>(shadow_name.size()) + 20); shadow_integer(0);
+            shadow_archive << valid;
+            shadow_archive.close();
+            std::ofstream(directory / "art/maps/blanked.ted", std::ios::binary).close();
+        }
         std::filesystem::create_directories(directory / "xml");
         std::ofstream(directory / "xml/factionfiles.xml")
             << "<Faction_Files><File>factions.xml</File></Faction_Files>";
@@ -901,16 +920,30 @@ void setup_contract(const std::filesystem::path& fixtures) {
             "<UpgradeObject Name=\"Policy_Super\"><Is_Skirmish_Tactical_Super_Weapon>yes</Is_Skirmish_Tactical_Super_Weapon></UpgradeObject>"
             "</Objects>";
         const eawr::vfs::MountSpec mount{.layer_id = "synthetic-mod", .data_root = directory,
-            .loose_logical_prefix = "data", .active_archives = {{directory / "maps.meg", "synthetic-maps", ""}}};
+            .loose_logical_prefix = "data", .active_archives = {{directory / "maps.meg", "synthetic-maps", ""},
+                {directory / "blank.meg", "synthetic-blank", ""}}};
         auto filesystem = eawr::vfs::Vfs::mount(std::span<const eawr::vfs::MountSpec>(&mount, 1));
         expect(static_cast<bool>(filesystem), "synthetic map corpus mounts");
         if (filesystem) {
             const eawr::data::Catalog catalog;
+            {
+                // WSS-07b: the loose zero-byte file wins; the archived copy of the name is never read.
+                const auto blanked = filesystem.value().stat("data/art/maps/blanked.ted");
+                expect(blanked && blanked.value().size == 0, "WSS-07b: the zero-byte loose map is the effective file of its name");
+                const auto bytes = filesystem.value().open("data/art/maps/blanked.ted");
+                expect(bytes && bytes.value().empty(), "WSS-07b: opening the name reads zero bytes, not the archived copy");
+                const auto header = eawr::assets::load_map_header(std::span<const std::byte>{}, eawr::assets::Source{});
+                expect(!header && header.error().message.find("TED is empty (0 bytes)") != std::string::npos,
+                    "WSS-07b: an empty map names the empty file, not a missing header");
+            }
             auto official = skirmish::setup_maps(filesystem.value(), catalog);
             expect(official && official.value().size() == 1
                 && std::all_of(official.value().begin(), official.value().end(), [](const auto& map) {
                     return map.path.ends_with("unrelated_name.ted") && map.name == "unrelated_name" && map.metadata.custom == false;
                 }), "WSS-03/06/07: custom-directory official headers do not alter the original official list");
+            expect(official && std::none_of(official.value().begin(), official.value().end(), [](const auto& map) {
+                return map.path.ends_with("blanked.ted");
+            }), "WSS-07b: a blanked map is absent from the list and its archived copy does not come back");
             skirmish::SetupMapQuery custom_query; custom_query.custom = true;
             auto custom = skirmish::setup_maps(filesystem.value(), catalog, custom_query);
             expect(custom && custom.value().size() == 4,

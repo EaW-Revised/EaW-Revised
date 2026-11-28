@@ -18,6 +18,9 @@
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/sim/math/geometry.hpp"
 
+#include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -92,7 +95,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
     const std::optional<std::array<std::uint8_t, 3>>& colour, const std::string& identity) {
         const auto loaded = cache.shared_model(model_path);
         if (!loaded) {
-            upload_failures_.push_back(identity + ": " + core::format_diagnostic(loaded.error()));
+            reject_upload(identity + ": " + core::format_diagnostic(loaded.error()));
             return std::nullopt;
         }
         const auto& model = *loaded.value();
@@ -178,7 +181,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
                 *texture, material, family_textures);
         upload_timer.reset();
         if (!uploaded) {
-            upload_failures_.push_back(identity + " shader " + submesh.shader + ": "
+            reject_upload(identity + " shader " + submesh.shader + ": "
                                        + core::format_diagnostic(uploaded.error()));
             return std::nullopt;
         }
@@ -188,6 +191,13 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         return register_surface_upload(asset, model, mesh_index, submesh_index,
             translated ? RenderPass::opaque : material.pass, !translated && legacy::reads_effect_time(material));
     }
+
+// #8799: the report keeps the refusal; godot.log names the asset (identity) and the renderer's diagnostic.
+void SpacePopulation::reject_upload(std::string detail) {
+    if (const auto line = undrawn_log_.note_upload_rejection(detail))
+        godot::UtilityFunctions::print(godot::String::utf8(line->c_str()));
+    upload_failures_.push_back(std::move(detail));
+}
 
 SpacePopulation::SurfaceUpload SpacePopulation::register_surface_upload(const sim::AssetId asset, const assets::Model& model,
     const std::uint32_t mesh_index, const std::uint32_t submesh_index, const RenderPass pass, const bool effect_clock) {
@@ -232,7 +242,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
     const std::span<const scene::TextureBinding> resolved, const std::string& identity, std::string& skipped) {
         const auto loaded = cache.shared_model(model_path);
         if (!loaded) {
-            upload_failures_.push_back(identity + ": " + core::format_diagnostic(loaded.error()));
+            reject_upload(identity + ": " + core::format_diagnostic(loaded.error()));
             return std::nullopt;
         }
         const assets::Model& model = *loaded.value();
@@ -290,7 +300,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
         const auto uploaded = renderer.upload(next_asset,
             ModelUpload{loaded.value(), ModelSurface{mesh_index, submesh_index, false}}, *primary, plan.material, extra);
         if (!uploaded) {
-            upload_failures_.push_back(identity + " shader Planet.fx: " + core::format_diagnostic(uploaded.error()));
+            reject_upload(identity + " shader Planet.fx: " + core::format_diagnostic(uploaded.error()));
             return std::nullopt;
         }
         profile.reset();

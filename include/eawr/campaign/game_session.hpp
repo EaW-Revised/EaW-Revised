@@ -474,6 +474,13 @@ public:
     using ConflictGate = std::function<bool(const sim::galactic::GalacticSnapshot&)>;
     void set_conflict_gate(ConflictGate gate);
     void set_state_hasher(std::shared_ptr<sim::StateHasher> hasher) noexcept;
+    // #8432: whether an ordinary galactic tick encodes and hashes its state (default always). on_demand is for a solo
+    // session that compares no tick hash: such a tick returns an empty state_hash and state_sha256, and the skipped
+    // work (section encode, scripts' sync digest, native digest, frame-end composition) is done by the next hash that is
+    // taken (state_sha256(), a save, a checkpoint) with the same bytes. Battle (child) ticks, hash verification and the
+    // native oracle trace keep hashing every tick. Lockstep, replay verification and the tests never set it.
+    void set_state_hash_policy(sim::StateHashPolicy policy) noexcept;
+    [[nodiscard]] sim::StateHashPolicy state_hash_policy() const noexcept;
 
     [[nodiscard]] std::uint64_t completed_tick() const noexcept;
     [[nodiscard]] SessionMode mode() const noexcept;

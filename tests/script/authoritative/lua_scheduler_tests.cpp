@@ -1046,6 +1046,41 @@ function Read() Test_Report(hidden, shared.value) end
                "C-05\n" + joined(session.commands));
     }
 
+    // L-50: Thread is a second name for Create_Thread (Create, Kill, Kill_All, Get_Current_ID), as plain member calls: the C-05 run again.
+    {
+        Session session = script_session(
+            "function A() Test_Report('kill self', Thread.Kill(Thread.Get_Current_ID())) Thread.Kill_All() "
+            "coroutine.yield(true) Test_Report('A still live') coroutine.yield(true) end\n"
+            "function B() Test_Report('B ran') coroutine.yield(true) end\n"
+            "Thread.Create('A') Thread.Create('B') Thread.Create('B', 5)\n");
+        expect(run_script(session, 2).empty(), "Thread create");
+        expect(session.commands == std::vector<std::string>{"1#0 report kill self", "1#1 report A still live"},
+               "Thread aliases\n" + joined(session.commands));
+    }
+
+    // GA-03: Galactic_Time is the galactic frame count times the frame length; a scheduler with no galactic mode (a skirmish) faults.
+    {
+        Session skirmish = script_session("Test_Report('skirmish', pcall(GetCurrentTime.Galactic_Time))\n");
+        expect(run_script(skirmish, 1).empty(), "Galactic_Time skirmish create");
+        expect(skirmish.commands.size() == 1 && skirmish.commands[0].rfind("1#0 report skirmish false", 0) == 0,
+               "Galactic_Time faults without a galactic mode\n" + joined(skirmish.commands));
+        auto config = default_config();
+        config.galactic_clock = true;
+        Session galactic = make_session({{"Main.lua", "Test_Report('galactic', GetCurrentTime.Galactic_Time() == GetCurrentTime())\n"}}, config);
+        expect(run_script(galactic, 1).empty(), "Galactic_Time galactic create");
+        expect(galactic.commands == std::vector<std::string>{"1#0 report galactic true"},
+               "Galactic_Time reads the galactic frame\n" + joined(galactic.commands));
+    }
+
+    // L-58: StringCompare is case-insensitive string equality; fewer than two arguments or a non-string answer false.
+    {
+        Session session = script_session("Test_Report(StringCompare('Rebel', 'REBEL'), StringCompare('a'), StringCompare('a', 5), StringCompare('a', 'ab'), StringCompare('', ''))\n");
+        expect(auth::register_string_compare(*session.scheduler).has_value(), "StringCompare binds");
+        expect(run_script(session, 1).empty(), "StringCompare create");
+        expect(session.commands == std::vector<std::string>{"1#0 report true false false false true"},
+               "StringCompare\n" + joined(session.commands));
+    }
+
     // C-06: independent callback and parameter FIFOs, skew and reset.
     {
         Session session = script_session(

@@ -224,7 +224,7 @@ template <> struct Fields<IncomeModifierState> {
 
 template <> struct Fields<IonStunShot> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.frames, v.speed_reduction, v.rate_reduction, v.stack);
+        a(v.frames, v.speed_reduction, v.rate_reduction, v.stack, v.radius);
     }
 };
 

@@ -11,66 +11,65 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 
 | # | Host | Function | Kind | Status | Severity | Timing | Call sites | Scripts calling it | Mods blocked |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | galactic_object | `Find_Player` | global | stub-raises-unbound | critical | start | 205 | 72 | 9 |
-| 2 | galactic_object | `Find_First_Object` | global | not-registered | critical | start | 34 | 19 | 9 |
-| 3 | galactic_object | `Parse` | member | not-registered | critical | start | 32 | 16 | 9 |
-| 4 | galactic_object | `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 32 | 16 | 9 |
-| 5 | galactic_ai | `DiscreteDistribution.Create` | global | not-registered | critical | start | 1 | 0 | 9 |
-| 6 | galactic_ai | `Insert` | member | not-registered | critical | start | 1 | 0 | 9 |
-| 7 | scoring | `_MessagePopup` | global | not-registered | critical | start | 1 | 0 | 9 |
-| 8 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 102 | 50 | 9 |
-| 9 | galactic_object | `Is_Human` | member | not-registered | high | recurring | 98 | 45 | 9 |
-| 10 | galactic_object | `Activate_Ability` | member | not-registered | high | recurring | 68 | 39 | 9 |
-| 11 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 78 | 38 | 9 |
-| 12 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 44 | 30 | 9 |
-| 13 | galactic_object | `Is_Ability_Ready` | member | not-registered | high | recurring | 46 | 25 | 9 |
-| 14 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 31 | 20 | 9 |
-| 15 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 29 | 18 | 9 |
+| 1 | galactic_ai | `DiscreteDistribution.Create` | global | not-registered | critical | start | 1 | 0 | 10 |
+| 2 | galactic_ai | `Insert` | member | not-registered | critical | start | 1 | 0 | 10 |
+| 3 | scoring | `_MessagePopup` | global | not-registered | critical | start | 1 | 0 | 10 |
+| 4 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 102 | 50 | 10 |
+| 5 | galactic_object | `Activate_Ability` | member | not-registered | high | recurring | 68 | 39 | 10 |
+| 6 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 78 | 38 | 10 |
+| 7 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 44 | 30 | 10 |
+| 8 | galactic_object | `Is_Ability_Ready` | member | not-registered | high | recurring | 46 | 25 | 10 |
+| 9 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 31 | 20 | 10 |
+| 10 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 29 | 18 | 10 |
+| 11 | galactic_object | `Is_Category` | member | not-registered | high | recurring | 33 | 16 | 10 |
+| 12 | galactic_object | `Take_Damage` | member | not-registered | high | recurring | 22 | 16 | 10 |
+| 13 | galactic_object | `Find_Nearest` | global | stub-raises-unbound | high | recurring | 35 | 14 | 10 |
+| 14 | galactic_object | `Get_Hull` | member | not-registered | high | recurring | 19 | 13 | 10 |
+| 15 | galactic_object | `Change_Owner` | member | not-registered | high | recurring | 26 | 12 | 10 |
 
 ## Ranked by mods blocked (all galactic hosts)
 
 | # | Host | Function | Kind | Status | Severity | Timing | Call sites | Scripts calling it | Mods blocked |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | galactic_object | `Find_Player` | global | stub-raises-unbound | critical | start | 1351 | 468 | 9 |
-| 2 | galactic_object | `Activate_Ability` | member | not-registered | critical | start | 536 | 336 | 9 |
-| 3 | galactic_object | `Find_First_Object` | global | not-registered | critical | start | 651 | 220 | 9 |
-| 4 | galactic_object | `Is_Ability_Ready` | member | not-registered | critical | start | 372 | 197 | 9 |
-| 5 | galactic_object | `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 348 | 169 | 9 |
-| 6 | galactic_object | `Parse` | member | not-registered | critical | start | 337 | 169 | 9 |
-| 7 | galactic_object | `Get_Hull` | member | not-registered | critical | start | 238 | 152 | 9 |
-| 8 | galactic_ai | `DiscreteDistribution.Create` | global | not-registered | critical | start | 12 | 0 | 9 |
-| 9 | galactic_ai | `Insert` | member | not-registered | critical | start | 10 | 0 | 9 |
-| 10 | scoring | `_MessagePopup` | global | not-registered | critical | start | 10 | 0 | 9 |
-| 11 | galactic_object | `GlobalValue.Get` | global | not-registered | critical | start | 99 | 16 | 6 |
-| 12 | galactic_object | `FindPlanet` | global | not-registered | critical | start | 58 | 3 | 4 |
-| 13 | galactic_object | `Add_Objective` | global | stub-raises-unbound | critical | start | 41 | 20 | 3 |
-| 14 | galactic_story | `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 17 | 0 | 1 |
-| 15 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 673 | 326 | 9 |
-| 16 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 480 | 202 | 9 |
-| 17 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 634 | 193 | 9 |
-| 18 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 388 | 191 | 9 |
-| 19 | galactic_object | `Find_Nearest` | global | stub-raises-unbound | high | recurring | 375 | 152 | 9 |
-| 20 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 206 | 126 | 9 |
-| 21 | galactic_object | `Find_Hint` | global | stub-raises-unbound | high | recurring | 681 | 99 | 9 |
-| 22 | galactic_object | `Change_Owner` | member | not-registered | high | recurring | 154 | 97 | 9 |
-| 23 | galactic_object | `Is_Human` | member | not-registered | high | recurring | 151 | 93 | 9 |
-| 24 | galactic_story | `Find_All_Objects_Of_Type` | global | stub-raises-unbound | high | recurring | 262 | 89 | 9 |
-| 25 | galactic_object | `Play_SFX_Event` | member | not-registered | high | recurring | 190 | 89 | 9 |
-| 26 | galactic_object | `Is_Category` | member | not-registered | high | recurring | 165 | 88 | 9 |
-| 27 | galactic_object | `Take_Damage` | member | not-registered | high | recurring | 113 | 87 | 9 |
-| 28 | galactic_story | `Assemble_Fleet` | global | stub-raises-unbound | high | recurring | 214 | 85 | 9 |
-| 29 | galactic_object | `Is_Ability_Active` | member | not-registered | high | recurring | 111 | 83 | 9 |
-| 30 | galactic_object | `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 139 | 79 | 9 |
-| 31 | galactic_object | `Cancel_Event_Object_In_Range` | member | not-registered | high | recurring | 66 | 66 | 9 |
-| 32 | galactic_object | `Event_Object_In_Range` | member | not-registered | high | recurring | 67 | 65 | 9 |
-| 33 | galactic_story | `FindPlanet.Get_All_Planets` | global | stub-raises-unbound | high | recurring | 112 | 62 | 9 |
-| 34 | galactic_story | `EvaluatePerception` | global | stub-raises-unbound | high | recurring | 406 | 60 | 9 |
-| 35 | galactic_object | `FogOfWar.Reveal_All` | global | stub-raises-unbound | high | recurring | 168 | 58 | 9 |
-| 36 | galactic_object | `Move_To` | member | not-registered | high | recurring | 108 | 50 | 9 |
-| 37 | galactic_object | `Find_All_Objects_With_Hint` | global | stub-raises-unbound | high | recurring | 166 | 48 | 9 |
-| 38 | galactic_object | `Attack_Move` | member | not-registered | high | recurring | 48 | 48 | 9 |
-| 39 | galactic_story | `Get_Parent_Object` | member | not-registered | high | recurring | 46 | 44 | 9 |
-| 40 | galactic_object | `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 65 | 43 | 9 |
+| 1 | galactic_object | `Activate_Ability` | member | not-registered | critical | start | 565 | 357 | 10 |
+| 2 | galactic_object | `Is_Ability_Ready` | member | not-registered | critical | start | 386 | 205 | 10 |
+| 3 | galactic_object | `Get_Hull` | member | not-registered | critical | start | 256 | 164 | 10 |
+| 4 | galactic_ai | `DiscreteDistribution.Create` | global | not-registered | critical | start | 13 | 0 | 10 |
+| 5 | galactic_ai | `Insert` | member | not-registered | critical | start | 11 | 0 | 10 |
+| 6 | scoring | `_MessagePopup` | global | not-registered | critical | start | 11 | 0 | 10 |
+| 7 | galactic_object | `GlobalValue.Get` | global | not-registered | critical | start | 99 | 16 | 6 |
+| 8 | galactic_object | `FindPlanet` | global | not-registered | critical | start | 58 | 3 | 4 |
+| 9 | galactic_object | `Add_Objective` | global | stub-raises-unbound | critical | start | 41 | 20 | 3 |
+| 10 | galactic_story | `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 17 | 0 | 1 |
+| 11 | galactic_object | `Is_Ability_Autofire` | member | not-registered | high | recurring | 710 | 344 | 10 |
+| 12 | galactic_object | `GameRandom` | global | stub-raises-unbound | high | recurring | 495 | 210 | 10 |
+| 13 | galactic_object | `Get_Position` | member | not-registered | high | recurring | 655 | 203 | 10 |
+| 14 | galactic_object | `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 406 | 198 | 10 |
+| 15 | galactic_object | `Find_Nearest` | global | stub-raises-unbound | high | recurring | 406 | 166 | 10 |
+| 16 | galactic_object | `Get_Distance` | member | not-registered | high | recurring | 209 | 129 | 10 |
+| 17 | galactic_object | `Find_Hint` | global | stub-raises-unbound | high | recurring | 725 | 107 | 10 |
+| 18 | galactic_story | `Find_All_Objects_Of_Type` | global | stub-raises-unbound | high | recurring | 283 | 98 | 10 |
+| 19 | galactic_object | `Change_Owner` | member | not-registered | high | recurring | 159 | 98 | 10 |
+| 20 | galactic_object | `Play_SFX_Event` | member | not-registered | high | recurring | 205 | 94 | 10 |
+| 21 | galactic_object | `Is_Category` | member | not-registered | high | recurring | 167 | 90 | 10 |
+| 22 | galactic_object | `Take_Damage` | member | not-registered | high | recurring | 116 | 90 | 10 |
+| 23 | galactic_object | `Is_Ability_Active` | member | not-registered | high | recurring | 114 | 86 | 10 |
+| 24 | galactic_object | `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 148 | 84 | 10 |
+| 25 | galactic_object | `Cancel_Event_Object_In_Range` | member | not-registered | high | recurring | 72 | 72 | 10 |
+| 26 | galactic_object | `Event_Object_In_Range` | member | not-registered | high | recurring | 73 | 71 | 10 |
+| 27 | galactic_object | `FogOfWar.Reveal_All` | global | stub-raises-unbound | high | recurring | 186 | 64 | 10 |
+| 28 | galactic_object | `Move_To` | member | not-registered | high | recurring | 113 | 53 | 10 |
+| 29 | galactic_object | `Attack_Move` | member | not-registered | high | recurring | 53 | 53 | 10 |
+| 30 | galactic_object | `Find_All_Objects_With_Hint` | global | stub-raises-unbound | high | recurring | 179 | 51 | 10 |
+| 31 | galactic_story | `Get_Parent_Object` | member | not-registered | high | recurring | 50 | 48 | 10 |
+| 32 | galactic_story | `Get_Planet_Location` | member | not-registered | high | recurring | 139 | 46 | 10 |
+| 33 | galactic_object | `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 70 | 46 | 10 |
+| 34 | galactic_object | `Get_Shield` | member | not-registered | high | recurring | 89 | 43 | 10 |
+| 35 | galactic_object | `Teleport_And_Face` | member | not-registered | high | recurring | 249 | 41 | 10 |
+| 36 | galactic_story | `Get_Type` | member | not-registered | high | recurring | 51 | 41 | 10 |
+| 37 | galactic_story | `Move_To` | member | not-registered | high | recurring | 118 | 37 | 10 |
+| 38 | galactic_object | `Get_All_Projectile_Types` | member | not-registered | high | recurring | 74 | 37 | 10 |
+| 39 | galactic_story | `FindTarget.Reachable_Target` | global | stub-raises-unbound | high | recurring | 75 | 36 | 10 |
 
 ## Profiles
 
@@ -85,265 +84,353 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | stargate | Stargate | 580 | galactic_ai 58, galactic_evaluators 12, galactic_object 190, galactic_story 22, scoring 3, tactical_evaluators 12, tactical_object 190, tactical_plan_land 53, tactical_plan_space 28, tactical_story 163 |
 | aotr | Awakening of the Clone Wars | 897 | galactic_ai 142, galactic_evaluators 42, galactic_object 240, galactic_story 69, scoring 3, tactical_evaluators 42, tactical_object 240, tactical_plan_land 63, tactical_plan_space 35, tactical_story 210 |
 | remake5 | Remake 5.0 | 1130 | galactic_ai 221, galactic_evaluators 24, galactic_object 312, galactic_story 51, scoring 3, tactical_evaluators 24, tactical_object 312, tactical_plan_land 105, tactical_plan_space 63, tactical_story 216 |
+| hr | Halo: Humanity's Retaliation | 498 | galactic_ai 60, galactic_evaluators 12, galactic_object 75, galactic_story 22, scoring 4, tactical_evaluators 12, tactical_object 75, tactical_plan_land 53, tactical_plan_space 30, tactical_story 166 |
 | stock | Stock FoC/EaW scripts | 370 | galactic_ai 58, galactic_evaluators 12, galactic_object 60, galactic_story 15, scoring 3, tactical_evaluators 12, tactical_object 60, tactical_plan_land 53, tactical_plan_space 28, tactical_story 132 |
 
 ## Hosts read
 
 | Host | Lane | Bound globals | Bound methods | Stubbed names |
 |---|---|---|---|---|
-| galactic_story | gc | 26 | 8 | 91 |
-| galactic_object | gc | 14 | 13 | 93 |
-| galactic_ai | gc | 42 | 121 | 0 |
-| galactic_evaluators | gc | 35 | 110 | 0 |
-| scoring | gc | 4 | 11 | 0 |
+| galactic_story | gc | 26 | 11 | 88 |
+| galactic_object | gc | 19 | 15 | 89 |
+| galactic_ai | gc | 55 | 135 | 0 |
+| tactical_object | sk | 75 | 133 | 0 |
+| galactic_evaluators | gc | 48 | 124 | 0 |
+| scoring | gc | 10 | 11 | 0 |
+| tactical_story | sk | 75 | 133 | 0 |
+| tactical_plan_space | sk | 71 | 133 | 0 |
+| tactical_evaluators | sk | 71 | 133 | 0 |
 
-## galactic_story: unbound (120)
+## galactic_story: unbound (109)
 
-| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | stock |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 1 |  |  |  |  |  | 17/1 |  |  |  |  |
-| `Find_All_Objects_Of_Type` | global | stub-raises-unbound | high | recurring | 9 | 35/32 | 11/18 | 9/6 | 9/6 | 9/6 | 48/30 | 26/13 | 65/69 | 41/51 | 9/6 |
-| `Assemble_Fleet` | global | stub-raises-unbound | high | recurring | 9 | 20/8 | 20/8 | 21/9 | 20/8 | 21/9 | 24/19 | 26/15 | 20/8 | 22/10 | 20/8 |
-| `FindPlanet.Get_All_Planets` | global | stub-raises-unbound | high | recurring | 9 | 11/11 | 1/1 | 14/14 | 1/1 | 7/2 | 20/25 | 8/8 | 35/69 | 14/14 | 1/1 |
-| `EvaluatePerception` | global | stub-raises-unbound | high | recurring | 9 | 28/11 | 2/1 | 2/1 | 2/1 | 18/17 | 56/43 | 5/2 | 223/69 | 68/14 | 2/1 |
-| `Get_Parent_Object` | member | not-registered | high | recurring | 9 | 4/4 | 4/4 | 4/4 | 4/4 | 4/4 | 6/5 | 4/4 | 6/5 | 6/6 | 4/4 |
-| `Get_Planet_Location` | member | not-registered | high | recurring | 9 | 8/3 | 8/3 | 8/3 | 8/3 | 8/3 | 12/4 | 16/5 | 44/13 | 10/4 | 8/3 |
-| `Get_Type` | member | not-registered | high | recurring | 9 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 4/4 | 3/3 | 19/69 | 3/3 | 3/3 |
-| `Move_To` | member | not-registered | high | recurring | 9 | 10/3 | 10/3 | 12/4 | 10/3 | 10/3 | 12/5 | 11/10 | 10/3 | 13/5 | 10/3 |
-| `FindTarget.Reachable_Target` | global | stub-raises-unbound | high | recurring | 9 | 6/3 | 6/3 | 6/3 | 6/3 | 6/3 | 8/4 | 8/4 | 8/69 | 9/5 | 6/3 |
-| `Set_Black_Market_Tutorial` | member | not-registered | high | recurring | 9 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 |
-| `Get_Owner` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 | 10/5 | 2/1 | 2/1 | 3/9 | 29/6 | 41/69 | 2/1 | 2/1 |
-| `Set_Reward_Parameter` | member | not-registered | high | recurring | 9 | 3/6 | 3/4 | 1/1 | 1/1 | 29/2 | 4/2 | 10/3 | 130/30 | 4/17 | 1/1 |
-| `Set_Event_Parameter` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 47/5 | 2/2 | 55/22 | 2/2 | 1/1 |
-| `Activate_Ability` | member | not-registered | high | recurring | 9 | 3/2 | 3/2 | 3/2 | 3/2 | 4/3 | 3/2 | 4/9 | 3/2 | 6/4 | 3/2 |
-| `Despawn` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 11/2 | 1/1 | 2/2 | 1/1 | 5/8 | 11/26 | 2/2 | 1/1 |
-| `Find_Path` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 11/10 | 4/8 | 5/2 | 2/2 | 1/1 |
-| `Set_Check_Contested_Space` | member | not-registered | high | recurring | 9 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 5/2 | 6/8 | 4/1 | 8/2 | 4/1 |
-| `Add_Planet_Highlight` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/69 | 2/2 | 1/1 |
-| `Remove_Planet_Highlight` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/69 | 2/2 | 1/1 |
-| `Override_Max_Speed` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 |
-| `Create_Thread.Is_Thread_Active` | global | stub-raises-unbound | high | recurring | 9 | 5/1 | 5/1 | 5/1 | 5/1 | 5/1 | 5/1 | 6/8 | 5/1 | 5/1 | 5/1 |
-| `Invade` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
-| `Set_Sabotage_Tutorial` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
-| `Get_Game_Object` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 3/69 | 1/1 | 1/1 |
-| `Find_Nearest` | global | stub-raises-unbound | high | recurring | 9 | 2/32 | 2/18 | 2/33 | 2/15 | 2/17 | 15/43 | 2/22 | 12/69 | 2/51 | 2/15 |
-| `Reinforce_Unit` | global | stub-raises-unbound | high | recurring | 9 | 2/32 | 2/18 | 2/33 | 2/15 | 2/17 | 3/43 | 2/22 | 2/69 | 2/51 | 2/15 |
-| `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 9 | 2/32 | 2/18 | 2/33 | 2/15 | 2/17 | 2/43 | 2/22 | 2/69 | 2/51 | 2/15 |
-| `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 9 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 4/43 | 1/22 | 1/69 | 1/51 | 1/15 |
-| `Script.Debug_Should_Issue_Event_Alert` | global | stub-raises-unbound | high | recurring | 9 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 1/43 | 1/22 | 1/69 | 1/51 | 1/15 |
-| `Service_Wrapper` | member | not-registered | high | recurring | 9 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 1/43 | 1/22 | 1/69 | 1/51 | 1/15 |
-| `GameRandom.Get_Float` | global | stub-raises-unbound | high | recurring | 8 |  | 1/18 | 1/33 | 1/15 | 6/17 | 7/43 | 7/22 | 7/23 | 1/51 | 1/15 |
-| `Game_Message` | global | stub-raises-unbound | high | recurring | 6 | 1/32 | 1/18 | 1/1 |  |  |  | 2/2 | 30/69 | 1/51 |  |
-| `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 6 | 1/32 | 1/18 |  |  | 1/17 | 1/9 |  | 1/69 | 1/51 |  |
-| `Is_Category` | member | not-registered | high | recurring | 5 | 2/32 | 2/18 |  |  |  | 1/1 |  | 2/69 | 2/51 |  |
-| `Add_Radar_Blip` | global | stub-raises-unbound | high | recurring | 5 | 1/32 | 1/18 |  |  |  | 1/7 |  | 1/69 | 1/51 |  |
-| `Remove_Radar_Blip` | global | stub-raises-unbound | high | recurring | 5 | 1/32 | 1/18 |  |  |  | 1/7 |  | 1/69 | 1/51 |  |
-| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/32 | 1/18 |  |  |  |  |  | 1/69 | 1/51 |  |
-| `Teleport_And_Face` | member | not-registered | high | recurring | 4 | 1/32 | 1/18 |  |  |  |  |  | 1/69 | 1/51 |  |
-| `Give_Money` | member | not-registered | high | recurring | 3 |  |  |  |  |  | 6/3 | 15/4 | 16/5 |  |  |
-| `Stop_All_Music` | global | stub-raises-unbound | high | recurring | 3 |  |  | 1/1 |  |  | 4/7 |  | 2/2 |  |  |
-| `Resume_Mode_Based_Music` | global | stub-raises-unbound | high | recurring | 3 |  |  |  |  | 1/1 | 4/24 |  | 2/2 |  |  |
-| `Find_Nearest_Space_Field` | global | stub-raises-unbound | high | recurring | 3 |  |  |  |  |  | 2/1 |  | 1/69 | 1/51 |  |
-| `Set_Dialog` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 10/6 |  | 122/22 |  |  |
-| `Get_Tech_Level` | member | not-registered | high | recurring | 2 |  |  | 4/1 |  |  |  |  | 6/4 |  |  |
-| `Get_Faction_Name` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 1/7 | 15/69 |  |  |
-| `Make_Enemy` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 14/3 | 2/1 |  |  |
-| `Get_Credits` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 3/2 |  | 6/5 |  |  |
-| `Make_Ally` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 6/2 | 2/1 |  |  |
-| `GUI_Component_Visibility` | global | not-registered | high | recurring | 2 |  |  |  |  | 8/1 |  |  | 9/3 |  |  |
-| `Activate` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 5/2 | 1/1 |  |  |
-| `Sample` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 1/9 |  | 5/23 |  |  |
-| `GUI_Button_Icon` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/1 |  |  | 3/3 |  |  |
-| `GUI_Component_Text` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/1 |  |  | 2/3 |  |  |
-| `Stop_All_Speech` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 2/7 |  | 2/21 |  |  |
-| `Thread.Kill` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  |  | 2/3 | 1/1 |  |  |
-| `Get_Distance` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 2/1 |  | 3/69 |  |  |
-| `GiveDesireBonus` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 2/1 | 1/7 |  |  |  |
-| `Suspend` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 2/2 | 1/1 |  |  |
-| `Unlock_Tech` | member | not-registered | high | recurring | 1 |  |  |  |  |  | 144/8 |  |  |  |  |
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 1 |  |  |  |  |  | 17/1 |  |  |  |  |  |
+| `Find_All_Objects_Of_Type` | global | stub-raises-unbound | high | recurring | 10 | 35/32 | 11/18 | 9/6 | 9/6 | 9/6 | 48/30 | 26/13 | 65/69 | 41/51 | 21/13 | 9/6 |
+| `Get_Parent_Object` | member | not-registered | high | recurring | 10 | 4/4 | 4/4 | 4/4 | 4/4 | 4/4 | 6/5 | 4/4 | 6/5 | 6/6 | 4/4 | 4/4 |
+| `Get_Planet_Location` | member | not-registered | high | recurring | 10 | 8/3 | 8/3 | 8/3 | 8/3 | 8/3 | 12/4 | 16/5 | 44/13 | 10/4 | 9/4 | 8/3 |
+| `Get_Type` | member | not-registered | high | recurring | 10 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 4/4 | 3/3 | 19/69 | 3/3 | 4/4 | 3/3 |
+| `Move_To` | member | not-registered | high | recurring | 10 | 10/3 | 10/3 | 12/4 | 10/3 | 10/3 | 12/5 | 11/10 | 10/3 | 13/5 | 10/3 | 10/3 |
+| `FindTarget.Reachable_Target` | global | stub-raises-unbound | high | recurring | 10 | 6/3 | 6/3 | 6/3 | 6/3 | 6/3 | 8/4 | 8/4 | 8/69 | 9/5 | 6/3 | 6/3 |
+| `Set_Black_Market_Tutorial` | member | not-registered | high | recurring | 10 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 |
+| `Set_Reward_Parameter` | member | not-registered | high | recurring | 10 | 3/6 | 3/4 | 1/1 | 1/1 | 29/2 | 4/2 | 10/3 | 130/30 | 4/17 | 2/2 | 1/1 |
+| `Set_Event_Parameter` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 47/5 | 2/2 | 55/22 | 2/2 | 2/2 | 1/1 |
+| `Activate_Ability` | member | not-registered | high | recurring | 10 | 3/2 | 3/2 | 3/2 | 3/2 | 4/3 | 3/2 | 4/9 | 3/2 | 6/4 | 3/2 | 3/2 |
+| `Find_Path` | global | stub-raises-unbound | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 11/10 | 4/8 | 5/2 | 2/2 | 3/3 | 1/1 |
+| `Set_Check_Contested_Space` | member | not-registered | high | recurring | 10 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 5/2 | 6/8 | 4/1 | 8/2 | 4/1 | 4/1 |
+| `Add_Planet_Highlight` | global | stub-raises-unbound | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/69 | 2/2 | 1/1 | 1/1 |
+| `Remove_Planet_Highlight` | global | stub-raises-unbound | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/69 | 2/2 | 1/1 | 1/1 |
+| `Override_Max_Speed` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
+| `Invade` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Set_Sabotage_Tutorial` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Get_Game_Object` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 3/69 | 1/1 | 1/1 | 1/1 |
+| `Find_Nearest` | global | stub-raises-unbound | high | recurring | 10 | 2/32 | 2/18 | 2/33 | 2/15 | 2/17 | 15/43 | 2/22 | 12/69 | 2/51 | 2/22 | 2/15 |
+| `Reinforce_Unit` | global | stub-raises-unbound | high | recurring | 10 | 2/32 | 2/18 | 2/33 | 2/15 | 2/17 | 3/43 | 2/22 | 2/69 | 2/51 | 2/21 | 2/15 |
+| `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 10 | 2/32 | 2/18 | 2/33 | 2/15 | 2/17 | 2/43 | 2/22 | 2/69 | 2/51 | 2/22 | 2/15 |
+| `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 10 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 4/43 | 1/22 | 1/69 | 1/51 | 1/22 | 1/15 |
+| `Script.Debug_Should_Issue_Event_Alert` | global | stub-raises-unbound | high | recurring | 10 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 1/43 | 1/22 | 1/69 | 1/51 | 1/22 | 1/15 |
+| `Service_Wrapper` | member | not-registered | high | recurring | 10 | 1/32 | 1/18 | 1/33 | 1/15 | 1/17 | 1/43 | 1/22 | 1/69 | 1/51 | 1/22 | 1/15 |
+| `GameRandom.Get_Float` | global | stub-raises-unbound | high | recurring | 9 |  | 1/18 | 1/33 | 1/15 | 6/17 | 7/43 | 7/22 | 7/23 | 1/51 | 2/22 | 1/15 |
+| `Game_Message` | global | stub-raises-unbound | high | recurring | 7 | 1/32 | 1/18 | 1/1 |  |  |  | 2/2 | 30/69 | 1/51 | 3/1 |  |
+| `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 6 | 1/32 | 1/18 |  |  | 1/17 | 1/9 |  | 1/69 | 1/51 |  |  |
+| `Is_Category` | member | not-registered | high | recurring | 5 | 2/32 | 2/18 |  |  |  | 1/1 |  | 2/69 | 2/51 |  |  |
+| `Add_Radar_Blip` | global | stub-raises-unbound | high | recurring | 5 | 1/32 | 1/18 |  |  |  | 1/7 |  | 1/69 | 1/51 |  |  |
+| `Remove_Radar_Blip` | global | stub-raises-unbound | high | recurring | 5 | 1/32 | 1/18 |  |  |  | 1/7 |  | 1/69 | 1/51 |  |  |
+| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/32 | 1/18 |  |  |  |  |  | 1/69 | 1/51 |  |  |
+| `Teleport_And_Face` | member | not-registered | high | recurring | 4 | 1/32 | 1/18 |  |  |  |  |  | 1/69 | 1/51 |  |  |
+| `Get_Faction_Name` | member | not-registered | high | recurring | 3 |  |  |  |  |  |  | 1/7 | 15/69 |  | 12/4 |  |
+| `Stop_All_Music` | global | stub-raises-unbound | high | recurring | 3 |  |  | 1/1 |  |  | 4/7 |  | 2/2 |  |  |  |
+| `Resume_Mode_Based_Music` | global | stub-raises-unbound | high | recurring | 3 |  |  |  |  | 1/1 | 4/24 |  | 2/2 |  |  |  |
+| `Sample` | member | not-registered | high | recurring | 3 |  |  |  |  |  | 1/9 |  | 5/23 |  | 1/1 |  |
+| `Find_Nearest_Space_Field` | global | stub-raises-unbound | high | recurring | 3 |  |  |  |  |  | 2/1 |  | 1/69 | 1/51 |  |  |
+| `Set_Dialog` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 10/6 |  | 122/22 |  |  |  |
+| `Make_Enemy` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 14/3 | 2/1 |  |  |  |
+| `Make_Ally` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 6/2 | 2/1 |  |  |  |
+| `Change_Owner` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 4/4 |  | 1/1 |  |
+| `GUI_Component_Visibility` | global | not-registered | high | recurring | 2 |  |  |  |  | 8/1 |  |  | 9/3 |  |  |  |
+| `Play_Bink_Movie` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 3/7 |  |  |  | 2/2 |  |
+| `Activate` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 5/2 | 1/1 |  |  |  |
+| `GUI_Button_Icon` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/1 |  |  | 3/3 |  |  |  |
+| `GUI_Component_Text` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/1 |  |  | 2/3 |  |  |  |
+| `Stop_All_Speech` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 2/7 |  | 2/21 |  |  |  |
+| `Insert` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 2/9 |  |  |  | 1/1 |  |
+| `Get_Distance` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 2/1 |  | 3/69 |  |  |  |
+| `GiveDesireBonus` | global | stub-raises-unbound | high | recurring | 2 |  |  |  |  |  | 2/1 | 1/7 |  |  |  |  |
+| `Suspend` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 2/2 | 1/1 |  |  |  |
 
-## galactic_object: unbound (177)
+## galactic_object: unbound (170)
 
-| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | stock |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `Find_Player` | global | stub-raises-unbound | critical | start | 9 | 205/85 | 128/61 | 63/35 | 53/20 | 148/74 | 160/62 | 121/46 | 168/240 | 253/176 | 52/19 |
-| `Activate_Ability` | member | not-registered | critical | start | 9 | 68/39 | 36/24 | 42/29 | 33/22 | 31/22 | 34/24 | 89/70 | 84/46 | 90/49 | 29/21 |
-| `Find_First_Object` | global | not-registered | critical | start | 9 | 34/37 | 59/46 | 65/16 | 22/9 | 87/60 | 156/54 | 106/40 | 42/240 | 58/126 | 22/9 |
-| `Is_Ability_Ready` | member | not-registered | critical | start | 9 | 46/25 | 16/9 | 20/12 | 14/8 | 16/9 | 17/10 | 54/37 | 109/46 | 66/34 | 14/8 |
-| `WeightedTypeList.Create` | global | stub-raises-unbound | critical | start | 9 | 32/16 | 32/16 | 44/22 | 32/16 | 32/16 | 38/19 | 43/23 | 31/16 | 32/16 | 32/16 |
-| `Parse` | member | not-registered | critical | start | 9 | 32/16 | 32/16 | 44/22 | 32/16 | 32/16 | 38/19 | 32/16 | 31/16 | 32/16 | 32/16 |
-| `Get_Hull` | member | not-registered | critical | start | 9 | 19/13 | 18/12 | 25/16 | 18/12 | 20/14 | 22/16 | 29/18 | 42/240 | 27/17 | 18/12 |
-| `GlobalValue.Get` | global | not-registered | critical | start | 6 |  |  | 1/1 |  | 43/155 | 40/152 | 5/9 | 8/240 | 2/1 |  |
-| `FindPlanet` | global | not-registered | critical | start | 4 |  | 3/1 |  |  | 5/25 | 8/27 | 42/16 |  |  |  |
-| `Add_Objective` | global | stub-raises-unbound | critical | start | 3 |  |  |  |  |  | 5/2 |  | 13/7 | 23/11 |  |
-| `Is_Ability_Autofire` | member | not-registered | high | recurring | 9 | 78/38 | 39/19 | 54/26 | 37/18 | 39/19 | 41/20 | 63/29 | 175/87 | 110/53 | 37/18 |
-| `GameRandom` | global | stub-raises-unbound | high | recurring | 9 | 102/217 | 39/112 | 17/28 | 14/8 | 25/18 | 20/16 | 113/41 | 59/240 | 78/312 | 13/7 |
-| `Get_Position` | member | not-registered | high | recurring | 9 | 31/22 | 29/20 | 14/24 | 21/12 | 126/18 | 251/18 | 39/26 | 53/68 | 49/40 | 21/12 |
-| `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 9 | 44/144 | 24/59 | 14/21 | 15/6 | 19/71 | 18/8 | 127/67 | 44/112 | 68/219 | 15/6 |
-| `Find_Nearest` | global | stub-raises-unbound | high | recurring | 9 | 35/217 | 35/112 | 10/110 | 29/64 | 43/155 | 51/152 | 50/189 | 55/240 | 38/312 | 29/60 |
-| `Get_Distance` | member | not-registered | high | recurring | 9 | 29/27 | 5/5 | 6/4 | 3/3 | 4/4 | 4/4 | 54/37 | 51/240 | 47/114 | 3/3 |
-| `Find_Hint` | global | stub-raises-unbound | high | recurring | 9 | 44/12 | 44/19 | 10/14 | 44/12 | 90/18 | 230/19 | 84/24 | 47/13 | 44/12 | 44/12 |
-| `Change_Owner` | member | not-registered | high | recurring | 9 | 26/12 | 40/35 | 3/3 | 5/1 | 6/2 | 8/4 | 9/4 | 31/23 | 21/12 | 5/1 |
-| `Is_Human` | member | not-registered | high | recurring | 9 | 98/45 | 2/2 | 4/4 | 2/2 | 2/2 | 2/2 | 7/7 | 19/15 | 13/12 | 2/2 |
-| `Play_SFX_Event` | member | not-registered | high | recurring | 9 | 15/5 | 22/12 | 15/15 | 15/5 | 16/6 | 16/6 | 42/23 | 19/7 | 15/5 | 15/5 |
-| `Is_Category` | member | not-registered | high | recurring | 9 | 33/217 | 4/112 | 5/4 | 2/2 | 2/2 | 3/3 | 22/19 | 49/240 | 43/312 | 2/2 |
-| `Take_Damage` | member | not-registered | high | recurring | 9 | 22/16 | 3/3 | 2/2 | 2/2 | 4/4 | 3/3 | 18/14 | 30/21 | 27/20 | 2/2 |
-| `Is_Ability_Active` | member | not-registered | high | recurring | 9 | 15/9 | 4/4 | 4/3 | 3/3 | 3/3 | 4/4 | 34/24 | 24/19 | 17/11 | 3/3 |
-| `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 9 | 17/217 | 10/112 | 13/110 | 10/64 | 11/155 | 11/152 | 18/189 | 21/240 | 19/312 | 9/60 |
-| `Cancel_Event_Object_In_Range` | member | not-registered | high | recurring | 9 | 7/7 | 6/6 | 8/8 | 6/6 | 6/6 | 6/6 | 6/6 | 7/7 | 8/8 | 6/6 |
-| `Event_Object_In_Range` | member | not-registered | high | recurring | 9 | 6/6 | 6/6 | 13/11 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 |
-| `FogOfWar.Reveal_All` | global | stub-raises-unbound | high | recurring | 9 | 18/6 | 18/6 | 2/1 | 18/6 | 18/6 | 18/6 | 19/7 | 21/8 | 18/6 | 18/6 |
-| `Move_To` | member | not-registered | high | recurring | 9 | 5/3 | 6/4 | 2/1 | 5/3 | 6/4 | 11/5 | 47/32 | 11/7 | 10/4 | 5/3 |
-| `Find_All_Objects_With_Hint` | global | stub-raises-unbound | high | recurring | 9 | 13/9 | 13/16 | 13/25 | 13/9 | 26/21 | 26/25 | 23/14 | 13/9 | 13/9 | 13/9 |
-| `Attack_Move` | member | not-registered | high | recurring | 9 | 5/5 | 5/5 | 1/1 | 5/5 | 5/5 | 6/6 | 6/6 | 5/5 | 5/5 | 5/5 |
-| `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 9 | 6/217 | 5/112 | 8/110 | 5/64 | 5/155 | 5/152 | 9/189 | 11/240 | 6/312 | 5/60 |
-| `Get_Shield` | member | not-registered | high | recurring | 9 | 7/4 | 4/2 | 6/3 | 4/2 | 6/3 | 6/3 | 13/8 | 29/240 | 6/3 | 4/2 |
-| `Teleport_And_Face` | member | not-registered | high | recurring | 9 | 8/138 | 8/58 | 1/9 | 7/2 | 82/7 | 81/9 | 28/10 | 12/107 | 8/212 | 7/2 |
-| `Get_All_Projectile_Types` | member | not-registered | high | recurring | 9 | 12/6 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 16/8 | 14/7 | 4/2 |
-| `Reinforce_Unit` | global | stub-raises-unbound | high | recurring | 9 | 4/139 | 4/59 | 4/58 | 4/16 | 9/71 | 10/66 | 4/71 | 6/108 | 4/213 | 4/16 |
-| `Get_Rate_Of_Damage_Taken` | member | not-registered | high | recurring | 9 | 6/3 | 4/2 | 2/1 | 2/1 | 2/1 | 2/1 | 3/3 | 8/4 | 8/4 | 2/1 |
-| `Point_Camera_At` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 2/2 | 1/1 | 1/1 | 3/13 | 3/17 | 8/5 | 1/1 | 1/1 | 1/1 |
-| `Override_Max_Speed` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 7/4 | 2/1 | 2/1 | 2/1 |
-| `Has_Active_Orders` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 2/2 | 1/1 | 1/1 |
-| `Get_Contained_Object_Count` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 5/2 | 2/1 | 2/1 | 2/1 |
-| `Is_Neutral` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Add_Radar_Blip` | global | stub-raises-unbound | high | recurring | 9 | 2/217 | 2/112 | 1/13 | 1/6 | 2/18 | 4/23 | 9/12 | 4/240 | 2/312 | 1/6 |
-| `Give_Random_Sliceable_Tech` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Remove_Radar_Blip` | global | stub-raises-unbound | high | recurring | 9 | 2/217 | 2/112 | 1/13 | 1/6 | 2/18 | 2/22 | 9/12 | 2/240 | 2/312 | 1/6 |
-| `EvaluateTypeList` | global | not-registered | high | recurring | 9 | 1/18 | 1/16 | 1/23 | 1/16 | 1/16 | 1/19 | 1/16 | 1/24 | 1/19 | 1/16 |
-| `Play_Animation` | member | not-registered | high | recurring | 8 | 3/3 | 4/3 |  | 5/4 | 11/6 | 13/7 | 17/12 | 11/7 | 4/4 | 2/2 |
-| `Fade_Screen_In` | global | stub-raises-unbound | high | recurring | 8 | 13/3 | 13/3 |  | 13/3 | 18/19 | 19/24 | 13/3 | 14/4 | 13/3 | 13/3 |
-| `Start_Cinematic_Camera` | global | stub-raises-unbound | high | recurring | 8 | 8/3 | 10/5 |  | 8/3 | 9/15 | 11/21 | 8/3 | 9/4 | 8/3 | 8/3 |
-| `Suspend_AI` | global | stub-raises-unbound | high | recurring | 8 | 16/3 | 16/3 |  | 16/3 | 19/15 | 19/19 | 17/4 | 16/3 | 16/3 | 16/3 |
-| `Fade_Screen_Out` | global | stub-raises-unbound | high | recurring | 8 | 14/3 | 14/3 |  | 14/3 | 15/15 | 16/20 | 14/3 | 14/3 | 14/3 | 14/3 |
-| `Letter_Box_In` | global | stub-raises-unbound | high | recurring | 8 | 8/3 | 8/3 |  | 8/3 | 9/15 | 9/19 | 8/3 | 9/4 | 8/3 | 8/3 |
-| `Lock_Controls` | global | stub-raises-unbound | high | recurring | 8 | 16/3 | 16/3 |  | 16/3 | 19/15 | 19/19 | 16/3 | 16/3 | 16/3 | 16/3 |
-| `End_Cinematic_Camera` | global | stub-raises-unbound | high | recurring | 8 | 8/3 | 8/3 |  | 8/3 | 10/15 | 10/19 | 8/3 | 8/3 | 8/3 | 8/3 |
-| `Letter_Box_Out` | global | stub-raises-unbound | high | recurring | 8 | 8/3 | 8/3 |  | 8/3 | 10/15 | 10/19 | 8/3 | 8/3 | 8/3 | 8/3 |
-| `Attach_Particle_Effect` | member | not-registered | high | recurring | 8 | 3/2 | 3/2 |  | 3/2 | 3/2 | 3/2 | 11/8 | 3/2 | 3/2 | 3/2 |
-| `Set_Cinematic_Camera_Key` | global | stub-raises-unbound | high | recurring | 8 | 4/2 | 5/3 |  | 4/2 | 6/14 | 42/20 | 4/2 | 8/3 | 4/2 | 4/2 |
-| `Set_Cinematic_Target_Key` | global | stub-raises-unbound | high | recurring | 8 | 4/2 | 5/3 |  | 4/2 | 6/14 | 42/20 | 4/2 | 5/3 | 4/2 | 4/2 |
-| `Transition_Cinematic_Camera_Key` | global | stub-raises-unbound | high | recurring | 8 | 7/2 | 7/2 |  | 7/2 | 9/14 | 45/20 | 7/2 | 7/2 | 7/2 | 7/2 |
-| `Transition_Cinematic_Target_Key` | global | stub-raises-unbound | high | recurring | 8 | 3/2 | 3/2 |  | 3/2 | 5/14 | 41/20 | 3/2 | 3/2 | 3/2 | 3/2 |
-| `Set_Cannot_Be_Killed` | member | not-registered | high | recurring | 8 | 2/1 | 2/1 |  | 2/1 | 12/6 | 7/4 | 10/3 | 2/1 | 2/1 | 2/1 |
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Activate_Ability` | member | not-registered | critical | start | 10 | 68/39 | 36/24 | 42/29 | 33/22 | 31/22 | 34/24 | 89/70 | 84/46 | 90/49 | 29/21 | 29/21 |
+| `Is_Ability_Ready` | member | not-registered | critical | start | 10 | 46/25 | 16/9 | 20/12 | 14/8 | 16/9 | 17/10 | 54/37 | 109/46 | 66/34 | 14/8 | 14/8 |
+| `Get_Hull` | member | not-registered | critical | start | 10 | 19/13 | 18/12 | 25/16 | 18/12 | 20/14 | 22/16 | 29/18 | 42/240 | 27/17 | 18/12 | 18/12 |
+| `GlobalValue.Get` | global | not-registered | critical | start | 6 |  |  | 1/1 |  | 43/155 | 40/152 | 5/9 | 8/240 | 2/1 |  |  |
+| `FindPlanet` | global | not-registered | critical | start | 4 |  | 3/1 |  |  | 5/25 | 8/27 | 42/16 |  |  |  |  |
+| `Add_Objective` | global | stub-raises-unbound | critical | start | 3 |  |  |  |  |  | 5/2 |  | 13/7 | 23/11 |  |  |
+| `Is_Ability_Autofire` | member | not-registered | high | recurring | 10 | 78/38 | 39/19 | 54/26 | 37/18 | 39/19 | 41/20 | 63/29 | 175/87 | 110/53 | 37/18 | 37/18 |
+| `GameRandom` | global | stub-raises-unbound | high | recurring | 10 | 102/217 | 39/112 | 17/28 | 14/8 | 25/18 | 20/16 | 113/41 | 59/240 | 78/312 | 15/9 | 13/7 |
+| `Get_Position` | member | not-registered | high | recurring | 10 | 31/22 | 29/20 | 14/24 | 21/12 | 126/18 | 251/18 | 39/26 | 53/68 | 49/40 | 21/12 | 21/12 |
+| `Create_Generic_Object` | global | stub-raises-unbound | high | recurring | 10 | 44/144 | 24/59 | 14/21 | 15/6 | 19/71 | 18/8 | 127/67 | 44/112 | 68/219 | 18/7 | 15/6 |
+| `Find_Nearest` | global | stub-raises-unbound | high | recurring | 10 | 35/217 | 35/112 | 10/110 | 29/64 | 43/155 | 51/152 | 50/189 | 55/240 | 38/312 | 31/75 | 29/60 |
+| `Get_Distance` | member | not-registered | high | recurring | 10 | 29/27 | 5/5 | 6/4 | 3/3 | 4/4 | 4/4 | 54/37 | 51/240 | 47/114 | 3/3 | 3/3 |
+| `Find_Hint` | global | stub-raises-unbound | high | recurring | 10 | 44/12 | 44/19 | 10/14 | 44/12 | 90/18 | 230/19 | 84/24 | 47/13 | 44/12 | 44/12 | 44/12 |
+| `Change_Owner` | member | not-registered | high | recurring | 10 | 26/12 | 40/35 | 3/3 | 5/1 | 6/2 | 8/4 | 9/4 | 31/23 | 21/12 | 5/1 | 5/1 |
+| `Play_SFX_Event` | member | not-registered | high | recurring | 10 | 15/5 | 22/12 | 15/15 | 15/5 | 16/6 | 16/6 | 42/23 | 19/7 | 15/5 | 15/5 | 15/5 |
+| `Is_Category` | member | not-registered | high | recurring | 10 | 33/217 | 4/112 | 5/4 | 2/2 | 2/2 | 3/3 | 22/19 | 49/240 | 43/312 | 2/2 | 2/2 |
+| `Take_Damage` | member | not-registered | high | recurring | 10 | 22/16 | 3/3 | 2/2 | 2/2 | 4/4 | 3/3 | 18/14 | 30/21 | 27/20 | 3/3 | 2/2 |
+| `Is_Ability_Active` | member | not-registered | high | recurring | 10 | 15/9 | 4/4 | 4/3 | 3/3 | 3/3 | 4/4 | 34/24 | 24/19 | 17/11 | 3/3 | 3/3 |
+| `FindDeadlyEnemy` | global | stub-raises-unbound | high | recurring | 10 | 17/217 | 10/112 | 13/110 | 10/64 | 11/155 | 11/152 | 18/189 | 21/240 | 19/312 | 9/75 | 9/60 |
+| `Cancel_Event_Object_In_Range` | member | not-registered | high | recurring | 10 | 7/7 | 6/6 | 8/8 | 6/6 | 6/6 | 6/6 | 6/6 | 7/7 | 8/8 | 6/6 | 6/6 |
+| `Event_Object_In_Range` | member | not-registered | high | recurring | 10 | 6/6 | 6/6 | 13/11 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 | 6/6 |
+| `FogOfWar.Reveal_All` | global | stub-raises-unbound | high | recurring | 10 | 18/6 | 18/6 | 2/1 | 18/6 | 18/6 | 18/6 | 19/7 | 21/8 | 18/6 | 18/6 | 18/6 |
+| `Move_To` | member | not-registered | high | recurring | 10 | 5/3 | 6/4 | 2/1 | 5/3 | 6/4 | 11/5 | 47/32 | 11/7 | 10/4 | 5/3 | 5/3 |
+| `Attack_Move` | member | not-registered | high | recurring | 10 | 5/5 | 5/5 | 1/1 | 5/5 | 5/5 | 6/6 | 6/6 | 5/5 | 5/5 | 5/5 | 5/5 |
+| `Find_All_Objects_With_Hint` | global | stub-raises-unbound | high | recurring | 10 | 13/9 | 13/16 | 13/25 | 13/9 | 26/21 | 26/25 | 23/14 | 13/9 | 13/9 | 13/9 | 13/9 |
+| `Find_Best_Local_Threat_Center` | global | stub-raises-unbound | high | recurring | 10 | 6/217 | 5/112 | 8/110 | 5/64 | 5/155 | 5/152 | 9/189 | 11/240 | 6/312 | 5/75 | 5/60 |
+| `Get_Shield` | member | not-registered | high | recurring | 10 | 7/4 | 4/2 | 6/3 | 4/2 | 6/3 | 6/3 | 13/8 | 29/240 | 6/3 | 4/2 | 4/2 |
+| `Teleport_And_Face` | member | not-registered | high | recurring | 10 | 8/138 | 8/58 | 1/9 | 7/2 | 82/7 | 81/9 | 28/10 | 12/107 | 8/212 | 7/2 | 7/2 |
+| `Get_All_Projectile_Types` | member | not-registered | high | recurring | 10 | 12/6 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 16/8 | 14/7 | 4/2 | 4/2 |
+| `Reinforce_Unit` | global | stub-raises-unbound | high | recurring | 10 | 4/139 | 4/59 | 4/58 | 4/16 | 9/71 | 10/66 | 4/71 | 6/108 | 4/213 | 4/19 | 4/16 |
+| `Get_Rate_Of_Damage_Taken` | member | not-registered | high | recurring | 10 | 6/3 | 4/2 | 2/1 | 2/1 | 2/1 | 2/1 | 3/3 | 8/4 | 8/4 | 2/1 | 2/1 |
+| `Point_Camera_At` | global | stub-raises-unbound | high | recurring | 10 | 1/1 | 2/2 | 1/1 | 1/1 | 3/13 | 3/17 | 8/5 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Override_Max_Speed` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 7/4 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Has_Active_Orders` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 2/2 | 1/1 | 1/1 | 1/1 |
+| `Get_Contained_Object_Count` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 5/2 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Is_Neutral` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Give_Random_Sliceable_Tech` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Add_Radar_Blip` | global | stub-raises-unbound | high | recurring | 10 | 2/217 | 2/112 | 1/13 | 1/6 | 2/18 | 4/23 | 9/12 | 4/240 | 2/312 | 1/6 | 1/6 |
+| `Remove_Radar_Blip` | global | stub-raises-unbound | high | recurring | 10 | 2/217 | 2/112 | 1/13 | 1/6 | 2/18 | 2/22 | 9/12 | 2/240 | 2/312 | 1/6 | 1/6 |
+| `EvaluateTypeList` | global | not-registered | high | recurring | 10 | 1/18 | 1/16 | 1/23 | 1/16 | 1/16 | 1/19 | 1/16 | 1/24 | 1/19 | 1/16 | 1/16 |
+| `Play_Animation` | member | not-registered | high | recurring | 9 | 3/3 | 4/3 |  | 5/4 | 11/6 | 13/7 | 17/12 | 11/7 | 4/4 | 2/2 | 2/2 |
+| `Fade_Screen_In` | global | stub-raises-unbound | high | recurring | 9 | 13/3 | 13/3 |  | 13/3 | 18/19 | 19/24 | 13/3 | 14/4 | 13/3 | 13/3 | 13/3 |
+| `Start_Cinematic_Camera` | global | stub-raises-unbound | high | recurring | 9 | 8/3 | 10/5 |  | 8/3 | 9/15 | 11/21 | 8/3 | 9/4 | 8/3 | 8/3 | 8/3 |
+| `Suspend_AI` | global | stub-raises-unbound | high | recurring | 9 | 16/3 | 16/3 |  | 16/3 | 19/15 | 19/19 | 17/4 | 16/3 | 16/3 | 16/3 | 16/3 |
+| `Fade_Screen_Out` | global | stub-raises-unbound | high | recurring | 9 | 14/3 | 14/3 |  | 14/3 | 15/15 | 16/20 | 14/3 | 14/3 | 14/3 | 14/3 | 14/3 |
+| `Letter_Box_In` | global | stub-raises-unbound | high | recurring | 9 | 8/3 | 8/3 |  | 8/3 | 9/15 | 9/19 | 8/3 | 9/4 | 8/3 | 8/3 | 8/3 |
+| `Lock_Controls` | global | stub-raises-unbound | high | recurring | 9 | 16/3 | 16/3 |  | 16/3 | 19/15 | 19/19 | 16/3 | 16/3 | 16/3 | 16/3 | 16/3 |
+| `End_Cinematic_Camera` | global | stub-raises-unbound | high | recurring | 9 | 8/3 | 8/3 |  | 8/3 | 10/15 | 10/19 | 8/3 | 8/3 | 8/3 | 8/3 | 8/3 |
+| `Letter_Box_Out` | global | stub-raises-unbound | high | recurring | 9 | 8/3 | 8/3 |  | 8/3 | 10/15 | 10/19 | 8/3 | 8/3 | 8/3 | 8/3 | 8/3 |
+| `Attach_Particle_Effect` | member | not-registered | high | recurring | 9 | 3/2 | 3/2 |  | 3/2 | 3/2 | 3/2 | 11/8 | 3/2 | 3/2 | 3/2 | 3/2 |
+| `Set_Cinematic_Camera_Key` | global | stub-raises-unbound | high | recurring | 9 | 4/2 | 5/3 |  | 4/2 | 6/14 | 42/20 | 4/2 | 8/3 | 4/2 | 4/2 | 4/2 |
+| `Set_Cinematic_Target_Key` | global | stub-raises-unbound | high | recurring | 9 | 4/2 | 5/3 |  | 4/2 | 6/14 | 42/20 | 4/2 | 5/3 | 4/2 | 4/2 | 4/2 |
+| `Transition_Cinematic_Camera_Key` | global | stub-raises-unbound | high | recurring | 9 | 7/2 | 7/2 |  | 7/2 | 9/14 | 45/20 | 7/2 | 7/2 | 7/2 | 7/2 | 7/2 |
+| `Transition_Cinematic_Target_Key` | global | stub-raises-unbound | high | recurring | 9 | 3/2 | 3/2 |  | 3/2 | 5/14 | 41/20 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 |
+| `Set_Cannot_Be_Killed` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 |  | 2/1 | 12/6 | 7/4 | 10/3 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Suspend_Locomotor` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 |  | 2/1 | 2/1 | 2/1 | 12/6 | 4/2 | 2/1 | 2/1 | 2/1 |
+| `Allow_Localized_SFX` | global | stub-raises-unbound | high | recurring | 9 | 2/1 | 2/1 |  | 2/1 | 4/13 | 4/17 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Weather_Audio_Pause` | global | stub-raises-unbound | high | recurring | 9 | 2/1 | 2/1 |  | 2/1 | 4/13 | 4/17 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Transition_To_Tactical_Camera` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 1/1 |  | 1/1 | 3/13 | 3/17 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Enable_Fog` | global | stub-raises-unbound | high | recurring | 9 | 1/1 | 1/1 |  | 1/1 | 2/13 | 2/17 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
 
-## galactic_ai: unbound (25)
+## galactic_ai: unbound (16)
 
-| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | stock |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `DiscreteDistribution.Create` | global | not-registered | critical | start | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 3/142 | 1/1 | 1/1 |
-| `Insert` | member | not-registered | critical | start | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Sample` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Game_Message` | global | not-registered | high | recurring | 9 | 3/129 | 3/58 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 13/142 | 10/221 | 2/1 |
-| `FindPlanet` | global | not-registered | high | recurring | 9 | 1/125 | 1/55 | 1/64 | 1/55 | 1/75 | 1/74 | 1/55 | 1/138 | 1/217 | 1/55 |
-| `Spawn_Unit` | global | not-registered | high | recurring | 4 |  |  |  |  | 1/1 | 1/1 |  | 5/141 | 2/13 |  |
-| `Add_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/129 | 1/58 |  |  |  |  |  | 1/142 | 1/221 |  |
-| `Remove_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/129 | 1/58 |  |  |  |  |  | 1/142 | 1/221 |  |
-| `Assemble_Fleet` | global | not-registered | high | recurring | 3 |  |  |  |  | 1/1 | 1/1 |  | 2/1 |  |  |
-| `Are_On_Opposite_Sides_Of_Shield` | global | not-registered | high | recurring | 3 |  | 1/51 |  |  |  |  |  | 1/134 | 1/213 |  |
-| `AITarget.Get_Game_Object` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 1/1 |  |  |  |  |
-| `Create_Position` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 3/142 | 1/217 |  |
-| `Reinforce_Unit` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 2/141 | 2/13 |  |
-| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/141 | 1/13 |  |
-| `Teleport_And_Face` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/141 | 1/13 |  |
-| `Add_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 7/142 |  |  |
-| `Remove_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 5/142 |  |  |
-| `Add_Force` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |
-| `GetCurrentTime.Galactic_Time` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  | 1/1 |  |
-| `Is_Campaign_Game` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |
-| `_ProduceObject` | global | not-registered | high | recurring | 1 | 1/1 |  |  |  |  |  |  |  |  |  |
-| `Get_Story_Plot` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 5/2 |  |  |
-| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |
-| `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |
-| `Story_Event` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DiscreteDistribution.Create` | global | not-registered | critical | start | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 3/142 | 1/1 | 1/1 | 1/1 |
+| `Insert` | member | not-registered | critical | start | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Sample` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `FindPlanet` | global | not-registered | high | recurring | 10 | 1/125 | 1/55 | 1/64 | 1/55 | 1/75 | 1/74 | 1/55 | 1/138 | 1/217 | 2/57 | 1/55 |
+| `Spawn_Unit` | global | not-registered | high | recurring | 4 |  |  |  |  | 1/1 | 1/1 |  | 5/141 | 2/13 |  |  |
+| `Assemble_Fleet` | global | not-registered | high | recurring | 3 |  |  |  |  | 1/1 | 1/1 |  | 2/1 |  |  |  |
+| `Are_On_Opposite_Sides_Of_Shield` | global | not-registered | high | recurring | 3 |  | 1/51 |  |  |  |  |  | 1/134 | 1/213 |  |  |
+| `AITarget.Get_Game_Object` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 1/1 |  |  |  |  |  |
+| `Get_Story_Plot` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 5/2 |  | 1/1 |  |
+| `Reinforce_Unit` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 2/141 | 2/13 |  |  |
+| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/141 | 1/13 |  |  |
+| `Add_Force` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |  |
+| `Is_Campaign_Game` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
+| `_ProduceObject` | global | not-registered | high | recurring | 1 | 1/1 |  |  |  |  |  |  |  |  |  |  |
+| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |  |
+| `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |  |
 
-## galactic_evaluators: unbound (15)
+## tactical_object: unbound (42)
 
-| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | stock |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FindPlanet` | global | not-registered | high | recurring | 9 | 2/1 | 2/1 | 2/1 | 2/1 | 3/3 | 3/3 | 2/1 | 2/1 | 2/1 | 2/1 |
-| `Game_Message` | global | not-registered | high | recurring | 4 | 1/20 | 1/12 |  |  |  |  |  | 6/42 | 1/24 |  |
-| `Add_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/20 | 1/12 |  |  |  |  |  | 1/42 | 1/24 |  |
-| `Remove_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/20 | 1/12 |  |  |  |  |  | 1/42 | 1/24 |  |
-| `_FindStageArea` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/2 | 1/2 |  |  |  |  |
-| `FindPlanet.Get_All_Planets` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 16/5 |  |  |
-| `Get_Story_Plot` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 5/1 |  |  |
-| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |
-| `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |
-| `Story_Event` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |
-| `Create_Position` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/4 |  |  |
-| `Spawn_Unit` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |
-| `Add_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/42 |  |  |
-| `DiscreteDistribution.Create` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |
-| `Remove_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/42 |  |  |
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Reinforce_Unit` | global | not-registered | high | recurring | 10 | 4/139 | 4/59 | 4/58 | 4/16 | 9/71 | 10/66 | 4/71 | 6/108 | 4/213 | 4/19 | 4/16 |
+| `Override_Max_Speed` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 7/4 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Give_Random_Sliceable_Tech` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Set_Cannot_Be_Killed` | member | not-registered | high | recurring | 9 | 2/1 | 2/1 |  | 2/1 | 12/6 | 7/4 | 10/3 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `Find_Path` | global | not-registered | high | recurring | 5 |  | 2/1 |  |  | 1/12 | 1/16 | 2/10 |  |  | 2/1 |  |
+| `Is_Campaign_Game` | global | not-registered | high | recurring | 4 | 4/4 |  |  |  |  |  | 1/1 | 14/14 | 1/1 |  |  |
+| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/137 | 1/57 |  |  |  |  |  | 1/106 | 1/211 |  |  |
+| `Enable_As_Actor` | member | not-registered | high | recurring | 3 | 8/8 |  |  |  |  |  |  | 14/12 | 9/5 |  |  |
+| `Set_Importance` | member | not-registered | high | recurring | 3 |  |  |  |  | 9/4 | 2/2 | 1/1 |  |  |  |  |
+| `FogOfWar.Temporary_Reveal` | global | not-registered | high | recurring | 3 | 1/1 |  |  |  |  |  |  | 1/1 | 1/1 |  |  |
+| `Create_Cinematic_Transport` | global | not-registered | high | recurring | 3 |  |  |  |  | 1/12 | 1/16 |  | 1/1 |  |  |  |
+| `Assemble_Fleet` | global | not-registered | high | recurring | 3 |  | 4/1 |  |  |  | 1/1 | 4/10 |  |  |  |  |
+| `Cancel_Ability` | member | not-registered | high | recurring | 2 |  | 1/1 |  |  |  |  | 11/10 |  |  |  |  |
+| `Stop` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 7/5 | 4/4 |  |  |  |
+| `Force_Ability_Recharge` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 21/4 | 6/4 |  |  |  |
+| `Start_Cinematic_Mode` | global | not-registered | high | recurring | 2 |  |  |  |  | 4/4 | 3/3 |  |  |  |  |  |
+| `Face_Immediate` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 5/4 | 1/1 |  |  |  |
+| `Prevent_Opportunity_Fire` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 1/1 | 4/3 |  |  |  |  |
+| `Make_Ally` | member | not-registered | high | recurring | 2 |  |  |  |  |  | 4/1 | 3/2 |  |  |  |  |
+| `Hyperspace_Away` | member | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 2/2 |  |  |  |  |  |
+| `Disable_Orbital_Bombardment` | member | not-registered | high | recurring | 2 |  |  |  |  | 2/1 | 2/1 |  |  |  |  |  |
+| `Get_Hint` | member | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 1/1 |  |  |  |  |  |
+| `Set_Reward_Parameter` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  | 2/2 | 4/11 |  |  |  |
+| `Cancel_Fast_Forward` | global | not-registered | high | recurring | 2 |  |  |  |  | 2/12 | 2/16 |  |  |  |  |  |
+| `Set_Check_Contested_Space` | member | not-registered | high | recurring | 2 |  | 2/1 |  |  |  |  | 2/10 |  |  |  |  |
+| `Reset_Ability_Counter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 13/10 |  |  |  |  |
+| `Retreat` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  | 6/4 |  |  |
+| `Scroll_Camera_To` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  | 6/4 |  |  |  |  |
+| `Sample` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 8/12 |  |  |  |
+| `Make_Enemy` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 3/2 |  |  |  |  |
+| `Get_Health` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 2/1 |  |  |  |  |
+| `Activate` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 1/1 |  |  |  |  |
+| `Camera_To_Follow` | global | not-registered | high | recurring | 1 |  | 1/1 |  |  |  |  |  |  |  |  |  |
+| `Cinematic_Zoom` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
+| `End_Cinematic_Mode` | global | not-registered | high | recurring | 1 |  | 1/1 |  |  |  |  |  |  |  |  |  |
+| `FogOfWar.Reveal` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
+| `Stop_SFX_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  | 1/1 |  |  |  |  |
+| `Undo_Reveal` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/1 |  |  |  |
 
-## scoring: unbound (57)
+## galactic_evaluators: unbound (8)
 
-| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | stock |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `_MessagePopup` | global | not-registered | critical | start | 9 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/3 |
-| `Find_Object_Type` | global | not-registered | high | recurring | 9 | 9/2 | 9/2 | 12/3 | 14/3 | 38/5 | 35/4 | 12/3 | 17/3 | 9/2 | 12/3 |
-| `Find_Player` | global | not-registered | high | recurring | 9 | 4/1 | 4/1 | 4/1 | 4/1 | 29/4 | 27/4 | 5/2 | 43/3 | 4/1 | 4/1 |
-| `Game_Message` | global | not-registered | high | recurring | 9 | 3/3 | 3/3 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 8/3 | 3/3 | 2/1 |
-| `Thread.Create` | global | not-registered | high | recurring | 9 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 |
-| `Thread.Get_Current_ID` | global | not-registered | high | recurring | 9 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 |
-| `Thread.Get_Name` | global | not-registered | high | recurring | 9 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 |
-| `DiscreteDistribution.Create` | global | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/3 | 1/1 | 1/1 |
-| `Insert` | member | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Thread.Kill` | global | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Thread.Kill_All` | global | not-registered | high | recurring | 9 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
-| `Find_First_Object` | global | not-registered | high | recurring | 9 | 7/1 | 7/1 | 7/1 | 7/1 | 17/4 | 9/2 | 7/1 | 9/3 | 7/1 | 7/1 |
-| `Find_All_Objects_Of_Type` | global | not-registered | high | recurring | 9 | 3/3 | 3/3 | 1/1 | 1/1 | 4/3 | 4/3 | 2/2 | 26/3 | 4/3 | 1/1 |
-| `Spawn_Unit` | global | not-registered | high | recurring | 9 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 5/2 | 3/1 | 3/1 |
-| `Reinforce_Unit` | global | not-registered | high | recurring | 9 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 2/1 | 3/1 | 3/1 |
-| `Find_Nearest` | global | not-registered | high | recurring | 9 | 2/3 | 2/3 | 2/3 | 2/3 | 2/4 | 2/4 | 2/3 | 12/3 | 2/3 | 2/3 |
-| `Find_Best_Local_Threat_Center` | global | not-registered | high | recurring | 9 | 2/3 | 2/3 | 2/3 | 2/3 | 2/4 | 2/4 | 2/3 | 2/3 | 2/3 | 2/3 |
-| `Get_Game_Mode` | global | not-registered | high | recurring | 9 | 1/3 | 1/3 | 1/3 | 1/3 | 2/4 | 2/4 | 1/3 | 4/3 | 1/3 | 1/3 |
-| `DumpCallStack` | global | not-registered | high | recurring | 9 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/3 |
-| `FindDeadlyEnemy` | global | not-registered | high | recurring | 9 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/3 |
-| `Script.Debug_Should_Issue_Event_Alert` | global | not-registered | high | recurring | 9 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/3 |
-| `Service_Wrapper` | member | not-registered | high | recurring | 9 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/3 |
-| `GameRandom.Get_Float` | global | not-registered | high | recurring | 8 |  | 1/3 | 1/3 | 1/3 | 6/4 | 6/4 | 1/3 | 3/1 | 1/3 | 1/3 |
-| `GameRandom` | global | not-registered | high | recurring | 5 | 1/3 | 1/3 |  |  |  |  | 1/1 | 14/3 | 3/3 |  |
-| `Get_Difficulty` | member | not-registered | high | recurring | 5 |  |  | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 |  |  | 1/3 |
-| `Create_Generic_Object` | global | not-registered | high | recurring | 5 | 1/1 | 1/1 |  |  | 1/1 |  |  | 1/1 | 1/1 |  |
-| `Is_Category` | member | not-registered | high | recurring | 4 | 2/3 | 2/3 |  |  |  |  |  | 2/3 | 2/3 |  |
-| `Prevent_AI_Usage` | member | not-registered | high | recurring | 4 | 2/1 | 2/1 |  |  |  |  |  | 2/1 | 2/1 |  |
-| `Add_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/3 | 1/3 |  |  |  |  |  | 1/3 | 1/3 |  |
-| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/1 | 1/1 |  |  |  |  |  | 1/1 | 1/1 |  |
-| `Remove_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/3 | 1/3 |  |  |  |  |  | 1/3 | 1/3 |  |
-| `Teleport_And_Face` | member | not-registered | high | recurring | 4 | 1/1 | 1/1 |  |  |  |  |  | 1/1 | 1/1 |  |
-| `GlobalValue.Get` | global | not-registered | high | recurring | 3 |  |  |  |  | 24/5 | 16/5 |  | 26/3 |  |  |
-| `EvaluatePerception` | global | not-registered | high | recurring | 3 |  |  |  |  | 15/4 | 15/4 |  | 26/3 |  |  |
-| `Story_Event` | global | not-registered | high | recurring | 3 |  |  |  |  | 16/1 | 16/1 |  | 4/1 |  |  |
-| `FindPlanet.Get_All_Planets` | global | not-registered | high | recurring | 3 |  |  |  |  | 6/2 | 6/2 |  | 13/2 |  |  |
-| `Get_Story_Plot` | global | not-registered | high | recurring | 3 |  |  |  |  | 2/1 | 1/1 |  | 5/1 |  |  |
-| `FindPlanet` | global | not-registered | high | recurring | 2 |  |  |  |  | 3/2 | 3/2 |  |  |  |  |
-| `Find_Nearest_Space_Field` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/3 | 1/3 |  |
-| `Resume_Mode_Based_Music` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 1/1 |  |  |  |  |
-| `GUI_Component_Enable` | global | not-registered | high | recurring | 1 |  |  |  |  | 3/2 |  |  |  |  |  |
-| `GUI_Component_Visibility` | global | not-registered | high | recurring | 1 |  |  |  |  | 3/2 |  |  |  |  |  |
-| `Get_Shield` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 7/3 |  |  |
-| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |
-| `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |
-| `Are_Engines_Online` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 3/3 |  |  |
-| `Get_Distance` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 3/3 |  |  |
-| `Create_Position` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/3 |  |  |
-| `Get_Hull` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/3 |  |  |
-| `Get_XYZ` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/3 |  |  |
-| `Add_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |
-| `FindTarget.Reachable_Target` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |
-| `GUI_Button_Icon` | global | not-registered | high | recurring | 1 |  |  |  |  | 1/1 |  |  |  |  |  |
-| `GUI_Component_Text` | global | not-registered | high | recurring | 1 |  |  |  |  | 1/1 |  |  |  |  |  |
-| `Get_Game_Object` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |
-| `Has_Property` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |
-| `Remove_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FindPlanet` | global | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 3/3 | 3/3 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 |
+| `_FindStageArea` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/2 | 1/2 |  |  |  |  |  |
+| `FindPlanet.Get_All_Planets` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 16/5 |  |  |  |
+| `Get_Story_Plot` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 5/1 |  |  |  |
+| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |  |
+| `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |  |
+| `Spawn_Unit` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/2 |  |  |  |
+| `DiscreteDistribution.Create` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |  |
+
+## scoring: unbound (50)
+
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `_MessagePopup` | global | not-registered | critical | start | 10 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/4 | 1/3 |
+| `Game_Message` | global | not-registered | high | recurring | 10 | 3/3 | 3/3 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 8/3 | 3/3 | 2/1 | 2/1 |
+| `Find_All_Objects_Of_Type` | global | not-registered | high | recurring | 10 | 3/3 | 3/3 | 1/1 | 1/1 | 4/3 | 4/3 | 2/2 | 26/3 | 4/3 | 11/3 | 1/1 |
+| `Thread.Get_Name` | global | not-registered | high | recurring | 10 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 |
+| `DiscreteDistribution.Create` | global | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/3 | 1/1 | 1/1 | 1/1 |
+| `Insert` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `Find_First_Object` | global | not-registered | high | recurring | 10 | 7/1 | 7/1 | 7/1 | 7/1 | 17/4 | 9/2 | 7/1 | 9/3 | 7/1 | 7/1 | 7/1 |
+| `Spawn_Unit` | global | not-registered | high | recurring | 10 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 5/2 | 3/1 | 3/2 | 3/1 |
+| `Reinforce_Unit` | global | not-registered | high | recurring | 10 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 3/1 | 2/1 | 3/1 | 3/2 | 3/1 |
+| `Find_Nearest` | global | not-registered | high | recurring | 10 | 2/3 | 2/3 | 2/3 | 2/3 | 2/4 | 2/4 | 2/3 | 12/3 | 2/3 | 2/4 | 2/3 |
+| `Find_Best_Local_Threat_Center` | global | not-registered | high | recurring | 10 | 2/3 | 2/3 | 2/3 | 2/3 | 2/4 | 2/4 | 2/3 | 2/3 | 2/3 | 2/4 | 2/3 |
+| `DumpCallStack` | global | not-registered | high | recurring | 10 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/4 | 1/3 |
+| `FindDeadlyEnemy` | global | not-registered | high | recurring | 10 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/4 | 1/3 |
+| `Script.Debug_Should_Issue_Event_Alert` | global | not-registered | high | recurring | 10 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/4 | 1/3 |
+| `Service_Wrapper` | member | not-registered | high | recurring | 10 | 1/3 | 1/3 | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 | 1/3 | 1/3 | 1/4 | 1/3 |
+| `GameRandom.Get_Float` | global | not-registered | high | recurring | 9 |  | 1/3 | 1/3 | 1/3 | 6/4 | 6/4 | 1/3 | 3/1 | 1/3 | 2/4 | 1/3 |
+| `Get_Difficulty` | member | not-registered | high | recurring | 6 |  |  | 1/3 | 1/3 | 1/4 | 1/4 | 1/3 |  |  | 1/4 | 1/3 |
+| `GameRandom` | global | not-registered | high | recurring | 5 | 1/3 | 1/3 |  |  |  |  | 1/1 | 14/3 | 3/3 |  |  |
+| `Create_Generic_Object` | global | not-registered | high | recurring | 5 | 1/1 | 1/1 |  |  | 1/1 |  |  | 1/1 | 1/1 |  |  |
+| `Is_Category` | member | not-registered | high | recurring | 4 | 2/3 | 2/3 |  |  |  |  |  | 2/3 | 2/3 |  |  |
+| `Prevent_AI_Usage` | member | not-registered | high | recurring | 4 | 2/1 | 2/1 |  |  |  |  |  | 2/1 | 2/1 |  |  |
+| `Add_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/3 | 1/3 |  |  |  |  |  | 1/3 | 1/3 |  |  |
+| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/1 | 1/1 |  |  |  |  |  | 1/1 | 1/1 |  |  |
+| `Remove_Radar_Blip` | global | not-registered | high | recurring | 4 | 1/3 | 1/3 |  |  |  |  |  | 1/3 | 1/3 |  |  |
+| `Teleport_And_Face` | member | not-registered | high | recurring | 4 | 1/1 | 1/1 |  |  |  |  |  | 1/1 | 1/1 |  |  |
+| `EvaluatePerception` | global | not-registered | high | recurring | 3 |  |  |  |  | 15/4 | 15/4 |  | 26/3 |  |  |  |
+| `Story_Event` | global | not-registered | high | recurring | 3 |  |  |  |  | 16/1 | 16/1 |  | 4/1 |  |  |  |
+| `FindPlanet.Get_All_Planets` | global | not-registered | high | recurring | 3 |  |  |  |  | 6/2 | 6/2 |  | 13/2 |  |  |  |
+| `Get_Story_Plot` | global | not-registered | high | recurring | 3 |  |  |  |  | 2/1 | 1/1 |  | 5/1 |  |  |  |
+| `FindPlanet` | global | not-registered | high | recurring | 2 |  |  |  |  | 3/2 | 3/2 |  |  |  |  |  |
+| `Find_Nearest_Space_Field` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/3 | 1/3 |  |  |
+| `Resume_Mode_Based_Music` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/1 | 1/1 |  |  |  |  |  |
+| `Get_Shield` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 7/3 |  |  |  |
+| `Get_Event` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |  |
+| `Is_Human` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  |  | 4/1 |  |
+| `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |  |
+| `Are_Engines_Online` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 3/3 |  |  |  |
+| `Get_Distance` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 3/3 |  |  |  |
+| `Create_Position` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/3 |  |  |  |
+| `Get_Hull` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/3 |  |  |  |
+| `Get_XYZ` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 2/3 |  |  |  |
+| `Add_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |  |
+| `FindTarget.Reachable_Target` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |  |
+| `GUI_Button_Icon` | global | not-registered | high | recurring | 1 |  |  |  |  | 1/1 |  |  |  |  |  |  |
+| `GUI_Component_Text` | global | not-registered | high | recurring | 1 |  |  |  |  | 1/1 |  |  |  |  |  |  |
+| `Get` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  |  | 1/1 |  |
+| `Get_Game_Object` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |  |
+| `Has_Property` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |  |
+| `Remove_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |  |
+| `Set` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  |  | 1/1 |  |
+
+## tactical_story: unbound (78)
+
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Set_Reward_Parameter` | member | not-registered | high | recurring | 10 | 111/45 | 111/39 | 108/35 | 109/36 | 34/3 | 4/2 | 120/39 | 358/75 | 112/52 | 112/39 | 109/36 |
+| `FogOfWar.Reveal` | global | not-registered | high | recurring | 10 | 80/23 | 80/23 | 80/23 | 80/23 | 80/23 | 89/29 | 87/27 | 80/23 | 109/33 | 80/23 | 80/23 |
+| `Prevent_Opportunity_Fire` | member | not-registered | high | recurring | 10 | 82/21 | 82/21 | 82/21 | 82/21 | 82/21 | 116/23 | 97/26 | 82/21 | 120/29 | 82/21 | 82/21 |
+| `Set_Cannot_Be_Killed` | member | not-registered | high | recurring | 10 | 45/19 | 45/19 | 45/19 | 45/19 | 45/19 | 86/27 | 57/25 | 50/21 | 56/25 | 45/19 | 45/19 |
+| `Set_Event_Parameter` | member | not-registered | high | recurring | 10 | 33/23 | 33/23 | 33/23 | 33/23 | 1/1 | 47/5 | 34/24 | 172/50 | 34/24 | 35/25 | 33/23 |
+| `Create_Cinematic_Transport` | global | not-registered | high | recurring | 10 | 27/14 | 27/14 | 27/14 | 27/14 | 28/16 | 58/73 | 27/14 | 27/14 | 37/18 | 27/14 | 27/14 |
+| `Override_Max_Speed` | member | not-registered | high | recurring | 10 | 82/13 | 82/13 | 82/13 | 82/13 | 82/13 | 132/20 | 95/18 | 84/14 | 117/21 | 82/13 | 82/13 |
+| `Select_Object` | member | not-registered | high | recurring | 10 | 58/13 | 58/13 | 58/13 | 58/13 | 58/13 | 61/14 | 58/13 | 58/13 | 77/20 | 58/13 | 58/13 |
+| `Cancel_Fast_Forward` | global | not-registered | high | recurring | 10 | 45/11 | 45/11 | 45/11 | 45/11 | 48/14 | 65/70 | 90/27 | 46/12 | 45/11 | 45/11 | 45/11 |
+| `Stop` | member | not-registered | high | recurring | 10 | 30/11 | 30/11 | 30/11 | 30/11 | 30/11 | 39/12 | 40/18 | 30/11 | 40/16 | 30/11 | 30/11 |
+| `Do_End_Cinematic_Cleanup` | global | not-registered | high | recurring | 10 | 10/9 | 10/9 | 10/9 | 10/9 | 10/9 | 42/26 | 10/9 | 10/9 | 18/16 | 10/9 | 10/9 |
+| `Face_Immediate` | member | not-registered | high | recurring | 10 | 52/10 | 52/10 | 52/10 | 52/10 | 52/10 | 60/13 | 55/12 | 52/10 | 72/17 | 52/10 | 52/10 |
+| `Undo_Reveal` | member | not-registered | high | recurring | 10 | 29/10 | 29/10 | 29/10 | 29/10 | 29/10 | 29/10 | 33/13 | 29/10 | 41/15 | 29/10 | 29/10 |
+| `Hyperspace_Away` | member | not-registered | high | recurring | 10 | 13/8 | 13/8 | 13/8 | 13/8 | 13/8 | 42/12 | 22/11 | 14/9 | 25/15 | 13/8 | 13/8 |
+| `Make_Ally` | member | not-registered | high | recurring | 10 | 32/7 | 32/7 | 32/7 | 32/7 | 36/8 | 80/23 | 44/12 | 38/9 | 32/7 | 32/7 | 32/7 |
+| `Assemble_Fleet` | global | not-registered | high | recurring | 10 | 20/8 | 20/8 | 21/9 | 20/8 | 23/25 | 24/20 | 26/19 | 20/8 | 22/10 | 20/8 | 20/8 |
+| `In_End_Cinematic` | member | not-registered | high | recurring | 10 | 38/7 | 38/7 | 38/7 | 38/7 | 38/7 | 102/12 | 38/7 | 38/7 | 67/12 | 38/7 | 38/7 |
+| `Cinematic_Zoom` | global | not-registered | high | recurring | 10 | 15/6 | 15/6 | 15/6 | 15/6 | 15/6 | 23/13 | 16/7 | 15/6 | 30/12 | 15/6 | 15/6 |
+| `Resume_Hyperspace_In` | global | not-registered | high | recurring | 10 | 5/5 | 5/5 | 5/5 | 5/5 | 6/6 | 5/5 | 10/10 | 5/5 | 10/10 | 5/5 | 5/5 |
+| `Disable_Bombing_Run` | member | not-registered | high | recurring | 10 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 61/18 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 |
+| `Enable_Advisor_Hints` | member | not-registered | high | recurring | 10 | 4/2 | 4/2 | 55/19 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 8/4 | 4/2 | 4/2 |
+| `FogOfWar.Temporary_Reveal` | global | not-registered | high | recurring | 10 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 9/8 | 4/3 | 8/6 | 4/3 | 4/3 |
+| `Disable_Orbital_Bombardment` | member | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 61/17 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
+| `Start_Cinematic_Space_Retreat` | global | not-registered | high | recurring | 10 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 6/6 | 3/3 | 3/3 |
+| `Promote_To_Space_Cinematic_Layer` | global | not-registered | high | recurring | 10 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 84/13 | 6/2 | 6/2 | 12/4 | 6/2 | 6/2 |
+| `Set_Black_Market_Tutorial` | member | not-registered | high | recurring | 10 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 |
+| `Make_Enemy` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 76/18 | 16/4 | 4/2 | 2/1 | 2/1 | 2/1 |
+| `Enable_As_Actor` | member | not-registered | high | recurring | 10 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 7/6 | 5/3 | 4/3 | 4/3 | 3/2 |
+| `Enable_Behavior` | member | not-registered | high | recurring | 10 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 15/5 | 3/2 | 3/2 | 5/3 | 3/2 | 3/2 |
+| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 10 | 19/142 | 19/114 | 18/2 | 18/2 | 18/2 | 19/3 | 18/2 | 19/193 | 37/195 | 18/2 | 18/2 |
+| `Reset_Ability_Counter` | member | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 5/3 | 3/3 | 2/2 | 3/3 | 2/2 | 2/2 |
+| `Zoom_Camera` | global | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 3/3 | 2/2 | 4/4 | 2/2 | 2/2 |
+| `Scroll_Camera_To` | global | not-registered | high | recurring | 10 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 10/4 | 5/2 | 5/2 |
+| `Is_Under_Effects_Of_Ability` | member | not-registered | high | recurring | 10 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 8/4 | 4/2 | 4/2 |
+| `Play_Lightning_Effect` | global | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 3/3 | 2/2 | 2/2 |
+| `ThreadValue.Get` | global | not-registered | high | recurring | 10 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 |
+| `Find_Path` | global | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 10/5 | 11/62 | 4/12 | 5/2 | 2/2 | 5/4 | 1/1 |
+| `Set_Check_Contested_Space` | member | not-registered | high | recurring | 10 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 5/2 | 6/12 | 4/1 | 8/2 | 4/1 | 4/1 |
+| `Force_Weather` | global | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
+| `Play_Cinematic_Engine_Flyby` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
+| `Retreat` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
+| `Rotate_Camera_By` | global | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
+| `Set_Single_Ability_Autofire` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
+| `Stop_SFX_Event` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 2/2 | 1/1 | 1/1 |
+| `Set_In_Limbo` | member | not-registered | high | recurring | 10 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 | 14/1 |
+| `Enable_Distance_Fog` | global | not-registered | high | recurring | 10 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 | 4/1 |
+
+## tactical_plan_space: unbound (7)
+
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `_FindStageArea` | global | not-registered | high | recurring | 10 | 1/42 | 1/26 | 1/26 | 1/26 | 1/35 | 1/34 | 1/26 | 1/31 | 1/54 | 1/27 | 1/26 |
+| `AITarget.Get_Game_Object` | global | not-registered | high | recurring | 8 |  | 1/1 | 1/1 | 1/1 | 2/2 | 2/2 | 1/1 |  | 1/1 | 3/2 | 1/1 |
+| `Are_On_Opposite_Sides_Of_Shield` | global | not-registered | high | recurring | 4 | 2/2 | 1/26 |  |  |  |  |  | 2/32 | 4/57 |  |  |
+| `Reinforce_Unit` | global | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 2/31 | 2/1 |  |  |
+| `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 2 |  |  |  |  |  |  |  | 1/31 | 1/1 |  |  |
+| `Is_Campaign_Game` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 7/2 |  |  |  |
+| `DiscreteDistribution.Create` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/31 |  |  |  |
+
+## tactical_evaluators: unbound (3)
+
+| Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `_FindStageArea` | global | not-registered | high | recurring | 2 |  |  |  |  | 1/2 | 1/2 |  |  |  |  |  |
+| `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/1 |  |  |  |
+| `DiscreteDistribution.Create` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/2 |  |  |  |
 
 ## Runtime cross-check
 
 | Name | Kind | Static result | Hosts |
 |---|---|---|---|
-| `WeightedTypeList.Create` | global | found | galactic_object, galactic_story |
-| `FindPlanet.Get_All_Planets` | global | found | galactic_evaluators, galactic_object, galactic_story, scoring |
+| `WeightedTypeList.Create` | global | found | galactic_story |
+| `FindPlanet.Get_All_Planets` | global | found | galactic_evaluators, galactic_object, scoring |
 | `Find_All_Objects_Of_Type` | global | found | galactic_story, scoring |
-| `Is_Human` | member | found | galactic_object |
+| `Is_Human` | member | found | scoring |

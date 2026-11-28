@@ -1,4 +1,5 @@
 #include "eawr/core/perf_diag/feed_writer.hpp"
+#include "../frame_diag.hpp"
 #include "../camera_input.hpp"
 #include "../edge_pointer.hpp"
 #include "../polled_pointer.hpp"
@@ -380,10 +381,16 @@ bool GalacticMode::State::start_game(platform::LiveGameSession::Options live_opt
     if (options.hud_provider && !options.hud_provider->configure_score(*this, live_options)) return false;
     configure_save_repository(live_options, options);
     const bool transit_fixture = fixture_enabled(GalacticHudFixture::Feature::driven_transit);
-    live_options.workers = platform::LiveSession::game_worker_count();
+    // A saved Options > simulation threads choice applies to the galactic session too (and so to the battles it runs);
+    // 0 stays Automatic (LiveSession::game_worker_count).
+    live_options.workers = presentation::ui::resolve_thread_override(
+        std::nullopt, ActiveSettings::get() ? ActiveSettings::get()->video.simulation_threads : 0)
+        .value_or(platform::LiveSession::game_worker_count());
     if (interactive) live_options.interactive_seat = sim::SeatId{galaxy->local.seat};
     live_options.pacing = interactive && !transit_fixture ? platform::LiveGameSession::Pacing::real_time
         : platform::LiveGameSession::Pacing::driven;
+    configure_galactic_tick_hash(live_options, live_options.pacing == platform::LiveGameSession::Pacing::real_time && !options.lan_start,
+        options.all_ai_capture); // #8432
     auto started = options.lan_start ? options.lan_start->start(std::move(live_options))
         : campaign_root ? platform::LiveGameSession::start(std::move(campaign_root), std::move(live_options))
         : platform::LiveGameSession::start(galaxy_setup, std::move(live_options));
@@ -537,6 +544,12 @@ void GalacticMode::State::sync_net_perf(const double delta) {
 
 void GalacticMode::State::sync_perf_overlay() {
     if (perf != nullptr) perf->set_network(net_report);
+    // #8058 P4: the diagnostics hub runs only while the overlay is shown (or a recorded run asks for it).
+    DiagHubHost& host = DiagHubHost::instance();
+    host.request(DiagOwner::galactic, core::perf_diag::Consumer::overlay, perf != nullptr && perf->shown());
+    diag_binding.sync(game ? &game->perf_feed() : nullptr, "galactic");
+    host.pump();
+    if (perf != nullptr) perf->set_diag(perf->shown() ? &host.hub().view() : nullptr);
     if (perf == nullptr || !perf->shown()) return;
     // #6846: what the session has degraded so far, read once a second (a copy under the ledger's short lock).
     if (const auto now = std::chrono::steady_clock::now(); now - perf_degradation_at >= std::chrono::seconds(1)) {
@@ -1338,6 +1351,13 @@ bool GalacticMode::ready(Node3D& host) {
             if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
             return order.has_value();
         }
+        if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second) {
+            // D11: the local seat joins a side of a battle its faction is not in; the session command is the authority.
+            const auto order = platform::battle_join_order(owner->game->frame(sim::SeatId{owner->galaxy->local.seat}),
+                sim::SeatId{owner->galaxy->local.seat}, conflict, choice == galactic_view::BattleChoice::join_first);
+            if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
+            return order.has_value();
+        }
         if (choice != galactic_view::BattleChoice::fight && choice != galactic_view::BattleChoice::auto_resolve) return false;
         const auto choice_frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
         const auto order = platform::battle_choice_order(choice_frame, sim::SeatId{owner->galaxy->local.seat},
@@ -1440,6 +1460,16 @@ static bool pointer_confine_allowed(const GalacticMode::State& state, const bool
 
 std::optional<int> GalacticMode::process(const double delta) {
     State& state = *state_;
+    // #8058 P4: the frame side of the diagnostics (one bool test while off), the same entry/exit timing the battle view takes.
+    struct FrameDiagExit final {
+        FrameDiag& diag;
+        const State& state;
+        ~FrameDiagExit() {
+            static const core::tick_profile::Recording none;
+            if (diag.enabled()) diag.end_frame(false, state.game != nullptr, none);
+        }
+    } frame_diag_exit{FrameDiag::instance(), state};
+    frame_diag_exit.diag.begin_frame();
     auto* display = DisplayServer::get_singleton();
     auto* input = Input::get_singleton();
     if (state.tactical) {
@@ -1663,11 +1693,11 @@ std::optional<int> GalacticMode::process(const double delta) {
             if (published.feedback && published.feedback->player == state.galaxy->local.player
                 && published.feedback->kind == sim::galactic::GalacticFeedbackNotice::Kind::enemy_approaching)
                 state.enqueue_approach(published.feedback->planet);
-            // WGCH-09/128: the local owner's direct corruption voices the chosen slot's authored success speech.
-            if (state.audio && state.content && published.feedback && published.feedback->player == state.galaxy->local.player
-                && published.feedback->kind == sim::galactic::GalacticFeedbackNotice::Kind::corruption_success_voiced)
+            // WGCH-09/128, WGM-81: the local owner's corruption voices the chosen slot's authored speech: success (direct begin
+            // or mission success), failure (mission failure) and commencing (mission accepted).
+            if (state.audio && state.content && published.feedback && published.feedback->player == state.galaxy->local.player)
                 if (const auto art = state.content->art.find(published.feedback->planet); art != state.content->art.end())
-                    state.audio->corruption_success_speech(galactic_view::corruption_success_speech_event(art->second, published.feedback->slot));
+                    state.audio->corruption_success_speech(galactic_view::corruption_voice_event(art->second, published.feedback->kind, published.feedback->slot));
             if (state.audio) state.audio->consume(published, state.galaxy->local.player);
             using Kind = sim::galactic::GalacticEventKind;
             const auto& event = published.event;
@@ -1995,12 +2025,12 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
         return;
     }
     // GBT-07: the build tray key (default Tab, Options > Controls) opens and closes the tray like its handle: one key,
-    // no modifiers. It does nothing while a modal (menu, save dialog, prompt) is open, while any UI control holds
+    // no modifiers. It does nothing while a modal (menu, save dialog, battle result) is open; a pending battle choice leaves it live (#8665), while any UI control holds
     // keyboard focus (the planet search, chat, a list), during the cinematic tour, or while no handle is shown; then
     // the key goes on as before. A used key is consumed so it does not also move UI focus.
     if (const auto* key = Object::cast_to<InputEventKey>(event.ptr()); key && state.build_tray && state.host
         && key->is_pressed() && !key->is_echo() && !key->is_ctrl_pressed() && !key->is_shift_pressed()
-        && !key->is_alt_pressed() && !key->is_meta_pressed() && !state.tour && !state.galaxy_modal_open()) {
+        && !key->is_alt_pressed() && !key->is_meta_pressed() && !state.tour && !state.galaxy_modals().blocks_build_tray()) {
         auto* viewport = state.host->get_viewport();
         if (!input_focus(*viewport).modal_open && viewport->gui_get_focus_owner() == nullptr
             && state.build_tray->toggle_from_key(

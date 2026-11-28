@@ -4,9 +4,9 @@
 
 | Status | Space skirmish | Everything |
 |---|---:|---:|
-| applied | 79 | 79 |
+| applied | 83 | 83 |
 | partial | 107 | 107 |
-| todo | 2198 | 2198 |
+| todo | 2194 | 2194 |
 | presentation-later | 0 | 0 |
 | foc-ignores | 58 | 58 |
 | deferred | 0 | 0 |
@@ -233,8 +233,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Era_Start | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Human_Victory_Cycle_Limit | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Human_Victory_Leader_Names | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Human_Victory_Cycle_Limit | applied | whole class (src/campaign/setup.cpp) | WGS-15, WGS-16 | — | src/campaign/setup.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
+| Human_Victory_Leader_Names | applied | whole class (src/campaign/setup.cpp) | WGS-15, WGS-16 | — | src/campaign/setup.cpp | Installed on the human or AI victory conditions by plan_victory_setup and evaluated by the victory predicates; tests/galactic/campaign_setup_tests.cpp victory_parameter_tags.; basis: reviewed |
 | Use_Default_Forces | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 
 ## Campaign, Planet, TradeRoute
@@ -812,7 +812,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Combat_Power_Value | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Is_Force_Sensitive | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Is_Generic_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Is_Named_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Is_Named_Hero | applied | build-list load fixup types (src/units/galactic_types.cpp) | WGEP-158 | — | src/units/galactic_types.cpp | basis: reviewed |
 | Is_Sellable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Lua_Script | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -2852,7 +2852,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Is_Community_Property | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Dummy | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Generic_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Is_Named_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Is_Named_Hero | applied | build-list load fixup types (src/units/galactic_types.cpp) | WGEP-158 | — | src/units/galactic_types.cpp | basis: reviewed |
 | Is_Sellable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Sprite | foc-ignores | application not recorded | — | — | — | SG-CLS-04: no original object-definition handler or game tag consumer exists for this authored legacy name; fresh table/string/symbol checks are negative. This is not an alias for a similarly named supported behavior or field.; DCL-LEGACY; basis: reviewed |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |

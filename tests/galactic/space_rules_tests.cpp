@@ -776,6 +776,13 @@ void installed() {
     tactical::TacticalSetup setup;
     setup.players = {{1, 1, skirmish::faction_id("Rebel"), tactical::player_flag_commandable},
         {2, 2, skirmish::faction_id("Empire"), tactical::player_flag_commandable}};
+    // SSU-09: the stock Lua names capture points, which the load carries as lookup-only types; as in every real battle the
+    // match declares its neutral player (the installed data's neutral faction).
+    const auto neutral = std::find_if(input.value().factions.begin(), input.value().factions.end(),
+        [](const skirmish::StartFaction& faction) { return faction.neutral; });
+    expect(neutral != input.value().factions.end(), "installed data declares a neutral faction");
+    if (neutral == input.value().factions.end()) return;
+    setup.players.push_back({3, 3, skirmish::faction_id(neutral->name), 0});
     setup.units = {{45, skirmish::type_id(station->id), 2}};
     setup.first_free_entity_id = 100;
     setup.match_policy = tactical::SkirmishMatchPolicy{true, true, false, true};

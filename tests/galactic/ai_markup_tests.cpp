@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,6 +15,7 @@
 #include "galactic_support.hpp"
 #include "galactic_ai_markup.hpp"
 #include "galactic_ai_world.hpp"
+#include "discrete_distribution.hpp"
 #include "tactical_ai_internal.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
@@ -523,11 +525,77 @@ std::string contracts(unsigned workers) {
     }
     return must(world->state_hash()) + scripts.state_digest();
 }
+
+// The galactic AI scripts call FindPlanet, DiscreteDistribution and Get_Story_Plot: each is bound in the retained AI host.
+void lookup_contracts() {
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto host = std::make_shared<foc::detail::Host>();
+    host->galactic_planets_by_name = std::make_shared<std::map<std::string, std::uint64_t>>(
+        std::map<std::string, std::uint64_t>{{"ALPHA", 10}, {"BETA", 20}});
+    auth::SessionConfig config; config.galactic_clock = true;
+    auth::ModuleManifest manifest;
+    must(manifest.add(foc::distribution::distribution_module, std::string(foc::distribution::distribution_source)));
+    must(manifest.add("lookups.lua", R"(
+        function Look()
+            alpha = FindPlanet("aLpHa")
+            beta = FindPlanet("BETA", "ignored")
+            gamma_is_nil = FindPlanet("Gamma") == nil
+            local list = DiscreteDistribution.Create()
+            list.Insert("only", 3)
+            list.Insert("never", 0)
+            only = list.Sample()
+            empty_is_nil = DiscreteDistribution.Create().Sample() == nil
+            plot_is_nil = Get_Story_Plot("Nothing.xml") == nil
+            done = true
+        end
+        function NoName() FindPlanet() end
+        function NumberName() FindPlanet(7) end
+    )"));
+    auto scripts = must(auth::ScriptScheduler::create(config, manifest));
+    std::vector<eawr::core::Diagnostic> diagnostics;
+    foc::tactical_ai_detail::register_globals(scripts, host, diagnostics);
+    foc::tactical_ai_detail::register_methods(scripts, host, diagnostics);
+    must(foc::distribution::register_discrete_distribution(scripts));
+    expect(diagnostics.empty(), "lookup fixture installs the shared Lua bindings");
+    must(scripts.create_instance(7, "lookups.lua"));
+    std::uint64_t sequence{};
+    const auto call = [&](std::string name, std::uint64_t instance = 7) {
+        auth::ScriptEvent event; event.key = {scripts.completed_tick() + 1, auth::first_simulation_producer, instance, sequence++};
+        event.target = instance; event.kind = auth::ScriptEvent::Kind::call; event.name = std::move(name);
+        must(scripts.submit_event(event)); return must(scripts.service(executor));
+    };
+    const auto report = call("Look");
+    const auto flag = [&](const char* name) {
+        const auto value = must(scripts.read_global(7, name));
+        return value && std::get_if<bool>(&value->data) && std::get<bool>(value->data);
+    };
+    const auto planet = [&](const char* name) -> std::uint64_t {
+        const auto value = must(scripts.read_global(7, name));
+        const auto* handle = value ? foc::detail::as_handle(*value, foc::handle_game_object) : nullptr;
+        return handle ? handle->id : 0;
+    };
+    expect(flag("done"), "the lookup script runs to its end");
+    expect(planet("alpha") == 10 && planet("beta") == 20 && flag("gamma_is_nil"),
+        "FindPlanet answers the planet of an authored name without regard to case, and nil for an unknown name");
+    const auto only = must(scripts.read_global(7, "only"));
+    expect(only && std::get_if<std::string>(&only->data) && std::get<std::string>(only->data) == "only" && flag("empty_is_nil"),
+        "DiscreteDistribution samples the one entry with weight and answers nil when empty");
+    expect(flag("plot_is_nil"), "Get_Story_Plot answers nil for a plot that is not loaded");
+    static_cast<void>(report);
+    std::uint64_t instance = 8;
+    for (const char* name : {"NoName", "NumberName"}) {
+        must(scripts.create_instance(instance, "lookups.lua"));
+        const auto failed = call(name, instance++);
+        expect(!failed.diagnostics.empty() && failed.diagnostics.front().message.find("FindPlanet") != std::string::npos,
+            "FindPlanet without a string name is a script error");
+    }
+}
 }
 int case_galactic_ai_markup_tests() {
     try {
         encoded_bytes_contract();
         phase_contracts();
+        lookup_contracts();
         std::string baseline;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             const auto digest = contracts(workers) + lifetime_contracts(workers);

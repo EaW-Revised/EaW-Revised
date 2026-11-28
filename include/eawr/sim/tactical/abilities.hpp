@@ -470,6 +470,12 @@ inline constexpr std::int64_t max_ability_multiplier = 64;
 // Frame consumers saturate at the largest frame count (scaled_frames) and pool sums saturate before their clamp.
 inline constexpr std::int64_t max_ability_value_raw = std::numeric_limits<std::int64_t>::max() / (std::int64_t{1} << 28);
 
+// WAB-66: the damage abilities (charged blast, shield leech, concentrate fire, weaken cause term) accept any factor up
+// to max_damage_factor_raw on their own. The hit pipeline saturates every factor product at max_hit_amount (damage.hpp),
+// so no combination of them can overflow; the weapon full-salvo delay shares max_ability_value_raw (WAB-65).
+inline constexpr std::int64_t max_damage_factor_whole = std::int64_t{1} << 21;
+inline constexpr std::int64_t max_damage_factor_raw = max_damage_factor_whole * math::Fixed::scale;
+
 // The ability product of two validated factors, rounded half away from zero; fails when the Q24 result
 // does not fit. Validation bounds every active subset, so a validated profile never fails.
 [[nodiscard]] core::Result<math::Fixed> ability_product(math::Fixed left, math::Fixed right);

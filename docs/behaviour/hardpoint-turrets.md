@@ -72,3 +72,18 @@ Current-frame target-pose age and indirect owner/stun/reattachment reset questio
 remain frame-service programme seams. Runtime boundary tolerance and initial
 nonzero-rest behavior still require focused retail qualification; synthetic
 tests establish the deterministic contract above, not those unmeasured cases.
+
+## Base power (BP)
+
+**BP-01 — `Requires_Base_Power` and the player's base-power state (legacy EAWR-8668).** The tag is read at one point of the
+turret behaviour's service, and by the energy pool, the base shield, the lobbing superweapon and the ability-enabled
+checks: a type that requires base power only operates while its player's base-power state is on. That state is the
+conjunction of a per-player list of boolean modifiers; the only thing that adds an entry is the base-power
+unit ability (applied by an object to its allies, removed when the ability ends). The effective Remake and stock
+space data author no such ability, so in space the list is empty and every structure is powered; a structure
+type's own `Requires_Base_Power` therefore changes nothing there, and an orbital cannon has no dependency on its
+Uplink being alive: the Uplink's only effect on it is vision (the Uplink's `Space_FOW_Reveal_Range`, against the
+cannon's own range of 1). The remake has no base-power list and counts every base as powered (the same
+deviation as land, LR-POWER); a mod that authors the base-power ability is not modelled. Evidence: debug build,
+the turret service, the player's base-power list and the base-power ability's apply and remove paths; the
+effective Remake and stock XML (no authored base-power ability in any space object).

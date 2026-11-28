@@ -22,6 +22,7 @@ SRC = ROOT / "apps/viewer/src"
 RUNTIME = os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST")
 GAME_ROOT = os.environ.get("EAWR_EAW_GAME_ROOT")
 
+RELEASED = re.compile(r"EAWR front end released menu images: (\d+) bytes")
 STARTED = re.compile(r"EAWR front end campaign started: (.+?); faction (.+?); difficulty (\w+)")
 SUMMARY = re.compile(
     r"EAWR front end campaign (opened|selected): rows (\d+); factions (\d+); row (\S+); faction (.+?); "
@@ -40,6 +41,36 @@ class CampaignEntryContracts(unittest.TestCase):
         restore = source.split("std::string FrontEndMode::State::restore_saved(", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(restore.index('stop_attract("saved game restore")'), restore.index("options.saved_game_launcher("))
 
+    def test_menu_images_are_released_before_every_campaign_hand_over(self):
+        # #8590: the setup screen and the settings screen's prewarm each kept the decoded UI atlas page (~200 MiB each)
+        # alive behind the campaign. Every start path releases them before the campaign builds.
+        source = (SRC / "front_end_mode.cpp").read_text(encoding="utf-8")
+        start = source.split("void FrontEndMode::State::start_campaign(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(start.index("release_for_campaign();"), start.index("options.campaign_launcher("))
+        restore = source.split("std::string FrontEndMode::State::restore_saved(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(restore.index("release_for_campaign();"), restore.index("options.saved_game_launcher("))
+        host = source.split("void FrontEndMode::campaign_started_by_host() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("release_for_campaign();", host)
+        release = source.split("void FrontEndMode::State::release_for_campaign() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("setup->release_for_campaign()", release)
+        self.assertIn("options_screen->release_images()", release)
+        self.assertIn("EAWR front end released menu images: ", release)
+        setup = (SRC / "skirmish_setup_mode.cpp").read_text(encoding="utf-8")
+        self.assertIn("state_->textures->release_images()", setup)
+        options = (SRC / "options_screen.cpp").read_text(encoding="utf-8")
+        shown = options.split("std::uint64_t EawrOptionsScreen::release_images() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (shown_", shown, "a settings screen the player has open is never trimmed")
+
+    def test_released_atlas_page_is_read_again_on_demand(self):
+        # The rebuild on return to the menu: a slot that needs the page after the release reloads it from the filesystem.
+        textures = (ROOT / "src/presentation/godot/ui/theme_builder.cpp").read_text(encoding="utf-8")
+        texture = textures.split("Ref<Texture2D> UiTextures::texture(", 1)[1].split("\nThemeBuildTask::", 1)[0]
+        self.assertLess(texture.index("reload_page()"), texture.index("atlas_page = page()"))
+        self.assertIn("textures->mtd_path_ = std::string(mtd_path);", textures)
+        release = textures.split("std::uint64_t UiTextures::release_images() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("page_.reset();", release)
+        self.assertIn("!mtd_path_.empty()", release, "a private page with no file to read it back from stays")
+
     def test_host_wires_the_campaign_launcher_to_the_galactic_mode(self):
         host = (SRC / "viewer_host_ready.cpp").read_text(encoding="utf-8")
         self.assertIn("front_options.campaign_launcher", host)
@@ -53,13 +84,17 @@ class CampaignEntryContracts(unittest.TestCase):
             self.assertIn("GalacticMode::from_command_line()", body)
             self.assertIn("start_galactic(std::move(campaign_options))", body)
 
-    def test_restore_keeps_an_independent_content_load(self):
+    def test_restore_shares_the_menu_content_behind_the_chain_guard(self):
+        # #8577: a second Vfs + catalogue copy for a restore stayed resident beside the menu's (~2.2 GB).
         host = (SRC / "viewer_host_ready.cpp").read_text(encoding="utf-8")
         restore = host.split("front_options.saved_game_launcher =", 1)[1].split("\n        };", 1)[0]
-        self.assertNotIn("setup_content", restore, "restores must validate their fresh reconstruction inputs")
+        self.assertIn("campaign_options.setup_content = skirmish_setup_->content();", restore)
+        self.assertIn('has("--eawr-gc-fresh-content")', restore, "the paired fresh path stays selectable")
         scene = (SRC / "galactic/galactic_scene.cpp").read_text(encoding="utf-8")
         mount = scene.split("bool GalacticMode::State::mount()", 1)[1].split("\nbool ", 1)[0]
-        self.assertIn("!options.restore_save && !options.lan_start", mount)
+        self.assertNotIn("restore_save", mount, "the chain-match guard decides, not the start kind")
+        self.assertEqual(mount.count("options.setup_content && !options.lan_start"), 2)
+        self.assertIn("setup.matches_chain(", mount)
 
     def test_content_chain_mismatch_falls_through_to_fresh_mount(self):
         scene = (SRC / "galactic/galactic_scene.cpp").read_text(encoding="utf-8")
@@ -374,6 +409,11 @@ func run():
             self.assertIn("EAWR front end attract stopped: campaign start", log)
             self.assertLess(log.index("EAWR front end attract stopped: campaign start"),
                             log.index("EAWR front end campaign started:"))
+            # #8590: the menu's decoded atlas pages (two, ~200 MiB each) are gone before the campaign builds.
+            released = RELEASED.search(log)
+            self.assertIsNotNone(released, log[-6000:])
+            self.assertGreater(int(released.group(1)), 50 * 1024 * 1024, "the UI atlas page copy stayed resident")
+            self.assertLess(released.start(), log.index("EAWR front end campaign started:"))
             self.assertEqual(started.group(3), "normal")
             data = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(data["mode"], "galactic")
@@ -502,6 +542,57 @@ class CampaignTechnologyGpu(unittest.TestCase):
         self.assertTrue(choice["enabled"], choice)
         self.assertEqual(choice["price"], 3000)
         self.assertGreater(capture.stat().st_size, 10000)
+
+
+class TutorialPickerContracts(unittest.TestCase):
+    def test_walk_goes_through_the_gadget_and_the_picker(self):
+        source = (SRC / "front_end_mode.cpp").read_text(encoding="utf-8")
+        walk = source.split("std::optional<int> FrontEndMode::State::run_tutorial_test() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("IDC_MAIN_MENU_TUTORIAL", walk)
+        self.assertIn("S::tutorial_picker", walk)
+        self.assertIn("IDC_PLAY_BUTTON", walk)
+        self.assertIn('options.campaign_test == "tutorial"', source)
+
+
+@unittest.skipUnless(RUNTIME and GAME_ROOT, "requires the viewer GPU lane and installed game data")
+class TutorialFromMenuGpu(unittest.TestCase):
+    def walk(self, extra=()):
+        output = pathlib.Path(tempfile.mkdtemp(prefix="front-end-tutorial-"))
+        report = output / "tutorial.json"
+        result, capture = front.run_front_end(output, "tutorial", (
+            "--eawr-front-end-test-campaign", "tutorial", "--eawr-attract", "off", "--eawr-audio", "off",
+            "--eawr-galactic-paused", "yes", "--eawr-report", str(report),
+            "--eawr-save-dir", str(output / "saves"), *extra))
+        print("tutorial walk output:", output)
+        return output, report, result
+
+    def check_picker(self, output, result):
+        log = result.stdout
+        self.assertIn("EAWR front end tutorial picker:", log, log[-6000:])
+        self.assertIn("start enabled", log.split("EAWR front end tutorial selected:", 1)[-1].splitlines()[0], log[-6000:])
+        self.assertTrue((output / "tutorial.tutorial_picker.png").is_file())
+
+    def check(self, output, report, result):
+        log = result.stdout
+        self.check_picker(output, result)
+        self.assertEqual(result.returncode, 0, log[-6000:])
+        self.assertIsNotNone(STARTED.search(log), log[-6000:])
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["failure"], "")
+
+    def test_stock_tutorial_set_reaches_the_start_from_the_gadget(self):
+        # The stock tutorial set is refused by the galactic mode (its authored item omissions are not built yet):
+        # the gadget, the picker and Start work, and the refusal reaches the player as a notice.
+        output, _, result = self.walk()
+        self.check_picker(output, result)
+        self.assertIn("EAWR front end campaign refused:", result.stdout)
+
+    @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "needs a mod host (--needs-mod)")
+    def test_thrawns_revenge_entry_starts_from_the_gadget(self):
+        mod = pathlib.Path(os.environ["EAWR_REMAKE_MOD_ROOT"]).parent / "1125571106"
+        if not mod.is_dir():
+            self.skipTest("the Thrawn's Revenge workshop item is not on this host")
+        self.check(*self.walk(("--eawr-mod-root", str(mod))))
 
 
 if __name__ == "__main__":

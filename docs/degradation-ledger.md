@@ -67,6 +67,7 @@ from. Each class publishes that highest `severity` (`info`, `warning` or `error`
 | `EAWR-SCRIPT-0211` (refusal), `EAWR-GCFUND-0001`, `EAWR-GCAI-*` runtime lines | `campaign_source()` | the native AI's runtime lines (a bill the AI's ledger refused, a fiscal cycle skipped, ...): the serial side of each AI tick forwards the lines that arrived since the last tick |
 | `EAWR-GCAI-PROVIDER-0001` and its cause's diagnostic code | `campaign_source()` | the serial retirement flush records ERROR entries with player, authored faction, tick, reason and original diagnostic id/text. The generic retirement load note uses the same provider object, so it does not add another distinct retirement. |
 | `EAWR-GCAI-INTERNAL-0001` | `campaign_source()` | an unrecoverable native AI service Result, including infrastructure faults that do not retire a player: ERROR with available provider context and original diagnostic id; the original Result and control flow are unchanged |
+| `EAWR-GCAI-RUNTIME-0002` | `campaign_source()` | a masked AI fault (legacy EAWR-8535): a world change of an actor whose birth never reached the AI freestore, admitted as a fresh actor from the delivered facts instead of failing the world's commit. WARNING per admission (actor, type, owner); the process total is the `gcai changed_without_birth_admitted=N` counter line. A change of that kind whose delivered facts have no location (no planet, no container, and not a fleet in transit) is an actor the stage destroyed that a later stage view handed out again: it is not admitted but ignored, with its own WARNING (actor, once per actor per session; every ignored change is still counted) and the `gcai changed_without_birth_ignored=N` counter line. The location test reads the AI's facts (container and planet through the container), so a live actor detached at an orbit with no container would count as unplaced if its birth were also missing; that case is accepted inside this already-faulty path and is the same on every peer. The root cause (how the later stage view regains the row) is open, so the class is expected to be zero. |
 | `EAWR-LOAD-1xxx` runtime-degraded notes | the note's layer | the runtime notes of a live galactic session reach the same sink as the load notes |
 
 Fatal AI/script Results also reach the ledger before the session returns failure; a failed session must not erase its
@@ -85,6 +86,15 @@ as observer output; the campaign emits an existing `SCREEN_TEXT` presentation re
 seconds. It never enters native story events, plot inputs, gameplay commands, saves, hashes or replays. Loading a
 retired provider does not itself replay a mid-campaign retirement notice. The underlying retirement state and its
 checkpoint/replay behavior are unchanged. These are project diagnostics, not original-game behavior rules.
+
+### Which AI state the Spawn_Unit probe sees (async lane)
+
+A story or object script's `Spawn_Unit` is refused before the world changes when the AI could not take the new actor. That dry run
+(`NativeActions::probe_births`) reads a copy of the AI's retained free store. While the lane thread runs a window body the sim
+thread reads a frozen copy taken right before the body was handed over, so the verdict is a function of the tick: the AI state as the
+window was cut at. Outside a body in flight the sim thread owns the store alone and the probe reads it directly, which holds the same
+state (world deliveries wait in the inbox until a window starts). The live store is never read from the sim thread while the lane may
+write it (legacy EAWR-8599), where a torn map copy was a startup access violation.
 
 Not yet fed: tactical script and bridge drops, audio fallbacks, scene placement issues and render/shader fallbacks. To add a class, call `record` at the emit
 site with the class's code, the source mod and the object, in the owner/serial context, and add a test that a forced

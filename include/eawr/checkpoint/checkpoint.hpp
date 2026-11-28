@@ -1,12 +1,14 @@
 #pragma once
 
 #include "eawr/core/checkpoint_limits.hpp"
+#include "eawr/core/diagnostic.hpp"
 #include "eawr/core/result.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -58,6 +60,7 @@ enum class SectionId : std::uint16_t {
     presentation_hints = 0x8000,
     // 0x8001: the live transport's queued input (platform-owned).
     campaign_identity = 0x8002, // #3035: authored campaign/faction a player save belongs to
+    build_identity = 0x8003, // #8648: the build that wrote a galaxy save (core::build_identity()), optional
 };
 
 [[nodiscard]] std::string_view section_name(std::uint16_t id) noexcept;
@@ -121,9 +124,23 @@ struct Checkpoint {
 [[nodiscard]] core::Result<Checkpoint> parse_checkpoint(
     std::span<const std::uint8_t> bytes,
     std::string_view logical_path = {});
-// "Saved by another build": names the first identity that differs.
+// "Saved by another build": names the first identity that differs. The refusal's source_id says which kind of build
+// difference it is when the save itself shows it (#8648): source_older_build or source_newer_build when the save's rules or
+// state-encoding version is lower or higher than this build's, source_other_version when a build-defined identity (numeric
+// ABI, Lua save format) differs and no order is known. A content, campaign or mod-list difference keeps the plain source.
+inline constexpr std::string_view source_older_build = "checkpoint:older-build";
+inline constexpr std::string_view source_newer_build = "checkpoint:newer-build";
+inline constexpr std::string_view source_other_version = "checkpoint:other-version";
 [[nodiscard]] core::Result<void> check_identities(const Header& header, const Identities& build,
     std::string_view logical_path = {});
+
+// #8648: the build that wrote the checkpoint ("" when it carries no build section: made by a build before the section). write_checkpoint
+// appends the section to a galaxy checkpoint that lacks it.
+[[nodiscard]] std::string saved_build_identity(const Checkpoint& checkpoint);
+// Marks a restore refusal with the kind of build difference when the save's build is not the running one: source_older_build when the
+// save has no build section or a lower version, source_newer_build when higher, source_other_version for another build of the same
+// version (or an unreadable version). A save by the running build is left alone (the refusal is then about mods or settings).
+void attribute_build(core::Diagnostic& refusal, const Checkpoint& saved, std::string_view running_build);
 
 namespace diagnostic_codes {
 inline constexpr std::string_view malformed = "EAWR-CKP-0101";

@@ -60,7 +60,7 @@ int main() {
         const auto layout = search::load_planet_search_layout(files.value(), invalid);
         expect(bool(layout) && !invalid, "the shipped dialog parses through the mounted project layer");
         if (layout) {
-            expect(layout->dialog.controls.size() == 3, "dialog has only text, results and close; no unrequested extras");
+            expect(layout->dialog.controls.size() == 4, "dialog has text, results, the owned-only toggle and close; no unrequested extras");
             expect(layout->picture && layout->emblem, "both optional art columns are enabled by the layout");
             expect(layout->row_scale == 1.2F, "the shipped layout enlarges the result rows by Row_Scale 1.2");
         }
@@ -78,6 +78,19 @@ int main() {
             expect(!search::parse_planet_search_layout(scaled), "a non-numeric Row_Scale rejects the restyle whole");
             for (auto& child : scaled.root.children) if (child.name == "Row_Scale") child.raw_text = "0";
             expect(!search::parse_planet_search_layout(scaled), "a collapsing Row_Scale rejects the restyle whole");
+            const auto toggle = std::find_if(layout->dialog.controls.begin(), layout->dialog.controls.end(),
+                [](const auto& control) { return control.id_name == "IDC_PLANET_SEARCH_OWNED"; });
+            expect(toggle != layout->dialog.controls.end() && toggle->statement == "CONTROL" && toggle->class_name == "Button"
+                && std::find(toggle->style.begin(), toggle->style.end(), "BS_AUTOCHECKBOX") != toggle->style.end(),
+                "PS-10: the owned-only toggle is a plain autocheckbox control");
+            auto no_toggle = document.value();
+            std::erase_if(no_toggle.root.children, [](const auto& node) {
+                if (node.name != "Control") return false;
+                for (const auto& attribute : node.attributes) if (attribute.value == "IDC_PLANET_SEARCH_OWNED") return true;
+                return false;
+            });
+            const auto without_toggle = search::parse_planet_search_layout(no_toggle);
+            expect(without_toggle && without_toggle->dialog.controls.size() == 3, "PS-10: a mod layout may omit the toggle");
             auto broken = document.value();
             std::erase_if(broken.root.children, [](const auto& node) { return node.name == "Control"; });
             expect(!search::parse_planet_search_layout(broken), "a restyle without required controls is rejected whole");
@@ -105,12 +118,24 @@ int main() {
     if (layered) {
         bool invalid{};
         const auto layout = search::load_planet_search_layout(layered.value(), invalid);
-        expect(layout && invalid && layout->dialog.controls.size() == 3, "a broken mod restyle reports invalid but retains the valid lower dialog");
+        expect(layout && invalid && layout->dialog.controls.size() == 4, "a broken mod restyle reports invalid but retains the valid lower dialog");
     }
     testing::remove_temp_directory(temporary);
     source.clear();
     for (std::uint64_t id = 1; id <= 240; ++id) source.push_back({id, "System " + std::to_string(id), "system " + std::to_string(id), true});
     expect(index.update(source, alphabetical) && index.filter("").size() == 240, "large mod-sized galaxies have no result cap");
     expect(index.filter("system 239") == std::vector<std::uint64_t>({239}), "a planet beyond the initial visible rows remains searchable");
+    // PS-10: owned-only filter.
+    source = {{1, "Alpha", "alpha", true, true}, {2, "Beta", "beta", true, false}, {3, "Gamma", "gamma", false, false},
+        {4, "Alphard", "alphard", true, true}, {5, "Delta", "delta", true, true}};
+    expect(index.update(source, alphabetical), "owned flags build the index");
+    expect(index.filter("") == std::vector<std::uint64_t>({1,4,2,5,3}), "toggle off (default) lists every planet as before");
+    expect(index.filter("", false) == index.filter(""), "an explicit off equals the default");
+    expect(index.filter("", true) == std::vector<std::uint64_t>({1,4,5}), "toggle on lists only the observer's planets");
+    expect(index.filter("alph", true) == std::vector<std::uint64_t>({1,4}), "the text filter still narrows an owned-only list");
+    expect(index.filter("beta", true).empty() && index.filter("gamma", true).empty(),
+        "another player's planet and an undiscovered planet never appear owned-only");
+    source[1].owned = true;
+    expect(index.update(source, alphabetical) && index.filter("", true).size() == 4, "capturing a planet changes the index");
     return test::ui::failures() ? 1 : 0;
 }

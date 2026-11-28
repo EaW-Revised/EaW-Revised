@@ -500,9 +500,8 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
                     (event.outcome & fired_lucky_shot) != 0U ? shooter->lucky_holder_type : TypeId{}};
                 if ((event.outcome & fired_charged_shot) != 0U) {
                     // WAD-36: instance direct damage only; selected-type area budget is unchanged.
-                    const auto multiplied = math::multiply(projectile.value().damage, shooter->blast_damage_multiplier);
-                    if (!multiplied) { errors[index] = multiplied.error(); continue; }
-                    projectile.value().damage = multiplied.value();
+                    // WAB-66: the charged multiplier saturates at the pipeline's hit amount.
+                    projectile.value().damage = scale_hit_amount(projectile.value().damage, shooter->blast_damage_multiplier);
                 }
                 const auto source = context_.live_unit(moving, event.shooter);
                 if (source != nullptr && source->upgrade_bonuses[1].raw() != 0) {
@@ -927,7 +926,18 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
         }
     }
     // IS-01, IS-02: an ion shot stuns a unit whose type has the ion-stun behaviour.
-    if (projectile.ion_stun && profile.ion_stun_effect && !outcome.value().damage.unit_destroyed) {
+    // IS-08: with a stun radius the shot stuns every enemy unit within it of the contact point instead (a unit hit is
+    // stunned only as one of them); the staged units are in ascending entity order.
+    if (projectile.ion_stun && projectile.ion_stun->radius.raw() > 0) {
+        for (auto entry : staged) {
+            auto& unit = entry.second;
+            const auto* health = context_.impl_->health_profile(unit);
+            if (health == nullptr || !health->ion_stun_effect || !unit.durability || unit.durability->hull.raw() <= 0
+                || !players_hostile(context_.impl_->snapshot_players, projectile.owner, unit.state.owner)
+                || !within_range(flight->contact, unit.state.position, projectile.ion_stun->radius, RangeMetric::spatial)) continue;
+            context_.impl_->ion_stun_unit(unit, *projectile.ion_stun, context_.tick);
+        }
+    } else if (projectile.ion_stun && profile.ion_stun_effect && !outcome.value().damage.unit_destroyed) {
         context_.impl_->ion_stun_unit(target->second, *projectile.ion_stun, context_.tick);
     }
     // How the hit was taken, for the impact effect only (#80, docs/behaviour/battle-presentation.md).
@@ -1161,10 +1171,9 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
     const auto source = staged.find(projectile.shooter);
     if (source != staged.end() && source->second.upgrade_bonuses[1].raw() != 0) {
         // EUS-16: instance damage stays unmodified in flight, including explicit launches.
-        auto caused = math::multiply(primary_amount, math::Fixed::from_raw(math::Fixed::scale
+        // WAB-66: the source factor (one plus the upgrade and leech bonuses) saturates at the pipeline's hit amount.
+        primary_amount = scale_hit_amount(primary_amount, math::Fixed::from_raw(math::Fixed::scale
             + source->second.upgrade_bonuses[1].raw()));
-        if (!caused) return core::Result<void>::failure(caused.error());
-        primary_amount = caused.value();
     }
     const auto caused = impl_->caused_damage(
         source != staged.end() ? source->second.cause_damage_mode : math::Fixed::from_raw(math::Fixed::scale), projectile.owner);
@@ -1185,16 +1194,11 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
             ? projectile.target_hardpoint : hardpoint;
         if (lock && lock->active && (lock->target == target->first || lock->target == victim_team)
             && (lock->target_hardpoint == no_hardpoint || lock->target_hardpoint == routed)) {
-            auto after_modes = math::multiply(primary_amount, target->second.take_damage_mode);
-            if (!after_modes) return core::Result<void>::failure(after_modes.error());
-            after_modes = math::multiply(after_modes.value(), caused.value());
-            if (!after_modes) return core::Result<void>::failure(after_modes.error());
-            if (after_modes.value().raw() > 0) {
+            const auto after_modes = scale_hit_amount(scale_hit_amount(primary_amount, target->second.take_damage_mode), caused.value());
+            if (after_modes.raw() > 0) {
                 const auto& abilities = *impl_->abilities.find(holder->second.state.type_id);
                 const auto& ability = abilities.abilities[*ability_slot(abilities, AbilityKind::lucky_shot)];
-                auto boosted = math::multiply(primary_amount, ability.modifiers.cause_damage);
-                if (!boosted) return core::Result<void>::failure(boosted.error());
-                primary_amount = boosted.value();
+                primary_amount = scale_hit_amount(primary_amount, ability.modifiers.cause_damage);
                 lock->active = false;
                 lock->lucky_spent = true;
                 if (lock->target_hardpoint == no_hardpoint && hardpoint == hull_target) {

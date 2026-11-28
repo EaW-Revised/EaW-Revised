@@ -92,6 +92,9 @@ value under WGEP-05) when current actual-income knowledge is absent. The named
 retained base/black-market, alignment, political, trade, structure and siphon
 contributions; mining `IncomeState` alone cannot supply that getter. Known actual
 income is displayed only when explicitly supplied, otherwise it stays unknown.
+Fog of war off (the draw-only reveal view) is a deliberate deviation, DEV-31 in
+`deviations.md`: an enemy planet's label shows its ACTUAL income and its tooltip the income breakdown. Fog on keeps the
+rule above exactly; the simulation, the AI and the truth publication are untouched.
 Apparent owner and allegiance-owner publications remain separate from current
 ownership knowledge and overview name tint (WGUI-96/100).
 The campaign-root installation API currently has no production caller:

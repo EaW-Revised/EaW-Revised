@@ -62,7 +62,7 @@ void BattleDialog::present(viewer::galactic::BattleDialogView view) {
     if (view == view_ && size_ == root_->get_size()) return;
     summary_rows_dirty_ = true;
     const bool changed = view.conflict != view_.conflict || view.phase != view_.phase || view.single_button != view_.single_button
-        || view.passive != view_.passive;
+        || view.join != view_.join || view.passive != view_.passive;
     if (changed) { submitted_ = false; scroll_ = {}; listed_at_ = -1; }
     if (view.choice_ready && (view.response_revision != view_.response_revision
         || (!view_.choice_ready && view.choice_ready) || view.refusal != view_.refusal)) submitted_ = false;
@@ -118,13 +118,14 @@ void BattleDialog::caption(BuiltGadget& gadget, std::string_view value) {
 }
 void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_choice) {
     using namespace viewer::galactic;
+    const bool join_choice = choice == BattleChoice::join_first || choice == BattleChoice::join_second;
     // A passive prompt (#8353) is view only and never involved: it answers nothing.
-    const bool allowed = view_.involved && !view_.passive && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
+    const bool allowed = (join_choice && battle_join_enabled(view_, submitted_)) || (view_.involved && !view_.passive && !join_choice && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
         ((choice == BattleChoice::fight && view_.fight_allowed && view_.tactical_available) ||
          (choice == BattleChoice::auto_resolve && view_.auto_allowed))) ||
         (view_.phase == BattleDialogPhase::progress && choice == BattleChoice::retreat && view_.retreat_allowed) ||
         (view_.phase == BattleDialogPhase::summary && (choice == BattleChoice::continue_galaxy
-            || (choice == BattleChoice::invade && !view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet))));
+            || (choice == BattleChoice::invade && !view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet)))));
     if (!allowed || submitted_ || (!dialog_ && !pending_)) return;
     ++choices_;
     for (auto& gadget : gadgets()) if (auto* button = Object::cast_to<BaseButton>(gadget.control))
@@ -138,7 +139,7 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
     if (!dispatch_battle_choice(submitted_, id, choice, dispatch)) refresh();
     else if (pending_choice) {
         if (pointer_choice && style_.pending_click_sound)
-            style_.pending_click_sound(single_button, choice == BattleChoice::fight);
+            style_.pending_click_sound(single_button, choice == BattleChoice::fight || choice == BattleChoice::join_first);
         if (single_player && view_.conflict == id && view_.phase == BattleDialogPhase::choice) root_->hide();
     }
 }
@@ -240,8 +241,8 @@ void BattleDialog::rebuild() {
         else if (gadget.id == "IDC_CONTINUE_BUTTON") {
             caption(gadget, style_.text("TEXT_BUTTON_RETURN_TO_GALACTIC"));
             action(gadget, [this] { activate(BattleChoice::continue_galaxy); });
-        } else if (gadget.id == "fight") action(gadget, [this] { activate(BattleChoice::fight, true); });
-        else if (gadget.id == "auto") action(gadget, [this] { activate(BattleChoice::auto_resolve, true); });
+        } else if (gadget.id == "fight") action(gadget, [this] { activate(view_.join ? BattleChoice::join_first : BattleChoice::fight, true); });
+        else if (gadget.id == "auto") action(gadget, [this] { activate(view_.join ? BattleChoice::join_second : BattleChoice::auto_resolve, true); });
         else if (gadget.id == "IDC_YOUR_SCROLLBAR" || gadget.id == "IDC_ENEMY_SCROLLBAR") {
             const std::size_t side = gadget.id == "IDC_YOUR_SCROLLBAR" ? 0 : 1;
             const auto position = gadget.control->get_position(); const auto size = gadget.control->get_size();
@@ -293,9 +294,17 @@ void BattleDialog::refresh() {
         if (id == "IDC_WITHDRAW_BUTTON" || id == "retreat") control->set_visible(view_.involved);
         if (id == "fight" || id == "fight_caption") control->show();
         if (id == "auto" || id == "auto_caption") control->set_visible(!view_.single_button);
+        if (view_.join && (id == "fight" || id == "auto")) {
+            // D11: the two buttons of the pending shell join the player team (left) or the other side (right).
+            const String join_text = String::utf8(battle_join_caption(view_, id == "fight" ? 0U : 1U, style_.text).c_str());
+            control->set_meta("battle_caption", join_text);
+        }
+        if (view_.join && (id == "fight_caption" || id == "auto_caption"))
+            caption(gadget, battle_join_caption(view_, id == "fight_caption" ? 0U : 1U, style_.text));
         if (auto* button = Object::cast_to<BaseButton>(control)) {
-            if (id == "fight") button->set_disabled(submitted_ || !view_.choice_ready || !view_.fight_allowed || !view_.tactical_available);
-            if (id == "auto") button->set_disabled(!battle_auto_enabled(view_, submitted_));
+            if (view_.join && (id == "fight" || id == "auto")) button->set_disabled(!battle_join_enabled(view_, submitted_));
+            else if (id == "fight") button->set_disabled(submitted_ || !view_.choice_ready || !view_.fight_allowed || !view_.tactical_available);
+            if (id == "auto" && !view_.join) button->set_disabled(!battle_auto_enabled(view_, submitted_));
             if (id == "retreat" || id == "IDC_WITHDRAW_BUTTON")
                 button->set_disabled(submitted_ || !view_.retreat_allowed);
         }
@@ -319,16 +328,18 @@ void BattleDialog::refresh() {
         if (id == "graph_left" || id == "graph_right") {
             // WGUI-176: left = the local side, right = its opponent. sides are {defender, invader}.
             const std::size_t local_side = view_.local_invader ? 1U : 0U;
-            const auto& side = view_.sides[id == "graph_left" ? local_side : 1U - local_side];
+            // A joining seat has no side of its own: left = the player team, right = the other side.
+            const auto& side = view_.join ? view_.join_sides[id == "graph_left" ? 0U : 1U]
+                : view_.sides[id == "graph_left" ? local_side : 1U - local_side];
             // Only a changed graph state is applied again (no per-refresh string, texture and layout work).
             const auto graph_size = control->get_size();
-            const std::string graph_key = std::to_string(view_.involved || view_.passive) + '|' + std::to_string(side.units) + '|' + side.best_icon
+            const std::string graph_key = std::to_string(view_.involved || view_.join || view_.passive) + '|' + std::to_string(side.units) + '|' + side.best_icon
                 + '|' + std::to_string(side.colour[0]) + ',' + std::to_string(side.colour[1]) + ',' + std::to_string(side.colour[2])
                 + '|' + std::to_string(graph_size.x) + 'x' + std::to_string(graph_size.y);
             if (auto& applied = graph_state_[id]; applied == graph_key) continue;
             else applied = graph_key;
             const PackedStringArray stacks = control->get_meta("graph_stacks", PackedStringArray());
-            const bool shown = (view_.involved || view_.passive) && side.units > 0 && !stacks.is_empty();
+            const bool shown = (view_.involved || view_.join || view_.passive) && side.units > 0 && !stacks.is_empty();
             control->set_visible(shown);
             if (!shown) continue;
             const float scale = control->get_meta("graph_scale", 1.0F);

@@ -1,4 +1,5 @@
 #include "galactic_ai_runtime.hpp"
+#include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "../script/foc/galactic_ai_parent_context_runtime.hpp"
@@ -6,14 +7,18 @@
 #include "../script/foc/galactic_ai_movement_runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 
 namespace eawr::campaign {
 namespace ga = script::foc::galactic_ai;
 namespace {
+std::atomic<std::uint64_t> changed_without_birth_admitted_total{};
+std::atomic<std::uint64_t> changed_without_birth_ignored_total{};
 // #6378: a world script's AI-usage write alone on a `changed` notification. It changes no world row, so the AI reads no fresh
 // facts for it: it applies the write to the facts it already holds.
 bool ai_usage_only(const sim::galactic::GalacticSession::NativeActorChange& change) {
@@ -25,6 +30,11 @@ template<class T> core::Result<T> absent(std::string_view name) {
     core::Diagnostic error; error.code = "EAWR-GCAI-RUNTIME-0001";
     error.message = "galactic AI stock provider absent: " + std::string(name);
     return core::Result<T>::failure(std::move(error));
+}
+// Diagnostic context for a refused actor change: which apply path, which change of the batch and the actor's facts.
+template<class T> core::Result<T> with_path(core::Result<T> result, std::string_view path) {
+    if (!result) { auto error = result.error(); error.message += " [path " + std::string(path) + "]"; return core::Result<T>::failure(std::move(error)); }
+    return result;
 }
 const sim::galactic::CensusObject* actor_record(const sim::galactic::GalacticSnapshot& snapshot,
     sim::EntityId actor, const sim::galactic::GalacticSession::NativeActionShadow* shadow = nullptr) {
@@ -197,7 +207,8 @@ void bind_galactic_ai_actor_changes(ga::NativeActions& actions,
         for (std::size_t i = 0; i < actors.size(); ++i) facts.emplace_back(actors[i], std::move(*rows[i]));
         return Result::success(std::move(facts));
     };
-    actions.bind_actor_changes(std::move(read), [executor]
+    const auto warned_ignored = std::make_shared<std::set<sim::EntityId>>();
+    actions.bind_actor_changes(std::move(read), [executor, warned_ignored]
         (ga::NativeActions& native, std::span<const Change> changes, const ga::NativeActions::ActorFacts& facts) {
         if (changes.empty()) return core::Result<void>::success();
         const auto* workers = executor();
@@ -209,7 +220,9 @@ void bind_galactic_ai_actor_changes(ga::NativeActions& actions,
             if (at == facts.end() || at->first != actor) return absent<ga::FreestoreFacts>("delivered actor facts");
             return core::Result<ga::FreestoreFacts>::success(at->second);
         };
-        if (auto prepared = apply_galactic_ai_actor_changes(staged, changes, prepared_facts, *workers); !prepared) return prepared;
+        std::vector<ga::FreestoreFacts> admitted;
+        std::vector<sim::EntityId> ignored;
+        if (auto prepared = with_path(apply_galactic_ai_actor_changes(staged, changes, prepared_facts, *workers, native.async_lane_enabled(), &admitted, &ignored), "world actor changes"); !prepared) return prepared;
         // WGA-307/163: unregister while the old selected-actor facts
         // still exist, before publishing owner/loss/deletion changes.
         for (const auto& change : changes) {
@@ -223,6 +236,15 @@ void bind_galactic_ai_actor_changes(ga::NativeActions& actions,
             }
         }
         retained.replace(staged);
+        changed_without_birth_admitted_total.fetch_add(admitted.size(), std::memory_order_relaxed);
+        changed_without_birth_ignored_total.fetch_add(ignored.size(), std::memory_order_relaxed);
+        // One warning per actor per session (the counter still counts every ignored change).
+        for (const auto actor : ignored)
+            if (warned_ignored->insert(actor).second) native.report_runtime_warning("EAWR-GCAI-RUNTIME-0002 [warning]: a world change of actor " + std::to_string(actor)
+                + " reached the AI without its birth and without a location (a stage-destroyed actor handed out again); ignored (masked fault; counted as gcai changed_without_birth_ignored)");
+        for (const auto& row : admitted)
+            native.report_runtime_warning("EAWR-GCAI-RUNTIME-0002 [warning]: a world change of actor " + std::to_string(row.object.id) + " (type "
+                + std::to_string(row.object.type) + ", owner " + std::to_string(row.object.owner) + ") reached the AI without its birth; admitted as a fresh actor (masked fault; counted as gcai changed_without_birth_admitted)");
         return core::Result<void>::success();
     });
 }
@@ -250,9 +272,12 @@ core::Result<void> initialize_freestore_with_world_usage(ga::QualifiedFreestore&
     }
     return core::Result<void>::success();
 }
+std::uint64_t galactic_ai_changed_without_birth_admitted() noexcept { return changed_without_birth_admitted_total.load(std::memory_order_relaxed); }
+std::uint64_t galactic_ai_changed_without_birth_ignored() noexcept { return changed_without_birth_ignored_total.load(std::memory_order_relaxed); }
 core::Result<void> apply_galactic_ai_actor_changes(ga::QualifiedFreestore& owner,
     std::span<const sim::galactic::GalacticSession::NativeActorChange> changes,
-    const GalacticAiActorFactsReader& read, const sim::PartitionExecutor& executor) {
+    const GalacticAiActorFactsReader& read, const sim::PartitionExecutor& executor, bool allow_missing_birth, std::vector<ga::FreestoreFacts>* admitted,
+    std::vector<sim::EntityId>* ignored) {
     using Change = sim::galactic::GalacticSession::NativeActorChange;
     if (changes.empty()) return core::Result<void>::success();
     if (!read) return absent<void>("sparse current/original/parent/transit actor facts reader");
@@ -271,6 +296,8 @@ core::Result<void> apply_galactic_ai_actor_changes(ga::QualifiedFreestore& owner
     if (!staged_read) return staged_read;
     for (const auto& error : errors) if (error) return core::Result<void>::failure(*error);
     auto staged = owner.clone();
+    std::vector<ga::FreestoreFacts> pending_admissions;
+    std::vector<sim::EntityId> pending_ignored;
     for (std::size_t i = 0; i < changes.size(); ++i) {
         const auto& change = changes[i];
         if (!change.actor || static_cast<unsigned>(change.kind) > static_cast<unsigned>(Change::Kind::lost))
@@ -301,8 +328,28 @@ core::Result<void> apply_galactic_ai_actor_changes(ga::QualifiedFreestore& owner
         if (row.object.id != change.actor || !row.qualified)
             return absent<void>("qualified facts for the exact changed actor");
         const auto* previous = staged.facts(change.actor);
-        if (change.kind == Change::Kind::created) {
-            if (previous) return absent<void>("actual fresh actor constructor rather than a repeated birth");
+        bool born = change.kind == Change::Kind::created;
+        if (allow_missing_birth && !born && !previous && !change.source && !row.object.planet && !row.parent && !row.enroute) {
+            // A live actor has a planet or a container, or is a fleet in transit (its own motion row proves it exists: that case is
+            // admitted below). A missing-birth change with none of the three is an actor the stage destroyed
+            // (it created and removed it inside its own view, so the world never had it) that a later stage view handed out again;
+            // admitting it would put an actor into the pool that does not exist. Ignore it, counted and reported like an admission.
+            if (ignored) pending_ignored.push_back(change.actor);
+            continue;
+        }
+        if (allow_missing_birth && !born && !previous && !change.source) {
+            // Masked fault (the async Hapan crash at tick 10674): the world wrote an actor whose birth never reached the AI. The
+            // facts come from the delivery itself (part of the deterministic world publication), so every peer admits the same
+            // actor the same way; the root cause is still open, so each admission is counted and reported, never silent.
+            row = ga::ordinary_freestore_birth(std::move(row));
+            born = true;
+            if (admitted) pending_admissions.push_back(row);
+        } else if (born) {
+            if (previous) return absent<void>("actual fresh actor constructor rather than a repeated birth (actor " + std::to_string(change.actor)
+                + " type " + std::to_string(row.object.type) + " owner " + std::to_string(row.object.owner) + "; held as type "
+                + std::to_string(previous->object.type) + " owner " + std::to_string(previous->object.owner) + (previous->dead ? " dead" : "")
+                + (previous->deleting ? " deleting" : "") + (previous->tracked_movement ? " tracked" : "") + (change.source ? ", carries source " + std::to_string(change.source) : "")
+                + "; change " + std::to_string(i + 1) + " of " + std::to_string(changes.size()) + ")");
             row = ga::ordinary_freestore_birth(std::move(row));
             if (change.source) {
                 const auto* source = staged.facts(change.source);
@@ -310,7 +357,11 @@ core::Result<void> apply_galactic_ai_actor_changes(ga::QualifiedFreestore& owner
                 row.ai_usable = source->ai_usable; // WGA-315: source state before insertion.
             }
         } else {
-            if (!previous || change.source) return absent<void>("retained changed actor without fresh source inheritance");
+            if (!previous || change.source)
+                return absent<void>("retained changed actor without fresh source inheritance (actor " + std::to_string(change.actor) + " type "
+                    + std::to_string(row.object.type) + " owner " + std::to_string(row.object.owner) + " planet " + std::to_string(row.object.planet)
+                    + " parent " + std::to_string(row.parent) + (previous ? "" : ", no prior pool facts") + (change.source ? ", carries source " + std::to_string(change.source) : "")
+                    + "; change " + std::to_string(i + 1) + " of " + std::to_string(changes.size()) + ")");
             // WGA-302/316: a representation/location/owner write never invokes
             // the ordinary constructor over an existing actor's saved flags.
             row.ai_usable = previous->ai_usable; row.dead = previous->dead;
@@ -326,12 +377,14 @@ core::Result<void> apply_galactic_ai_actor_changes(ga::QualifiedFreestore& owner
         auto updated = new_owner ? staged.owner_changed(row, staged.initialized(row.object.owner)) : staged.update(row);
         if (!updated) return updated;
         if (row.deleting) staged.remove_membership(previous_owner, change.actor);
-        if (change.kind == Change::Kind::created && staged.initialized(row.object.owner)) {
+        if (born && staged.initialized(row.object.owner)) {
             auto offered = staged.offer(row.object.owner, change.actor);
             if (!offered) return core::Result<void>::failure(offered.error());
         }
     }
     owner.replace(staged);
+    if (admitted) admitted->insert(admitted->end(), pending_admissions.begin(), pending_admissions.end());
+    if (ignored) ignored->insert(ignored->end(), pending_ignored.begin(), pending_ignored.end());
     return core::Result<void>::success();
 }
 std::vector<std::string> describe_galactic_ai_goals(const GalacticAiRuntimeView& view, const GalacticAiRuntimeSetup& setup) {
@@ -345,6 +398,11 @@ std::vector<std::string> describe_galactic_ai_goals(const GalacticAiRuntimeView&
             + " engine=" + std::to_string(probe->outside(Writer::engine)) + " actions=" + std::to_string(probe->outside(Writer::actions))
             + " tracked=" + std::to_string(probe->outside(Writer::tracked)));
     }
+    // Async AI step 1 counters (diagnostic): the AI engine's size, per-window and per-faction time, the join wait and the per-table copy cost.
+    for (auto& line : gc_profile::AiStats::instance().describe()) lines.push_back(std::move(line));
+    for (auto& line : gc_profile::describe_copies()) lines.push_back(std::move(line));
+    lines.push_back("gcai changed_without_birth_admitted=" + std::to_string(galactic_ai_changed_without_birth_admitted()));
+    lines.push_back("gcai changed_without_birth_ignored=" + std::to_string(galactic_ai_changed_without_birth_ignored()));
     const auto refusals = engine->galactic_refusals();
     for (const auto& selected : setup.lifecycle.players) {
         struct Row { std::size_t goals{}, active{}, planned{}, running{}; double largest{}; };
@@ -482,8 +540,8 @@ core::Result<GalacticAiRuntimeProviderFactory> stock_galactic_ai_providers(
             for (const auto& actor : snapshot.actor_records())
                 births.push_back({Change::Kind::created, actor.id, actor.generated_source, actor.dead, actor.delete_pending, {}, {}, {}});
             if (births.empty()) return absent<void>("fresh full typed world actor records");
-            return apply_galactic_ai_actor_changes(actions.qualified_freestore(), births,
-                [&snapshot, reader](auto actor) { return reader(snapshot, actor); }, executor);
+            return with_path(apply_galactic_ai_actor_changes(actions.qualified_freestore(), births,
+                [&snapshot, reader](auto actor) { return reader(snapshot, actor); }, executor), "initial births");
         };
         out.initialize_freestore = [](auto player, auto& actions, const auto& snapshot, const auto&) {
             auto offers = ga::initial_freestore_offers(snapshot, actions.qualified_freestore());
@@ -530,8 +588,9 @@ core::Result<GalacticAiRuntimeProviderFactory> stock_galactic_ai_providers(
             });
             actions.bind_freestore_births([content, members](auto& retained, const auto& snapshot, const auto& shadow,
                 auto changes, const auto& workers) {
-                return apply_galactic_ai_actor_changes(retained, changes,
-                    [&snapshot, &shadow, content, members](auto actor) { return stock_actor_facts(*content, members, snapshot, actor, &shadow); }, workers);
+                return with_path(apply_galactic_ai_actor_changes(retained, changes,
+                    [&snapshot, &shadow, content, members](auto actor) { return stock_actor_facts(*content, members, snapshot, actor, &shadow); }, workers),
+                    "window freestore births");
             });
             bind_galactic_ai_actor_changes(actions, actor_facts, executor);
             actions.bind_freestore_validation([native = &actions, owner, references](const ga::QualifiedFreestore& decoded) {

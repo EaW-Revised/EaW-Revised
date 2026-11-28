@@ -613,10 +613,10 @@ void build_battle_overlay(HudState& state, const vfs::Vfs& filesystem, const dat
     // WBF-44/45: the installed dialog owns the geometry, skin and captions.
     if (auto dialogs = data::ui::load_dialog_catalog(filesystem)) {
         auto skin = std::make_shared<data::ui::DialogCatalog>(std::move(dialogs).value());
-        if (auto loaded_page = assets::load_mega_texture_atlas(filesystem,
+        if (auto loaded_page = UiTextures::load_atlas(filesystem,
             "data/art/textures/" + skin->skin.texture_file + ".mtd")) {
-            auto page = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_page).value());
-            auto textures = std::make_shared<UiTextures>(*page, filesystem);
+            auto page = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_page.value().atlas));
+            std::shared_ptr<UiTextures> textures = std::move(loaded_page.value().textures);
             const auto theme_for = [&state, skin, page, fonts = state.fonts](const Vector2 size) {
                 model::ThemeSources sources;
                 sources.catalog = skin.get();
@@ -815,9 +815,9 @@ bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects
     build_shell_art(state, filesystem, standalone, setup);
     // The options button's state textures: the command bar's atlas, then files.
     state.atlas_path = model::command_bar_mega_texture(catalog);
-    if (auto atlas = assets::load_mega_texture_atlas(filesystem, state.atlas_path)) {
-        state.atlas.emplace(std::move(atlas.value()));
-        state.textures = std::make_unique<UiTextures>(*state.atlas, filesystem);
+    if (auto atlas = UiTextures::load_atlas(filesystem, state.atlas_path)) {
+        state.atlas.emplace(std::move(atlas.value().atlas));
+        state.textures = std::move(atlas.value().textures);
         if (!state.textures->page_failure().empty()) {
             state.warn("EAWR-UI-0322", "atlas page: " + state.textures->page_failure(), state.atlas_path);
         }

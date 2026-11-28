@@ -140,7 +140,7 @@ void named_fault_and_guardrails() {
     auth::SessionConfig config;
     config.galactic_clock = true;
     const eawr::sim::InlineExecutor executor;
-    for (const std::string_view name : {"Find_Player", "Create_Thread.Is_Thread_Active", "ThreadValue.Get"}) {
+    for (const std::string_view name : {"Find_Player", "Create_Generic_Object", "ThreadValue.Get"}) {
         auth::ModuleManifest modules;
         expect(static_cast<bool>(modules.add("Main.lua", "function main() " + std::string(name) +
             "('Empire'); Emit(1) end Create_Thread('main')")), "fault module");

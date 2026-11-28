@@ -10,6 +10,7 @@ set(EAWR_PLATFORM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/publish_files.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/load_notes.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/degradation_summary.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/scoring_environment.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_debug_overlay.cpp"
 )
 

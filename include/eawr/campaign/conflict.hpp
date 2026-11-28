@@ -68,7 +68,10 @@ struct ConflictRecord {
 // WGM-202: the tactical station fights for its starbase owner when that is a battle side, otherwise for the defender.
 [[nodiscard]] sim::galactic::PlayerId station_side(const ConflictRecord& record) noexcept;
 
-enum class ForceDisposition { survived, destroyed, retreated, destroy_after_tactical };
+// `despawned` (#8670, WGT-12): an object script removed the unit from the battle (Object.Despawn). The galaxy drops it like a
+// destroyed identity, but it is no casualty: no loss row, no scoring death, no final blow. Appended last so older rows keep
+// their numbers.
+enum class ForceDisposition { survived, destroyed, retreated, destroy_after_tactical, despawned };
 struct ForceResult {
     sim::EntityId id{};
     ForceDisposition disposition{ForceDisposition::survived};

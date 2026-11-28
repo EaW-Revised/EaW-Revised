@@ -85,7 +85,9 @@ enum class Phase : std::size_t {
     data_identity, live_ai_validate,
     // Inside the model request of a unit-table load that keeps a simulation projection (GC space entry): the projection of
     // the decoded model (all bones, collidable meshes) that the table readers see.
-    model_projection, count
+    model_projection,
+    // Inside unit_tables: the scan of the mounted scripts for the type names they look up (SSU-09).
+    script_type_scan, count
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::count)> names{
     "vfs_mount_index", "xml_catalog", "unit_tables", "map_decode", "session_setup_first_frame",
@@ -107,7 +109,7 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "mesh_add_surface", "mesh_surface_count", "texture_read", "texture_parse", "texture_wait",
     "slot_prologue", "slot_launch_slot", "slot_death_clone", "slot_ship_meta", "slot_append", "append_cache_setup",
     "finish_piece_index", "finish_refresh_instances", "finish_lighting", "finish_attached_effects",
-    "data_identity", "live_ai_validate", "model_projection"};
+    "data_identity", "live_ai_validate", "model_projection", "script_type_scan"};
 // Work counters (scan steps, sizes) for the load-check report: added to, never read, by the load path.
 enum class Counter : std::size_t {
     bone_lookups, bone_scan_steps, unit_index_scans, unit_index_steps, projectile_index_scans, projectile_index_steps,

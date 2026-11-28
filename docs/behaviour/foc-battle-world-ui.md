@@ -140,6 +140,15 @@ with `Team_Healthbar_Offset` (WSU-54); squadron containers still have no space b
 Missing or malformed constants are diagnosed and their dependent display is omitted.
 Selection reads both authored drag distances for box drawing, release and the
 right-button compass/cancel classification (selection S-2/O-2).
+- WU-49 (debug build) (legacy EAWR-8668). One collection feeds both identity displays: the space grab-bar update walks
+  every object and, for each object that is not a team (squadron) and not a transport, has no flagship data and
+  whose type has `Show_Hero_Head`, adds it to the hero list that fills the command-bar hero tray AND gives it a
+  floating hero grab bar placed as in WU-48. A team object gets an ordinary grab bar instead; a transport shows
+  the heads of the units it carries only when its type asks for contained-hero bars. A structure such as a
+  Remake orbital cannon (`Show_Hero_Head Yes`, `DUMMY_ORBITAL_STRUCTURE`) therefore gets a tray slot and a floating
+  head at its own projected position, wherever its marker put it. The floating bar's position is the plain
+  projected point (no clamp to the screen edge): off-screen it simply is not seen. The remake's tray and world
+  identity (WU-47/48) already match this.
 
 ## Squadron icon
 

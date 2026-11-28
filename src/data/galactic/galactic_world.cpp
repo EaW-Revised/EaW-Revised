@@ -101,6 +101,11 @@ void load_planets(const Catalog& catalog, GalacticData& data) {
             const auto prefix = "Corruption_" + std::to_string(slot + 1) + "_Success_";
             planet.corruption_success_speech_event[slot] = record.text(prefix + "Speech_Event");
             planet.corruption_success_hologram_name[slot] = record.text(prefix + "Bink_Hologram_Name");
+            const auto failure = "Corruption_" + std::to_string(slot + 1) + "_Failure_";
+            planet.corruption_failure_speech_event[slot] = record.text(failure + "Speech_Event");
+            planet.corruption_failure_hologram_name[slot] = record.text(failure + "Bink_Hologram_Name");
+            planet.corruption_commencing_speech_event[slot] =
+                record.text("Corruption_" + std::to_string(slot + 1) + "_Mission_Commencing_Speech_Event");
         }
         planet.scale_factor = record.number("Scale_Factor");
         planet.destroyed_galactic_model_name = record.text("Destroyed_Galactic_Model_Name");

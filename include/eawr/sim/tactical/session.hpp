@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -49,6 +50,9 @@ struct SquadronState;
     const std::optional<std::array<math::Fixed, 4>>& bounds = std::nullopt);
 
 namespace session_detail { class Tick; }
+
+// #8670: stands in for the final-blow owner of a TacticalTick::deaths entry that is a script despawn, not a death.
+inline constexpr PlayerId despawned_marker = std::numeric_limits<PlayerId>::max();
 
 struct TacticalTick {
     std::uint64_t completed_tick{};
@@ -88,7 +92,9 @@ struct TacticalTick {
     std::uint64_t asteroid_queries{};
     std::uint64_t asteroid_candidates{};
     // GC return hand-off: ordered stable IDs with final-blow owners, opt-in shared allocator
-    // sessions only. Tick output, never new tactical state or replay/snapshot bytes.
+    // sessions only. Tick output, never new tactical state or replay/snapshot bytes. A unit that
+    // an object script removed with Object.Despawn (WGT-12) is listed after the deaths with
+    // `despawned_marker` in place of a final-blow owner: it left the battle, it did not die.
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     // #3644: what the object-turn seam did with each use of this tick, in (unit, sequence) order; empty
     // without a provider or when none was due. Diagnostics only: never hashed, never in a snapshot.

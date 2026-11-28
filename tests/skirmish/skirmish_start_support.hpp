@@ -45,6 +45,7 @@ skirmish::MapPlacement object(const std::uint32_t record, std::string type, std:
 eawr::units::UnitType unit_type(std::string id, const UnitKind kind, std::string affiliation,
     const std::optional<std::int64_t> power);
 void synthetic_roster_gate();
+void synthetic_lookup_only_types();
 void synthetic_start();
 void minimap_default_evidence();
 void synthetic_placed_start();

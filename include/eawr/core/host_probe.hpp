@@ -15,6 +15,12 @@ namespace eawr::core::host {
 // Physical memory in bytes; 0 when the host cannot say.
 [[nodiscard]] std::uint64_t physical_memory_bytes() noexcept;
 
+// This process's resident bytes (Windows: working set; Linux: resident set) and private bytes (Windows: committed private usage;
+// Linux: anonymous resident pages, RssAnon); each 0 when the host cannot say. For diagnostics that bracket a
+// piece of work (what one script engine costs), never for a decision.
+struct ProcessMemory final { std::uint64_t resident_bytes{}, private_bytes{}; };
+[[nodiscard]] ProcessMemory process_memory_bytes() noexcept;
+
 // Whether the volume of the drive letter (A-Z) reports a seek penalty (a spinning disk); empty when the host cannot say,
 // and always empty off Windows.
 [[nodiscard]] std::optional<bool> volume_seek_penalty(wchar_t drive_letter) noexcept;

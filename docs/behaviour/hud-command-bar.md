@@ -362,7 +362,7 @@ Paths in this table are relative to `src/presentation/ui/`,
 | HCB-26 | `tqueue00..09` | implemented | `hud_shell.cpp`, `production_view.cpp`: production progress/cancel by queue identity | X; P PU-63; queue absent from R1 |
 | HCB-27 | `i_build_buttons`, `Build_00..05`, `tactical_sell` | partial | `unit_cards_view.cpp`, `battle_input_production.cpp` and pad sale command implement build-pad actions; not a generic authored tactical popup/sell presenter for all objects | X; build-pad walk; not exercised in R1 |
 | HCB-28 | `i_main_reinforce`, `r_close`, `r_0000..0403` (five rows, four columns), `r_pop_icon`, `r_pop_text` | implemented | `reinforce_pane` in `hud_shell.cpp`, `production_view.cpp`: reserve cards, close/drag and pane population | X, P PU-66..68; pane not opened in R1 |
-| HCB-29 | `reinforcement_counter`, `garrison_respawn_counter` | implemented / land caller excluded | Shared XML-authored independent top-left timer indicators under HCB-62; live space free-garrison deadline publication. Reinforcement timer is a land transport cooldown, with its land caller outside space scope | X, debug build; HCB-62, WSL-24/29; counters not exercised in R1 |
+| HCB-29 | `reinforcement_counter`, `garrison_respawn_counter` | implemented / land caller excluded | XML-authored independent top-left timer indicators under HCB-62. The reinforcement timer is a land transport cooldown, with its land caller outside space scope. The garrison respawn counter is created, placed and updated like the other but never drawn (HCB-62); the live space free-garrison deadline is still published | X, debug build; HCB-62, WSL-24/29; owner 11-26: retail shows no garrison timer |
 | HCB-30 | `skirmish_upgrade` | partial | The retained tactical research dock binds the authored frame variants, build dial, scale, font and text styling; inherited sidebar flags gate pending/completed allied upgrade rows. Interdictor/corruption overlays remain deferred | X; production rules; tactical retail capture |
 | HCB-31 | `pause_shell`, `text_attack`, `attack_button` | implemented | `battle_overlay.cpp`, `tactical_hud_build.cpp`: native pause shell and Resume action | X; battle time rules; pause not opened in R1 |
 | HCB-32 | `Movie_tactical` | partial | Shared `movie_player.cpp` and gallery movie slot exist; no live tactical event/button routing through this HUD | X; live playback not observed in R1 |
@@ -687,6 +687,16 @@ these code gates.
   into immutable presentation snapshots at initial and completed-tick publication;
   this metadata is excluded from canonical snapshot bytes, state hashes and replay.
   The viewer filters by local player and derives progress at the presented tick.
+  **The garrison indicator is never drawn (legacy EAWR-3808).** The original's space and land
+  grab-bar update creates the component, places it at the row start, and the
+  free-garrison timer shows, updates and hides it (multiplayer tactical games only,
+  local player only, WSL-23/24/29), but its grab-bar render pass walks only the
+  per-unit grab-bar map and no render path reaches this component; the owner and a
+  retail capture agree that no counter appears during the wait. The remake keeps
+  the timer, the progress derivation and the row slot (the next timer is offset by
+  the indicator's scaled icon width plus 5 once it has been created) and draws
+  nothing for it. Evidence: debug build (EWSL-14/16 call sites, grab-bar render
+  pass), owner 2026-11-26, retail comparison on the ticket.
   `reinforcement_counter` reads the elapsed fraction of
   a local land transport's reinforcement cooldown, and expires when that delay
   completes; it has no space reserve caller. The timer row starts at 30 reference

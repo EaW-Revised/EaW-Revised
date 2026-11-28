@@ -12,6 +12,7 @@ enum class GalacticSound {
     planet_revealed, capture_bonus, population_cap, credit_cap, mission_added,
     construction_options, starbase_upgraded, enemy_starbase_upgraded,
     ally_starbase_upgraded, blockade, space_battle_pending, land_battle_pending,
+    slice_success, slice_failure, hack_success, sabotage_success, // WGP-204
 };
 [[nodiscard]] std::string_view galactic_sound_tag(GalacticSound cue) noexcept;
 [[nodiscard]] bool galactic_sound_uses_audio_table(GalacticSound cue) noexcept;

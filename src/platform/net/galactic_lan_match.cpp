@@ -150,6 +150,7 @@ public:
     Tick drive(platform::LiveGameStepContext& context, std::span<const platform::LiveGameOrder> orders, std::uint64_t now) {
         if (session_ended_) {
             auto error = make_diagnostic("EAWR-PLATFORM-0600", "A galactic LAN driver cannot be reused after its live session ended.");
+            refuse_deferred(context, error);
             for (const auto& order : orders) context.refuse(order, error);
             return Tick::failure(std::move(error));
         }
@@ -157,6 +158,7 @@ public:
         // Never refuse while holding mutex_: the session takes its own lock in refuse, and its save path calls may_save
         // (which takes mutex_) under that lock.
         const auto refuse_all = [&](const std::string& why) {
+            refuse_deferred(context, make_diagnostic(net::reconnect_errors::unavailable, why));
             for (const auto& order : orders) context.refuse(order, make_diagnostic(net::reconnect_errors::unavailable, why));
         };
         service_recovery_queries();
@@ -180,7 +182,7 @@ public:
             return Tick::success(std::nullopt);
         }
         if (failed_) {
-            if (!recovery_listening_) return Tick::failure(*failed_);
+            if (!recovery_listening_) { refuse_deferred(context, *failed_); return Tick::failure(*failed_); }
             if (options_.repair_recovery_links && !recovery_quarantined_) static_cast<void>(options_.repair_recovery_links());
             refuse_all("match_failed_recovery_pending");
             return Tick::success(std::nullopt);
@@ -192,6 +194,7 @@ public:
                 ended = view_.phase == GalacticLanPhase::ended; reason = view_.reason; message = view_.message;
             }
             if (ended) {
+                refuse_deferred(context, make_diagnostic("EAWR-PLATFORM-0600", "A galactic LAN match that ended cannot accept orders."));
                 for (const auto& order : orders)
                     context.refuse(order, make_diagnostic("EAWR-PLATFORM-0600", "A galactic LAN match that ended cannot accept orders."));
                 if (reason == GalacticLanReason::desync && !options_.recovery_restore)
@@ -274,6 +277,12 @@ public:
                 } else { recovery_log_->invalidate(); recovery_refusal_ = "catchup_state_hash_mismatch"; }
             });
             save_service_ready_ = true;
+        }
+        // Orders held back by a save barrier (#8802) go first, in the order they were given, once the barrier has cleared.
+        if (!deferred_orders_.empty() && !session_->checkpoint_pending()) {
+            auto held = std::move(deferred_orders_);
+            deferred_orders_.clear();
+            for (const auto& order : held) submit(context, order);
         }
         if (acceptance_) acceptance_->script(context.game, local_seat(), context.game.completed_tick(), [&](const auto& payload) {
             submit(context, platform::LiveGameOrder{local_seat(), payload, {}});
@@ -650,6 +659,14 @@ private:
             "A lockstep live game takes untimed orders only; the agreed batch stamps the tick."));
         if (order.seat != local_seat()) return context.refuse(order, make_diagnostic("EAWR-PLATFORM-0600",
             "A lockstep live game takes orders for its own seat only."));
+        // #8802: while a save barrier is open the session takes no input at all. An order given in that window (a battle
+        // vote, a fleet move) is held and submitted when the barrier clears, instead of being dropped. A save request is
+        // never held (one barrier runs at a time), and the hold is bounded so a stuck barrier cannot grow it without end.
+        if (session_->checkpoint_pending() && !std::holds_alternative<galactic::SaveRequest>(order.payload)
+            && deferred_orders_.size() < max_deferred_orders) {
+            deferred_orders_.push_back(order);
+            return;
+        }
         auto stamped = session_->submit([&order](sim::SeatCommandKey key) {
             return net::encode_galactic_input(key, order.payload);
         });
@@ -658,6 +675,13 @@ private:
             auto encoded = net::encode_galactic_input(stamped.value(), order.payload);
             if (encoded) acceptance_->event("input", {stamped.value(), std::move(encoded).value()}, context.game.completed_tick());
         }
+    }
+
+    // The match ended or failed: the orders held back by a save barrier get the refusal an order given now would get.
+    void refuse_deferred(platform::LiveGameStepContext& context, const core::Diagnostic& error) {
+        auto held = std::move(deferred_orders_);
+        deferred_orders_.clear();
+        for (const auto& order : held) context.refuse(order, error);
     }
 
     Tick end_with_failure(core::Diagnostic error) {
@@ -832,6 +856,8 @@ public:
 private:
     bool acceptance_ready_{}, save_service_ready_{};
     std::optional<galactic::GalacticEvent> active_save_;
+    static constexpr std::size_t max_deferred_orders = 256;
+    std::vector<platform::LiveGameOrder> deferred_orders_; // orders given while a save barrier was open (#8802), driver thread only
     std::vector<std::uint8_t> captured_save_;
     std::optional<platform::AgreedGameSave> agreed_save_;
     std::deque<platform::AgreedGameSave> held_retries_;

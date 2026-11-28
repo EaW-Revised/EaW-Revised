@@ -153,6 +153,30 @@ struct StackAccumulator final {
 };
 } // namespace detail
 
+// The distinct non-local owners that have a card at one planet, ascending. Two or more split the foreign side of the
+// planet's stack icons into one icon per owner (see fleet_stack_icons); the HUD uses the same test for its drag mapping.
+[[nodiscard]] inline std::vector<sim::galactic::PlayerId> foreign_card_owners(
+    std::span<const sim::galactic::ObservedFleet* const> cards) {
+    std::vector<sim::galactic::PlayerId> owners;
+    for (const auto* card : cards) if (card && !card->local) owners.push_back(card->owner);
+    std::sort(owners.begin(), owners.end());
+    owners.erase(std::unique(owners.begin(), owners.end()), owners.end());
+    return owners;
+}
+
+// #3072: the local orbit slots whose fleets a drag from stack icon `icon` carries. `mixed`: another owner is present
+// (the right icon gathers local slots 0 and 2, the centre is slot 1); `split_foreign`: two or more other owners have
+// cards, so the centre icon holds every local slot and the left and right icons are foreign (nothing to drag).
+// Without another owner icon s is slot s.
+[[nodiscard]] inline std::vector<std::uint8_t> stack_icon_local_slots(
+    const bool mixed, const bool split_foreign, const std::uint8_t icon) {
+    if (split_foreign) return icon == 1 ? std::vector<std::uint8_t>{0, 1, 2} : std::vector<std::uint8_t>{};
+    if (!mixed) return icon <= 2 ? std::vector<std::uint8_t>{icon} : std::vector<std::uint8_t>{};
+    if (icon == 1) return {1};
+    if (icon == 2) return {0, 2};
+    return {};
+}
+
 // WGUI-92 / debug build planet fleet display data. `cards` are the observer
 // cards of one planet; `aware_other` is a non-local owner the observer knows is
 // present there (a presence row), also when it has no card (count unknown).
@@ -160,10 +184,18 @@ struct StackAccumulator final {
 //    fleet at slot s fills icon s. Slot 0 collects every fleet at that slot;
 //    slots 1 and 2 show their first fleet only (a second fleet at the same
 //    slot draws nothing).
-//  - Any other owner present: every non-local fleet merges into the left icon;
-//    the local slot 1 fills the centre and local slots 0 and 2 merge into the
+//  - Exactly one other owner present: every non-local fleet merges into the left
+//    icon; the local slot 1 fills the centre and local slots 0 and 2 merge into the
 //    right icon. GHUD-S76: presence alone does not draw a stack; a card is
 //    required, so an unknown count never produces an empty disk.
+//  - Two or more other owners with cards (e.g. two hostile factions at a planet
+//    the observer is not part of): each keeps its own icon so its colour, title
+//    and unit list follow it. Owners are taken in ascending id order: the first
+//    in the left icon, the second in the right icon; every local fleet merges
+//    into the centre icon. With no local fleet the third owner takes the centre.
+//    A further owner (rare) merges into the right icon while a local fleet holds
+//    the centre, else into the centre icon; a merged icon keeps the lowest owner id
+//    it holds.
 // The raid overlay (no producer yet), true-type remapping and transported contents are
 // not published yet and stay seams.
 [[nodiscard]] inline std::vector<FleetStackIcon> fleet_stack_icons(
@@ -205,12 +237,36 @@ struct StackAccumulator final {
         }
         slot.count += card.groups.empty() ? card.count : own;
     };
-    for (const auto* card : cards) {
+    // Distinct non-local owners that have a card, ascending: two or more split the foreign side into one icon each.
+    const auto foreign_owners = foreign_card_owners(cards);
+    const bool local_drawn = std::any_of(cards.begin(), cards.end(), [](const auto* card) {
+        return card && card->local && (!card->orbit_slot || *card->orbit_slot <= 2);
+    });
+    const bool split_foreign = foreign_owners.size() >= 2;
+    // The icon of a foreign owner in the split layout: left, right, then the centre when no local fleet holds it,
+    // else the right icon again.
+    const auto foreign_slot = [&](const sim::galactic::PlayerId owner) -> std::size_t {
+        const auto rank = static_cast<std::size_t>(std::find(foreign_owners.begin(), foreign_owners.end(), owner)
+            - foreign_owners.begin());
+        if (rank == 0) return 0;
+        if (rank == 1 || local_drawn) return 2;
+        return 1;
+    };
+    std::vector<const sim::galactic::ObservedFleet*> ordered;
+    if (split_foreign) {
+        // Owner order, so a merged icon takes the owner of its lowest-id fleet whatever order the cards arrive in.
+        for (const auto* card : cards) if (card && !card->local) ordered.push_back(card);
+        std::stable_sort(ordered.begin(), ordered.end(),
+            [](const auto* left, const auto* right) { return left->owner < right->owner; });
+        for (const auto* card : cards) if (card && card->local) ordered.push_back(card);
+    }
+    for (const auto* card : split_foreign ? std::span<const sim::galactic::ObservedFleet* const>{ordered} : cards) {
         if (!card) continue;
-        if (!card->local) { add(slots[0], *card, true); continue; }
+        if (!card->local) { add(slots[split_foreign ? foreign_slot(card->owner) : 0], *card, true); continue; }
         const std::size_t slot = card->orbit_slot ? *card->orbit_slot : 0;
         if (slot > 2) continue;
-        if (foreign) add(slots[slot == 1 ? 1 : 2], *card, true);
+        if (split_foreign) add(slots[1], *card, true);
+        else if (foreign) add(slots[slot == 1 ? 1 : 2], *card, true);
         else if (slot == 0) add(slots[0], *card, true);
         else if (!slots[slot].used) add(slots[slot], *card, false);
     }

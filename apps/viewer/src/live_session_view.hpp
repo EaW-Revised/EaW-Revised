@@ -1,5 +1,6 @@
 #pragma once
 
+#include "undrawn_live_log.hpp"
 #include "eawr/battle/start.hpp"
 #include "live_session_options.hpp"
 #include "load_job.hpp"
@@ -33,6 +34,7 @@
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/ui/battle_results.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/presentation/ui/team_dock.hpp"
@@ -487,6 +489,8 @@ public:
     // #558: what the ticks completed after `after` cost the simulation thread (empty before the
     // session runs); the performance overlay's tick-cost source.
     [[nodiscard]] std::vector<platform::LiveTickCost> tick_costs_after(std::uint64_t after) const;
+    // #8058: the session's diagnostics feed (null without a session or for a borrowed feed); the hub's source.
+    [[nodiscard]] core::perf_diag::SimFeed* perf_feed() noexcept { return session_ ? session_->perf_feed() : nullptr; }
     // #535: the unit's fog fade opacity this frame (space-fog-presentation.md FW-16 to FW-18); 1
     // when it is not fading (or the fade is off, --eawr-live-reveal).
     [[nodiscard]] float unit_opacity(const sim::EntityId entity) const noexcept {
@@ -947,6 +951,11 @@ private:
     [[nodiscard]] std::string draw_digest_report() const;
     // #3957: the live units of (owner, type) that found no launch slot, so were simulated but not drawn (report: slotless).
     std::map<std::pair<sim::tactical::PlayerId, sim::tactical::TypeId>, std::set<sim::EntityId>> slotless_hits_;
+    // #8799: godot.log bookkeeping for units without a drawn slot.
+    UndrawnLiveLog undrawn_log_;
+    void note_slotless(sim::EntityId entity, sim::tactical::TypeId type, sim::tactical::PlayerId owner);
+    void note_growth_failed(const std::string& type_name, sim::EntityId entity);
+    void note_undrawn(const std::string& type_name, UndrawnRow row, sim::EntityId entity, const std::string& detail);
     std::map<sim::EntityId, std::size_t> launched_ship_of_entity_;
     std::map<sim::EntityId, sim::tactical::PlayerId> owner_of_entity_;
     std::map<sim::EntityId, sim::EntityId> squadron_of_;
@@ -1065,10 +1074,9 @@ private:
     std::optional<std::pair<double, int>> gc_colour_toggle_;
     bool gc_follow_mate_{}; // Test hook (#8355): EAWR_GC_COLOURS_FOLLOW_MATE=1 frames the first team mate's unit.
     std::string gc_colours_before_toggle_; // JSON rows of the model colours the frame before the flip
-    std::vector<std::array<std::uint8_t, 3>> gc_palette_;
-    // Built on first use once the start names the factions; rebuilt when the controller policy changes (GCC-08).
-    mutable std::map<sim::SeatId, std::array<std::uint8_t, 3>> gc_seat_colours_;
-    mutable std::map<sim::SeatId, std::array<std::uint8_t, 3>> gc_model_seat_colours_;
+    // #8822: the split-side colours, a table by side that is the same on every peer and from every viewer. Built on first use
+    // once the start names the factions; rebuilt when the controller policy changes (GCC-08).
+    mutable presentation::ui::GcSideColours gc_side_colours_;
     mutable bool gc_seat_colours_ready_{};
     // GCC-08: the colour seats with the live departures applied, and the controller policy they were built from.
     mutable std::vector<sim::galactic::Seat> gc_live_seats_;

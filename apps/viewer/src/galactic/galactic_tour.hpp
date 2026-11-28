@@ -67,6 +67,9 @@ struct GalaxyModals final {
         return retreat_dialog || save_menu || campaign_score || (battle_prompt && !battle_choice) || story_summary || reference_pages
             || hero_menu || black_market || weapon_menu || corruption_menu || action_menu;
     }
+    // #8665: what takes the build tray key (Tab). The same set as the camera: a pending battle choice only freezes the galaxy, and
+    // the tray stays reachable under it as in the original; the prompt's own commands (start, skip) are not the tray's.
+    [[nodiscard]] constexpr bool blocks_build_tray() const noexcept { return blocks_camera(); }
 };
 static_assert(sizeof(GalaxyModals) == 12U, "a modal was added to GalaxyModals: update any() and the contract case");
 

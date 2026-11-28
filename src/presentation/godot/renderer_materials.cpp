@@ -452,6 +452,22 @@ void GodotRenderer::Impl::configure_material(
     // Without a lighting state the P0 constants above stand unchanged.
     apply_lighting_params(rendering, material);
     apply_wind_params(rendering, material, source);
+    apply_sky_cube_params(rendering, material, source);
+}
+
+void GodotRenderer::Impl::apply_sky_cube_params(
+    RenderingServer& rendering, const RID& material, const MaterialDescription& source) const {
+    if (!legacy::reads_sky_cube(source)) return;
+    if (!sky_cube_.is_valid()) {
+        TypedArray<Image> faces;
+        for (int face = 0; face < 6; ++face) {
+            Ref<Image> image = Image::create_empty(1, 1, false, Image::FORMAT_RGBA8);
+            image->fill(Color(0.0F, 0.0F, 0.0F, 1.0F));
+            faces.push_back(image);
+        }
+        sky_cube_ = rendering.texture_2d_layered_create(faces, RenderingServer::TEXTURE_LAYERED_CUBEMAP);
+    }
+    if (sky_cube_.is_valid()) rendering.material_set_param(material, StringName("eawr_sky_cube"), sky_cube_);
 }
 
 

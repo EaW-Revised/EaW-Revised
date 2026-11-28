@@ -21,7 +21,5 @@ Debug-build walk, 2026-11-20, for the tactical hosts' unbound `Find_Hint`, `Find
   map data, and marker placements are not world objects, so on stock maps every lookup answers nil or an empty table,
   which is also the retail answer for a map without hint objects. Because that answer would be silent, each call also records an unsupported-API diagnostic until the host marks map hints as hosted. Decoding the hint chunk and creating hint-bearing
   map objects is a follow-up; script-spawned hint strings (`Spawn_Unit` hints) wait for that work.
-- `Add_Radar_Blip` and `Remove_Radar_Blip` check their arguments like BHR-04 and BHR-05 and record a diagnostic of kind
-  unsupported-API per call; no blip is drawn because the battle radar's blip layer is not hosted. Ground-only
-  behaviour is not separated here: both calls are mode-neutral in a battle.
+- `Add_Radar_Blip` and `Remove_Radar_Blip` check their arguments like BHR-04 and BHR-05 and, in a battle, stage one presentation request per call (OPC-11 in object-presentation-calls.md); the viewer keeps the blips outside the simulation state. Drawing them is a viewer follow-up. A galactic plan host records a diagnostic of kind unsupported-API per call, since it has no battle radar. Ground-only behaviour is not separated here: both calls are mode-neutral in a battle.
 - Neither pair changes simulation state, so replays, checkpoints and the 76-replay baseline are unaffected.

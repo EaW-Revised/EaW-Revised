@@ -38,6 +38,10 @@ std::string_view galactic_sound_tag(const GalacticSound cue) noexcept {
     case GalacticSound::blockade: return "SFXEvent_Build_Impossible_Location_Blockaded";
     case GalacticSound::space_battle_pending: return "SFX_Event_Tactical_Space_Battle_Pending";
     case GalacticSound::land_battle_pending: return "SFX_Event_Tactical_Land_Battle_Pending";
+    case GalacticSound::slice_success: return "SFXEvent_Slice_Success";
+    case GalacticSound::slice_failure: return "SFXEvent_Slice_Failure";
+    case GalacticSound::hack_success: return "SFXEvent_Hack_Success";
+    case GalacticSound::sabotage_success: return "SFXEvent_Sabotage_Success";
     }
     return {};
 }
@@ -74,7 +78,13 @@ std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticE
         case Kind::enemy_approaching: return GalacticSound::enemy_approaching;
         case Kind::planet_corrupted: return GalacticSound::planet_corrupted;
         case Kind::corruption_removed: return GalacticSound::corruption_removed;
-        case Kind::corruption_success_voiced: return std::nullopt; // speech/hologram, not a sound cue
+        case Kind::slice_success: return GalacticSound::slice_success;
+        case Kind::slice_failure: return GalacticSound::slice_failure;
+        case Kind::hack_success: return GalacticSound::hack_success;
+        case Kind::sabotage_success: return GalacticSound::sabotage_success;
+        case Kind::corruption_success_voiced:
+        case Kind::corruption_failure_voiced:
+        case Kind::corruption_commencing_voiced: return std::nullopt; // speech/hologram, not a sound cue
         case Kind::planet_destroyed: return std::nullopt; // WGP-193: the source ability supplies its authored target cue.
         }
         return std::nullopt;

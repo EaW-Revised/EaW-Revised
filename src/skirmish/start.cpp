@@ -260,7 +260,7 @@ public:
             sim::tactical::AttractPoolReturn pool;
             for (const auto& type : inputs_.tables->units) {
                 if (!type_selection_->keeps(type)) continue;
-                if (type.build_tab_space_units) pool.types.push_back(type_id(type.id));
+                if (type.build_tab_space_units && !inputs_.tables->is_script_named(type.id)) pool.types.push_back(type_id(type.id));
             }
             std::sort(pool.types.begin(), pool.types.end());
             pool.types.erase(std::unique(pool.types.begin(), pool.types.end()), pool.types.end());
@@ -450,7 +450,9 @@ private:
             if (forces == inputs_.faction_forces.end()) {
                 return Void::failure(fixture_error("no starting forces were read for faction " + slot.faction));
             }
-            for (const auto& type : forces->space_skirmish_default_forces) companies.emplace_back(type, UnitRole::free_unit);
+            for (const auto& type : forces->space_skirmish_default_forces) {
+                if (default_force_resolves(slot.faction, type)) companies.emplace_back(type, UnitRole::free_unit);
+            }
         }
         if (!selected_) for (const auto& type : slot.fleet) companies.emplace_back(type, UnitRole::fleet);
         for (const auto& [type, role] : companies) {
@@ -515,7 +517,9 @@ private:
                 diagnostic.logical_path = inputs_.map;
                 return Void::failure(std::move(diagnostic));
             }
-            for (const auto& type : forces->space_skirmish_default_forces) companies.emplace_back(type, UnitRole::free_unit);
+            for (const auto& type : forces->space_skirmish_default_forces) {
+                if (default_force_resolves(slot.faction, type)) companies.emplace_back(type, UnitRole::free_unit);
+            }
         }
         for (const auto& type : slot.fleet) companies.emplace_back(type, UnitRole::fleet);
         std::size_t selected_spawn{};
@@ -526,6 +530,24 @@ private:
         }
         start_.players.push_back(std::move(player));
         return Void::success();
+    }
+
+    // A default-force name that no loaded type answers to is skipped with a note, never a refusal (data mistakes
+    // stay as authored). Roster-disabled names stay for the existing RG-05 skip; the original's own answer for
+    // an unresolved name is unverified (fidelity list).
+    bool default_force_resolves(const std::string& faction, const std::string& type_name) {
+        if (roster_disabled_types().contains(type_id(type_name)) || type_selection_->find(type_name) != nullptr) return true;
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-0457";
+        note.object = faction;
+        note.tag = "Space_Skirmish_AI_Default_Forces";
+        note.authored_value = type_name;
+        note.action = core::LoadAction::skipped_object;
+        note.effective_value = "omitted";
+        note.diagnostic_code = std::string(diagnostic_codes::input);
+        note.message = "faction " + faction + " lists default force '" + type_name + "', which no unit type defines; skipped";
+        power_notes_.append(std::move(note));
+        return false;
     }
 
     core::Result<void> add_unit(const PlayerId owner, const std::string& type_name, const UnitRole role, const MapPlacement& marker) {

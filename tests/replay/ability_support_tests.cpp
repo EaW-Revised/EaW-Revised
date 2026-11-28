@@ -1116,36 +1116,76 @@ void test_radar_lifecycle_work_budget() {
 
 
 void test_radar_enemy_admission_by_mode() {
-    // WRAD-06: a player without a radar permission list keeps the mode default: enemies admitted in a campaign battle
-    // (the Skirmish_Automatic handler never applies there), excluded otherwise. A skirmish radar owner follows its list.
-    // A single-player skirmish against an AI has no campaign binding and no native scene, so it is the multiplayer case here.
+    // WRAD-06 (#7856 owner ruling): the radar-source rule exists only in skirmish. A skirmish player without a radar
+    // permission list has enemies excluded, and a skirmish radar owner follows its list. Every campaign battle, either
+    // rules flavour (single-player, multiplayer), admits enemies for every player, with or without a radar source and
+    // with or without a joined seat; the minimap's visibility gates still apply downstream. A skirmish (single-player
+    // against an AI included) has neither a native scene nor a campaign binding. A campaign battle has a native scene
+    // (replay-parser shape) and, live, a campaign binding as well.
+    enum class Mode { skirmish, single_player_campaign, multiplayer_campaign_scene, multiplayer_campaign_live };
     tactical::SpecialAbilityProfile radar;
     radar.name = "Comm_Radar"; radar.kind = tactical::SpecialAbilityKind::enable_radar;
     radar.style = tactical::SpecialActivationStyle::skirmish_automatic;
-    for (const bool multiplayer : {true, false}) {
+    for (const auto mode : {Mode::skirmish, Mode::single_player_campaign, Mode::multiplayer_campaign_scene,
+             Mode::multiplayer_campaign_live}) {
         for (const bool enabled : {false, true}) {
-            radar.initially_enabled = enabled;
-            tactical::UnitAbilityProfile profile; profile.type_id = corvette_type; profile.special = {radar};
-            tactical::AbilityTable table; table.profiles = {profile};
-            auto start = setup();
-            if (!multiplayer) start.native_scene = tactical::ReplayNativeScene{false, {}, {}, {}};
-            auto made = tactical::TacticalSession::create(start, {}, durability(), {}, {}, {}, {}, table);
-            expect(static_cast<bool>(made), "WRAD-06: radar mode fixture creates");
-            if (!made) continue;
-            auto world = std::move(made).value();
-            const auto admitted = [&](const tactical::PlayerId id) {
-                for (const auto& player : world.snapshot()->players()) if (player.player_id == id) return player.radar_enabled;
-                return false;
-            };
-            const bool expected_owner = multiplayer ? enabled : true;
-            const bool expected_free = !multiplayer;
-            expect(admitted(1) == expected_owner && admitted(2) == expected_free,
-                "WRAD-06: a skirmish radar owner follows its list; a source-free player keeps the mode default");
-            eawr::sim::InlineExecutor executor;
-            for (unsigned tick = 0; tick < 3; ++tick)
-                expect(static_cast<bool>(world.step(executor)), "WRAD-06: radar mode fixture steps");
-            expect(admitted(1) == expected_owner && admitted(2) == expected_free,
-                "WRAD-06: the admission flag is stable while the battle runs");
+            for (const bool joiner : {false, true}) {
+                radar.initially_enabled = enabled;
+                tactical::UnitAbilityProfile profile; profile.type_id = corvette_type; profile.special = {radar};
+                tactical::AbilityTable table; table.profiles = {profile};
+                auto start = setup();
+                // The joined seat is a second member of team 1, which owns the radar source, with no unit of its own.
+                if (joiner) start.players.push_back({3, 1, 1, tactical::player_flag_commandable});
+                if (mode != Mode::skirmish)
+                    start.native_scene = tactical::ReplayNativeScene{mode != Mode::single_player_campaign, {}, {}, {}};
+                // A live campaign battle binds accounts (the same rows as the economy rules) and a shared allocator.
+                tactical::EconomyRules money;
+                if (mode == Mode::single_player_campaign || mode == Mode::multiplayer_campaign_live) {
+                    start.campaign.emplace();
+                    start.first_free_entity_id = 4;
+                    money.campaign = true;
+                    for (const auto id : {1U, 2U, 3U}) {
+                        if (id == 3U && !joiner) continue;
+                        tactical::EconomyPlayer account;
+                        account.player = id; account.credit_cap = Fixed{};
+                        money.players.push_back(account);
+                    }
+                    start.campaign->players = money.players;
+                    // The binding is recorded as a replay header, which needs the map record and the native content roots.
+                    start.skirmish.emplace();
+                    start.skirmish->map = "data/art/maps/radar_fixture.ted";
+                    start.skirmish->map_sha256 = std::string(64, '0');
+                    start.skirmish->victory_condition = 1;
+                    for (const auto& player : start.players) start.skirmish->slots.push_back({player.player_id, player.player_id == 1, {}, {}, {}});
+                    start.native_scene->source_types = {"fixture"};
+                    start.native_scene->battle_types = {"fixture"};
+                }
+                auto made = tactical::TacticalSession::create(start, {}, durability(), {}, {}, {}, {}, table, money);
+                expect(static_cast<bool>(made), "WRAD-06: radar mode fixture creates");
+                if (!made) continue;
+                auto world = std::move(made).value();
+                const auto admitted = [&](const tactical::PlayerId id) {
+                    for (const auto& player : world.snapshot()->players()) if (player.player_id == id) return player.radar_enabled;
+                    return false;
+                };
+                const bool skirmish = mode == Mode::skirmish;
+                const bool expected_owner = skirmish ? enabled : true;
+                const bool expected_free = !skirmish;
+                const auto check = [&](const char* when) {
+                    expect(admitted(1) == expected_owner && admitted(2) == expected_free,
+                        std::string("WRAD-06: a skirmish radar owner follows its list; every campaign player and every "
+                            "source-free skirmish player keeps the mode default (") + when + ")");
+                    // The joined seat has no source of its own: the owner's list reaches it only through allied handlers,
+                    // which these stock-style handlers are not, so it keeps the mode default in every mode.
+                    if (joiner) expect(admitted(3) == expected_free,
+                        std::string("WRAD-06: a joined seat keeps the mode default (") + when + ")");
+                };
+                check("at creation");
+                eawr::sim::InlineExecutor executor;
+                for (unsigned tick = 0; tick < 3; ++tick)
+                    expect(static_cast<bool>(world.step(executor)), "WRAD-06: radar mode fixture steps");
+                check("while the battle runs");
+            }
         }
     }
 }

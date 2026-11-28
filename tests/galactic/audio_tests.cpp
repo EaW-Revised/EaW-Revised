@@ -65,7 +65,11 @@ int main() {
         std::pair{Notice::Kind::capture_reward, GalacticSound::capture_bonus},
         std::pair{Notice::Kind::enemy_approaching, GalacticSound::enemy_approaching},
         std::pair{Notice::Kind::planet_corrupted, GalacticSound::planet_corrupted},
-        std::pair{Notice::Kind::corruption_removed, GalacticSound::corruption_removed}}) {
+        std::pair{Notice::Kind::corruption_removed, GalacticSound::corruption_removed},
+        std::pair{Notice::Kind::slice_success, GalacticSound::slice_success},
+        std::pair{Notice::Kind::slice_failure, GalacticSound::slice_failure},
+        std::pair{Notice::Kind::hack_success, GalacticSound::hack_success},
+        std::pair{Notice::Kind::sabotage_success, GalacticSound::sabotage_success}}) {
         const Notice notice{kind, 3, 10};
         assert(galactic_event_sound(event, 3, {}, {}, false, {}, notice) == expected);
         assert(!galactic_event_sound(event, 2, {}, {}, false, {}, notice));
@@ -179,7 +183,8 @@ int main() {
         GalacticSound::capture_bonus, GalacticSound::population_cap, GalacticSound::credit_cap,
         GalacticSound::mission_added, GalacticSound::construction_options, GalacticSound::starbase_upgraded,
         GalacticSound::enemy_starbase_upgraded, GalacticSound::ally_starbase_upgraded, GalacticSound::blockade,
-        GalacticSound::space_battle_pending, GalacticSound::land_battle_pending}) {
+        GalacticSound::space_battle_pending, GalacticSound::land_battle_pending, GalacticSound::slice_success,
+        GalacticSound::slice_failure, GalacticSound::hack_success, GalacticSound::sabotage_success}) {
         const std::vector<Field> table{{std::string(galactic_sound_tag(cue)), "authored"}};
         assert(galactic_sound_event(cue, table, table) == "authored");
     }

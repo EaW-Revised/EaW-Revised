@@ -584,6 +584,48 @@ void representative(const eawr::sim::PartitionExecutor& pool, std::vector<std::s
     expect(game.galaxy().ability_state()->transitions[0].transition.active() && game.return_state().heroes.size() == 1,
         "pooled eligibility and global representative selection remain separate; enemy alternative does not redirect consumption to owned B");
 }
+// WGM-81, SND-69: an accepted corruption mission voices its commencing speech and its result voices the success or failure
+// speech, to the local acting owner only, with the chosen slot; a cancelled request voices nothing.
+void mission_voice(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    using Kind = gc::GalacticFeedbackNotice::Kind;
+    for (const std::uint32_t local : {2u, 1u})
+        for (const auto result : {gc::CorruptionMissionState::succeeded, gc::CorruptionMissionState::failed, gc::CorruptionMissionState::cancelled}) {
+            auto config = setup(true); ability_fixture::add_observer(config, local, {1000, 3000});
+            auto world = take(gc::GalacticSession::create(config));
+            std::vector<gc::GalacticFeedbackNotice> notices;
+            world.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+            world.set_ability_consumption_handler([&](const gc::HeroDefeat& defeat) {
+                return world.apply_battle_losses(std::span<const eawr::sim::EntityId>(&defeat.id, 1));
+            });
+            world.set_corruption_mission_handler([](const auto&, const auto&) { return eawr::core::Result<bool>::success(true); });
+            take(world.submit({{0, {2}, 1}, gc::PrepareGalacticAbility{buyer(config), config.planets[0].id, gc::AbilityKind::corruption}}));
+            hashes.push_back(take(world.step(pool)).state_hash.get());
+            const auto prepared = gc::prepared_ability(world.ability_state()->preparations[0], 0);
+            take(world.submit({{1, {2}, 2}, gc::ExecutePreparedAbility{prepared}})); hashes.push_back(take(world.step(pool)).state_hash.get());
+            const auto count = [&](const Kind kind) {
+                return std::count_if(notices.begin(), notices.end(), [&](const auto& n) { return n.kind == kind; }); };
+            const auto voiced = [&](const Kind kind) {
+                return std::find_if(notices.begin(), notices.end(), [&](const auto& n) { return n.kind == kind; }); };
+            const bool acting = local == 2;
+            expect(count(Kind::corruption_commencing_voiced) == (acting ? 1 : 0), "an accepted mission voices its commencing speech to the local acting owner only");
+            if (acting) {
+                const auto at = voiced(Kind::corruption_commencing_voiced);
+                expect(at != notices.end() && at->player == 2 && at->planet == config.planets[0].id && at->slot == prepared.corruption.slot,
+                    "the commencing notice names the acting owner, the planet and the chosen slot");
+            }
+            expect(count(Kind::corruption_success_voiced) == 0 && count(Kind::corruption_failure_voiced) == 0, "nothing is voiced before the mission result");
+            take(world.finish_corruption_mission(world.ability_state()->missions[0].request, result));
+            hashes.push_back(take(world.step(pool)).state_hash.get());
+            const bool success = result == gc::CorruptionMissionState::succeeded, failure = result == gc::CorruptionMissionState::failed;
+            expect(count(Kind::corruption_success_voiced) == (acting && success ? 1 : 0), "a mission success voices the success speech to the local acting owner once");
+            expect(count(Kind::corruption_failure_voiced) == (acting && failure ? 1 : 0), "a mission failure voices the failure speech to the local acting owner once");
+            if (acting && (success || failure)) {
+                const auto at = voiced(success ? Kind::corruption_success_voiced : Kind::corruption_failure_voiced);
+                expect(at != notices.end() && at->player == 2 && at->planet == config.planets[0].id && at->slot == prepared.corruption.slot,
+                    "the result notice names the acting owner, the planet and the chosen slot");
+            }
+        }
+}
 void unsuccessful_missions(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     for (const auto result : {gc::CorruptionMissionState::failed, gc::CorruptionMissionState::cancelled}) {
         const auto config = setup(true); auto world = take(gc::GalacticSession::create(config));
@@ -1020,7 +1062,7 @@ int case_galactic_ability_corruption_tests() {
     std::size_t phase_index = 0; // names the phase in a thrown failure
     try {
         using Phase = void (*)(const eawr::sim::PartitionExecutor&, std::vector<std::string>&);
-        const Phase phases[] = {information, information_admission, direct, direct_voice, ai_invocation, staged_ai_invocation, story_policy, story_policy_capture, human_refusal, undiscovered_target, market_refusals, missions, land_timed, stale_units, representative, unsuccessful_missions, accepted_space_mission, stale_owned_target, startup, removal};
+        const Phase phases[] = {information, information_admission, direct, direct_voice, ai_invocation, staged_ai_invocation, story_policy, story_policy_capture, human_refusal, undiscovered_target, market_refusals, missions, land_timed, stale_units, representative, mission_voice, unsuccessful_missions, accepted_space_mission, stale_owned_target, startup, removal};
         std::vector<std::string> baseline;
         for (std::size_t count : {1U, 2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;

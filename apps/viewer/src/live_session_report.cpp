@@ -700,11 +700,20 @@ void LiveSessionView::write_report_battle_start(std::ostream& output) const {
            << ", \"gc_colour_seats\": [" << [&] {
                   std::string rows;
                   for (const auto& seat : options_.colour_seats) {
-                      const auto colour = gc_seat_colours_.find(seat.seat_id);
+                      const auto colour = gc_side_colours_.seats.find(seat.seat_id);
+                      // #8822: "side" is the BATTLE side (the player the seat's active binding fights for), not the lobby side.
+                      sim::galactic::PlayerId battle_side = gc_seat_policy_ ? 0 : seat.human_side_id; // no policy: the lobby side
+                      if (gc_seat_policy_)
+                          for (const auto& binding : gc_seat_policy_->seats)
+                              if (binding.seat == seat.seat_id && binding.active) battle_side = binding.player;
                       rows += (rows.empty() ? "" : ", ") + std::string("{\"seat\": ")
                           + std::to_string(seat.seat_id.value) + ", \"player\": " + std::to_string(seat.player)
-                          + ", \"side\": " + std::to_string(seat.human_side_id)
-                          + ", \"has_colour\": " + (colour == gc_seat_colours_.end() ? "false}" : "true}");
+                          + ", \"side\": " + std::to_string(battle_side)
+                          + ", \"lobby_side\": " + std::to_string(seat.human_side_id)
+                          + ", \"has_colour\": " + (colour == gc_side_colours_.seats.end() ? "false" : "true")
+                          + ", \"rgb\": " + (colour == gc_side_colours_.seats.end() ? std::string("null")
+                              : "[" + std::to_string(colour->second[0]) + ", " + std::to_string(colour->second[1]) + ", "
+                                  + std::to_string(colour->second[2]) + "]") + "}";
                   }
                   return rows;
               }() << "]"

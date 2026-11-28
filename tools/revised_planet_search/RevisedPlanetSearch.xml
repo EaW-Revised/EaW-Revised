@@ -18,6 +18,12 @@
         <Offset>8 40</Offset>
         <Size>248 200</Size>
     </Control>
+    <Control Name="IDC_PLANET_SEARCH_OWNED">
+        <Type>Check_Box</Type>
+        <Offset>8 248</Offset>
+        <Size>148 24</Size>
+        <Caption>TEXT_EAWR_PLANET_SEARCH_OWNED_ONLY</Caption>
+    </Control>
     <Control Name="IDC_PLANET_SEARCH_CLOSE">
         <Type>TextButton</Type>
         <Offset>160 248</Offset>

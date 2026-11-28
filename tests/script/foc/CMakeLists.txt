@@ -9,6 +9,8 @@ add_executable(foc_ai_contract_tests
     foc_ai_contract_planets_tests.cpp
     foc_ai_contract_tsw_tests.cpp
     foc_ai_contract_hint_radar_tests.cpp
+    foc_ai_contract_lookup_helpers_tests.cpp
+    foc_ai_contract_presentation_calls_tests.cpp
     foc_ai_contract_evaluator_tests.cpp
     foc_ai_contract_build_tests.cpp)
 target_link_libraries(foc_ai_contract_tests PRIVATE eawr::script_foc eawr::platform eawr::platform_live_ai eawr::vfs)

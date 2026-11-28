@@ -50,9 +50,15 @@ template <> struct Fields<::eawr::sim::galactic::ActorAbilityState> {
     }
 };
 
+template <> struct Fields<::eawr::sim::galactic::BattleJoin> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.seat, v.side);
+    }
+};
+
 template <> struct Fields<::eawr::sim::galactic::BattleRoleChoice> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.conflict, v.human_player, v.ai_player, v.choosing_side, v.observer_player, v.role);
+        a(v.conflict, v.first_player, v.second_player, v.started_tick, v.deadline_tick, v.resolved, v.joins);
     }
 };
 

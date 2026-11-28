@@ -12,6 +12,7 @@
 #include "mesh_additive_vcolor.hpp"
 #include "mesh_alpha_scroll.hpp"
 #include "mesh_bump_light.hpp"
+#include "mesh_bump_reflect_colorize.hpp"
 #include "mesh_glow.hpp"
 #include "mesh_gloss_colorize.hpp"
 #include "mesh_solid_color.hpp"
@@ -63,6 +64,8 @@ inline constexpr Family families[]{
     rskin::alpha_gloss_family,
     mesh_glow::family,
     mesh_bump_light::family,
+    mesh_bump_reflect_colorize::mesh_family,
+    mesh_bump_reflect_colorize::rskin_family,
 };
 
 [[nodiscard]] inline std::span<const Family> registry() noexcept {
@@ -111,6 +114,12 @@ inline constexpr Family families[]{
 [[nodiscard]] inline bool reads_wind(const MaterialDescription& material) noexcept {
     const Family* family = find_family(material);
     return family != nullptr && family->reads_wind;
+}
+
+// True only for a legacy/ family whose pixel stage samples the scene's sky cube.
+[[nodiscard]] inline bool reads_sky_cube(const MaterialDescription& material) noexcept {
+    const Family* family = find_family(material);
+    return family != nullptr && family->reads_sky_cube;
 }
 
 // A-12/AVC-05: these programmable additive passes read the scene's TIME.

@@ -83,6 +83,18 @@ core::Result<std::string> conflict_hash(const ConflictRecord& record) {
     blob(record.map_identity); blob(record.story_plot); blob(record.linked_mission_options); blob(setup.value());
     return core::Result<std::string>::success(core::sha256_hex(bytes));
 }
+bool native_oracle_requested() {
+    static const bool requested = [] {
+#ifdef _MSC_VER
+        char* option{}; std::size_t length{};
+        const bool set = _dupenv_s(&option, &length, "EAWR_GALACTIC_NATIVE_ORACLE") == 0 && option && *option;
+        std::free(option); return set;
+#else
+        const auto* option = std::getenv("EAWR_GALACTIC_NATIVE_ORACLE"); return option && *option;
+#endif
+    }();
+    return requested;
+}
 std::string combined_hash(const std::string& galaxy, const std::string& world,
     const std::string& scripts, const std::string& context) {
     // ADR-014: coordinator-reserved domain followed by four raw digests.
@@ -796,20 +808,27 @@ core::Result<void> GameSession::Impl::refresh_battle_seats(const bool initial_po
     auto& record = child->conflict;
     record.seats.clear();
     const auto& state = *world().seat_control();
+    // The side a seat joined: nullopt for a seat with no join row (it is in the battle by its own faction, or not at all);
+    // 0 while the join is still open.
+    const auto join_player = [&](const galactic::SeatId seat) -> std::optional<tactical::PlayerId> {
+        if (!state.battle) return std::nullopt;
+        const auto found = std::find_if(state.battle->joins.begin(), state.battle->joins.end(),
+            [&](const auto& join) { return join.seat == seat; });
+        if (found == state.battle->joins.end()) return std::nullopt;
+        if (!state.battle->resolved) return tactical::PlayerId{};
+        return found->side == galactic::BattleJoinSide::first ? state.battle->first_player
+            : found->side == galactic::BattleJoinSide::second ? state.battle->second_player : tactical::PlayerId{};
+    };
     for (const auto& row : world().seats()) {
         if (!row.active) continue;
         tactical::PlayerId player{};
         if (row.player == record.invader || row.player == record.defender) player = row.player;
-        if (row.kind == galactic::SeatKind::human && state.battle && row.human_side_id == state.battle->choosing_side) {
-            const auto& role = *state.battle;
-            player = role.role == galactic::BattleTeamRole::ai_side ? role.ai_player
-                : role.role == galactic::BattleTeamRole::ally ? role.human_player : 0;
-        }
+        // D11/D12: an uninvolved human seat fights for the side it joined. Until the join is resolved it has no battle player.
+        if (row.kind == galactic::SeatKind::human) if (const auto joined = join_player(row.seat_id)) player = *joined;
         if (row.kind == galactic::SeatKind::ai) {
-            if (state.battle && state.battle->role == galactic::BattleTeamRole::ai_side
-                && row.player == state.battle->ai_player
-                && std::any_of(world().seats().begin(), world().seats().end(), [&](const auto& seat) {
-                    return seat.active && seat.kind == galactic::SeatKind::human && seat.human_side_id == state.battle->choosing_side;
+            // D12: an AI side that human seats joined is commanded by them alone; the AI stops commanding it.
+            if (state.battle && state.battle->resolved && std::any_of(world().seats().begin(), world().seats().end(), [&](const auto& seat) {
+                    return seat.active && seat.kind == galactic::SeatKind::human && join_player(seat.seat_id) == std::optional(row.player);
                 })) continue;
             if (player == 0) continue;
         }
@@ -861,9 +880,14 @@ core::Result<void> GameSession::Impl::refresh_battle_seats(const bool initial_po
     return core::Result<void>::success();
 }
 
+std::uint64_t GameSession::Impl::join_timeout_ticks() const {
+    constexpr std::uint64_t default_seconds = 30; // owner 11-23 (D11), also the default of the room's battle vote timeout
+    return multiplayer_vote_timeout.value_or(default_seconds * galactic::galactic_frames_per_second);
+}
+
 bool GameSession::Impl::role_pending() const {
     const auto& state = world().seat_control();
-    return state && state->battle && state->battle->role == galactic::BattleTeamRole::pending;
+    return state && state->battle && !state->battle->resolved;
 }
 
 std::string GameSession::Impl::queued_context(std::string digest) const {
@@ -954,20 +978,25 @@ BattleResult GameSession::Impl::result() const {
     out.planet_destroyed = world.tsw_planet_destroyed();
     const auto units = world.units();
     for (const auto& force : conflict.forces) {
-        const bool survived = (force.role == ForceRole::reinforcement && !child->killers.contains(force.id))
-            || tactical_force_alive(force, units);
+        const auto killer = child->killers.find(force.id);
+        // #8670 / WGT-12: a script despawn (Object.Despawn on a mod's stand-in) is neither a survivor nor a casualty. The rule is
+        // the tactical session's own record of the removal, never a type, tag or mod name.
+        const bool despawned = killer != child->killers.end() && killer->second == tactical::despawned_marker;
+        const bool survived = !despawned && ((force.role == ForceRole::reinforcement && killer == child->killers.end())
+            || tactical_force_alive(force, units));
         ForceResult row;
         row.id = force.id;
         row.disposition = force.destroy_after_tactical ? ForceDisposition::destroy_after_tactical
+            : despawned ? ForceDisposition::despawned
             : (survived ? ForceDisposition::survived : ForceDisposition::destroyed);
-        if (const auto killer = child->killers.find(force.id); killer != child->killers.end()) row.final_blow_player = killer->second;
-        row.hero_defeated = force.hero && !survived;
+        if (killer != child->killers.end() && !despawned) row.final_blow_player = killer->second;
+        row.hero_defeated = force.hero && !survived && !despawned;
         if (force.id == conflict.station && !survived) out.station_level = 0;
         if (force.id == conflict.superweapon && !survived) {
             out.superweapon_destroyed = true; out.superweapon_killer = row.final_blow_player;
         }
         out.forces.push_back(row);
-        if (!survived) out.casualties.push_back({force.id, force.tactical_type ? force.tactical_type : force.type,
+        if (!survived && !despawned) out.casualties.push_back({force.id, force.tactical_type ? force.tactical_type : force.type,
             force.type, force.owner, row.final_blow_player});
     }
     if (world.retreat_state().phase == tactical::RetreatPhase::escaped) {
@@ -1183,6 +1212,9 @@ bool GameSession::native_ai_installed() const noexcept { return static_cast<bool
 core::Result<GalacticAiSave> GameSession::save_galactic_ai() const {
     if (impl_->failure) return core::Result<GalacticAiSave>::failure(*impl_->failure);
     GalacticAiSave save{impl_->tick, impl_->world().clock().galactic_frame, {}};
+    // The late inline test schedule: a window body that is cut but not run finishes before its state is read.
+    if (impl_->scripts)
+        if (auto settled = impl_->scripts->settle_ai(); !settled) return core::Result<GalacticAiSave>::failure(settled.error());
     if (impl_->native_ai.state) {
         auto captured = impl_->native_ai.state->capture();
         if (!captured) return core::Result<GalacticAiSave>::failure(captured.error());
@@ -1252,6 +1284,8 @@ void GameSession::set_state_hasher(std::shared_ptr<sim::StateHasher> hasher) noe
     if (impl_->staged) impl_->staged->session.set_state_hasher(hasher);
     impl_->hasher = std::move(hasher);
 }
+void GameSession::set_state_hash_policy(const sim::StateHashPolicy policy) noexcept { impl_->hash_policy = policy; }
+sim::StateHashPolicy GameSession::state_hash_policy() const noexcept { return impl_->hash_policy; }
 void GameSession::set_control_effects_handler(galactic::GalacticSession::ControlEffectsHandler handler) { impl_->control_observer = std::move(handler); }
 void GameSession::set_story_notice_handler(StoryNoticeHandler handler) { impl_->story_handler = std::move(handler); }
 void GameSession::set_story_identities(std::map<galactic::PlanetId, std::string> planets,
@@ -1446,16 +1480,20 @@ core::Result<void> GameSession::configure_multiplayer_votes(std::uint64_t timeou
         return fail<void>("multiplayer voting needs an authored timeout at campaign creation");
     impl_->multiplayer_vote_timeout = timeout_ticks;
     set_vote_progress([impl = impl_.get()](const ConflictRecord& conflict, const auto& votes) {
-        // GCMP-06 policy: either refusal selects auto-resolve; every voting side saying yes selects Begin.
-        // Only sides with an active human seat vote (a human fighting the AI is a one-side vote).
-        std::optional<bool> selected{true};
+        // GCMP-06 policy (owner rule of 2026-11-28, "Fight trumps Auto-Resolve"): the first Begin from any voting side
+        // starts the battle at once; Auto-Resolve happens only when every voting side chose it; otherwise keep waiting
+        // (the timeout turns missing votes into Begin). Only sides with an active human seat vote (a human fighting
+        // the AI is a one-side vote).
+        bool missing = false, any_human = false;
         for (const auto owner : {conflict.invader, conflict.defender}) {
             if (!impl->human_side(owner)) continue;
+            any_human = true;
             const auto vote = votes.find(owner);
-            if (vote != votes.end() && !vote->second) return core::Result<std::optional<bool>>::success(std::optional<bool>{false});
-            if (vote == votes.end()) selected.reset();
+            if (vote == votes.end()) { missing = true; continue; }
+            if (vote->second) return core::Result<std::optional<bool>>::success(std::optional<bool>{true});
         }
-        return core::Result<std::optional<bool>>::success(selected);
+        // No voting side at all keeps the old answer (Begin); every voting side on Auto-Resolve selects it.
+        return core::Result<std::optional<bool>>::success(missing ? std::optional<bool>{} : std::optional<bool>{!any_human});
     });
     return core::Result<void>::success();
 }
@@ -1780,6 +1818,33 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
         // viewer draws the bands). Unhashed, unsaved and not made in a replay, like the other story HUD requests; the commands
         // leave the report here, in command order, so the plot verbs below are unaffected.
         std::erase_if(report.commands, [&](const script::authoritative::ScriptCommand& command) {
+            if (command.verb == verb_story_effect) {
+                // #7132: Set_Tech_Level / Lock_Tech / Unlock_Tech. The same provider, code and journal entries as the story reward of that
+                // name (a replay carries them in the native journal, so a replayed script applies nothing).
+                const auto& args = command.arguments;
+                const auto text = [&](std::size_t at) { const auto* value = at < args.size() ? std::get_if<std::string>(&args[at].data) : nullptr; return value ? *value : std::string{}; };
+                if (args.size() != 4 || impl->world().replaying_native_effects()) return true;
+                galactic::story::Triggered record;
+                record.event = "SCRIPT_" + text(0);
+                record.reward_type = text(0);
+                record.owner = static_cast<galactic::story::Player>(std::strtoull(text(1).c_str(), nullptr, 10));
+                for (std::size_t slot = 0; slot < 2; ++slot) if (!text(2 + slot).empty()) record.reward_params[slot] = {text(2 + slot)};
+                if (!impl->story_rewards || !impl->executor) {
+                    impl->story_notes.push_back(record.reward_type + " from a script not applied: no reward provider is bound");
+                    return true;
+                }
+                const bool lock = record.reward_type == "LOCK_UNIT" || record.reward_type == "BUILDABLE_UNIT";
+                if (lock) impl->world().begin_production_lock_batch();
+                impl->world().note_native_output_published();
+                auto applied = impl->story_rewards(impl->world(), record, *impl->executor);
+                if (lock) impl->world().end_production_lock_batch();
+                const auto note = !applied ? applied.error().message : (applied.value().applied ? std::string{} : applied.value().note);
+                if (!note.empty()) {
+                    auto line = record.reward_type + " from a script not applied: " + note;
+                    if (impl->story_reported.insert(line).second) impl->story_notes.push_back(std::move(line));
+                }
+                return true;
+            }
             if (command.verb != verb_letter_box) return false;
             const auto* direction = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[0].data) : nullptr;
             const auto* seconds = command.arguments.size() == 2 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
@@ -1847,16 +1912,12 @@ core::Result<SeatBattleView> seat_battle_view(const GameTick& tick, const sim::S
     const auto seat = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == id; });
     const auto binding = std::find_if(tick.battle_seats.begin(), tick.battle_seats.end(), [&](const auto& row) { return row.seat == id; });
     const auto& state = tick.galaxy->seat_control();
-    if (seat == seats.end() || !seat->active || binding == tick.battle_seats.end()
-        || (state && state->battle && state->battle->role == galactic::BattleTeamRole::pending))
+    // Every seat in a battle fights on a side (D11: no spectate yet); a seat whose join is still open has no view.
+    if (seat == seats.end() || !seat->active || binding == tick.battle_seats.end() || binding->player == 0
+        || (state && state->battle && !state->battle->resolved))
         return fail<SeatBattleView>("seat has no ready battle view");
     SeatBattleView view; view.completed_tick = tick.battle->completed_tick();
-    view.perspective = binding->player; view.commandable = view.perspective != 0;
-    if (!view.commandable) {
-        if (!state || !state->battle || seat->human_side_id != state->battle->choosing_side)
-            return fail<SeatBattleView>("observer has no setup-approved perspective");
-        view.perspective = state->battle->observer_player;
-    }
+    view.perspective = binding->player; view.commandable = true;
     const auto players = tick.battle->players();
     const auto perspective = std::find_if(players.begin(), players.end(), [&](const auto& player) { return player.player_id == view.perspective; });
     if (perspective == players.end()) return fail<SeatBattleView>("battle perspective is absent");

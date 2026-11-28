@@ -227,6 +227,16 @@ struct MegaTextureAtlas final {
     Texture page;
 };
 
+// A parsed MTD directory and the stored bytes of its backing page file, read but not decoded (#8579): a caller that
+// already holds the decoded page for this file (same source, layer and bytes) skips the decode, which for a 128 MiB page
+// is a transient spike and tens of milliseconds. decode_page() + bind_mega_texture() give the same MegaTextureAtlas
+// load_mega_texture_atlas() returns.
+struct EncodedMegaTextureAtlas final {
+    MegaTexture directory;
+    Source page_source;
+    std::vector<std::byte> page_bytes;
+};
+
 namespace diagnostic_codes {
 inline constexpr std::string_view truncated = "EAWR-ASSET-0001";
 inline constexpr std::string_view bounds = "EAWR-ASSET-0002";
@@ -264,6 +274,11 @@ inline constexpr std::string_view mega_texture_rectangle = "EAWR-ASSET-0014";
     const vfs::Vfs& filesystem, std::string_view mtd_path, std::string_view entry);
 [[nodiscard]] core::Result<MegaTextureAtlas> load_mega_texture_atlas(
     const vfs::Vfs& filesystem, std::string_view mtd_path);
+// The same MTD and sibling-page selection as load_mega_texture_atlas(filesystem, mtd_path), stopping before the decode.
+[[nodiscard]] core::Result<EncodedMegaTextureAtlas> read_mega_texture_atlas(
+    const vfs::Vfs& filesystem, std::string_view mtd_path);
+// Decodes the page file of read_mega_texture_atlas(); the bytes are not modified.
+[[nodiscard]] core::Result<Texture> decode_page(const EncodedMegaTextureAtlas& atlas);
 [[nodiscard]] core::Result<MegaTextureAtlas> load_mega_texture_atlas(
     const vfs::Vfs& filesystem, std::string_view mtd_path,
     std::string_view page_path);

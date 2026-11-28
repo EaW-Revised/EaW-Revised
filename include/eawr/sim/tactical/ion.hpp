@@ -18,6 +18,7 @@ struct IonStunShot {
     math::Fixed speed_reduction{}; // Projectile_Ion_Stun_Speed_Reduction_Percent, as authored
     math::Fixed rate_reduction{};  // Projectile_Ion_Stun_Shot_Rate_Reduction_Percent, as authored (IS-10)
     bool stack{};                  // Projectile_Ion_Stun_Stack_Duration
+    math::Fixed radius{};          // Projectile_Ion_Stun_Radius: above zero, every enemy within it is stunned instead of the unit hit (IS-08)
     friend constexpr bool operator==(const IonStunShot&, const IonStunShot&) noexcept = default;
 };
 

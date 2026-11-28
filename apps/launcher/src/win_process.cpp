@@ -32,6 +32,17 @@ std::vector<std::wstring> current_environment() {
 
 class WindowsProcessRunner final : public ProcessRunner {
 public:
+    WindowsProcessRunner() = default;
+    WindowsProcessRunner(const WindowsProcessRunner&) = delete;
+    WindowsProcessRunner& operator=(const WindowsProcessRunner&) = delete;
+    ~WindowsProcessRunner() override {
+        if (request_watch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(request_watch_);
+    }
+    void watch_requests(const fs::path& directory) override {
+        if (request_watch_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(request_watch_);
+        request_watch_ = FindFirstChangeNotificationW(directory.c_str(), FALSE,
+                                                      FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    }
     void set_appdata(const std::optional<fs::path>& folder) override { appdata_ = folder; }
     void configure_watchdog(const fs::path& directory, bool show_window) override { watchdog_.configure(directory, show_window); }
     std::string watchdog_token() const override { return watchdog_.token(); }
@@ -127,7 +138,29 @@ public:
         active_.push_back({process.hProcess, job.handle, process.dwProcessId, static_cast<bool>(poll)});
         if (poll) watchdog_.watch_launcher(process.dwProcessId, job.handle);
         else watchdog_.set_game_running(true);
-        while (WaitForSingleObject(process.hProcess, 100) == WAIT_TIMEOUT) {
+        // Sleep on handles, never on a short timer (#8659): the child, the session-close event, and (for the manager,
+        // which has a poll) a change notification on the request folder. A launch request or a session close wakes
+        // it at once; the timeout is only a safety net.
+        for (;;) {
+            HANDLE handles[3];
+            DWORD count = 0;
+            handles[count++] = process.hProcess;
+            const bool watch_session = !session_closed_ && watchdog_.session_close_event() != nullptr;
+            if (watch_session) handles[count++] = watchdog_.session_close_event();
+            const bool watch_requests_here = static_cast<bool>(poll) && request_watch_ != INVALID_HANDLE_VALUE;
+            const DWORD request_slot = watch_requests_here ? count : static_cast<DWORD>(-1);
+            if (watch_requests_here) handles[count++] = request_watch_;
+            const DWORD woke = WaitForMultipleObjects(count, handles, FALSE,
+                                                      static_cast<DWORD>(child_wait_ms(static_cast<bool>(poll), watch_requests_here)));
+            if (woke == WAIT_OBJECT_0) break; // The child ended.
+            if (woke == WAIT_FAILED) Sleep(100); // Never spin; the checks below still run on the old cadence.
+            // Re-arm before the poll reads the folder: a request written meanwhile signals again.
+            if (watch_requests_here && woke == WAIT_OBJECT_0 + request_slot
+                && watch_after_rearm(FindNextChangeNotification(request_watch_) != FALSE) == WatchOutcome::fall_back_to_poll) {
+                // The folder went away or the handle is bad: it would stay signalled and spin. Poll on the timer instead.
+                FindCloseChangeNotification(request_watch_);
+                request_watch_ = INVALID_HANDLE_VALUE;
+            }
             // Closing the manager window leaves a running game alone; its trees end when the game does, when
             // EAWR itself dies (kill-on-close) or when the session owner asks for the whole session to end.
             if (watchdog_.session_close_requested()) {
@@ -153,6 +186,7 @@ private:
     std::vector<Active> active_;
     WindowsWatchdog watchdog_;
     bool session_closed_ = false;
+    HANDLE request_watch_ = INVALID_HANDLE_VALUE; // Change notification on the manager's request folder.
     std::optional<fs::path> appdata_;
 };
 

@@ -43,6 +43,13 @@
       "title": "Remake 5.0"
     },
     {
+      "id": "hr",
+      "title": "Halo: Humanity's Retaliation",
+      "layers_leaf_first": [
+        "3460641869"
+      ]
+    },
+    {
       "id": "stock",
       "title": "Stock FoC/EaW scripts"
     }
@@ -324,6 +331,25 @@
       "note": "Union of the plan-definition loader and the AI runtime scheduler: both run the same plan and freestore modules.",
       "bindings": [
         {
+          "file": "src/script/foc/discrete_distribution.hpp",
+          "registrars": {
+            "register_binding": "global"
+          },
+          "name_lists": [
+            {
+              "variable": "lua_defined_globals",
+              "kind": "global"
+            }
+          ]
+        },
+        {
+          "file": "src/script/foc/story_plot_bindings.cpp",
+          "registrars": {
+            "register_binding": "global",
+            "register_method": "member"
+          }
+        },
+        {
           "file": "src/script/foc/galactic_ai_plans.cpp",
           "registrars": {
             "register_binding": "global",
@@ -474,6 +500,25 @@
       "title": "Galactic AI evaluator host",
       "bindings": [
         {
+          "file": "src/script/foc/discrete_distribution.hpp",
+          "registrars": {
+            "register_binding": "global"
+          },
+          "name_lists": [
+            {
+              "variable": "lua_defined_globals",
+              "kind": "global"
+            }
+          ]
+        },
+        {
+          "file": "src/script/foc/story_plot_bindings.cpp",
+          "registrars": {
+            "register_binding": "global",
+            "register_method": "member"
+          }
+        },
+        {
           "file": "src/script/foc/tactical_ai_bindings.cpp",
           "registrars": {
             "add": "global",
@@ -504,6 +549,13 @@
             "register_binding": "global",
             "method": "member@2",
             "register_method": "member"
+          }
+        },
+        {
+          "file": "src/platform/scoring_environment.cpp",
+          "registrars": {
+            "bind_one": "global",
+            "register_binding": "global"
           }
         }
       ],
@@ -839,6 +891,13 @@
     ]
   },
   "follow": [
+    {
+      "function": "register_string_compare",
+      "file": "src/script/authoritative/bindings.cpp",
+      "registrars": {
+        "register_binding": "global"
+      }
+    },
     {
       "function": "register_shared_global_values",
       "file": "src/script/authoritative/bindings.cpp",

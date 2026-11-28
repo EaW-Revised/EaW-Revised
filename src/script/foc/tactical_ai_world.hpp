@@ -26,6 +26,7 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
     entry.rotation = unit.rotation;
     entry.order = unit.order.kind;
     entry.order_target = unit.order.target;
+    entry.order_issued = unit.order.issued_tick;
     if (instance != nullptr) {
         entry.team = instance->team;
         entry.visible_to = instance->visible_to;

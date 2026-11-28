@@ -106,11 +106,11 @@ void ReferencePages::service(GalacticMode::State& state) {
             : (state.profile == "foc" ? data::Profile::foc : data::Profile::eaw));
         if (!types) return;
         reference_catalog_.emplace(std::move(types).value().catalog, text_);
-        auto loaded_atlas = assets::load_mega_texture_atlas(*state.filesystem,
+        auto loaded_atlas = UiTextures::load_atlas(*state.filesystem,
             "data/art/textures/" + catalog_->skin.texture_file + ".mtd");
         if (!loaded_atlas) return;
-        auto atlas = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_atlas).value());
-        auto textures = std::make_shared<UiTextures>(*atlas, *state.filesystem);
+        auto atlas = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_atlas.value().atlas));
+        std::shared_ptr<UiTextures> textures = std::move(loaded_atlas.value().textures);
         build_ = [&state, this, atlas, textures, text](std::string_view name, Vector2 size) {
             const auto* definition = catalog_->script.find(name);
             if (!definition) return BuiltDialog{};

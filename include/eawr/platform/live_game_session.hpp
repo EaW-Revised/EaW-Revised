@@ -9,6 +9,7 @@
 #include "eawr/sim/galactic/snapshot.hpp"
 #include "eawr/sim/galactic/hero_return.hpp"
 #include "eawr/sim/galactic/story_goals.hpp"
+#include "eawr/sim/state_hash.hpp"
 #include "eawr/campaign/campaign_switch.hpp"
 #include "eawr/campaign/conflict.hpp"
 #include "eawr/campaign/invasion_offer.hpp"
@@ -41,6 +42,8 @@ namespace eawr::vfs { class Vfs; }
 namespace eawr::checkpoint { struct RecoveredCheckpoint; }
 
 namespace eawr::platform {
+// Register the production AI-lane executor policy for live sessions.
+void configure_galactic_ai_lane_executor();
 
 struct CampaignServiceConfiguration;
 struct PreparedCampaignBattle;
@@ -242,12 +245,16 @@ struct LiveBattleChoiceResponse {
     std::string refusal;
 };
 
-// A seat that watches the active battle read-only: its whole side took the spectate role, so it has no battle player of its
-// own and sees the battle through `observer`, the agreed filtered perspective. Presentation data only: the battle's seat
-// bindings, controllers and hashes are unchanged.
-struct LiveBattleSpectator {
-    sim::galactic::SeatId seat{};
-    sim::tactical::PlayerId observer{};
+// D11-D13 (owner 11-23, legacy #8082): the open join choice of the active battle. Every human seat whose faction is not in
+// the battle chooses a side before it starts; `pending` lists the seats that have not chosen (empty once everything is
+// decided). The deadline is the agreed session tick at which they all join `first_player`, the player team. Presentation
+// data only: the dialog and its countdown read it, the choice goes out as a session command.
+struct LiveBattleJoin {
+    sim::EntityId conflict{};
+    sim::tactical::PlayerId first_player{}, second_player{};
+    std::uint64_t started_tick{}, deadline_tick{};
+    bool resolved{};
+    std::vector<sim::galactic::SeatId> pending{};
 };
 
 struct LiveGameFrame {
@@ -281,8 +288,8 @@ struct LiveGameFrame {
     // LOAD_CAMPAIGN (WST-95): the switch a plot asked for, as authored, from the tick that recorded it until the host settles
     // it. The host resolves it and starts the named campaign, or refuses it and calls settle_campaign_switch().
     std::shared_ptr<const campaign::CampaignSwitchRequest> campaign_switch{};
-    // Last member: some publication sites build a frame by position. Seats watching `conflict` read-only.
-    std::vector<LiveBattleSpectator> battle_spectators{};
+    // Last member: some publication sites build a frame by position. The open join choice of `conflict` (D11).
+    std::shared_ptr<const LiveBattleJoin> battle_join{};
 };
 [[nodiscard]] std::optional<CampaignTacticalView> campaign_tactical_view_for_observer(
     const LiveGameFrame&, sim::galactic::SeatId);
@@ -290,6 +297,11 @@ struct LiveGameFrame {
 // The ordinary session command boundary remains the final authority.
 [[nodiscard]] std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame&,
     sim::galactic::SeatId, sim::EntityId conflict, bool tactical);
+
+// D11 (legacy #8082): the command that joins `first` (the player team) or the other side for a seat whose join is open;
+// nullopt for any other seat or once the join is decided. The session command boundary stays the final authority.
+[[nodiscard]] std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame&, sim::galactic::SeatId,
+    sim::EntityId conflict, bool first);
 
 // WGM-176: only a published owner deadline may inject the zero resolve preference.
 [[nodiscard]] std::optional<LiveGameOrder> pending_battle_timeout_order(const LiveGameFrame&,
@@ -437,6 +449,11 @@ public:
         // resume can still be agreed); Pacing::driven follows advance_to(). Not combinable with `entries`, restored
         // input or pre-stamped commands, and a child battle ends the session with an error until GCMP-05 (#4361).
         std::shared_ptr<LiveGameStepDriver> step_driver{};
+        // #8432: whether each ordinary galactic tick encodes and hashes its state (sim::StateHashPolicy). on_demand is for solo
+        // real-time play that compares no tick hash: it saves the section encode, the scripts' sync digest and the frame-end
+        // composition on every tick. A step_driver (lockstep, co-op) overrides it to always, as do battle ticks inside the
+        // session. tick_hashes() then holds an empty entry per skipped tick and the last one filled from the final state.
+        sim::StateHashPolicy state_hash_policy{sim::StateHashPolicy::always};
     };
     // The newest tick_cost_history parent steps are kept for the performance overlay.
     static constexpr std::size_t tick_cost_history = 4096;
@@ -529,7 +546,9 @@ public:
     // publishing. Ordinary multiplayer only retains this local quit intent.
     [[nodiscard]] core::Result<std::shared_ptr<const CampaignEndView>> consume_campaign_result(
         sim::galactic::SeatId observer, bool dialog_active, bool movie_playing);
-    // After stop(): every completed tick's hash and the executed command stream.
+    // After stop(): every completed tick's hash (empty for a tick that skipped it, state_hash_policy on_demand) and the executed
+    // command stream. The last entry, when empty, is filled from the CURRENT state: that is the last tick's hash only once the
+    // session is stopped; read while it still runs, it is the hash of the state at the time of the call, not of that entry's tick.
     [[nodiscard]] std::vector<std::string> tick_hashes() const;
     [[nodiscard]] sim::galactic::GalacticReplay record() const;
 

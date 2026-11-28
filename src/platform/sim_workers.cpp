@@ -1,5 +1,6 @@
 #include "eawr/platform/sim_workers.hpp"
 
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/core/perf_diag/thread_cpu.hpp"
 #include "eawr/sim/replay.hpp"
 
@@ -242,6 +243,7 @@ private:
     void work(const std::size_t worker) {
         const core::perf_diag::ThreadLabel thread_label(label_, worker); // a no-op without a telemetry feed
         running_pool = this;
+        gc_profile::on_pool_worker = true; // a thread role label for the GC profile scopes (diagnostic only)
         std::uint32_t seen = 0; // generation_ starts at 0 and only dispatch() or stop() advance it
         for (;;) {
             seen = await_change(generation_, seen);

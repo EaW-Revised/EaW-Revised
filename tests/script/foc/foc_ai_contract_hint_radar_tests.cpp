@@ -214,20 +214,30 @@ void find_all_cases() {
 void radar_blip_cases() {
     HintWorld fixture;
     if (!fixture.start()) return;
-    const auto noted = [](const std::optional<auth::ServiceReport>& report) {
-        return report && report->diagnostics.size() == 1
-            && report->diagnostics.front().code == auth::codes::unsupported_api;
+    // OPC-11: the accepted forms stage one presentation request (the call name, the blip name, the position as raw fixed-point integers,
+    // the object ID or "-") and the script goes on; nothing reaches the world.
+    const auto staged = [](const std::optional<auth::ServiceReport>& report, const std::vector<std::string>& words) {
+        if (!report || !report->diagnostics.empty() || report->commands.size() != 1) return false;
+        const auto& command = report->commands.front();
+        if (command.verb != foc::verb_presentation_call || command.arguments.size() != words.size()) return false;
+        for (std::size_t at = 0; at < words.size(); ++at) {
+            const auto* word = std::get_if<std::string>(&command.arguments[at].data);
+            if (word == nullptr || *word != words[at]) return false;
+        }
+        return true;
     };
-    // The accepted forms note that no blip is drawn and the script goes on.
+    const auto raw = [](const int whole) { return std::to_string(std::int64_t{whole} * (std::int64_t{1} << eawr::sim::math::Fixed::fractional_bits)); };
     auto report = fixture.call("Blip", {object_handle(marker_b), text("beacon")});
-    expect(noted(report) && report->commands.empty(), "BHR-04/05: Add_Radar_Blip on an object is noted and stages nothing");
+    expect(report && report->commands.size() == 1 && report->commands.front().verb == foc::verb_presentation_call
+            && report->diagnostics.empty(), "BHR-04/05: Add_Radar_Blip on an object stages one presentation request");
     expect(fixture.global("done").has_value() && !is_nil(fixture.global("done")), "BHR-04/05: the script continues after Add_Radar_Blip");
     report = fixture.call("Blip", {foc::detail::position_handle(eawr::script::numeric::LuaNumber(3), eawr::script::numeric::LuaNumber(4)), text("beacon")});
-    expect(noted(report) && report->commands.empty(), "BHR-04/05: Add_Radar_Blip on a position is noted and stages nothing");
+    expect(staged(report, {"Add_Radar_Blip", "beacon", raw(3), raw(4), raw(0), "-"}),
+        "BHR-04/05: Add_Radar_Blip on a position stages the name, the raw position and no object");
     expect(one_fault(fixture.call("Blip", {auth::Value{auth::Handle{foc::handle_type, 1}}, text("beacon")})),
         "BHR-04/05: Add_Radar_Blip with a planet-style argument (galactic form, not covered) is a script error");
     report = fixture.call("Unblip", {text("beacon")});
-    expect(noted(report) && report->commands.empty(), "BHR-04/05: Remove_Radar_Blip by name is noted and stages nothing");
+    expect(staged(report, {"Remove_Radar_Blip", "beacon"}), "BHR-04/05: Remove_Radar_Blip by name stages one presentation request");
     // Errors the original reports.
     expect(one_fault(fixture.call("BlipOne", {object_handle(marker_b)})), "BHR-04/05: Add_Radar_Blip with one argument is a script error");
     expect(one_fault(fixture.call("Blip", {text("nowhere"), text("beacon")})),

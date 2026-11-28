@@ -21,6 +21,9 @@
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "ai_campaign_gate.hpp"
+#include "galactic_ai_outbox_state.hpp"
+#include "eawr/script/foc/galactic_ai_write_probe.hpp"
+#include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "../../src/campaign/galactic_ai_usability.hpp"
 #include "eawr/campaign/live_conflict.hpp"
 #include "eawr/campaign/space_entry.hpp"
@@ -52,9 +55,15 @@ struct Result {
     std::string hash;                     // state hash at the last tick, for the 1/2/4/8 worker equality
     std::map<std::string, std::uint64_t> counters;
     std::size_t refusal_rows{};           // distinct (player, name) refusal counters the engine published
+    std::vector<std::string> tick_hashes; // the session hash after every tick (async step 3 exit: late inline equals early inline)
+    // Diagnostic for a late-inline difference: the saved native components after ticks 16 and 20 (the first window adopted), and the
+    // composed per-tick digests of the first 64 ticks.
+    std::map<std::uint64_t, std::map<std::string, std::vector<std::uint8_t>>> probe_saves;
+    std::vector<std::string> early_digests;
 };
 // `observe` turns the engine's refusal counters on (gc_profile::enabled); off, they must stay empty.
-Result run(std::uint64_t ticks, std::size_t workers, std::string_view campaign_name, bool report, bool probe = false, bool observe = true) {
+Result run(std::uint64_t ticks, std::size_t workers, std::string_view campaign_name, bool report, bool probe = false, bool observe = true,
+    std::optional<eawr::script::foc::galactic_ai::AsyncSchedule> schedule = std::nullopt) {
     eawr::gc_profile::enabled.store(observe);
     const auto root = game_root();
     const auto mod_id = eawr::testing::environment("EAWR_AI_DAY_MOD_ID");
@@ -108,7 +117,7 @@ Result run(std::uint64_t ticks, std::size_t workers, std::string_view campaign_n
     const auto setup = must(cp::prepare_stock_galactic_ai_runtime(files, loaded.catalog, data, types, plan, {},
         std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers),
         eawr::data::retail::boolean(fog->text).value(), gc::galactic_max_objects, gc::galactic_max_objects, "Normal_Default",
-        eawr::script::foc::galactic_ai::retail_service_periods, galactic_campaign_gate::test_schedule()));
+        eawr::script::foc::galactic_ai::retail_service_periods, schedule.value_or(galactic_campaign_gate::test_schedule())));
     auto observed = std::make_shared<galactic_campaign_gate::Observations>();
     for (const auto& player : setup->lifecycle.players) observed->players.emplace(player.player, galactic_campaign_gate::PlayerProgress{});
     const auto services = must(cp::prepare_live_campaign_services(files, loaded.catalog, data, types, plan, "Normal_Default"));
@@ -200,7 +209,24 @@ Result run(std::uint64_t ticks, std::size_t workers, std::string_view campaign_n
     };
     for (std::uint64_t tick = 1; tick <= ticks; ++tick) {
         const auto state = must(root_owner.game()->step(*setup->executor));
+        result.tick_hashes.push_back(state.state_hash.get());
+        if (tick <= 64) {
+            std::string line;
+            if (const auto composed = observed->runtimes.front().state.lock())
+                if (auto digests = composed->sync_digests()) for (const auto& [name, digest] : digests.value()) line += name + "=" + std::string(digest).substr(0, 12) + " ";
+            result.early_digests.push_back(line);
+        }
+        if (tick == 16 || tick == 20) {
+            const auto saved = must(root_owner.game()->save_galactic_ai());
+            if (saved.state) result.probe_saves[tick] = std::map<std::string, std::vector<std::uint8_t>>(saved.state->components.begin(), saved.state->components.end());
+        }
         const auto& view = observed->runtimes.front();
+        if (tick <= 20 && view.write_probe) {
+            // Which AI-state writes land outside a window body, per tick (the late body runs later than the cut; the two arms must agree).
+            using Writer = eawr::script::foc::GalacticAiWriteProbe::Writer;
+            std::cout << "UW_DAY writes tick=" << tick << " engine=" << view.write_probe->outside(Writer::engine)
+                << " actions=" << view.write_probe->outside(Writer::actions) << " tracked=" << view.write_probe->outside(Writer::tracked) << std::endl;
+        }
         if (const auto actions = view.actions.lock())
             for (const auto& [build, purchase] : actions->purchases()) {
                 const auto name = type_names.find(purchase.requested_type);
@@ -289,8 +315,102 @@ int main_run(int argc, char** argv) {
     const bool probe = argc > 4 && std::string_view(argv[4]) == "probe";
     const auto base = run(ticks, 4, campaign, true, probe);
     std::cout << "UW_DAY final workers=4 ticks=" << ticks << " hash=" << base.hash << std::endl;
-    // Seed 1, 4 workers, 5400 ticks. Thresholds are about half of what the fixed AI did in the observation run and far
-    // from the unfixed baseline (no structures, no starbase, credits 8000 -> 10960 by this tick).
+    // Async step 3 exit (the M2 gate) on a mod campaign: the late inline schedule against the early inline schedule (the same
+    // whole-window adoption), equal on every tick and in every counter.
+    if (const auto late = galactic_campaign_gate::test_schedule(); late.late_inline) {
+        auto early_schedule = late; early_schedule.late_inline = false;
+        const auto early = run(ticks, 4, campaign, false, false, true, early_schedule);
+        std::size_t differing{}; std::uint64_t first_difference{};
+        for (std::size_t index = 0; index < std::min(early.tick_hashes.size(), base.tick_hashes.size()); ++index)
+            if (early.tick_hashes[index] != base.tick_hashes[index] && !differing++) first_difference = index + 1;
+        std::cout << "UW_DAY late_vs_early ticks=" << base.tick_hashes.size() << " differing_ticks=" << differing
+            << " first_difference=" << first_difference << " counters_equal=" << (early.counters == base.counters) << std::endl;
+        if (differing) {
+            for (std::size_t index = 0; index < std::min<std::size_t>(64, base.early_digests.size()); ++index)
+                if (early.tick_hashes[index] != base.tick_hashes[index])
+                    std::cout << "UW_DAY late_diff tick=" << index + 1 << " early: " << early.early_digests[index] << " late: " << base.early_digests[index] << std::endl;
+            for (const auto& [tick, late_components] : base.probe_saves) {
+                const auto early_found = early.probe_saves.find(tick);
+                if (early_found == early.probe_saves.end()) continue;
+                for (const auto& [name, bytes] : late_components) {
+                    const auto other = early_found->second.find(name);
+                    if (other == early_found->second.end()) { std::cout << "UW_DAY late_diff save tick=" << tick << " component=" << name << " only in late" << std::endl; continue; }
+                    if (other->second == bytes) continue;
+                    const auto mismatch = std::mismatch(bytes.begin(), bytes.end(), other->second.begin(), other->second.end());
+                    std::cout << "UW_DAY late_diff save tick=" << tick << " component=" << name << " late_bytes=" << bytes.size() << " early_bytes=" << other->second.size()
+                        << " first_offset=" << std::distance(bytes.begin(), mismatch.first) << std::endl;
+                    if (name != "galactic-async") continue;
+                    // The outbox part of the lane block, slice by slice: which field of which intent differs.
+                    auto late_state = eawr::script::foc::galactic_ai::decode_outbox_state(bytes, true);
+                    auto early_state = eawr::script::foc::galactic_ai::decode_outbox_state(other->second, true);
+                    if (!late_state || !early_state) { std::cout << "UW_DAY late_diff outbox undecodable" << std::endl; continue; }
+                    const auto& a = early_state.value(); const auto& b = late_state.value();
+                    std::cout << "UW_DAY late_diff outbox early(frontier=" << a.frontier.id << "/" << a.frontier.invasion << " floor=" << a.floor << " slices=" << a.slices.size()
+                        << " ai_ticks=" << a.ai_ticks << " tail=" << a.tail.size() << ") late(frontier=" << b.frontier.id << "/" << b.frontier.invasion << " floor=" << b.floor
+                        << " slices=" << b.slices.size() << " ai_ticks=" << b.ai_ticks << " tail=" << b.tail.size() << ")" << std::endl;
+                    if (a.tail != b.tail) {
+                        const auto tail_mismatch = std::mismatch(b.tail.begin(), b.tail.end(), a.tail.begin(), a.tail.end());
+                        std::cout << "UW_DAY late_diff tail first_offset=" << std::distance(b.tail.begin(), tail_mismatch.first) << " of " << b.tail.size() << "/" << a.tail.size() << std::endl;
+                        // Which block of the tail (inbox, billing view, story globals, stage losses, finished window) the first difference is in.
+                        const std::span<const std::uint8_t> tail(b.tail);
+                        cp::GalacticAiLaneInbox inbox; cp::GalacticAiBillingView view; cp::GalacticStoryGlobals globals; cp::GalacticAiStageLosses losses;
+                        std::size_t at = 0;
+                        const auto step = [&](const char* name, auto& block) {
+                            const auto used = block.restore_prefix(tail.subspan(at));
+                            if (!used) { std::cout << " " << name << "=undecodable"; return false; }
+                            at += used.value(); std::cout << " " << name << "_ends=" << at; return true;
+                        };
+                        {
+                            // The bytes around the first difference, as text where printable (strings of a note or a digest show).
+                            const auto from = static_cast<std::size_t>(std::distance(b.tail.begin(), tail_mismatch.first));
+                            const auto show = [&](const char* label, const std::vector<std::uint8_t>& bytes) {
+                                std::cout << "UW_DAY late_diff bytes " << label << " [" << (from > 24 ? from - 24 : 0) << "..]: ";
+                                for (std::size_t i = from > 24 ? from - 24 : 0; i < std::min(bytes.size(), from + 120); ++i) {
+                                    const auto c = bytes[i];
+                                    if (c >= 32 && c < 127) std::cout << static_cast<char>(c); else std::cout << '.';
+                                }
+                                std::cout << std::endl;
+                            };
+                            show("early", a.tail); show("late ", b.tail);
+                        }
+                        std::cout << "UW_DAY late_diff tail blocks";
+                        if (step("inbox", inbox) && step("view", view) && step("globals", globals)) step("losses", losses);
+                        std::cout << " finished_from=" << at << std::endl;
+                    }
+                    for (std::size_t i = 0; i < std::min(a.slices.size(), b.slices.size()); ++i) {
+                        const auto& x = a.slices[i]; const auto& y = b.slices[i];
+                        if (x.snapshot_tick != y.snapshot_tick || x.virtual_tick != y.virtual_tick || x.apply_tick != y.apply_tick || x.intents.size() != y.intents.size() || x.commands.size() != y.commands.size()) {
+                            std::cout << "UW_DAY late_diff slice " << i << " header early(s=" << x.snapshot_tick << " j=" << x.virtual_tick << " apply=" << x.apply_tick << " intents=" << x.intents.size() << " commands=" << x.commands.size()
+                                << ") late(s=" << y.snapshot_tick << " j=" << y.virtual_tick << " apply=" << y.apply_tick << " intents=" << y.intents.size() << " commands=" << y.commands.size() << ")" << std::endl;
+                            break;
+                        }
+                        bool found = false;
+                        for (std::size_t k = 0; k < x.intents.size() && !found; ++k) {
+                            const auto& p = x.intents[k]; const auto& q = y.intents[k];
+                            if (p.player != q.player || p.record.first_id != q.record.first_id || p.record.next_id != q.record.next_id || p.record.first_invasion != q.record.first_invasion
+                                || p.record.next_invasion != q.record.next_invasion || p.record.request.index() != q.record.request.index()) {
+                                std::cout << "UW_DAY late_diff slice " << i << " intent " << k << " early(player=" << p.player << " kind=" << p.record.request.index() << " ids=" << p.record.first_id << ".." << p.record.next_id
+                                    << " inv=" << p.record.first_invasion << ".." << p.record.next_invasion << ") late(player=" << q.player << " kind=" << q.record.request.index() << " ids=" << q.record.first_id << ".." << q.record.next_id
+                                    << " inv=" << q.record.first_invasion << ".." << q.record.next_invasion << ")" << std::endl;
+                                found = true;
+                            }
+                        }
+                        if (found) break;
+                    }
+                }
+            }
+        }
+        galactic_campaign_gate::check(early.tick_hashes.size() == base.tick_hashes.size() && !differing && early.hash == base.hash,
+            "late inline equals early inline on every tick of the campaign");
+        galactic_campaign_gate::check(early.counters == base.counters, "late inline equals early inline in every production, move and refusal counter");
+    }
+    // Seed 1, 4 workers, 5400 ticks. Floors from the ORIGINAL game: stock Equal Footing with the Empire as the idle human seat (Underworld
+    // and Rebel AI at Medium), debug build with its AI log on, normal speed, game clock 0..180 s; two full runs on two retail hosts
+    // (gc-8549 runs C1 and C2, 2026-11-26) agree on every count, so there is no measured spread; per-run values:
+    // out/gc/ai-floors-original-1125/table.md. Original by tick 5400: Underworld starts 10 special structures, 3 hero companies and 1
+    // starbase (first at tick 2223) and no space unit (its first is at tick 8437); Rebel starts 3 starbases and 13 special structures;
+    // the Underworld issues 28 fleet move steps (one move command per adjacent step, as ours does) and holds 1929..3329 credits at 171 s.
+    // The earlier "moves >= 100" was half of one of our own builds, not the original.
     const auto count = [&](const std::string& key) { const auto found = base.counters.find(key); return found == base.counters.end() ? std::uint64_t{} : found->second; };
     if (argc > 3 && std::string_view(argv[3]) == "corruption")
         galactic_test::expect(count("Underworld.corruptions") > 0, "AI corruption plan starts corruption in the ordinary stock campaign");
@@ -299,9 +419,10 @@ int main_run(int argc, char** argv) {
         galactic_test::expect(count("Underworld.started.SpecialStructure") >= 4, "Underworld starts structures it authored");
         galactic_test::expect(count("Underworld.started.StarBase") >= 1, "Underworld starts a starbase");
         galactic_test::expect(count("Underworld.started.HeroCompany") >= 2, "Underworld buys saboteur teams for its deployment plan");
+        // Kept as a safeguard although stricter than the original, whose first Underworld space unit starts at tick 8437 (after this window).
         galactic_test::expect(count("Underworld.started.SpaceUnit") >= 1, "Underworld buys space units");
         galactic_test::expect(count("Underworld.final_credits") < 4000, "Underworld spends its credits instead of hoarding them");
-        galactic_test::expect(count("Underworld.moves") >= 100, "Underworld keeps moving fleets");
+        galactic_test::expect(count("Underworld.moves") >= 25, "Underworld keeps moving fleets (original 28 steps by tick 5400, floor 10 % below)");
         galactic_test::expect(count("Rebel.started.StarBase") >= 2 && count("Rebel.started.SpecialStructure") >= 8, "Rebel keeps building");
     }
     // "observe": deliberately nonzero so ctest prints the counters of a passing run (observation only).

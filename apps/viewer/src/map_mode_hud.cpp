@@ -240,6 +240,12 @@ std::string MapMode::State::net_perf_json() const {
 }
 
 void MapMode::State::sync_perf_overlay() {
+    // #8058 P4: the diagnostics hub runs only while the overlay is shown (or a recorded run asks for it).
+    DiagHubHost& host = DiagHubHost::instance();
+    host.request(DiagOwner::tactical, core::perf_diag::Consumer::overlay, perf != nullptr && perf->shown());
+    diag_binding.sync(live_session ? live_session->perf_feed() : nullptr, "tactical");
+    host.pump();
+    if (perf != nullptr) perf->set_diag(perf->shown() ? &host.hub().view() : nullptr);
     if (perf == nullptr || !perf->shown()) return;
     perf->set_network(net_report);
     std::vector<presentation::ui::PerfTick> ticks;

@@ -360,6 +360,108 @@ void test_timers() {
 }
 
 
+// WAB-66: the damage abilities (charged blast, shield leech, concentrate fire, weaken, full salvo) each accept a
+// factor up to the representation bound on their own, and the hit pipeline saturates every factor product at its
+// amount budget. At the limit the profile loads; one raw step beyond it is refused; above the budget the amount caps.
+void test_damage_ability_limits() {
+    const auto edge = tactical::max_damage_factor_raw;
+    expect(edge == (std::int64_t{1} << 21) * one && edge > 64 * one, "WAB-66: the damage factor limit is above the old 64");
+    // BLAST: the charged damage multiplier.
+    const auto blast = [](const Fixed multiplier) {
+        tactical::AbilityProfile ability;
+        ability.kind = tactical::AbilityKind::blast;
+        ability.gui_activated_ability_name = "charged_guns";
+        ability.recharge_frames = 2700;
+        ability.recharge_at_activation = true;
+        ability.charged_blast = tactical::ChargedBlastProfile{150, multiplier, {}, {}, {}};
+        tactical::UnitAbilityProfile profile{9, {ability}, false};
+        tactical::SpecialAbilityProfile nested;
+        nested.name = "charged_guns"; nested.kind = tactical::SpecialAbilityKind::blast;
+        nested.style = tactical::SpecialActivationStyle::user_input; nested.service_interval = 1;
+        nested.charged_blast = ability.charged_blast;
+        profile.special = {nested};
+        return profile;
+    };
+    expect(static_cast<bool>(tactical::validate_ability_profile(blast(Fixed::from_raw(edge)))), "WAB-66: a BLAST multiplier at the limit validates");
+    expect(!tactical::validate_ability_profile(blast(Fixed::from_raw(edge + 1))), "WAB-66: a BLAST multiplier one raw step above the limit is refused");
+    // Shield leech: the damage bonus the carrier adds to its own hits.
+    const auto leech = [](const Fixed bonus) {
+        tactical::AbilityProfile ability;
+        ability.kind = tactical::AbilityKind::leech_shields;
+        ability.expiration_frames = 4; ability.recharge_frames = 12; ability.recharge_at_activation = true;
+        ability.gui_activated_ability_name = "leech";
+        tactical::UnitAbilityProfile profile{9, {ability}, false};
+        tactical::SpecialAbilityProfile nested;
+        nested.kind = tactical::SpecialAbilityKind::leech_shields;
+        nested.name = "leech"; nested.style = tactical::SpecialActivationStyle::user_input;
+        nested.service_interval = 1; nested.beam_min_range = units(5); nested.beam_max_range = units(300);
+        nested.damage_per_frame = units(3); nested.leech_damage_bonus = bonus; nested.leech_duration_frames = 4;
+        nested.filter.applicable_categories = 2;
+        profile.special = {nested};
+        return profile;
+    };
+    expect(static_cast<bool>(tactical::validate_ability_profile(leech(Fixed::from_raw(edge)))), "WAB-66: a leech bonus at the limit validates");
+    expect(!tactical::validate_ability_profile(leech(Fixed::from_raw(edge + 1))), "WAB-66: a leech bonus one raw step above the limit is refused");
+    // Concentrate fire: the target contribution is capped where it is applied, so the limit is representation only.
+    const auto concentrate = [](const Fixed increase) {
+        tactical::AbilityProfile ability;
+        ability.kind = tactical::AbilityKind::concentrate_fire;
+        ability.recharge_frames = 20; ability.expiration_frames = 100;
+        ability.effective_radius = units(6000);
+        ability.gui_activated_ability_name = "focus";
+        tactical::UnitAbilityProfile profile{9, {ability}, false};
+        tactical::SpecialAbilityProfile nested;
+        nested.name = "focus"; nested.kind = tactical::SpecialAbilityKind::concentrate_fire;
+        nested.style = tactical::SpecialActivationStyle::user_input; nested.service_interval = 1;
+        nested.target_damage_increase = increase; nested.filter.applicable_categories = 2;
+        profile.special = {nested};
+        return profile;
+    };
+    expect(static_cast<bool>(tactical::validate_ability_profile(concentrate(Fixed::from_raw(edge)))), "WAB-66: a concentrate-fire increase at the limit validates");
+    expect(!tactical::validate_ability_profile(concentrate(Fixed::from_raw(edge + 1))), "WAB-66: a concentrate-fire increase one raw step above the limit is refused");
+    // Weaken: the victim's cause-damage reduction. A positive value floors at zero (representation bound); a
+    // negative one raises damage the carrier cannot see and keeps the 64 ceiling.
+    const auto weaken = [](const Fixed reduction) {
+        tactical::AbilityProfile ability;
+        ability.kind = tactical::AbilityKind::weaken_enemy;
+        ability.recharge_frames = 20;
+        ability.spawned = tactical::SpawnedAbilityProfile{};
+        auto& spawned = *ability.spawned;
+        spawned.type = 0x1122334455667788ULL; spawned.damage_type = 0; spawned.reach = units(300);
+        spawned.weaken.on_detonation = true; spawned.weaken.radius = units(120);
+        spawned.weaken.duration_frames = 3; spawned.weaken.categories = 2;
+        spawned.weaken.take_damage_increase = decimal("0.5");
+        spawned.weaken.cause_damage_reduction = reduction;
+        return tactical::UnitAbilityProfile{9, {ability}, false};
+    };
+    expect(static_cast<bool>(tactical::validate_ability_profile(weaken(Fixed::from_raw(edge)))), "WAB-66: a weaken reduction at the limit validates");
+    expect(!tactical::validate_ability_profile(weaken(Fixed::from_raw(edge + 1))), "WAB-66: a weaken reduction one raw step above the limit is refused");
+    expect(static_cast<bool>(tactical::validate_ability_profile(weaken(units(-64)))), "WAB-66: a negative weaken reduction keeps the 64 ceiling");
+    expect(!tactical::validate_ability_profile(weaken(units(-65))), "WAB-66: a negative reduction beyond 64 is refused");
+    // Full salvo: the weapon's delay factor accepts the ordinary limit; two limit-sized factors saturate the frame count.
+    expect(tactical::ability_product(Fixed::from_raw(tactical::max_ability_value_raw), Fixed::from_raw(tactical::max_ability_value_raw)).has_value(),
+        "WAB-66: two limit-sized delay factors still multiply inside int64");
+    expect(tactical::scaled_weapon_delay(360'000, Fixed::from_raw(std::int64_t{1} << 46), false) == std::numeric_limits<std::uint32_t>::max(),
+        "WAB-66: the product of the two largest delay factors saturates the pulse gap instead of wrapping");
+    // The hit amount saturates at the pipeline budget: exact below it, capped above it, never an error.
+    const auto cap = tactical::max_hit_amount_whole * one;
+    expect(tactical::scale_hit_amount(units(1000), units(5)) == units(5000), "WAB-66: below the cap the product is exact");
+    expect(tactical::scale_hit_amount(Fixed::from_raw(cap), Fixed::from_raw(one)) == Fixed::from_raw(cap), "WAB-66: an amount at the cap passes unchanged");
+    expect(tactical::scale_hit_amount(units(1'000'000), units(5)).raw() == cap, "WAB-66: a blast multiplier on a saturated projectile caps at the budget");
+    expect(tactical::scale_hit_amount(units(1'048'576), Fixed::from_raw(edge)).raw() == cap, "WAB-66: the largest hit times the largest damage factor caps, not fails");
+    expect(tactical::scale_hit_amount(units(-1'048'576), Fixed::from_raw(edge)).raw() == -cap, "WAB-66: a negative amount keeps its sign when it saturates");
+    // Values past the old 64 ceiling stay exact below the cap (the cap is just under 2^21 whole units).
+    expect(tactical::max_hit_amount_whole == (std::int64_t{1} << 21) - 1, "WAB-66: the hit cap is 2^21 - 1 whole units");
+    expect(tactical::scale_hit_amount(units(10), units(65)) == units(650), "WAB-66: a factor of 65 is exact");
+    expect(tactical::scale_hit_amount(units(10), units(1000)) == units(10'000), "WAB-66: a factor of 1000 is exact");
+    expect(tactical::scale_hit_amount(units(2000), units(1000)) == units(2'000'000), "WAB-66: a product just below the cap is exact");
+    expect(tactical::scale_hit_amount(units(2100), units(1000)).raw() == cap, "WAB-66: a product just above the cap saturates");
+    // Scripted damage at damage mode 1 keeps its full amount; only a differing mode saturates.
+    expect(tactical::scale_by_mode(units(3'000'000), units(1)) == units(3'000'000), "WAB-66: mode 1 leaves a scripted amount above the cap exact");
+    expect(tactical::scale_by_mode(units(3'000'000), units(2)).raw() == cap, "WAB-66: a mode other than 1 saturates a scripted amount");
+    expect(tactical::scale_by_mode(units(10), units(65)) == units(650), "WAB-66: a mode of 65 is exact below the cap");
+}
+
 void test_multipliers() {
     // AB-20: one active ability's multipliers; none active: 1.
     tactical::UnitAbilityProfile corvette = unit_of(7, turbo());

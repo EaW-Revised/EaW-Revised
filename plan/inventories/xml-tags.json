@@ -1074,6 +1074,210 @@
     },
     {
       "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Enabled",
+      "tag_path": "Revised_Income_Breakdown/Enabled",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Header",
+      "tag_path": "Revised_Income_Breakdown/Header",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Line",
+      "tag_path": "Revised_Income_Breakdown/Line",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "attribute",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Source",
+      "tag_path": "Revised_Income_Breakdown/Line/@Source",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Total",
+      "tag_path": "Revised_Income_Breakdown/Total",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Multiplier",
+      "tag_path": "Revised_Income_Breakdown/Multiplier",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Siphon",
+      "tag_path": "Revised_Income_Breakdown/Siphon",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Object_Label",
+      "tag_path": "Revised_Income_Breakdown/Object_Label",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "attribute",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Name",
+      "tag_path": "Revised_Income_Breakdown/Object_Label/@Name",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Hide_Zero_Rows",
+      "tag_path": "Revised_Income_Breakdown/Hide_Zero_Rows",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Merge_Same_Type",
+      "tag_path": "Revised_Income_Breakdown/Merge_Same_Type",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedincomebreakdown.xml",
+        "source_id": "synthetic:tools/revised_income_breakdown/RevisedIncomeBreakdown.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Income_Breakdown",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Decimals",
+      "tag_path": "Revised_Income_Breakdown/Decimals",
+      "usage_count": 1
+    },
+    {
+      "example": {
         "column": 2,
         "line": 28,
         "logical_path": "data/xml/ai/players/basicempirenogalacticai.xml",

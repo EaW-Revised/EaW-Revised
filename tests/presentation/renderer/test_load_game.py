@@ -307,6 +307,12 @@ class LoadGameSavedGamesGraphical(unittest.TestCase):
 
 @unittest.skipUnless(RUNTIME and GAME_ROOT, "requires GPU viewer and installed FoC")
 class FrontEndSavedGameGraphical(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The viewer runner borrowed below reads self.font_cache (fonts extracted from this host's install).
+        import test_viewer_galactic_save_runtime as gc
+        gc.GalacticSaveRuntime.setUpClass.__func__(cls)
+
     def test_front_end_restores_unicode_save_after_visible_refusal(self):
         import test_viewer_galactic_save_runtime as gc
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-menu-restore-"))
@@ -484,6 +490,17 @@ func _process(delta):
                         result.stdout.rindex("EAWR galactic mode:"))
         for name in ("refusal.png", "front-end.png"):
             self.assertTrue((directory / name).is_file())
+        # #8577: the restore shares the menu's content (one Vfs + catalogue); the paired fresh path restores the
+        # same save to the same state hash and tick.
+        self.assertIn("gc.build_view.reused_catalog", result.stdout)
+        self.assertNotIn("gc.mount.content_chain_mismatch", result.stdout)
+        fresh_result, fresh = gc.GalacticSaveRuntime.run_viewer(self, directory, frontend,
+            ["--eawr-front-end", "--eawr-audio", "off", "--eawr-gc-fresh-content"] + save_dir)
+        self.assertEqual(fresh_result.returncode, 0, fresh_result.stdout + fresh_result.stderr)
+        self.assertEqual(fresh["failure"], "")
+        self.assertNotIn("gc.build_view.reused_catalog", fresh_result.stdout)
+        self.assertEqual(fresh["save_controls"]["restored_hash"], restored["save_controls"]["restored_hash"])
+        self.assertEqual(fresh["save_controls"]["restored_tick"], restored["save_controls"]["restored_tick"])
 
 
 if __name__ == "__main__":

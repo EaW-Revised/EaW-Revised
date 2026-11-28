@@ -141,10 +141,12 @@ void GalacticFunding::refresh_phase_records() {
 }
 thread_local const GalacticFunding* GalacticFunding::frontier_owner_ = nullptr;
 thread_local GalacticFunding::BoundState* GalacticFunding::active_frontier_ = nullptr;
-GalacticFunding::BoundState& GalacticFunding::bound() noexcept {
+GalacticFunding::BoundState& GalacticFunding::bound(std::source_location where) noexcept {
+    galactic_ai_lane_trip(where);
     return frontier_owner_ == this ? *active_frontier_ : root_;
 }
-const GalacticFunding::BoundState& GalacticFunding::bound() const noexcept {
+const GalacticFunding::BoundState& GalacticFunding::bound(std::source_location where) const noexcept {
+    galactic_ai_lane_trip(where); // audit S8: reads too
     return frontier_owner_ == this ? *active_frontier_ : root_;
 }
 GalacticFunding::PlayerFrontier::PlayerFrontier(GalacticFunding& owner, sim::galactic::PlayerId player)

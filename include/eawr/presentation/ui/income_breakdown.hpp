@@ -1,0 +1,112 @@
+#pragma once
+
+#include "eawr/data/xml.hpp"
+#include "eawr/sim/galactic/snapshot.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace eawr::vfs { class Vfs; }
+
+// #6680: the planet income breakdown tooltip of the galactic command bar (docs/ui/income-breakdown.md, GIB-01..07).
+// `Data/XML/RevisedIncomeBreakdown.xml` in the Revised layer defines its rows, labels and number format; a mod
+// replaces it whole by shipping the file higher in the load order (the GBT-11 layer rule). Engine-free: parse a
+// document, pick the winning layer, and format the published rows. Nothing here reads game objects or the session.
+namespace eawr::presentation::ui::income_breakdown {
+
+inline constexpr std::string_view path = "Data/XML/RevisedIncomeBreakdown.xml";
+
+using Kind = sim::galactic::PlanetIncomeForecast::Line::Kind;
+
+// GIB-05: `Line Source="..."` names, one per published row kind.
+[[nodiscard]] std::optional<Kind> source_kind(std::string_view name) noexcept;
+[[nodiscard]] std::string_view source_name(Kind kind) noexcept;
+
+struct LineLabel final {
+    Kind kind{};
+    std::string text_key;
+    friend bool operator==(const LineLabel&, const LineLabel&) = default;
+};
+
+struct ObjectLabel final {
+    std::string type;      // object type name, case-insensitive
+    std::string text_key;
+    friend bool operator==(const ObjectLabel&, const ObjectLabel&) = default;
+};
+
+// GIB-05. An omitted element takes the built-in default named here.
+struct Definition final {
+    bool enabled{true};
+    std::string header;                  // empty: the income readout's own authored Tooltip_Text
+    std::vector<LineLabel> lines;        // document order is row order; a kind not listed is not shown (but see GIB-06)
+    std::string total{"TEXT_EAWR_INCOME_TOTAL"};
+    std::string multiplier{"TEXT_EAWR_INCOME_MULTIPLIER"};
+    std::string siphon{"TEXT_EAWR_INCOME_SIPHON"};
+    std::vector<ObjectLabel> object_labels;
+    bool hide_zero_rows{true};
+    bool merge_same_type{true};
+    std::uint32_t decimals{0};
+    friend bool operator==(const Definition&, const Definition&) = default;
+};
+
+// The shipped default rows, in order (also the rows of a file that lists no Line).
+[[nodiscard]] std::vector<LineLabel> default_lines();
+
+struct Parsed final {
+    std::optional<Definition> value;
+    std::string error;  // the first reason the document was rejected
+};
+[[nodiscard]] Parsed parse(const data::XmlDocument& document);
+
+struct Loaded final {
+    std::optional<Definition> value;
+    bool invalid{};     // some layer's file was rejected: report one diagnostic
+    std::string first_error;
+};
+// GIB-05: layers lowest first; a valid file replaces what is below it whole, an invalid one is skipped.
+[[nodiscard]] Loaded load(const vfs::Vfs& files);
+
+struct Row final {
+    std::string label;
+    std::string amount;
+    friend bool operator==(const Row&, const Row&) = default;
+};
+
+struct Tooltip final {
+    std::string header;
+    std::vector<Row> rows;     // the planet's income rows (GIB-06)
+    Row total;
+    std::vector<Row> footer;   // view-player facts outside the planet sum (GIB-07)
+    friend bool operator==(const Tooltip&, const Tooltip&) = default;
+};
+
+// The caller's text database and object names.
+class Labels {
+public:
+    virtual ~Labels() = default;
+    // The text of a text key; empty when the key is unknown.
+    [[nodiscard]] virtual std::string text(std::string_view key) const = 0;
+    // An income object's type name and display name; nullopt when the type is unknown.
+    [[nodiscard]] virtual std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type) const = 0;
+};
+
+struct Inputs final {
+    const sim::galactic::PlanetIncomeForecast* planet{};
+    std::optional<sim::math::Fixed> credit_multiplier;  // only for the view player's own planet
+    const Labels* labels{};
+    std::string fallback_header;
+};
+
+// GIB-06/07: nullopt when the definition is disabled or the planet has no published breakdown.
+[[nodiscard]] std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs& inputs);
+// The tooltip as plain multi-line text: header, one `label: amount` line per row, total, then the footer.
+[[nodiscard]] std::string tooltip_text(const Tooltip& tooltip);
+// GIB-06: a signed amount with the definition's decimals (`+12`, `-3.5`, `0`).
+[[nodiscard]] std::string format_amount(sim::math::Fixed value, std::uint32_t decimals, bool sign);
+
+} // namespace eawr::presentation::ui::income_breakdown

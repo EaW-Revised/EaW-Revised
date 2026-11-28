@@ -1,12 +1,15 @@
 #pragma once
 
 #include "eawr/core/result.hpp"
+#include "eawr/sim/math/fixed.hpp"
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/ion.hpp"
 #include "eawr/sim/tactical/types.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -21,10 +24,28 @@ namespace eawr::sim::tactical {
 inline constexpr std::size_t max_curve_points = 64;
 inline constexpr std::uint32_t max_damage_types = 1024;
 // Multipliers and curve values are bounded so every product of the pipeline stays in Q24: a
-// projectile's damage (at most max_hit_damage) times the curve value times an armor
-// multiplier is at most 2^36, below Q24's 2^39. FoC's own data stays far inside (armor
+// hit amount (at most max_hit_amount_whole) times the curve value times an armor multiplier
+// stays below a quarter of Q24's 2^39 whole units. FoC's own data stays far inside (armor
 // multipliers up to 10, curve values up to 1).
 inline constexpr std::int64_t max_damage_multiplier = 256;
+// WAB-66: the largest hit amount the pipeline carries before the curve and armor products: the Q24 budget divided by
+// the two multiplier bounds (just under 2^21 whole units, 2^21 - 1 by integer division). Every ability, mode and
+// difficulty factor applied to an amount saturates here instead of failing the step; below it the product is exact,
+// so no ordinary result moves. A hit this large already exceeds the health of every unit the remake supports in
+// practice (max_durability_health aside).
+inline constexpr std::int64_t max_hit_amount_whole =
+    (std::numeric_limits<std::int64_t>::max() / math::Fixed::scale / 4) / (max_damage_multiplier * max_damage_multiplier);
+[[nodiscard]] inline math::Fixed scale_hit_amount(const math::Fixed amount, const math::Fixed factor) noexcept {
+    const auto cap = max_hit_amount_whole * math::Fixed::scale;
+    const auto product = math::multiply(amount, factor);
+    if (!product) return math::Fixed::from_raw((amount.raw() < 0) != (factor.raw() < 0) ? -cap : cap);
+    return math::Fixed::from_raw(std::clamp<std::int64_t>(product.value().raw(), -cap, cap));
+}
+// A damage mode of exactly one leaves the amount untouched (as apply_hit does), so scripted damage keeps its full
+// amount at mode 1 and only a differing mode saturates.
+[[nodiscard]] inline math::Fixed scale_by_mode(const math::Fixed amount, const math::Fixed mode) noexcept {
+    return mode.raw() == math::Fixed::scale ? amount : scale_hit_amount(amount, mode);
+}
 
 // Fails with EAWR-SIM-0305 unless the recharge interval is at least one frame, the depleted
 // values are >= 0 and bounded, the curve has at most max_curve_points points with strictly

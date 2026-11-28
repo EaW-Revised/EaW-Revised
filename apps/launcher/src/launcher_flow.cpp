@@ -524,6 +524,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     fs::create_directories(watchdog_dir, error);
     if (error) return context.fail("EAWR cannot create its process watchdog channel: " + error.message());
     runner.configure_watchdog(watchdog_dir, !options.no_dialogs);
+    runner.watch_requests(state_dir);
     const auto select_profile_id = [&](const std::string* id) -> bool {
         if (!id || !portable_profile_id(*id)) return false;
         const fs::path profile = options.user_data / "mods" / "profiles" / path_from_utf8(*id + ".json");

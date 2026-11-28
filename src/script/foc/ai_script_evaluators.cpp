@@ -1,6 +1,7 @@
 // Generic Script_* perception evaluators (#1702, see ai_script_evaluators.hpp).
 
 #include "ai_script_evaluators.hpp"
+#include "discrete_distribution.hpp"
 
 #include "ai_engine.hpp"
 #include "ai_mode.hpp"
@@ -196,6 +197,12 @@ core::Result<std::shared_ptr<ScriptEvaluators>> ScriptEvaluators::create(
         if (auto added = manifest.add(module.adapter, text); !added) return Result::failure(added.error());
     }
     if (impl->catalogue.empty()) return Result::success(std::shared_ptr<ScriptEvaluators>(new ScriptEvaluators(std::move(impl))));
+    const bool galactic_host = host->ai_world && host->ai_world->goal_mode() == "GALACTIC";
+    // DiscreteDistribution in the galactic evaluators (a battle's evaluators do not host it).
+    if (galactic_host) {
+        if (auto added = manifest.add(distribution::distribution_module, std::string(distribution::distribution_source)); !added)
+            return Result::failure(added.error());
+    }
     authoritative::SessionConfig config;
     config.seed = host->setup.seed;
     const bool galactic = host->ai_world && host->ai_world->goal_mode() == "GALACTIC";
@@ -210,6 +217,9 @@ core::Result<std::shared_ptr<ScriptEvaluators>> ScriptEvaluators::create(
     std::vector<core::Diagnostic> errors;
     register_globals(scheduler.value(), host, errors, true, !galactic);
     register_methods(scheduler.value(), host, errors);
+    if (galactic_host) {
+        if (auto added = distribution::register_discrete_distribution(scheduler.value()); !added) errors.push_back(added.error());
+    }
     register_battle_object_bindings(scheduler.value(), host, errors);
     register_tactical_presentation(scheduler.value(), host, errors);
     if (!errors.empty()) return Result::failure(errors.front());

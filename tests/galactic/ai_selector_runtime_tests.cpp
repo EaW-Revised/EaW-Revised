@@ -1106,6 +1106,39 @@ int main() {
                 if (two_teams) expect(std::set(selected_base.team_of_unit.begin(), selected_base.team_of_unit.end()).size() == 2,
                     "WGA-481 proposal dedup preserves both authored team bindings for colliding aliases");
             }
+            for (const bool carried : {false, true}) {
+                // WGA-510: a type that only a carrier of the authored type can supply is selected through the carrier, bound to the
+                // team of the type that pulled it in; without the carrier list nothing in the plan can be built.
+                auto session = must(gc::GalacticSession::create(setup())); Owner carrier(session, executor);
+                ai::EngineContractAccess::carrier_fixture(*carrier.engine);
+                carrier.facts->types.emplace(102, carrier.facts->types.at(100));
+                auto producer = carrier.facts->producers.front(); producer.type = 102;
+                carrier.facts->producers = {producer};
+                if (carried) carrier.facts->proposal_carriers = {{100, {102}}};
+                must(carrier.engine->allocate_galactic_goal(1, 0, carrier.engine->target_of_object(10)->id));
+                const auto reserved = ai::EngineContractAccess::selected_reservation(*carrier.engine);
+                expect(static_cast<bool>(reserved) == carried, "WGA-510 a carrier of an authored type is proposed only when the carrier list names it");
+                if (carried) {
+                    const auto& selected = *ai::EngineContractAccess::player(*carrier.engine).proposed.front().potential;
+                    expect(selected.units == std::vector<gc::TypeId>{102} && selected.team_of_unit == std::vector<std::size_t>{0},
+                        "WGA-510 the carrier joins the team of the authored type that pulled it in");
+                }
+            }
+            {
+                // WGA-510: the highest non-empty tech level at or below the player's answers alone; bases, structures and
+                // cinematic-only types never carry.
+                foc::ai::GalacticSelectionContent content;
+                for (const gc::TypeId id : {1, 2, 3, 4, 5, 6}) content.types.emplace(id, foc::ai::GalacticSelectionContentType{});
+                content.types.at(4).value.structure = true; content.types.at(5).cinematic_only = true; content.types.at(6).starbase = true;
+                content.carriers[7][0] = {1, 2};
+                content.carriers[7][3] = {3, 4, 5, 6};
+                const auto ids = [&](std::uint32_t tech) { return foc::ai::galactic_carrier_types(content, 7, tech); };
+                expect(ids(0) == std::vector<gc::TypeId>{1, 2} && ids(2) == std::vector<gc::TypeId>{1, 2},
+                    "WGA-510 below the first populated level the lower list answers");
+                expect(ids(3) == std::vector<gc::TypeId>{3} && ids(5) == std::vector<gc::TypeId>{3} && ids(99) == std::vector<gc::TypeId>{3},
+                    "WGA-510 the highest non-empty level at or below min(tech, 5) answers alone, without bases or cinematic types");
+                expect(foc::ai::galactic_carrier_types(content, 8, 5).empty(), "WGA-510 a type no list names has no carrier");
+            }
             for (const auto cost : {75, 125}) {
                 auto session = must(gc::GalacticSession::create(setup())); Owner budget(session, executor);
                 budget.facts->types.at(100).cost = ai::real(cost); budget.facts->producers.front().cost = f(cost);
@@ -1609,6 +1642,26 @@ int main() {
                 expect(ai::EngineContractAccess::selected_reservation(*contrast.engine), "qualified garrison preference and chosen deficit reduction satisfy contrast");
                 const auto& selected = *ai::EngineContractAccess::player(*contrast.engine).proposed.front().potential;
                 expect(selected.current_contrast[0].force == ai::Real{} && selected.current_contrast[1].force == ai::Real{}, "garrison decreases best category and same-domain total exactly once");
+            }
+            {
+                auto total_session = must(gc::GalacticSession::create(setup())); Owner total(total_session, executor);
+                ai::EngineContractAccess::total_force_fixture(*total.engine, true);
+                total.facts->types.at(100).terrain_effectiveness = ai::real(1);
+                total.facts->contrast = {{gc::ProductionDomain::ground, 0, ai::real(100), false},
+                    {gc::ProductionDomain::ground, 1, ai::Real{}, false}};
+                must(total.engine->allocate_galactic_goal(1, 0, total.engine->target_of_object(10)->id));
+                expect(!ai::EngineContractAccess::selected_reservation(*total.engine),
+                    "attempted total deficit refuses a plan even when classified force is met");
+            }
+            {
+                auto untouched_session = must(gc::GalacticSession::create(setup())); Owner untouched(untouched_session, executor);
+                ai::EngineContractAccess::total_force_fixture(*untouched.engine, false);
+                untouched.facts->types.at(100).terrain_effectiveness = ai::real(1);
+                untouched.facts->contrast = {{gc::ProductionDomain::ground, 0, ai::real(100), false},
+                    {gc::ProductionDomain::ground, 1, ai::Real{}, false}};
+                must(untouched.engine->allocate_galactic_goal(1, 0, untouched.engine->target_of_object(10)->id));
+                expect(ai::EngineContractAccess::selected_reservation(*untouched.engine),
+                    "an unattempted domain's total deficit does not refuse the plan");
             }
             {
                 auto qualified_session = must(gc::GalacticSession::create(setup())); Owner qualified(qualified_session, executor);

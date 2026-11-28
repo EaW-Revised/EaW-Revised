@@ -476,7 +476,7 @@ core::Result<void> QualifiedFreestore::PhaseSavepoint::rollback() {
         for (auto at = saved_->undo.rbegin(); at != saved_->undo.rend(); ++at) (*at)(owner);
         // Derived rebuild and whole-store cache invalidation occur only on fault.
         owner.records_dirty_ = true; owner.published_.reset();
-        for (auto& [player, store] : owner.stores_) { static_cast<void>(store); owner.write_store(player).published.reset(); }
+        for (auto& [player, store] : owner.stores_) { static_cast<void>(store); owner.write_store(player).published.store(nullptr); }
         if (owner.changed_) owner.changed_();
         saved_->settled = true; saved_->undo.clear();
         return core::Result<void>::success();
@@ -662,6 +662,14 @@ core::Result<void> QualifiedFreestore::update_impl(FreestoreFacts row) {
     const auto old = facts_.find(row.object.id);
     if (old != facts_.end() && old->second.object.owner != row.object.owner)
         return unavailable_store<void>("freestore ownership must use the owner-change operation");
+    if (old == facts_.end() && lost_.contains(row.object.id)) {
+        // #8760: the world kept an actor whose loss was refused, so it is admitted again. A lost identity is a removed
+        // one: it must leave lost_, or the state holds one id as both live and lost and its own restore refuses it.
+        const auto id = row.object.id;
+        if (auto* delta = replacement_write()) delta->lost.insert(id);
+        if (phase_) phase_->undo.emplace_back([id](auto& owner) { owner.lost_.insert(id); });
+        lost_.erase(id); records_.erase(0, 3, id);
+    }
     if (old == facts_.end() || old->second != row) { retain_fact(row.object.id); facts_[row.object.id] = row; update_fact_record(row.object.id); changed(row.object.owner); }
     return core::Result<void>::success();
 }
@@ -877,7 +885,7 @@ core::Result<std::shared_ptr<const FreestorePool>> QualifiedFreestore::publish(g
     using Result = core::Result<std::shared_ptr<const FreestorePool>>;
     const auto found = stores_.find(player);
     if (found == stores_.end()) return unavailable_store<std::shared_ptr<const FreestorePool>>("freestore publication requires an initialized player");
-    if (found->second->published) return Result::success(found->second->published);
+    if (auto cached = found->second->published.load()) return Result::success(std::move(cached));
     auto pool = std::make_shared<FreestorePool>(); pool->qualified = true; pool->qualified_players.insert(player);
     std::vector<const FreestoreFacts*> rows;
     for (const auto id : found->second->members) {
@@ -897,7 +905,7 @@ core::Result<std::shared_ptr<const FreestorePool>> QualifiedFreestore::publish(g
         }
     });
     if (!stage) return Result::failure(stage.error());
-    pool->work.objects = rows.size(); found->second->published = pool; return Result::success(std::move(pool));
+    pool->work.objects = rows.size(); found->second->published.store(pool); return Result::success(std::move(pool));
 }
 core::Result<std::shared_ptr<const FreestorePool>> QualifiedFreestore::publish(const sim::PartitionExecutor& executor) const {
     gc_profile::Scope profile_scope(gc_profile::Phase::freestore_publish);
@@ -1064,7 +1072,8 @@ core::Result<void> QualifiedFreestore::restore(std::span<const std::uint8_t> byt
     for (std::uint64_t i = 0; i < lost; ++i) {
         const auto id = read();
         if (!valid || id <= last || id >= next_id || staged.facts_.contains(id)) return unavailable_store<void>("freestore lost identity is invalid");
-        staged.lost_.insert(id); last = id;
+        staged.lost_.insert(id);
+        last = id;
     }
     if (!valid || at != bytes.size()) return unavailable_store<void>("freestore state has trailing or truncated bytes");
     facts_ = std::move(staged.facts_); stores_ = std::move(staged.stores_); lost_ = std::move(staged.lost_);

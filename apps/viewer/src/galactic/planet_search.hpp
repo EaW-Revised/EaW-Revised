@@ -16,6 +16,8 @@ struct PlanetSearchEntry {
     std::uint64_t id{};
     std::string name, folded;
     bool discovered{};
+    // PS-10: the observer's own planet (known ownership). Never derived from hidden state.
+    bool owned{};
     friend bool operator==(const PlanetSearchEntry&, const PlanetSearchEntry&) = default;
 };
 // Hidden HUD facts intentionally omit the caption. The finder exposes only the
@@ -39,9 +41,14 @@ public:
         std::stable_sort(sorted_.begin(), sorted_.end(), [&](const auto& a, const auto& b) { return less(a.name, b.name); });
         return true;
     }
-    [[nodiscard]] std::vector<std::uint64_t> filter(std::string_view folded) const {
+    // The one list rule (text match, plus "owned" when the toggle is on); filter() and the drawn rows both use it.
+    [[nodiscard]] static bool accepts(const PlanetSearchEntry& row, std::string_view folded, const bool owned_only) {
+        return (!owned_only || row.owned) && row.folded.find(folded) != std::string::npos;
+    }
+    [[nodiscard]] std::vector<std::uint64_t> filter(std::string_view folded, const bool owned_only = false) const {
         std::vector<std::uint64_t> result;
-        for (const auto& row : sorted_) if (row.folded.find(folded) != std::string::npos) result.push_back(row.id);
+        for (const auto& row : sorted_)
+            if (accepts(row, folded, owned_only)) result.push_back(row.id);
         return result;
     }
     [[nodiscard]] const std::vector<PlanetSearchEntry>& entries() const { return sorted_; }

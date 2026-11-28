@@ -27,6 +27,8 @@ void put_digest(std::vector<std::uint8_t>& bytes, const std::string& digest);
 core::Result<std::string> conflict_hash(const ConflictRecord& record);
 std::string combined_hash(const std::string& galaxy, const std::string& world,
     const std::string& scripts, const std::string& context);
+// #8432: EAWR_GALACTIC_NATIVE_ORACLE names a trace file; a run with it hashes every tick whatever the hash policy.
+bool native_oracle_requested();
 } // namespace game_session_detail
 using game_session_detail::put;
 using game_session_detail::overwrite;
@@ -176,6 +178,7 @@ public:
     std::optional<tactical::TacticalReplay> last_battle;
     std::set<sim::EntityId> ended;
     std::shared_ptr<sim::StateHasher> hasher;
+    sim::StateHashPolicy hash_policy{sim::StateHashPolicy::always}; // #8432
     HeroDefeatResolver hero_resolver;
     galactic::HeroPlacement hero_placement;
     galactic::HeroStructureResolver hero_structures;
@@ -225,6 +228,8 @@ public:
     tactical::CampaignReserveAdmission reserve_admission(const tactical::PlayerId owner) const;
     core::Result<void> refresh_battle_seats(bool initial_policy = true);
     bool role_pending() const;
+    // D11: the length of the join countdown in session ticks: the room's battle vote timeout, else a default of 30 seconds.
+    std::uint64_t join_timeout_ticks() const;
     std::string queued_context(std::string digest) const;
     std::string child_context_hash() const;
     core::Result<std::string> base_hash(bool final_barrier = false);

@@ -52,14 +52,19 @@ std::string number_text(LuaNumber value) {
     return std::string(negative ? "-" : "") + std::to_string(std::abs(whole)) + (digits.empty() ? "" : "." + digits);
 }
 
-// A parameter value: a string as written or a number (WST-56).
-const char* token_of(const Value& value, std::string& out) {
+// A parameter value: a string as written, a number, or (WST-56, stock interventions and story scripts hand these over) an
+// object type or a planet, which reads as its name.
+const char* token_of(const Value& value, std::string& out, const StoryTokenNames& names) {
     if (const auto* text = as_text(value)) { out = *text; return nullptr; }
     if (const auto* number = std::get_if<LuaNumber>(&value.data)) {
         if (!fits_int32(*number)) return "expects a finite number within the 32-bit range";
         out = number_text(*number); return nullptr;
     }
-    return "expects a string or a number";
+    if (names)
+        if (const auto* handle = std::get_if<authoritative::Handle>(&value.data))
+            if (handle->kind == handle_type || handle->kind == handle_game_object)
+                if (auto name = names(*handle)) { out = std::move(*name); return nullptr; }
+    return names ? "expects a string, a number, an object type or a planet" : "expects a string or a number";
 }
 
 // Dialog arguments keep their kind for the presentation that resolves them (WST-56: object, type, text id, integer).
@@ -93,7 +98,7 @@ void register_story_plot_bindings(ScriptScheduler& scripts, const std::shared_pt
     register_story_plot_bindings(scripts, StoryPlotAccess([host] { return host->story_plots.get(); }), errors);
 }
 
-void register_story_plot_bindings(ScriptScheduler& scripts, StoryPlotAccess host, std::vector<core::Diagnostic>& errors) {
+void register_story_plot_bindings(ScriptScheduler& scripts, StoryPlotAccess host, std::vector<core::Diagnostic>& errors, StoryTokenNames names) {
     const auto add = [&](auto registration) { if (!registration) errors.push_back(registration.error()); };
     add(scripts.register_binding("Get_Story_Plot", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 1 || !as_text(arguments[0])) return fail("Get_Story_Plot expects the sub-plot file name");
@@ -143,7 +148,7 @@ void register_story_plot_bindings(ScriptScheduler& scripts, StoryPlotAccess host
         return one(boolean(event_of(arguments, plot, event)));
     }));
     const auto indexed = [&](std::string_view name, Op op, std::size_t slots) {
-        add(scripts.register_method(handle_story_event, name, [event_of, op, slots, label = std::string(name)](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        add(scripts.register_method(handle_story_event, name, [event_of, op, slots, names, label = std::string(name)](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
             const StoryPlotLink::Plot* plot{}; std::string event;
             if (!event_of(arguments, plot, event)) return fail(label + " requires a valid event");
             const auto* position = arguments.size() > 1 ? std::get_if<LuaNumber>(&arguments[1].data) : nullptr;
@@ -158,7 +163,7 @@ void register_story_plot_bindings(ScriptScheduler& scripts, StoryPlotAccess host
             std::vector<std::string> tokens;
             for (std::size_t at = 2; at < arguments.size(); ++at) {
                 std::string token;
-                if (const auto* problem = token_of(arguments[at], token)) return fail(label + " " + problem);
+                if (const auto* problem = token_of(arguments[at], token, names)) return fail(label + " " + problem);
                 tokens.push_back(std::move(token));
             }
             stage_plot(context, op, plot->name, event, static_cast<std::uint32_t>(rounded), std::move(tokens));

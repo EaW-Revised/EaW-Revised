@@ -330,6 +330,30 @@ void test_recharge_limits() {
         "WAB-65: an energy refresh at the health bound at the factor limit fills the pool from 17 without failing");
 }
 
+// WAB-66: a hit at the pipeline's largest amount times the largest damage-mode factors does not fail the step; it
+// saturates and still destroys the unit, and a hit below the cap stays exact.
+void test_hit_saturation() {
+    const auto profile = frigate();
+    const auto value = rules();
+    const auto factor = Fixed::from_raw(tactical::max_damage_factor_raw);
+    auto state = tactical::full_durability(profile);
+    state.shields = Fixed{};
+    tactical::Hit hit{units(1'048'576), 0, true, false, true, tactical::hull_target, false, true, Fixed{}};
+    hit.cause_damage_multiplier = factor;
+    hit.take_damage_multiplier = factor;
+    const auto outcome = tactical::apply_hit(profile, value, state, hit, 10);
+    expect(static_cast<bool>(outcome), "WAB-66: the largest hit times two largest damage factors applies without failing");
+    expect(state.hull.raw() == 0, "WAB-66: the saturated hit still destroys the hull");
+    auto exact = tactical::full_durability(profile);
+    exact.shields = Fixed{};
+    tactical::Hit small{units(10), 0, true, false, true, tactical::hull_target, false, true, Fixed{}};
+    small.cause_damage_multiplier = units(2);
+    small.take_damage_multiplier = units(3);
+    const auto before = exact.hull;
+    expect(static_cast<bool>(tactical::apply_hit(profile, value, exact, small, 11)) && (before.raw() - exact.hull.raw()) / one == 10 * 2 * 3 * 3,
+        "WAB-66: below the cap the factors apply exactly (10 x 2 x 3 x hull armor 3)");
+}
+
 // EN-01 to EN-06 on a POWERED frigate: Energy_Capacity 300, Energy_Refresh_Rate 100.
 void test_energy() {
     auto profile = frigate();

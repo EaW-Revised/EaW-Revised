@@ -22,6 +22,36 @@ int main() {
     view.waiting_for_opponent = true; view.pending_countdown = 0;
     assert(pending_battle_title(view, pending_text) == "Example: TEXT_WAITING_FOR_OPPONENT 0");
     view.pending_multiplayer = view.waiting_for_opponent = view.pending_land = false;
+    // D11 (legacy #8082): the join dialog of a seat whose faction is not in the battle.
+    {
+        BattleDialogView join; join.join = join.join_allowed = true; join.involved = false; join.planet = "Example";
+        join.phase = BattleDialogPhase::choice; join.join_sides = {BattleDialogSide{}, BattleDialogSide{}};
+        join.join_sides[0].name = "Alpha"; join.join_sides[1].name = "Beta";
+        const auto join_text = [](std::string_view key) { return std::string(key); };
+        assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_PENDING");
+        join.pending_countdown = 12;
+        assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_PENDING 12");
+        assert(battle_join_caption(join, 0, join_text) == "TEXT_EAWR_BATTLE_JOIN Alpha");
+        assert(battle_join_caption(join, 1, join_text) == "TEXT_EAWR_BATTLE_JOIN Beta");
+        assert(battle_join_enabled(join, false) && !battle_join_enabled(join, true));
+        join.join_allowed = false; assert(!battle_join_enabled(join, false));
+        join.join_allowed = true; join.phase = BattleDialogPhase::progress; assert(!battle_join_enabled(join, false));
+        join.phase = BattleDialogPhase::choice; join.join = false; assert(!battle_join_enabled(join, false));
+        // a joiner has no auto-resolve: the fighting side's own button stays gated on involvement
+        join.join = true; join.choice_ready = join.auto_allowed = true; assert(!battle_auto_enabled(join, false));
+    }
+    // An empty or TBD authored number (Thrawn's Revenge: <AI_Combat_Power></AI_Combat_Power>) keeps the default
+    // and never refuses; other text reads as the retail float parse (AU-80, AU-82).
+    {
+        double power = 0, cost = 3;
+        read_result_number("", power); read_result_number(" \t\r\n ", cost); read_result_number("TBD", power);
+        assert(power == 0 && cost == 3);
+        read_result_number("12.5", power); read_result_number("-2f", cost);
+        assert(power == 12.5 && cost == -2);
+        read_result_number("abc", power);
+        assert(power == 0);
+    }
+
     CampaignResults efficiency;
     assert((campaign_efficiency(efficiency) == std::array<unsigned,2>{0,100}));
     efficiency.combat_power = {7,1};

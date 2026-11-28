@@ -737,6 +737,7 @@ private:
     // GCMP-07: the Galactic Conquest mode of the room (the host's first options; the Start seam once the room froze).
     std::shared_ptr<GalacticLobbyBackend> galactic_;
     std::optional<net::GalacticLobbyOptions> galactic_host_game_;
+    std::string galactic_pick_; // the campaign the host picked last (a saved game's room lists and admits by it, #8497)
     std::atomic<bool> host_mod_refresh_owed_{false}; // #6468: Start waits while the host's mod list refresh is owed
     std::optional<GalacticLobbyStart> galactic_start_;
     std::optional<std::uint64_t> galactic_flush_started_;

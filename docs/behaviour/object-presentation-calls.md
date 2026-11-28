@@ -1,0 +1,43 @@
+# Presentation calls of battle scripts (audio, music, movie, camera, fog, GUI, radar blips, particles)
+
+The Lua calls a battle object script, plan or story script uses for sound, music, movies, the camera, fog, the GUI, radar blips and particle
+effects. Stock and mod scripts call them from object scripts (Halo, Tactics Reborn, Remake chain, BFC and the stock library); before this
+rule the tactical object host did not register most of them, so the first call raised a script error and retired the script
+(legacy EAWR-8636, EAWR-8639, EAWR-8640).
+
+## Applicability
+
+The tactical script host in a space or land battle (object scripts, plan scripts and story scripts alike). The galactic host binds none of
+them here: its radar-blip calls check their arguments and note that no battle radar is hosted.
+
+## Interface
+
+Each accepted call stages ONE presentation request of the verb `foc.presentation_call` and returns nothing. The first word is the Lua call
+name, the rest are the call's own words as text (a flag as `1` or `0`, a position as three raw fixed-point integers, an object as its ID or
+`-`). The live session hands the requests, with the tick of the script service that made them, to the viewer in script order. The viewer
+plays or draws them; a viewer that takes none (a headless run) loses nothing.
+
+## Rules
+
+| ID | Rule | Evidence |
+|---|---|---|
+| OPC-01 | **Presentation only.** None of the calls is a world command: not recorded in the replay, not saved, not hashed, not routed as input. A headless run makes the requests and drops them. Replays, checkpoints and the 76-replay baseline are unaffected. | project rule (the calls change no simulation field); same path as the story cinematic requests |
+| OPC-02 | **Call shape.** The calls take what the stock scripts pass: a flag is a Lua Boolean (a number is read as a flag, above zero is on), a name is a string, the rest take nothing. A call of another shape is a script warning that stages nothing and the script goes on; it is never a script error. | **unverified**: the original's answer for a wrong shape was not read in the debug build; the least visible behaviour is chosen (a raised error would retire the calling script) |
+| OPC-03 | `Allow_Localized_SFX(flag)` and `Weather_Audio_Pause(flag)` switch localized sound events and the weather audio loop. Stages the call name and `1` or `0`. | stock script library (40 and 13 call sites, always a Boolean) |
+| OPC-04 | `Stop_All_Music()`, `Resume_Mode_Based_Music()`, `Stop_All_Speech()` and `Master_Volume_Restore()` take no parameters and stage the call name only. | stock script library (every call site has no parameters) |
+| OPC-05 | `Play_Music(event name)` starts a music event by name. Stages the name as written. | stock script library (name strings of music events) |
+| OPC-06 | `Play_Bink_Movie(movie name)` plays a movie by name; `Stop_Bink_Movie()` stops it. | stock script library |
+| OPC-07 | `SFXManager.Allow_Ambient_VO`, `.Allow_Enemy_Sighted_VO`, `.Allow_HUD_VO`, `.Allow_Localized_SFXEvents` and `.Allow_Unit_Reponse_VO` (the original's spelling) take one flag and switch that voice-over or sound class. | stock script library and mod scripts |
+| OPC-10 | `object.Attach_Particle_Effect(effect name[, bone])` puts a named particle effect on the object. The viewer looks the name up in the particle data. The bone is optional (unverified: no stock script passes one). The call answers nothing (no stock script keeps a result). A dead receiver is ignored. Words: the object ID, the name, the bone when given. | stock script library (one string parameter, result unused); bone form **unverified** |
+| OPC-11 | `Add_Radar_Blip(position or object, name)` adds a permanent radar blip under the name; `Remove_Radar_Blip(name)` removes it. The argument checks follow BHR-04 and BHR-05. Words: the name, the three raw position integers, the object ID or `-` (add); the name (remove). The viewer keeps the blips outside the simulation state. | BHR-04/05 (debug build); presentation words are a project rule |
+| OPC-13 | `Point_Camera_At(object or position)` moves the battle camera to the position. Words: three raw position integers and the object ID or `-`. A parameter without a position is a warning (OPC-02). | stock script library (an object or a position); answer to a missing position **unverified** |
+| OPC-14 | `Enable_Fog(flag)` sets the map's fog master flag and re-applies the environment (R-FOG-03). It is valid only in a land battle; in a space battle it is a warning and stages nothing. | R-FOG-03 (debug build) |
+| OPC-15 | `GUI_Component_Enable`, `GUI_Component_Visibility`, `GUI_Component_Text` and `GUI_Button_Icon` accept any arguments, do nothing and note an unsupported-API diagnostic per call. | **unverified** argument forms; the battle has no GUI component layer to address |
+
+## Open (fidelity list)
+
+- The viewer does not yet play, draw or apply any of these requests: sound and music playback, movies, the camera move, the fog flag, the radar
+  blip layer and the particle attachment are follow-ups. Until then the calls are accepted and silent.
+- Particle detach and lifetime of an attached effect, bone naming, and a returned handle are not modelled (unverified).
+- The wrong-shape answers of OPC-02, the blip name matching (case) and the GUI argument forms need a debug-build read.
+- `GUI_Component_Flash` (seen in Halo scripts) is not bound.

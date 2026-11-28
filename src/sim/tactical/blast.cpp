@@ -320,8 +320,9 @@ Hit delayed_damage_hit(const Fixed amount, const std::uint32_t damage_type,
 
 core::Result<Hit> area_hit(const Projectile& projectile, const BlastRecipient& recipient, const Fixed defense,
                           const std::optional<Fixed> source_damage_factor) {
-    auto caused = math::multiply(recipient.amount, source_damage_factor.value_or(projectile.source_damage_factor));
-    if (!caused) return core::Result<Hit>::failure(caused.error());
+    // WAB-66: the source factor (one plus the upgrade and leech bonuses) saturates at the pipeline's hit amount.
+    const auto caused = core::Result<Fixed>::success(
+        scale_hit_amount(recipient.amount, source_damage_factor.value_or(projectile.source_damage_factor)));
     // WAD-23/24/25: preserve projectile routing inputs, with the secondary selector and area
     // context. The projectile's original aim and direct instance damage do not enter this hit.
     Hit hit{caused.value(), projectile.damage_type, true, projectile.shield_damage,

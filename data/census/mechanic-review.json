@@ -24,13 +24,13 @@
       "path": "src/sim/tactical/abilities.cpp",
       "start": "constexpr std::array<KindName, ",
       "end": "} // namespace eawr::sim::tactical",
-      "sha256_lf": "8a303ea6ddc004f284a7ef483f34d197b9281e0a65cd87126d9f11925f3cbfbe"
+      "sha256_lf": "d414689d786cb814c88a49efea63395194048b4545b57358a9e3e9f35528889b"
     },
     "src/skirmish/economy.cpp#economy_rules": {
       "path": "src/skirmish/economy.cpp",
       "start": "namespace eawr::skirmish {",
       "end": "} // namespace eawr::skirmish",
-      "sha256_lf": "d65bfbfeb2946781fc920b9eea9518c0bfc5fec310684e6a30f59119d0aa9138"
+      "sha256_lf": "5020c1a859bc245a2e3790da540d4708d7d06082fea2d884930c67c01f62ab46"
     },
     "src/data/xml_registry.cpp#layer_rank": {
       "path": "src/data/xml_registry.cpp",
@@ -54,13 +54,13 @@
       "path": "src/skirmish/start.cpp",
       "start": "class Builder final {",
       "end": "\n} // namespace\n",
-      "sha256_lf": "1e6d77fecf5f7672b491de650505908bbd5e1a90c400f5964c28a1fad68aa7b9"
+      "sha256_lf": "770f90b5eadf94632288d6a49e0a471971b7f57efdc9acb5ed32eca9c411e094"
     },
     "src/script/foc/tactical_ai_bindings.cpp#plan_bindings": {
       "path": "src/script/foc/tactical_ai_bindings.cpp",
       "start": "void register_globals(",
       "end": "} // namespace tactical_ai_detail",
-      "sha256_lf": "46089efc73755475a24fea4ee4760063932e0ac8d8977f3fcb091394a9022b9b"
+      "sha256_lf": "92694b2bb5cb1a2af5cc61c989ed56b20254b3bfa1485deb30e9fa5b54156453"
     },
     "src/script/foc/tactical_ai.cpp#unsupported_plan_calls": {
       "path": "src/script/foc/tactical_ai.cpp",
@@ -72,7 +72,7 @@
       "path": "src/sim/tactical/session_abilities.cpp",
       "start": "std::optional<AbilityState> TacticalSession::Impl::entering_abilities(",
       "end": "std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(",
-      "sha256_lf": "5ee4521e46a88a64f89c4f013ba71a552feb0f53b0938aa78870f73977852e42"
+      "sha256_lf": "360c88e47af0a7927c48a097ec34a195c61b7551ddecc2dc2bf3dd78aeed6895"
     },
     "src/sim/tactical/session_cmd_abilities.cpp#apply_ability": {
       "path": "src/sim/tactical/session_cmd_abilities.cpp",
@@ -114,7 +114,7 @@
       "path": "src/script/foc/ai_taskforces.cpp",
       "start": "void Engine::service_blocks() {",
       "end": "} // namespace eawr::script::foc::ai",
-      "sha256_lf": "891f745b2737111f9c25061d53ae0bc7b6e4498e533bd9c93fba734ab4dd53a9"
+      "sha256_lf": "ea3d9ab1116bed9ad7098c6536e097d45c5e95ac9a8ca13c62f4f92fc0dcf083"
     },
     "src/data/xml.cpp#Catalog::find": {
       "path": "src/data/xml.cpp",
@@ -126,7 +126,7 @@
       "path": "src/data/xml_merge.cpp",
       "start": "core::Result<EffectiveObject> Catalog::resolve(const std::string_view object_id) const {",
       "end": "} // namespace eawr::data",
-      "sha256_lf": "c9d847973279d039b925a25f8d5951b07048ddb1271e1a6ddf0361e7693d2ac5"
+      "sha256_lf": "5377a1ee2f892f588424287f1de3f8ef8d0ae992f2be6ac5a65fa3c5aabff6d6"
     },
     "src/units/unit_support.cpp#resolve": {
       "path": "src/units/unit_support.cpp",

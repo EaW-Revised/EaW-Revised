@@ -251,6 +251,15 @@ core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& requ
 std::string saved_game_restore_refusal(const core::Diagnostic& diagnostic, const SavedGameRestoreStage stage) {
     constexpr std::string_view message = "The saved game could not be restored with the current content. Check its mods.\n";
     const auto text = core::format_diagnostic(diagnostic);
+    // #8648: a save the build identities show to come from another version of the game says so instead of blaming its mods.
+    if (diagnostic.source_id) {
+        const auto version_text = [&](const std::string_view kind) {
+            return "This save was made by " + std::string(kind) + " version of EAWR and cannot be loaded by this version.\n" + text;
+        };
+        if (*diagnostic.source_id == checkpoint::source_older_build) return version_text("an older");
+        if (*diagnostic.source_id == checkpoint::source_newer_build) return version_text("a newer");
+        if (*diagnostic.source_id == checkpoint::source_other_version) return version_text("a different");
+    }
     const bool content = diagnostic.code == checkpoint::diagnostic_codes::other_build
         && diagnostic.message == "saved by another build: the content identity differs";
     const bool restore = stage == SavedGameRestoreStage::reconstruction

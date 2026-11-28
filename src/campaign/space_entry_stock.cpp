@@ -362,6 +362,7 @@ core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
     const auto& metadata = *replay.setup.native_scene;
     scene::VfsAssetCache cache(filesystem);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
+    load.script_named_types = false; // SSU-09: the reachable-set view keeps its own closure (a ground rider found by name would load spatial profiles)
     load.model = cache.access().model; load.types = metadata.source_types; load.obstacles = metadata.source_obstacles;
     auto raw = units::load_unit_tables(load);
     if (!raw) return Result::failure(raw.error());
@@ -728,6 +729,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     }
     scene::VfsAssetCache cache(filesystem);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
+    load.script_named_types = false; // SSU-09: the reachable-set view keeps its own closure (a ground rider found by name would load spatial profiles)
     load.types.assign(load_types.begin(), load_types.end());
     load.obstacles.assign(obstacles.begin(), obstacles.end());
     impl->replay_source.types = load.types; impl->replay_source.obstacles = load.obstacles;

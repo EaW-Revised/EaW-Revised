@@ -192,6 +192,8 @@ struct Host {
             {"LUACOUNTA", "Script_CustomCounter.Evaluate {Parameter_Script_Number=1}"},
             {"LUACOUNTB", "Script_CustomCounter.Evaluate {Parameter_Script_Number=2}"},
             {"LUACOUNTC", "Script_CustomCounter.Evaluate {Parameter_Script_Number=3}"},
+            {"LUADRAW", "Script_CustomDraw.Evaluate"}, {"LUADRAWMANY", "Script_CustomDrawMany.Evaluate"},
+            {"LUAPLANET", "Script_CustomPlanet.Evaluate"},
             {"UNKNOWN", "Variable_Target.StructureCount"}};
         std::string xml = "<Equations>";
         for (const auto& [name, value] : expressions) xml += "<" + name + ">" + value + "</" + name + ">";
@@ -271,7 +273,19 @@ std::string ground_leaves(unsigned workers) {
         {"Data/Scripts/Evaluators/CustomNil.lua", "function Evaluate() return 'text' end"},
         {"Data/Scripts/Evaluators/CustomBoom.lua", "function Evaluate() error('expected') end"},
         {"Data/Scripts/Evaluators/CustomClock.lua", "function Evaluate() return GetCurrentTime() end"},
-        {"Data/Scripts/Evaluators/CustomCounter.lua", "calls=0 function Evaluate(x) calls=calls+1 return calls end"}};
+        {"Data/Scripts/Evaluators/CustomCounter.lua", "calls=0 function Evaluate(x) calls=calls+1 return calls end"},
+        // The galactic evaluators host DiscreteDistribution and FindPlanet (the Halo AI scripts call both).
+        {"Data/Scripts/Evaluators/CustomDraw.lua",
+            "function Evaluate() local d = DiscreteDistribution.Create() d.Insert(7, 1) return d.Sample() end"},
+        {"Data/Scripts/Evaluators/CustomDrawMany.lua",
+            "function Evaluate() local d = DiscreteDistribution.Create() d.Insert(1, 1) d.Insert(2, 1) d.Insert(3, 1)\n"
+            "  local seen, count = {}, 0\n"
+            "  for i = 1, 60 do local v = d.Sample() if v ~= nil and not seen[v] then seen[v] = true count = count + 1 end end\n"
+            "  return count end"},
+        {"Data/Scripts/Evaluators/CustomPlanet.lua",
+            "function Evaluate() return (FindPlanet(\"Coruscant\") ~= nil and 1 or 0) + (FindPlanet(\"nowhere\") == nil and 2 or 0) end"}};
+    host.host->galactic_planets_by_name = std::make_shared<const std::map<std::string, std::uint64_t>>(
+        std::map<std::string, std::uint64_t>{{"CORUSCANT", 10}});
     auto evaluators = must(foc::tactical_ai_detail::ScriptEvaluators::create(host.host, modules));
     host.engine.attach_script_evaluators(evaluators);
     expect(host.query("LUASUM") == real(5), "generic Script_ dispatch preserves ordered string/number arguments");
@@ -280,6 +294,14 @@ std::string ground_leaves(unsigned workers) {
         "nonnumeric/error/unmounted evaluators remain unavailable");
     expect(host.query("LUACLOCK") == ai::to_single(real(9) / real(gc::galactic_frames_per_second)),
         "galactic evaluator uses completed galactic mode time, separately from conflict age");
+    // ScriptEvaluators::create hosts DiscreteDistribution and FindPlanet in the galactic evaluators.
+    expect(host.query("LUADRAW") == real(7), "the galactic evaluators host DiscreteDistribution (one weighted entry)");
+    {
+        const auto drawn = host.query("LUADRAWMANY");
+        expect(drawn && *drawn >= real(2) && *drawn <= real(3),
+            "several weighted entries are drawn from the evaluator stream (more than one value in 60 draws)");
+    }
+    expect(host.query("LUAPLANET") == real(3), "the galactic evaluators host FindPlanet (case-insensitive hit, nil on a miss)");
     std::vector<std::shared_ptr<foc::tactical_ai_detail::ScriptEvaluators>> chains;
     for (unsigned i = 0; i < 8; ++i) chains.push_back(must(foc::tactical_ai_detail::ScriptEvaluators::create(host.host, modules)));
     host.engine.set_script_evaluator_reader([&] { return chains.at(evaluator_chain).get(); });

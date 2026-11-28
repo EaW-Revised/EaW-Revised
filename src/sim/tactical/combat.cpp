@@ -191,11 +191,11 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 || weapon.pulse_delay_frames > max_recharge_hundredths || !point_in_bounds(weapon.fire_a)
                 || !point_in_bounds(weapon.fire_b) || !axes_ok(weapon.fire_axes, false)
                 || weapon.manual_cooldown_frames > 108000
-                || weapon.full_salvo_delay.raw() < 0 || weapon.full_salvo_delay.raw() > max_ability_multiplier * one_raw
-                || weapon.defend_delay.raw() < 0 || weapon.defend_delay.raw() > max_ability_multiplier * one_raw
-                || weapon.turbo_delay.raw() < 0 || weapon.turbo_delay.raw() > max_ability_multiplier * one_raw
+                || weapon.full_salvo_delay.raw() < 0 || weapon.full_salvo_delay.raw() > max_ability_value_raw
+                || weapon.defend_delay.raw() < 0 || weapon.defend_delay.raw() > max_ability_value_raw
+                || weapon.turbo_delay.raw() < 0 || weapon.turbo_delay.raw() > max_ability_value_raw
                 || weapon.power_to_weapons_delay.raw() < 0
-                || weapon.power_to_weapons_delay.raw() > max_ability_multiplier * one_raw
+                || weapon.power_to_weapons_delay.raw() > max_ability_value_raw
                 || weapon.ai_combat_power.raw() < 0 || weapon.ai_combat_power.raw() > max_weapon_combat_power * one_raw) {
                 return invalid(name + "invalid weapon " + std::to_string(weapon.hardpoint));
             }

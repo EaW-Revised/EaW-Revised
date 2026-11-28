@@ -71,6 +71,19 @@ inline constexpr std::size_t galactic_lobby_max_human_sides = sim::galactic::gal
 [[nodiscard]] std::uint32_t galactic_lobby_max_humans(const sim::galactic::MpLobbyCampaign& campaign, std::uint32_t seat_limit,
     std::size_t dialog_rows = 0) noexcept;
 
+// The transport seats a campaign room opens with (#8497). A LAN room reserves the catalog maximum (`galactic_lobby_catalog_capacity`), so
+// picking another campaign in staging changes only the admission limit. An ONLINE room is sized as it always was, to the campaign it opens
+// on (`host_campaign`, else the first hostable one), because the relay publishes that size and the online room list shows it: with no
+// hostable campaign (content not loaded) the human seat ceiling bounds it.
+[[nodiscard]] std::uint32_t galactic_lobby_room_capacity(std::span<const sim::galactic::MpLobbyCampaign> campaigns, std::string_view host_campaign,
+    bool online, std::uint32_t seat_limit, std::size_t dialog_rows = 0) noexcept;
+
+// Reserve enough transport peers for any campaign; each selected campaign still limits admission.
+[[nodiscard]] std::uint32_t galactic_lobby_catalog_capacity(std::span<const sim::galactic::MpLobbyCampaign> campaigns,
+    std::uint32_t seat_limit, std::size_t dialog_rows = 0) noexcept;
+[[nodiscard]] bool galactic_lobby_has_admission_space(const sim::galactic::MpLobbyCampaign& campaign,
+    std::uint32_t transport_capacity, std::size_t occupied, std::size_t dialog_rows = 0) noexcept;
+
 // The row a new campaign room opens on (#8497): the campaign the host last picked (so a room opened again keeps its mode,
 // Multiplayer or Co-op) while the catalog still lists it with a playable faction, else the catalog's first row with one (the
 // catalog order puts multiplayer rows first). Nullptr when no row can host.
@@ -184,6 +197,21 @@ enum class GalacticAiCaption : std::uint8_t { easy, normal, hard };
 // a co-op seat). Nothing when the room has no planned row.
 [[nodiscard]] std::optional<sim::galactic::PlayerId> galactic_lobby_newcomer_row(const GalacticLobbyOptions& options,
     const sim::galactic::MpLobbyCampaign& campaign, const LobbySnapshot& room, std::size_t dialog_rows = 0);
+
+// The row the host's pump seats a newcomer on (#8497). A `staged` room reserves transport peers for the catalog maximum (`room.capacity`), so
+// the selected campaign bounds it: with no admission space (`galactic_lobby_has_admission_space`) there is no row and the newcomer is refused.
+// A fixed-roster room (not staged) sized itself to its campaign, so every newcomer takes `galactic_lobby_newcomer_row`.
+[[nodiscard]] std::optional<sim::galactic::PlayerId> galactic_lobby_admission_row(const GalacticLobbyOptions& options,
+    const sim::galactic::MpLobbyCampaign& campaign, const LobbySnapshot& room, bool staged, std::size_t dialog_rows = 0);
+
+// A saved game's room (#8497): its roster belongs to the save, so a newcomer takes the human row with the fewest seats, and the number of
+// humans is what the room list shows: the host's own picked campaign's (`galactic_lobby_host_campaign` of `host_campaign`), not the transport's
+// reserved catalog maximum. `staged` is a room whose transport reserves the catalog maximum; a fixed-roster room is bounded by its transport.
+[[nodiscard]] std::uint32_t galactic_lobby_saved_room_humans(std::span<const sim::galactic::MpLobbyCampaign> campaigns,
+    std::string_view host_campaign, std::uint32_t transport_capacity, std::size_t dialog_rows = 0) noexcept;
+[[nodiscard]] std::optional<sim::galactic::PlayerId> galactic_lobby_saved_admission_row(const GalacticLobbyOptions& options,
+    std::span<const sim::galactic::MpLobbyCampaign> campaigns, std::string_view host_campaign, const LobbySnapshot& room, bool staged,
+    std::size_t dialog_rows = 0);
 
 // A campaign switch in staging (D8): the rows of the room's seats after the host changed the campaign to `fresh` (the new campaign's
 // default options, host row planned only). The host takes the first planned row; every guest, in seat order, keeps a row of its own:

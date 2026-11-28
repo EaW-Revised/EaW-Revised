@@ -426,6 +426,23 @@ void verdict_contracts() {
     expect(v.sim_rule == 6 && v.kind == VerdictKind::sim_bound && format_verdict(v, name_of) == "sim-bound (unattributed)",
            "rule 6 unattributed");
 
+    s = base(); // rule 11: the sim thread waits for the async AI lane (needs no on-CPU share, beats starvation)
+    s.delivered_ratio = 0.7F; s.tick_p95_ms = 40.0F; s.sim_cpu = 0.3F; s.others_cpu = 0.05F; s.mean_tick_ms = 40.0F; s.lane_wait_ms = 25.0F;
+    v = evaluate_verdict(s);
+    expect(v.sim_rule == 11 && v.kind == VerdictKind::sim_bound
+               && format_verdict(v, name_of) == "sim-bound: waiting on the AI lane 25.0 ms per tick",
+           "rule 11 lane wait: " + format_verdict(v, name_of));
+    s.sim_cpu = -1.0F;
+    expect(evaluate_verdict(s).sim_rule == 11, "rule 11 needs no on-CPU share");
+    s.lane_wait_ms = 2.0F; // a small wait stays below the share
+    expect(evaluate_verdict(s).sim_rule != 11, "rule 11 needs a large share");
+
+    s = base(); // rule 10 without a measured engine share
+    s.frame_p95_ms = 24.0F; s.gpu_ms = 5.0F; s.render_cpu_ms = 5.0F; s.main_viewer_ms = 12.0F; // main_ms stays -1
+    v = evaluate_verdict(s);
+    expect(v.frame_rule == 10 && format_verdict(v, name_of) == "render-bound: main thread (viewer 12.0 ms, engine not measured)",
+           "rule 10 engine not measured: " + format_verdict(v, name_of));
+
     s = base(); // unknown on-CPU share: no sim cause is claimed
     s.delivered_ratio = 0.7F; s.tick_p95_ms = 40.0F; s.sim_cpu = -1.0F;
     v = evaluate_verdict(s);

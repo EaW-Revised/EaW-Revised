@@ -1196,6 +1196,83 @@ void test_leech_shields() {
 }
 
 
+// WAB-66: a direct projectile hit from a shooter with a shield leech at a large bonus. The hit amount is the shot's
+// damage times one plus the bonus: exact below the pipeline's cap (bonus 65 and 1000, past the old 64 ceiling) and
+// saturating at the cap for the largest shot at the largest bonus, where the checked multiply used to fail the step.
+void test_leech_hit_saturation() {
+    using K = tactical::AbilityKind;
+    struct Case { std::int64_t bonus_raw; std::int64_t damage; };
+    const std::vector<Case> cases{{units(65).raw(), 10}, {units(1000).raw(), 3}, {tactical::max_damage_factor_raw, std::int64_t{1} << 20}};
+    for (const auto& item : cases) {
+        const bool saturates = item.bonus_raw == tactical::max_damage_factor_raw;
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 8U}) {
+            auto start = setup();
+            start.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+                {2, frigate_type, 2, at(100, 0, 200), math::identity_quat(), {}}};
+            auto health = durability();
+            health.damage->shield_recharge_frames = 1000;
+            for (auto& row : health.profiles) { row.shield_refresh = {}; row.max_shields = units(100); }
+            health.profiles[1].max_shields = units(100'000);
+            tactical::AbilityProfile leech;
+            leech.kind = K::leech_shields; leech.expiration_frames = 4; leech.recharge_frames = 12;
+            leech.recharge_at_activation = true; leech.supports_autofire = true; leech.gui_activated_ability_name = "leech";
+            auto holder = unit_of(corvette_type, leech);
+            tactical::SpecialAbilityProfile nested;
+            nested.kind = tactical::SpecialAbilityKind::leech_shields;
+            nested.name = "leech"; nested.style = tactical::SpecialActivationStyle::user_input;
+            nested.service_interval = 1; nested.beam_min_range = units(5); nested.beam_max_range = units(300);
+            nested.damage_per_frame = units(3); nested.leech_damage_bonus = Fixed::from_raw(item.bonus_raw);
+            nested.leech_duration_frames = leech.expiration_frames;
+            nested.filter.applicable_categories = 2;
+            holder.special = {nested};
+            tactical::AbilityTable table; table.profiles = {holder}; table.humans = {1, 2};
+            tactical::CombatTable combat;
+            tactical::CombatProfile source; source.type_id = corvette_type; source.category_bits = 1;
+            tactical::CombatProfile target; target.type_id = frigate_type; target.category_bits = 2;
+            tactical::WeaponProfile weapon;
+            weapon.range = units(300); weapon.min_recharge_hundredths = 10; weapon.max_recharge_hundredths = 10;
+            weapon.cone_width = units(360); weapon.cone_height = units(180);
+            weapon.shot = tactical::ShotProfile{units(item.damage), 0, units(1000), units(1000), true, true, {}};
+            source.weapons = {weapon}; source.max_attack_distance = units(300);
+            target.collision = tactical::CollisionBox{at(-5, -5, -5), at(5, 5, 5)};
+            combat.profiles = {source, target};
+            const std::vector<tactical::SensorProfile> sensors{{corvette_type, units(1000)}, {frigate_type, units(1000)}};
+            auto created = tactical::TacticalSession::create(start, sensors, health, motion(), std::nullopt, combat, {}, table);
+            expect(static_cast<bool>(created), "WAB-66: leech hit fixture binds at the damage factor limit");
+            if (!created) { std::cerr << created.error().message << '\n'; continue; }
+            auto world = std::move(created).value();
+            expect(static_cast<bool>(world.submit(command(0, 1, 0, 1,
+                tactical::AbilityPayload{K::leech_shields, tactical::AbilityAction::activate, 2}))), "WAB-66: leech command submits");
+            expect(static_cast<bool>(world.submit(command(0, 1, 1, 1, tactical::AttackPayload{2}))), "WAB-66: the shooter attacks");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            unsigned boosted_hits = 0, ordinary_hits = 0;
+            bool destroyed = false;
+            for (unsigned frame = 0; frame < 20; ++frame) {
+                const auto result = world.step(executor);
+                expect(static_cast<bool>(result), "WAB-66: a leech-boosted projectile hit never fails the step");
+                if (!result) break;
+                hashes.push_back(result.value().state_sha256);
+                for (const auto& event : result.value().snapshot->combat_events())
+                    if (event.kind == tactical::CombatEventKind::projectile_hit) ++(frame < 4 ? boosted_hits : ordinary_hits);
+                const auto victim = world.durability_state(2);
+                if (!victim || victim->hull.raw() == 0) { destroyed = true; break; }
+                if (!saturates) {
+                    const auto boosted = item.damage * (item.bonus_raw / one + 1);
+                    expect(victim->shields == units(100'000 - std::min(frame, 3U) * 3 - boosted_hits * boosted
+                        - ordinary_hits * item.damage), "WAB-66: below the cap each leech-boosted hit is exact");
+                }
+            }
+            if (saturates) expect(destroyed && boosted_hits > 0, "WAB-66: the largest shot at the largest bonus saturates and destroys the victim");
+            else expect(!destroyed && boosted_hits > 0 && ordinary_hits > 0, "WAB-66: the fixture exercises boosted and ordinary hits");
+            if (workers == 1) reference = hashes;
+            else expect(hashes == reference, "WAB-66: leech hit saturation matches 1/8 workers");
+        }
+    }
+}
+
+
 // WAB-36: an autofired targeted ability locks onto its unit's own attack target with no ability command.
 // Scenarios: 0 AI owner, its own targeting picks; 1 human, autofire off; 2 human, autofire switched on; 3 unshielded target;
 // 4 attack target inside the nested minimum range; 5 no attack target.
@@ -1448,11 +1525,11 @@ void test_full_salvo() {
             expect(hashes == boosted.hashes, "WAB-80: the replay reproduces every tick hash");
         }
     }
-    // A multiplier outside [0, 64] is refused at creation.
+    // A multiplier outside [0, the WAB-65 limit] is refused at creation (WAB-66 raised the old 64).
     auto bad = combat;
-    bad.profiles[0].weapons[0].full_salvo_delay = units(65);
+    bad.profiles[0].weapons[0].full_salvo_delay = units(2049);
     expect(!tactical::TacticalSession::create(start, sensors, durability(), motion(), std::nullopt, bad, {}, ability_data),
-        "WAB-80: a full-salvo multiplier beyond 64 is rejected");
+        "WAB-80: a full-salvo multiplier beyond the limit is rejected");
     bad.profiles[0].weapons[0].full_salvo_delay = units(-1);
     expect(!tactical::TacticalSession::create(start, sensors, durability(), motion(), std::nullopt, bad, {}, ability_data),
         "WAB-80: a negative full-salvo multiplier is rejected");

@@ -255,6 +255,23 @@ that later drops to AI keeps its setup value (not modelled in the story host; SW
 
 **Galactic object-script host: human seat and messages (legacy EAWR-7964).** `Player.Is_Human()` answers the same setup rule as the story host (one shared binding): a registered player's seat is human-controlled, an unregistered player is a named script fault. `Game_Message(key)` takes exactly one string (anything else is a named script fault). The advisor/text presentation consumer is not hosted yet, so the call reports `EAWR-SCRIPT-0216` and the script continues. The planet-upgrade structure scripts (company, agricultural, trade hub, mining) message only a human owner, then despawn their spawner.
 
+**Galactic story-script host: player economy reads and tech effects (legacy EAWR-7132).** `Player.Get_Credits()` and `Player.Get_Tech_Level()`
+answer the published galactic economy of that registered player (the credit balance and the current tech level; WAS-05, WAS-08); no published economy, or
+a player without an account, is a named fault of that script thread, never a made-up zero. `Player.Set_Tech_Level(n)`,
+`Player.Lock_Tech(type)` and `Player.Unlock_Tech(type)` stage no state change from Lua: each stages one `galactic.story_effect` command that
+the session's ordered commit applies through the story reward provider, as the story reward of the same name (`SET_TECH_LEVEL` with the
+player's faction and the level, `LOCK_UNIT`, `BUILDABLE_UNIT`), in script order. The effect therefore has the reward's code, journal
+entries (native effect kinds `technology` and `production_lock`), place in the step and replay behaviour: a session in native replay applies
+nothing from the script, the journal carries it. A level that is not a non-negative whole number, a missing or non-type argument, or a type
+the campaign does not register is a named fault that stages nothing. A reward the provider declines is one note per distinct reason
+(`<REWARD> from a script not applied: <reason>`), not one per call.
+
+**Thread liveness and fleet assembly (legacy EAWR-6825, EAWR-6826).** `Create_Thread.Is_Thread_Active(id)` takes one number and answers false below zero and at or beyond the number of slots ever created, true in between, an ended slot included (L-50: a static reading of the debug build, runtime unverified; the stock Underworld campaign tests it after its attack threads end, so it is on the fidelity list); every host with `Create_Thread` binds it. The galactic story host binds `Assemble_Fleet(list)` (WST-98) for the assemblies that change nothing: a table of live units of one fleet, or the fleet itself, at one planet, answers that fleet; a list in which nothing takes part (planets, fleets in transit) answers nothing. Units at different planets, a unit of a fleet in transit, a dead object and a wrong argument are script errors; merging two fleets and lifting a landed unit into orbit are a named unsupported fault.
+
+**Reads and effects in one service (legacy EAWR-7132).** `Get_Credits` and `Get_Tech_Level` answer the snapshot published before the service; `Set_Tech_Level`, `Lock_Tech`, `Unlock_Tech` and `Give_Money` apply later in the ordered commit, so a read after a write in the same service still shows the old value. The three tech effects keep their script order among themselves and are applied before the plot verbs the same service staged. That a Lua tech call equals the story reward of the same name (`SET_TECH_LEVEL`, `LOCK_UNIT`, `BUILDABLE_UNIT`) is unverified: the least visible choice, the same provider as the reward, is used.
+
+**Story host money and despawn (legacy EAWR-7132).** `Player.Give_Money(amount)` and a game object's `Despawn()` are bound in the galactic story host as in the object-script host: each goes through the ordered immediate effects (the credit write with the player's multiplier, the object removal), after the arguments are checked (a player and a number; one object). A story that names `Give_Money`, `Spawn_Unit` or `Prevent_AI_Usage` asks for that ordered service; a story that only names `Despawn` does not, and its call faults by name until one of them is named.
+
 **Galactic story-script host random calls.** The story scheduler of a scripted campaign
 (`create_galactic_story_scheduler`) binds the following random APIs separately from tactical AI:
 

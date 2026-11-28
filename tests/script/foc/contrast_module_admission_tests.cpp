@@ -170,6 +170,25 @@ void module_map_is_deterministic() {
     expect(forward.digest() == backward.digest(), "the manifest digest is stable for identical input");
 }
 
+// GOL-18 (debug build): the names drive the pass. A weight list longer than the names is accepted; a name with no weight
+// logs a warning, keeps the pairs before it and the script goes on.
+void parse_lengths_follow_the_names() {
+    const auto script = [](const std::string_view names, const std::string_view weights) {
+        return "function Base_Definitions()\n"
+            "  local list = WeightedTypeList.Create()\n"
+            "  list.Parse(" + std::string(names) + ", " + std::string(weights) + ")\n"
+            "  EnemyContrastTypes = {\"Fighter\"}\n"
+            "  FriendlyContrastTypes = {list}\n"
+            "end\n";
+    };
+    const auto surplus = load({{"Scripts/Library/PGAICommands.lua", script("{\"Fighter\"}", "{3, 5, 9}")}});
+    expect(static_cast<bool>(surplus.loaded), "weights beyond the last name are ignored");
+    expect(surplus.weight_is_three, "the first weight pairs with the only name");
+    const auto missing = load({{"Scripts/Library/PGAICommands.lua", script("{\"Fighter\", \"Fighter\"}", "{3}")}});
+    expect(static_cast<bool>(missing.loaded), "a name without a weight does not stop the script");
+    expect(missing.weight_is_three, "the pair before the unweighted name is kept");
+}
+
 } // namespace
 
 int main() {
@@ -184,6 +203,7 @@ int main() {
         outside_the_library_stays_refused();
         absent_module_refuses();
         module_map_is_deterministic();
+        parse_lengths_follow_the_names();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

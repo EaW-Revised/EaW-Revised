@@ -9,6 +9,7 @@
 #include "eawr/vfs/vfs_fwd.hpp"
 
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,11 +27,13 @@ class BattleScoring final : public script::authoritative::TacticalScoring {
 public:
     [[nodiscard]] static core::Result<std::unique_ptr<BattleScoring>> create(
         const vfs::Vfs& files, const data::Catalog& catalog, const units::UnitTables& tables,
-        std::map<sim::tactical::PlayerId, std::string> factions, std::string map);
+        std::map<sim::tactical::PlayerId, std::string> factions, std::string map,
+        std::optional<sim::tactical::PlayerId> local_player = std::nullopt,
+        std::set<sim::tactical::PlayerId> human_players = {});
     ~BattleScoring();
     [[nodiscard]] static core::Result<std::unique_ptr<BattleScoring>> from_scripts(
         script::authoritative::ModuleManifest manifest, std::string module, std::string map);
-    [[nodiscard]] core::Result<std::unique_ptr<BattleScoring>> fresh() const;
+    [[nodiscard]] core::Result<std::unique_ptr<BattleScoring>> fresh(bool keep_local_player = false) const;
     [[nodiscard]] core::Result<std::optional<bool>> visit(const sim::tactical::TacticalSnapshot&) override;
     [[nodiscard]] core::Result<std::string> save() override;
     [[nodiscard]] core::Result<void> load(std::string_view) override;

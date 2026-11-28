@@ -927,11 +927,8 @@ std::optional<int> EnvironmentView::process(const double delta) {
             }
             instances_[index].fixed_transform = *matrix;
         }
-        if (rebuild_snapshot) {
-            const auto sky_start = SubmitClock::now();
-            snapshot_ = make_snapshot();
-            submit_since(sky_start);
-        }
+        // The sky moved with the eye: the snapshot is rebuilt once, right before the submit (#8472).
+        if (rebuild_snapshot) snapshot_stale_ = true;
         return std::nullopt;
     };
     if (const auto failed = present_camera(true, true)) return failed;
@@ -954,6 +951,7 @@ std::optional<int> EnvironmentView::process(const double delta) {
         // The attract's camera moved: the same view at the new eye. The skies are camera-centred,
         // so they follow the eye as a map camera's do.
         attract_pose_pending_ = false;
+        snapshot_stale_ = true;
         camera_ = space::environment_view_camera(fixed_camera(locked_frame_));
         renderer_->set_camera(camera_);
         const assets::Vec3f eye = space::source_from_render(camera_.eye);
@@ -966,7 +964,6 @@ std::optional<int> EnvironmentView::process(const double delta) {
             }
             instances_[index].fixed_transform = *matrix;
         }
-        snapshot_ = make_snapshot();
     }
     const bool admitted_clock = populate_result_ && populate_result_->render_clock;
     std::uint32_t tick = admitted_clock ? 0U
@@ -1019,21 +1016,18 @@ std::optional<int> EnvironmentView::process(const double delta) {
             }
         }
         // #6448 J1: the live step has composed this frame's poses. A subject-attached camera reads them now, so the
-        // drawn camera and the meshes share one pose. The snapshot is rebuilt just below when the live step produced
-        // instances; otherwise here (the sky moved with the eye).
+        // drawn camera and the meshes share one pose (the sky moved with the eye: the snapshot is rebuilt before submit).
         if (finalize_camera_ && finalize_camera_()) {
-            if (const auto failed = present_camera(false, !live.instances)) return failed;
+            if (const auto failed = present_camera(false, true)) return failed;
         }
-        const bool hid = hide_records(live.hidden_environment_records);
+        if (hide_records(live.hidden_environment_records)) snapshot_stale_ = true;
         if (live.instances) {
             const auto instances_start = SubmitClock::now();
             instances_.resize(populate_first_);
             instances_.insert(instances_.end(), live.instances->begin(), live.instances->end());
             populated_ = live.instances->size();
-            snapshot_ = make_snapshot();
             submit_since(instances_start);
-        } else if (hid) {
-            snapshot_ = make_snapshot();
+            snapshot_stale_ = true;
         }
     }
     if (admitted_clock) {
@@ -1043,6 +1037,11 @@ std::optional<int> EnvironmentView::process(const double delta) {
     if (const auto failed = advance_effects(tick)) return failed;
     ++frame_;
     const auto submit_start = SubmitClock::now();
+    // #8472: one snapshot per frame, after the camera passes and the live step have changed what it holds.
+    if (snapshot_stale_) {
+        snapshot_ = make_snapshot();
+        snapshot_stale_ = false;
+    }
     const std::uint64_t sent_before = renderer_->submit_work().transforms_sent;
     renderer_->submit(snapshot_);
     submit_since(submit_start);

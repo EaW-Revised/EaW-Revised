@@ -34,7 +34,7 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 9> original_
 
 void registry_contracts() {
     const auto registry = legacy::registry();
-    check(registry.size() == 26,
+    check(registry.size() == 28,
         "the registry includes skinned families and the missing-effect placeholder");
     const std::vector<std::tuple<std::string_view, std::string_view, std::string_view, bool, bool, bool>> expected{
         {"MeshAdditive.fx", "t0", "t0_p0", false, true, false},
@@ -63,6 +63,8 @@ void registry_contracts() {
         {"RSkinAlphaGloss.fx", "sph_t0", "sph_t0_p0", false, true, true},
         {"MeshGlow.fx", "sph_t0", "sph_t0_p0", true, false, false},
         {"MeshBumpLight.fx", "sph_t2", "sph_t2_p0", true, false, true},
+        {"MeshBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
+        {"RSkinBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
     };
     for (std::size_t index = 0; index < expected.size() && index < registry.size(); ++index) {
         const auto& [program, technique, pass_name, opaque, transparent, shadows] = expected[index];
@@ -110,6 +112,24 @@ void registry_contracts() {
     check(fallback_uniforms.size() == 1
               && std::get<std::array<float, 3>>(fallback_uniforms[0].value) == std::array<float, 3>{0.0F, 1.0F, 0.0F},
           "ALDEFAULT-01 uses green independently of authored colour, alpha and texture names");
+}
+
+// EAWR-RENDER-0009: the depth range handed to Godot.
+void depth_range_contracts() {
+    check(eawr::presentation::godot_far_plane(10.0F, 7000.0F) == 7000.0F
+              && eawr::presentation::godot_far_plane(1.0F, 15000.0F) == 15000.0F
+              && eawr::presentation::godot_far_plane(1.0F, 60000.0F) == 60000.0F,
+        "the stock depth ranges pass unchanged");
+    check(eawr::presentation::godot_far_plane(1.0F, 4.0e6F) == 4.0e6F && eawr::presentation::godot_far_plane(1.0F, 2.0e6F) == 2.0e6F, "a range within the ratio passes unchanged");
+    check(eawr::presentation::godot_far_plane(1.0F, 600000000.0F) == 4.0e6F && eawr::presentation::godot_far_plane(1.0F, 6.0e6F) == 4.0e6F
+              && eawr::presentation::godot_far_plane(10.0F, 6.0e9F) == 4.0e7F,
+        "Thrawn's Revenge's near 1 / far 6e8 space camera ends at near x 4e6; the ratio holds at any near plane");
+    // The float32 fact behind the limit: (far + near) / (far - near) must stay distinguishable from 1.
+    const float at_limit = (4.0e6F + 1.0F) / (4.0e6F - 1.0F);
+    const float authored = (600000000.0F + 1.0F) / (600000000.0F - 1.0F);
+    check(at_limit > 1.0F && authored == 1.0F, "far 6e8 collapses the projection term to 1; the limit keeps it above 1");
+    check(eawr::presentation::godot_far_plane(0.0F, 100.0F) == 100.0F && eawr::presentation::godot_far_plane(5.0F, 5.0F) == 5.0F,
+        "an unordered or zero-near range is left for the camera validators");
 }
 
 void source_contracts() {
@@ -258,6 +278,59 @@ void source_contracts() {
     light_in.tangent_light = {0.0F, 0.0F, 1.0F};
     check(legacy::mesh_bump_light::reference_pixel(light_in)[0] == 2.0F * 1.25F * 1.0F + 0.5F,
         "MeshBumpLight reference pixel: 2 (n.L light + vertex) x base (1 + 5a) + normal alpha x vertex specular");
+    for (const legacy::Family* reflect_family : {&legacy::mesh_bump_reflect_colorize::mesh_family,
+             &legacy::mesh_bump_reflect_colorize::rskin_family}) {
+        auto reflect = selector(*reflect_family, RenderPass::opaque);
+        reflect.bindings = {{"NormalTexture", std::string("normal.dds")},
+            {"Specular", eawr::assets::Vec4f{0.5F, 0.25F, 0.125F, 0.0F}},
+            {"Colorization", eawr::assets::Vec4f{1.0F, 0.0F, 0.0F, 0.0F}}};
+        const auto reflect_source = legacy::shader_source(reflect);
+        check(rejection(reflect).empty() && reflect_source && legacy::reads_sky_cube(reflect)
+                  && legacy::authored_binormals(reflect) && legacy::receives_shadows(reflect)
+                  && reflect_source->find("uniform samplerCube eawr_sky_cube") != std::string_view::npos
+                  && reflect_source->find("texture(eawr_sky_cube, eawr_reflection).rgb * normal_texel.a")
+                      != std::string_view::npos
+                  && reflect_source->find("eawr_light_specular") == std::string_view::npos
+                  && reflect_source->find("eawr_light_scale.rgb * eawr_unit_light_scale)") == std::string_view::npos
+                  && reflect_source->find("mix(base.rgb, colorization * base.rgb, base.a)") != std::string_view::npos
+                  && value_of<std::array<float, 3>>(legacy::uniforms(reflect), "eawr_specular")[1] == 0.25F
+                  && value_of<std::array<float, 3>>(legacy::uniforms(reflect), "eawr_colorization")[0] == 1.0F,
+            std::string(reflect_family->program)
+                + " lights as the bump colorize pair and reflects the sky cube scaled by Specular and normal alpha");
+        check(reflect_family->shader(RenderPass::transparent).empty(), "the reflect pair is opaque only");
+    }
+    check(legacy::mesh_bump_reflect_colorize::mesh_shader(RenderPass::opaque).find("model_basis * normal_model")
+                  != std::string_view::npos
+              && legacy::mesh_bump_reflect_colorize::rskin_shader(RenderPass::opaque).find("frame_normal = normal_world")
+                  != std::string_view::npos,
+        "the mesh program frames the light on the object normal, the skinned program on the skinned world normal");
+    check(!legacy::reads_sky_cube(selector(legacy::mesh_bump_light::family, RenderPass::opaque))
+              && !legacy::reads_sky_cube(selector(legacy::bump_colorize::mesh_family, RenderPass::opaque)),
+        "only the reflect pair reads the sky cube");
+    check(legacy::mesh_bump_reflect_colorize::reflection_vector({0.0F, 0.0F, 1.0F}, {0.0F, 0.0F, 1.0F})
+              == std::array<float, 3>{0.0F, 0.0F, 1.0F}
+              && legacy::mesh_bump_reflect_colorize::reflection_vector({0.6F, 0.0F, 0.8F}, {0.0F, 0.0F, 1.0F})
+                  == std::array<float, 3>{-0.6F, 0.0F, 0.8F},
+        "the reflection of the toward-eye vector about the normal: head-on returns the normal, a slant mirrors");
+    legacy::mesh_bump_reflect_colorize::PixelInputs reflect_in;
+    reflect_in.base = {0.5F, 0.5F, 0.5F, 0.0F};
+    reflect_in.normal = {0.5F, 0.5F, 1.0F, 0.5F};
+    reflect_in.colorization = {0.0F, 1.0F, 0.0F};
+    reflect_in.diffuse = {1.0F, 1.0F, 1.0F};
+    reflect_in.specular = {0.5F, 0.5F, 0.5F};
+    reflect_in.light_diffuse = {1.0F, 1.0F, 1.0F};
+    reflect_in.vertex_diffuse = {0.25F, 0.25F, 0.25F};
+    reflect_in.tangent_light = {0.0F, 0.0F, 1.0F};
+    reflect_in.sky = {0.5F, 0.5F, 0.5F};
+    check(legacy::mesh_bump_reflect_colorize::reference_pixel(reflect_in)[0] == 2.0F * 0.5F * 1.25F + 0.5F * 0.5F * 0.5F,
+        "reflect pixel: 2 x surface x (n.L light + vertex) + normal alpha x Specular x sky");
+    reflect_in.base[3] = 1.0F;
+    check(legacy::mesh_bump_reflect_colorize::reference_pixel(reflect_in)[0] == 2.0F * 0.0F * 1.25F + 0.125F
+              && legacy::mesh_bump_reflect_colorize::reference_pixel(reflect_in)[1] == 2.0F * 0.5F * 1.25F + 0.125F,
+        "base alpha selects the Colorization product: a pure green colorization zeroes red and green stays");
+    reflect_in.sky = {0.0F, 0.0F, 0.0F};
+    check(legacy::mesh_bump_reflect_colorize::reference_pixel(reflect_in)[1] == 2.0F * 0.5F * 1.25F,
+        "a black sky cube adds nothing: the surface keeps the bump colorize look");
     auto skin_alpha = selector(legacy::rskin::alpha_family, RenderPass::transparent);
     skin_alpha.bindings = {{"Diffuse", eawr::assets::Vec4f{0.25F, 0.5F, 0.75F, 0.375F}}};
     check(rejection(skin_alpha).empty()

@@ -1112,6 +1112,33 @@ void test_script_despawn() {
     }
 }
 
+void test_script_despawn_return_record() {
+    // #8670: a campaign child hands the galaxy its removals. A despawn is listed after the deaths with the despawned marker
+    // in place of a final-blow owner, so the return can tell a removal from a death; the record is tick output only and the
+    // state hash is unchanged by it. A session without the shared allocator reports nothing.
+    for (const bool shared : {false, true}) {
+        auto initial = setup();
+        if (shared) initial.first_free_entity_id = 1000;
+        auto created = tactical::TacticalSession::create(initial, {}, durability());
+        expect(static_cast<bool>(created), "#8670: the session creates");
+        if (!created) continue;
+        auto session = std::move(created).value();
+        expect(static_cast<bool>(session.submit(command(2, 2, 0, 3, tactical::ScriptDespawnPayload{}))),
+            "#8670: the despawn command submits");
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>> deaths;
+        for (unsigned frame = 0; frame < 10; ++frame) {
+            const auto step = session.step(executor);
+            expect(static_cast<bool>(step), "#8670: the step succeeds");
+            if (!step) break;
+            deaths.insert(deaths.end(), step.value().deaths.begin(), step.value().deaths.end());
+        }
+        if (shared) expect(deaths == std::vector<std::pair<eawr::sim::EntityId, tactical::PlayerId>>{{3, tactical::despawned_marker}},
+            "#8670: the despawned unit is reported once, with the despawned marker");
+        else expect(deaths.empty(), "#8670: without the shared allocator no return record is kept");
+    }
+}
+
 void test_script_hold_fire_beam() {
     // Prevent_All_Fire also stops the beam weapon that deals damage (energy weapon): a held unit cannot start it, and a
     // beam already running deals nothing while the hold lasts. Scenario 0: no hold, the beam damages the target.

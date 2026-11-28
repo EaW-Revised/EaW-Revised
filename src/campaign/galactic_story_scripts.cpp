@@ -28,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -62,8 +63,11 @@ end
 // The object host's weighted type list. The list is an object of the script's own state, so its weights are retained with the
 // instance (saved, hashed and rolled back with the Lua graph). Parse is called without a receiver: `list.Parse(names, weights)`.
 // Names are kept upper-case, like every type and category name the hosts compare; a name and its weight stay index-aligned.
+// Lengths follow the debug build (GOL-18): extra weights are ignored; a name without a weight logs one warning (the native
+// EAWR_Weighted_List.Mismatch), keeps the pairs before it and the script goes on.
 constexpr std::string_view weighted_list_module = "EAWR/Object/WeightedTypeList.lua";
 constexpr std::string_view weighted_list_source = R"LUA(
+local mismatch = EAWR_Weighted_List.Mismatch
 WeightedTypeList = {}
 
 function WeightedTypeList.Create()
@@ -76,21 +80,28 @@ function WeightedTypeList.Create()
         end
         local names = arg[1]
         local weights = arg[2]
-        local count = table.getn(names)
-        if count ~= table.getn(weights) then
-            error("WeightedTypeList.Parse expects names and weights of one length")
-        end
+        local name_count = table.getn(names)
+        local weight_count = table.getn(weights)
+        -- The names drive the pass: weights beyond the last name are ignored, and a name with no weight after it logs one
+        -- warning and ends the pass with the pairs before it kept (the list is rebuilt from empty on every call). An entry
+        -- that is not a text name with a numeric weight is reported and skipped, the pass goes on.
         local parsed_names = {}
         local parsed_weights = {}
-        for index = 1, count do
-            if type(names[index]) ~= "string" or type(weights[index]) ~= "number" then
-                error("WeightedTypeList.Parse expects text names and numeric weights")
-            end
-            parsed_names[index] = string.upper(names[index])
-            parsed_weights[index] = weights[index]
-        end
         list.Names = parsed_names
         list.Weights = parsed_weights
+        for index = 1, name_count do
+            if index > weight_count then
+                mismatch("types and weights are mismatched")
+                return
+            end
+            if type(names[index]) ~= "string" or type(weights[index]) ~= "number" then
+                mismatch("invalid entry " .. index)
+            else
+                local kept = table.getn(parsed_names) + 1
+                parsed_names[kept] = string.upper(names[index])
+                parsed_weights[kept] = weights[index]
+            end
+        end
     end
     return list
 end
@@ -119,6 +130,21 @@ std::string upper_text(std::string_view text) {
     std::string out(text);
     for (char& character : out) if (character >= 'a' && character <= 'z') character = static_cast<char>(character - ('a' - 'A'));
     return out;
+}
+
+// WST-56: what a type or planet handle reads as when a script hands it to Set_Event_Parameter / Set_Reward_Parameter: the
+// upper-case name, as the event's XML token would be written. A planet the campaign does not place has no name here.
+script::foc::StoryTokenNames story_token_names(const GalacticStoryPlayers& players) {
+    std::map<std::uint64_t, std::string> types, planets;
+    for (const auto& [name, id] : players.types) types.try_emplace(id, upper_text(name));
+    for (const auto& [name, id] : players.unplaced_types) types.try_emplace(id, upper_text(name));
+    for (const auto& [name, id] : players.planets) planets.try_emplace(id, upper_text(name));
+    return [types = std::move(types), planets = std::move(planets)](const auth::Handle& handle) -> std::optional<std::string> {
+        const auto& names = handle.kind == script::foc::handle_type ? types : planets;
+        const auto found = names.find(handle.id);
+        if (found == names.end()) return std::nullopt;
+        return found->second;
+    };
 }
 
 std::optional<std::uint64_t> number_text(const auth::Value& value) {
@@ -417,13 +443,25 @@ core::Result<auth::ValueList> query_galactic_object_view(std::string_view name, 
     return Result::failure(problem("unknown object query"));
 }
 
+void add_galactic_despawn_rule(GalacticWorldImmediateRules& rules) {
+    using Values = core::Result<auth::ValueList>;
+    rules.verbs.emplace("galactic.object_despawn", [](GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
+        const auto* handle = args.size() == 1 ? std::get_if<auth::Handle>(&args.front().data) : nullptr;
+        if (!handle || handle->kind != script::foc::handle_game_object)
+            return Values::failure(problem("Despawn requires a game object"));
+        const auto id = handle->id;
+        if (auto staged = batch.shadow().stage_script_removal(id); !staged) return Values::failure(staged.error());
+        return Values::success({});
+    });
+}
+
 void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, GalacticObjectQueryCatalog catalog,
     const sim::PartitionExecutor& executor, std::shared_ptr<const GalacticObjectPerception> perception) {
     using Values = core::Result<auth::ValueList>;
     if (perception) {
         // GOL-17: the equation's value from the completed world. A name, player or lookup it cannot answer is a script error
         // of the asking thread, never a made-up number.
-        rules.queries.emplace("galactic.perception", [perception = std::move(perception)](const GalacticWorldBatch& batch,
+        rules.queries.emplace("galactic.perception", [perception = std::move(perception), type_ids = catalog.names](const GalacticWorldBatch& batch,
                                                                                            const auth::ValueList& args) -> Values {
             const auto* name = args.empty() ? nullptr : std::get_if<std::string>(&args[0].data);
             const auto* player = args.size() < 2 ? nullptr : std::get_if<auth::Handle>(&args[1].data);
@@ -446,7 +484,7 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, Galacti
             std::string why;
             std::uint64_t visited = 0;
             const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
-                batch.world().setup().seed, why, visited);
+                batch.world().setup().seed, why, visited, nullptr, &type_ids);
             batch.note_query_work(visited * auth::host_record_visit_units);
             if (!value) {
                 auto error = problem("EvaluatePerception(" + *name + "): " + why);
@@ -457,14 +495,7 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, Galacti
         });
     }
     const auto shared_catalog = std::make_shared<const GalacticObjectQueryCatalog>(std::move(catalog));
-    rules.verbs.emplace("galactic.object_despawn", [](GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
-        const auto* handle = args.size() == 1 ? std::get_if<auth::Handle>(&args.front().data) : nullptr;
-        if (!handle || handle->kind != script::foc::handle_game_object)
-            return Values::failure(problem("Despawn requires a game object"));
-        const auto id = handle->id;
-        if (auto staged = batch.shadow().stage_script_removal(id); !staged) return Values::failure(staged.error());
-        return Values::success({});
-    });
+    add_galactic_despawn_rule(rules);
     for (const std::string name : {"galactic.object_find_all", "galactic.object_valid", "galactic.object_type",
                                    "galactic.object_owner", "galactic.object_planet"}) {
         rules.queries.emplace(name, [shared_catalog, &executor, name](const GalacticWorldBatch& batch, const auth::ValueList& args) {
@@ -711,9 +742,18 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
         error.code = std::string(auth::codes::missing_api);
         return Values::failure(std::move(error));
     }); !added) return added;
+    if (auto added = auth::register_string_compare(scheduler); !added) return added;
     // The weighted list is Lua (weighted_list_source), run in every instance before its script.
     const bool weighted_lists = scheduler.has_module(weighted_list_module);
-    if (weighted_lists) if (auto added = scheduler.register_prelude(weighted_list_module); !added) return added;
+    if (weighted_lists) {
+        // The shim reports a length mismatch through this binding: a warning, never an error (the call goes on).
+        if (auto added = scheduler.register_binding("EAWR_Weighted_List.Mismatch", [](auth::BindingContext& context, const auth::ValueList& arguments) {
+                const auto* reason = arguments.size() == 1 ? std::get_if<std::string>(&arguments.front().data) : nullptr;
+                context.report(auth::codes::script_warning, "WeightedTypeList.Parse: " + (reason != nullptr ? *reason : std::string("mismatch")));
+                return core::Result<auth::ValueList>::success({});
+            }); !added) return added;
+        if (auto added = scheduler.register_prelude(weighted_list_module); !added) return added;
+    }
     // Find_Player: the story host's lookup. "local" is the shared co-op player where one exists, else the solo reference human.
     if (auto added = scheduler.register_binding("Find_Player", make_player_lookup(players, players.shared_local_player.has_value())); !added)
         return added;
@@ -892,7 +932,7 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
     if (story_link) {
         std::vector<core::Diagnostic> errors;
         script::foc::detail::register_story_plot_bindings(scheduler,
-            script::foc::StoryPlotAccess([story_link] { return story_link->impl().plots.link.get(); }), errors);
+            script::foc::StoryPlotAccess([story_link] { return story_link->impl().plots.link.get(); }), errors, story_token_names(players));
         if (!errors.empty()) return core::Result<void>::failure(errors.front());
         implemented.push_back("Get_Story_Plot");
         std::map<std::uint64_t, std::string> planets;
@@ -1114,6 +1154,22 @@ void GalacticStoryScripts::evaluate_scoring_definitions(const auth::SessionConfi
         scoring_notes_.push_back("scoring definitions: " + scoring_module_ + " did not run: " + posted.error().message);
         return;
     }
+    // #8532: the game starts the scoring script's Galactic mode at campaign start; its handler publishes values (the map
+    // name) the story scripts read before any plot runs. It follows the definitions in the same service.
+    if (!players.campaign_name.empty()) {
+        auth::ScriptEvent mode;
+        mode.key = {scheduler.value().completed_tick() + 1, auth::first_simulation_producer, entry.instance, 1};
+        mode.target = entry.instance;
+        mode.kind = auth::ScriptEvent::Kind::call;
+        mode.name = "Game_Mode_Starting_Event";
+        // The engine names the campaign in upper case (debug build log: "Mode Galactic (SANDBOX_EQUAL_FOOTING_EMPIRE)" for the authored
+        // Sandbox_Equal_Footing_Empire); mod scripts key their tables on that spelling.
+        mode.arguments = {auth::Value::text("Galactic"), auth::Value::text(upper_text(players.campaign_name))};
+        if (auto posted = scheduler.value().submit_event(std::move(mode)); !posted) {
+            scoring_notes_.push_back("scoring definitions: " + scoring_module_ + " mode start did not run: " + posted.error().message);
+            return;
+        }
+    }
     auth::ServiceOptions options;
     options.time_tick = 1;
     const sim::InlineExecutor executor;
@@ -1157,7 +1213,7 @@ core::Result<std::shared_ptr<const GalacticStoryScripts>> GalacticStoryScripts::
         return false;
     };
     for (const auto& [path, text] : out->modules_)
-        if (names_symbol(text, "Spawn_Unit") || names_symbol(text, "Prevent_AI_Usage")) { out->uses_immediate_effects_ = true; break; }
+        if (names_symbol(text, "Spawn_Unit") || names_symbol(text, "Prevent_AI_Usage") || names_symbol(text, "Give_Money")) { out->uses_immediate_effects_ = true; break; }
     for (const auto& [path, text] : out->modules_)
         if (names_symbol(text, "EvaluatePerception")) { out->uses_perception_ = true; break; } // GA-13
     // #7073: the scoring module is pinned here; its definitions run once, first, in an instance of their own when the scheduler is made.
@@ -1275,10 +1331,75 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         if (found == ratings.end()) return Values::failure(problem("Get_Combat_Rating requires a type with a combat power metric"));
         return Values::success({auth::Value::number(found->second)});
     }); !added) return added;
+    // WST-98 (legacy #6826): Assemble_Fleet(list). One table of live game objects, all at one planet; it answers the fleet they end up in. The
+    // units of one fleet, or that fleet itself, assemble to it without a change of the world. Merging two fleets or lifting a landed unit
+    // into orbit changes the world, which a story script does not stage yet: that is a named fault, never a half assembly. A unit of a fleet
+    // in transit, units at different planets, an empty or mistyped list and a dead object are the faults of the debug build.
+    if (auto added = scheduler.register_binding("Assemble_Fleet", [reader](auth::BindingContext&, const auth::ValueList& args) -> Values {
+        const auto unsupported = [](std::string message) {
+            auto error = problem(std::move(message));
+            error.code = std::string(auth::codes::unsupported_api);
+            return Values::failure(std::move(error));
+        };
+        if (args.size() != 1) return Values::failure(problem("Assemble_Fleet -- invalid number of parameters. Expected 1, got " + std::to_string(args.size()) + "."));
+        const auto* list = std::get_if<std::vector<auth::Value>>(&args[0].data);
+        if (!list) return Values::failure(problem("Assemble_Fleet -- invalid type for parameter 1. Expected lua table of units."));
+        if (list->empty()) return Values::failure(problem("Assemble_Fleet -- table of units to assemble is empty."));
+        const auto snapshot = reader ? reader() : nullptr;
+        if (!snapshot) return Values::failure(problem("Assemble_Fleet: the galaxy is not available"));
+        const auto fleets = snapshot->fleets();
+        const auto planets = snapshot->planets();
+        std::optional<sim::galactic::FleetId> assembled;
+        sim::galactic::PlanetId at{};
+        for (const auto& item : *list) {
+            const auto* object = std::get_if<auth::Handle>(&item.data);
+            if (!object || object->kind != script::foc::handle_game_object)
+                return Values::failure(problem("Assemble_Fleet -- unexpected type found in table of units to assemble. These should all be game objects"));
+            const sim::galactic::Fleet* fleet = nullptr;
+            bool member = false;
+            for (const auto& row : fleets) {
+                if (row.id == object->id) { fleet = &row; break; }
+                if (std::any_of(row.members.begin(), row.members.end(), [&](const auto& entry) { return entry.id == object->id; })) {
+                    fleet = &row;
+                    member = true;
+                    break;
+                }
+            }
+            if (!fleet) {
+                // Not a fleet and in none: a planet has no container and takes no part; a live actor outside every fleet is landed or
+                // on a planet's surface; anything else is dead or unknown.
+                if (std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == object->id; })) continue;
+                const auto actors = snapshot->actor_records();
+                const auto found = std::find_if(actors.begin(), actors.end(), [&](const auto& row) { return row.id == object->id; });
+                if (found == actors.end() || found->dead || found->delete_pending)
+                    return Values::failure(problem("Assemble_Fleet -- dead object found in table of units to assemble."));
+                return unsupported("Assemble_Fleet: lifting a landed unit into orbit is not hosted for story scripts yet");
+            }
+            if (fleet->motion.transit) {
+                if (member) return Values::failure(problem("Assemble_Fleet -- a unit is in a fleet that is in transit."));
+                continue; // a fleet in transit has no planet as its container
+            }
+            if (!assembled) {
+                assembled = fleet->id;
+                at = fleet->orbit;
+                continue;
+            }
+            if (fleet->orbit != at) return Values::failure(problem("Assemble_Fleet -- failed because not all units are at the same planet"));
+            if (fleet->id != *assembled) return unsupported("Assemble_Fleet: merging fleets is not hosted for story scripts yet");
+        }
+        if (!assembled) return Values::success({});
+        return Values::success({auth::Value{auth::Handle{script::foc::handle_game_object, *assembled}}});
+    }); !added) return added;
     // GA-13: EvaluatePerception(name, player[, object]) as for object scripts (GOL-17), over the completed world. A planet
     // is itself; another object stands for the planet it is on. An equation or lookup it cannot answer is a script error.
+    std::map<std::string, sim::galactic::TypeId, std::less<>> type_ids;
+    for (const auto* list : {&players.types, &players.unplaced_types})
+        for (const auto& [name, id] : *list) {
+            const auto [at, inserted] = type_ids.try_emplace(upper_text(name), id);
+            if (!inserted && id < at->second) at->second = id;
+        }
     return scheduler.register_binding("EvaluatePerception", [reader, handle_at, perception = players.perception,
-            incomes = players.planet_base_income, seed = players.seed](auth::BindingContext&, const auth::ValueList& args) -> Values {
+            incomes = players.planet_base_income, seed = players.seed, type_ids = std::move(type_ids)](auth::BindingContext&, const auth::ValueList& args) -> Values {
         const auto* name = args.empty() ? nullptr : std::get_if<std::string>(&args[0].data);
         const auto* player = handle_at(args, 1, script::foc::handle_player);
         if (!name || !player) return Values::failure(problem("EvaluatePerception expects a name and a player"));
@@ -1301,7 +1422,7 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         std::string why;
         std::uint64_t visited = 0;
         const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
-            seed, why, visited, &incomes);
+            seed, why, visited, &incomes, &type_ids);
         if (!value) {
             auto error = problem("EvaluatePerception(" + *name + "): " + why);
             error.code = std::string(auth::codes::unsupported_api);
@@ -1346,6 +1467,7 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
         };
     if (auto added = auth::register_shared_global_values(scheduler.value(), std::move(globals)); !added)
         return Result::failure(added.error());
+    if (auto added = auth::register_string_compare(scheduler.value()); !added) return Result::failure(added.error());
     // RGC-190..199: the weighted list and the two random calls. Everything else the stock and mod story starts need
     // that this host does not implement faults by name below.
     if (auto added = story_random::register_story_random(scheduler.value(), multiplayer); !added) return Result::failure(added.error());
@@ -1361,7 +1483,72 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
     if (auto added = scheduler.value().register_binding("Get_Game_Mode", [](auth::BindingContext&, const auth::ValueList&) {
         return core::Result<auth::ValueList>::success({auth::Value::text("Galactic")});
     }); !added) return Result::failure(added.error());
+
     if (auto added = register_player_is_human(scheduler.value(), players); !added) return Result::failure(added.error());
+    // #7132: the player reads and effects the mods' story scripts make. Reads answer the published snapshot; effects are staged as a story
+    // reward the session applies in its ordered commit (verb_story_effect), never written from Lua.
+    {
+        std::map<std::uint64_t, std::string> factions_by_player;
+        for (const auto& player : players.players) factions_by_player.emplace(player.id, player.faction);
+        std::map<std::uint64_t, std::string> type_names_by_id;
+        for (const auto& [name, id] : players.types) type_names_by_id.try_emplace(id, name);
+        const auto registered_player = [factions = factions_by_player](const auth::ValueList& arguments, std::string_view api)
+                -> core::Result<std::uint64_t> {
+            const auto* self = arguments.empty() ? nullptr : std::get_if<auth::Handle>(&arguments.front().data);
+            if (!self || self->kind != script::foc::handle_player || !factions.contains(self->id))
+                return core::Result<std::uint64_t>::failure(problem(std::string(api) + " requires a registered player"));
+            return core::Result<std::uint64_t>::success(self->id);
+        };
+        for (const auto& [method, credits] : std::array<std::pair<std::string_view, bool>, 2>{{{"Get_Credits", true}, {"Get_Tech_Level", false}}}) {
+            if (auto added = scheduler.value().register_method(script::foc::handle_player, std::string(method),
+                [registered_player, snapshot_reader = reader, credits, method](auth::BindingContext&, const auth::ValueList& arguments) {
+                    using ReadResult = core::Result<auth::ValueList>;
+                    const auto player = registered_player(arguments, method);
+                    if (!player) return ReadResult::failure(player.error());
+                    const auto snapshot = snapshot_reader ? snapshot_reader() : nullptr;
+                    const auto* economy = snapshot && snapshot->player_economy() ? &*snapshot->player_economy() : nullptr;
+                    if (!economy) return ReadResult::failure(problem(std::string(method) + ": the galactic economy is not available"));
+                    for (const auto& row : economy->players) {
+                        if (row.player != player.value()) continue;
+                        if (credits) return ReadResult::success({auth::Value::number(script::numeric::from_fixed(row.credits))});
+                        return ReadResult::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(row.current_tech)))});
+                    }
+                    return ReadResult::failure(problem(std::string(method) + ": the player has no account"));
+                }); !added) return Result::failure(added.error());
+        }
+        const auto stage = [registered_player, factions = factions_by_player, type_names = type_names_by_id](
+                auth::BindingContext& context, const auth::ValueList& arguments, std::string_view api, std::string reward, bool type_argument)
+                -> core::Result<auth::ValueList> {
+            using StageResult = core::Result<auth::ValueList>;
+            const auto player = registered_player(arguments, api);
+            if (!player) return StageResult::failure(player.error());
+            if (arguments.size() != 2) return StageResult::failure(problem(std::string(api) + " requires one argument"));
+            std::string first, second;
+            if (type_argument) {
+                const auto* type = std::get_if<auth::Handle>(&arguments[1].data);
+                if (!type || type->kind != script::foc::handle_type || !type_names.contains(type->id))
+                    return StageResult::failure(problem(std::string(api) + " requires a registered object type"));
+                first = type_names.at(type->id);
+            } else {
+                const auto* level = std::get_if<script::numeric::LuaNumber>(&arguments[1].data);
+                const auto value = level ? script::numeric::to_fixed(*level) : core::Result<sim::math::Fixed>::failure(problem("not a number"));
+                if (!value || value.value().raw() < 0 || value.value().raw() % sim::math::Fixed::scale != 0)
+                    return StageResult::failure(problem(std::string(api) + " requires a non-negative whole level"));
+                first = factions.at(player.value());
+                second = std::to_string(value.value().raw() / sim::math::Fixed::scale);
+            }
+            context.issue_command(std::string(verb_story_effect), {auth::Value::text(std::move(reward)), auth::Value::text(std::to_string(player.value())),
+                auth::Value::text(std::move(first)), auth::Value::text(std::move(second))});
+            return StageResult::success({});
+        };
+        for (const auto& [method, reward, type_argument] : std::array<std::tuple<std::string_view, std::string_view, bool>, 3>{{
+                {"Lock_Tech", "LOCK_UNIT", true}, {"Unlock_Tech", "BUILDABLE_UNIT", true}, {"Set_Tech_Level", "SET_TECH_LEVEL", false}}}) {
+            if (auto added = scheduler.value().register_method(script::foc::handle_player, std::string(method),
+                [stage, method, reward, type_argument](auth::BindingContext& context, const auth::ValueList& arguments) {
+                    return stage(context, arguments, method, std::string(reward), type_argument);
+                }); !added) return Result::failure(added.error());
+        }
+    }
     if (auto added = scheduler.value().register_method(script::foc::handle_player, "Get_Difficulty",
         [difficulties = std::move(difficulties)](auth::BindingContext&, const auth::ValueList& arguments) {
             using DifficultyResult = core::Result<auth::ValueList>;
@@ -1480,11 +1667,32 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
             }
             return Prevent::success({});
         }); !added) return Result::failure(added.error());
+    // #7132: Player.Give_Money and a game object's Despawn, through the same ordered immediate effects as Spawn_Unit and Prevent_AI_Usage
+    // (the object-script host binds both the same way). Arguments are checked before anything is asked of the world.
+    if (auto added = scheduler.value().register_method(script::foc::handle_player, "Give_Money",
+        [](auth::BindingContext& context, const auth::ValueList& arguments) {
+            using Cash = core::Result<auth::ValueList>;
+            const auto* player = arguments.size() == 2 ? std::get_if<auth::Handle>(&arguments[0].data) : nullptr;
+            const auto* amount = arguments.size() == 2 ? std::get_if<script::numeric::LuaNumber>(&arguments[1].data) : nullptr;
+            if (!player || player->kind != script::foc::handle_player || !amount) return Cash::failure(problem("Give_Money requires a player and numeric amount"));
+            auto result = context.apply_immediate("galactic.give_money", arguments);
+            if (!result) return result;
+            return Cash::success({});
+        }); !added) return Result::failure(added.error());
+    if (auto added = scheduler.value().register_method(script::foc::handle_game_object, "Despawn",
+        [](auth::BindingContext& context, const auth::ValueList& arguments) {
+            using Gone = core::Result<auth::ValueList>;
+            const auto* object = arguments.size() == 1 ? std::get_if<auth::Handle>(&arguments[0].data) : nullptr;
+            if (!object || object->kind != script::foc::handle_game_object) return Gone::failure(problem("Despawn requires an object"));
+            auto result = context.apply_immediate("galactic.object_despawn", arguments);
+            if (!result) return result;
+            return Gone::success({});
+        }); !added) return Result::failure(added.error());
     // WST-56: the sub-plot scripts edit their plots (Lock_List/Unlock_List set the reward parameter, then send the event).
     {
         std::vector<core::Diagnostic> errors;
         script::foc::detail::register_story_plot_bindings(scheduler.value(),
-            script::foc::StoryPlotAccess([link] { return link->impl().plots.link.get(); }), errors);
+            script::foc::StoryPlotAccess([link] { return link->impl().plots.link.get(); }), errors, story_token_names(players));
         if (!errors.empty()) return Result::failure(errors.front());
     }
     // WST-37/55: Story_Event(name[, object]) stages a STORY_AI_NOTIFICATION broadcast. The debug build's
@@ -1559,7 +1767,8 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
     for (const std::string_view sink : {"_OuputDebug", "_ScriptMessage", "_CustomScriptMessage", "_MessagePopup", "DumpCallStack"})
         if (auto added = scheduler.value().register_binding(sink, [](auth::BindingContext&, const auth::ValueList&) {
                 return core::Result<auth::ValueList>::success(auth::ValueList{}); }); !added) return Result::failure(added.error());
-    std::vector<std::string_view> implemented{"GlobalValue.Get", "GlobalValue.Set", "Get_Game_Mode", "Find_First_Object", "Find_Object_Type", "Spawn_Unit", "FindPlanet", "FindPlanet.Get_All_Planets", "EvaluatePerception", "Find_Player", "DiscreteDistribution.Create", "GameRandom", "_OuputDebug", "_ScriptMessage",
+
+    std::vector<std::string_view> implemented{"GlobalValue.Get", "GlobalValue.Set", "Get_Game_Mode", "Find_First_Object", "Find_Object_Type", "Spawn_Unit", "FindPlanet", "FindPlanet.Get_All_Planets", "EvaluatePerception", "Assemble_Fleet", "Find_Player", "DiscreteDistribution.Create", "GameRandom", "_OuputDebug", "_ScriptMessage",
         "_CustomScriptMessage", "_MessagePopup", "DumpCallStack", "Get_Story_Plot", "Story_Event", "Check_Story_Flag", "Letter_Box_In", "Letter_Box_Out"};
     // `Object`, `Target`, `Budget`, `FreeStore` and `PlayerObject` are variables of the scripts (Common_Base_Definitions
     // clears them), and the inventory's "Object.x" names are methods of the wrappers they hold; bound as global tables they

@@ -128,6 +128,7 @@ struct PlanetThumbnails::Impl final {
         std::optional<animation::Player> idle; // the first surface's clip: one pose drives every surface, as on the map
         animation::Pose pose;
         bool loop{true};
+        presentation::animation::RateMod idle_rate{}; // Idle_Anim_00_Rate_Mod of the planets that draw this model
         std::array<float, 6> box{}; // asset-space bind-pose bounds of the drawn surfaces
         std::uint64_t posed_frame{~0ULL};
     };
@@ -395,7 +396,7 @@ struct PlanetThumbnails::Impl final {
         if (state.content) {
             // Loop_Idle_Anim_00 of the planets that draw this model, as the map reads it.
             for (const auto& [id, art] : state.content->art)
-                if (const auto* view = planet_view(id); view && view->model == model) { resident.loop = art.loop_idle; break; }
+                if (const auto* view = planet_view(id); view && view->model == model) { resident.loop = art.loop_idle; resident.idle_rate = art.idle_rate; break; }
         }
         residents.insert_or_assign(path, std::move(resident));
         cells.set(path, Cells::Model::ready);
@@ -634,7 +635,7 @@ struct PlanetThumbnails::Impl final {
                     if (resident.idle) {
                         constexpr std::uint32_t subdivisions = 65536;
                         const auto frames = resident.idle->playable_frames();
-                        double position = clock * resident.idle->frames_per_second();
+                        double position = viewer::galactic::idle_rate_clock(clock, resident.idle_rate) * resident.idle->frames_per_second();
                         position = frames == 0 ? 0.0 : resident.loop ? std::fmod(position, static_cast<double>(frames))
                             : std::min(position, static_cast<double>(frames));
                         // A refused sample keeps the previous pose (the player leaves it intact).

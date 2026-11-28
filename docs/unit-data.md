@@ -376,6 +376,8 @@ speed and health constants (`Object_Max_*_Multiplier_Space` / `_Land`) and the a
 style (`Space_Automatic` / `Ground_Automatic`). A land table ends its encoding with a
 `land-domain-variants-v1` record holding the domain; a space table writes nothing, so its identity is
 unchanged.
+A table that holds lookup-only script-named types (SSU-09) writes a `script-named-types-v1` record before it, listing
+their sorted ids; a table without any writes nothing.
 
 Unresolved rows, notes, input files, source layers and host paths are not encoded.
 Relocating an install, or editing a tag the tables do not read, leaves the identity

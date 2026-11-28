@@ -20,6 +20,33 @@ void GalacticSession::Impl::sync_auto_spies(EntityId id, TypeId type, const Cens
     const auto world = sorted_planets();
     const bool present = live && !live->dead && !live->delete_pending && live->planet;
     const auto* center = present ? od::find(world, live->planet, [](const auto& p) { return p.id; }) : nullptr;
+    // WGUI-180/181: a transport linked to the planet's surface, and its direct cargo, form a group. The group's generic nearby query runs at
+    // the largest range of the group's sources and is strict; only for such a group is each source then compared INCLUSIVELY against its own
+    // range, so a planet exactly at a source's range is admitted when that range is below the group maximum (a source that carries the
+    // maximum stays strict). Every other path (a source on its own, a fleet member, a transport in an orbiting fleet) is strict at its own range.
+    math::Fixed group_maximum{};
+    bool linked_group = false;
+    if (present && observer) {
+        const auto row = std::lower_bound(observer->planets.begin(), observer->planets.end(), live->planet,
+            [](const auto& planet, auto planet_id) { return planet.planet < planet_id; });
+        const auto landed = [&](EntityId transport) {
+            return transport && row != observer->planets.end() && row->planet == live->planet && std::any_of(row->landed_transports.begin(),
+                row->landed_transports.end(), [&](const auto& value) { return value.id == transport && !value.delete_pending; });
+        };
+        const EntityId transport = landed(id) ? id : landed(live->container) ? live->container : EntityId{};
+        if (transport) {
+            linked_group = true;
+            const auto widen = [&](const CensusObject& member) {
+                if (member.dead || member.delete_pending) return;
+                const auto* member_profile = od::find(setup.ability_host->profiles, member.current_type, [](const auto& value) { return value.type; });
+                if (member_profile) for (const auto& other : member_profile->auto_spies)
+                    if (other.influence_range > group_maximum) group_maximum = other.influence_range;
+            };
+            for (const auto& own : profile->auto_spies) if (own.influence_range > group_maximum) group_maximum = own.influence_range;
+            if (const auto self = actor_records.find(transport); self != actor_records.end()) widen(self->second);
+            for (const auto& [member_id, member] : actor_records) if (member.container == transport && member_id != transport) widen(member);
+        }
+    }
     std::set<PlanetId> touched;
     for (const auto& spy : profile->auto_spies) {
         std::vector<bool> wanted_planet(planet_count, false);
@@ -30,6 +57,7 @@ void GalacticSession::Impl::sync_auto_spies(EntityId id, TypeId type, const Cens
                 const auto* at = od::find(world, target, [](const auto& p) { return p.id; });
                 // WGUI-24/102: nonpositive range stays local; a positive range is the nearby-planet query.
                 wanted_planet[t] = at && (spy.influence_range <= math::Fixed{} ? target == live->planet
+                    : linked_group ? od::nearby(center->position, at->position, group_maximum) && od::nearby(center->position, at->position, spy.influence_range, true)
                     : od::nearby(center->position, at->position, spy.influence_range));
             }
         }
@@ -55,5 +83,13 @@ void GalacticSession::Impl::sync_auto_spies(EntityId id, TypeId type, const Cens
             table, clock.galactic_frame);
     dirty[static_cast<std::size_t>(StateSection::observer)] = true;
     invalidate_observer_projection(false);
+}
+// WGUI-180/181: a transport linking to or leaving a planet's surface changes how its own and its cargo's range is compared, so the group
+// is evaluated again (idempotent, like every call of sync_auto_spies).
+void GalacticSession::Impl::resync_auto_spy_group(EntityId transport) {
+    if (!observer || !setup.ability_host || !transport) return;
+    const auto sync = [&](const CensusObject& row) { if (!row.dead && !row.delete_pending) sync_auto_spies(row.id, row.current_type, &row); };
+    if (const auto self = actor_records.find(transport); self != actor_records.end()) sync(self->second);
+    for (const auto& [member_id, member] : actor_records) if (member.container == transport && member_id != transport) sync(member);
 }
 } // namespace eawr::sim::galactic

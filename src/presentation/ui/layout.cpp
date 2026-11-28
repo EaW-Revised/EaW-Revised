@@ -239,8 +239,9 @@ ScrollPanelLayout scroll_panel_layout(const Viewport viewport, const ScrollPanel
 ButtonArtBand button_art_band(const double resting_height, const double state_height) noexcept {
     // No resting art: the state's art is the whole button, so art and caption share one centre line.
     if (resting_height <= 0.0) return ButtonArtBand{state_height > 0.0 ? state_height : 0.0, 0.0, state_height > 0.0 ? state_height : 0.0};
-    const double height = state_height > 0.0 ? state_height : resting_height;
-    return ButtonArtBand{height, (resting_height - height) / 2.0, resting_height};
+    // The original swaps only the texture of the resting rectangles on a state change, so every state's art is
+    // stretched into the resting height whatever its own size.
+    return ButtonArtBand{resting_height, 0.0, resting_height};
 }
 
 } // namespace eawr::presentation::ui

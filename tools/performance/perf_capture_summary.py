@@ -439,7 +439,7 @@ def evaluate_verdict(stats: dict) -> str:
     load = stats["tick_p95"] / stats["interval"] if stats["interval"] > 0 else 0.0
     w_sim = stats["lock_ms"] / stats["mean_tick"] if stats["mean_tick"] > 0 else 0.0
     w_ui = stats["ui_lock_ms"] / stats["mean_frame"] if stats["mean_frame"] > 0 else 0.0
-    cpu, others = stats.get("cpu"), stats.get("others")
+    cpu, others, lane = stats.get("cpu"), stats.get("others"), stats.get("lane")
     sim_rule, sim_text, sim_unknown = 0, "", False
     if sim_slow:
         phase = stats.get("top_phase") or "tick"
@@ -447,6 +447,8 @@ def evaluate_verdict(stats: dict) -> str:
             sim_rule, sim_text = 2, f"sim-bound: {phase} {stats.get('top_ms', 0.0):.1f} ms"
         elif w_sim >= 0.2:
             sim_rule, sim_text = 3, f"coupled: sim waits on frame (session lock {stats['lock_ms']:.1f} ms)"
+        elif lane is not None and stats["mean_tick"] > 0 and lane / stats["mean_tick"] >= 0.2:
+            sim_rule, sim_text = 11, f"sim-bound: waiting on the AI lane {lane:.1f} ms per tick"
         elif cpu is not None and cpu < 0.6 and others is not None and others >= 0.25:
             sim_rule, sim_text = 4, f"external: other processes {others * 100:.0f} %"
         elif cpu is not None and cpu < 0.6:
@@ -507,7 +509,9 @@ def window_stats(source: Source, frames: list, pc: list, budget: float, last_s: 
                  mean_tick=sum(totals) / len(totals), lock_ms=sum(t.lock for t in window) / len(window),
                  cpu=(sum(cpus) / len(cpus) if len(cpus) >= len(window) / 2 else None), top_phase=top,
                  top_ms=(sum(tally[top]) / len(tally[top]) if top else 0.0), budget=budget, frame_p95=0.0, mean_frame=0.0,
-                 ui_lock_ms=0.0, stale=0.0, gpu=None, render=None, main=None, others=None)
+                 ui_lock_ms=0.0, stale=0.0, gpu=None, render=None, main=None, others=None,
+                 lane=(sum(t.phases.get("ai_lane_wait", 0.0) for t in window) / len(window)
+                       if any("ai_lane_wait" in t.phases for t in window) else None))
     recent = [f for f in frames if f.t_us + last_s * 1e6 >= frames[-1].t_us] if frames else []
     if len(recent) >= 8:
         stats["frame_p95"] = percentile([f.ms for f in recent], 0.95)

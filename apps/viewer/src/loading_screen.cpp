@@ -212,11 +212,11 @@ bool EawrLoadingScreen::build(Node& host, Options options) {
     auto dialogs = data::ui::load_dialog_catalog(filesystem);
     if (!dialogs) { failure_ = core::format_diagnostic(dialogs.error()); return false; }
     resources.dialogs.emplace(std::move(dialogs).value());
-    auto atlas = assets::load_mega_texture_atlas(filesystem,
+    auto atlas = UiTextures::load_atlas(filesystem,
         "data/art/textures/" + resources.dialogs->skin.texture_file + ".mtd");
     if (!atlas) { failure_ = core::format_diagnostic(atlas.error()); return false; }
-    resources.atlas.emplace(std::move(atlas).value());
-    resources.textures = std::make_unique<UiTextures>(*resources.atlas, filesystem);
+    resources.atlas.emplace(std::move(atlas.value().atlas));
+    resources.textures = std::move(atlas.value().textures);
     if (!resources.textures->page_failure().empty()) { failure_ = resources.textures->page_failure(); return false; }
     const std::filesystem::path cache = default_font_cache(resources.options.font_cache);
     const vfs::MountSpec font_spec{.layer_id = "font-cache", .data_root = cache,

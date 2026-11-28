@@ -33,10 +33,11 @@ using math::Fixed;
 constexpr std::int64_t one_raw = Fixed::scale;
 constexpr std::int64_t multiplier_limit_raw = max_damage_multiplier * Fixed::scale;
 constexpr std::int64_t health_limit_raw = max_durability_health * Fixed::scale;
-// The largest product of apply_hit: damage x curve value x armor multiplier, in whole units
-// (DG-26's out-of-combat factor is clamped to keep it).
-static_assert(max_hit_damage * max_damage_multiplier * max_damage_multiplier
-        <= std::numeric_limits<std::int64_t>::max() / Fixed::scale / 4,
+// The largest product of apply_hit: hit amount (saturated at max_hit_amount_whole, WAB-66) x curve value x armor
+// multiplier, in whole units (DG-26's out-of-combat factor is clamped to keep it).
+static_assert(max_hit_amount_whole * max_damage_multiplier * max_damage_multiplier
+        <= std::numeric_limits<std::int64_t>::max() / Fixed::scale / 4
+    && max_hit_damage <= max_hit_amount_whole,
     "the damage pipeline must stay in Q24");
 constexpr std::int64_t curve_x_limit_raw = std::int64_t{3600} * Fixed::scale;
 // The frames the retail curve sees for a unit never hit before (DG-05).
@@ -473,8 +474,8 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
     auto amount = std::max(hit.amount, Fixed{});
     // WHE-51: privileged script damage bypasses arrival protection, but still takes modes.
     if (!hit.bypass_take_damage_mode && hit.take_damage_multiplier.raw() != one_raw)
-        amount = q.mul(amount, hit.take_damage_multiplier);
-    if (hit.cause_damage_multiplier.raw() != one_raw) amount = q.mul(amount, hit.cause_damage_multiplier);
+        amount = scale_hit_amount(amount, hit.take_damage_multiplier);
+    if (hit.cause_damage_multiplier.raw() != one_raw) amount = scale_hit_amount(amount, hit.cause_damage_multiplier);
     const bool combat_damage = hit.projectile || hit.kind != HitKind::ordinary;
     if (hit.projectile) {
         if (hit.allow_diminishing_firepower && hit.internal_damage_misc) {

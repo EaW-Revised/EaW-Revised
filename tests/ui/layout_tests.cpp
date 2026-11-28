@@ -657,22 +657,20 @@ void scroll_panel_contracts() {
     expect(layout::scroll_panel_layout({0, 0}, story).panel == PixelRect{}, "#6065: a zero viewport gives an empty layout");
 }
 
-// UI-B1: a state's art taller than the resting art grows round the rectangle's centre line.
+// UI-B1: every state's art is stretched into the resting art's height (legacy #8675).
 void button_art_contracts() {
     const auto same = layout::button_art_band(32.0, 32.0);
     expect(same.height == 32.0 && same.top == 0.0 && same.caption_height == 32.0,
            "UI-B1: equal art draws on the rectangle and the caption centres in it (retail draws as before)");
     const auto glow = layout::button_art_band(32.0, 64.0);
-    expect(glow.height == 64.0 && glow.top == -16.0 && glow.caption_height == 32.0,
-           "UI-B1: taller art grows equally above and below; the caption keeps the rectangle's height");
-    expect(near(glow.top + glow.height / 2.0, glow.caption_height / 2.0, 1e-9),
-           "UI-B1: the art's centre line is the caption's centre line");
+    expect(glow.height == 32.0 && glow.top == 0.0 && glow.caption_height == 32.0,
+           "UI-B1: taller state art is stretched into the resting height, never over the next row");
     const auto odd = layout::button_art_band(33.0, 64.0);
-    expect(near(odd.top, -15.5, 1e-9) && near(odd.top + odd.height / 2.0, 16.5, 1e-9),
-           "UI-B1: an odd size difference splits equally (half units)");
+    expect(odd.height == 33.0 && odd.top == 0.0 && odd.caption_height == 33.0,
+           "UI-B1: an odd resting height is kept as it is");
     const auto smaller = layout::button_art_band(32.0, 16.0);
-    expect(smaller.height == 16.0 && smaller.top == 8.0 && smaller.caption_height == 32.0,
-           "UI-B1: a smaller state's art stays on the centre line");
+    expect(smaller.height == 32.0 && smaller.top == 0.0 && smaller.caption_height == 32.0,
+           "UI-B1: a smaller state's art is stretched to the resting height too");
     const auto none = layout::button_art_band(32.0, 0.0);
     expect(none.height == 32.0 && none.top == 0.0 && none.caption_height == 32.0,
            "UI-B1: a state without art uses the resting height");

@@ -104,6 +104,21 @@ public:
     [[nodiscard]] virtual std::optional<std::string> published_ai_sync_hash() const { return std::nullopt; }
     // Async AI: frames to add to the world's galactic frame while the current virtual tick of a batch is serviced.
     [[nodiscard]] virtual std::uint64_t frame_offset() const noexcept { return 0; }
+    // The frame the AI's service runs on, given the world's frame at the call. An engine whose window body runs later than its cut
+    // answers from its cut, never from the world's frame at the call.
+    [[nodiscard]] virtual std::uint64_t service_frame(std::uint64_t world_frame) const noexcept { return world_frame + frame_offset(); }
+    // Async AI (late inline test schedule): finish the window body that is cut but not run yet, so the AI state a save or a
+    // battle entry reads is the one an early run would hold. `run` is one service of the AI scheduler on the given executor. The
+    // body's report is kept and reaches the session at the tick it would have run. Nothing to do when no body waits.
+    [[nodiscard]] virtual core::Result<void> settle(sim::galactic::GalacticSession&, ScriptScheduler&,
+        const std::function<core::Result<ServiceReport>(const sim::PartitionExecutor&)>&) { return core::Result<void>::success(); }
+    // Async AI (step 4, the lane thread): one service of the AI scheduler that reads nothing of the live session (the engine answers from its
+    // cut), which the engine may run on its own thread; and whether a window body is running there now (the session then leaves the AI
+    // scheduler alone: its instance list is read from the last copy).
+    virtual void bind_lane_runner(std::function<core::Result<ServiceReport>(const sim::PartitionExecutor&)>) {}
+    [[nodiscard]] virtual bool body_in_flight() const noexcept { return false; }
+    // Called at the start of every session step (diagnostic join points of the lane thread; nothing by default).
+    [[nodiscard]] virtual core::Result<void> before_step(ScriptScheduler&) { return core::Result<void>::success(); }
     // Generic hosts follow world service. A retained galactic manager may admit
     // due planning alone under processing suppression during auto-resolve.
     [[nodiscard]] virtual bool admits_service(const sim::galactic::GalacticTick& tick) const noexcept {
@@ -194,6 +209,9 @@ public:
     [[nodiscard]] std::uint64_t verified_script_hash_reuse_count() const noexcept;
     [[nodiscard]] bool script_hash_reuse_verification_enabled() const noexcept;
     [[nodiscard]] bool uses_sync_hash() const noexcept;
+    // Async AI late inline test schedule: finish the AI window body that was cut but not run, before anything reads the AI state
+    // (the saves, the child entry). A no-op on every other schedule and when no body waits.
+    [[nodiscard]] core::Result<void> settle_ai();
     // Separate shared-scheduler persistence blobs, at the completed barrier.
     [[nodiscard]] core::Result<std::string> save_story();
     [[nodiscard]] core::Result<GalacticScriptSave> save_scripts();

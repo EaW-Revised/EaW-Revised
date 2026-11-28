@@ -77,7 +77,7 @@ public:
         const data::ui::DialogCatalog* dialogs{};
         const presentation::ui::ThemeModel* theme_model{};
         godot::Ref<godot::Theme> theme;
-        const FontProvider* fonts{};
+        FontProvider* fonts{}; // the credits screen draws with it (FES-08); owned by the setup screen
     };
     [[nodiscard]] UiResources ui_resources() const;
     // The shell opens the screen at the single-player or the LAN connection and closes it again.
@@ -99,6 +99,9 @@ public:
     void enable_back(const std::string& caption);
     [[nodiscard]] godot::BaseButton* back_button() const;
     [[nodiscard]] bool take_back();
+    // #8590: a campaign or saved game is starting and the setup screen stays hidden behind it: drops the CPU copies of
+    // the UI atlas page and pictures. The next screen that needs one reloads it. Returns the bytes released.
+    std::uint64_t release_for_campaign();
 private:
     struct State;
     std::unique_ptr<State> state_;

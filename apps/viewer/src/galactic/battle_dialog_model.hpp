@@ -1,5 +1,7 @@
 #pragma once
 
+#include "eawr/data/retail_values.hpp"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -15,7 +17,8 @@
 namespace eawr::viewer::galactic {
 
 enum class BattleDialogPhase { hidden, choice, progress, summary };
-enum class BattleChoice { fight, auto_resolve, retreat, continue_galaxy, invade };
+// join_first / join_second: the local seat joins the player team (the default side) or the other side (D11).
+enum class BattleChoice { fight, auto_resolve, retreat, continue_galaxy, invade, join_first, join_second };
 // The owner retains the last returned result and the last automatic outcome
 // independently. Dismissing one must keep the other slot's dismissal intact.
 struct BattleSummaryAcknowledgements {
@@ -46,6 +49,13 @@ struct CampaignResultType {
     // WGP-115: resolved UTF-16 display units, before UTF-8 rendering.
     std::u16string lexical_name{};
 };
+// AU-80, AU-82: a result type's authored score cost or combat power. An empty or TBD value (Thrawn's Revenge
+// authors `<AI_Combat_Power></AI_Combat_Power>` on its skirmish templates) leaves the default of zero; any other
+// text reads as the retail float parse, never as an error.
+inline void read_result_number(const std::string_view raw_text, double& target) {
+    if (const auto number = eawr::data::retail::float_value(raw_text))
+        target = static_cast<double>(number->value.raw()) / static_cast<double>(eawr::sim::math::Fixed::scale);
+}
 struct CampaignLoss {
     std::string type, name; // WAR-88 original type name, not tactical numeric ID
     std::uint64_t count{};
@@ -98,6 +108,11 @@ struct BattleDialogView {
     std::uint64_t invasion_fleet{}, invasion_planet{};
     std::vector<std::string> advisor;
     std::string tactical_refusal_code, tactical_refusal;
+    // D11 (owner 11-23, legacy #8082): the local seat's faction is not in the battle, so it chooses a side before the
+    // battle starts. join_sides is {the player team (the default for no choice), the other side}; pending_countdown holds
+    // the whole seconds left. The two buttons of the pending shell join them.
+    bool join{}, join_allowed{};
+    std::array<BattleDialogSide, 2> join_sides;
     friend bool operator==(const BattleDialogView&, const BattleDialogView&) = default;
 };
 
@@ -105,6 +120,11 @@ struct BattleDialogView {
 // inserts the separator itself and appends the published whole-second timer.
 inline std::string pending_battle_title(const BattleDialogView& view,
     const std::function<std::string(std::string_view)>& text) {
+    if (view.join) {
+        auto value = view.planet + ": " + text("TEXT_EAWR_BATTLE_JOIN_PENDING");
+        if (view.pending_countdown) value += " " + std::to_string(*view.pending_countdown);
+        return value;
+    }
     if (!view.pending_multiplayer)
         return view.planet + text(view.pending_land ? "TEXT_TACTICAL_LAND_BATTLE_IS_PENDING"
             : "TEXT_TACTICAL_SPACE_BATTLE_IS_PENDING");
@@ -120,6 +140,16 @@ inline std::string battle_tactical_report_json(const BattleDialogView& view,
     return std::string("{\"available\":") + (view.tactical_available ? "true" : "false")
         + ",\"code\":" + quote(view.tactical_refusal_code)
         + ",\"reason\":" + quote(view.tactical_refusal) + "}";
+}
+
+// D11: the caption of one of the two join buttons, "Join <faction>" from the text table.
+inline std::string battle_join_caption(const BattleDialogView& view, std::size_t side,
+    const std::function<std::string(std::string_view)>& text) {
+    return text("TEXT_EAWR_BATTLE_JOIN") + " " + view.join_sides[side < 2 ? side : 0].name;
+}
+// D11: a join button is live while the seat's join is open and nothing was sent yet.
+inline bool battle_join_enabled(const BattleDialogView& view, bool submitted) {
+    return view.join && view.phase == BattleDialogPhase::choice && view.join_allowed && !submitted;
 }
 
 inline bool battle_auto_enabled(const BattleDialogView& view, bool submitted) {

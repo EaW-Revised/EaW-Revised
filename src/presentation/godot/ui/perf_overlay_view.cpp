@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <iomanip>
 #include <sstream>
+#include <string>
+#include <vector>
 
 using namespace godot;
 
@@ -52,6 +54,72 @@ const Color dim_colour(0.7F, 0.72F, 0.75F, 1.0F);
 [[nodiscard]] Color cost_colour(const double ms) {
     if (ms <= model::perf_frame_budget_ms + 0.5) return good_colour;
     return ms <= model::perf_tick_budget_ms + 0.5 ? warn_colour : bad_colour;
+}
+
+// One row of the diagnostics section: its text and colour.
+struct DiagRow final {
+    String text;
+    Color colour;
+};
+
+// Splits `text` at spaces into at most `max_lines` lines no wider than `width` (the last line is cut with no ellipsis).
+void wrap_rows(std::vector<DiagRow>& rows, const std::string& text, const Ref<Font>& font, const int size, const float width,
+               const std::size_t max_lines, const Color& colour) {
+    std::size_t lines = 0;
+    std::string line;
+    const auto flush = [&] {
+        if (line.empty()) return;
+        rows.push_back({String::utf8(line.c_str()), colour});
+        line.clear();
+        ++lines;
+    };
+    std::size_t at = 0;
+    while (at < text.size() && lines < max_lines) {
+        const std::size_t end = text.find(' ', at);
+        const std::string word = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? text.size() : end + 1;
+        const std::string candidate = line.empty() ? word : line + " " + word;
+        if (!line.empty() && font->get_string_size(String::utf8(candidate.c_str()), HORIZONTAL_ALIGNMENT_LEFT, -1, size).x > width) {
+            flush();
+            if (lines >= max_lines) return;
+            line = word;
+        } else {
+            line = candidate;
+        }
+    }
+    if (lines < max_lines) flush();
+}
+
+[[nodiscard]] Color verdict_colour(const core::perf_diag::VerdictKind kind) {
+    using core::perf_diag::VerdictKind;
+    switch (kind) {
+    case VerdictKind::ok: return good_colour;
+    case VerdictKind::idle: return dim_colour;
+    case VerdictKind::unknown: return warn_colour;
+    default: return bad_colour;
+    }
+}
+
+// The VERDICT, HITCHES and PATTERN rows of the F3 view (#8058 P4); empty without a hub view.
+[[nodiscard]] std::vector<DiagRow> diag_rows(const core::perf_diag::HubView* view, const Ref<Font>& font, const int size,
+                                             const float width) {
+    std::vector<DiagRow> rows;
+    if (view == nullptr) return rows;
+    wrap_rows(rows, "VERDICT " + view->verdict_line, font, size, width, 3, verdict_colour(view->verdict.kind));
+    if (!view->inputs_line.empty()) wrap_rows(rows, view->inputs_line, font, size, width, 2, dim_colour);
+    char count[96];
+    std::snprintf(count, sizeof count, "HITCHES tick %llu  frame %llu", static_cast<unsigned long long>(view->tick_hitches),
+                  static_cast<unsigned long long>(view->frame_hitches));
+    rows.push_back({String(count), text_colour});
+    if (view->hitches.empty()) rows.push_back({String("none yet"), dim_colour});
+    for (const auto& hitch : view->hitches) wrap_rows(rows, hitch.text, font, size, width, 2, warn_colour);
+    if (view->sim_pattern.empty() && view->frame_pattern.empty()) {
+        rows.push_back({String("PATTERN none yet (needs five hitches)"), dim_colour});
+    } else {
+        if (!view->sim_pattern.empty()) wrap_rows(rows, "sim " + view->sim_pattern, font, size, width, 3, text_colour);
+        if (!view->frame_pattern.empty()) wrap_rows(rows, "render " + view->frame_pattern, font, size, width, 3, text_colour);
+    }
+    return rows;
 }
 
 [[nodiscard]] Color fps_colour(const double fps) {
@@ -172,6 +240,7 @@ void EawrPerfOverlay::draw_overlay() {
     const float gap = unit * 0.5F;
     const float big_row = font->get_height(big) * 1.05F;
     const float small_row = font->get_height(small) * 1.05F;
+    const std::vector<DiagRow> diag = diag_rows(diag_, font, small, width - 2.0F * pad);
     // The degraded-route hint is built once per frame and used for both the panel height and the row.
     const std::string route_hint = network_ ? model::net_route_hint(*network_) : std::string();
     const float height = pad * 2.0F + (big_row + small_row + graph_height + gap) * 2.0F + small_row + small_row + small_row + small_row + small_row
@@ -179,6 +248,7 @@ void EawrPerfOverlay::draw_overlay() {
         + (network_ ? small_row * static_cast<float>(4 + 2 * network_->peers.size() + (route_hint.empty() ? 0 : 1)
             + (network_->input_delay_ticks ? 1 + network_->peers.size() : 0)) + gap : 0.0F)
         + (degradation_.empty() ? 0.0F : small_row)
+        + (diag.empty() ? 0.0F : small_row * static_cast<float>(diag.size()) + gap)
         + (render_categories::enabled ? small_row * 5.0F : 0.0F);
 
     panel_rect_ = Rect2(margin, margin, width, height);
@@ -265,6 +335,12 @@ void EawrPerfOverlay::draw_overlay() {
     }
     graph(stats_.tick_graph(graph_columns), nice_scale(now.tick_worst_ms, tick_scales));
     y += graph_height + gap;
+    // #8058 P4: verdict, hitches and pattern, read from the diagnostics hub (developer view only).
+    for (const DiagRow& row : diag) {
+        text(row.text, small, row.colour, HORIZONTAL_ALIGNMENT_LEFT);
+        y += small_row;
+    }
+    if (!diag.empty()) y += gap;
     // #4043: network section, the verdict first.
     if (network_) {
         const model::NetVerdict verdict = model::net_verdict(*network_);
@@ -388,7 +464,8 @@ std::string EawrPerfOverlay::report_json() const {
             output << (index == 0 ? "" : ", ") << "{\"name\": \"" << phase.name << "\", \"ms\": " << phase.ms << "}";
         }
     }
-    output << "], \"draw_calls\": " << draw_calls_ << ", \"visible_units\": ";
+    output << "], \"diag\": " << (diag_ != nullptr ? core::perf_diag::hub_view_json(*diag_) : std::string("null"))
+           << ", \"draw_calls\": " << draw_calls_ << ", \"visible_units\": ";
     if (visible_units_) output << *visible_units_;
     else output << "null";
     if (render_categories::enabled) {

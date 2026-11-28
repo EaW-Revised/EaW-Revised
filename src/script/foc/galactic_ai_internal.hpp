@@ -3,6 +3,8 @@
 #include "galactic_ai.hpp"
 #include "eawr/core/record_digest.hpp"
 
+#include <atomic>
+
 namespace eawr::script::foc::galactic_ai {
 inline core::Diagnostic lifecycle_error(std::string message) {
     core::Diagnostic error;
@@ -17,7 +19,7 @@ struct Manager::Impl {
     LifecycleState state;
     AsyncSchedule schedule{synchronous_reference_schedule};
     std::uint32_t virtual_tick{1}; // batch driver: the 1-based virtual tick before_service serves next
-    std::uint64_t last_served_tick{}; // the world tick the lifecycle last served (before_service); diagnostics only, never saved or hashed
+    std::atomic<std::uint64_t> last_served_tick{}; // diagnostic tick only; never saved, hashed, or used to publish AI state
     std::string configuration_digest;
     core::RecordDigest records;
     void update_record(gc::PlayerId player = 0);

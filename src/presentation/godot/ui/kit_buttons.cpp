@@ -44,15 +44,19 @@ void EawrUiButton::_draw() {
     const auto tallest = [](const Ref<Texture2D>& a, const Ref<Texture2D>& b, const Ref<Texture2D>& c) {
         return std::max({size_of(a).y, size_of(b).y, size_of(c).y});
     };
-    // UI-B1: the rectangle is as high as the resting art; a taller art of another state (a mod's glow round a
-    // hovered, pressed or disabled button) grows round the rectangle's centre line instead of pushing the
-    // caption and the frame down over the next row.
+    // UI-B1: the rectangle is as high as the resting art and every state's art is stretched into the resting
+    // geometry, as the original swaps only the textures of its three resting rectangles: a mod's taller glow art
+    // round a hovered, pressed or disabled button never reaches the next row.
+    const Ref<Texture2D> resting_left = icon(*this, "Button_Left");
+    const Ref<Texture2D> resting_right = icon(*this, "Button_Right");
     const float resting = fit_to_rect_ ? get_size().y
-        : tallest(icon(*this, "Button_Left"), icon(*this, "Button_Middle"), icon(*this, "Button_Right"));
+        : tallest(resting_left, icon(*this, "Button_Middle"), resting_right);
     const auto band = eawr::presentation::ui::button_art_band(resting, fit_to_rect_ ? 0.0F : tallest(left, middle, right));
     const float height = static_cast<float>(band.height);
     const float top = static_cast<float>(band.top);
-    const Strip strip = strip_layout(Vector2(get_size().x, height > 0.0F ? height : get_size().y), left, right);
+    const Strip strip = strip_layout(Vector2(get_size().x, height > 0.0F ? height : get_size().y),
+                                     resting_left.is_valid() ? resting_left : left,
+                                     resting_right.is_valid() ? resting_right : right);
     const auto lowered = [top](Rect2 rect) { rect.position.y += top; return rect; };
     draw_piece(*this, left, lowered(strip.left));
     draw_piece(*this, middle, lowered(strip.middle));

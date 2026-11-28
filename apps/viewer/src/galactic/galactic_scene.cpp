@@ -414,7 +414,7 @@ void Overlay::release() {
 using namespace galactic_detail;
 
 bool GalacticMode::State::mount() {
-    if (options.setup_content && !options.restore_save && !options.lan_start) {
+    if (options.setup_content && !options.lan_start) {
         const auto& setup = *options.setup_content;
         if (!setup.filesystem || !setup.catalog || setup.profile.empty()) {
             failure = "the campaign setup content snapshot is incomplete";
@@ -450,7 +450,7 @@ bool GalacticMode::State::mount() {
     }
     std::vector<std::string> requested_layers;
     for (const auto& manifest : chain.value()) requested_layers.push_back(manifest.mount.layer_id);
-    if (options.setup_content && !options.restore_save && !options.lan_start) {
+    if (options.setup_content && !options.lan_start) {
         const auto& setup = *options.setup_content;
         if (setup.matches_chain(options.game_root, options.mod_root, profile, requested_layers)) {
             filesystem = setup.filesystem;

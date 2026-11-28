@@ -678,6 +678,9 @@ object; shown, it lists `fps`, `frame_ms`, `tick_ms`, their averages and worsts,
 draw calls and the overlay's own cost (`own_cost_ms`). `tests/presentation/renderer/test_live_session.py`
 checks the flag, the key and the report on a GPU host.
 
+The older tick graph reads `tick_costs_after` under the session mutex. The new
+verdict, hitch and pattern rows read the diagnostics hub instead.
+
 The GTX 970 overlay-cost fixture (legacy EAWR-972) uses Coruscant at 1280×720, two simulation workers and 240 ticks,
 with Godot `--max-fps 60`. Text refreshes at 10 Hz and draw commands at 20 Hz; uncapped FPS would
 spread their cost across more frames and hide work in the reported average. `own_cost_ms` measures

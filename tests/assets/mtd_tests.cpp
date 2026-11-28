@@ -309,6 +309,68 @@ int main(const int argc, char** argv) {
             "data/art/textures/both.tga");
         expect(explicit_page && explicit_page.value().page.format == PixelFormat::rgba8,
                "explicit page path resolves an otherwise ambiguous atlas");
+
+        // The split load (#8579): read, decode the page, bind. It must give what load_mega_texture_atlas gives, with
+        // the same diagnostics for a missing, corrupt, ambiguous or out-of-page atlas.
+        for (const char* path : {"data/art/textures/tgaatlas.mtd", "data/art/textures/ddsatlas.mtd"}) {
+            auto whole = load_mega_texture_atlas(mounted.value(), path);
+            auto stored = read_mega_texture_atlas(mounted.value(), path);
+            expect(bool(whole) && bool(stored), "the whole and the split load both read the atlas");
+            if (!whole || !stored) continue;
+            expect(!stored.value().page_bytes.empty() &&
+                       stored.value().page_bytes.size() == stored.value().page_source.stored_size &&
+                       stored.value().page_source.logical_path == whole.value().page.source.logical_path,
+                   "the split read keeps the page file's bytes and provenance");
+            auto page = decode_page(stored.value());
+            expect(bool(page), "the stored page decodes");
+            if (!page) continue;
+            auto bound = bind_mega_texture(std::move(stored.value().directory), page.value());
+            expect(bool(bound), "the split atlas binds");
+            if (!bound) continue;
+            const auto& split = bound.value();
+            const auto& direct = whole.value();
+            expect(split.page.width == direct.page.width && split.page.height == direct.page.height &&
+                       split.page.format == direct.page.format && split.page.mips.size() == direct.page.mips.size() &&
+                       split.page.mips.front().bytes == direct.page.mips.front().bytes,
+                   "the split page equals the whole load's page, pixel for pixel");
+            expect(split.directory.entries.size() == direct.directory.entries.size() &&
+                       split.directory.source.logical_path == direct.directory.source.logical_path,
+                   "the split directory equals the whole load's directory");
+            for (std::size_t index = 0; index < split.directory.entries.size(); ++index) {
+                const auto& left = split.directory.entries[index];
+                const auto& right = direct.directory.entries[index];
+                expect(left.name == right.name && left.rectangle.x == right.rectangle.x &&
+                           left.rectangle.y == right.rectangle.y && left.rectangle.width == right.rectangle.width &&
+                           left.rectangle.height == right.rectangle.height && left.has_alpha == right.has_alpha,
+                       "the split entries equal the whole load's entries");
+            }
+        }
+        {
+            auto missing_split = read_mega_texture_atlas(mounted.value(), "data/art/textures/missing.mtd");
+            expect(!missing_split && missing_split.error().code == diagnostic_codes::mega_texture_page,
+                   "the split read of a missing page has the same diagnostic");
+            auto ambiguous_split = read_mega_texture_atlas(mounted.value(), "data/art/textures/both.mtd");
+            expect(!ambiguous_split && ambiguous_split.error().code == diagnostic_codes::mega_texture_page,
+                   "the split read of an ambiguous page has the same diagnostic");
+            auto corrupt = read_mega_texture_atlas(mounted.value(), "data/art/textures/bad.mtd");
+            expect(bool(corrupt), "a corrupt page is read as stored bytes");
+            if (corrupt) {
+                auto decoded = decode_page(corrupt.value());
+                expect(!decoded && decoded.error().code == diagnostic_codes::texture_format,
+                       "a corrupt page fails in decode_page with the texture-loader diagnostic");
+            }
+            auto outside_split = read_mega_texture_atlas(mounted.value(), "data/art/textures/outside.mtd");
+            expect(bool(outside_split), "an out-of-page atlas reads");
+            if (outside_split) {
+                auto page = decode_page(outside_split.value());
+                expect(bool(page), "its page decodes");
+                if (page) {
+                    auto bound = bind_mega_texture(std::move(outside_split.value().directory), page.value());
+                    expect(!bound && bound.error().code == diagnostic_codes::mega_texture_rectangle,
+                           "binding an out-of-page rectangle fails with the same diagnostic");
+                }
+            }
+        }
     }
 
     if (failures == 0) std::cout << "MTD tests passed\n";

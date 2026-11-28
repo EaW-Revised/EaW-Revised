@@ -252,8 +252,9 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     // company, is created at the nearest free spot to the position and answered as a list. The objects are created by the
     // ordered, replayed creation command at the next tick; the returned handles answer queries and take commands in this
     // script step (see pending_created_objects).
+    // SSU-06: like the original, at least three arguments; extra trailing arguments are ignored.
     global("Spawn_Unit", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() != 3) return fail("Spawn_Unit expects type, position and player");
+        if (arguments.size() < 3) return fail("Spawn_Unit expects type, position and player");
         const auto* kind = as_handle(arguments[0], handle_type);
         if (kind == nullptr) return fail("Spawn_Unit: parameter 1 is not an object type");
         auto position = position_of(*host, arguments[1]);

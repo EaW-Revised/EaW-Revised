@@ -247,6 +247,13 @@ public:
     // With a hasher, step() leaves the SHA-256 work to it, off the stepping thread; the digest is
     // the one the synchronous path returns. The hasher is not state.
     void set_state_hasher(std::shared_ptr<StateHasher> hasher) noexcept;
+    // #8432: whether step() encodes and hashes the state of each completed tick (default always). on_demand is for a
+    // session nobody compares per tick (solo play): the step leaves GalacticTick::state_hash empty, and the sections it
+    // would have encoded stay pending, so the next hash that is taken (cached_state_hash, state_sha256, a later always
+    // tick) encodes them and returns the same bytes. Ignored (always) while hash verification is on or a native replay
+    // is being rebuilt. Not state.
+    void set_state_hash_policy(StateHashPolicy policy) noexcept;
+    [[nodiscard]] StateHashPolicy state_hash_policy() const noexcept;
     // Campaign boundary commits, without galaxy service or advancing its local tick (WGT-01).
     // Session controls execute before the active child; galactic actions stay in the game queue.
     // WGUI-102: campaign restore supplies the active child frame/logical FPS for
@@ -264,6 +271,9 @@ public:
     // A destroyed identity with no entry is credited to the missing-id sentinel.
     [[nodiscard]] core::Result<void> apply_battle_losses(std::span<const EntityId> destroyed,
         std::span<const BattleKiller> killers);
+    // #8670: a battle return removes identities a battle script despawned (ascending): the same cleanup as
+    // apply_battle_losses, but no scoring death and no loss story notice.
+    [[nodiscard]] core::Result<void> apply_battle_despawns(std::span<const EntityId> despawned);
     // Scripted removal uses the same world cleanup without recording a battle death.
     [[nodiscard]] core::Result<void> despawn_script_object(EntityId);
     // WGP-97..103: the saved scoring counters, copied by the campaign end provider before shutdown.
@@ -913,10 +923,15 @@ public:
     [[nodiscard]] const GalacticSetup& setup() const noexcept;
     [[nodiscard]] std::span<const Seat> seats() const noexcept;
     [[nodiscard]] const std::optional<SeatControlState>& seat_control() const noexcept;
-    // Trusted conflict-service boundary, not a player action. Roles are chosen by commands.
-    // D10's MP AI battle keeps the other human team spectating until the role UI is available.
+    // Trusted conflict-service boundary, not a player action (owner rules D11-D13, legacy #8082). Opens the join choice
+    // of the conflict for every active human seat whose faction is neither fighter (no record when there is none).
+    // Each seat joins a side with a JoinBattleSide command; `deadline_tick` is the agreed session tick at which every
+    // seat that has not chosen joins the player team (first_player, see BattleRoleChoice).
     [[nodiscard]] core::Result<void> begin_battle_roles(EntityId conflict, PlayerId invader, PlayerId defender,
-        bool default_spectate = false);
+        std::uint64_t started_tick, std::uint64_t deadline_tick);
+    // Decides the open join when every active seat has chosen or the deadline has been reached at `tick`: the seats
+    // still pending join the player team. Returns whether the join was resolved by this call.
+    bool resolve_battle_roles(std::uint64_t tick);
     void end_battle_roles();
     [[nodiscard]] const PlanetGraph* graph() const noexcept;
     [[nodiscard]] std::size_t pending_command_count() const noexcept;
@@ -963,6 +978,11 @@ public:
     // marks the snapshot stale, and the next read of it, or the end of the batch, rebuilds it. Reads are unchanged.
     void begin_snapshot_batch() noexcept;
     void end_snapshot_batch();
+    // The tick scope of one live step (#8524): every publication inside it leaves out the presented columns (offer rows,
+    // income forecast), which nothing reads before the tick ends; the scope's end publishes one full snapshot, built with
+    // `executor` when given. Outside a scope every publication is full. Scopes nest; only the outermost end publishes.
+    void begin_tick_scope() noexcept;
+    void end_tick_scope(const PartitionExecutor* executor = nullptr);
     // Owner-thread projection. The context never enters canonical state or AI inputs.
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> view_snapshot(ObserverViewContext) const;
     // WGA-256: trusted deterministic effects only; external story dispatch is WST-42's seam.
@@ -1026,5 +1046,10 @@ private:
     explicit GalacticSession(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
 };
+
+// D11: the player team of a conflict, the side a seat that has not chosen joins: the human fighting faction; with two
+// human fighting factions the one whose human side has the lower id; with none, the invader. Roster-only, so staging and
+// every peer agree on it.
+[[nodiscard]] PlayerId battle_player_team(std::span<const Seat> seats, PlayerId invader, PlayerId defender) noexcept;
 
 } // namespace eawr::sim::galactic

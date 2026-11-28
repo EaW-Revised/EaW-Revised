@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <algorithm>
 #include <vector>
 
 // P2-21 (#84, docs/behaviour/battle-audio.md): FoC's sound events, as the viewer plays them from
@@ -317,8 +318,15 @@ struct Start final {
 // voice whose sample ended with finished().
 class Voices final {
 public:
-    static constexpr std::size_t voices_3d = 32;
+    static constexpr std::size_t voices_3d = 32;  // the retail 3D pool (BA-09), the default size
     static constexpr std::size_t voices_2d = 16;  // SND-07
+    // The 3D pool may be larger than retail's (project deviation, see the battle audio notes); the 2D voices follow it.
+    explicit Voices(std::size_t pool_3d = voices_3d) : pool_3d_(std::max<std::size_t>(1, pool_3d)), voices_(pool_3d_ + voices_2d) {}
+    [[nodiscard]] std::size_t pool_3d() const noexcept { return pool_3d_; }
+    // Project deviation (opt-in, off by default): a 3D event's instance limit is multiplied by `scale` (BA-05 stays the retail rule at 1).
+    void set_instance_scale(const std::size_t scale) noexcept { instance_scale_ = std::max<std::size_t>(1, scale); }
+    [[nodiscard]] std::size_t total() const noexcept { return voices_.size(); }
+    [[nodiscard]] bool in_3d_pool(std::size_t voice) const noexcept { return voice < pool_3d_; }
 
     struct Request final {
         const SfxEvent* event{};
@@ -348,7 +356,9 @@ private:
         double started_at{};
         bool fading{};
     };
-    std::array<Voice, voices_3d + voices_2d> voices_{};
+    std::size_t pool_3d_{voices_3d};
+    std::size_t instance_scale_{1};
+    std::vector<Voice> voices_;
     std::map<const SfxEvent*, std::size_t> sequential_;
     std::uint64_t starts_{};
 };

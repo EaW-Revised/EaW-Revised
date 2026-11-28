@@ -111,7 +111,10 @@ core::Result<void> validate_controllers(const TacticalSetup& setup) {
             || (faction.mode == FactionController::ai && ais != 1))
             return invalid("controller faction mode disagrees with effective roster");
     }
-    if (!cooperative) return invalid("controller policy is disabled for solo battles");
+    // A policy is for battles with more than one human seat. Those seats may sit on different factions: a seat of a third
+    // faction can join a side before the battle starts (legacy #8082), so a human on each of two factions is enough.
+    const auto human_seats = std::count_if(policy.seats.begin(), policy.seats.end(), [](const auto& seat) { return seat.kind == SeatKind::human; });
+    if (!cooperative && human_seats < 2) return invalid("controller policy is disabled for solo battles");
     SeatId previous_seat{};
     for (const auto& seat : policy.seats) {
         if (seat.seat <= previous_seat || (seat.kind != SeatKind::human && seat.kind != SeatKind::ai)

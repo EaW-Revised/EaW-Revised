@@ -1,4 +1,10 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <thread>
 #include <array>
 #include <optional>
 #include <cstdint>
@@ -19,6 +25,7 @@
 #include "galactic_support.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/platform/live_game_session.hpp"
 #include "ai_campaign_gate.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
 #include "galactic_ai_intent_commit.hpp"
@@ -172,8 +179,28 @@ struct DayResult {
     std::array<std::uint64_t, 11> tally{};
     bool opponents{true};
     bool refusal_floor{true}, strategic_floor{true};
+    // Async step 3 exit: the session hash after every tick (index = tick - 1), the digest of every sweep save by "trigger/tick", the tick
+    // each of the four sweeps started at, and (EAWR_GCAI_TRACE_COMPONENTS) the hash components of every tick.
+    std::vector<std::string> tick_hashes;
+    std::map<std::string, std::string> save_digests;
+    std::array<std::uint64_t, 4> sweep_first{};
+    std::vector<std::string> components;
 };
-DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSchedule schedule, bool full_window) {
+// The first tick whose hash differs between two runs, with both hashes (and their components when traced): the late-inline gate says
+// where the body's timing leaked into the world's state.
+void expect_same_ticks(const DayResult& a, const DayResult& b, const std::string& what) {
+    galactic_campaign_gate::check(a.tick_hashes.size() == b.tick_hashes.size(), what + ": the same number of ticks");
+    for (std::size_t index = 0; index < std::min(a.tick_hashes.size(), b.tick_hashes.size()); ++index) {
+        if (a.tick_hashes[index] == b.tick_hashes[index]) continue;
+        std::cout << "GCAI-LATE-TICK-DIFF " << what << " tick=" << index + 1 << "\n  a=" << a.tick_hashes[index] << "\n  b=" << b.tick_hashes[index] << std::endl;
+        if (index < a.components.size() && index < b.components.size())
+            std::cout << "  a.components:" << a.components[index] << "\n  b.components:" << b.components[index] << std::endl;
+        galactic_campaign_gate::check(false, what + ": the per-tick session hash is equal on every tick (first difference above)");
+        return;
+    }
+}
+DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSchedule schedule, bool full_window,
+    const std::array<std::uint64_t, 4>* fixed_first = nullptr, bool trace_components = false, bool long_sweep = false) {
     DayResult result;
     std::cout << "GCAI-REFUSAL-RUN workers=" << workers << " begin" << std::endl;
     const auto root = game_root();
@@ -264,6 +291,7 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     struct Sweep {
         const char* trigger{};
         std::uint64_t first{}, bill_saves{}, loss_saves{}, finished_saves{};
+        std::uint64_t span{p4_span};
         bool done{};
         std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> saves;
         std::map<std::uint64_t, std::string> hashes;
@@ -286,10 +314,15 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     std::uint64_t oracle_due_ticks{}; // step 2c-3 (R5): ticks the native oracle trace would capture the full AI state on
     std::uint64_t published_differs{}, observed_ticks{}; // W1 S4: ticks whose per-tick native digest is not the live composition
     sweeps[0].trigger = "actor_change"; sweeps[1].trigger = "bill"; sweeps[2].trigger = "stage_loss"; sweeps[3].trigger = "pause";
+    // Late inline: the first sweep saves two consecutive windows, so every tick of a window (its cut, the ticks before its body, its
+    // body tick, the finished-not-adopted ticks) is saved, loaded and continued on 1/2/4/8 workers whatever the sweep's phase is.
+    if (long_sweep) sweeps[0].span = 2 * static_cast<std::uint64_t>(schedule.batch_ticks);
     for (std::uint64_t tick = 1; tick <= 6000; ++tick) {
         feed(*root_owner.game(), tick);
         const auto state = must(root_owner.game()->step(*setup->executor));
         result.final_hash = state.state_hash.get();
+        result.tick_hashes.push_back(result.final_hash);
+        if (trace_components) result.components.push_back(root_owner.game()->hash_components());
         if (async && workers == 4 && tick == 2 * schedule.batch_ticks) {
             const auto observations_before = *observed;
             // The fixture child has no forces and no AI scene, so it must not run through the stock space entry (its AI
@@ -338,24 +371,36 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
         }
         const bool sweeping = async && workers == 4 && tick >= 300;
         const bool saving = std::any_of(sweeps.begin(), sweeps.end(), [&](const auto& sweep) {
-            return sweep.first && tick < sweep.first + p4_span;
+            return sweep.first && tick < sweep.first + sweep.span;
         });
-        const auto holds = sweeping && (!sweeps[0].first || !sweeps[1].first || !sweeps[2].first || saving || tick == episodes[0].tick)
+        // Late inline: reading the saved lane block finishes a body that is cut but not run, so the late arms do not look for the sweeps'
+        // triggers tick by tick; they start the sweeps at the ticks the early reference found (the saves of the sweeps finish the body).
+        const bool trigger_tick = fixed_first && std::any_of(fixed_first->begin(), fixed_first->end(), [&](auto first) { return first == tick; });
+        const auto holds = sweeping && (fixed_first ? (saving || trigger_tick)
+                : (!sweeps[0].first || !sweeps[1].first || !sweeps[2].first || saving || tick == episodes[0].tick))
             ? inbox_holds(*root_owner.game()) : InboxHolds{};
-        if (sweeping && !sweeps[0].first && holds.actor_change) sweeps[0].first = tick;
-        if (sweeping && !sweeps[1].first && holds.bill) sweeps[1].first = tick;
-        if (sweeping && !sweeps[2].first && holds.stage_loss) sweeps[2].first = tick;
-        if (sweeping && !sweeps[3].first && tick == episodes[0].tick) sweeps[3].first = tick;
+        if (fixed_first) {
+            for (std::size_t index = 0; index < sweeps.size(); ++index)
+                if (sweeping && !sweeps[index].first && (*fixed_first)[index] == tick) sweeps[index].first = tick;
+        } else {
+            if (sweeping && !sweeps[0].first && holds.actor_change) sweeps[0].first = tick;
+            if (sweeping && !sweeps[1].first && holds.bill) sweeps[1].first = tick;
+            if (sweeping && !sweeps[2].first && holds.stage_loss) sweeps[2].first = tick;
+            if (sweeping && !sweeps[3].first && tick == episodes[0].tick) sweeps[3].first = tick;
+        }
         for (auto& sweep : sweeps) {
             if (!sweep.first || sweep.done) continue;
-            if (tick < sweep.first + p4_span) {
+            if (tick < sweep.first + sweep.span) {
                 if (holds.bill) ++sweep.bill_saves;
                 if (holds.stage_loss) ++sweep.loss_saves;
                 if (holds.finished) ++sweep.finished_saves;
                 sweep.saves.emplace_back(tick, must(ck::save_game_checkpoint(*root_owner.game(), identities)));
+                const auto& saved_bytes = sweep.saves.back().second;
+                result.save_digests.emplace(std::string(sweep.trigger) + "/" + std::to_string(tick),
+                    eawr::core::sha256_hex(std::span<const std::uint8_t>(saved_bytes.data(), saved_bytes.size())));
             }
-            if (tick > sweep.first && tick <= sweep.first + p4_span + p4_follow) sweep.hashes.emplace(tick, state.state_hash.get());
-            if (tick != sweep.first + p4_span + p4_follow) continue;
+            if (tick > sweep.first && tick <= sweep.first + sweep.span + p4_follow) sweep.hashes.emplace(tick, state.state_hash.get());
+            if (tick != sweep.first + sweep.span + p4_follow) continue;
             if (full_window)
                 galactic_campaign_gate::check(sweep.finished_saves == sweep.saves.size(),
                     "P4: with a whole-window adoption delay every saved tick holds a finished window");
@@ -368,7 +413,7 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
                     auto restored = must(ck::load_game_checkpoint(bytes, identities, configuration.restore, executor));
                     galactic_campaign_gate::check(must(ck::save_game_checkpoint(restored.session, identities)) == bytes,
                         "P4: a save taken while the inbox is non-empty loads and saves the same bytes");
-                    for (auto next = saved_tick + 1; next <= sweep.first + p4_span + p4_follow; ++next) {
+                    for (auto next = saved_tick + 1; next <= sweep.first + sweep.span + p4_follow; ++next) {
                         feed(restored.session, next);
                         const auto resumed = must(restored.session.step(executor));
                         galactic_campaign_gate::check(resumed.completed_tick == next && resumed.state_hash.get() == sweep.hashes.at(next),
@@ -456,6 +501,7 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
         if (tick % 600 == 0) std::cout << "synchronized-day progress tick=" << state.completed_tick << std::endl;
     }
     galactic_campaign_gate::check(root_owner.game()->completed_tick() == 6000, "bounded stock observation reaches its exact tick limit");
+    for (std::size_t index = 0; index < sweeps.size(); ++index) result.sweep_first[index] = sweeps[index].first;
     result.galaxy_hash = root_owner.game()->galaxy().state_sha256();
     if (workers == 4) {
         std::cout << "GCAI-ASYNC-PUBLISHED workers=4 ticks_reading_publication=" << published_differs << std::endl;
@@ -466,7 +512,9 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
         // one per window, at least one), on the synchronous reference every tick.
         galactic_campaign_gate::check(async ? (oracle_due_ticks >= 1 && oracle_due_ticks <= 6000 / setup->lifecycle.schedule.batch_ticks)
             : oracle_due_ticks == observed_ticks, "the native oracle captures the full AI state only on the ticks the async AI ran");
-        galactic_campaign_gate::check(observed_ticks == 6000 && (async ? published_differs == observed_ticks : published_differs == 0),
+        // A late first window has not run its body before its own tick K - 1: the AI state still equals the bootstrap publication until then.
+        const std::uint64_t unchanged_allowed = schedule.late_inline ? schedule.batch_ticks : 0;
+        galactic_campaign_gate::check(observed_ticks == 6000 && (async ? published_differs <= observed_ticks && published_differs + unchanged_allowed >= observed_ticks : published_differs == 0),
             "W1 S4: the async per-tick native digest reads the window's publication; the reference reads the live state");
     }
     galactic_campaign_gate::check(!async || workers != 4 || sweeps[0].done, "P4: the async day reaches a window whose inbox holds an actor loss or change");
@@ -529,7 +577,9 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
         galactic_campaign_gate::check(tally->native_window_reads > 0, "the runtime binds NativeActions to its own window input");
         galactic_campaign_gate::check(!tally->body_live_reads, "no AI window body read of the live session bypasses the window input");
         galactic_campaign_gate::check(!tally->body_live_writes, "the cut reservation is the only lane-originated world mutation before adoption");
-        galactic_campaign_gate::check(!tally->window_input_mismatches, "window cut inputs equal the live session; speculative reads use the lane barrier");
+        // A late body reads its cut while the live session has moved on: the observation oracle then sees the drift, which is the point.
+        if (schedule.late_inline) galactic_campaign_gate::check(tally->window_input_mismatches != 0, "a late body reads a cut that differs from the live session (the deferral is real)");
+        else galactic_campaign_gate::check(!tally->window_input_mismatches, "window cut inputs equal the live session; speculative reads use the lane barrier");
         // No AI player is retired by a script or native fault over the day (a retired AI stops for the rest of the campaign).
         const auto retirements = cp::galactic_ai_provider_retirements(observed->runtimes.front());
         std::cout << "GCAI-RETIREMENTS workers=" << workers << " provider_retirements=" << retirements << std::endl;
@@ -596,17 +646,18 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
             << " first_hostile_tick=" << count.first << " conflicts=" << progress.attacks << std::endl;
         if (async) observed_floors.emplace(names[player], std::array<std::uint64_t, 3>{count.hostile, count.first, progress.attacks});
     }
-    // W1 floors A (owner, 11-07) against the stored base: main a148776bf5ac, async, seed 1, 6000 ticks, the same on
-    // 1/2/4/8 workers; the floors still hold on main 77586a113 (the stock row passes there with game data).
-    // Each floor checks one strategic outcome of the async day against that base: hostile moves (the AI keeps sending forces
-    // out) and conflicts (what those moves lead to) stay within 2, the first hostile tick (how soon it starts) within 300 ticks.
-    // This base includes WGA-496 (#7415): starting forces stay put, so by tick 6000 only Rebel has moved (12 hostile moves,
-    // first at tick 571, no conflict yet) and Empire and Pirates are idle. The older base (Rebel 11, Empire 3) predates WGA-496.
+    // Floors from the ORIGINAL game (stock Equal Footing, Underworld human seat idle, Rebel and Empire AI at Medium, debug build with its
+    // AI log on, normal speed), game clock 0..6000 ticks (200 s). Two full runs on two different retail hosts (gc-8549 runs A2 and A3b,
+    // 2026-11-26) agree to the frame, so the tolerances are the test's own windows: hostile moves (the AI keeps sending forces out) and
+    // conflicts (what those moves lead to) within 2, the first hostile tick (how soon it starts) within 300 ticks. A hostile move is one
+    // issued fleet move step (the original's AI moves one adjacent hop at a time, as ours does) to a planet owned by someone else.
+    // The original has Rebel moving first: 10 hostile steps by tick 6000, the first at tick 428, no conflict yet; Empire and Pirates do
+    // not issue one before tick 6000 (the Empire's first is at tick 11072, after the Conquer goal at 10554). Per-run values and the
+    // earlier floors (Rebel 12 at 571, measured on one of our own builds): out/gc/ai-floors-original-1125/table.md.
     // Both opponents must still move and fight by tick 12000 below.
-    // A reviewed upstream change that moves the base updates these numbers.
     if (async) {
         struct FloorBase { const char* name; std::uint64_t hostile, first, conflicts; };
-        constexpr std::array<FloorBase, 3> floor_base{{{"Rebel", 12, 571, 0}, {"Empire", 0, 0, 0}, {"Pirates", 0, 0, 0}}};
+        constexpr std::array<FloorBase, 3> floor_base{{{"Rebel", 10, 428, 0}, {"Empire", 0, 0, 0}, {"Pirates", 0, 0, 0}}};
         const auto within = [](std::uint64_t value, std::uint64_t base, std::uint64_t floor_value) {
             return (value > base ? value - base : base - value) <= floor_value;
         };
@@ -632,11 +683,14 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     }
     std::cout << "GCAI-REFUSAL-RUN workers=" << workers << " end refusal_floor=" << result.refusal_floor
         << " strategic_floor=" << result.strategic_floor << std::endl;
-    // Hostile movement and conflicts of both stock opponents: past the original's first AI-vs-AI goal. In the original (debug-build
-    // AI log, stock Equal Footing, both AIs Normal) the first conquest goal against the other AI fires at 334.6 game s and the first
-    // AI-vs-AI capture lands at 862 s: the starting forces stay put (WGA-496), so neither AI has an exposed AI planet to go for
-    // earlier. The check therefore reads the day continued to 12000 ticks (400 game s), on the 4-worker day only (the worker counts
-    // already compared equal at 6000); every other check above keeps its 6000-tick bound.
+    // Hostile movement and conflicts of both stock opponents. Original (two full runs on two retail hosts, stock Equal Footing, both AIs
+    // at Medium, gc-8549 runs A2 and A3b, 2026-11-26; per-run values in out/gc/ai-floors-original-1125/table.md): the first conquest
+    // goals fire at game tick 10299 (Empire) and 10420 (Rebel), the first hostile fleet step of the Empire follows at 11072, and the
+    // first conflicts with each AI as invader (both against the idle human seat) start at tick 11517 / 11544, i.e. 384-385 game s;
+    // the first AI-vs-AI conflict is at tick 12184. The starting forces stay put (WGA-496), so neither AI has an exposed target
+    // earlier. The check therefore reads the day continued to 12000 ticks (400 game s), the earliest round figure above the
+    // original's latest first conflict, on the 4-worker day only (the worker counts already compared equal at 6000); every other
+    // check above keeps its 6000-tick bound.
     if (workers == 4) {
         constexpr std::uint64_t opponents_horizon = 12000;
         for (std::uint64_t tick = 6001; tick <= opponents_horizon; ++tick) {
@@ -668,8 +722,187 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     }
     return result;
 }
+// Exercise the real lane with stock providers (the observation provider disables the lane).
+struct LaneTeardownGate { std::mutex mutex; std::condition_variable cv; bool entered{}, destroying{}, released{}; };
+std::shared_ptr<LaneTeardownGate> teardown_gate;
+class LaneContractExecutor final : public eawr::sim::PartitionExecutor {
+public:
+    LaneContractExecutor(std::shared_ptr<std::atomic<unsigned>> calls, std::shared_ptr<std::atomic<bool>> active, int fault,
+        std::shared_ptr<const eawr::sim::PartitionExecutor> inner)
+        : calls_(std::move(calls)), active_(std::move(active)), fault_(fault), inner_(std::move(inner)) {}
+    std::size_t worker_count() const noexcept override { return inner_->worker_count(); }
+    eawr::core::Result<void> execute(std::size_t count, const std::function<void(std::size_t)>& fn) const override {
+        ++*calls_;
+        if (fault_ == 1) { eawr::core::Diagnostic d; d.code = "EAWR-TEST-LANE"; d.message = "injected lane result"; return eawr::core::Result<void>::failure(std::move(d)); }
+        if (fault_ == 2) throw std::runtime_error("injected lane exception");
+        if (fault_ == 4) {
+            active_->store(true);
+            std::unique_lock lock(teardown_gate->mutex); teardown_gate->entered = true; teardown_gate->cv.notify_all();
+            teardown_gate->cv.wait(lock, [] { return teardown_gate->released; });
+        }
+        auto result = inner_->execute(count, fn);
+        active_->store(false);
+        return result;
+    }
+private:
+    std::shared_ptr<std::atomic<unsigned>> calls_;
+    std::shared_ptr<std::atomic<bool>> active_;
+    int fault_{};
+    std::shared_ptr<const eawr::sim::PartitionExecutor> inner_;
+};
+struct LaneContractResult { std::vector<std::string> hashes; std::vector<std::uint8_t> save; unsigned calls{}; bool failed{}, resumed_equal{true}, teardown_in_flight{}; };
+LaneContractResult production_lane_contract(std::size_t workers, bool enabled, int fault = 0) {
+#ifdef _WIN32
+    _putenv_s("EAWR_GCAI_LANE", enabled ? "on" : "off");
+#else
+    setenv("EAWR_GCAI_LANE", enabled ? "on" : "off", 1);
+#endif
+    auto calls = std::make_shared<std::atomic<unsigned>>(0);
+    auto active = std::make_shared<std::atomic<bool>>(false);
+    cp::set_galactic_ai_lane_start_test_hook(fault == 3 ? std::function<bool()>([] { return false; }) : std::function<bool()>{});
+    eawr::platform::configure_galactic_ai_lane_executor();
+    const auto production_factory = cp::galactic_ai_lane_executor_factory();
+    galactic_campaign_gate::check(static_cast<bool>(production_factory), "platform registered the lane executor factory");
+    cp::set_galactic_ai_lane_executor_factory([calls, active, fault, production_factory] {
+        return std::make_shared<LaneContractExecutor>(calls, active, fault, production_factory());
+    });
+    const auto root = game_root();
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+        mounts.push_back(must(eawr::vfs::resolve_manifest_mount(id, root / folder / "Data")).mount);
+    auto files = must(eawr::vfs::Vfs::mount(mounts));
+    const auto loaded = must(eawr::data::load_catalog(files, eawr::data::Profile::foc));
+    const auto data = must(eawr::data::galactic::load_galactic_data(files, loaded.catalog));
+    const auto types = eawr::units::galactic_type_table(loaded.catalog);
+    // Stock single-player authoring supplies Human to eager perception and Lua
+    // equations (WGA-417/418/422). Keep both observed AI players and use the
+    // actual Equal Footing Underworld campaign's authored human seat.
+    constexpr std::string_view campaign = "Sandbox_Equal_Footing_Underworld";
+    const auto* source = data.campaign(campaign);
+    galactic_campaign_gate::check(source && source->starting_active_player == "Underworld", "stock day campaign has its authored human seat");
+    cp::CampaignSetupOptions options; options.forced_seed = 1;
+    std::map<gc::PlayerId, std::string> names;
+    for (const auto& faction : data.factions) {
+        const auto id = static_cast<gc::PlayerId>(options.players.size() + 1);
+        const bool human = faction.name == source->starting_active_player;
+        options.players.push_back({{id, id, 0}, faction.name, true}); names[id] = faction.name;
+        options.seats.push_back({gc::SeatId{id}, id, human ? gc::SeatKind::human : gc::SeatKind::ai, id - 1, true, human ? id : 0});
+        if (human) options.solo_reference_human = id;
+    }
+    std::vector<std::string> originals; for (const auto& type : types.types) originals.push_back(type.name);
+    std::sort(originals.begin(), originals.end());
+    for (const auto& name : originals) options.types.push_back({options.types.size() + 1, name});
+    const auto plan = must(cp::plan_live_campaign_setup(files, data, types, campaign, options, "Normal_Default"));
+    const auto* fog = data.constant("AIUsesFogOfWarGalactic");
+    galactic_campaign_gate::check(fog, "stock AI fog policy exists");
+    const auto setup = must(cp::prepare_stock_galactic_ai_runtime(files, loaded.catalog, data, types, plan, {},
+        std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers),
+        eawr::data::retail::boolean(fog->text).value(), gc::galactic_max_objects, gc::galactic_max_objects, "Normal_Default",
+        eawr::script::foc::galactic_ai::retail_service_periods, eawr::script::foc::galactic_ai::lane_async_schedule));
+    auto observed = std::make_shared<galactic_campaign_gate::Observations>();
+    for (const auto& player : setup->lifecycle.players) observed->players.emplace(player.player, galactic_campaign_gate::PlayerProgress{});
+    const auto services = must(cp::prepare_live_campaign_services(files, loaded.catalog, data, types, plan, "Normal_Default"));
+    auto root_owner = std::make_unique<cp::CampaignRoot>(must(cp::CampaignRoot::create(plan, services)));
+    const auto space = must(cp::prepare_stock_space_entry(files, loaded.catalog, data, types, plan));
+    const auto usability = must(cp::prepare_stock_galactic_ai_usability(data, plan, setup->perception));
+    cp::GalacticAiStockQueryFactory queries = [usability] {
+        auto provider = std::make_shared<cp::GalacticAiUsabilityProvider>(usability);
+        cp::GalacticAiStockQueries out;
+        out.usability = [provider](auto player, const auto& snapshot, auto planet) { return provider->usability(player, snapshot, planet); };
+        out.connectivity_publication = [provider](const auto& parent, auto& world, auto& engine, const auto& workers) { return provider->connectivity_publication(parent, world, engine, workers); };
+        out.movement = [provider](auto player, const auto& snapshot, const auto& world, const auto& engine, const auto& workers) { return provider->movement(player, snapshot, world, engine, workers); };
+        out.external.emplace("GALACTIC_USABILITY", std::move(provider));
+        return eawr::core::Result<cp::GalacticAiStockQueries>::success(std::move(out));
+    };
+    const auto make_provider_factory = [&] {
+        return must(cp::stock_galactic_ai_providers(setup, services.stock_starting_forces, space, queries,
+            {}, [observed](const auto& notice) { observed->battle(notice); }));
+    };
+    auto factory = make_provider_factory();
+    eawr::platform::CampaignServiceConfiguration configuration;
+    configuration.configure = [&](auto& game) { return cp::configure_live_campaign_conflicts(game, files, loaded.catalog, data, types, plan, space); };
+    configuration.restore.configure_session = configuration.configure;
+    configuration.restore.content = [space](const auto& conflict) { return space->content(conflict); };
+    must(cp::configure_galactic_ai_runtime(configuration, setup, std::move(factory)));
+    must(configuration.configure(*root_owner->game()));
+    must(configuration.configure_native_ai(*root_owner->game()));
+
+    LaneContractResult result;
+    const auto identities = galactic_campaign_gate::ck::game_identities(root_owner->game()->galaxy().setup());
+    for (std::uint64_t tick = 1; tick <= 120; ++tick) {
+        auto step = root_owner->game()->step(*setup->executor);
+        if (!step) { result.failed = true; break; }
+        result.hashes.push_back(step.value().state_hash.get());
+        if (tick == 60 && (fault == 0 || fault == 3)) result.save = must(galactic_campaign_gate::ck::save_game_checkpoint(*root_owner->game(), identities));
+        if (fault == 4) {
+            std::unique_lock lock(teardown_gate->mutex);
+            teardown_gate->cv.wait_for(lock, std::chrono::milliseconds(100), [] { return teardown_gate->entered; });
+            if (teardown_gate->entered) { result.teardown_in_flight = true; break; }
+        }
+    }
+    if (!result.save.empty()) {
+        auto loaded = must(galactic_campaign_gate::ck::load_game_checkpoint(result.save, identities, configuration.restore, *setup->executor));
+        for (std::size_t tick = 60; tick < result.hashes.size(); ++tick) {
+            auto step = loaded.session.step(*setup->executor);
+            if (!step || step.value().state_hash.get() != result.hashes[tick]) { result.resumed_equal = false; break; }
+        }
+    }
+    result.calls = calls->load();
+    // Enter the owner destructor while the executor is held at the test latch.
+    if (fault == 4) {
+        { std::lock_guard lock(teardown_gate->mutex); teardown_gate->destroying = true; teardown_gate->cv.notify_all(); }
+        root_owner.reset();
+    }
+    return result;
+}
+void production_lane_integration() {
+    std::optional<LaneContractResult> baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const auto off = production_lane_contract(workers, false);
+        const auto on = production_lane_contract(workers, true);
+        galactic_campaign_gate::check(!off.failed && !on.failed && off.resumed_equal && on.resumed_equal && off.hashes.size() == 120 && on.calls > 0,
+            "production lane starts and both modes complete");
+        galactic_campaign_gate::check(off.calls == 0 && off.hashes == on.hashes && off.save == on.save,
+            "lane on and off have equal per-tick hashes and save bytes");
+        if (baseline) galactic_campaign_gate::check(baseline->hashes == on.hashes && baseline->save == on.save,
+            "production lane is equal across 1/2/4/8 workers");
+        else baseline = on;
+    }
+    const auto no_thread = production_lane_contract(1, true, 3);
+    galactic_campaign_gate::check(!no_thread.failed && no_thread.calls == 0 && baseline && no_thread.hashes == baseline->hashes
+        && no_thread.save == baseline->save, "thread-start failure falls back to deterministic inline execution");
+    for (const auto fault : {1, 2}) {
+        const auto broken = production_lane_contract(1, true, fault);
+        galactic_campaign_gate::check(broken.calls > 0 && broken.failed, "lane body failure or exception propagates");
+    }
+    teardown_gate = std::make_shared<LaneTeardownGate>();
+    auto teardown = std::async(std::launch::async, [] { return production_lane_contract(1, true, 4); });
+    bool destroying = false;
+    {
+        std::unique_lock lock(teardown_gate->mutex);
+        destroying = teardown_gate->cv.wait_for(lock, std::chrono::minutes(5), [] { return teardown_gate->destroying; });
+    }
+    const bool waited = teardown.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout;
+    { std::lock_guard lock(teardown_gate->mutex); teardown_gate->released = true; }
+    teardown_gate->cv.notify_all();
+    const auto finished = teardown.get();
+    std::cout << "GCAI-TEARDOWN destroying=" << destroying << " waited=" << waited << " held=" << finished.teardown_in_flight
+        << " failed=" << finished.failed << std::endl;
+    galactic_campaign_gate::check(destroying && waited && finished.teardown_in_flight && !finished.failed,
+        "destruction waits for the held body and completes after release");
+    teardown_gate.reset();
+    cp::set_galactic_ai_lane_start_test_hook({});
+    cp::set_galactic_ai_lane_executor_factory({});
+#ifdef _WIN32
+    _putenv_s("EAWR_GCAI_LANE", "");
+#else
+    unsetenv("EAWR_GCAI_LANE");
+#endif
+    std::cout << "GCAI-PRODUCTION-LANE on_off_workers=1,2,4,8 ticks=120 save_equal=true fault_propagation=true" << std::endl;
+}
 int run() {
     std::cout << "CTEST_FULL_OUTPUT\n";
+    if (eawr::testing::environment("EAWR_GCAI_PRODUCTION_LANE_TEST")) { production_lane_integration(); return galactic_test::failures == 0 ? 0 : 1; }
     // The bounded contract explicitly opts into the otherwise disabled, process-local observer.
 #ifdef _WIN32
     const auto trace_environment = _putenv_s("EAWR_GCAI_TRACE_REFUSALS", "1");
@@ -682,16 +915,42 @@ int run() {
     const auto schedule = galactic_campaign_gate::test_schedule();
     const bool full_window = schedule.adopt_delay == schedule.batch_ticks;
     bool opponents = true, refusal_floor = true, strategic_floor = true;
+#ifdef _WIN32
+    char* trace_value{}; std::size_t trace_size{};
+    const bool trace = !_dupenv_s(&trace_value, &trace_size, "EAWR_GCAI_TRACE_COMPONENTS") && trace_value;
+    std::free(trace_value);
+#else
+    const bool trace = std::getenv("EAWR_GCAI_TRACE_COMPONENTS") != nullptr;
+#endif
+    // Async step 3 exit (the M2 gate): the late inline schedule runs the same day as the early inline schedule (the body at the window's
+    // first tick, output adopted at the same tick) and must equal it on every tick: the session hash, every sweep save, the tally.
+    std::optional<DayResult> early;
+    if (schedule.late_inline) {
+        auto early_schedule = schedule; early_schedule.late_inline = false;
+        early = run_day(4, early_schedule, full_window, nullptr, trace, true);
+    }
     for (const std::size_t workers : {4, 1, 2, 8}) {
-        const auto day = run_day(workers, schedule, full_window);
+        const auto day = run_day(workers, schedule, full_window, early ? &early->sweep_first : nullptr, trace, schedule.late_inline);
         if (!first) first = day;
-        else galactic_campaign_gate::check(day.final_hash == first->final_hash && day.tally == first->tally,
-            "the stock day and its delivery tally are equal on 1/2/4/8 workers (workers " + std::to_string(workers) + ")");
+        else {
+            expect_same_ticks(*first, day, "workers 4 and " + std::to_string(workers));
+            galactic_campaign_gate::check(day.final_hash == first->final_hash && day.tally == first->tally,
+                "the stock day and its delivery tally are equal on 1/2/4/8 workers (workers " + std::to_string(workers) + ")");
+        }
         opponents = opponents && day.opponents;
         refusal_floor = refusal_floor && day.refusal_floor;
         strategic_floor = strategic_floor && day.strategic_floor;
     }
-    std::cout << "GCAI-ASYNC-WORKERS 4,1,2,8 final_hash_equal=true tally_equal=true" << std::endl;
+    std::cout << "GCAI-ASYNC-WORKERS 4,1,2,8 final_hash_equal=true tally_equal=true every_tick_equal=true" << std::endl;
+    if (early) {
+        expect_same_ticks(*early, *first, "late inline vs early inline");
+        galactic_campaign_gate::check(early->save_digests == first->save_digests && !first->save_digests.empty(),
+            "late inline: every sweep save (every tick of two consecutive windows included) equals the early inline save byte for byte");
+        galactic_campaign_gate::check(early->tally == first->tally && early->final_hash == first->final_hash && early->galaxy_hash == first->galaxy_hash,
+            "late inline: the final hash, the galaxy hash and the delivery tally equal the early inline day");
+        std::cout << "GCAI-ASYNC-LATE ticks=" << first->tick_hashes.size() << " saves=" << first->save_digests.size()
+            << " every_tick_equal=true saves_equal=true tally_equal=true" << std::endl;
+    }
     if (schedule.adopt_delay) {
         const auto stock = run_day(1, eawr::script::foc::galactic_ai::standard_async_schedule, false);
         // K legitimately hashes a waiting finished window; compare its galaxy with stock while peers still compare the full hash above.

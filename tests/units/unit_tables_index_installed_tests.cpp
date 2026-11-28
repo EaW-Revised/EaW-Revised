@@ -13,10 +13,20 @@
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/units/galactic_types.hpp"
+#include "eawr/units/script_type_names.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/vfs/vfs.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -78,6 +88,68 @@ int unit_name_index_installed(const bool mod) {
     if (!tables) { std::cerr << eawr::core::format_diagnostic(tables.error()) << '\n'; return 1; }
     expect(tables.value().units.size() > 12, "the installed load produced more than the pinned fleet");
     report_tables(tables.value(), mod ? "remake chain" : "stock");
+    return failures == 0 ? 0 : 1;
+}
+
+// SSU-09 on installed data: the default (pinned) load with and without the script-named types. Reports how many types the
+// scripts add, the scan and load wall time (report only, never asserted), and the process private-memory growth of
+// holding the extra types; checks that the closure keeps its order and that two loads agree.
+int unit_script_named_installed(const bool mod) {
+    Installed installed;
+    if (const int status = mount_installed(mod, installed)) return status;
+    auto filesystem = eawr::vfs::Vfs::mount(installed.specs);
+    if (!filesystem) { std::cerr << eawr::core::format_diagnostic(filesystem.error()) << '\n'; return 1; }
+    auto catalog = eawr::data::load_catalog(filesystem.value(), installed.profile);
+    if (!catalog) { std::cerr << eawr::core::format_diagnostic(catalog.error()) << '\n'; return 1; }
+    eawr::scene::VfsAssetCache cache(filesystem.value());
+    const auto private_bytes = []() -> long long {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+            return static_cast<long long>(counters.PrivateUsage);
+#endif
+        return -1;
+    };
+    const auto load = [&](const bool scripts, double& ms) {
+        eawr::units::LoadInput input;
+        input.catalog = &catalog.value().catalog;
+        input.filesystem = &filesystem.value();
+        input.model = cache.access().model;
+        input.script_named_types = scripts;
+        const auto start = std::chrono::steady_clock::now();
+        auto tables = eawr::units::load_unit_tables(input);
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return tables;
+    };
+    double plain_ms{}, full_ms{}, again_ms{};
+    auto plain = load(false, plain_ms); // also warms the model cache for the closure
+    if (!plain) { std::cerr << eawr::core::format_diagnostic(plain.error()) << '\n'; return 1; }
+    const auto memory_before = private_bytes();
+    auto full = load(true, full_ms);
+    if (!full) { std::cerr << eawr::core::format_diagnostic(full.error()) << '\n'; return 1; }
+    const auto memory_after = private_bytes();
+    auto again = load(true, again_ms);
+    if (!again) { std::cerr << eawr::core::format_diagnostic(again.error()) << '\n'; return 1; }
+    const auto scan_start = std::chrono::steady_clock::now();
+    auto scan = eawr::units::script_type_names(filesystem.value());
+    const auto scan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scan_start).count();
+    if (!scan) { std::cerr << eawr::core::format_diagnostic(scan.error()) << '\n'; return 1; }
+    const auto& p = plain.value();
+    const auto& f = full.value();
+    expect(f.units.size() >= p.units.size() && std::equal(p.units.begin(), p.units.end(), f.units.begin(),
+        [](const auto& a, const auto& b) { return a.id == b.id; }), "SSU-09: the installed closure keeps its order");
+    expect(eawr::units::content_identity(f) == eawr::units::content_identity(again.value()),
+        "SSU-09: two installed loads with script-named types agree");
+    for (const auto& id : f.script_named) expect(p.find(id) == nullptr, "SSU-09: a lookup-only type was not in the closure");
+    std::cout << "script-named types " << (mod ? "remake chain" : "stock") << ": lua files " << scan.value().files
+              << " (" << scan.value().bytes << " bytes, " << scan.value().compiled_files << " compiled), literal names "
+              << scan.value().names.size() << ", literal calls " << scan.value().literal_calls << ", other calls "
+              << scan.value().other_calls << "; closure units " << p.units.size() << ", with scripts " << f.units.size()
+              << ", lookup-only " << f.script_named.size() << ", projectiles " << p.projectiles.size() << " -> "
+              << f.projectiles.size() << "; scan ms " << scan_ms << ", load ms " << plain_ms << " (plain, cold) / "
+              << full_ms << " (with scripts) / " << again_ms << " (again); private bytes growth "
+              << (memory_before < 0 ? -1 : memory_after - memory_before) << '\n';
+    for (const auto& id : f.script_named) std::cout << "  lookup-only: " << id << '\n';
     return failures == 0 ? 0 : 1;
 }
 

@@ -340,17 +340,18 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
             }
         session_dirty(); return;
     }
-    if (const auto* role = std::get_if<AssignBattleTeamRole>(&command.payload)) {
-        if (!seat_control || !seat_control->battle || seat_control->battle->conflict != role->conflict)
+    if (const auto* join = std::get_if<JoinBattleSide>(&command.payload)) {
+        if (!seat_control || !seat_control->battle || seat_control->battle->conflict != join->conflict)
             return reject(GalacticRejectReason::unknown_subject);
         if (!issuer || !issuer->active) return reject(GalacticRejectReason::inactive_seat);
         auto& battle = *seat_control->battle;
-        const auto& teams = seat_control->control.teams;
-        const auto team = std::find_if(teams.begin(), teams.end(), [&](const auto& value) { return value.side == battle.choosing_side; });
-        if (issuer->kind != SeatKind::human || team == teams.end() || team->lead != issuer->seat_id
-            || issuer->human_side_id != battle.choosing_side || battle.role != BattleTeamRole::pending)
+        // D11: one decision per uninvolved human seat, before the battle starts. A seat has a row only when it was
+        // uninvolved at the start of the conflict; a decided row or a resolved conflict never changes.
+        const auto row = std::find_if(battle.joins.begin(), battle.joins.end(), [&](const BattleJoin& value) { return value.seat == issuer->seat_id; });
+        if (issuer->kind != SeatKind::human || row == battle.joins.end() || battle.resolved || row->side != BattleJoinSide::pending
+            || (join->side != BattleJoinSide::first && join->side != BattleJoinSide::second))
             return reject(GalacticRejectReason::not_authorized);
-        battle.role = role->role; event.subject = battle.conflict; event.value = static_cast<std::uint64_t>(battle.role);
+        row->side = join->side; event.subject = battle.conflict; event.value = static_cast<std::uint64_t>(row->side);
         session_dirty(); events.push_back(event); return;
     }
     if (const auto* fixup = std::get_if<PostLoadFixup>(&command.payload)) {
@@ -1110,6 +1111,11 @@ core::Result<GalacticTick> GalacticSession::step(const PartitionExecutor& execut
     if (auto replayed = replay_native_barrier(executor); !replayed) {
         impl.failed = true; return core::Result<GalacticTick>::failure(replayed.error());
     }
+    // #8524: a step that fails after its lean conflict-tail publication leaves the full snapshot, not the lean one.
+    struct LeanTail {
+        Impl& owner; bool armed{};
+        ~LeanTail() { if (armed) try { owner.snapshot = owner.make_snapshot(owner.current_snapshot_events()); } catch (...) {} }
+    } lean_tail{impl};
     GalacticTick tick;
     const auto projection_records_before = impl.observer_projection_records;
     const auto income_sources_before = impl.income_sources_gathered;
@@ -1145,7 +1151,9 @@ core::Result<GalacticTick> GalacticSession::step(const PartitionExecutor& execut
     if (impl.conflict_tail) {
         gc_profile::Scope tail_scope(gc_profile::Phase::tick_conflict_tail);
         const auto forecast_before = impl.income_forecast_rebuilds;
-        impl.snapshot = impl.make_snapshot(events, &executor);
+        // The end of the step publishes the presented projections (#8524); the tail reads only the sim-facing sections.
+        impl.snapshot = impl.make_snapshot(events, &executor, {}, false);
+        lean_tail.armed = true;
         tick.work.income_forecast_rebuilds = impl.income_forecast_rebuilds - forecast_before;
         tick.work.income_sources_gathered = impl.income_sources_gathered - income_sources_before;
         tick.work.income_modifier_rebuilds = impl.income_modifier_rebuilds - income_modifiers_before;
@@ -1187,10 +1195,16 @@ core::Result<GalacticTick> GalacticSession::step(const PartitionExecutor& execut
     tick.work.population_producers = impl.population_producers;
     impl.dirty[static_cast<std::size_t>(StateSection::session)] = true;
 
-    tick.state_hash = gc_profile::timed(gc_profile::Phase::tick_state_hash, [&] { return impl.refresh_hash(&tick.work); });
-    if (!impl.hasher) tick.state_sha256 = tick.state_hash.get();
+    // #8432: a solo session that compares no tick hash parks the changed sections instead of encoding them.
+    if (impl.hash_policy == StateHashPolicy::on_demand && !impl.verify_cached_hash && !impl.native_replaying) {
+        gc_profile::timed(gc_profile::Phase::tick_state_hash, [&] { impl.defer_hash(); return 0; });
+    } else {
+        tick.state_hash = gc_profile::timed(gc_profile::Phase::tick_state_hash, [&] { return impl.refresh_hash(&tick.work); });
+        if (!impl.hasher) tick.state_sha256 = tick.state_hash.get();
+    }
     tick.completed_tick = impl.completed_tick;
     const auto forecast_before = impl.income_forecast_rebuilds;
+    lean_tail.armed = false;
     impl.snapshot = impl.make_snapshot(std::move(events), &executor);
     if (auto delivered = gc_profile::timed(gc_profile::Phase::tick_actor_delivery, [&] { return impl.deliver_actor_changes(); }); !delivered)
         return core::Result<GalacticTick>::failure(delivered.error());
@@ -1292,6 +1306,10 @@ core::Result<void> GalacticSession::record_player_quit(const PlayerId player) {
 core::Result<void> GalacticSession::apply_battle_losses(const std::span<const EntityId> destroyed,
     const std::span<const BattleKiller> killers) {
     return remove_actors(destroyed, killers, true);
+}
+
+core::Result<void> GalacticSession::apply_battle_despawns(const std::span<const EntityId> despawned) {
+    return remove_actors(despawned, {}, false);
 }
 
 core::Result<void> GalacticSession::despawn_script_object(EntityId id) {
@@ -1488,6 +1506,8 @@ core::Result<void> GalacticSession::commit_outcome(const OutcomeJournalEntry& en
 }
 
 void GalacticSession::set_state_hasher(std::shared_ptr<StateHasher> hasher) noexcept { impl_->hasher = std::move(hasher); }
+void GalacticSession::set_state_hash_policy(const StateHashPolicy policy) noexcept { impl_->hash_policy = policy; }
+StateHashPolicy GalacticSession::state_hash_policy() const noexcept { return impl_->hash_policy; }
 const EconomyCorruptionState* GalacticSession::economy_corruption() const noexcept {
     return impl_->economy_corruption ? &*impl_->economy_corruption : nullptr;
 }
@@ -1642,32 +1662,54 @@ bool GalacticSession::multiplayer() const noexcept { return impl_->multiplayer_f
 const GalacticSetup& GalacticSession::setup() const noexcept { return impl_->setup; }
 std::span<const Seat> GalacticSession::seats() const noexcept { return impl_->seats; }
 const std::optional<SeatControlState>& GalacticSession::seat_control() const noexcept { return impl_->seat_control; }
-core::Result<void> GalacticSession::begin_battle_roles(const EntityId conflict, const PlayerId invader, const PlayerId defender,
-    const bool default_spectate) {
-    if (!impl_->seat_control) return core::Result<void>::success();
-    if (impl_->seat_control->battle || conflict == 0 || invader == defender)
-        return fail<void>(diagnostic_codes::invalid_setup, "battle role context is already active or invalid");
+PlayerId battle_player_team(const std::span<const Seat> seats, const PlayerId invader, const PlayerId defender) noexcept {
     const auto human_side = [&](const PlayerId player) {
-        const auto found = std::find_if(impl_->seats.begin(), impl_->seats.end(), [&](const auto& seat) {
+        const auto found = std::find_if(seats.begin(), seats.end(), [&](const auto& seat) {
             return seat.kind == SeatKind::human && seat.active && seat.player == player;
         });
-        return found == impl_->seats.end() ? HumanSideId{} : found->human_side_id;
+        return found == seats.end() ? HumanSideId{} : found->human_side_id;
     };
     const auto invader_side = human_side(invader), defender_side = human_side(defender);
-    if ((invader_side != 0) == (defender_side != 0)) return core::Result<void>::success();
-    const auto fighting_side = invader_side != 0 ? invader_side : defender_side;
-    const auto& teams = impl_->seat_control->control.teams;
-    const auto other = std::find_if(teams.begin(), teams.end(), [&](const auto& team) { return team.side != fighting_side && team.lead.value != 0; });
-    if (other == teams.end()) return core::Result<void>::success();
-    const auto human = invader_side != 0 ? invader : defender;
-    const auto ai = invader_side != 0 ? defender : invader;
-    impl_->seat_control->battle = BattleRoleChoice{conflict, human, ai, other->side, other->observer_ai ? ai : human,
-        default_spectate ? BattleTeamRole::spectate : BattleTeamRole::pending};
+    return defender_side != 0 && (invader_side == 0 || defender_side < invader_side) ? defender : invader;
+}
+core::Result<void> GalacticSession::begin_battle_roles(const EntityId conflict, const PlayerId invader, const PlayerId defender,
+    const std::uint64_t started_tick, const std::uint64_t deadline_tick) {
+    if (!impl_->seat_control) return core::Result<void>::success();
+    if (impl_->seat_control->battle || conflict == 0 || invader == defender || deadline_tick < started_tick)
+        return fail<void>(diagnostic_codes::invalid_setup, "battle role context is already active or invalid");
+    // D11: every active human seat whose faction is neither fighter chooses a side; a seat of a fighting faction is in the battle.
+    BattleRoleChoice choice;
+    choice.conflict = conflict; choice.started_tick = started_tick; choice.deadline_tick = deadline_tick;
+    for (const auto& seat : impl_->seats)
+        if (seat.kind == SeatKind::human && seat.active && seat.player != invader && seat.player != defender)
+            choice.joins.push_back({seat.seat_id, BattleJoinSide::pending});
+    if (choice.joins.empty()) return core::Result<void>::success();
+    std::sort(choice.joins.begin(), choice.joins.end(), [](const BattleJoin& left, const BattleJoin& right) { return left.seat < right.seat; });
+    // The player team (the friendly side), decided from the agreed roster alone.
+    choice.first_player = battle_player_team(impl_->seats, invader, defender);
+    choice.second_player = choice.first_player == invader ? defender : invader;
+    impl_->seat_control->battle = std::move(choice);
     impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
     std::vector<GalacticEvent> events;
     if (impl_->snapshot) events.assign(impl_->snapshot->events().begin(), impl_->snapshot->events().end());
     impl_->snapshot = impl_->make_snapshot(std::move(events));
     return core::Result<void>::success();
+}
+bool GalacticSession::resolve_battle_roles(const std::uint64_t tick) {
+    if (!impl_->seat_control || !impl_->seat_control->battle || impl_->seat_control->battle->resolved) return false;
+    auto& battle = *impl_->seat_control->battle;
+    // A seat that left (or never returned) has nothing to decide; the rest decide, or the deadline decides for them.
+    const bool undecided = std::any_of(battle.joins.begin(), battle.joins.end(), [&](const BattleJoin& join) {
+        if (join.side != BattleJoinSide::pending) return false;
+        const auto seat = std::find_if(impl_->seats.begin(), impl_->seats.end(), [&](const Seat& row) { return row.seat_id == join.seat; });
+        return seat != impl_->seats.end() && seat->active;
+    });
+    if (undecided && tick < battle.deadline_tick) return false;
+    for (auto& join : battle.joins) if (join.side == BattleJoinSide::pending) join.side = BattleJoinSide::first;
+    battle.resolved = true;
+    impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
+    impl_->refresh_snapshot();
+    return true;
 }
 void GalacticSession::end_battle_roles() {
     if (!impl_->seat_control || !impl_->seat_control->battle) return;
@@ -1691,9 +1733,13 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::snapshot() const noexce
 }
 void GalacticSession::begin_snapshot_batch() noexcept { impl_->begin_snapshot_batch(); }
 void GalacticSession::end_snapshot_batch() { impl_->end_snapshot_batch(); }
+void GalacticSession::begin_tick_scope() noexcept { impl_->begin_tick_scope(); }
+void GalacticSession::end_tick_scope(const PartitionExecutor* executor) { impl_->end_tick_scope(executor); }
 std::shared_ptr<const GalacticSnapshot> GalacticSession::view_snapshot(ObserverViewContext view) const {
     if (!view.player || !impl_->observer || !std::binary_search(impl_->observer->human_observers.begin(), impl_->observer->human_observers.end(), view.player)) return {};
     if (view.player == impl_->observer->solo_reference_human) {
+        // Not for use inside a tick scope: a snapshot published there is lean (no forecast, previous offer rows), and this path
+        // shares its columns. Callers read after the step, when the scope has closed.
         // The completed solo snapshot already publishes this reference human's
         // offers, forecast and services. Share those immutable columns; only its
         // all-player observation rows need the explicit private-view filter.

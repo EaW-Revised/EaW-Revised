@@ -45,9 +45,9 @@ public:
     using Entry = std::variant<script::foc::galactic_ai::NativeActions::Delivery, GalacticAiBattleFacts,
         sim::galactic::GalacticSession::CreditNotification, GalacticAiRecordedBill, GalacticAiTypeSwitch,
         script::foc::galactic_ai::refusal::Consequence>;
-    void push(Entry entry) { entries_.push_back(std::move(entry)); ++generation_; }
+    void push(Entry entry) { script::foc::galactic_ai_sim_trip(); entries_.push_back(std::move(entry)); ++generation_; }
     // Hands the queue to the caller and empties it (a failed application never leaves entries behind to apply twice).
-    [[nodiscard]] std::vector<Entry> take() { ++generation_; auto taken = std::move(entries_); entries_.clear(); return taken; }
+    [[nodiscard]] std::vector<Entry> take() { script::foc::galactic_ai_sim_trip(); ++generation_; auto taken = std::move(entries_); entries_.clear(); return taken; }
     [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
     // #6917: the AI player types the story's control switches have set (player -> type, upper case), as the sim side applied them at a
     // window's pre-cut. The sim-side readers of a player's difficulty (credit multipliers) derive from it, so they follow a restore
@@ -108,23 +108,52 @@ public:
     [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
     [[nodiscard]] const std::map<sim::EntityId, Source>& entries() const noexcept { return losses_; }
     // A `lost` the window delivered: the newest source wins (a later window loses the same actor again while the first slice waits).
+    // Inside a window's batch the record waits in the batch's own list (the set the world hashes and reads is the adopted one); outside
+    // a batch it enters the set at once.
     void record(sim::EntityId actor, Source source);
-    // A window's attempt: what it recorded is undone when the attempt is abandoned (its freestore rolls back with it) and kept when the
-    // batch ends. Never saved: no save happens inside a window.
-    void begin_batch() { journal_.clear(); }
-    void end_batch() { journal_.clear(); }
-    void abandon_batch();
+    // A window's attempt: what it recorded is dropped when the attempt is abandoned (its freestore rolls back with it) and joins the
+    // set when the world adopts the batch (adopt_batch; with no adoption delay that is the batch's end). The batch's records are saved
+    // beside the set while the finished window waits (format v2), so a save inside [s, H) reloads them.
+    void begin_batch() { window_.clear(); in_batch_ = true; }
+    void end_batch() noexcept { in_batch_ = false; }
+    void abandon_batch() noexcept { if (in_batch_) { window_.clear(); in_batch_ = false; } }
+    void adopt_batch();
+    // Async step 4: the batch the lane thread decided in its own copy of this set becomes this set's batch (the join).
+    void take_batch_from(GalacticAiStageLosses& lane) { window_ = std::move(lane.window_); lane.window_.clear(); in_batch_ = lane.in_batch_; lane.in_batch_ = false; }
+    [[nodiscard]] bool batch_waiting() const noexcept { return !window_.empty(); }
+    [[nodiscard]] bool in_batch() const noexcept { return in_batch_; }
+    // The set as the world hashes it: the adopted entries only (a window's output enters the hash at its adoption, whenever the
+    // window body ran).
+    void encode_adopted(std::vector<std::uint8_t>& bytes) const;
     // The changes of one world delivery, rewritten as described above. Mutating: clears the entries it settles.
-    [[nodiscard]] std::vector<Change> reconcile(std::span<const Change> changes, const Pending& pending);
+    // `held` says whether the AI freestore already holds an actor (null: it holds none of them). A change after a refused loss is
+    // born again only when the AI lacks the actor; one it holds again (a missing-birth admission after the stage loss) stays an ordinary
+    // change, or the birth would meet the actor it already holds (#8765).
+    class Held {
+    public:
+        Held() noexcept = default; // holds nothing
+        // Non-owning view of a callable, as Pending: it must outlive the call it is passed to (a temporary argument does).
+        template<class F> Held(const F& test) noexcept
+            : context_(&test), call_([](const void* context, sim::EntityId actor) { return (*static_cast<const F*>(context))(actor); }) {}
+        [[nodiscard]] explicit operator bool() const noexcept { return call_ != nullptr; }
+        [[nodiscard]] bool operator()(sim::EntityId actor) const { return call_ && call_(context_, actor); }
+    private:
+        const void* context_{};
+        bool (*call_)(const void*, sim::EntityId){};
+    };
+    [[nodiscard]] std::vector<Change> reconcile(std::span<const Change> changes, const Pending& pending, const Held& held);
     // The same rewrite on a copy: the pending-replay view of deliveries that are still queued.
-    [[nodiscard]] std::vector<Change> reconciled(std::span<const Change> changes, const Pending& pending) const;
+    [[nodiscard]] std::vector<Change> reconciled(std::span<const Change> changes, const Pending& pending, const Held& held) const;
     void encode(std::vector<std::uint8_t>& bytes) const;
     [[nodiscard]] core::Result<std::size_t> restore_prefix(std::span<const std::uint8_t> bytes);
 private:
-    static std::vector<Change> rewrite(std::map<sim::EntityId, Source>& losses, std::span<const Change> changes, const Pending& pending);
+    static std::vector<Change> rewrite(std::map<sim::EntityId, Source>& losses, std::span<const Change> changes, const Pending& pending, const Held& held);
     std::size_t capacity_;
+    void put_record(sim::EntityId actor, Source source);
+    void encode_with(std::vector<std::uint8_t>& bytes, bool with_window) const;
     std::map<sim::EntityId, Source> losses_;
-    std::vector<std::pair<sim::EntityId, std::optional<Source>>> journal_; // the open attempt's records, for its rollback
+    std::vector<std::pair<sim::EntityId, Source>> window_; // the batch's records in decision order, until adopt_batch
+    bool in_batch_{};
     std::uint64_t generation_{};
 };
 
@@ -219,7 +248,7 @@ public:
     // `due` (optional) receives the plot commands and diagnostics of every publication that became due, oldest first; the view
     // keeps none of them (a save after this does not hand them over again).
     [[nodiscard]] core::Result<void> publish_due(std::uint64_t ai_tick, GalacticAiDueOutput* due = nullptr);
-    [[nodiscard]] std::uint64_t log_end() const noexcept { return next_sequence_ - 1; }
+    [[nodiscard]] std::uint64_t log_end() const noexcept { script::foc::galactic_ai_sim_trip(); return next_sequence_ - 1; }
     // The newest captured publication with the log after its cut replayed: what the AI holds right after its drain.
     [[nodiscard]] core::Result<std::pair<Ledgers, Rows>> latest_replayed() const;
     [[nodiscard]] const Ledgers& ledgers() const noexcept { return ledgers_; }

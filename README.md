@@ -87,20 +87,16 @@ downloads of it. The player guide inside the zip explains the warning and how to
    executable on the first start, and opens the game.
 3. Pick a map and factions in the setup screen and press **Start Battle**.
 
-The same release has `windows-x64-debug.zip` (debug symbols and consistency checks, slower; for bug reports).
-
 ## Try the space battle with your own Godot (testers and developers)
 
 > **Which Godot?** The supported engine is our patched fork (see [which Godot to use](docs/build.md#which-godot-to-use-our-patched-engine)); the player zip bundles it. The standard Godot below is a tester shortcut: it runs the Safe render thread only, shows `UNPATCHED ENGINE`, and the tests and benchmarks refuse it.
 
 You need your own FoC installation, Python 3.8 or newer, the standard **Godot 4.7.2**
-binary, and a GPU with Vulkan support (Forward+). You do not need a source checkout,
-CMake or a compiler. On Linux the game data can come from an existing Steam/Proton
+binary, and a GPU with Vulkan support (Forward+). On Linux the game data can come from an existing Steam/Proton
 installation; the viewer itself runs natively.
 
-1. Download the `windows-x64-viewer.zip` or `linux-x64-viewer.zip` asset from
-   [Releases](https://github.com/EaW-Revised/EaW-Revised/releases) and extract the whole
-   archive to a writable folder.
+1. Build the viewer project from source (see `docs/build.md`); releases no longer include a separate viewer zip
+   (the player zip already contains the viewer project and the patched engine).
 2. Download and extract the standard Godot binary for
    [Windows x64](https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_win64.exe.zip)
    or [Linux x64](https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip).

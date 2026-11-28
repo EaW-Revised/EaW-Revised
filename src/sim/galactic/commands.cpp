@@ -56,7 +56,7 @@ CommandLayer layer_of(const CommandPayload& payload) noexcept {
                           [](const BattleSummaryAcknowledge&) { return CommandLayer::session; },
                           [](const SeatLeave&) { return CommandLayer::session; },
                           [](const SeatRejoin&) { return CommandLayer::session; },
-                          [](const AssignBattleTeamRole&) { return CommandLayer::session; },
+                          [](const JoinBattleSide&) { return CommandLayer::session; },
                           [](const SaveRequest&) { return CommandLayer::session; },
                           [](const PostLoadFixup&) { return CommandLayer::session; },
                           [](const SeatAdmit&) { return CommandLayer::session; },
@@ -105,7 +105,7 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           [](const BattleSummaryAcknowledge&) { return session_opcodes::dialog_acknowledge; },
                           [](const SeatLeave&) { return session_opcodes::seat_leave; },
                           [](const SeatRejoin&) { return session_opcodes::seat_rejoin; },
-                          [](const AssignBattleTeamRole&) { return session_opcodes::battle_team_role; },
+                          [](const JoinBattleSide&) { return session_opcodes::battle_join_side; },
                           [](const SaveRequest&) { return session_opcodes::save_request; },
                           [](const PostLoadFixup&) { return session_opcodes::post_load_fixup; },
                           [](const SeatAdmit&) { return session_opcodes::seat_admit; },
@@ -186,9 +186,9 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                    },
                    [](const SeatLeave&) {},
                    [](const SeatRejoin&) {},
-                   [&](const AssignBattleTeamRole& command) {
+                   [&](const JoinBattleSide& command) {
                        detail::put_u64(bytes, command.conflict);
-                       detail::put_u8(bytes, static_cast<std::uint8_t>(command.role));
+                       detail::put_u8(bytes, static_cast<std::uint8_t>(command.side));
                    },
                    [&](const CreateFleet& command) { members(command, command.planet); detail::put_u8(bytes, command.slot); },
                    [&](const AddFleetMembers& command) { members(command, command.fleet); },
@@ -329,11 +329,11 @@ std::optional<CommandPayload> decode_payload(
             if (!bytes.empty()) return std::nullopt;
             return opcode == session_opcodes::seat_leave ? CommandPayload{SeatLeave{}} : CommandPayload{SeatRejoin{}};
         }
-        if (opcode == session_opcodes::battle_team_role) {
-            AssignBattleTeamRole command; std::uint8_t role{};
-            if (!reader.read_u64(command.conflict) || command.conflict == 0 || !reader.read_u8(role)
-                || role < 1 || role > 3 || reader.remaining()) return std::nullopt;
-            command.role = static_cast<BattleTeamRole>(role); return CommandPayload{command};
+        if (opcode == session_opcodes::battle_join_side) {
+            JoinBattleSide command; std::uint8_t side{};
+            if (!reader.read_u64(command.conflict) || command.conflict == 0 || !reader.read_u8(side)
+                || side < 1 || side > 2 || reader.remaining()) return std::nullopt;
+            command.side = static_cast<BattleJoinSide>(side); return CommandPayload{command};
         }
         if (opcode == session_opcodes::save_request) {
             SaveRequest command; std::uint8_t quick{}, autosave{}, prebattle{};

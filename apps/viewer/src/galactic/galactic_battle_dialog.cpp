@@ -25,15 +25,18 @@ bool GalacticMode::State::build_battle_dialog() {
     if (invalid_search_layout)
         godot::UtilityFunctions::push_warning("EAWR-UI-PLANET-SEARCH: invalid dialog layer; retaining the last valid definition");
     if (planet_search_layout) catalog->script.dialogs.push_back(planet_search_layout->dialog);
-    auto loaded_atlas = assets::load_mega_texture_atlas(*filesystem,
+    auto loaded_atlas = UiTextures::load_atlas(*filesystem,
         "data/art/textures/" + catalog->skin.texture_file + ".mtd");
     auto atlas = std::make_shared<assets::MegaTextureAtlas>();
-    if (loaded_atlas) *atlas = std::move(loaded_atlas).value();
-    else {
+    std::shared_ptr<UiTextures> textures;
+    if (loaded_atlas) {
+        *atlas = std::move(loaded_atlas.value().atlas);
+        textures = std::move(loaded_atlas.value().textures);
+    } else {
         UtilityFunctions::push_warning(String::utf8(core::format_diagnostic(loaded_atlas.error()).c_str()));
         pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(catalog->skin.texture_file));
+        textures = std::make_shared<UiTextures>(*atlas, *filesystem);
     }
-    auto textures = std::make_shared<UiTextures>(*atlas, *filesystem);
     textures->set_missing_fallback(missing_shell_texture());
     if (loaded_atlas && !textures->page_failure().empty()) {
         UtilityFunctions::push_warning(String::utf8(textures->page_failure().c_str()));
@@ -68,17 +71,11 @@ bool GalacticMode::State::build_battle_dialog() {
         info.name = art.text_id.empty() ? name : battle_text(art.text_id);
         if (const auto* text = database->find(art.text_id)) info.lexical_name = text->value;
         else info.lexical_name = galactic_view::campaign_name_units(info.name);
-        if (const auto* value = resolved.value().value("Score_Cost_Credits")) {
-            auto parsed = data::fixed_value(value->value);
-            if (!parsed) { failure = core::format_diagnostic(parsed.error()); return false; }
-            info.score_cost = static_cast<double>(parsed.value().raw()) / sim::math::Fixed::scale;
-        }
+        if (const auto* value = resolved.value().value("Score_Cost_Credits"))
+            galactic_view::read_result_number(value->value.raw_text, info.score_cost);
         info.scored = info.score_cost >= 1;
-        if (const auto* value = resolved.value().value("AI_Combat_Power")) {
-            auto parsed = data::fixed_value(value->value);
-            if (!parsed) { failure = core::format_diagnostic(parsed.error()); return false; }
-            info.combat_power = static_cast<double>(parsed.value().raw()) / sim::math::Fixed::scale;
-        }
+        if (const auto* value = resolved.value().value("AI_Combat_Power"))
+            galactic_view::read_result_number(value->value.raw_text, info.combat_power);
         if (const auto* value = resolved.value().value("Is_Named_Hero"))
             info.hero = data::retail::boolean(value->value.raw_text).value_or(false);
         battle_result_types.emplace(name, std::move(info));

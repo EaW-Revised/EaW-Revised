@@ -639,7 +639,8 @@ void uninvolved_human_never_blocks_vote() {
 // vote, and the fight resolves from the two fighting votes alone, whichever way they go. Peers stay equal.
 void third_human_sees_passive_alert_and_cannot_vote() {
     const sim::InlineExecutor executor;
-    for (const bool begin : {true, false}) {
+    // Owner rule 2026-11-28 (Fight trumps Auto-Resolve): any Begin starts the battle, only two Auto-resolves resolve it.
+    for (const auto& votes : {std::pair{true, true}, std::pair{true, false}, std::pair{false, true}, std::pair{false, false}}) {
         std::array<std::string, 2> hashes;
         for (unsigned peer = 0; peer < 2; ++peer) {
             auto setup = gc::synthetic_galaxy({.seed = 7, .planets = 3, .players = 3, .fleets_per_player = 1,
@@ -686,12 +687,13 @@ void third_human_sees_passive_alert_and_cannot_vote() {
                 expect(!refused.diagnostics.empty() && !game.battle() && resolved == 0 && calls.entry == 0,
                     "a choice from the third human is refused and counts as no vote");
             }
-            // The two fighting humans decide: both Begin starts the battle, any Auto-resolve resolves it.
-            check(game.submit({{game.completed_tick(), {1}, ++sequence[1]}, gc::BattleChoice{record.id, true}}));
-            check(game.submit({{game.completed_tick(), {2}, ++sequence[2]}, gc::BattleChoice{record.id, begin}}));
+            // The two fighting humans decide: any Begin starts the battle, only two Auto-resolves resolve it.
+            check(game.submit({{game.completed_tick(), {1}, ++sequence[1]}, gc::BattleChoice{record.id, votes.first}}));
+            check(game.submit({{game.completed_tick(), {2}, ++sequence[2]}, gc::BattleChoice{record.id, votes.second}}));
             for (unsigned i = 0; i < 6 && !game.battle() && resolved == 0; ++i) take(game.step(executor));
-            if (begin) expect(game.battle() != nullptr && resolved == 0, "two Begin votes start the battle with the third human idle");
-            else expect(resolved >= 1 && !game.battle() && calls.entry == 0, "one Auto-resolve of the two fighting humans resolves it");
+            if (votes.first || votes.second) expect(game.battle() != nullptr && resolved == 0,
+                "a Begin vote starts the battle with the third human idle, whatever the other fighting human chose");
+            else expect(resolved >= 1 && !game.battle() && calls.entry == 0, "two Auto-resolves of the two fighting humans resolve it");
             hashes[peer] = game.state_sha256();
         }
         expect(hashes[0] == hashes[1], "both peers reach the same state");

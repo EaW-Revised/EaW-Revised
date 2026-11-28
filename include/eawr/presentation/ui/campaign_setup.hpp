@@ -22,6 +22,12 @@ namespace eawr::presentation::ui {
 
 // The catalogue dialog the screen is built from.
 inline constexpr std::string_view campaign_staging_dialog = "IDD_CUSTOM_CAMPAIGN_STAGING_DIALOG";
+// The tutorial picker's dialog (FES-15): the list of the tutorial campaign sets, their description, Start and Cancel.
+inline constexpr std::string_view tutorial_picker_dialog = "IDD_SELECT_TUTORIAL_DIALOG";
+
+// Which sets the list shows: the custom-campaign list leaves tutorial sets out (WGP-65); the tutorial picker shows only them
+// (FES-15), played as the side the entry names, at the authored normal difficulty.
+enum class CampaignListKind : std::uint8_t { custom, tutorial };
 
 // One authored campaign entry as the staging reads it. Titles are already localized: the sort
 // order compares them (WGP-66), and the model has no text database.
@@ -78,7 +84,7 @@ struct FactionChoice final {
 class CampaignSetupModel final {
 public:
     CampaignSetupModel(std::vector<CampaignFacts> campaigns, std::vector<FactionFacts> factions,
-                       CampaignHostSupport support = {});
+                       CampaignHostSupport support = {}, CampaignListKind kind = CampaignListKind::custom);
 
     // WGP-65: the entries with Is_Listed true and no multiplayer or tutorial flag, the first
     // representative of each Campaign_Set in the data's order, sorted by Sort_Order and then by
@@ -143,6 +149,7 @@ private:
     std::vector<FactionChoice> factions_;
     std::vector<FactionChoice> all_factions_;
     CampaignHostSupport support_;
+    CampaignListKind kind_{CampaignListKind::custom};
     std::optional<std::size_t> row_;
     std::optional<std::size_t> faction_;
     bool options_visible_{false};
@@ -156,5 +163,7 @@ private:
 // The reason the single-player menu's Custom Campaign entry is off when the data lists no
 // campaign, or the campaign data could not be read (`problem`, empty when it read).
 [[nodiscard]] std::string campaign_entry_disabled_reason(std::size_t listed_rows, std::string_view problem);
+// The same for the main menu's tutorial gadget (FES-15), which is off while the data lists no tutorial set.
+[[nodiscard]] std::string tutorial_entry_disabled_reason(std::size_t listed_rows, std::string_view problem);
 
 } // namespace eawr::presentation::ui

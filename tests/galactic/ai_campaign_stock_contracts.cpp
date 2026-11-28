@@ -435,8 +435,11 @@ void sparse_actor_change_contracts() {
             "raw flag and parent changes preserve membership until an actual removal event");
         const std::vector<Change> repeated_birth{{Change::Kind::created, 20, 0, {}, {}, {}, {}, {}}};
         const auto changed_bytes = owner.encode();
-        expect(!cp::apply_galactic_ai_actor_changes(owner, repeated_birth, reader, executor)
-            && owner.encode() == changed_bytes, "repeated birth cannot reset a retained actor");
+        const auto repeated = cp::apply_galactic_ai_actor_changes(owner, repeated_birth, reader, executor);
+        expect(!repeated && owner.encode() == changed_bytes, "repeated birth cannot reset a retained actor");
+        // #8765: the refusal names the actor and what the pool holds, so a long run's stop can be traced without a rerun.
+        expect(!repeated && repeated.error().message.find("repeated birth (actor 20 type") != std::string::npos
+            && repeated.error().message.find("change 1 of 1") != std::string::npos, "the repeated-birth refusal names the actor, its held facts and the change index");
         auto retained = *owner.facts(20); retained.tracked_movement = true; must(owner.update(retained));
         Change deleting{Change::Kind::changed, 20, 0, {}, {}, {}, {}, {}}; deleting.deleting = true;
         must(cp::apply_galactic_ai_actor_changes(owner, std::span(&deleting, 1), reader, executor));
@@ -690,8 +693,9 @@ struct NativeIsolationFixture {
                 ga::ActionRequest cash; cash.kind = ga::ActionKind::give_money; cash.player = player;
                 cash.amount = eawr::script::foc::ai::real(delta);
                 (void)must(actions.admit(cash));
-                // Negative control for the runtime's byte comparison of the live world (check_body_world): a body that completes
-                // without a fault but wrote the live world through the world handle instead of its shell.
+                // Negative control: a body that completes
+                // without a fault but wrote the live world through the world handle instead of its shell. check_body_world only counts the write
+                // (body_live_writes); the refusal comes from the publication latch the write trips (set_technology notes a native output).
                 if (body_write && player == 1) (void)must(instance->world->set_technology({player, 2, false, false}));
                 return !late && faults.contains(player) ? fault() : eawr::core::Result<void>::success();
             };
@@ -968,7 +972,7 @@ void native_provider_isolation_contracts() {
                 const auto stepped = written_game.step(*written.executor);
                 const auto tally = written_attempt->view.apply_tally;
                 expect(!stepped && tally && tally->body_live_writes >= 1 && written_game.galaxy().native_post_publication_faults() == 1,
-                    "a window body that completes after writing the live world is counted by the cut's byte comparison and refused");
+                    "a window body that completes after writing the live world is counted by check_body_world and refused by the publication latch");
             }
         }
         if (reference.empty()) reference = trace; else expect(trace == reference, "whole native provider isolation, checkpoint and input replay equal on 1/2/4/8 workers");

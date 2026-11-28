@@ -8,6 +8,7 @@
 #include "eawr/sim/tactical/damage.hpp"
 #include "eawr/sim/tactical/pathfind.hpp"
 #include "eawr/units/content_selection.hpp"
+#include "eawr/units/script_type_names.hpp"
 #include "unit_tables_synthetic_fixtures.hpp"
 
 #include <algorithm>
@@ -278,6 +279,51 @@ void signed_weaken_reduction_tables() {
             "WHE-62: authored reduction keeps its sign without clamping");
     }
 }
+
+void logical_type_tech_metadata() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    const auto add = [&](const std::string_view opening, const std::string_view tags) {
+        const auto at = xml.find(opening);
+        expect(at != std::string::npos, "PL-20: tech metadata fixture has its selected type");
+        if (at != std::string::npos) xml.insert(at + opening.size(), tags);
+    };
+    add("<SpaceUnit Name=\"Test_Frigate\">", "<Tech_Level>2</Tech_Level>");
+    add("<Squadron Name=\"Test_Squadron\">", "<Tech_Level>4</Tech_Level>");
+    add("<Container Name=\"Team\">", "<Tech_Level>99</Tech_Level>");
+    xml.insert(xml.rfind("</Objects>"),
+        "<CustomFleet Name=\"Tech_Variant\"><Variant_Of_Existing_Type>Test_Squadron</Variant_Of_Existing_Type>"
+        "<Tech_Level>7</Tech_Level></CustomFleet>"
+        "<UpgradeObject Name=\"Tech_Upgrade\"><Affiliation>Rebel</Affiliation><Tech_Level>9</Tech_Level></UpgradeObject>"
+        "<UpgradeObject Name=\"Tech_Absent\"><Affiliation>Rebel</Affiliation></UpgradeObject>"
+        "<SpaceUnit Name=\"Tech_Dummy\"><Affiliation>Rebel</Affiliation><Behavior>DUMMY_UPGRADE</Behavior>"
+        "<Tech_Level>11</Tech_Level></SpaceUnit>"
+        "<HeroUnit Name=\"Tech_Hero\"><Affiliation>Rebel</Affiliation><Tech_Level>13</Tech_Level></HeroUnit>");
+    write_fixture(tree.root, xml);
+    const auto loaded = load(tree.root, models(-40.0F), "Normal_Default",
+        eawr::sim::tactical::BattleDomain::space, {"Tech_Variant", "Tech_Upgrade", "Tech_Absent", "Tech_Dummy", "Tech_Hero"});
+    expect(loaded.tables.has_value(), "PL-20: authored logical-type tech fixture loads");
+    if (!loaded.tables) return;
+    const auto setup = eawr::skirmish::ai_setup({}, {}, *loaded.tables);
+    for (const auto& [name, level] : std::array{
+            std::pair{"Test_Frigate", 2U}, std::pair{"Test_Fighter", 0U},
+            std::pair{"Test_Squadron", 4U}, std::pair{"Test_Squadron_Pair", 4U},
+            std::pair{"Tech_Variant", 7U}, std::pair{"Tech_Upgrade", 9U},
+            std::pair{"Tech_Absent", 0U},
+            std::pair{"Tech_Dummy", 11U}, std::pair{"Tech_Hero", 13U}}) {
+        const auto* type = loaded.tables->find(name);
+        expect(type && type->tech_level == level,
+            "PL-20: authored/inherited tech reaches logical types; physical and absent-tag controls retain their values");
+        const auto ai_type = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+            [&](const auto& row) { return row.type_id == eawr::skirmish::type_id(name); });
+        expect(ai_type != setup.content.types.end() && ai_type->tech_level == level,
+            "PL-20: AI metadata carries the purchase type's tech rather than its creation container's tech");
+    }
+    const auto* variant = loaded.tables->find("Tech_Variant");
+    expect(variant && variant->kind == UnitKind::squadron && variant->xml_type == "Squadron",
+        "SG-CLS-01: a mod label uses the inherited logical squadron loader");
+}
+
 // #7643 audit: the space loader reads a type's reveal, targeting and object-weapon tags from the shared object body,
 // so every class that can stand in a space skirmish decodes them the same way (SpaceUnit is the reference).
 void class_agnostic_reveal_targeting_weapon_tables() {
@@ -799,6 +845,7 @@ void synthetic_tables() {
     }
     subobject_list_tables();
     structure_soft_radius_tables();
+    logical_type_tech_metadata();
     signed_weaken_reduction_tables();
     duplicate_hangar_starting_counts();
     redirect_carrier_class_tables();
@@ -2984,6 +3031,133 @@ void community_structure_tables() {
     const auto* capture = loaded.tables->find("Test_Mod_Capture_Shipyard");
     expect(capture != nullptr && capture->capture_point && capture->community_property && !capture->station_community_property,
         "#4985: a capture point keeps its own community flag, not the station flag");
+}
+
+void script_named_lookup_types() {
+    // SSU-09: the scan sees string-literal arguments only, outside comments and other strings.
+    {
+        eawr::units::ScriptTypeNames scan;
+        eawr::units::scan_script_type_names(R"lua(
+local a = Find_Object_Type("Alpha_Type")
+local b = Find_Object_Type ( 'beta_type' )
+local c = Find_Object_Type "Gamma_Type"
+-- Find_Object_Type("Commented_Type")
+--[==[ Find_Object_Type("Block_Commented_Type") ]==]
+local s = "Find_Object_Type(\"Quoted_Type\")"
+local l = [[ Find_Object_Type("Long_String_Type") ]]
+local d = Find_Object_Type(prefix .. "_Built")
+local e = Find_Object_Type("Joined" .. suffix)
+local f = My_Find_Object_Type("Not_The_Lookup")
+local g = Find_Object_Type
+)lua", scan);
+        std::sort(scan.names.begin(), scan.names.end());
+        expect(scan.names == std::vector<std::string>{"ALPHA_TYPE", "BETA_TYPE", "GAMMA_TYPE"},
+            "SSU-09: only literal lookup arguments are collected, upper-cased");
+        expect(scan.literal_calls == 3 && scan.other_calls == 2,
+            "SSU-09: calls with a built name are counted, not guessed");
+    }
+    // A type declared in the game object files that no XML references and only a script names.
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    xml.insert(xml.rfind("</Objects>"), R"xml(
+<SpaceUnit Name="Script_Only_Dummy">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+  <CategoryMask>Capital</CategoryMask>
+  <Armor_Type>Armor_Aaa_Only_Script</Armor_Type>
+</SpaceUnit>
+<SpaceUnit Name="Ordinary_Armor_Unit">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+  <Armor_Type>Armor_Zzz_Ordinary</Armor_Type>
+</SpaceUnit>
+<SpaceUnit Name="Story_Only_Dummy">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</SpaceUnit>
+<SpaceUnit Name="Object_Script_Dummy">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</SpaceUnit>
+<SpaceUnit Name="Land_Mode_Only_Dummy">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</SpaceUnit>
+<SpaceUnit Name="Unnamed_Dummy">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</SpaceUnit>
+)xml");
+    const auto run = [&](const bool scripts, const bool scan) {
+        TempTree tree;
+        write_fixture(tree.root, xml);
+        if (scripts) {
+            write(tree.root / "Scripts" / "Library" / "dummy_lib.lua",
+                "function place(o)\n  return Spawn_Unit(Find_Object_Type(\"Script_Only_Dummy\"), o, o.Get_Owner())\nend\n"
+                "local missing = Find_Object_Type(\"No_Such_Declared_Type\")\nlocal known = Find_Object_Type(\"Test_Frigate\")\n");
+            // Only the directories a tactical session mounts count: GameObject yes; Story, Interventions and the land AI mode no.
+            write(tree.root / "Scripts" / "GameObject" / "dummy_object.lua", "local d = Find_Object_Type(\"Object_Script_Dummy\")\n");
+            write(tree.root / "Scripts" / "Story" / "Plots" / "dummy_story.lua", "local d = Find_Object_Type(\"Story_Only_Dummy\")\n");
+            write(tree.root / "Scripts" / "Interventions" / "dummy_intervention.lua", "local d = Find_Object_Type(\"Story_Only_Dummy\")\n");
+            write(tree.root / "Scripts" / "AI" / "LandMode" / "dummy_land.lua", "local d = Find_Object_Type(\"Land_Mode_Only_Dummy\")\n");
+        }
+        Loaded result;
+        const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        expect(static_cast<bool>(mounted), "SSU-09 fixture mounts");
+        if (!mounted) return result;
+        auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+        expect(static_cast<bool>(catalog), "SSU-09 fixture catalog loads");
+        if (!catalog) return result;
+        const auto assets = models(-40.0F);
+        eawr::units::LoadInput input;
+        input.catalog = &catalog.value().catalog;
+        input.filesystem = &mounted.value();
+        input.model = [&](const std::string_view path) -> const eawr::assets::Model* {
+            const auto found = assets.find(std::string(path));
+            return found == assets.end() ? nullptr : &found->second;
+        };
+        input.types = {"Skirmish_Test_Base", "Test_Frigate", "Test_Squadron", "Test_Squadron_Pair", "Ordinary_Armor_Unit"};
+        input.script_named_types = scan;
+        auto tables = eawr::units::load_unit_tables(input);
+        expect(static_cast<bool>(tables), "SSU-09 fixture tables load");
+        if (tables) result.tables = std::move(tables).value();
+        return result;
+    };
+    const auto without_scripts = run(false, true);
+    const auto before = run(true, false); // the closure alone: what the lookup saw before SSU-09
+    const auto after = run(true, true);
+    const auto again = run(true, true);
+    if (!without_scripts.tables || !before.tables || !after.tables || !again.tables) return;
+    expect(before.tables->find("Script_Only_Dummy") == nullptr,
+        "SSU-09 step 0: the ordinary closure misses a type only a script names");
+    expect(after.tables->find("Script_Only_Dummy") != nullptr,
+        "SSU-09: a declared type a script names to Find_Object_Type is loaded");
+    expect(after.tables->find("Object_Script_Dummy") != nullptr,
+        "SSU-09 scope: a type named from GameObject/ is loaded");
+    expect(after.tables->find("Story_Only_Dummy") == nullptr && after.tables->find("Land_Mode_Only_Dummy") == nullptr,
+        "SSU-09 scope: a type only Story/, Interventions/ or the land AI mode names is not loaded for a space battle");
+    expect(after.tables->script_named == std::vector<std::string>{"Object_Script_Dummy", "Script_Only_Dummy"},
+        "SSU-09: only the type the scripts alone brought in is lookup-only (not an already loaded one)");
+    expect(after.tables->is_script_named("Script_Only_Dummy") && !after.tables->is_script_named("Test_Frigate"),
+        "SSU-09: lookup-only membership answers by exact unit id");
+    expect(after.tables->find("No_Such_Declared_Type") == nullptr && after.tables->find("Unnamed_Dummy") == nullptr,
+        "SSU-09: an undeclared name and an unnamed type are not loaded");
+    expect(eawr::units::content_identity(*without_scripts.tables) == eawr::units::content_identity(*before.tables),
+        "SSU-09: tables without script-named types keep their identity bytes");
+    expect(eawr::units::content_identity(*after.tables) != eawr::units::content_identity(*before.tables),
+        "SSU-09: the lookup-only types are part of the content identity");
+    expect(eawr::units::content_identity(*after.tables) == eawr::units::content_identity(*again.tables),
+        "SSU-09: the same mounted files give the same tables on every load");
+    {
+        // SSU-09: a name only a lookup-only type uses is indexed after every other one, so the indices the ordinary content
+        // uses are the ones it has without the lookup-only types (the sorted position would have put it first).
+        const auto without = eawr::units::damage_type_index(*before.tables);
+        const auto with = eawr::units::damage_type_index(*after.tables);
+        expect(with.armor("Armor_Zzz_Ordinary") == without.armor("Armor_Zzz_Ordinary") && without.armor("Armor_Zzz_Ordinary") != eawr::sim::tactical::no_type_index,
+            "SSU-09: an ordinary armor type keeps its index when a lookup-only type brings another name");
+        expect(without.armor("Armor_Aaa_Only_Script") == eawr::sim::tactical::no_type_index
+            && with.armor("Armor_Aaa_Only_Script") == without.armor_types.size(),
+            "SSU-09: the name only the lookup-only type uses is indexed last");
+        expect(after.tables->lookup_only_armor_types == std::vector<std::string>{"armor_aaa_only_script"},
+            "SSU-09: the tables name the armor types only lookup-only types use");
+    }
+    expect(before.tables->units.size() + 2 == after.tables->units.size()
+        && std::equal(before.tables->units.begin(), before.tables->units.end(), after.tables->units.begin()),
+        "SSU-09: the ordinary closure keeps its order; the script-named type follows it");
 }
 
 } // namespace unit_tables_test_support

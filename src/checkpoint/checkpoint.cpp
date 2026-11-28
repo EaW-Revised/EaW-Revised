@@ -4,6 +4,10 @@
 #include "eawr/core/sha256.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <array>
+#include <limits>
+#include <optional>
 #include <string>
 
 namespace eawr::checkpoint {
@@ -96,6 +100,7 @@ std::string_view section_name(const std::uint16_t id) noexcept {
     case SectionId::offer_pool: return "offer-pool";
     case SectionId::presentation_hints: return "presentation-hints";
     case SectionId::campaign_identity: return "campaign-identity";
+    case SectionId::build_identity: return "build-identity";
     }
     return "unknown";
 }
@@ -273,18 +278,70 @@ core::Result<Checkpoint> parse_checkpoint(const std::span<const std::uint8_t> by
 
 core::Result<void> check_identities(const Header& header, const Identities& build, const std::string_view path) {
     const auto& saved = header.identities;
-    const auto differs = [&](const std::string_view what) {
-        return core::Result<void>::failure(diagnostic(diagnostic_codes::other_build,
-            "saved by another build: the " + std::string(what) + " differs", path));
+    const auto differs = [&](const std::string_view what, const std::string_view source = {}) {
+        auto refusal = diagnostic(diagnostic_codes::other_build,
+            "saved by another build: the " + std::string(what) + " differs", path);
+        if (!source.empty()) refusal.source_id = std::string(source);
+        return core::Result<void>::failure(std::move(refusal));
     };
-    if (saved.rules_version != build.rules_version) return differs("rules version");
-    if (saved.state_encoding_version != build.state_encoding_version) return differs("state encoding version");
-    if (saved.numeric_abi != build.numeric_abi) return differs("numeric ABI");
-    if (saved.lua_save != build.lua_save) return differs("Lua save identity");
+    if (saved.rules_version != build.rules_version)
+        return differs("rules version", saved.rules_version < build.rules_version ? source_older_build : source_newer_build);
+    if (saved.state_encoding_version != build.state_encoding_version)
+        return differs("state encoding version",
+            saved.state_encoding_version < build.state_encoding_version ? source_older_build : source_newer_build);
+    if (saved.numeric_abi != build.numeric_abi) return differs("numeric ABI", source_other_version);
+    if (saved.lua_save != build.lua_save) return differs("Lua save identity", source_other_version);
     if (saved.content != build.content) return differs("content identity");
     if (saved.campaign != build.campaign) return differs("campaign identity");
     if (saved.mod_list != build.mod_list) return differs("mod list");
     return core::Result<void>::success();
+}
+
+std::string saved_build_identity(const Checkpoint& checkpoint) {
+    const auto* at = checkpoint.find(SectionId::build_identity);
+    if (at == nullptr) return {};
+    return std::string(at->bytes.begin(), at->bytes.end());
+}
+
+namespace {
+
+// "<major>.<minor>.<patch>[-kit<N>]+<head>[+dirty]": a release outranks its own kits. Unreadable text gives no order.
+std::optional<std::array<long, 4>> build_order(const std::string_view build) {
+    const auto text = build.substr(0, build.find('+'));
+    std::array<long, 4> out{0, 0, 0, std::numeric_limits<long>::max()};
+    std::size_t at = 0;
+    for (std::size_t part = 0; part < 3; ++part) {
+        std::size_t used = 0;
+        while (at + used < text.size() && std::isdigit(static_cast<unsigned char>(text[at + used])) != 0) ++used;
+        if (used == 0 || used > 6) return std::nullopt;
+        out[part] = std::stol(std::string(text.substr(at, used)));
+        at += used;
+        if (part < 2) {
+            if (at >= text.size() || text[at] != '.') return std::nullopt;
+            ++at;
+        }
+    }
+    if (at == text.size()) return out;
+    constexpr std::string_view kit = "-kit";
+    if (text.substr(at, kit.size()) != kit) return std::nullopt;
+    at += kit.size();
+    std::size_t used = 0;
+    while (at + used < text.size() && std::isdigit(static_cast<unsigned char>(text[at + used])) != 0) ++used;
+    if (used == 0 || used > 6 || at + used != text.size()) return std::nullopt;
+    out[3] = std::stol(std::string(text.substr(at, used)));
+    return out;
+}
+
+} // namespace
+
+void attribute_build(core::Diagnostic& refusal, const Checkpoint& saved, const std::string_view running_build) {
+    const auto saved_build = saved_build_identity(saved);
+    if (saved_build == running_build) return;
+    if (saved_build.empty()) { refusal.source_id = std::string(source_older_build); return; }
+    const auto then = build_order(saved_build);
+    const auto now = build_order(running_build);
+    if (!then || !now || *then == *now) { refusal.source_id = std::string(source_other_version); return; }
+    refusal.source_id = std::string(*then < *now ? source_older_build : source_newer_build);
 }
 
 } // namespace eawr::checkpoint
