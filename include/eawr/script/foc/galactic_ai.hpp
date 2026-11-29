@@ -266,6 +266,10 @@ public:
     virtual ~StateContributor() = default;
     [[nodiscard]] virtual core::Result<NativeState> capture() const = 0;
     [[nodiscard]] virtual core::Result<void> restore(const NativeState&) = 0;
+    // #8952: a restore may drop retained state the world no longer holds (noted to the player, EAWR-LOAD-1241). The components it
+    // changed, by name, with the bytes a capture right after that restore holds: the saved bytes with exactly that drop applied.
+    // The whole-game integrity check compares the recaptured section against them. Empty when the restore changed nothing.
+    [[nodiscard]] virtual std::map<std::string, std::vector<std::uint8_t>> restored_components() const { return {}; }
     [[nodiscard]] virtual core::Result<std::string> state_hash() const = 0;
     // The opt-in per-tick correctness trace (EAWR_GALACTIC_NATIVE_ORACLE) captures the full AI state. Async AI step 2c-3: on the async
     // schedule that read belongs to the ticks where the AI ran (its windows), so the lifecycle owner says whether `completed_tick` is one.

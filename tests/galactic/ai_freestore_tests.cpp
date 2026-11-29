@@ -1058,8 +1058,21 @@ void stale_actor_reconciled() {
         "a save retaining an actor the world lacks restores with that actor dropped and everything else kept");
     expect(notes.size() == 1 && notes.front().code == "EAWR-LOAD-1241" && notes.front().object == std::to_string(stale.object.id),
         "the dropped actor is reported once, by id");
-    // The restored state is the reconciled one: saving it again writes no stale actor, and restoring that is a no-op.
+    // #8952: the restore reports what a capture right after it holds, so the whole-game integrity check can compare against the saved
+    // bytes with exactly this drop applied: the same bytes, everything but the freestore tail untouched.
     const auto resaved = take(restored.capture());
+    const auto reported = restored.restored_components();
+    expect(reported.size() == 1 && reported.begin()->second == resaved.components.at(reported.begin()->first)
+            && reported.begin()->second != saved.components.at(reported.begin()->first)
+            && reported.begin()->second.size() < saved.components.at(reported.begin()->first).size(),
+        "a restore that dropped an actor reports the production component as a capture right after it holds it (the saved one, shorter by that drop)");
+    {
+        const auto& before = saved.components.at(reported.begin()->first);
+        const auto& after = reported.begin()->second;
+        std::size_t common = 0; while (common < after.size() && common < before.size() && after[common] == before[common]) ++common;
+        expect(common + pool.encode().size() + 8 >= before.size(), "the report differs from the saved component only from its freestore size word on");
+    }
+    // The restored state is the reconciled one: saving it again writes no stale actor, and restoring that is a no-op.
     ga::NativeActions again(world, funding, {}, {});
     again.bind_freestore_validation(accepts); again.bind_freestore_reconcile(); notes.clear(); again.bind_load_note_sink([&](eawr::core::LoadNote& note) { notes.push_back(note); return true; });
     done(again.restore(resaved));
@@ -1074,6 +1087,7 @@ void stale_actor_reconciled() {
     clean_restored.bind_load_note_sink([&](eawr::core::LoadNote& note) { notes.push_back(note); return true; });
     done(clean_restored.restore(clean));
     expect(notes.empty() && take(clean_restored.capture()).components == clean.components, "a clean save restores byte-identically with no note");
+    expect(clean_restored.restored_components().empty(), "a clean restore reports no changed component");
     // The guard half: an actor a decided lane change creates (at or above the lane floor) and a loss still queued in the async inbox
     // are not stale. The restore keeps them as saved and notes nothing; only what is still held after the queued changes is dropped.
     struct Outcome { bool ok{}, held{}; std::string error; std::vector<eawr::core::LoadNote> notes; };

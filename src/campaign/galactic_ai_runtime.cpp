@@ -170,6 +170,7 @@ public:
         : owner_(std::move(owner)), work_(std::move(work)) {}
     core::Result<ga::NativeState> capture() const override { return owner_->capture(); }
     core::Result<void> restore(const ga::NativeState& state) override { return owner_->restore(state); }
+    std::map<std::string, std::vector<std::uint8_t>> restored_components() const override { return owner_->restored_components(); }
     core::Result<std::string> state_hash() const override { return hash(false); }
     core::Result<std::string> sync_hash() const override { return hash(true); }
 private:
