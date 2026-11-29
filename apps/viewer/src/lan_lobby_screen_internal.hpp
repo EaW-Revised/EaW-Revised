@@ -483,6 +483,10 @@ struct EawrLanLobby::Impl final {
     std::string host_mod_notice;
     // Host: pacing and cap for a refused refresh (see HostModRefreshRetry).
     viewer::HostModRefreshRetry host_mod_refresh_retry;
+    // Host (#8914): while Start waits for this process's mod digests the screen holds a wait lease (the hashing runs at normal priority,
+    // not background I/O) and tracks the progress to say how far it is and to give the wait up when nothing moves.
+    std::shared_ptr<void> host_digest_wait;
+    viewer::HostModDigestWait host_mod_wait;
     // Guest: how many host refreshes were already taken from the match view.
     std::uint64_t seen_host_mod_refreshes{};
     EawrMessageBox* box{};

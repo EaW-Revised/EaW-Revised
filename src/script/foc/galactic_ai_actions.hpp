@@ -366,6 +366,18 @@ public:
         if (load_note_sink_ && load_note_sink_(note)) return;
         admission_session().add_runtime_load_notes(std::span<const core::LoadNote>(&note, 1));
     }
+    // #8911: a restored save carried an AI-retained actor the world no longer holds (its loss never reached the AI before the save).
+    // The restore drops it; the player-facing note names the actor, never the save's owner data beyond ids.
+    void note_stale_freestore_actor(sim::EntityId actor, std::uint64_t type, std::uint64_t owner) {
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-1241"; note.object = std::to_string(actor);
+        note.tag = "ai_freestore_stale_actor"; note.phase = core::LoadPhase::runtime;
+        note.action = core::LoadAction::skipped_object;
+        note.authored_value = "type " + std::to_string(type) + ", owner " + std::to_string(owner);
+        note.effective_value = "saved AI free actor the world no longer holds was dropped on load";
+        if (load_note_sink_ && load_note_sink_(note)) return;
+        admission_session().add_runtime_load_notes(std::span<const core::LoadNote>(&note, 1));
+    }
     // Direct native actions can allocate after the AI perception view was bound.
     [[nodiscard]] sim::EntityId next_entity_id() const { return world_reader_.get() ? read_input().next_entity_id() : read_live().next_entity_id(); }
     struct BuildHead {
@@ -392,6 +404,10 @@ public:
     [[nodiscard]] std::weak_ptr<QualifiedFreestore> freestore_owner() const noexcept { return bound().freestore_; }
     using FreestoreRestoreValidator = std::function<core::Result<void>(const QualifiedFreestore&)>;
     void bind_freestore_validation(FreestoreRestoreValidator validator) { freestore_validation_ = std::move(validator); }
+    // #8911: the production binding, next to the reference validator that refuses a retained actor the world does not hold: a
+    // restore first drops such stale actors (and notes them) instead of refusing the whole save. Fixtures that retain actors outside
+    // their synthetic world, behind a stub validator, leave it unbound.
+    void bind_freestore_reconcile() { reconcile_stale_freestore_ = true; }
     // Async lane: world events the AI has not received yet (they wait for the next window start). A restore checks the saved
     // freestore against the world only after these pending actor batches are replayed onto a staged copy of it.
     using PendingFreestoreReplay = std::function<core::Result<void>(QualifiedFreestore&)>;
@@ -496,6 +512,7 @@ private:
     }
     std::shared_ptr<NativeActions*> lifetime_;
     FreestoreRestoreValidator freestore_validation_;
+    bool reconcile_stale_freestore_{};
     PendingFreestoreReplay pending_freestore_replay_;
     PendingBillRemaining pending_bill_remaining_;
     PendingFinish pending_finish_;

@@ -346,6 +346,9 @@ public:
     // Start stays off with a reason, so a match never starts with a mod list the guests have not been given to check. A
     // successful refresh (or an explicit false here) clears it.
     virtual void expect_host_mod_refresh(bool) {}
+    // #8914: what the host's digests are doing while that refresh is owed ("N of M mod files checked."); the Start banner shows it.
+    // Empty clears it.
+    virtual void set_host_mod_refresh_status(std::string) {}
     // GCMP-07 (#4363): Galactic Conquest mode. The host owns the mode, and it holds for the room's lifetime: set_galactic_game
     // right after host() (which discards any earlier room) and before the first pump opens the room in GC mode. The options
     // travel in LobbyGame::options, so every peer reads the same mode from the same revision; a room that never gets it is a

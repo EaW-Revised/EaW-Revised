@@ -907,7 +907,8 @@ std::map<sim::SeatId, std::uint64_t> GalacticLobbyBackend::producer_sequences() 
 }
 core::Result<GalacticLobbyBackend::PreparedCheckpoint> GalacticLobbyBackend::prepare_checkpoint(const net::LobbySnapshot& snapshot,
     sim::galactic::MpRoster roster, std::vector<net::SetupSeat> bindings,
-    std::shared_ptr<const std::vector<std::uint8_t>> bytes, std::uint64_t epoch, const std::atomic<bool>* cancel) const {
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes, std::uint64_t epoch, const std::atomic<bool>* cancel,
+    OfferSink on_offer) const {
     // The host's Cancel restore stops the work at these phase boundaries: before parsing, after parsing, after the metadata, after the
     // restore itself (restore_mp_agreement also checks between its own phases), and before the offer is built (#7858).
     const auto stopped = [cancel] { return cancel && cancel->load(std::memory_order_acquire); };
@@ -920,10 +921,13 @@ core::Result<GalacticLobbyBackend::PreparedCheckpoint> GalacticLobbyBackend::pre
     if (!options) return core::Result<PreparedCheckpoint>::failure(options.error());
     const auto terms = terms_for(options.value().seed, local_.command_quota, local_.byte_quota);
     if (stopped()) return cancelled();
+    restore_step_->store(1, std::memory_order_release);
+    std::optional<core::gc_load::Scope> parse_scope(std::in_place, "restore.host.parse_and_inspect");
     auto parsed = checkpoint::parse_checkpoint(*bytes);
     if (!parsed) return core::Result<PreparedCheckpoint>::failure(parsed.error());
     if (stopped()) return cancelled();
     auto metadata_result = checkpoint::inspect_game_resume(parsed.value());
+    parse_scope.reset();
     if (!metadata_result) return core::Result<PreparedCheckpoint>::failure(metadata_result.error());
     if (stopped()) return cancelled();
 
@@ -943,33 +947,69 @@ core::Result<GalacticLobbyBackend::PreparedCheckpoint> GalacticLobbyBackend::pre
         if (extras[i].peer >= bindings.size()) return resume_refusal<PreparedCheckpoint>("peer_mapping_mismatch");
         bindings[extras[i].peer].seat = extra_plan[i].seat;
     }
+    // The manifest of an agreement (restored, or only planned): everything the guests are told, none of it the session itself.
+    const auto build_manifest = [&](campaign::MpAgreement& agreement) -> core::Result<net::SaveManifest> {
+        const auto& metadata = *agreement.resume;
+        net::SaveManifest manifest; manifest.epoch = epoch; manifest.byte_length = bytes->size();
+        for (const auto& seat : snapshot.seats) manifest.peers.push_back(seat.peer);
+        manifest.offer.domain = net::galactic_setup_domain; manifest.offer.seed = options.value().seed;
+        manifest.offer.input_delay = options.value().input_delay; manifest.offer.final_tick_count = final_tick_count();
+        manifest.offer.seats = bindings;
+        if (auto bound = saved_bindings(metadata, manifest, snapshot, extras); !bound)
+            return core::Result<net::SaveManifest>::failure(bound.error());
+        net::GalacticSetupPayload payload; payload.roster = roster; payload.roster.tick_zero = metadata.state_digest;
+        payload.extra_seats = extras;
+        payload.start = net::GalacticStart::checkpoint; payload.initial_tick = metadata.completed_tick;
+        payload.checkpoint_digest = core::sha256(*bytes); payload.state_digest = metadata.state_digest;
+        payload.frontier_digest = metadata.frontier_digest; payload.terms_digest = resume_terms(manifest, snapshot);
+        auto encoded = net::encode_galactic_setup(payload);
+        if (!encoded) return core::Result<net::SaveManifest>::failure(encoded.error());
+        manifest.offer.setup = std::move(encoded).value();
+        bind_resume_identity(agreement, payload);
+        manifest.offer.identity = {std::string(core::build_identity()), agreement.content};
+        if (auto valid = net::validate_galactic_offer(manifest.offer); !valid)
+            return core::Result<net::SaveManifest>::failure(valid.error());
+        return core::Result<net::SaveManifest>::success(std::move(manifest));
+    };
+    restore_step_->store(2, std::memory_order_release);
+    // #8912: with a sink, the offer goes out before the restore: the guests restore while this host does.
+    std::optional<net::SaveManifest> early;
+    if (on_offer) {
+        const core::gc_load::Scope identity_scope("restore.host.identity_and_offer");
+        auto planned = campaign::plan_mp_restore_identity(local_, roster, terms, *bytes, metadata_result.value(), cancel);
+        if (!planned) return core::Result<PreparedCheckpoint>::failure(planned.error());
+        auto manifest = build_manifest(planned.value());
+        if (!manifest) return core::Result<PreparedCheckpoint>::failure(manifest.error());
+        early = manifest.value();
+        on_offer(EarlyOffer{std::move(manifest).value(), snapshot, bytes});
+        if (stopped()) return cancelled();
+    }
+    restore_step_->store(3, std::memory_order_release);
+    std::optional<core::gc_load::Scope> agreement_scope(std::in_place, "restore.host.restore_mp_agreement");
     auto restored = campaign::restore_mp_agreement(local_, roster, terms, *bytes, metadata_result.value(), cancel, extra_plan);
+    agreement_scope.reset();
+    restore_step_->store(4, std::memory_order_release);
     if (!restored) return core::Result<PreparedCheckpoint>::failure(restored.error());
     if (stopped()) return cancelled();
+    const core::gc_load::Scope offer_scope("restore.host.offer_and_hash");
     auto agreement = std::make_shared<campaign::MpAgreement>(std::move(restored).value());
-    const auto& metadata = *agreement->resume;
-    net::SaveManifest manifest; manifest.epoch = epoch; manifest.byte_length = bytes->size();
-    for (const auto& seat : snapshot.seats) manifest.peers.push_back(seat.peer);
-    manifest.offer.domain = net::galactic_setup_domain; manifest.offer.seed = options.value().seed;
-    manifest.offer.input_delay = options.value().input_delay; manifest.offer.final_tick_count = final_tick_count();
-    manifest.offer.seats = std::move(bindings);
-    if (auto bound = saved_bindings(metadata, manifest, snapshot, extras); !bound)
-        return core::Result<PreparedCheckpoint>::failure(bound.error());
-    net::GalacticSetupPayload payload; payload.roster = std::move(roster); payload.roster.tick_zero = metadata.state_digest;
-    payload.extra_seats = extras;
-    payload.start = net::GalacticStart::checkpoint; payload.initial_tick = metadata.completed_tick;
-    payload.checkpoint_digest = core::sha256(*bytes); payload.state_digest = metadata.state_digest;
-    payload.frontier_digest = metadata.frontier_digest; payload.terms_digest = resume_terms(manifest, snapshot);
-    auto encoded = net::encode_galactic_setup(payload);
-    if (!encoded) return core::Result<PreparedCheckpoint>::failure(encoded.error());
-    manifest.offer.setup = std::move(encoded).value();
-    bind_resume_identity(*agreement, payload);
-    manifest.offer.identity = {std::string(core::build_identity()), agreement->content};
-    if (auto valid = net::validate_galactic_offer(manifest.offer); !valid)
-        return core::Result<PreparedCheckpoint>::failure(valid.error());
+    auto built = build_manifest(*agreement);
+    if (!built) return core::Result<PreparedCheckpoint>::failure(built.error());
+    auto manifest = std::move(built).value();
+    // The early offer was only a plan: the restore has to give exactly what the guests were told.
+    if (early && (!same_preparation_inputs(early->offer, manifest.offer) || sim::describe_mismatch(early->offer.identity, manifest.offer.identity)))
+        return resume_refusal<PreparedCheckpoint>("restored_offer_differs_from_early_offer");
     const auto hash = agreement->session->state_sha256();
     return core::Result<PreparedCheckpoint>::success(PreparedCheckpoint{
         std::move(manifest), snapshot, std::move(agreement), std::move(bytes), hash});
+}
+void GalacticLobbyBackend::stage_early_offer(EarlyOffer offer) {
+    const std::lock_guard lock(mutex_);
+    early_ = std::move(offer);
+}
+void GalacticLobbyBackend::abandon_early_offer() {
+    { const std::lock_guard lock(mutex_); early_.reset(); }
+    if (early_selected_epoch_) { cancel_transfer_ = true; early_selected_epoch_ = 0; }
 }
 core::Result<checkpoint::RecoveredCheckpoint> GalacticLobbyBackend::recover_checkpoint_history(std::uint64_t seed,
     sim::galactic::MpRoster roster, std::shared_ptr<const std::vector<std::uint8_t>> bytes) const {
@@ -985,8 +1025,12 @@ core::Result<void> GalacticLobbyBackend::commit_checkpoint(PreparedCheckpoint pr
         || prepared.manifest.epoch <= selection_epoch_)
         return resume_refusal<void>("invalid_selection_or_stale_epoch");
     selection_epoch_ = prepared.manifest.epoch;
+    const auto epoch = prepared.manifest.epoch;
     resume_ = std::move(prepared);
     { const std::lock_guard lock(preparation_mutex_); preparation_.reset(); }
+    // #8912: the transfer started from the early offer waits for this host; it is agreed once the guests have restored too.
+    { const std::lock_guard lock(mutex_); early_.reset(); }
+    if (early_selected_epoch_ == epoch) transfer_->host_restored(last_pump_ms_);
     return core::Result<void>::success();
 }
 bool GalacticLobbyBackend::same_checkpoint_room(const net::LobbySnapshot& left, const net::LobbySnapshot& right) {
@@ -1031,7 +1075,8 @@ std::optional<GalacticLobbyBackend::CheckpointView> GalacticLobbyBackend::checkp
 }
 void GalacticLobbyBackend::clear_checkpoint() {
     resume_.reset(); abandon_restore_job(); cancel_transfer_ = true; ++selection_epoch_;
-    { const std::lock_guard lock(mutex_); agreement_.reset(); }
+    early_selected_epoch_ = 0;
+    { const std::lock_guard lock(mutex_); agreement_.reset(); early_.reset(); }
     { const std::lock_guard lock(preparation_mutex_); preparation_.reset(); }
 }
 core::Result<std::vector<net::SetupSeat>> GalacticLobbyBackend::bind_setup_seats(const net::LobbySnapshot& snapshot,
@@ -1125,21 +1170,28 @@ core::Result<bool> GalacticLobbyBackend::restore_transfer_async(const net::SaveM
         job->local = local_; // a backend built straight from MpLocalContent has no shared data/types: its raw pointers stay as they are
         restore_job_ = job;
         try {
-            std::thread([job] {
+            restore_step_->store(1, std::memory_order_release);
+            std::thread([job, step = restore_step_] {
+                core::gc_load::trace.begin("mp_restore_guest"); // ignored while another load trace runs; finished in log_checkpoint_transfer
                 const core::gc_load::Scope scope("lobby.guest_restore");
                 const auto restored = [&]() -> core::Result<campaign::MpAgreement> {
                     try {
                         const auto& file = *job->bytes;
+                        std::optional<core::gc_load::Scope> digest_scope(std::in_place, "restore.guest.digest_parse_inspect");
                         if (core::sha256(file) != job->payload.checkpoint_digest)
                             return resume_refusal<campaign::MpAgreement>("selection_mapping_or_file_digest_mismatch");
                         const auto stopped = [&] { return job->cancel.load(std::memory_order_acquire); };
                         if (stopped()) return resume_refusal<campaign::MpAgreement>("restore_cancelled");
+                        step->store(2, std::memory_order_release);
                         auto parsed = checkpoint::parse_checkpoint(file);
                         if (!parsed) return core::Result<campaign::MpAgreement>::failure(parsed.error());
                         if (stopped()) return resume_refusal<campaign::MpAgreement>("restore_cancelled");
                         auto metadata = checkpoint::inspect_game_resume(parsed.value());
+                        digest_scope.reset();
                         if (!metadata) return core::Result<campaign::MpAgreement>::failure(metadata.error());
                         if (stopped()) return resume_refusal<campaign::MpAgreement>("restore_cancelled");
+                        step->store(3, std::memory_order_release);
+                        const core::gc_load::Scope agreement_scope("restore.guest.restore_mp_agreement");
                         return campaign::restore_mp_agreement(job->local, job->payload.roster,
                             terms_for(job->manifest.offer.seed, job->payload.command_quota, job->payload.byte_quota), file, metadata.value(),
                             &job->cancel, extra_seat_plan(metadata.value(), job->payload.extra_seats, job->manifest.offer.seats));
@@ -1150,6 +1202,7 @@ core::Result<bool> GalacticLobbyBackend::restore_transfer_async(const net::SaveM
                     }
                 };
                 job->result.emplace(restored());
+                step->store(restore_steps, std::memory_order_release);
                 job->done.store(true, std::memory_order_release);
             }).detach();
         } catch (const std::system_error&) {
@@ -1200,9 +1253,37 @@ void GalacticLobbyBackend::pump_transfer(net::MessageTransport& transport, const
         ++selection_epoch_;
         const std::lock_guard lock(mutex_); agreement_.reset();
     }
+    last_pump_ms_ = now;
+    if (!progress_installed_) {
+        progress_installed_ = true;
+        transfer_->set_restore_progress([step = restore_step_] {
+            return std::pair<std::uint32_t, std::uint32_t>{step->load(std::memory_order_acquire), restore_steps};
+        });
+    }
     if (cancel_transfer_) {
         trace_checkpoint("cancel", "now=" + std::to_string(now) + " reason=selection_cleared");
         transfer_->cancel(transport, "selection_cleared"); transfer_->reset(); abandon_restore_job(); cancel_transfer_ = false;
+    }
+    // #8912: a restore in progress has already told us what it will produce; send the file to every guest now.
+    {
+        std::optional<EarlyOffer> early;
+        { const std::lock_guard lock(mutex_); if (early_ && early_->manifest.epoch != early_selected_epoch_) early = early_; }
+        if (early && !resume_) {
+            if (!same_resume_room(early->snapshot, snapshot)) {
+                transfer_->cancel(transport, "room_changed_during_restore");
+                const std::lock_guard lock(mutex_); early_.reset();
+            } else {
+                trace_checkpoint_once("select-early", std::to_string(early->manifest.epoch),
+                    "now=" + std::to_string(now) + " epoch=" + std::to_string(early->manifest.epoch) + " bytes=" + std::to_string(early->bytes->size()));
+                auto selected = transfer_->select(transport, early->manifest, early->bytes, {}, now, true);
+                if (!selected) {
+                    trace_checkpoint_once("select-failed", std::to_string(early->manifest.epoch) + selected.error().message,
+                        "now=" + std::to_string(now) + " reason=" + selected.error().message.substr(0, 160));
+                    transfer_->cancel(transport, selected.error().message);
+                    const std::lock_guard lock(mutex_); early_.reset();
+                } else early_selected_epoch_ = early->manifest.epoch;
+            }
+        }
     }
     if (resume_ && resume_->bytes && transfer_->requested_epoch() != resume_->manifest.epoch) {
         trace_checkpoint_once("select-attempt", std::to_string(resume_->manifest.epoch),

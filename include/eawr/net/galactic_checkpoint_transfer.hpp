@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace eawr::net {
 
@@ -40,6 +41,10 @@ struct SaveManifest {
 struct SaveTransferView {
     std::uint64_t epoch{}, received{}, total{};
     bool restored{}, agreed{};
+    // #8912: how far each peer's restore has come ("Restoring: step X of N"), from the heartbeat a restoring guest sends every
+    // couple of seconds. Host: one row per guest that reported; guest: its own (restore_step of restore_steps). Zero: not reported.
+    struct RestoreStep { PeerIndex peer{}; std::uint32_t step{}, steps{}; };
+    std::vector<RestoreStep> restoring;
     // #6130 timing, in the caller's millisecond clock. Host: first chunk sent .. last chunk acknowledged
     // (every guest), then .. every guest restored. Guest: first chunk received .. last chunk received,
     // then .. restore finished. `pumps` counts pump calls from selection (host) or manifest (guest) to done.
@@ -67,8 +72,15 @@ public:
     ~GalacticCheckpointTransfer();
     GalacticCheckpointTransfer(GalacticCheckpointTransfer&&) noexcept;
     GalacticCheckpointTransfer& operator=(GalacticCheckpointTransfer&&) noexcept;
+    // `host_pending` (#8912): the host sends the save to every guest NOW and restores it itself meanwhile (every peer restores at
+    // the same time). `Restore` is then not called; the host reports its own restore with host_restored(), and the room is agreed
+    // only when the host and every guest have restored.
     [[nodiscard]] core::Result<void> select(MessageTransport&, SaveManifest,
-        std::shared_ptr<const std::vector<std::uint8_t>>, Restore, std::uint64_t now);
+        std::shared_ptr<const std::vector<std::uint8_t>>, Restore, std::uint64_t now, bool host_pending = false);
+    void host_restored(std::uint64_t now);
+    // Guest: where the running restore is (step of steps); read from the pump, so it must be cheap and thread-safe.
+    using RestoreProgress = std::function<std::pair<std::uint32_t, std::uint32_t>()>;
+    void set_restore_progress(RestoreProgress);
     [[nodiscard]] core::Result<void> receive(MessageTransport&, const Received&, Restore, std::uint64_t now);
     // Polls the callback from pump after the final chunk; false means the private
     // worker is still restoring. No ACK is sent before it returns true.
@@ -96,5 +108,6 @@ private:
     class Impl;
     std::unique_ptr<Impl> impl_;
     std::shared_ptr<Trace> trace_; // shared with every Impl this object creates, so a reset keeps the observer
+    std::shared_ptr<RestoreProgress> restore_progress_; // same for the guest's restore progress source
 };
 } // namespace eawr::net

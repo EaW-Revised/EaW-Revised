@@ -758,6 +758,39 @@ void movement(eawr::platform::ThreadWorkerAdapter& executor, std::string& baseli
     const auto saved = take(actions.capture()); ga::NativeActions restored(world, funding, {}, {});
     restored.bind_freestore_validation([](const auto&) { return eawr::core::Result<void>::success(); });
     done(restored.restore(saved)); expect(take(restored.capture()).components == saved.components, "freestore block association survives native restore");
+    {
+        // #8911: the same save, with the tracked actor renamed to an id the world has no record of: it is stale, and the registered
+        // movement that follows it makes the restore refuse with one line naming the actor; a loss still queued in the inbox
+        // is not stale, so the same save loads.
+        eawr::sim::EntityId ghost = 21;
+        while (ghost < world.next_entity_id() && (ghost == 30 || world.snapshot()->current_type(ghost))) ++ghost;
+        expect(ghost < world.next_entity_id(), "the movement fixture has an id with no actor record");
+        const auto word = [](std::uint64_t value) { std::array<std::uint8_t, 8> bytes{}; for (unsigned i = 0; i < 8; ++i) bytes[i] = static_cast<std::uint8_t>(value >> (8 * i)); return bytes; };
+        const auto from = word(20), to = word(ghost);
+        auto patched = saved; std::size_t hits{};
+        for (auto& [name, bytes] : patched.components) {
+            static_cast<void>(name);
+            for (std::size_t at = 0; at + 8 <= bytes.size(); ++at)
+                if (std::equal(from.begin(), from.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at))) {
+                    std::copy(to.begin(), to.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at)); ++hits; at += 7;
+                }
+        }
+        expect(hits >= 3, "the tracked actor is named by its freestore row, its membership and its movement");
+        ga::NativeActions refusing(world, funding, {}, {});
+        refusing.bind_freestore_validation([](const auto&) { return eawr::core::Result<void>::success(); });
+        refusing.bind_freestore_reconcile();
+        const auto refused = refusing.restore(patched);
+        expect(!refused && refused.error().message.find("follows actor " + std::to_string(ghost)) != std::string::npos,
+            "a registered free-actor movement that follows a stale actor refuses with one line naming the actor"
+                + (refused ? std::string{} : ": " + refused.error().message));
+        ga::NativeActions queued(world, funding, {}, {});
+        queued.bind_freestore_validation([](const auto&) { return eawr::core::Result<void>::success(); });
+        queued.bind_freestore_reconcile();
+        queued.bind_pending_freestore_replay([ghost](ga::QualifiedFreestore& staged) { staged.lost(ghost); return eawr::core::Result<void>::success(); });
+        const auto loaded = queued.restore(patched);
+        expect(static_cast<bool>(loaded), "a movement that follows an actor whose loss is queued in the inbox still restores"
+            + (loaded ? std::string{} : ": " + loaded.error().message));
+    }
     std::size_t steps{};
     while (!take(actions.poll_movement(request)).finished && steps++ < 120) (void)take(world.step(executor));
     expect(steps < 120 && owner.facts(20)->tracked_movement, "finished block stays in transit predicate until native unit service cleanup");
@@ -990,6 +1023,85 @@ void continuation(eawr::platform::ThreadWorkerAdapter& executor, std::string& ba
     expect(trace.substr(0, 64) == trace.substr(64), "uninterrupted and restored native continuation hashes match");
     (void)take(world.step(executor)); expect(world.cached_state_hash().get() == world.state_sha256(), "galactic hash oracle agrees after native continuation");
     trace += world.state_sha256(); if (baseline.empty()) baseline = trace; else expect(baseline == trace, "1/2/4/8 native producer and world hashes match");
+}
+// #8911: a save can retain an AI free actor the world no longer holds (a fleet lost or merged away in transit whose removal never
+// reached the AI before the save). The restore drops it the way its loss would have, notes it, and restores everything else; a save
+// with nothing stale restores from its own bytes, untouched.
+void stale_actor_reconciled() {
+    auto world = take(gc::GalacticSession::create(movement_fixture())); // its actors carry world records with a current type
+    auto real = actor(20);
+    eawr::sim::EntityId stale_id = 23;
+    while (stale_id < world.next_entity_id() && world.snapshot()->current_type(stale_id)) ++stale_id;
+    expect(stale_id + 1 < world.next_entity_id(), "the synthetic world has an id with no actor record");
+    auto stale = real; // a second actor with the same facts, under an id the world has no record of
+    stale.object.id = stale_id;
+    auto funding = std::make_shared<ai::GalacticFunding>();
+    const auto accepts = [](const auto&) { return eawr::core::Result<void>::success(); };
+    ga::NativeActions source(world, funding, {}, {});
+    auto& pool = source.qualified_freestore();
+    done(pool.update(real)); done(pool.update(stale));
+    const std::array offers{real.object.id, stale.object.id}; done(pool.initialize(real.object.owner, offers));
+    const auto saved = take(source.capture());
+    auto expected = pool.clone(); expected.lost(stale.object.id);
+    ga::NativeActions restored(world, funding, {}, {});
+    bool validator_saw_stale = false;
+    std::vector<eawr::core::LoadNote> notes;
+    restored.bind_freestore_validation([&](const ga::QualifiedFreestore& decoded) {
+        validator_saw_stale = validator_saw_stale || decoded.facts(stale.object.id) != nullptr;
+        return eawr::core::Result<void>::success();
+    });
+    restored.bind_freestore_reconcile();
+    restored.bind_load_note_sink([&](eawr::core::LoadNote& note) { notes.push_back(note); return true; });
+    done(restored.restore(saved));
+    auto& live = restored.qualified_freestore();
+    expect(!validator_saw_stale && !live.facts(stale.object.id) && live.facts(real.object.id) && live.encode() == expected.encode(),
+        "a save retaining an actor the world lacks restores with that actor dropped and everything else kept");
+    expect(notes.size() == 1 && notes.front().code == "EAWR-LOAD-1241" && notes.front().object == std::to_string(stale.object.id),
+        "the dropped actor is reported once, by id");
+    // The restored state is the reconciled one: saving it again writes no stale actor, and restoring that is a no-op.
+    const auto resaved = take(restored.capture());
+    ga::NativeActions again(world, funding, {}, {});
+    again.bind_freestore_validation(accepts); again.bind_freestore_reconcile(); notes.clear(); again.bind_load_note_sink([&](eawr::core::LoadNote& note) { notes.push_back(note); return true; });
+    done(again.restore(resaved));
+    expect(notes.empty() && take(again.capture()).components == resaved.components, "a reconciled save restores byte-identically with no note");
+    // A clean save (nothing stale) restores byte-identically and notes nothing.
+    ga::NativeActions clean_source(world, funding, {}, {});
+    done(clean_source.qualified_freestore().update(real));
+    const std::array clean_offers{real.object.id}; done(clean_source.qualified_freestore().initialize(real.object.owner, clean_offers));
+    const auto clean = take(clean_source.capture());
+    ga::NativeActions clean_restored(world, funding, {}, {});
+    clean_restored.bind_freestore_validation(accepts); clean_restored.bind_freestore_reconcile(); notes.clear();
+    clean_restored.bind_load_note_sink([&](eawr::core::LoadNote& note) { notes.push_back(note); return true; });
+    done(clean_restored.restore(clean));
+    expect(notes.empty() && take(clean_restored.capture()).components == clean.components, "a clean save restores byte-identically with no note");
+    // The guard half: an actor a decided lane change creates (at or above the lane floor) and a loss still queued in the async inbox
+    // are not stale. The restore keeps them as saved and notes nothing; only what is still held after the queued changes is dropped.
+    struct Outcome { bool ok{}, held{}; std::string error; std::vector<eawr::core::LoadNote> notes; };
+    const auto restore_with = [&](const auto& configure) {
+        Outcome out;
+        ga::NativeActions target(world, funding, {}, {});
+        target.bind_freestore_validation(accepts); target.bind_freestore_reconcile();
+        target.bind_load_note_sink([&](eawr::core::LoadNote& note) { out.notes.push_back(note); return true; });
+        configure(target);
+        auto result = target.restore(saved);
+        out.ok = static_cast<bool>(result);
+        if (!result) out.error = result.error().message;
+        out.held = target.qualified_freestore().facts(stale.object.id) != nullptr;
+        return out;
+    };
+    const auto at_floor = restore_with([&](ga::NativeActions& target) { target.bind_lane_floor([&] { return stale_id; }); });
+    expect(at_floor.ok && at_floor.held && at_floor.notes.empty(), "an actor at or above the lane floor is a decided change: kept, no note");
+    const auto below_floor = restore_with([&](ga::NativeActions& target) { target.bind_lane_floor([&] { return stale_id + 1; }); });
+    expect(below_floor.ok && !below_floor.held && below_floor.notes.size() == 1, "an actor below the lane floor with no record is still dropped and noted");
+    const auto queued = restore_with([&](ga::NativeActions& target) {
+        target.bind_pending_freestore_replay([&](ga::QualifiedFreestore& staged) { staged.lost(stale.object.id); return eawr::core::Result<void>::success(); });
+    });
+    expect(queued.ok && queued.held && queued.notes.empty(), "a loss queued in the inbox is applied by the inbox: kept as saved, no drop, no note");
+    // With no note sink bound the note goes to the world (the lobby's restore path) and the restore still succeeds.
+    ga::NativeActions unsunk(world, funding, {}, {});
+    unsunk.bind_freestore_validation(accepts); unsunk.bind_freestore_reconcile();
+    done(unsunk.restore(saved));
+    expect(!unsunk.qualified_freestore().facts(stale.object.id), "without a note sink the stale actor is dropped and the note goes to the world");
 }
 void lua(eawr::platform::ThreadWorkerAdapter& executor) {
     gc::SyntheticGalaxyOptions options; options.players = 2; options.planets = 4; options.fleets_per_player = 1; options.members_per_fleet = 20;
@@ -1440,7 +1552,7 @@ int case_galactic_ai_freestore_tests(int argc, char** argv) {
         return 1;
     }
     try { if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { gates(); lost_identity_readmitted(); landing_gates_and_preference(); overlay_contracts(); std::vector<std::uint8_t> return_baseline; std::string baseline, movement_baseline, direct_baseline, landing_baseline, callbacks_baseline;
+        else { gates(); lost_identity_readmitted(); stale_actor_reconciled(); landing_gates_and_preference(); overlay_contracts(); std::vector<std::uint8_t> return_baseline; std::string baseline, movement_baseline, direct_baseline, landing_baseline, callbacks_baseline;
             for (const auto workers : {1U, 2U, 4U, 8U}) { eawr::platform::ThreadWorkerAdapter executor(workers); phase_rollback(executor); player_publications(executor); retained(executor, return_baseline); automatic_landing(executor, landing_baseline); movement(executor, movement_baseline); direct_movement(executor, direct_baseline); fresh_conversion(executor); continuation(executor, baseline); lua(executor); selector(executor); const auto callbacks = object_callbacks(executor); if (callbacks_baseline.empty()) callbacks_baseline = callbacks; else expect(callbacks_baseline == callbacks, "object callback answers are equal on 1/2/4/8 workers"); }
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

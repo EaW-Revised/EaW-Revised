@@ -640,7 +640,9 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
             *recovered = std::move(converted).value();
             restore_bytes = recovered->bytes; // the converted file loads through the strict path, as it will on every peer
         }
+        std::optional<core::gc_load::Scope> load_scope(std::in_place, "restore.load_game_checkpoint");
         auto restored = checkpoint::load_game_checkpoint(restore_bytes, identities, options, executor);
+        load_scope.reset();
         if (!restored) return core::Result<campaign::CampaignRoot>::failure(restored.error());
         return core::Result<campaign::CampaignRoot>::success(campaign::CampaignRoot::from_restored(
             campaign::CampaignSetupPlan(plan), std::move(restored).value().session));

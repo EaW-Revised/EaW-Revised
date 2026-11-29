@@ -69,6 +69,32 @@ struct HostModRefreshRetry {
         return attempts >= max_attempts;
     }
 };
+// #8914: the host's Start waits for its mod digests. What the room says while it waits, and when the wait is given up: the bound
+// counts from the LAST progress (files hashed went up), never from the start, so a big mod that keeps hashing is never cut off.
+struct HostModDigestWait {
+    static constexpr std::chrono::seconds stall_notice{30};
+    static constexpr std::chrono::seconds no_progress_bound{120};
+    struct Step { std::string status; bool give_up{}; std::string give_up_reason; };
+    bool started{};
+    std::uint64_t last_done{};
+    std::chrono::steady_clock::time_point last_progress{};
+    Step step(const std::chrono::steady_clock::time_point now, const std::uint64_t files_done, const std::uint64_t files_total) {
+        if (!started || files_done != last_done) { started = true; last_done = files_done; last_progress = now; }
+        const auto stalled = std::chrono::duration_cast<std::chrono::seconds>(now - last_progress);
+        Step out;
+        out.status = files_total == 0 ? std::string("Looking for the host's mod files.")
+            : std::to_string(files_done) + " of " + std::to_string(files_total) + " mod files checked.";
+        if (stalled >= stall_notice) out.status += " No progress for " + std::to_string(stalled.count()) + " s.";
+        if (stalled >= no_progress_bound) {
+            out.give_up = true;
+            out.give_up_reason = "The host's mod files could not be fully checked (" + (files_total == 0
+                ? std::string("not started") : std::to_string(files_done) + " of " + std::to_string(files_total) + " files")
+                + ", no progress for " + std::to_string(stalled.count()) + " s), so the other players could not check the host's mods "
+                "against theirs. Start is allowed anyway.";
+        }
+        return out;
+    }
+};
 inline bool mod_comparison_incomplete(const mods::ModDescription& host, const mods::ModDescription& local) {
     const auto findings = mods::compare_descriptions(host, local);
     return std::any_of(findings.begin(), findings.end(), [](const auto& finding) {
@@ -153,13 +179,27 @@ inline constexpr std::chrono::minutes checkpoint_restore_slow_after{5};
 // state with the elapsed time, never a refusal.
 // The line while a cancelled restore is still ending: no new restore starts beside it (#7858).
 inline std::string checkpoint_finishing_text() { return "Finishing the cancelled restore..."; }
-inline std::string checkpoint_restoring_text(const std::chrono::steady_clock::duration elapsed, const bool others = false) {
+// #8912: with `steps` set the line also says where the restore is ("Restoring: step 3 of 4"); the step of the slowest player when waiting.
+inline std::string checkpoint_restoring_text(const std::chrono::steady_clock::duration elapsed, const bool others = false,
+                                             const std::uint32_t step = 0, const std::uint32_t steps = 0) {
     const auto seconds = std::max<long long>(0, std::chrono::duration_cast<std::chrono::seconds>(elapsed).count());
     const auto clock = std::to_string(seconds / 60) + ":" + (seconds % 60 < 10 ? "0" : "") + std::to_string(seconds % 60);
     const std::string subject = others ? "the other players to restore the saved game" : "the saved game to restore";
-    return elapsed >= checkpoint_restore_slow_after
-        ? "Still waiting for " + subject + " (" + clock + " so far). A large modded campaign can take a while."
-        : "Restoring saved game... please wait (" + clock + (others ? ", waiting for the other players)" : ")");
+    const std::string where = steps ? "Restoring: step " + std::to_string(std::clamp<std::uint32_t>(step, 1, steps)) + " of "
+        + std::to_string(steps) : std::string{};
+    if (elapsed >= checkpoint_restore_slow_after)
+        return "Still waiting for " + subject + " (" + clock + " so far)." + (where.empty() ? std::string{} : " " + where + ".")
+            + " A large modded campaign can take a while.";
+    if (!where.empty()) return where + (others ? " (" + clock + ", waiting for the other players)" : " (" + clock + ")");
+    return "Restoring saved game... please wait (" + clock + (others ? ", waiting for the other players)" : ")");
+}
+// #8911: the panel row is one line cut at the screen edge. A refusal of the saved computer-player (galactic AI) state is the
+// technical chain "native restore failed: ... (the rollback then failed too: ...)"; the player gets one plain sentence and the
+// log keeps the full text. Every other refusal keeps its own message.
+inline std::string checkpoint_panel_text(const core::Diagnostic& error) {
+    if (error.code.rfind("EAWR-GCAI-", 0) == 0 || error.message.rfind("native restore failed", 0) == 0)
+        return "The saved game's computer-player state could not be restored. The reason is in the game log.";
+    return error.message;
 }
 // The saved-game listing reads and checks every save on a worker; the lobby gives up on it after this long (#5512).
 inline constexpr std::chrono::seconds checkpoint_listing_limit{30};

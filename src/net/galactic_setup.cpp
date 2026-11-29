@@ -325,6 +325,10 @@ public:
     std::shared_ptr<const Bytes> staged;
     std::shared_ptr<Trace> trace;
     std::uint64_t acks_seen{};
+    // #8912: a restoring guest's heartbeat (guest: the last one sent; host: the last step each guest reported).
+    std::uint64_t last_beat{};
+    std::vector<std::uint32_t> step_done, step_total;
+    std::shared_ptr<RestoreProgress> restore_progress;
 
     void emit(std::string_view event, const std::string& detail) const {
         if (trace && *trace) (*trace)(event, detail);
@@ -394,6 +398,10 @@ SaveTransferView GalacticCheckpointTransfer::view() const {
     if (impl_->selected && !result.refusal && !impl_->restored.empty())
         for (const auto peer : impl_->selected->peers)
             if (peer != 0 && !(peer < impl_->restored.size() && impl_->restored[peer])) result.unrestored.push_back(peer);
+    if (impl_->selected && !result.refusal)
+        for (const auto peer : impl_->selected->peers)
+            if (peer != 0 && peer < impl_->step_total.size() && impl_->step_total[peer] && !(peer < impl_->restored.size() && impl_->restored[peer]))
+                result.restoring.push_back({peer, impl_->step_done[peer], impl_->step_total[peer]});
     return result;
 }
 const SaveManifest* GalacticCheckpointTransfer::manifest() const { return impl_->selected ? &*impl_->selected : nullptr; }
@@ -402,7 +410,7 @@ std::shared_ptr<const Bytes> GalacticCheckpointTransfer::restored_bytes() const 
 }
 void GalacticCheckpointTransfer::reset() {
     const auto epoch = impl_->high_epoch; const auto recovery_only = impl_->recovery_only;
-    impl_ = std::make_unique<Impl>(); impl_->high_epoch = epoch; impl_->recovery_only = recovery_only; impl_->trace = trace_;
+    impl_ = std::make_unique<Impl>(); impl_->high_epoch = epoch; impl_->recovery_only = recovery_only; impl_->trace = trace_; impl_->restore_progress = restore_progress_;
 }
 void GalacticCheckpointTransfer::set_trace(Trace trace) {
     trace_ = std::make_shared<Trace>(std::move(trace));
@@ -412,30 +420,49 @@ void GalacticCheckpointTransfer::cancel(MessageTransport& transport, std::string
     static_cast<void>(impl_->refuse(transport, std::move(reason)));
 }
 core::Result<void> GalacticCheckpointTransfer::select(MessageTransport& transport, SaveManifest manifest,
-    std::shared_ptr<const Bytes> bytes, Restore restore, std::uint64_t now) {
+    std::shared_ptr<const Bytes> bytes, Restore restore, std::uint64_t now, const bool host_pending) {
     if (transport.self() != 0 || manifest.epoch <= impl_->high_epoch || !bytes
-        || bytes->size() != manifest.byte_length || !restore)
+        || bytes->size() != manifest.byte_length || (!restore && !host_pending))
         return core::Result<void>::failure(transfer_error("invalid_selection_or_stale_epoch"));
     manifest.description = sanitize_lan_menu_text(manifest.description, save_description_limit);
     manifest.date = sanitize_lan_menu_text(manifest.date, save_date_limit);
     if (auto valid = valid_manifest(manifest, transport, impl_->recovery_only); !valid) return valid;
     if (core::sha256(*bytes) != file_digest(manifest))
         return core::Result<void>::failure(transfer_error("file_digest_mismatch"));
-    if (auto restored = restore(manifest, *bytes); !restored) return restored;
+    if (!host_pending)
+        if (auto restored = restore(manifest, *bytes); !restored) return restored;
     if (impl_->selected && !impl_->view.refusal) cancel(transport, "selection_changed");
     auto state = std::make_unique<Impl>(); state->high_epoch = manifest.epoch; state->recovery_only = impl_->recovery_only;
-    state->trace = trace_;
+    state->trace = trace_; state->restore_progress = restore_progress_;
     state->view.epoch = manifest.epoch; state->view.total = manifest.byte_length;
     state->view.chunks = (manifest.byte_length + save_chunk_bytes - 1) / save_chunk_bytes;
-    state->view.received = manifest.byte_length; state->view.restored = true;
+    state->view.received = manifest.byte_length; state->view.restored = !host_pending;
     state->started = now; state->last_now = now; state->local_progress = now;
     state->sent.resize(transport.peer_count()); state->acked.resize(transport.peer_count());
     state->progress.assign(transport.peer_count(), now); state->restored.resize(transport.peer_count());
-    state->restored[0] = true; state->selected = std::move(manifest); state->outgoing = std::move(bytes);
+    state->step_done.assign(transport.peer_count(), 0); state->step_total.assign(transport.peer_count(), 0);
+    state->restored[0] = !host_pending; state->selected = std::move(manifest); state->outgoing = std::move(bytes);
     impl_ = std::move(state);
     impl_->emit("selected", impl_->at(now) + " bytes=" + std::to_string(impl_->view.total) + " chunks=" + std::to_string(impl_->view.chunks)
         + " peers=" + std::to_string(impl_->selected->peers.size()));
     return core::Result<void>::success();
+}
+void GalacticCheckpointTransfer::host_restored(const std::uint64_t now) {
+    auto& state = *impl_;
+    if (!state.selected || state.view.refusal || state.restored.empty() || state.restored[0]) return;
+    state.restored[0] = true; state.view.restored = true; state.view.restored_ms = std::max(state.view.restored_ms, now);
+    state.view.agreed = std::all_of(state.selected->peers.begin(), state.selected->peers.end(),
+        [&](auto peer) { return state.restored[peer]; });
+    state.emit("host-restored", state.at(now));
+    if (state.view.agreed) {
+        state.emit("agreed", state.at(now) + " wire_ms=" + std::to_string(state.view.last_chunk_ms - state.view.first_chunk_ms)
+            + " restore_ms=" + std::to_string(state.view.restored_ms - state.view.last_chunk_ms) + " pumps=" + std::to_string(state.view.pumps));
+        state.outgoing.reset();
+    }
+}
+void GalacticCheckpointTransfer::set_restore_progress(RestoreProgress progress) {
+    restore_progress_ = std::make_shared<RestoreProgress>(std::move(progress));
+    impl_->restore_progress = restore_progress_;
 }
 core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transport, const Received& received,
     Restore restore, std::uint64_t now) {
@@ -490,7 +517,7 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
         manifest.offer = std::move(decoded).value();
         if (auto valid = valid_manifest(manifest, transport, impl_->recovery_only); !valid) return valid;
         auto state = std::make_unique<Impl>(); state->high_epoch = epoch; state->recovery_only = impl_->recovery_only;
-        state->trace = trace_;
+        state->trace = trace_; state->restore_progress = restore_progress_;
         state->view.epoch = epoch; state->view.total = manifest.byte_length;
         state->view.chunks = (manifest.byte_length + save_chunk_bytes - 1) / save_chunk_bytes;
         state->started = now; state->last_now = now; state->local_progress = now;
@@ -558,6 +585,18 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
     }
     if (kind == save_progress_kind && transport.self() == 0) {
         std::uint64_t offset{};
+        // #8912: a restoring guest's heartbeat is the acknowledgement of the whole file plus where its restore is.
+        if (in.word(offset, 8) && offset == state.view.total && state.acked[received.from] == state.view.total && in.bytes.size() == 8) {
+            std::uint64_t step{}, steps{};
+            if (!in.word(step, 4) || !in.word(steps, 4) || !in.bytes.empty() || steps == 0 || step > steps)
+                return state.refuse(transport, "invalid_restore_heartbeat");
+            if (state.restored[received.from]) return core::Result<void>::success();
+            state.progress[received.from] = now;
+            state.step_done[received.from] = static_cast<std::uint32_t>(step); state.step_total[received.from] = static_cast<std::uint32_t>(steps);
+            return core::Result<void>::success();
+        }
+        in = Reader{std::span<const std::uint8_t>(received.frame).subspan(1)};
+        if (!in.word(epoch, 8)) return state.refuse(transport, "invalid_progress");
         if (!in.word(offset, 8) || !in.bytes.empty() || offset <= state.acked[received.from]
             || offset > state.sent[received.from] || (offset != state.view.total && offset % save_chunk_bytes != 0))
             return state.refuse(transport, "invalid_progress");
@@ -615,13 +654,35 @@ core::Result<void> GalacticCheckpointTransfer::pump(MessageTransport& transport,
     state.last_now = now;
     if (state.view.agreed || (transport.self() != 0 && state.view.restored)) return core::Result<void>::success();
     ++state.view.pumps;
-    // Budget aggregate host egress at 20 Mbit/s plus two minutes for setup and restore.
-    // The separate idle deadline still refuses a silent peer promptly.
+    // Budget aggregate host egress at 20 Mbit/s plus two minutes for setup. The separate idle deadline still refuses a silent peer
+    // promptly. #8912: this budget bounds the WIRE only. A peer that holds the whole file is restoring, and how long that takes
+    // depends on the save and the PC (86 MB of Remake: over a minute on a fast PC, minutes on a slow one), not on the byte count
+    // the budget is derived from: it was refused at the 10 minute floor with four players. The restore is bounded by the link
+    // (a closed link refuses below), the peer's own failure report, and one absolute cap.
     const auto receivers = std::max<std::uint64_t>(1U, state.selected->peers.size() - 1U);
     const auto payload_ms = (state.selected->byte_length * receivers * 8U + 19'999U) / 20'000U;
     const auto whole_deadline = std::max<std::uint64_t>(600'000U, payload_ms + 120'000U);
-    if (now - state.started >= whole_deadline) return state.refuse(transport, "whole_transfer_deadline");
+    // #8912: the wire part is bounded by the budget above; once a peer holds the whole file its restore is bounded by its heartbeat
+    // (below), not by a clock that a big save on a slow PC can outrun, and by one absolute cap.
+    constexpr std::uint64_t restore_cap_ms = 3'600'000U, heartbeat_ms = 2'000U, heartbeat_silence_ms = 30'000U;
+    bool wire_done = transport.self() != 0 ? state.view.received == state.view.total : true;
+    if (transport.self() == 0)
+        for (const auto peer : state.selected->peers)
+            if (peer != 0 && !state.restored[peer] && state.acked[peer] != state.view.total) wire_done = false;
+    if (!wire_done && now - state.started >= whole_deadline) return state.refuse(transport, "whole_transfer_deadline");
+    if (wire_done && now - state.view.last_chunk_ms >= restore_cap_ms && state.view.timed_chunks) return state.refuse(transport, "restore_deadline");
     if (transport.self() != 0) {
+        // A guest that restores must not run on to the cap when the host is gone (review of #8922, nit 2).
+        if (state.awaiting_restore && transport.link(0) == LinkState::closed) return state.refuse(transport, "host_disconnected");
+        if (state.awaiting_restore && now - state.last_beat >= heartbeat_ms) {
+            state.last_beat = now;
+            std::pair<std::uint32_t, std::uint32_t> where{0, 1};
+            if (state.restore_progress && *state.restore_progress) where = (*state.restore_progress)();
+            if (where.second == 0 || where.first > where.second) where = {0, 1};
+            auto beat = transfer_frame(save_progress_kind, state.view.epoch);
+            word(beat, state.view.total, 8); word(beat, where.first, 4); word(beat, where.second, 4);
+            if (auto sent = transport.send(0, beat); !sent) return state.refuse(transport, "restore_heartbeat_send_failed");
+        }
         if (state.awaiting_restore) {
             auto restored = state.async_restore(*state.selected, state.staged);
             if (!restored) return state.refuse(transport, restored.error().code + ": " + restored.error().message);
@@ -668,6 +729,9 @@ core::Result<void> GalacticCheckpointTransfer::pump(MessageTransport& transport,
         // A peer that has every chunk and is restoring is working, not silent; the whole-transfer deadline bounds it.
         const bool restoring = state.acked[peer] == state.view.total;
         if (!restoring && now - state.progress[peer] >= 30'000) return state.refuse(transport, "idle_progress_deadline");
+        // A guest that holds the file keeps saying so every couple of seconds while it restores; silence means it is gone or stuck.
+        if (restoring && state.step_total[peer] && now - state.progress[peer] >= heartbeat_silence_ms)
+            return state.refuse(transport, "restore_heartbeat_lost");
         // One bounded window per peer; no checkpoint copy enters send queues in full.
         if (auto window = state.send_window(transport, peer, now); !window) return window;
     }

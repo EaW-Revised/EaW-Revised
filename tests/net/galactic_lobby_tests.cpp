@@ -28,6 +28,7 @@
 #include "eawr/sim/world.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/scene/scene.hpp"
+#include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
@@ -1426,12 +1427,46 @@ bool frames_until(GcRoom& room, Condition done, unsigned seconds = 120) {
     return done();
 }
 
+// #8912: every peer restores at the same time. The host's restore is held back at the moment its offer goes out; the guests must
+// restore the file from the early offer meanwhile, the room must not be agreed (nor the host restored) before the host has restored
+// too, the host's finished restore reproduces the early offer exactly, and the room then agrees.
+template<class Roster, class Bindings, class Bytes>
+void restore_simultaneously(GcRoom& room, const Roster& roster, const Bindings& bindings, const Bytes& bytes, const unsigned total) {
+    std::atomic<bool> guests_done{false};
+    std::atomic<bool> offered{false};
+    std::optional<eawr::core::Result<viewer::GalacticLobbyBackend::PreparedCheckpoint>> prepared;
+    const auto snapshot = room.host().snapshot();
+    std::thread host_restore([&] {
+        prepared.emplace(room.peers[0].backend->prepare_checkpoint(snapshot, roster, bindings, bytes, 1, nullptr,
+            [&](viewer::GalacticLobbyBackend::EarlyOffer offer) {
+                room.peers[0].backend->stage_early_offer(std::move(offer));
+                offered = true;
+                for (unsigned wait = 0; wait < 24000 && !guests_done; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }));
+    });
+    const bool guests_restored = frames_until(room, [&] {
+        for (unsigned peer = 1; peer < total; ++peer)
+            if (!room.peers[peer].backend->checkpoint_progress().restored) return false;
+        return true;
+    });
+    const bool host_restored_meanwhile = room.peers[0].backend->checkpoint_progress().restored;
+    const bool agreed_meanwhile = room.peers[0].backend->checkpoint_progress().agreed;
+    guests_done = true;
+    host_restore.join();
+    expect(offered && guests_restored, "the guests restored from the early offer while the host's own restore had not started");
+    expect(!host_restored_meanwhile && !agreed_meanwhile, "the room is not agreed before the host has restored too");
+    expect(prepared && static_cast<bool>(*prepared), "the host's restore reproduces the early offer exactly");
+    require(room.peers[0].backend->commit_checkpoint(std::move(*prepared).value(), room.host().snapshot()));
+    frames_until(room, [&] { return room.peers[0].backend->checkpoint_progress().agreed; });
+}
+
 // `three_humans_online` (#8892): the same 3-human save and reload with the online room mesh policy configured during setup, and the
 // three live peers on DIFFERENT worker counts inside this one run. Before the fix a loaded room's setup session (built at the
 // checkpoint's tick, not 0) failed its first pump with EAWR-NET-1784 "room mesh pair-loss agreement requires enabled departures",
 // which setup reports as EAWR-NET-1609. A new room's links do not close at the offer (owner log godot-mp-0042: the offer at line 2213,
 // the first link-lost at line 39375); the closes in the #8892 log are this guest tearing the failed setup down.
-void production_file_resume(unsigned workers, bool single_player_rules, bool pending_battle = false, bool three_humans_online = false) {
+void production_file_resume(unsigned workers, bool single_player_rules, bool pending_battle = false, bool three_humans_online = false,
+    bool simultaneous = false) {
     using Live = eawr::platform::LiveGameSession;
     using namespace std::chrono_literals;
     namespace tactical = eawr::sim::tactical;
@@ -1599,7 +1634,8 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
     expect(!room.peers[0].backend->checkpoint_view() && room.peers[0].backend->initial_tick() == 0,
         "refused mappings never publish a partial restored owner");
     for (auto& peer : room.peers) peer.backend->acceptance_final_tick(pending_battle ? 300 : horizon);
-    require(room.peers[0].backend->select_checkpoint(room.host().snapshot(), candidate.original_roster, bindings, bytes, 1));
+    if (simultaneous) restore_simultaneously(room, candidate.original_roster, bindings, bytes, count);
+    else require(room.peers[0].backend->select_checkpoint(room.host().snapshot(), candidate.original_roster, bindings, bytes, 1));
     frames_until(room, [&] { return room.peers[0].backend->checkpoint_progress().agreed; });
     expect(room.peers[0].backend->checkpoint_progress().agreed, "both peers accept the transferred file");
     room.all_ready();
@@ -1641,7 +1677,7 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
 // `joiners` humans join the loaded save on faction row 1 (#7869): their bindings carry saved seat 0 and the faction, the
 // backend derives each seat id from the saved seat table, and every peer restores and agrees on the amended game.
 std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay, bool departed = false, unsigned lobby_failure = 0,
-    bool single_player_rules = false, unsigned joiners = 0, const char* room_difficulty = difficulty) {
+    bool single_player_rules = false, unsigned joiners = 0, const char* room_difficulty = difficulty, bool simultaneous = false) {
     const unsigned total = count + joiners;
     auto locals = locals_of(total);
     for (auto& local : locals) {
@@ -1838,6 +1874,10 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
     if (lobby_failure == 2) room.network.fault = [](auto, auto, std::span<const std::uint8_t> frame) {
         eawr::testing::FakeDelivery delivery; delivery.drop = !frame.empty() && frame.front() == net::save_chunk_kind; return delivery;
     };
+    if (simultaneous && !selected_by_commit && !lobby_failure && !joiners) {
+        restore_simultaneously(room, roster, bindings, bytes, total);
+        selected_by_commit = true;
+    }
     if (!selected_by_commit) require(room.peers[0].backend->select_checkpoint(room.host().snapshot(), roster, bindings, bytes, 1));
     if (lobby_failure == 2) {
         room.rounds(3);
@@ -4942,6 +4982,126 @@ int mod_versus_start(const std::string& mod_id) {
     return 0;
 }
 
+
+// Timing probe (not a contract): restore a real saved campaign the way the host's Apply does and print the wall time per phase.
+int restore_timing(const std::string& mod_id, const std::string& peer_counts = {}) {
+    using Clock = std::chrono::steady_clock;
+    const auto seconds = [](Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); };
+    const auto root = eawr::testing::game_root();
+    if (!root) { std::cout << "SKIPPED: needs EAWR_EAW_GAME_ROOT\n"; return 77; }
+    // mod id "-": a vanilla (Forces of Corruption) save, no workshop mod; any failure to restore it is a test failure, not a timing note.
+    const bool vanilla = mod_id == "-";
+    const auto item = vanilla ? std::filesystem::path{} : workshop_item(*root, mod_id);
+    if (!vanilla && item.empty()) { std::cout << "SKIPPED: workshop mod " << mod_id << " is not installed on this host\n"; return 77; }
+    std::filesystem::path save;
+    if (const auto configured = eawr::testing::environment("EAWR_RESTORE_TIMING_SAVE")) save = *configured;
+    if (vanilla && save.empty()) {   // the v0.3.9-built vanilla fixture, read only, found by name in the directory the environment names
+        if (const auto directory = eawr::testing::environment("EAWR_RESTORE_FIXTURE_DIR")) {
+            std::error_code ignored;
+            for (std::filesystem::directory_iterator it(*directory, ignored), end; !ignored && it != end; it.increment(ignored)) {
+                const auto name = it->path().filename().string();
+                if (name.find("v039") != std::string::npos && name.find(".eawrsave") != std::string::npos) save = it->path();
+            }
+        }
+    }
+    if (save.empty()) { std::cout << "SKIPPED: no saved campaign (set EAWR_RESTORE_TIMING_SAVE to a file, or EAWR_RESTORE_FIXTURE_DIR to a directory)\n"; return 77; }
+    auto started = Clock::now();
+    auto layers = vanilla ? std::vector<eawr::vfs::LayerRoot>{} : eawr::vfs::mod_chain_roots(item);
+    layers.emplace_back("expansion", std::filesystem::path(*root) / "corruption" / "Data");
+    layers.emplace_back("base", std::filesystem::path(*root) / "GameData" / "Data");
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (auto& manifest : require(eawr::vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(manifest.mount));
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(require(eawr::vfs::Vfs::mount(mounts)));
+    const auto catalog = require(eawr::data::load_catalog(*files, vanilla ? eawr::data::Profile::foc : eawr::data::Profile::remake));
+    std::cout << "TIMING mount+catalog " << seconds(started) << " s\n";
+    started = Clock::now();
+    auto loaded = require(viewer::load_galactic_lobby_content(*files, catalog.catalog, files));
+    loaded.local.data = loaded.data.get(); loaded.local.types = loaded.types.get();
+    std::cout << "TIMING lobby content " << seconds(started) << " s\n";
+    started = Clock::now();
+    std::ifstream in(save, std::ios::binary);
+    Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto bytes = std::make_shared<const Bytes>(std::move(raw));
+    std::cout << "TIMING read file " << seconds(started) << " s (" << bytes->size() << " bytes)\n";
+    viewer::GalacticLobbyBackend backend(loaded.local);
+    started = Clock::now();
+    auto candidate = require(backend.inspect_checkpoint(*bytes));
+    std::cout << "TIMING inspect " << seconds(started) << " s campaign=" << candidate.original_roster.campaign << " tick="
+              << candidate.saved.completed_tick << " seats=" << candidate.saved.seats.size() << '\n';
+    auto campaigns = cp::list_mp_lobby_campaigns(*loaded.data, loaded.local.ai_levels);
+    for (auto& coop : cp::list_coop_sp_lobby_campaigns(*loaded.data, loaded.local.ai_levels)) campaigns.push_back(std::move(coop));
+    const auto* entry = cp::find_mp_lobby_campaign(campaigns, candidate.original_roster.campaign);
+    if (!entry) { std::cout << "FAILED: the campaign is not in the lobby list\n"; return 1; }
+    auto options = require(net::default_galactic_lobby_options(*entry, candidate.original_roster.difficulty, candidate.seed));
+    const auto& roster = candidate.original_roster;
+    options.campaign = roster.campaign; options.seed = candidate.seed; options.custom = roster.custom; options.credits = roster.credits;
+    options.starting_tech = roster.starting_tech; options.maximum_tech = roster.maximum_tech; options.allow_heroes = roster.allow_heroes;
+    std::vector<sim::galactic::Seat> humans;
+    for (const auto& seat : candidate.saved.seats) if (seat.kind == sim::SeatKind::human && seat.active) humans.push_back(seat);
+    std::cout << "saved humans=" << humans.size() << '\n';
+    options.rows.clear();
+    for (const auto& player : roster.players) {
+        net::GalacticLobbyRow row{}; row.player = player.player; row.faction_id = player.faction_id; row.flags = player.flags;
+        row.faction = player.faction; row.dropout = player.dropout;
+        row.human = std::any_of(humans.begin(), humans.end(), [&](const auto& seat) { return seat.player == player.player; });
+        options.rows.push_back(std::move(row));
+    }
+    std::vector<net::LobbySeat> seats;
+    std::vector<net::SetupSeat> bindings;
+    for (std::uint32_t peer = 0; peer < humans.size(); ++peer) {
+        seats.push_back(seat_of(peer, peer + 1, options, humans[peer].player, peer == 0 ? "host" : "guest" + std::to_string(peer)));
+        bindings.push_back({peer, humans[peer].seat_id, humans[peer].player});
+    }
+    auto snapshot = snapshot_of(options, seats);
+    // #8912: the host's restore, phase by phase (the same gc_load spans the viewer prints), twice: the second run shows what is warm.
+    for (unsigned round = 1; round <= 3; ++round) {
+        started = Clock::now();
+        eawr::core::gc_load::trace.begin("restore_probe_host", true);
+        // Run 3 is the simultaneous route: the early offer (plan only) is made first and the finished restore must reproduce it.
+        std::size_t early_offers = 0;
+        auto prepared = round < 3 ? backend.prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, round)
+            : backend.prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, round, nullptr,
+                [&](viewer::GalacticLobbyBackend::EarlyOffer) { ++early_offers; });
+        if (round == 3) std::cout << "early offers made: " << early_offers << '\n';
+        if (vanilla && (!prepared || (round == 3 && early_offers != 1))) {
+            std::cout << "FAILED: the vanilla fixture did not restore (run " << round << ")\n";
+            return 1;
+        }
+        std::cout << "TIMING prepare_checkpoint run " << round << ": " << seconds(started) << " s "
+                  << (prepared ? std::string("OK") : "REFUSED " + eawr::core::format_diagnostic(prepared.error())) << '\n';
+        if (const auto phases = eawr::core::gc_load::trace.finish("probe")) std::cout << "PHASES " << *phases << '\n';
+    }
+    // The guests: every one of N-1 guests repeats the same restore from the received bytes. On N PCs that is N-1 restores at the
+    // same time; here they share one process (CPU and memory), so a peer count is a worst case for one machine.
+    std::vector<unsigned> counts{1, 2, 4};
+    const auto configured = peer_counts.empty() ? eawr::testing::environment("EAWR_RESTORE_TIMING_PEERS") : std::optional<std::string>(peer_counts);
+    if (configured) {
+        counts.clear();
+        std::stringstream list(*configured);
+        for (std::string item; std::getline(list, item, ',');) counts.push_back(static_cast<unsigned>(std::stoul(item)));
+    }
+    for (const unsigned peers : counts) {
+        if (peers < 2) continue;   // one peer has no guest; the host's runs above are its whole cost
+        const auto guests = peers - 1;
+        std::vector<std::unique_ptr<viewer::GalacticLobbyBackend>> backends;
+        for (unsigned i = 0; i < guests; ++i) backends.push_back(std::make_unique<viewer::GalacticLobbyBackend>(loaded.local));
+        std::vector<double> wall(guests, 0.0);
+        std::vector<std::string> outcome(guests);
+        started = Clock::now();
+        std::vector<std::thread> threads;
+        for (unsigned i = 0; i < guests; ++i) threads.emplace_back([&, i] {
+            const auto own = Clock::now();
+            auto result = backends[i]->prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, 10 + i);
+            wall[i] = seconds(own);
+            outcome[i] = result ? "OK" : "REFUSED " + eawr::core::format_diagnostic(result.error());
+        });
+        for (auto& thread : threads) thread.join();
+        std::cout << "TIMING peers=" << peers << ": " << guests << " concurrent guest restores took " << seconds(started) << " s in all;";
+        for (unsigned i = 0; i < guests; ++i) std::cout << " guest" << (i + 1) << "=" << wall[i] << " s " << outcome[i];
+        std::cout << '\n';
+    }
+    return 0;
+}
 } // namespace
 
 
@@ -4994,6 +5154,11 @@ int main(int argc, char** argv) {
             std::cout << "stock galactic lobby AI contracts passed\n";
             return 0;
         }
+        if (argc >= 3 && std::string_view(argv[1]) == "--restore-timing") {
+            const int code = restore_timing(argv[2], argc >= 4 ? argv[3] : "");
+            viewer::shutdown_lan_drains();
+            return code;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--mod-versus") {
             const int code = mod_versus_start(argv[2]);
             viewer::shutdown_lan_drains();
@@ -5007,6 +5172,8 @@ int main(int argc, char** argv) {
             for (const bool sp : {false, true}) production_file_resume(workers, sp);
         for (const auto workers : {1U, 2U, 4U, 8U}) production_file_resume(workers, false, true);
         for (const auto workers : {1U, 2U, 4U, 8U}) production_file_resume(workers, false, false, true); // #8892
+        // #8912: the same three live peers on different worker counts in this one run, restored simultaneously
+        for (const auto workers : {1U, 2U, 4U, 8U}) production_file_resume(workers, false, false, true, true);
         for (const unsigned joiners : {1U, 2U}) static_cast<void>(checkpoint_room_resume(1, 2, false, false, 0, false, joiners));
         static_cast<void>(checkpoint_room_resume(1, 2, false, true, 0, false, 1)); // #7876: a joiner takes the departed seat back
         static_cast<void>(checkpoint_room_resume(1, 2, false, true, 0, false, 2)); // two joiners claim the one departed seat
@@ -5029,6 +5196,11 @@ int main(int argc, char** argv) {
             static_cast<void>(checkpoint_room_resume(1, failure == 3 ? 3 : 2, false, false, failure, true));
         static_cast<void>(checkpoint_room_resume(1, 2, false, true, 0, true));
         static_cast<void>(checkpoint_room_resume(1, 2, false, false, 0, false, 0, "Hard_Default")); // #8071: a Hard room saves and resumes Hard
+        for (const auto workers : {1U, 2U, 4U, 8U})   // #8912: simultaneous restore; the same state as the host-first route, on every worker count
+            for (const auto count : {2U, 3U}) {
+                const auto hash = checkpoint_room_resume(workers, count, false, false, 0, false, 0, difficulty, true);
+                if (count == 2) expect(hash == resume_reference, "a simultaneous restore ends in the same state as the host-first restore, on 1/2/4/8 workers");
+            }
         std::string sp_resume_reference;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             const auto hash = checkpoint_room_resume(workers, 2, false, false, 0, true);

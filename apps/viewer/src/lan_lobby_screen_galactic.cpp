@@ -201,6 +201,7 @@ std::optional<std::string> EawrLanLobby::host_galactic_game(const net::GalacticL
     // The room opens now with whatever is known. Digests still being computed are sent as a refresh once they are done.
     impl.host_mod_refresh_due = !mounted_mods_ready();
     impl.host_mod_refresh_retry = {};
+    impl.host_mod_wait = {};
     match_->expect_host_mod_refresh(impl.host_mod_refresh_due); // Start waits for the refresh (#6468)
     // The mod list is display only. When it cannot be encoded or the room codec would refuse it, the room still opens and the guest
     // is told the host's list could not be checked (empty bytes mean "not known").
@@ -245,6 +246,24 @@ void EawrLanLobby::refresh_galactic_staging() {
     // The galactic room is not built from a skirmish selection: the host's options opened it, edits go through the list.
     match_->pump_setup(skirmish::FixtureOptions{});
     review_host_mods();
+    // #8914: Start waits for this process's digests. The wait holds a screen lease (the hashing leaves background priority: with other
+    // clients on the machine it was starved), says how far it is, and is given up once nothing moved for the bound, with a plain notice.
+    if (impl.host && impl.host_mod_refresh_due && !mounted_mods_ready()) {
+        if (!impl.host_digest_wait) impl.host_digest_wait = mods::ContentDigests::screen_wait_lease();
+        const auto progress = mounted_mods_progress();
+        const auto wait = impl.host_mod_wait.step(std::chrono::steady_clock::now(), progress.files_done, progress.files_total);
+        match_->set_host_mod_refresh_status(wait.status);
+        if (wait.give_up) {
+            report_host_mod_list_not_shared(impl.host_mod_refresh_due, impl.host_mod_notice, wait.give_up_reason);
+            match_->expect_host_mod_refresh(false);
+            match_->set_host_mod_refresh_status({});
+            impl.host_digest_wait.reset();
+        }
+    } else if (impl.host_digest_wait || impl.host_mod_wait.started) {
+        impl.host_digest_wait.reset();
+        impl.host_mod_wait = {};
+        match_->set_host_mod_refresh_status({});
+    }
     if (impl.host_mod_refresh_due && mounted_mods_ready()) {
         // A nonblocking refresh of the host description once its digests are ready. Joins never wait for it; Start does (the match
         // keeps it off until the refresh went out). A refusal is retried with a growing pause and given up after a few tries, with

@@ -29,8 +29,11 @@ public:
     [[nodiscard]] std::optional<core::Diagnostic> failure() const;
     [[nodiscard]] bool pending_from(PeerIndex) const;
     [[nodiscard]] std::optional<std::uint64_t> take_cleared_epoch();
+    // `host_pending`: send now, the host restores meanwhile (see GalacticCheckpointTransfer::select); then host_restored().
     [[nodiscard]] core::Result<void> select(MessageTransport&, SaveManifest,
-        std::shared_ptr<const Bytes>, GalacticCheckpointTransfer::Restore, std::uint64_t now);
+        std::shared_ptr<const Bytes>, GalacticCheckpointTransfer::Restore, std::uint64_t now, bool host_pending = false);
+    void host_restored(std::uint64_t now);
+    void set_restore_progress(GalacticCheckpointTransfer::RestoreProgress); // before start()
     [[nodiscard]] core::Result<void> receive_async(MessageTransport&, const Received&,
         GalacticCheckpointTransfer::AsyncRestore, std::uint64_t now);
     [[nodiscard]] core::Result<void> pump(MessageTransport&, std::uint64_t now);

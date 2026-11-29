@@ -47,10 +47,10 @@ public:
     std::jthread thread;
     std::atomic<bool> attached{};
     mutable std::mutex mutex;
-    enum class Kind { select, cancel, reset, receive };
+    enum class Kind { select, cancel, reset, receive, host_restored };
     struct Command {
         Kind kind{}; SaveManifest manifest{}; std::shared_ptr<const Bytes> bytes{};
-        std::string reason{}; Received frame{};
+        std::string reason{}; Received frame{}; bool host_pending{}; std::uint64_t at{};
     };
     struct RestoreRequest {
         SaveManifest manifest; std::shared_ptr<const Bytes> bytes;
@@ -130,10 +130,11 @@ public:
         case Kind::select: {
             clear_restore();
             const auto result = protocol.select(transport, std::move(command.manifest), std::move(command.bytes),
-                [](const auto&, auto) { return core::Result<void>::success(); }, now);
+                [](const auto&, auto) { return core::Result<void>::success(); }, now, command.host_pending);
             if (!result) protocol.cancel(transport, result.error().message);
             break;
         }
+        case Kind::host_restored: protocol.host_restored(command.at ? command.at : now); break;
         case Kind::cancel: clear_restore(); protocol.cancel(transport, std::move(command.reason)); break;
         case Kind::reset: clear_restore(); protocol.reset(); break;
         case Kind::receive: receive_one(transport, command.frame, callback, now); break;
@@ -234,18 +235,21 @@ std::optional<core::Diagnostic> GalacticCheckpointWorker::failure() const {
     const std::lock_guard lock(impl_->mutex); return impl_->error;
 }
 core::Result<void> GalacticCheckpointWorker::select(MessageTransport& transport, SaveManifest manifest,
-    std::shared_ptr<const Bytes> bytes, GalacticCheckpointTransfer::Restore restore, std::uint64_t now) {
+    std::shared_ptr<const Bytes> bytes, GalacticCheckpointTransfer::Restore restore, std::uint64_t now, const bool host_pending) {
     if (const auto error = failure()) return core::Result<void>::failure(*error);
     if (!running()) {
         impl_->discard_controls();
-        auto result = impl_->protocol.select(transport, std::move(manifest), std::move(bytes), std::move(restore), now);
+        auto result = impl_->protocol.select(transport, std::move(manifest), std::move(bytes), std::move(restore), now, host_pending);
         impl_->requested = impl_->protocol.view().epoch; impl_->publish(); return result;
     }
     if (impl_->requested == manifest.epoch) return core::Result<void>::success();
-    if (!bytes || bytes->size() > save_transfer_limit || !restore || manifest.epoch < impl_->requested) return core::Result<void>::failure(worker_error("Invalid checkpoint selection."));
-    if (auto result = restore(manifest, *bytes); !result) return result;
+    if (!bytes || bytes->size() > save_transfer_limit || (!restore && !host_pending) || manifest.epoch < impl_->requested)
+        return core::Result<void>::failure(worker_error("Invalid checkpoint selection."));
+    if (!host_pending)
+        if (auto result = restore(manifest, *bytes); !result) return result;
     const auto epoch = manifest.epoch;
     Impl::Command command; command.kind = Impl::Kind::select; command.manifest = std::move(manifest); command.bytes = std::move(bytes);
+    command.host_pending = host_pending;
     if (!impl_->enqueue(std::move(command))) return core::Result<void>::failure(*failure());
     impl_->requested = epoch; return core::Result<void>::success();
 }
@@ -286,6 +290,15 @@ void GalacticCheckpointWorker::service_restore(const GalacticCheckpointTransfer:
         const std::lock_guard lock(impl_->mutex);
         if (impl_->restore == request) request->completion = std::move(result);
     }
+}
+void GalacticCheckpointWorker::host_restored(const std::uint64_t now) {
+    if (failure()) return;
+    if (!running()) { impl_->protocol.host_restored(now); impl_->publish(); return; }
+    Impl::Command command; command.kind = Impl::Kind::host_restored; command.at = now;
+    static_cast<void>(impl_->enqueue(std::move(command)));
+}
+void GalacticCheckpointWorker::set_restore_progress(GalacticCheckpointTransfer::RestoreProgress progress) {
+    impl_->protocol.set_restore_progress(std::move(progress));
 }
 void GalacticCheckpointWorker::cancel(MessageTransport& transport, std::string reason) {
     if (failure()) return;

@@ -604,6 +604,7 @@ core::Result<GalacticAiRuntimeProviderFactory> stock_galactic_ai_providers(
                             return absent<void>("actual Engine freestore potential-plan reservation");
                 return core::Result<void>::success();
             });
+            actions.bind_freestore_reconcile();
             auto gates = game.native_conflict_readers();
             actions.bind_admission_gate(std::move(gates.admission));
             ga::bind_movement_references(actions, engine);
