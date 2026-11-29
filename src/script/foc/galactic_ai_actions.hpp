@@ -391,6 +391,7 @@ public:
     [[nodiscard]] core::Result<sim::math::Fixed> build_remaining_cost(gc::PlayerId, sim::EntityId build) const;
     [[nodiscard]] core::Result<NativeState> capture() const override;
     [[nodiscard]] core::Result<void> restore(const NativeState&) override;
+    [[nodiscard]] std::map<std::string, std::vector<std::uint8_t>> restored_components() const override;
     [[nodiscard]] core::Result<std::string> state_hash() const override;
     [[nodiscard]] core::Result<std::string> record_sync_hash(bool cold = false) const override;
     [[nodiscard]] std::size_t record_byte_upper_bound() const noexcept override {
@@ -513,6 +514,7 @@ private:
     std::shared_ptr<NativeActions*> lifetime_;
     FreestoreRestoreValidator freestore_validation_;
     bool reconcile_stale_freestore_{};
+    std::vector<std::uint8_t> restored_component_; // the saved production component with the reconcile's drop applied (empty: none)
     PendingFreestoreReplay pending_freestore_replay_;
     PendingBillRemaining pending_bill_remaining_;
     PendingFinish pending_finish_;

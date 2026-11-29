@@ -141,6 +141,15 @@ core::Result<ai::NativeState> ComposedGalacticAiState::capture() const {
     if (!encoded) return core::Result<ai::NativeState>::failure(encoded.error());
     return core::Result<ai::NativeState>::success(std::move(state));
 }
+std::map<std::string, std::vector<std::uint8_t>> ComposedGalacticAiState::restored_components() const {
+    std::map<std::string, std::vector<std::uint8_t>> out;
+    const auto collect = [&](const Contributor& owner) {
+        if (owner) for (auto& [name, bytes] : owner->restored_components()) out.insert_or_assign(name, std::move(bytes));
+    };
+    for (const auto& owner : owners_) collect(owner);
+    for (const auto& [name, owner] : external_) { static_cast<void>(name); collect(owner); }
+    return out;
+}
 core::Result<void> ComposedGalacticAiState::restore(const ai::NativeState& state) {
     if (failure_) return core::Result<void>::failure(*failure_);
     if (auto encoded = ai::encode_native_state(state); !encoded) return core::Result<void>::failure(encoded.error());

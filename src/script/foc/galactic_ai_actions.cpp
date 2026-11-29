@@ -1268,7 +1268,13 @@ core::Result<NativeState> NativeActions::capture() const {
     const auto freestore = bound().freestore_->encode(); word(bytes, freestore.size()); bytes.insert(bytes.end(), freestore.begin(), freestore.end());
     return core::Result<NativeState>::success(std::move(out));
 }
+std::map<std::string, std::vector<std::uint8_t>> NativeActions::restored_components() const {
+    std::map<std::string, std::vector<std::uint8_t>> out;
+    if (!restored_component_.empty()) out.emplace(std::string(component), restored_component_);
+    return out;
+}
 core::Result<void> NativeActions::restore(const NativeState& state) {
+    restored_component_.clear();
     if (phase_ || phase_abandoned_) return invalid<void>("cannot restore an active or unsettled native action phase");
     if (pending_admission() || state.version != native_state_version || !funding_) return invalid<void>("production restore requires its completed native/funding boundary");
     const auto found = state.components.find(component);
@@ -1333,6 +1339,7 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
     }
     const auto freestore_refusals = read(); const auto freestore_size = read();
     if (!valid || freestore_size != bytes.size() - at) return invalid<void>("production freestore tail framing is invalid");
+    const auto freestore_at = at;
     const auto freestore_bytes = std::span(bytes).subspan(at, static_cast<std::size_t>(freestore_size));
     QualifiedFreestore staged_freestore;
     if (auto decoded = staged_freestore.restore(freestore_bytes, identity_ceiling(), this->setup().players); !decoded) return decoded;
@@ -1437,6 +1444,13 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
     const std::span<const std::uint8_t> live_freestore_bytes = dropped.empty() ? freestore_bytes : std::span<const std::uint8_t>(reconciled_bytes);
     if (auto decoded = bound().freestore_->restore(live_freestore_bytes, identity_ceiling(), this->setup().players); !decoded) return decoded;
     for (const auto& row : dropped) note_stale_freestore_actor(row.actor, row.type, row.owner);
+    if (!dropped.empty()) {
+        // #8952: what a capture right after this restore holds: the saved component, byte for byte, up to the freestore size word,
+        // then the reconciled freestore (its size and bytes). Nothing else of the component changed.
+        restored_component_.assign(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(freestore_at - 8));
+        word(restored_component_, reconciled_bytes.size());
+        restored_component_.insert(restored_component_.end(), reconciled_bytes.begin(), reconciled_bytes.end());
+    }
     bound().purchases_ = std::move(staged);
     bound().movements_ = std::move(moves); bound().next_movement_ = next_movement;
     bound().freestore_requests_ = std::move(tracked_actors);

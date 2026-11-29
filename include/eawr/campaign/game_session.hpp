@@ -234,6 +234,9 @@ public:
     // Read only at an inactive owner boundary; does not capture or service AI.
     [[nodiscard]] bool native_ai_installed() const noexcept;
     [[nodiscard]] core::Result<void> restore_galactic_ai(const GalacticAiSave&);
+    // #8952: the native components the last restore_galactic_ai changed by a documented drop, with the bytes a capture right after
+    // it holds (the saved component with exactly that drop applied). Empty when it changed nothing.
+    [[nodiscard]] std::map<std::string, std::vector<std::uint8_t>> restored_galactic_ai_components() const;
     [[nodiscard]] core::Result<void> restore_planet_access(std::span<const std::uint8_t>);
 
     [[nodiscard]] static core::Result<GameSession> create(const sim::galactic::GalacticSetup& setup);

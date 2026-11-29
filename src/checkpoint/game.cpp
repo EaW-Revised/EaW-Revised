@@ -1172,6 +1172,46 @@ core::Result<void> validate_checkpoint_reconstruction(campaign::GameSession& ses
         }
         return actual == saved_section;
     };
+    // #8952: a restore that dropped retained AI state the world no longer holds (noted to the player as EAWR-LOAD-1241) changes
+    // exactly that state. The AI section is then compared against the saved one with the same drop applied; it is never skipped:
+    // any other difference, or a drop the saved bytes do not contain, still refuses.
+    const auto adjusted_ai = session.restored_galactic_ai_components();
+    const auto ai_with_documented_drop = [&](const Section& saved_section) -> core::Result<Section> {
+        auto decoded = campaign::decode_galactic_ai_save(saved_section.bytes);
+        if (!decoded) return core::Result<Section>::failure(decoded.error());
+        auto& state = decoded.value().state;
+        if (!state) return fail<Section>("the restore reports a native AI change but the saved game has no native AI state", path, diagnostic_codes::inconsistent);
+        for (const auto& [name, bytes] : adjusted_ai) {
+            const auto found = state->components.find(name);
+            if (found == state->components.end())
+                return fail<Section>("the restore reports a change to native AI component " + name + ", which the saved game does not hold", path, diagnostic_codes::inconsistent);
+            found->second = bytes;
+        }
+        auto encoded = campaign::encode_galactic_ai_save(decoded.value());
+        if (!encoded) return core::Result<Section>::failure(encoded.error());
+        Section out = saved_section;
+        out.bytes = std::move(encoded).value();
+        return core::Result<Section>::success(std::move(out));
+    };
+    // The multiplayer-resume section commits (bytes 32..64) to every other section's bytes, so it follows the AI section's change:
+    // its expected value carries the commitment of the saved sections with the same drop applied. Nothing else of it changes.
+    std::optional<Section> dropped_ai, dropped_resume;
+    if (!adjusted_ai.empty()) {
+        const auto* saved_ai = saved.find(SectionId::galactic_ai);
+        if (!saved_ai) return fail<void>("the restore reports a native AI change but the saved game has no native AI section", path, diagnostic_codes::inconsistent);
+        auto built = ai_with_documented_drop(*saved_ai);
+        if (!built) return core::Result<void>::failure(built.error());
+        dropped_ai = std::move(built).value();
+        if (const auto* saved_resume = saved.find(SectionId::multiplayer_resume)) {
+            if (saved_resume->bytes.size() < 64) return fail<void>("multiplayer-resume section is too short", path, diagnostic_codes::inconsistent);
+            Checkpoint adjusted = saved;
+            for (auto& part : adjusted.sections) if (part.id == static_cast<std::uint16_t>(SectionId::galactic_ai)) part = *dropped_ai;
+            const auto commitment = capture_commitment(adjusted);
+            Section resume = *saved_resume;
+            std::copy(commitment.begin(), commitment.end(), resume.bytes.begin() + 32);
+            dropped_resume = std::move(resume);
+        }
+    }
     for (const auto& section : saved.sections) {
         if (section.id >= 0x8000 || !known_section(section.id)) continue;
         if (!direct && (section.id == static_cast<std::uint16_t>(SectionId::galactic_owner)
@@ -1190,9 +1230,11 @@ core::Result<void> validate_checkpoint_reconstruction(campaign::GameSession& ses
             }
             continue;
         }
-        if (!expected || *expected != section) {
+        const Section& wanted = section.id == static_cast<std::uint16_t>(SectionId::galactic_ai) && dropped_ai ? *dropped_ai
+            : section.id == static_cast<std::uint16_t>(SectionId::multiplayer_resume) && dropped_resume ? *dropped_resume : section;
+        if (!expected || *expected != wanted) {
             std::size_t at{};
-            if (expected) while (at < expected->bytes.size() && at < section.bytes.size() && expected->bytes[at] == section.bytes[at]) ++at;
+            if (expected) while (at < expected->bytes.size() && at < wanted.bytes.size() && expected->bytes[at] == wanted.bytes[at]) ++at;
             return fail<void>("reconstructed section differs: " + std::string(section_name(section.id))
                 + "@" + std::to_string(at), path, diagnostic_codes::inconsistent);
         }

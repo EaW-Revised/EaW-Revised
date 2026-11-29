@@ -1239,6 +1239,9 @@ core::Result<void> GameSession::restore_galactic_ai(const GalacticAiSave& save) 
     if (restored && impl_->child) impl_->child->galaxy_hash = impl_->galaxy_hash().value();
     return restored;
 }
+std::map<std::string, std::vector<std::uint8_t>> GameSession::restored_galactic_ai_components() const {
+    return impl_->native_ai.state ? impl_->native_ai.state->restored_components() : std::map<std::string, std::vector<std::uint8_t>>{};
+}
 core::Result<void> GameSession::install_galactic_scripts(authoritative::ScriptScheduler ai,
     authoritative::ScriptScheduler story, const std::optional<authoritative::GalacticScriptSave>& saved,
     std::optional<authoritative::ScriptScheduler> objects) {

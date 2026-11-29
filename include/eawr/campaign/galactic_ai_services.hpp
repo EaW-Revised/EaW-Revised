@@ -87,6 +87,8 @@ public:
     [[nodiscard]] static core::Result<std::shared_ptr<ComposedGalacticAiState>> create(GalacticAiContributors);
     [[nodiscard]] core::Result<script::foc::galactic_ai::NativeState> capture() const override;
     [[nodiscard]] core::Result<void> restore(const script::foc::galactic_ai::NativeState&) override;
+    // #8952: what the owners changed in the last restore (their documented drops), by component name.
+    [[nodiscard]] std::map<std::string, std::vector<std::uint8_t>> restored_components() const override;
     [[nodiscard]] core::Result<std::string> state_hash() const override;
     [[nodiscard]] core::Result<std::string> sync_hash() const override;
     [[nodiscard]] core::Result<std::string> record_sync_hash(bool cold = false) const override;
