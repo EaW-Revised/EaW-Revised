@@ -1336,6 +1336,10 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
     const auto freestore_bytes = std::span(bytes).subspan(at, static_cast<std::size_t>(freestore_size));
     QualifiedFreestore staged_freestore;
     if (auto decoded = staged_freestore.restore(freestore_bytes, identity_ceiling(), this->setup().players); !decoded) return decoded;
+    // #8911: a save can retain an AI free actor the world no longer holds (its loss never reached the AI before the save).
+    struct Dropped { sim::EntityId actor; std::uint64_t type; std::uint64_t owner; };
+    std::vector<Dropped> dropped;
+    std::vector<std::uint8_t> reconciled_bytes;
     if (!staged_freestore.inventory().empty()) {
         if (!freestore_validation_) return invalid<void>("freestore restore requires reconstructed content/lifecycle/reservation validation");
         // The world already shows the actor changes still waiting in the async inbox (a merged-away fleet, a type change):
@@ -1344,6 +1348,26 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
         if (pending_freestore_replay_) {
             replayed.emplace(staged_freestore.clone());
             if (auto pending = pending_freestore_replay_(*replayed); !pending) return pending;
+        }
+        // What is still held after the queued changes apply, has no world record (no current type) and is not an actor a decided
+        // lane change creates (at or above the lane floor) is stale: the AI was never told it left. It is removed the way its loss
+        // would have; a loss still queued in the inbox stays the inbox's business (no drop, no note). A save with nothing stale
+        // is restored from its own bytes, untouched.
+        if (reconcile_stale_freestore_) {
+            const auto world = this->snapshot();
+            const auto floor = lane_floor();
+            for (const auto& [id, facts] : (replayed ? *replayed : staged_freestore).inventory())
+                if (!world->current_type(id) && !(floor && id >= floor)) dropped.push_back({id, facts.object.type, facts.object.owner});
+            for (const auto& row : dropped) {
+                if (staged_freestore.facts(row.actor)) staged_freestore.lost(row.actor);
+                if (replayed) replayed->lost(row.actor);
+            }
+            if (!dropped.empty()) reconciled_bytes = staged_freestore.encode();
+            for (const auto& [id, movement] : moves)
+                if (movement.freestore_actor && std::any_of(dropped.begin(), dropped.end(),
+                        [&](const Dropped& row) { return row.actor == movement.freestore_actor; }))
+                    return invalid<void>("a saved AI free-actor movement follows actor " + std::to_string(movement.freestore_actor)
+                        + ", which the world no longer holds");
         }
         if (auto checked = freestore_validation_(replayed ? *replayed : staged_freestore); !checked) return checked;
     }
@@ -1410,7 +1434,9 @@ core::Result<void> NativeActions::restore(const NativeState& state) {
         }
     mark_build_state_changed();
     // Validation above finishes before any retained owner is replaced.
-    if (auto decoded = bound().freestore_->restore(freestore_bytes, identity_ceiling(), this->setup().players); !decoded) return decoded;
+    const std::span<const std::uint8_t> live_freestore_bytes = dropped.empty() ? freestore_bytes : std::span<const std::uint8_t>(reconciled_bytes);
+    if (auto decoded = bound().freestore_->restore(live_freestore_bytes, identity_ceiling(), this->setup().players); !decoded) return decoded;
+    for (const auto& row : dropped) note_stale_freestore_actor(row.actor, row.type, row.owner);
     bound().purchases_ = std::move(staged);
     bound().movements_ = std::move(moves); bound().next_movement_ = next_movement;
     bound().freestore_requests_ = std::move(tracked_actors);

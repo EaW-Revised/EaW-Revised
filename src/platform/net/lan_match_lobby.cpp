@@ -298,8 +298,11 @@ std::optional<LanLobbyState> TcpLanMatch::lobby_state() const  {
         state.start_reason = state.ready_reason;
         // #6468: the host's mod digests are still being computed and its refresh has not gone out yet; Start waits for it.
         const bool refresh_owed = hosting && host_mod_refresh_owed_;
-        if (state.start_reason.empty() && refresh_owed)
+        if (state.start_reason.empty() && refresh_owed) {
             state.start_reason = "Checking mod files. Start waits until the other players have the host's final mod list.";
+            const std::lock_guard lock(host_mod_status_mutex_);   // #8914: say how far it is, and when it is stuck
+            if (!host_mod_refresh_status_.empty()) state.start_reason += " " + host_mod_refresh_status_;
+        }
         // GC: Start needs the galactic lockstep driver (GCMP-03) to install its adapter; until then Start stays off with a reason.
         const bool match_startable = net::lobby_game_mode(state.snapshot.game) != net::LobbyGameMode::galactic || (galactic_ && galactic_->can_start());
         if (state.start_reason.empty() && !match_startable)
@@ -368,6 +371,11 @@ bool TcpLanMatch::refresh_host_mod_description(std::vector<std::uint8_t> descrip
 }
 
 void TcpLanMatch::expect_host_mod_refresh(const bool expected) { host_mod_refresh_owed_ = expected; }
+
+void TcpLanMatch::set_host_mod_refresh_status(std::string status) {
+    const std::lock_guard lock(host_mod_status_mutex_);
+    host_mod_refresh_status_ = std::move(status);
+}
 
 bool TcpLanMatch::lobby_mutable() const { return !handed_over_ && view().phase != LanPhase::ended && lobby_ && io_->transport.tcp; }
 
@@ -800,6 +808,10 @@ void TcpLanMatch::log_checkpoint_transfer() {
                                               : progress.restore_wall_ms)
            << " pumps=" << progress.pumps << " pump_ms=" << (progress.pumps ? elapsed / progress.pumps : 0);
     diagnostics_->emit("checkpoint-transfer", view().host ? "agreed" : "restored", io_->transport.self(), detail.str());
+    // #8912: where a guest's restore went, phase by phase (the host's own restore is logged by the lobby screen).
+    if (!view().host)
+        if (const auto phases = core::gc_load::trace.finish(core::build_identity()))
+            diagnostics_->emit("checkpoint-transfer", "restore-phases", io_->transport.self(), *phases);
 }
 void TcpLanMatch::cancel_galactic_start() {
     if (!lobby_ || !view().host || !lobby_->start_pending()) return;

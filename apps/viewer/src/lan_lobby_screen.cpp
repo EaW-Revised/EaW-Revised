@@ -233,6 +233,7 @@ void EawrLanLobby::close_screen(const bool emit) {
     if (!shown_) return;
     impl_->load_digest_wait.reset();
     impl_->review_digest_wait.reset();
+    impl_->host_digest_wait.reset();
     cancel_join();
     ++impl_->checkpoint_request;
     impl_->checkpoint_store.reset();
@@ -506,7 +507,7 @@ void EawrLanLobby::_process(const double) {
             && impl_->join_selection.source() == model::LobbySourceKind::online && window && window->has_focus());
     }
     Impl& impl = *impl_;
-    if (page_ != Page::staging || !match_->galactic_room()) impl.review_digest_wait.reset();
+    if (page_ != Page::staging || !match_->galactic_room()) { impl.review_digest_wait.reset(); impl.host_digest_wait.reset(); }
     bool changed = false;
     const bool online = impl.join_selection.source() == model::LobbySourceKind::online;
     if (online) {

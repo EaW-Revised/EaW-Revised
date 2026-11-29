@@ -147,9 +147,28 @@ public:
         std::shared_ptr<const std::vector<std::uint8_t>> bytes;
         std::string hash;
     };
+    // #8912: the offer of a restore that has not finished yet. prepare_checkpoint hands it to `on_offer` as soon as the saved game's
+    // setup identity is known (seconds), from its own thread, and then restores. The host sends the file to every guest at once with
+    // it, so the guests restore while the host does; the finished restore must reproduce this offer exactly.
+    struct EarlyOffer {
+        net::SaveManifest manifest;
+        net::LobbySnapshot snapshot;
+        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    };
+    using OfferSink = std::function<void(EarlyOffer)>;
     [[nodiscard]] core::Result<PreparedCheckpoint> prepare_checkpoint(const net::LobbySnapshot&,
         sim::galactic::MpRoster, std::vector<net::SetupSeat>,
-        std::shared_ptr<const std::vector<std::uint8_t>>, std::uint64_t epoch, const std::atomic<bool>* cancel = nullptr) const;
+        std::shared_ptr<const std::vector<std::uint8_t>>, std::uint64_t epoch, const std::atomic<bool>* cancel = nullptr,
+        OfferSink on_offer = {}) const;
+    // #8912: "Restoring: step X of N". Any thread; the host's own restore and a guest's restore both report here.
+    static constexpr std::uint32_t restore_steps = 4;
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> restore_step() const {
+        return {restore_step_->load(std::memory_order_acquire), restore_steps};
+    }
+    // Any thread. The pump on the lobby thread starts the transfer from it.
+    void stage_early_offer(EarlyOffer);
+    // The restore ended without a selection (refused, cancelled, room changed): the transfer started from the early offer stops.
+    void abandon_early_offer();
     [[nodiscard]] core::Result<void> commit_checkpoint(PreparedCheckpoint, const net::LobbySnapshot&);
     // #7878: whether two snapshots are the same room for a saved-campaign restore: the room, host, game settings and the seat
     // bindings (peer, seat, player, slot). The revision, readiness, display-only mod description and chat cursor change while a
@@ -259,6 +278,11 @@ private:
     std::optional<ResumeSelection> resume_;
     std::uint64_t selection_epoch_{};
     bool cancel_transfer_{};
+    std::shared_ptr<std::atomic<std::uint32_t>> restore_step_{std::make_shared<std::atomic<std::uint32_t>>(0)};
+    bool progress_installed_{};                       // lobby thread
+    std::optional<EarlyOffer> early_;                 // guarded by mutex_
+    std::uint64_t early_selected_epoch_{};            // lobby thread
+    std::uint64_t last_pump_ms_{};                    // lobby thread
     [[nodiscard]] core::Result<void> restore_transfer(const net::SaveManifest&,
         const net::LobbySnapshot&, std::span<const std::uint8_t>);
     // #6130: the guest's restore of the received file runs on its own thread, so the lobby keeps drawing. The transfer owner

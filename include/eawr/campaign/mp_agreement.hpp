@@ -143,6 +143,12 @@ struct MpExtraSeat {
 // `cancel`, when given, is checked between the phases (roster check, local identity derivation, the other-flavour retry,
 // the state comparison): once it is set the restore stops with the reason restore_cancelled (#7858).
 // `extras` seat the humans that join the loaded save (admit_mp_extra_seats), after the saved state hash has been verified.
+// #8912: the identity restore_mp_agreement will produce, without restoring anything: the same checks of the saved setup and the
+// same content domains, with the tick-zero claim taken from the save's own metadata (restore_mp_agreement refuses a restore that
+// does not reproduce it). The host sends the save to every guest with this identity while it restores itself; the session is null.
+[[nodiscard]] core::Result<MpAgreement> plan_mp_restore_identity(const MpLocalContent&,
+    const sim::galactic::MpRoster&, const MpSessionTerms&, std::span<const std::uint8_t>,
+    const checkpoint::GameResumeMetadata&, const std::atomic<bool>* cancel = nullptr);
 [[nodiscard]] core::Result<MpAgreement> restore_mp_agreement(const MpLocalContent&,
     const sim::galactic::MpRoster&, const MpSessionTerms&, std::span<const std::uint8_t>,
     const checkpoint::GameResumeMetadata&, const std::atomic<bool>* cancel = nullptr,

@@ -79,6 +79,14 @@ foreach(mod raw:1129810972 bfc:2712013423)
     set_tests_properties(net_galactic_lobby_mod_versus_${name} PROPERTIES
         LABELS "game-data;mod-data" TIMEOUT 1800 SKIP_RETURN_CODE 77)
 endforeach()
+# Timing probe (not a contract): restores a real saved campaign like the host's Apply and prints the time per phase.
+eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing COMMAND net_galactic_lobby_tests --restore-timing 3229239424 2)
+set_tests_properties(net_galactic_lobby_restore_timing PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 3000 SKIP_RETURN_CODE 77)
+eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing_4 COMMAND net_galactic_lobby_tests --restore-timing 3229239424 4)
+set_tests_properties(net_galactic_lobby_restore_timing_4 PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 3000 SKIP_RETURN_CODE 77)
+# #8912: the v0.3.9-built 3-human vanilla fixture restores on this build, host first and by the early offer; skips when the file is not on the host.
+eawr_add_game_data_test(NAME net_galactic_lobby_restore_fixture_v039 COMMAND net_galactic_lobby_tests --restore-timing - 3)
+set_tests_properties(net_galactic_lobby_restore_fixture_v039 PROPERTIES LABELS "game-data;batch-only" TIMEOUT 1200 SKIP_RETURN_CODE 77)
 add_executable(net_viewer_lan_tests
     viewer_lan_tests.cpp
     viewer_lan_mesh_tests.cpp

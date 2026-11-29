@@ -680,6 +680,7 @@ public:
     void accept_mod_review() override;
     bool refresh_host_mod_description(std::vector<std::uint8_t> description) override;
     void expect_host_mod_refresh(bool expected) override;
+    void set_host_mod_refresh_status(std::string status) override;
     void configure_galactic(std::shared_ptr<GalacticLobbyBackend> backend) override;
     bool set_galactic_game(net::GalacticLobbyOptions options) override;
     bool lobby_galactic_game(const net::GalacticLobbyOptions& options) override;
@@ -739,6 +740,8 @@ private:
     std::optional<net::GalacticLobbyOptions> galactic_host_game_;
     std::string galactic_pick_; // the campaign the host picked last (a saved game's room lists and admits by it, #8497)
     std::atomic<bool> host_mod_refresh_owed_{false}; // #6468: Start waits while the host's mod list refresh is owed
+    mutable std::mutex host_mod_status_mutex_;       // #8914: the progress text of that wait, for the Start banner
+    std::string host_mod_refresh_status_;
     std::optional<GalacticLobbyStart> galactic_start_;
     std::optional<std::uint64_t> galactic_flush_started_;
     std::uint64_t galactic_selection_epoch_{};

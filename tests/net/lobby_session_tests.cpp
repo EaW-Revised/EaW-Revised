@@ -1704,6 +1704,26 @@ void host_mod_list_not_shared() {
         now = retry.next;
     }
     expect(capped && longest <= std::chrono::milliseconds(3200), "the retry gives up after a few tries and the pause stays bounded");
+
+    // #8914: the host's wait for its own mod digests. It says how far it is, notes a stall, and is given up only once nothing moved
+    // for the bound, counted from the LAST progress.
+    eawr::viewer::HostModDigestWait wait;
+    const auto s0 = Clock::now();
+    auto step = wait.step(s0, 0, 0);
+    expect(!step.give_up && step.status.find("Looking for") != std::string::npos, "before the files are known the wait says it is looking");
+    step = wait.step(s0 + std::chrono::seconds(1), 13464, 13520);
+    expect(!step.give_up && step.status == "13464 of 13520 mod files checked.", "the banner names files checked of the total");
+    step = wait.step(s0 + std::chrono::seconds(31), 13464, 13520);
+    expect(!step.give_up && step.status.find("No progress for 30 s") != std::string::npos, "a stall of 30 s is said plainly");
+    step = wait.step(s0 + std::chrono::seconds(100), 13465, 13520);
+    expect(!step.give_up && step.status.find("No progress") == std::string::npos, "one more file hashed restarts the count");
+    step = wait.step(s0 + std::chrono::seconds(100 + 119), 13465, 13520);
+    expect(!step.give_up, "119 s after the last progress it still waits, though 219 s passed since the start");
+    step = wait.step(s0 + std::chrono::seconds(100 + 120), 13465, 13520);
+    expect(step.give_up && step.give_up_reason.find("13465 of 13520 files") != std::string::npos
+            && step.give_up_reason.find("could not check the host's mods") != std::string::npos
+            && step.give_up_reason.find("Start is allowed anyway") != std::string::npos,
+        "after 120 s without progress the wait is given up with a plain notice that names the numbers");
 }
 
 // #7198: the wait text and the room's preparation deadline come from one constant; neither carries its own number.

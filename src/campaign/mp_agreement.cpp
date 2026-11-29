@@ -79,7 +79,8 @@ struct Derived {
 
 // Controller kind a faction has at tick zero: the roster's human sides hold their factions, everyone else is AI.
 core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRoster& roster, const MpSessionTerms& terms,
-    std::span<const std::uint8_t> checkpoint_bytes = {}, checkpoint::RecoveredCheckpoint* recovered = nullptr) {
+    std::span<const std::uint8_t> checkpoint_bytes = {}, checkpoint::RecoveredCheckpoint* recovered = nullptr,
+    const Digest* identity_only_tick_zero = nullptr) {
     using Result = core::Result<Derived>;
     const core::gc_load::Scope derive_scope("mp.derive_local");
     if (!local.data || !local.types) return refuse<Derived>("local content is not loaded");
@@ -157,6 +158,7 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
     if (!checkpoint_bytes.empty()) {
         // The checkpoint's sealed setup identifies both the selected entry and its
         // rules flavour. Verify it before invoking even a custom restore callback.
+        std::optional<core::gc_load::Scope> verify_scope(std::in_place, "restore.derive.parse_and_verify");
         auto saved = checkpoint::parse_checkpoint(checkpoint_bytes);
         if (!saved) return Result::failure(saved.error());
         auto saved_setup = checkpoint::inspect_game_setup(saved.value());
@@ -169,6 +171,11 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
             return refuse<Derived>("saved_setup_identity_mismatch");
         if (auto valid = checkpoint::check_identities(saved.value().header, identities); !valid)
             return Result::failure(valid.error());
+        verify_scope.reset();
+        if (identity_only_tick_zero) { // #8912: the plan and the setup identity are all the caller asked for
+            out.tick_zero = *identity_only_tick_zero;
+            return Result::success(std::move(out));
+        }
         if (recovered) {
             // Only the converted bytes are wanted: no session is restored here.
             if (!local.recover_history) return refuse<Derived>("history_recovery_unavailable");
@@ -178,13 +185,16 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
             return Result::success(std::move(out));
         }
         if (local.restore_session) {
+            std::optional<core::gc_load::Scope> session_scope(std::in_place, "restore.derive.restore_session");
             auto prepared = local.restore_session(*out.plan, roster.difficulty, checkpoint_bytes);
+            session_scope.reset();
             if (!prepared) return Result::failure(prepared.error());
             out.session = std::move(prepared.value().session);
             out.runtime_services = std::move(prepared.value().runtime_services);
             out.load_notes = std::move(prepared.value().load_notes);
         } else return refuse<Derived>("fresh_restore_services_unavailable");
         if (!out.session) return refuse<Derived>("restore_owner_unavailable");
+        const core::gc_load::Scope hash_scope("restore.derive.state_hash");
         hex = out.session->state_sha256();
     } else if (local.prepare_session) {
         std::optional<core::gc_load::Scope> prepare_scope(std::in_place, "mp.derive_local.prepare_session");
@@ -414,6 +424,32 @@ core::Result<void> admit_mp_extra_seats(GameSession& session, const std::span<co
         if (auto admitted = session.admit_human_seats(players); !admitted) return admitted;
     if (!std::all_of(extras.begin(), extras.end(), has)) return refuse<void>("extra_seat_mismatch");
     return core::Result<void>::success();
+}
+
+core::Result<MpAgreement> plan_mp_restore_identity(const MpLocalContent& local, const gc::MpRoster& roster,
+    const MpSessionTerms& terms, std::span<const std::uint8_t> bytes, const checkpoint::GameResumeMetadata& metadata,
+    const std::atomic<bool>* cancel) {
+    using Result = core::Result<MpAgreement>;
+    const auto stopped = [cancel] { return cancel && cancel->load(std::memory_order_acquire); };
+    if (auto valid = gc::validate_mp_roster(roster); !valid) return Result::failure(valid.error());
+    if (stopped()) return refuse<MpAgreement>("restore_cancelled");
+    const Digest tick_zero = metadata.state_digest;
+    auto derived = derive_local(local, roster, terms, bytes, nullptr, &tick_zero);
+    if (!derived && !terms.rules_flavour) {
+        // The same other-flavour retry as restore_mp_agreement.
+        const auto* entry = local.data ? local.data->campaign(roster.campaign) : nullptr;
+        if (entry && entry->is_multiplayer.value_or(false)) {
+            auto alternate = terms;
+            alternate.rules_flavour = CampaignRulesFlavour::single_player;
+            derived = derive_local(local, roster, alternate, bytes, nullptr, &tick_zero);
+        }
+    }
+    if (stopped()) return refuse<MpAgreement>("restore_cancelled");
+    if (!derived) return Result::failure(derived.error());
+    auto claims = roster; claims.tick_zero = derived.value().tick_zero;
+    auto agreement = agreement_from_derived(local, claims, std::move(derived).value());
+    agreement.resume = metadata;
+    return Result::success(std::move(agreement));
 }
 
 core::Result<MpAgreement> restore_mp_agreement(const MpLocalContent& local, const gc::MpRoster& roster,

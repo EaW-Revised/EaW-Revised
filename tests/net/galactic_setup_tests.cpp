@@ -1501,6 +1501,120 @@ void checkpoint_transfer_long_restore() {
     expect(send.view().agreed && receive.view().restored, "the host agrees once the slow restore finished");
 }
 
+// #8912: the 10 minute whole-transfer budget bounds the wire, not the restore. A guest whose restore takes longer (a 86 MB Remake save on
+// a slow PC with four players) is not refused; the restore is bounded by the link and one absolute cap, and the cap still ends a stuck one.
+void checkpoint_transfer_restore_beyond_wire_budget() {
+    const auto fixture = pacing_fixture();
+    const auto& file = fixture.file;
+    const auto sync_restore = [&](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    constexpr std::uint64_t second = 1000;
+    for (const std::uint64_t restore_seconds : {std::uint64_t{700}, std::uint64_t{4000}}) {
+        eawr::testing::FakeNetwork network(2);
+        eawr::testing::FakeTransport host(network, 0), guest(network, 1);
+        net::GalacticCheckpointTransfer send, receive;
+        require(send.select(host, fixture.manifest, file, sync_restore, 0));
+        std::uint64_t done_round = 0, last_chunk_round = 0;
+        const auto worker = [&](const net::SaveManifest&, std::shared_ptr<const Bytes>) {
+            return eawr::core::Result<bool>::success(done_round != 0);
+        };
+        for (std::uint64_t round = 1; round < 5000 && !send.view().agreed && !send.view().refusal && !receive.view().refusal; ++round) {
+            network.round = round;
+            const auto now = round * second;
+            // The cap case ends in the host's refusal, which pump returns as an error: observe it through view().refusal.
+            const auto pumped = send.pump(host, now);
+            if (restore_seconds < 3600) require(pumped);
+            else if (!pumped) break;
+            while (auto frame = guest.poll()) {
+                require(receive.receive_async(guest, *frame, worker, now));
+                if (receive.view().received == receive.view().total && !last_chunk_round) last_chunk_round = round;
+            }
+            if (last_chunk_round && round >= last_chunk_round + restore_seconds) done_round = round;
+            // The guest's own cap fires first (it counts from its last chunk): its refusal is an error here too.
+            const auto guest_pumped = receive.pump(guest, now);
+            if (restore_seconds < 3600) require(guest_pumped);
+            else if (!guest_pumped) break;
+            while (auto frame = host.poll()) require(send.receive(host, *frame, sync_restore, now));
+        }
+        expect(last_chunk_round != 0, "the guest received the whole file");
+        if (restore_seconds < 3600) {
+            expect(!send.view().refusal && !receive.view().refusal, "a restore past the 10 minute wire budget is not refused");
+            expect(send.view().agreed && receive.view().restored, "the host agrees once the long restore finished");
+        } else {
+            const auto reason = send.view().refusal ? send.view().refusal->message : receive.view().refusal ? receive.view().refusal->message : std::string{};
+            expect(reason.find("restore_deadline") != std::string::npos, "a restore past the absolute cap is refused by the cap, not by another rule");
+        }
+    }
+}
+
+// #8912: the host sends the save at once and restores it itself while the guest restores; the room is agreed only when both are done.
+// A restore longer than the old 600 s whole-transfer budget is not refused while the guest keeps reporting its step, and a guest that
+// stops reporting is refused after the silence limit.
+void checkpoint_transfer_simultaneous_restore() {
+    const auto fixture = pacing_fixture();
+    const auto& file = fixture.file;
+    const auto sync_restore = [&](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    constexpr std::uint64_t second = 1000;
+    // Mode 0: both report; 1: the guest stops reporting; 2: the host's link closes while the guest restores.
+    for (const unsigned mode : {0U, 1U, 2U}) {
+        const bool guest_goes_silent = mode == 1, host_dies = mode == 2;
+        eawr::testing::FakeNetwork network(2);
+        eawr::testing::FakeTransport host(network, 0), guest(network, 1);
+        net::GalacticCheckpointTransfer send, receive;
+        std::uint32_t step = 0;
+        receive.set_restore_progress([&] { return std::pair<std::uint32_t, std::uint32_t>{step, 5}; });
+        require(send.select(host, fixture.manifest, file, {}, 0, true));
+        expect(!send.view().restored && !send.view().agreed, "a host that still restores is not yet restored");
+        std::uint64_t last_chunk_round = 0, guest_done_round = 0;
+        constexpr std::uint64_t guest_restore_seconds = 700, host_restore_seconds = 800;
+        bool host_reported = false, saw_step = false;
+        const auto worker = [&](const net::SaveManifest&, std::shared_ptr<const Bytes>) {
+            return eawr::core::Result<bool>::success(guest_done_round != 0);
+        };
+        for (std::uint64_t round = 1; round < 1200 && !send.view().agreed && !send.view().refusal && !receive.view().refusal; ++round) {
+            network.round = round;
+            const auto now = round * second;
+            // A refusal is returned as an error by pump: the silent-guest case ends in one, read it from view().refusal.
+            const auto host_pumped = send.pump(host, now);
+            if (mode == 0) require(host_pumped);
+            else if (!host_pumped) break;
+            if (!host_reported && last_chunk_round && round >= last_chunk_round + host_restore_seconds) {
+                send.host_restored(now); host_reported = true;
+            }
+            while (auto frame = guest.poll()) {
+                require(receive.receive_async(guest, *frame, worker, now));
+                if (receive.view().received == receive.view().total && !last_chunk_round) last_chunk_round = round;
+            }
+            if (last_chunk_round) step = static_cast<std::uint32_t>(std::min<std::uint64_t>(5, (round - last_chunk_round) / 150));
+            if (last_chunk_round && round >= last_chunk_round + guest_restore_seconds) guest_done_round = round;
+            const bool silent = guest_goes_silent && last_chunk_round && round >= last_chunk_round + 100;
+            if (host_dies && last_chunk_round && round == last_chunk_round + 100) network.open[0] = false;
+            if (!silent) {
+                const auto guest_pumped = receive.pump(guest, now);
+                if (host_dies && !guest_pumped) break;
+                if (!host_dies) require(guest_pumped);
+            }
+            while (auto frame = host.poll()) require(send.receive(host, *frame, sync_restore, now));
+            if (!send.view().restoring.empty()) saw_step = true;
+            if (!host_reported) expect(!send.view().agreed, "the room is not agreed while the host still restores");
+        }
+        expect(last_chunk_round != 0, "the guest received the whole file while the host was restoring");
+        if (host_dies) {
+            expect(receive.view().refusal && receive.view().refusal->message.find("host_disconnected") != std::string::npos
+                    && receive.view().refusal->message.find("restore_deadline") == std::string::npos,
+                "a guest that restores while the host's link closes is refused at once, not at the cap");
+            continue;
+        }
+        if (guest_goes_silent) {
+            expect(send.view().refusal && send.view().refusal->message.find("restore_heartbeat_lost") != std::string::npos,
+                "a restoring guest that stops reporting is refused after the silence limit");
+            continue;
+        }
+        expect(saw_step, "the host sees the guest's restore step");
+        expect(!send.view().refusal && !receive.view().refusal, "a restore past the old 600 s budget is not refused while it reports");
+        expect(send.view().agreed && send.view().restored && receive.view().restored, "agreed once the host and the guest have restored");
+    }
+}
+
 // #6178 follow-up: the transfer reports every stage to its trace, so a stalled room shows where it stopped.
 void checkpoint_transfer_trace() {
     auto cohort = peers_of(2);
@@ -1796,7 +1910,7 @@ int main(int argc, char** argv) {
             checkpoint_worker_received_restart(false); checkpoint_worker_received_restart(true);
             checkpoint_worker_stress(); return 0;
         }
-        checkpoint_transfer_contracts(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); recovery_transfer_contracts();
+        checkpoint_transfer_contracts(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
         skirmish_layout_pinned(); payload_codec(); local_load_notes(); roster_refusals(); offer_refusals();
         agreement_rules_flavour(); agreement_two_peers(); agreement_eight_seats(); data_driven_factions();
         content_refusals(); incompatible_content(); seed_refusal(); forged_host_digest(); forged_controller_claim(); difficulty_is_agreed_and_a_mismatch_is_refused(); readiness();

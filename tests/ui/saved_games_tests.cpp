@@ -534,6 +534,16 @@ void checkpoint_worker_keeps_frames_responsive() {
     expect(prompt && response.get(), "checkpoint work permits frames and cancellation while restore is blocked");
 }
 
+// #8911: a refused saved computer-player state reads as one plain sentence in the lobby panel; any other refusal keeps its text.
+void checkpoint_panel_text_is_plain_for_the_computer_player_state() {
+    eawr::core::Diagnostic stock; stock.code = "EAWR-GCAI-RUNTIME-0001"; stock.message = "galactic AI stock provider absent: actual typed actor";
+    eawr::core::Diagnostic chain; chain.message = "native restore failed: x (the rollback then failed too: y)";
+    eawr::core::Diagnostic other; other.code = "EAWR-NET-1609"; other.message = "the saved game needs another mod";
+    const auto plain = eawr::viewer::checkpoint_panel_text(stock);
+    expect(plain == eawr::viewer::checkpoint_panel_text(chain) && plain.find("computer-player") != std::string::npos
+        && plain.find("provider") == std::string::npos && plain.find("rollback") == std::string::npos, "the AI restore refusals read as one plain sentence");
+    expect(eawr::viewer::checkpoint_panel_text(other) == other.message, "any other refusal keeps its own message");
+}
 // #5512: the saved-game listing reads and checks every save on a worker. The lobby abandons it after a bounded time and
 // dropping the future must neither wait for the worker nor stop the worker from finishing on its own copy.
 void checkpoint_listing_is_bounded_and_abandonable() {
@@ -655,6 +665,10 @@ void checkpoint_restore_orchestration() {
         expect(eawr::viewer::checkpoint_restoring_text(seconds(125)) == "Restoring saved game... please wait (2:05)", "elapsed minutes and padded seconds");
         expect(eawr::viewer::checkpoint_restoring_text(seconds(90), true).find("waiting for the other players") != std::string::npos,
             "the host's wait for the guests says so");
+        expect(eawr::viewer::checkpoint_restoring_text(seconds(42), false, 2, 4) == "Restoring: step 2 of 4 (0:42)", "#8912: the line says which step the restore is at");
+        expect(eawr::viewer::checkpoint_restoring_text(seconds(42), false, 0, 4) == "Restoring: step 1 of 4 (0:42)", "a restore that has not reported yet is at step 1");
+        expect(eawr::viewer::checkpoint_restoring_text(seconds(90), true, 3, 4).find("step 3 of 4") != std::string::npos, "the wait for the guests says their step");
+        expect(eawr::viewer::checkpoint_restoring_text(seconds(5 * 60 + 3), false, 3, 4).find("step 3 of 4") != std::string::npos, "the slow line keeps the step");
         const auto slow = eawr::viewer::checkpoint_restoring_text(seconds(5 * 60 + 3));
         expect(slow.find("Still waiting") != std::string::npos && slow.find("5:03") != std::string::npos
             && slow.find("Refused") == std::string::npos && slow.find("timed out") == std::string::npos, "past the slow mark the line is still not a refusal");
@@ -1160,6 +1174,7 @@ int main() {
     checkpoint_worker_keeps_frames_responsive();
     checkpoint_restore_orchestration();
     checkpoint_listing_is_bounded_and_abandonable();
+    checkpoint_panel_text_is_plain_for_the_computer_player_state();
     load_list_layer_is_above_the_lobby();
     checkpoint_apply_uses_background_restore();
     saved_mod_details();

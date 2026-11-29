@@ -4,6 +4,7 @@
 #include "coop_campaign_tab.hpp"
 #include "saved_games.hpp"
 #include "viewer_mounted_mods.hpp"
+#include "eawr/core/gc_load_trace.hpp"
 #include "eawr/net/lan_directory.hpp"
 
 namespace eawr::presentation::godot_backend {
@@ -173,10 +174,13 @@ void EawrLanLobby::process_checkpoint_read() {
                 auto result = prepared ? impl.galactic_backend->commit_checkpoint(std::move(prepared).value(), *snapshot)
                                        : core::Result<void>::failure(prepared.error());
                 impl.checkpoint_applied = static_cast<bool>(result);
-                impl.checkpoint_problem = result ? std::string{} : result.error().message;
+                if (!result) impl.galactic_backend->abandon_early_offer();   // #8912: the guests were already restoring from the early offer
+                impl.checkpoint_problem = result ? std::string{} : viewer::checkpoint_panel_text(result.error());
                 lobby_line(std::string("saved game restore finished after ") + seconds_text(std::chrono::steady_clock::now() - impl.checkpoint_prepare.started())
                     + (result ? ": selected, the transfer to the other players starts" : ": refused (" + result.error().message + ")"));
                 impl.checkpoint_wait_started = std::chrono::steady_clock::now();   // the guests' restores are waited for from here
+                if (const auto phases = core::gc_load::trace.finish(core::build_identity()))
+                    UtilityFunctions::print(String::utf8(phases->data(), static_cast<std::int64_t>(phases->size())));
                 // The refusal shows in the panel; the log gets it too, in full (the panel row is cut at the screen edge).
                 if (!result) {
                     const auto line = std::string("EAWR checkpoint refused: ") + (was_prepared ? "commit: " : "restore: ")
@@ -186,6 +190,7 @@ void EawrLanLobby::process_checkpoint_read() {
             }
             impl.rows_signature.clear(); impl.checkpoint_signature.clear();
         } else if (polled.state == State::room_changed) {
+            impl.galactic_backend->abandon_early_offer();
             // #7878: only a real change (players, seats, settings) gets here. Say what it was; re-apply by itself while the
             // assignment can still be fitted to the room, and stop after a few rounds so a room that keeps changing is not
             // restored forever.
@@ -208,6 +213,7 @@ void EawrLanLobby::process_checkpoint_read() {
             }
             impl.checkpoint_signature.clear();
         } else if (polled.state == State::failed) {
+            impl.galactic_backend->abandon_early_offer();
             impl.checkpoint_problem = "The saved game could not be restored.";
             lobby_line("saved game restore failed");
             impl.checkpoint_signature.clear();
@@ -548,11 +554,14 @@ void EawrLanLobby::apply_checkpoint_selection() {
     // The restore line itself (with the elapsed time) comes from the running job; nothing refuses a restore that is still running.
     const auto request = ++impl.checkpoint_request;
     lobby_line("saved seats accepted (" + std::to_string(active_mapped) + " saved humans, " + std::to_string(joined.size()) + " joining); the saved game is being restored");
+    core::gc_load::trace.begin("mp_restore_host", true); // #8912: finished with the 'restore finished' line below
     (void)impl.checkpoint_prepare.submit(request, configured->snapshot, std::chrono::steady_clock::now(),
         [backend = impl.galactic_backend, snapshot = configured->snapshot,
         roster, bindings = impl.checkpoint_bindings, bytes = impl.checkpoint_bytes,
         epoch = impl.galactic_backend->selection_epoch() + 1](const std::atomic<bool>& cancel) mutable {
-        return backend->prepare_checkpoint(snapshot, std::move(roster), std::move(bindings), std::move(bytes), epoch, &cancel);
+        // #8912: the offer goes out as soon as the saved game's identity is known, so the other players restore while this host does.
+        return backend->prepare_checkpoint(snapshot, std::move(roster), std::move(bindings), std::move(bytes), epoch, &cancel,
+            [backend](GalacticLobbyBackend::EarlyOffer offer) { backend->stage_early_offer(std::move(offer)); });
     }, &GalacticLobbyBackend::same_checkpoint_room);
     impl.rows_signature.clear(); impl.checkpoint_signature.clear();
 }
@@ -669,19 +678,23 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     std::string status = impl.host ? impl.checkpoint_status : std::string{};
     std::chrono::steady_clock::duration restoring{};
     bool restoring_now = false;
+    const auto own_step = impl.galactic_backend->restore_step();
     if (impl.host && impl.checkpoint_prepare.active()) {
         restoring = now - impl.checkpoint_prepare.started(); restoring_now = true;
-        status = viewer::checkpoint_restoring_text(restoring);
+        status = viewer::checkpoint_restoring_text(restoring, false, own_step.first, own_step.second);
     } else if (impl.host && impl.checkpoint_prepare.finishing()) {
         // The cancelled worker is still ending: no new restore starts beside it (#7858).
         status = viewer::checkpoint_finishing_text();
     } else if (impl.host && checkpoint && impl.checkpoint_applied && !transfer.agreed && !transfer.refusal) {
         restoring = now - impl.checkpoint_wait_started; restoring_now = true;
-        status = viewer::checkpoint_restoring_text(restoring, true);
+        // The slowest guest's step (the host's own restore is over here).
+        std::uint32_t slowest = own_step.second, steps = 0;
+        for (const auto& row : transfer.restoring) { steps = row.steps; slowest = std::min(slowest, row.step); }
+        status = viewer::checkpoint_restoring_text(restoring, true, steps ? slowest : 0, steps);
     } else if (!impl.host && !transfer.restored && !transfer.refusal) {
         if (const auto elapsed = impl.galactic_backend->restore_elapsed()) {
             restoring = *elapsed; restoring_now = true;
-            status = viewer::checkpoint_restoring_text(restoring);
+            status = viewer::checkpoint_restoring_text(restoring, false, own_step.first, own_step.second);
         } else if (impl.galactic_backend->restore_finishing()) {
             status = viewer::checkpoint_finishing_text();
         }
