@@ -1,0 +1,36 @@
+# Debug console: battle commands (phase 1)
+
+The commands of a skirmish battle and of a battle inside a campaign. Each one that changes the battle is a tactical debug
+command (replay opcode 55, [replay format](replay-format.md)): the console resolves names on this machine, then queues a
+typed command through the battle's normal command path. A battle accepts it only when its agreed setup permits debug
+commands (replay header tag 21); a single-player skirmish permits them from the start, and using one marks the battle
+(Load list marker, `CHEATS` label, results screen line). Code: `src/presentation/console/battle.cpp`; verbs 100 to 103 in
+`docs/registries/console-verbs.json`.
+
+| Command | Aliases | Arguments | Effect |
+|---|---|---|---|
+| `money` | `cash` | `<amount> [faction=me]` | Adds credits to a faction's ledger. The amount is a whole number above zero (a credit grant has no negative form). |
+| `spawn` | `su` | `<type> [count=1] [faction=me] [x y / cursor / camera]` | Creates units at a point, the cursor by default. At most 50 per command; the objects stand in a centred grid, 250 world units apart. Space battles only. Only types the factory can create are offered. |
+| `kill` | `destroy` | `[sel / id=sel] [-silent]` | Destroys the selected or named unit: damage far beyond any hull, so it dies as in combat. `-silent` removes it with no death. |
+| `reveal` | `fow` | `[faction=me]` | Reveals the whole map to a faction for the rest of the battle. Land battles take it too. |
+| `speed` | `sp` | `<factor>` | Sets the battle speed: 0.33, 0.67, 1, 1.5, 2 or 4 times. Presentation only; nothing is queued. |
+
+Names come from the loaded content: factions as `me`, `p<N>` or the faction's own name; types by their name; units by the
+numeric id of a unit the local player can see (`sel` is the current selection). `spawn` and `kill` accept a unit the
+selection holds only while it is visible.
+
+A command that cannot run says why with the console's error keys; a creation the factory cannot make (a type that is not
+spawnable, a faction with no ledger) is rejected in the battle log and never ends the battle.
+
+## In the game (viewer attachment)
+
+A skirmish battle, space or land, lends the console its facts while it takes orders (not while loading, on the results
+screen, in a replay or a watched battle): the local player, the players, the types the factory can create, the units the
+local player sees, the selection, the cursor and the centre of the view. The permission is the agreed setup's debug flag
+only: a single-player skirmish sets it; a multiplayer battle has it only when the host allowed cheats, and only then does
+the console open there. Each command goes onto the local player's order queue, the path every order takes, so the replay
+and the other players see it like any order; `speed` changes the local pace (in multiplayer it is the shared speed
+request, without the 4x step). After each command the console says what it sent (`Sent to the battle: money 5000 Rebel`).
+In the game `money` credits only the local player's own faction: another faction's command key belongs to its own
+controller. Code: `apps/viewer/src/viewer_host_console.hpp`, `BattleConsole` in `src/presentation/console/battle.cpp`.
+A battle inside a campaign is not attached yet: its console says cheats are not permitted.

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -370,6 +372,98 @@ void seeded_cascades() {
         }
     }
 }
+// #8807: the host drops, then more seats fall away (owner log godot-mp-0042: the host, then peers 4, 2, 3 and 5 within two minutes).
+// Six seats, each running its own MeshIncident. Every seat that is cut off from all the others is a seat that can never decide
+// anything, so it must end (EAWR-NET-1780 or the removal code) in bounded time; every seat that keeps a majority must agree one
+// survivor set and carry on. `cut_off` is a seat losing all its pairs for good.
+net::MeshSeats last_survivors(const Cascade& rig, net::PeerIndex seat) {
+    for (auto result = rig.results[seat].rbegin(); result != rig.results[seat].rend(); ++result)
+        if (result->kind == Kind::departure) return result->survivors;
+    return 0;
+}
+void cut_off(Cascade& rig, net::PeerIndex seat, std::uint64_t after = 100) {
+    for (net::PeerIndex other = 0; other < rig.count; ++other)
+        if (other != seat) rig.schedule(rig.now + after, Event::Do::cut, seat, other);
+}
+net::MeshSeats seats_of(std::initializer_list<net::PeerIndex> list) {
+    net::MeshSeats seats{};
+    for (const auto seat : list) seats |= net::mesh_seat(seat);
+    return seats;
+}
+
+// One seat at a time, each loss settled before the next: the smaller mesh is agreed each time, down to two seats.
+void host_drop_then_peers_one_by_one() {
+    Cascade rig(6);
+    rig.run(1'000);
+    cut_off(rig, 0);
+    rig.run(150'000);
+    expect(rig.stopped[0], "the host that lost every pair ends");
+    for (net::PeerIndex seat = 1; seat < 6; ++seat)
+        expect(last_survivors(rig, seat) == seats_of({1, 2, 3, 4, 5}), "seat " + std::to_string(seat) + " agreed the mesh without the host");
+    const std::array<std::pair<net::PeerIndex, net::MeshSeats>, 3> steps{{
+        {4, seats_of({1, 2, 3, 5})}, {2, seats_of({1, 3, 5})}, {3, seats_of({1, 5})}}};
+    for (const auto& [lost, expected] : steps) {
+        cut_off(rig, lost);
+        rig.run(150'000);
+        expect(rig.stopped[lost], "seat " + std::to_string(lost) + ", cut off from everyone, ends");
+        for (const net::PeerIndex seat : {1U, 5U}) {
+            expect(!rig.stopped[seat] && !rig.incidents[seat]->running(), "seat " + std::to_string(seat) + " keeps playing and is out of the incident");
+            expect(last_survivors(rig, seat) == expected, "seat " + std::to_string(seat) + " agreed the smaller mesh after losing seat " + std::to_string(lost));
+        }
+    }
+    expect_agreement(rig, "host drop, then one by one");
+    for (const auto& error : rig.errors) expect(error.empty(), "no protocol error: " + error);
+    std::cout << "host drop then one by one: survivors 1 and 5, leavers=" << rig.leavers() << '\n';
+}
+
+// Half the mesh falls away at once: seats 2 and 3 of {1, 2, 3, 5}. Seats 1 and 5 are connected to each other, but exactly half
+// of the active set is not a majority (two disjoint halves could each say it), so all four end. They end in bounded time with
+// a named code, and nobody carries on alone on the wrong side.
+void half_the_mesh_falls_away() {
+    Cascade rig(6);
+    rig.run(1'000);
+    cut_off(rig, 0);
+    rig.run(150'000);
+    cut_off(rig, 4);
+    rig.run(150'000);
+    for (net::PeerIndex seat = 1; seat < 6; ++seat) {
+        if (seat == 4) continue;
+        expect(last_survivors(rig, seat) == seats_of({1, 2, 3, 5}), "seat " + std::to_string(seat) + " agreed the mesh without seats 0 and 4");
+    }
+    const auto lost_at = rig.now;
+    cut_off(rig, 2);
+    cut_off(rig, 3);
+    rig.run(400'000);
+    for (const net::PeerIndex seat : {1U, 2U, 3U, 5U}) {
+        expect(rig.stopped[seat], "seat " + std::to_string(seat) + " ends: no half of the mesh decides alone");
+        expect(rig.left_at[seat] - lost_at <= 300'000, "seat " + std::to_string(seat) + " ends within five minutes of the loss: "
+            + std::to_string((rig.left_at[seat] - lost_at) / 1000) + " s");
+        std::cout << "half the mesh falls away: seat " << seat << " ended " << (rig.left_at[seat] - lost_at) / 1000.0 << " s after the loss\n";
+    }
+    expect(rig.leavers("EAWR-NET-1780") >= 2, "the seats with no majority leave with the no-majority code");
+    for (const auto& error : rig.errors) expect(error.empty(), "no protocol error: " + error);
+}
+
+// The shape of the owner's log, seen from the one seat that stays: the host, then peer 4, then peers 2 and 3 about 13 s later,
+// then peer 5 a minute and a half after that. The lone seat can never get a majority; it must end, in bounded time, with the
+// no-majority code (which is where the game ends the match and offers the local save of the last agreed tick).
+void lone_survivor_of_a_cascade_ends_in_bounded_time() {
+    Cascade rig(6);
+    rig.run(1'000);
+    const auto start = rig.now;
+    cut_off(rig, 0);
+    cut_off(rig, 4, 1'000);
+    cut_off(rig, 2, 13'000);
+    cut_off(rig, 3, 13'000);
+    cut_off(rig, 5, 90'000);
+    rig.run(600'000);
+    expect(rig.stopped[1], "the seat left alone ends");
+    expect(rig.left_at[1] - start <= 400'000, "the seat left alone ends within the bound: " + std::to_string((rig.left_at[1] - start) / 1000) + " s");
+    std::cout << "lone survivor of a cascade ended " << (rig.left_at[1] - start) / 1000.0 << " s after the host's loss, code="
+        << [&] { for (const auto& result : rig.results[1]) if (result.kind == Kind::leave) return result.code; return std::string("none"); }() << '\n';
+    for (net::PeerIndex seat = 0; seat < 6; ++seat) expect(rig.stopped[seat], "seat " + std::to_string(seat) + " ends: nobody keeps a majority");
+    for (const auto& error : rig.errors) expect(error.empty(), "no protocol error: " + error);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -414,6 +508,9 @@ int main(int argc, char** argv) {
     churn_overruns_the_first_window();
     dead_pair_amid_churn();
     healed_stretch_resets_repair_grace();
+    host_drop_then_peers_one_by_one();
+    half_the_mesh_falls_away();
+    lone_survivor_of_a_cascade_ends_in_bounded_time();
     seeded_cascades();
     if (failures != 0) return 1;
     std::cout << "mesh cascade contracts passed" << std::endl;

@@ -271,8 +271,60 @@ void test_group_move() {
             && split.value()[3].lane->ahead == Fixed{} && split.value()[3].lane->aside == Fixed{},
         "FO-07: a squadron far from the others flies alone to the point");
 
+    // WMV-48: vary only the container's minimum. Merge refusal and row correction
+    // must react while every child's own flight profile remains identical.
+    std::vector<math::Vec3> zero_positions;
+    for (const auto minimum : {0, 4, 6}) {
+        Session fixture;
+        fixture.setup.seed = seed;
+        fixture.setup.players = players();
+        fixture.motion = motion();
+        fixture.motion.squadrons.squadrons.front().formation_min_speed = units(minimum);
+        fixture.durability = durability(1000000);
+        for (std::int64_t index = 0; index < 4; ++index) {
+            const auto id = static_cast<EntityId>(10 + 10 * index);
+            const auto y = -150 + 100 * index;
+            fixture.setup.units.push_back(unit(id, trio_type, empire, at(-600, y)));
+            fixture.setup.units.push_back(unit(id + 1, craft_type, empire, at(-600, y)));
+            fixture.setup.units.push_back(unit(id + 2, craft_type, empire, at(-620, y + 20)));
+            fixture.setup.units.push_back(unit(id + 3, craft_type, empire, at(-620, y - 20)));
+            fixture.setup.squadrons.push_back({id, {id + 1, id + 2, id + 3}});
+        }
+        fixture.orders = {{empire, 10, tactical::MovePayload{at(600, 0)}, {20, 30, 40}}};
+        std::set<EntityId> formations;
+        std::vector<math::Vec3> positions;
+        const auto hashes = run(fixture, 1, 30, [&](const auto& session, const auto& tick) {
+            if (tick.completed_tick == 2) {
+                for (const auto id : {10U, 20U, 30U, 40U}) {
+                    const auto state = session.squadron_state(id);
+                    expect(state && state->lane, "WMV-48: each moving team has a lane");
+                    if (state && state->lane) formations.insert(state->lane->formation);
+                }
+            }
+            if (tick.completed_tick == 30) {
+                for (const auto id : {11U, 21U, 31U, 41U}) {
+                    if (const auto position = position_of(*tick.snapshot, id)) positions.push_back(*position);
+                }
+            }
+        });
+        expect(formations.size() == (minimum == 6 ? 4U : 1U),
+            "WMV-48: merge speed compatibility uses the container minimum");
+        expect(positions.size() == 4, "WMV-48: the minimum-speed case retains every leader");
+        if (minimum == 0) zero_positions = positions;
+        if (minimum == 4) expect(positions != zero_positions,
+            "WMV-48: compatible teams change row correction when only container minimum changes");
+        expect_workers(fixture, 30, hashes, "WMV-48 container minimum " + std::to_string(minimum));
+    }
+
     {
         tactical::SquadronProfile parent;
+        expect(tactical::formation_member_minimum(nullptr, units(2)) == units(2),
+            "FO-11: a missing team profile falls back to the leader craft minimum");
+        expect(tactical::formation_member_minimum(&parent, units(2)) == Fixed{},
+            "WMV-48: a present team profile retains its zero minimum");
+        parent.formation_min_speed = units(4);
+        expect(tactical::formation_member_minimum(&parent, units(2)) == units(4),
+            "WMV-48: a present team profile overrides the craft minimum");
         parent.formation_type_max_speed = units(8);
         parent.formation_deceleration = units(2);
         const auto roster = tactical::formation_member_deceleration(parent, units(4), units(1));

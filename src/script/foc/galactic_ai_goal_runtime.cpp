@@ -49,6 +49,9 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
     native_records_changed(id, {1});
     mark_native_state_changed();
     using Answer = std::optional<GalacticGoalIdentity>;
+    // #8542: the parts of one allocation, one scope at a time (each emplace ends the previous part). Diagnostics only.
+    std::optional<gc_profile::Scope> part;
+    part.emplace(gc_profile::Phase::goal_alloc_validate);
     auto* player = player_ai(id);
     if (!initialized_ || !player || !player->galactic || function_index >= player->functions.size()
         || !host_->ai_world || host_->ai_world->goal_mode() != "GALACTIC") return refuse<Answer>("goal allocation requires an initialized galactic function");
@@ -58,15 +61,18 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
     if ((global && target_id != 0) || (!global && (!selected
         || std::find(player->targets.begin(), player->targets.end(), target_id) == player->targets.end()
         || !applies(*player, *function.goal, selected)))) return refuse<Answer>("goal allocation target does not match its authored application");
+    part.emplace(gc_profile::Phase::goal_alloc_counts);
     galactic_goals::ProposalCounts counts;
     counts.blockers = player->proposal_blocks;
     for (const auto& [name, count] : player->proposal_counts) counts.ordinary[name] = count;
     for (const auto& [name, count] : player->exclusion_counts) counts.exclusions[name] = count;
     if (!galactic_goals::proposable(counts, function.goal_name)) { player->count_refusal(GalacticRefusal::blocked, function_index); return core::Result<Answer>::success({}); }
+    part.emplace(gc_profile::Phase::goal_alloc_like);
     Goal goal; goal.function = function_index; goal.target = target_id;
     // GS-04 / WGA-18: only an ACTIVE alike goal culls; the original's cull does not consult the proposed set.
     for (const auto& retained : player->active)
         if (!retained.finished && like(*player, retained, goal)) return core::Result<Answer>::success({});
+    part.emplace(gc_profile::Phase::goal_alloc_equation);
     const auto value = run_equation(*function.equation, context_of(*player, selected));
     if (!value) { player->count_refusal(GalacticRefusal::unavailable, function_index); return core::Result<Answer>::success({}); } // unqualified perception remains unavailable
     const auto key = std::pair{function.goal_name, target_id};
@@ -75,6 +81,7 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
         + to_single(function.goal->per_failure_desire_adjust * real(recent_failures(outcomes == player->goal_outcomes.end() ? nullptr : &outcomes->second)))
         + to_single(function.goal->per_activation_failure_desire_adjust * real(recent_failures(activations == player->activations.end() ? nullptr : &activations->second))));
     if (!(Real{} < goal.desire)) { player->count_refusal(GalacticRefusal::desire, function_index); return core::Result<Answer>::success({}); }
+    part.emplace(gc_profile::Phase::goal_alloc_plans);
     std::vector<std::pair<std::size_t, Real>> candidates;
     Real total{};
     for (std::size_t index = 0; index < plans_.size(); ++index) {
@@ -89,6 +96,7 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
         candidates.emplace_back(index, weight); total = to_single(total + weight);
     }
     if (candidates.empty()) { player->count_refusal(GalacticRefusal::no_plan, function_index); return core::Result<Answer>::success({}); }
+    part.emplace(gc_profile::Phase::goal_alloc_commit);
     // Both potential and running plan IDs share this player's allocator, preventing a
     // reservation from resolving to a different goal after plan attachment. The draw comes from
     // the player's own stream (S9-early).

@@ -28,6 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -96,6 +97,30 @@ Session persistence_session(auth::SessionConfig config) {
                })
                .has_value(),
            "register Test_Self");
+    return session;
+}
+
+// `variant` (#8946): 0 the usual binding list; 1 an extra binding registered before Test_Self (its number moves); 2 an extra one after.
+Session persistence_session_with(int variant) {
+    Session session = make_session(
+        {{"Persist.lua", persist_main}, {"Library/Kit.lua", persist_kit}, {"Exit.lua", persist_exit}}, persistence_config());
+    const auto extra = [&] {
+        expect(session.scheduler
+                   ->register_binding("Test_Extra", [](auth::BindingContext&, const auth::ValueList&) {
+                       return eawr::core::Result<auth::ValueList>::success({});
+                   })
+                   .has_value(),
+               "register Test_Extra");
+    };
+    if (variant == 1) extra();
+    expect(session.scheduler
+               ->register_binding("Test_Self", [](auth::BindingContext& context, const auth::ValueList&) {
+                   return eawr::core::Result<auth::ValueList>::success(
+                       {auth::Value::number(integer(static_cast<std::int64_t>(context.instance())))});
+               })
+               .has_value(),
+           "register Test_Self");
+    if (variant == 2) extra();
     return session;
 }
 
@@ -680,6 +705,77 @@ void expect_rejected(Session& session, const std::string& bytes, std::string_vie
     expect(state_hash(session) == before, label + ": scheduler unchanged");
 }
 
+// #8946: a save of another binding list loads by binding name when the host allows it.
+void run_binding_upgrade() {
+    const eawr::sim::InlineExecutor inline_executor;
+    const Run reference = reference_run(inline_executor);
+    constexpr int saved_tick = 8;
+    Session original;
+    const std::string bytes = save_at(saved_tick, inline_executor, &original);
+    const std::string original_hash = state_hash(original);
+    for (const int variant : {1, 2}) {
+        const std::string label = "variant " + std::to_string(variant) + ": ";
+        {
+            Session other = persistence_session_with(variant);
+            expect_rejected(other, bytes, "other bindings", label + "refused unless the host allows an upgrade");
+        }
+        Session upgraded = persistence_session_with(variant);
+        upgraded.scheduler->allow_binding_upgrade();
+        auto result = upgraded.scheduler->load(bytes);
+        expect(result.has_value(), label + "load: " + (result ? std::string() : result.error().message));
+        if (!result) continue;
+        const auto& upgrade = upgraded.scheduler->binding_upgrade();
+        expect(upgrade.has_value(), label + "the load records its upgrade");
+        if (!upgrade) continue;
+        expect(upgrade->saved_names.size() + 1 == upgrade->running_names.size() && upgrade->remap.size() == upgrade->saved_names.size()
+                   && upgrade->inverse.size() == upgrade->running_names.size(), label + "list sizes");
+        bool moved = false;
+        for (std::size_t index = 0; index < upgrade->remap.size(); ++index) {
+            expect(upgrade->running_names.at(upgrade->remap[index]) == upgrade->saved_names[index], label + "a binding keeps its name");
+            expect(upgrade->inverse.at(upgrade->remap[index]) == index, label + "the inverse maps back");
+            moved = moved || upgrade->remap[index] != index;
+        }
+        expect(moved == (variant == 1), label + "numbers move only when the new binding came first");
+        expect(std::count(upgrade->inverse.begin(), upgrade->inverse.end(), std::numeric_limits<std::uint32_t>::max()) == 1,
+               label + "exactly the new binding has no saved number");
+        // The restored state saved the way the older build saved it is the loaded save, byte for byte.
+        const auto older = upgraded.scheduler->save_before_binding_upgrade();
+        expect(older.has_value() && older.value() == bytes, label + "saved as the older build equals the loaded bytes");
+        // Its digest in that view is the original's; in the running view it is another one.
+        const std::string running_hash = state_hash(upgraded);
+        upgraded.scheduler->set_pre_upgrade_view(true);
+        expect(state_hash(upgraded) == original_hash, label + "pre-upgrade view digest equals the original's");
+        upgraded.scheduler->set_pre_upgrade_view(false);
+        expect(running_hash != original_hash && state_hash(upgraded) == running_hash, label + "running view digest differs and is stable");
+        // The same script output as the session that made the save.
+        Run continued;
+        continue_run(upgraded, inline_executor, saved_tick + 1, continued);
+        for (int tick = saved_tick + 1; tick <= total_ticks; ++tick)
+            expect(continued.ticks[static_cast<std::size_t>(tick - saved_tick - 1)] == reference.ticks[static_cast<std::size_t>(tick - 1)],
+                   label + "output of tick " + std::to_string(tick));
+        // A new save carries the running list, so it needs no upgrade to load here.
+        const auto resaved = upgraded.scheduler->save();
+        expect(resaved.has_value() && resaved.value() != bytes, label + "a new save holds the running list");
+        Session again = persistence_session_with(variant);
+        expect(resaved && again.scheduler->load(resaved.value()).has_value() && !again.scheduler->binding_upgrade(),
+               label + "and loads without an upgrade");
+    }
+    // A binding the save used and the session lacks is refused, even when upgrades are allowed; the scheduler stays as it was.
+    {
+        Session maker = persistence_session_with(2);
+        barrier_actions(maker, 0);
+        for (int tick = 1; tick <= saved_tick; ++tick) {
+            static_cast<void>(service_tick(maker, inline_executor));
+            barrier_actions(maker, tick);
+        }
+        const auto wider = maker.scheduler->save();
+        expect(wider.has_value(), "save with the extra binding");
+        Session narrower = persistence_session();
+        narrower.scheduler->allow_binding_upgrade();
+        if (wider) expect_rejected(narrower, wider.value(), "'Test_Extra' that this session does not have", "removed binding");
+    }
+}
+
 void run_rejects() {
     const eawr::sim::InlineExecutor inline_executor;
     const std::string bytes = save_at(8, inline_executor);
@@ -817,6 +913,8 @@ int main(int argc, char** argv) {
         run_corruption(seed, rounds);
     } else if (mode == "rejects") {
         run_rejects();
+    } else if (mode == "bindings") {
+        run_binding_upgrade();
     } else if (mode == "dump") {
         // The reference run's output, for reading the scenario.
         const eawr::sim::InlineExecutor inline_executor;
@@ -830,7 +928,7 @@ int main(int argc, char** argv) {
             std::ofstream(argv[3], std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         }
     } else {
-        std::cerr << "usage: lua_persistence_tests roundtrip | workers | corruption | rejects | dump\n";
+        std::cerr << "usage: lua_persistence_tests roundtrip | workers | corruption | rejects | bindings | dump\n";
         return 2;
     }
     if (failures != 0) {

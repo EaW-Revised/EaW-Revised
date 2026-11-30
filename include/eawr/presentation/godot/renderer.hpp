@@ -497,6 +497,21 @@ public:
         friend constexpr bool operator==(const WindState&, const WindState&) noexcept = default;
     };
     void set_wind(const WindState& wind);
+    // The scene's sky cube (#8643): renders the given instances (a land map's sky dome and sun) once from the origin into six
+    // 128-texel faces, and binds the result as eawr_sky_cube on every current and future material of a family that reads it
+    // (the reflective hulls). The six faces come from one frame (six small viewports and one forced draw), so call it at
+    // scene setup, not every frame. Results: captured (every given instance drew); not_ready (an instance does not exist
+    // yet, a cheap check: call again after the next submit); failed (the draw or the texture failed: the cube stays black,
+    // do not retry, a retry costs a frame). With allow_partial a set whose instances are not all present is captured from
+    // those that are (captured_partial) instead of reporting not_ready, so a dome that never completes is bounded by the caller.
+    enum class SkyCubeCapture { captured, captured_partial, not_ready, failed };
+    [[nodiscard]] SkyCubeCapture capture_sky_cube(std::span<const sim::EntityId> sky_entities, bool allow_partial = false);
+    // The last capture's setup time in milliseconds (instances marked to textures installed), 0 before a capture.
+    [[nodiscard]] double sky_cube_capture_milliseconds() const;
+    // The captured cube's mean colour per face (stored values, 0..1, face order +X -X +Y -Y +Z -Z), or nullopt before a capture.
+    [[nodiscard]] std::optional<std::array<std::array<float, 3>, 6>> sky_cube_face_means() const;
+    // The captured cube's atlas (3 x 2 faces) as PNG bytes; empty before a capture.
+    [[nodiscard]] std::vector<std::byte> sky_cube_atlas_png() const;
     // Runtime toggle of the directional shadow; materials are unchanged.
     void set_shadows_enabled(bool enabled);
     // Scene bloom (#201): the retail SceneBloom post pass with one

@@ -14,8 +14,10 @@
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/model_prefetch.hpp"
+#include "eawr/units/script_type_names.hpp"
 #include "eawr/units/simulation_model.hpp"
 #include "eawr/skirmish/ai.hpp"
+#include "eawr/skirmish/start.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "../script/foc/ai_data.hpp"
 
@@ -226,9 +228,33 @@ std::set<std::string> record_roots(const units::UnitTables& raw, const ConflictR
     }
     return roots;
 }
+// SSU-09 (#8454): Find_Object_Type in a GC battle answers every declared game object type, as in a skirmish (the original
+// searches its whole loaded type table in every mode). The campaign's raw tables load the types the mounted scripts name
+// after their own closure (one scan, handed to the loader), and mark_script_lookup_types lists as their `script_named`
+// every loaded type among those names, also the ones the campaign's closure reached anyway: a battle whose own closure
+// does not reach one adds it as a lookup-only type (reachable_tables). Only the battle tables reach rosters and rules.
+// So on these RAW tables `script_named` means "named by the mounted scripts" (some are also reached by XML); on a battle's
+// tables it keeps the loader's meaning, "here only because a script names it" (lookup-only).
+std::optional<units::ScriptTypeNames> script_lookup_scan(const vfs::Vfs& filesystem, units::LoadInput& load) {
+    core::gc_load::Scope scan_scope("prep.space_entry.script_type_scan");
+    auto scanned = units::script_type_names(filesystem, false);
+    load.script_named_types = true;
+    // On a failure the loader scans again and reports it as a missing input; the caller hands the names to the loader.
+    if (!scanned) return std::nullopt;
+    return std::move(scanned).value();
+}
+void mark_script_lookup_types(units::UnitTables& raw, const std::optional<units::ScriptTypeNames>& scanned) {
+    if (!scanned) return;
+    std::set<std::string> wanted;
+    for (const auto& name : scanned->names) wanted.insert(key(name));
+    raw.script_named.clear();
+    for (const auto& unit : raw.units) if (wanted.contains(key(unit.id))) raw.script_named.push_back(unit.id);
+    std::sort(raw.script_named.begin(), raw.script_named.end());
+    raw.script_named.erase(std::unique(raw.script_named.begin(), raw.script_named.end()), raw.script_named.end());
+}
 core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     std::set<std::string> roots, const std::vector<battle::MapPlacement>& placements, bool check_capabilities,
-    bool diagnostics_only = false) {
+    bool diagnostics_only = false, bool lookups = true) {
     using Result = core::Result<units::UnitTables>;
     std::set<std::string> objects;
     for (const auto& p : placements) if (!p.marker) {
@@ -238,57 +264,88 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     std::map<std::string, std::uint32_t> indices;
     for (std::uint32_t i = 0; i < raw.units.size(); ++i) indices.emplace(key(raw.units[i].id), i);
     std::set<std::uint32_t> selected, projectiles;
+    // What the current walk added, so a lookup walk that is refused can be taken back whole.
+    std::vector<std::uint32_t> fresh_units, fresh_projectiles;
     std::vector<std::string> pending(roots.begin(), roots.end());
     const auto append = [&](const std::string& name) { if (!name.empty()) pending.push_back(key(name)); };
-    const auto projectile = [&](std::uint32_t index) { if (index != units::no_index && index < raw.projectiles.size()) projectiles.insert(index); };
-    for (std::size_t cursor = 0; cursor < pending.size(); ++cursor) {
-        const auto at = indices.find(pending[cursor]);
-        if (at == indices.end()) return fail<units::UnitTables>("reachable type is not prepared: " + pending[cursor]);
-        if (!selected.insert(at->second).second) continue;
-        const auto& unit = raw.units[at->second];
-        append(unit.deployed_space_type); append(unit.constructed_type); append(unit.replenish_team);
-        append(unit.production.next_level); append(unit.production.next_upgrade);
-        for (const auto& member : unit.members) append(member.craft);
-        if (unit.creates_carried_heroes) for (const auto& member : unit.company_members)
-            if (member.named_hero || member.generic_hero) append(member.type);
-        if (unit.spawner) {
-            for (const auto* rows : {&unit.spawner->starting, &unit.spawner->reserves}) for (const auto& row : *rows) if (row.count != 0) append(row.squadron);
-            for (unsigned tech = 0; tech < 6; ++tech) for (const auto* rows : {&unit.spawner->campaign_starting[tech], &unit.spawner->campaign_reserves[tech]})
-                for (const auto& row : *rows) if (row.count != 0) append(row.squadron);
+    const auto projectile = [&](std::uint32_t index) {
+        if (index != units::no_index && index < raw.projectiles.size() && projectiles.insert(index).second) fresh_projectiles.push_back(index);
+    };
+    const auto walk = [&]() -> std::optional<std::string> {
+        for (std::size_t cursor = 0; cursor < pending.size(); ++cursor) {
+            const auto at = indices.find(pending[cursor]);
+            if (at == indices.end()) return "reachable type is not prepared: " + pending[cursor];
+            if (!selected.insert(at->second).second) continue;
+            fresh_units.push_back(at->second);
+            const auto& unit = raw.units[at->second];
+            append(unit.deployed_space_type); append(unit.constructed_type); append(unit.replenish_team);
+            append(unit.production.next_level); append(unit.production.next_upgrade);
+            for (const auto& member : unit.members) append(member.craft);
+            if (unit.creates_carried_heroes) for (const auto& member : unit.company_members)
+                if (member.named_hero || member.generic_hero) append(member.type);
+            if (unit.spawner) {
+                for (const auto* rows : {&unit.spawner->starting, &unit.spawner->reserves}) for (const auto& row : *rows) if (row.count != 0) append(row.squadron);
+                for (unsigned tech = 0; tech < 6; ++tech) for (const auto* rows : {&unit.spawner->campaign_starting[tech], &unit.spawner->campaign_reserves[tech]})
+                    for (const auto& row : *rows) if (row.count != 0) append(row.squadron);
+            }
+            // This battle uses the campaign purchasing consumer, not skirmish menus.
+            for (const auto& group : unit.production.buildable_campaign) for (const auto& name : group.types) append(name);
+            if (unit.buzz_droids) append(unit.buzz_droids->object_type);
+            if (unit.team_buzz_droids) append(unit.team_buzz_droids->object_type);
+            if (unit.weapon) {
+                projectile(unit.weapon->projectile_index); projectile(unit.weapon->charged_projectile_index);
+            }
+            for (const auto& hp : unit.hardpoints) if (hp.weapon) {
+                projectile(hp.weapon->projectile_index); projectile(hp.weapon->charged_projectile_index);
+            }
+            if (unit.cluster_bomb) projectile(unit.cluster_bomb->projectile_index);
+            for (const auto* abilities : {&unit.abilities, &unit.team_abilities}) for (const auto& ability : *abilities) {
+                projectile(ability.projectile_index); projectile(ability.spawned_projectile_index);
+                if (key(ability.type) == "BARRAGE") append("Dummy_Barrage_Target");
+            }
+            for (const auto index : unit.death_projectile_indices) projectile(index);
+            projectile(unit.retreat_self_destruct_index);
+            if (check_capabilities) if (auto error = units::collision_capability_error(unit)) return error;
         }
-        // This battle uses the campaign purchasing consumer, not skirmish menus.
-        for (const auto& group : unit.production.buildable_campaign) for (const auto& name : group.types) append(name);
-        if (unit.buzz_droids) append(unit.buzz_droids->object_type);
-        if (unit.team_buzz_droids) append(unit.team_buzz_droids->object_type);
-        if (unit.weapon) {
-            projectile(unit.weapon->projectile_index); projectile(unit.weapon->charged_projectile_index);
-        }
-        for (const auto& hp : unit.hardpoints) if (hp.weapon) {
-            projectile(hp.weapon->projectile_index); projectile(hp.weapon->charged_projectile_index);
-        }
-        if (unit.cluster_bomb) projectile(unit.cluster_bomb->projectile_index);
-        for (const auto* abilities : {&unit.abilities, &unit.team_abilities}) for (const auto& ability : *abilities) {
-            projectile(ability.projectile_index); projectile(ability.spawned_projectile_index);
-            if (key(ability.type) == "BARRAGE") append("Dummy_Barrage_Target");
-        }
-        for (const auto index : unit.death_projectile_indices) projectile(index);
-        projectile(unit.retreat_self_destruct_index);
-        if (check_capabilities) if (auto error = units::collision_capability_error(unit))
-            return fail<units::UnitTables>(*error);
-    }
-    std::string invalid_rockets;
-    if (check_capabilities) for (const auto index : projectiles) {
+        return std::nullopt;
+    };
+    if (auto error = walk()) return fail<units::UnitTables>(*error);
+    // RFL-03/05: seeded offsets and post-aim extensions share the ordinary rocket consumer; an absent input takes
+    // the object-type default (ML-54), an authored non-positive one stays invalid.
+    const auto invalid_rocket = [&](std::uint32_t index) {
         const auto& p = raw.projectiles[index];
-        // RFL-03/05: seeded offsets and post-aim extensions share the ordinary rocket consumer; an absent input takes
-        // the object-type default (ML-54), an authored non-positive one stays invalid.
-        if (key(p.category) == "ROCKET" && p.rocket_curve_distance.value_or(Fixed::from_raw(units::rocket_default_curve_distance * Fixed::scale)) <= Fixed{}) {
-            if (!invalid_rockets.empty()) invalid_rockets += ", ";
-            invalid_rockets += p.id;
-        }
+        return key(p.category) == "ROCKET" && p.rocket_curve_distance.value_or(Fixed::from_raw(units::rocket_default_curve_distance * Fixed::scale)) <= Fixed{};
+    };
+    std::string invalid_rockets;
+    if (check_capabilities) for (const auto index : projectiles) if (invalid_rocket(index)) {
+        if (!invalid_rockets.empty()) invalid_rockets += ", ";
+        invalid_rockets += raw.projectiles[index].id;
     }
     if (!invalid_rockets.empty())
         return fail<units::UnitTables>("reachable projectiles need positive rocket curve distance (RFL-03): " + invalid_rockets);
     if (diagnostics_only) return Result::success({});
+    // SSU-09 (#8454): the battle's Find_Object_Type answers the types the mounted scripts name (raw.script_named, see
+    // mark_script_lookup_types) also when this battle's forces, map and production do not reach them: each is added after
+    // the closure above with what it reaches itself (walked in name order; the result lists them after the ordinary types,
+    // in load order) and stays lookup-only (`script_named` of the result). A lookup type this battle cannot stage (its
+    // closure is not prepared or fails a capability) is left out of this battle only; the campaign's type refusals already
+    // name it. Capability-checked content only: the possible-forces view and the per-type diagnostics take no lookups.
+    std::set<std::uint32_t> lookup_units;
+    const std::set<std::uint32_t> ordinary_projectiles = projectiles;
+    if (check_capabilities && lookups) for (const auto& name : raw.script_named) {
+        const auto at = indices.find(key(name));
+        if (at == indices.end() || selected.contains(at->second)) continue;
+        fresh_units.clear(); fresh_projectiles.clear();
+        pending.assign(1, key(name));
+        bool refused = walk().has_value();
+        if (!refused) refused = std::any_of(fresh_projectiles.begin(), fresh_projectiles.end(), invalid_rocket);
+        if (refused) {
+            for (const auto index : fresh_units) selected.erase(index);
+            for (const auto index : fresh_projectiles) projectiles.erase(index);
+            continue;
+        }
+        lookup_units.insert(fresh_units.begin(), fresh_units.end());
+    }
     units::UnitTables out; out.campaign_scene = true; out.campaign_ability_locks = raw.campaign_ability_locks;
     out.campaign_multiplayer = raw.campaign_multiplayer;
     out.ai_credit_multiplier = raw.ai_credit_multiplier; out.pad_ai_build_multiplier = raw.pad_ai_build_multiplier;
@@ -296,12 +353,42 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     out.categories = raw.categories; out.properties = raw.properties; out.constants = raw.constants;
     out.inputs = raw.inputs;
     std::map<std::uint32_t, std::uint32_t> unit_remap, projectile_remap;
-    for (const auto index : selected) {
+    // SSU-09: the ordinary closure keeps its order and indices; the lookup-only types follow it, as in a skirmish load.
+    for (const bool lookup : {false, true}) for (const auto index : selected) if (lookup_units.contains(index) == lookup) {
         unit_remap.emplace(index, static_cast<std::uint32_t>(out.units.size())); out.units.push_back(raw.units[index]);
+        if (lookup) out.script_named.push_back(raw.units[index].id);
     }
-    for (const auto index : projectiles) {
+    std::sort(out.script_named.begin(), out.script_named.end());
+    for (const bool lookup : {false, true}) for (const auto index : projectiles) if (ordinary_projectiles.contains(index) != lookup) {
         const auto& p = raw.projectiles[index];
         projectile_remap.emplace(index, static_cast<std::uint32_t>(out.projectiles.size())); out.projectiles.push_back(p);
+    }
+    if (!out.script_named.empty()) {
+        // SSU-09: the damage and armor names only the lookup-only types (and the projectiles only they reach) use are
+        // indexed after the others (damage_type_index), so the ordinary content keeps its indices.
+        const auto add = [](std::set<std::string>& names, const std::string& value) {
+            if (value.empty()) return;
+            std::string lower(value);
+            for (auto& c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            names.insert(std::move(lower));
+        };
+        std::set<std::string> damage, armor, ordinary_damage, ordinary_armor;
+        for (const auto index : selected) {
+            const auto& unit = raw.units[index];
+            const bool ordinary = !lookup_units.contains(index);
+            for (auto* names : {&armor, ordinary ? &ordinary_armor : &armor}) { add(*names, unit.armor_type); add(*names, unit.shield_armor_type); }
+            for (auto* names : {&damage, ordinary ? &ordinary_damage : &damage}) {
+                add(*names, unit.damage_type);
+                if (unit.weapon) add(*names, unit.weapon->damage_type);
+                for (const auto& hardpoint : unit.hardpoints) if (hardpoint.weapon) add(*names, hardpoint.weapon->damage_type);
+            }
+        }
+        for (const auto index : projectiles) {
+            add(damage, raw.projectiles[index].damage_type);
+            if (ordinary_projectiles.contains(index)) add(ordinary_damage, raw.projectiles[index].damage_type);
+        }
+        for (const auto& name : damage) if (!ordinary_damage.contains(name)) out.lookup_only_damage_types.push_back(name);
+        for (const auto& name : armor) if (!ordinary_armor.contains(name)) out.lookup_only_armor_types.push_back(name);
     }
     const auto remap = [](std::uint32_t& index, const auto& mapping) {
         if (index == units::no_index) return;
@@ -340,7 +427,8 @@ tt::ReplayNativeScene native_scene_selection(const units::LoadInput& source, con
     tt::ReplayNativeScene scene;
     scene.multiplayer = battle.campaign_multiplayer;
     scene.source_types = source.types; scene.source_obstacles = source.obstacles;
-    for (const auto& type : battle.units) scene.battle_types.push_back(type.id);
+    // SSU-09: the lookup-only types are not roots: the replay's load adds them after the closure again, as the battle did.
+    for (const auto& type : battle.units) if (!battle.is_script_named(type.id)) scene.battle_types.push_back(type.id);
     return scene;
 }
 
@@ -353,6 +441,34 @@ core::Result<units::UnitTables> native_scene_tables(const units::UnitTables& sou
     return reachable_tables(source, std::move(roots), placements, true);
 }
 
+void admit_script_lookup_types(units::UnitTables& raw, std::vector<core::LoadNote>* notes) {
+    if (raw.script_named.empty()) return;
+    core::gc_load::Scope admission_scope("prep.space_entry.script_lookup_admission");
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    std::vector<std::string> admitted;
+    for (const auto& name : raw.script_named) {
+        // The type and what it reaches alone, bound as strictly as any battle content binds.
+        auto alone = reachable_tables(raw, {key(name)}, {}, true, false, false);
+        std::optional<core::Diagnostic> refusal;
+        if (!alone) refusal = alone.error();
+        else if (auto bound = skirmish::session_content(alone.value(), {}, policy); !bound) refusal = bound.error();
+        if (!refusal) { admitted.push_back(name); continue; }
+        if (!notes) continue;
+        core::LoadNote note;
+        note.code = "EAWR-LOAD-0451";
+        note.object = name;
+        note.tag = "Find_Object_Type";
+        note.authored_value = name;
+        note.action = core::LoadAction::skipped_object;
+        note.effective_value = "not found by GC battle scripts";
+        note.diagnostic_code = refusal->code;
+        note.message = "the scripts name unit type '" + name + "', whose data this content cannot bind, so GC battles leave it out "
+            "of their lookups (SSU-09): " + refusal->message;
+        notes->push_back(std::move(note));
+    }
+    raw.script_named = std::move(admitted);
+}
+
 core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
     const tt::TacticalReplay& replay, const vfs::Vfs& filesystem, const data::Catalog& catalog) {
     using Result = core::Result<platform::PreparedCampaignBattle>;
@@ -362,10 +478,13 @@ core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
     const auto& metadata = *replay.setup.native_scene;
     scene::VfsAssetCache cache(filesystem);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
-    load.script_named_types = false; // SSU-09: the reachable-set view keeps its own closure (a ground rider found by name would load spatial profiles)
+    const auto scanned = script_lookup_scan(filesystem, load);
+    if (scanned) load.scanned_script_names = &scanned->names;
     load.model = cache.access().model; load.types = metadata.source_types; load.obstacles = metadata.source_obstacles;
     auto raw = units::load_unit_tables(load);
     if (!raw) return Result::failure(raw.error());
+    mark_script_lookup_types(raw.value(), scanned);
+    admit_script_lookup_types(raw.value(), nullptr);
     raw.value().campaign_multiplayer = metadata.multiplayer;
     // A native map supplies scene facts without creating or validating lobby slots.
     skirmish::Fixture fixture; fixture.map = replay.setup.skirmish->map;
@@ -729,7 +848,8 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     }
     scene::VfsAssetCache cache(filesystem);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
-    load.script_named_types = false; // SSU-09: the reachable-set view keeps its own closure (a ground rider found by name would load spatial profiles)
+    const auto scanned = script_lookup_scan(filesystem, load);
+    if (scanned) load.scanned_script_names = &scanned->names;
     load.types.assign(load_types.begin(), load_types.end());
     load.obstacles.assign(obstacles.begin(), obstacles.end());
     impl->replay_source.types = load.types; impl->replay_source.obstacles = load.obstacles;
@@ -870,6 +990,8 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     }
     if (!tables) return Result::failure(tables.error());
     tables.value().campaign_multiplayer = plan.rules_flavour() == CampaignRulesFlavour::multiplayer;
+    mark_script_lookup_types(tables.value(), scanned);
+    admit_script_lookup_types(tables.value(), &impl->skips.notes);
     // Raw campaign metadata is frozen once. Only each battle's reachable subset
     // is converted to validated tactical content; unrelated prototypes are not inputs.
     auto pinned = std::make_shared<const units::UnitTables>(std::move(tables).value());

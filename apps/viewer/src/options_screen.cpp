@@ -621,7 +621,7 @@ void EawrOptionsScreen::rebuild_page() {
     if (page_ == Page::keyboard) {
         // ST-K3: append the owner-requested preset to the loaded keyboard page.
         const int top = service.rect.height;
-        service.rect.height += 204;
+        service.rect.height += 238; // DC-2: one more binding row (the console key)
         data::DialogControl label;
         label.statement = "LTEXT"; label.id_name = "IDC_CAMERA_KEYS_LABEL";
         label.text = "Camera keys"; label.rect = {12, top + 8, service.rect.width / 3 - 18, 20};
@@ -652,10 +652,19 @@ void EawrOptionsScreen::rebuild_page() {
         bind.text = capturing_ == build_tray_capture ? "Press key..." : std::string(model::build_tray_key(draft_));
         bind.rect = {service.rect.width / 2, top + 104, service.rect.width / 2 - 12, 26};
         service.controls.push_back(bind);
+        // DC-2: the developer console's key, a fourth press-to-bind row (one key without modifiers).
+        label.id_name = "IDC_CONSOLE_KEY_LABEL";
+        label.text = resources.text ? data::to_utf8(resources.text->text("TEXT_EAWR_CONSOLE_KEY")) : std::string("Console key");
+        label.rect = {12, top + 142, service.rect.width / 2 - 18, 20};
+        service.controls.push_back(label);
+        bind.id_name = "IDC_CONSOLE_KEY";
+        bind.text = capturing_ == console_capture ? "Press key..." : keyboard_key_label(std::string(model::console_key(draft_)));
+        bind.rect = {service.rect.width / 2, top + 138, service.rect.width / 2 - 12, 26};
+        service.controls.push_back(bind);
         data::DialogControl defaults;
         defaults.statement = "PUSHBUTTON"; defaults.id_name = "IDC_SELECTION_KEYS_DEFAULTS";
         defaults.text = "Reset selection keys";
-        defaults.rect = {12, top + 142, service.rect.width / 2 - 18, 24};
+        defaults.rect = {12, top + 176, service.rect.width / 2 - 18, 24};
         defaults.style = {"WS_VISIBLE", "WS_TABSTOP"}; service.controls.push_back(defaults);
         defaults.id_name = "IDC_SELECTION_KEYS_CANCEL"; defaults.text = "Cancel";
         defaults.rect.x = service.rect.width / 2;
@@ -663,7 +672,7 @@ void EawrOptionsScreen::rebuild_page() {
         data::DialogControl status;
         status.statement = "LTEXT"; status.id_name = "IDC_SELECTION_KEYS_STATUS";
         status.text = selection_message_.empty() ? "Click a binding, then press a key or mouse button." : selection_message_;
-        status.rect = {12, top + 180, service.rect.width - 24, 20};
+        status.rect = {12, top + 214, service.rect.width - 24, 20};
         status.style = {"WS_VISIBLE"}; service.controls.push_back(status);
     }
     if (page_ == Page::video) {
@@ -739,7 +748,7 @@ void EawrOptionsScreen::rebuild_page() {
         // Project-owned page; reuse the loaded dialog's skin and button styles.
         data::Dialog performance = service;
         // Performance: four rows end at 178, the footer follows at 192 (Tweaks: rows end at 238).
-        performance.rect.height = page_ == Page::tweaks ? 416 : 262;
+        performance.rect.height = page_ == Page::tweaks ? 448 : 262;
         performance.controls.clear();
         const int width = performance.rect.width;
         const auto label = [&](const char* id, const char* caption, const data::RcRect rect) {
@@ -764,10 +773,6 @@ void EawrOptionsScreen::rebuild_page() {
             label("IDC_DEPTH_PREPASS_LABEL", "TEXT_EAWR_DEPTH_PREPASS", {12, 120, width / 2 - 18, 24});
             combo.id_name = "IDC_DEPTH_PREPASS";
             combo.rect.y = 118;
-            performance.controls.push_back(combo);
-            label("IDC_RENDER_THREAD_LABEL", "TEXT_EAWR_RENDER_THREAD", {12, 154, width / 2 - 18, 24});
-            combo.id_name = "IDC_RENDER_THREAD";
-            combo.rect = {width / 2, 152, width / 2 - 12, 26};
             performance.controls.push_back(combo);
         } else {
             label("IDC_TWEAKS_TITLE", "TEXT_EAWR_TWEAKS", {12, 12, width - 24, 24});
@@ -795,15 +800,20 @@ void EawrOptionsScreen::rebuild_page() {
             check.id_name = "IDC_GALACTIC_BUILD_TRAY";
             check.text = "TEXT_EAWR_GALACTIC_BUILD_TRAY"; check.rect.y = 246;
             performance.controls.push_back(check);
-            int colours_y = 278;
-            int colours_label_y = 280;
+            // DC-2: the Developer console check sits at 278; the colours row and everything under it move down one row.
+            check.id_name = "IDC_DEVELOPER_CONSOLE";
+            check.text = "TEXT_EAWR_DEVELOPER_CONSOLE"; check.rect.y = 278;
+            performance.controls.push_back(check);
+            constexpr int console_row = 32;
+            int colours_y = 278 + console_row;
+            int colours_label_y = 280 + console_row;
             if (auto layout = eawr::data::load_document(*resources.filesystem, "data/xml/RevisedTweaks.xml")) {
                 for (const auto& node : layout.value().root.children) {
                     int y{};
                     const auto result = std::from_chars(node.raw_text.data(), node.raw_text.data() + node.raw_text.size(), y);
                     if (result.ec != std::errc{} || result.ptr != node.raw_text.data() + node.raw_text.size() || y < 0 || y > 300) continue;
-                    if (node.name == "IDC_GC_BATTLE_COLOURS") colours_y = y;
-                    if (node.name == "IDC_GC_BATTLE_COLOURS_LABEL") colours_label_y = y;
+                    if (node.name == "IDC_GC_BATTLE_COLOURS") colours_y = y + console_row;
+                    if (node.name == "IDC_GC_BATTLE_COLOURS_LABEL") colours_label_y = y + console_row;
                 }
             }
             label("IDC_GC_BATTLE_COLOURS_LABEL", "TEXT_EAWR_GC_BATTLE_COLOURS", {12, colours_label_y, width / 2 - 18, 24});
@@ -831,7 +841,7 @@ void EawrOptionsScreen::rebuild_page() {
             control.id_name = id; control.id.reset();
             if (caption != nullptr) control.text = caption;
             const int button_width = (width - 36) / 2;
-            control.rect = {12 + column * (button_width + 12), (page_ == Page::tweaks ? 312 : 192) + row * 30, button_width, 24};
+            control.rect = {12 + column * (button_width + 12), (page_ == Page::tweaks ? 344 : 192) + row * 30, button_width, 24};
             performance.controls.push_back(std::move(control));
         };
         button("IDC_RESTORE_DEFAULT", "TEXT_EAWR_DEFAULTS", 0, 0);
@@ -966,8 +976,7 @@ void EawrOptionsScreen::rebuild_page() {
         scroll->add_child(rows);
         float content_bottom = 0.0F;
         for (const char* id : {"IDC_PARTICLE_THREADS_LABEL", "IDC_PARTICLE_THREADS", "IDC_SIMULATION_THREADS_LABEL",
-                               "IDC_SIMULATION_THREADS", "IDC_DEPTH_PREPASS_LABEL", "IDC_DEPTH_PREPASS",
-                               "IDC_RENDER_THREAD_LABEL", "IDC_RENDER_THREAD"}) {
+                               "IDC_SIMULATION_THREADS", "IDC_DEPTH_PREPASS_LABEL", "IDC_DEPTH_PREPASS"}) {
             if (Control* control = state.controls[id]) {
                 const Vector2 pos = control->get_position() - scroll->get_position();
                 control->reparent(rows);
@@ -1093,14 +1102,12 @@ void EawrOptionsScreen::disable(Control& control, const std::string& id, const s
 }
 
 void EawrOptionsScreen::update_performance_dirty() {
-    dirty_ = draft_.video.render_thread != committed_.video.render_thread
-        || draft_.video.particle_threads != committed_.video.particle_threads
+    dirty_ = draft_.video.particle_threads != committed_.video.particle_threads
         || draft_.video.simulation_threads != committed_.video.simulation_threads
         || draft_.video.depth_prepass != committed_.video.depth_prepass;
     if (auto* apply = Object::cast_to<BaseButton>(state_->controls["IDC_APPLY"])) {
         apply->set_disabled(!dirty_);
         const bool depth_only = draft_.video.depth_prepass != committed_.video.depth_prepass
-            && draft_.video.render_thread == committed_.video.render_thread
             && draft_.video.particle_threads == committed_.video.particle_threads
             && draft_.video.simulation_threads == committed_.video.simulation_threads;
         apply->set_tooltip_text(text(!dirty_ ? "Nothing to apply yet."
@@ -1278,13 +1285,6 @@ void EawrOptionsScreen::wire_page() {
             depth->select(draft_.video.depth_prepass ? 0 : 1);
             depth->set_tooltip_text(text("Takes effect after restarting the game. Launch flags override this setting."));
         }
-        if (has("IDC_RENDER_THREAD")) {
-            auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_RENDER_THREAD"]);
-            combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_SEPARATE")) : "Separate (default)"));
-            if (draft_.video.render_thread == model::RenderThreadSetting::safe) combo->add_item(text("Safe (previous setting)"));
-            combo->select(draft_.video.render_thread == model::RenderThreadSetting::safe ? 1 : 0);
-            combo->set_tooltip_text(text("Takes effect after restart. Launch flags and mod profiles override this setting."));
-        }
         if (has("IDC_APPLY")) {
             auto* apply = Object::cast_to<BaseButton>(state.controls["IDC_APPLY"]);
             apply->set_disabled(true);
@@ -1319,6 +1319,7 @@ void EawrOptionsScreen::wire_page() {
         }
         if (has("IDC_FIT_RADAR_TO_GALAXY")) check("IDC_FIT_RADAR_TO_GALAXY")->set_pressed_no_signal(draft_.gameplay.fit_radar_to_galaxy);
         if (has("IDC_SPACE_PAUSES_GALACTIC")) check("IDC_SPACE_PAUSES_GALACTIC")->set_pressed_no_signal(draft_.gameplay.space_pauses_galactic);
+        if (has("IDC_DEVELOPER_CONSOLE")) check("IDC_DEVELOPER_CONSOLE")->set_pressed_no_signal(draft_.gameplay.developer_console);
         if (has("IDC_GALACTIC_BUILD_TRAY")) check("IDC_GALACTIC_BUILD_TRAY")->set_pressed_no_signal(model::galactic_build_tray_enabled(draft_.gameplay, draft_.galactic_build_tray_layer_default));
         if (has("IDC_ANIMATED_LOADING_BACKGROUND")) check("IDC_ANIMATED_LOADING_BACKGROUND")->set_pressed_no_signal(draft_.gameplay.animated_loading_background);
         if (has("IDC_HOVER_OWNER_NAMES")) check("IDC_HOVER_OWNER_NAMES")->set_pressed_no_signal(model::hover_owner_names_enabled(draft_.gameplay, options_.multiplayer));
@@ -1509,6 +1510,7 @@ void EawrOptionsScreen::update_tweaks_dirty() {
         || draft_.selection_hotkeys_authored != committed_.selection_hotkeys_authored
         || draft_.gameplay.fit_radar_to_galaxy != committed_.gameplay.fit_radar_to_galaxy
         || draft_.gameplay.space_pauses_galactic != committed_.gameplay.space_pauses_galactic
+        || draft_.gameplay.developer_console != committed_.gameplay.developer_console
         || draft_.gameplay.gc_battle_colours != committed_.gameplay.gc_battle_colours
         || draft_.gameplay.battle_audio_voices != committed_.gameplay.battle_audio_voices
         || draft_.gameplay.galactic_build_tray != committed_.gameplay.galactic_build_tray
@@ -1545,10 +1547,11 @@ void EawrOptionsScreen::on_toggled(const bool pressed, String id) {
         update_advanced_dirty();
         return;
     }
-    if (page_ == Page::tweaks && (name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_GALACTIC_BUILD_TRAY")) {
+    if (page_ == Page::tweaks && (name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY")) {
         if (name == "IDC_HOVER_OWNER_NAMES") draft_.gameplay.hover_owner_names = pressed ? 1 : 0;
         else if (name == "IDC_FIT_RADAR_TO_GALAXY") draft_.gameplay.fit_radar_to_galaxy = pressed;
         else if (name == "IDC_SPACE_PAUSES_GALACTIC") draft_.gameplay.space_pauses_galactic = pressed;
+        else if (name == "IDC_DEVELOPER_CONSOLE") draft_.gameplay.developer_console = pressed;
         else if (name == "IDC_GALACTIC_BUILD_TRAY") draft_.gameplay.galactic_build_tray = pressed ? 1 : 0; // GBT-13: a click is an explicit choice
         else if (name == "IDC_ANIMATED_LOADING_BACKGROUND") draft_.gameplay.animated_loading_background = pressed;
         else draft_.gameplay.reinforcement_areas_only_while_placing = pressed;
@@ -1662,11 +1665,6 @@ void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
     }
     if (page_ == Page::performance && name == "IDC_DEPTH_PREPASS" && (index == 0 || index == 1)) {
         draft_.video.depth_prepass = index == 0;
-        update_performance_dirty();
-        return;
-    }
-    if (page_ == Page::performance && name == "IDC_RENDER_THREAD" && (index == 0 || index == 1)) {
-        draft_.video.render_thread = index == 1 ? model::RenderThreadSetting::safe : model::RenderThreadSetting::separate;
         update_performance_dirty();
         return;
     }
@@ -1784,6 +1782,7 @@ void EawrOptionsScreen::sync_draft_from_controls() {
     case Page::tweaks:
         if (const auto v = value("IDC_FIT_RADAR_TO_GALAXY")) draft_.gameplay.fit_radar_to_galaxy = *v > 0.5;
         if (const auto v = value("IDC_SPACE_PAUSES_GALACTIC")) draft_.gameplay.space_pauses_galactic = *v > 0.5;
+        if (const auto v = value("IDC_DEVELOPER_CONSOLE")) draft_.gameplay.developer_console = *v > 0.5;
         if (const auto v = value("IDC_GALACTIC_BUILD_TRAY")) draft_.gameplay.galactic_build_tray = *v > 0.5 ? 1 : 0;
         if (const auto v = value("IDC_ANIMATED_LOADING_BACKGROUND")) draft_.gameplay.animated_loading_background = *v > 0.5;
         if (const auto v = value("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING"))
@@ -1847,7 +1846,6 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.video.supersampling = draft_.video.supersampling;
         break;
     case Page::performance:
-        committed_.video.render_thread = draft_.video.render_thread;
         committed_.video.particle_threads = draft_.video.particle_threads;
         committed_.video.simulation_threads = draft_.video.simulation_threads;
         committed_.video.depth_prepass = draft_.video.depth_prepass;
@@ -1856,6 +1854,7 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.selection_hotkeys = draft_.selection_hotkeys; committed_.selection_hotkeys_authored = draft_.selection_hotkeys_authored;
         committed_.gameplay.fit_radar_to_galaxy = draft_.gameplay.fit_radar_to_galaxy;
         committed_.gameplay.space_pauses_galactic = draft_.gameplay.space_pauses_galactic;
+        committed_.gameplay.developer_console = draft_.gameplay.developer_console;
         committed_.gameplay.gc_battle_colours = draft_.gameplay.gc_battle_colours;
         committed_.gameplay.battle_audio_voices = draft_.gameplay.battle_audio_voices;
         committed_.gameplay.galactic_build_tray = draft_.gameplay.galactic_build_tray;
@@ -1905,7 +1904,6 @@ void EawrOptionsScreen::defaults_page() {
     switch (page_) {
     case Page::audio: draft_.audio = defaults.audio; break;
     case Page::performance:
-        draft_.video.render_thread = defaults.video.render_thread;
         draft_.video.particle_threads = defaults.video.particle_threads;
         draft_.video.simulation_threads = defaults.video.simulation_threads;
         draft_.video.depth_prepass = defaults.video.depth_prepass;
@@ -1917,6 +1915,7 @@ void EawrOptionsScreen::defaults_page() {
         draft_.selection_hotkeys_authored = false;
         draft_.gameplay.fit_radar_to_galaxy = defaults.gameplay.fit_radar_to_galaxy;
         draft_.gameplay.space_pauses_galactic = defaults.gameplay.space_pauses_galactic;
+        draft_.gameplay.developer_console = defaults.gameplay.developer_console;
         draft_.gameplay.gc_battle_colours = defaults.gameplay.gc_battle_colours;
         draft_.gameplay.battle_audio_voices = defaults.gameplay.battle_audio_voices;
         draft_.gameplay.galactic_build_tray = defaults.gameplay.galactic_build_tray;
@@ -1933,6 +1932,7 @@ void EawrOptionsScreen::defaults_page() {
     case Page::keyboard:
         draft_.camera_wasd = defaults.camera_wasd;
         for (const auto command : model::selection_commands) draft_.keys.erase(std::string(command));
+        draft_.keys.erase(std::string(model::console_command));
         break;
     case Page::network:
         draft_.network.online_host = defaults.network.online_host;
@@ -2182,11 +2182,16 @@ void EawrOptionsScreen::handle_button(const std::string& id) {
             begin_capture(build_tray_capture);
             break;
         }
+        if (id == "IDC_CONSOLE_KEY") {
+            begin_capture(console_capture);
+            break;
+        }
         if (capturing_) end_capture(); // any other button ends a waiting capture
         if (id == "IDC_SELECTION_KEYS_CANCEL") cancel_page();
         else if (id == "IDC_SELECTION_KEYS_DEFAULTS") {
             for (const auto command : model::selection_commands) draft_.keys.erase(std::string(command));
             draft_.keys.erase(std::string(model::build_tray_command));
+            draft_.keys.erase(std::string(model::console_command));
             dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
             selection_message_.clear();
             rebuild_page();
@@ -2217,7 +2222,7 @@ void EawrOptionsScreen::open_page(const Page target) {
 
 void EawrOptionsScreen::begin_capture(const std::size_t action) {
     capturing_ = action;
-    selection_message_ = action == build_tray_capture ? "Press a key (Esc cancels)." : "Press a key or mouse button (Esc cancels).";
+    selection_message_ = key_only_capture(action) ? "Press a key (Esc cancels)." : "Press a key or mouse button (Esc cancels).";
     rebuild_page();
 }
 
@@ -2233,6 +2238,18 @@ void EawrOptionsScreen::capture_chord(const std::string& chord) {
         else {
             selection_message_ = chord + " is used by another command; press a different key.";
             notes_.push_back("Build tray binding refused: " + chord + " is reserved.");
+        }
+        end_capture();
+        dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
+        rebuild_page();
+        return;
+    }
+    if (action == console_capture) {
+        // DC-2: one key that types nothing in the console's input line; the tray key and the game's own keys are refused.
+        if (model::set_console_key(draft_, chord)) selection_message_ = chord + " bound to the developer console.";
+        else {
+            selection_message_ = chord + " cannot open the console; press F1, F2, F7, F8, F10, F11, F12, Pause, Scroll Lock, Print or the key below Esc.";
+            notes_.push_back("Console binding refused: " + chord + " is reserved.");
         }
         end_capture();
         dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
@@ -2270,7 +2287,7 @@ void EawrOptionsScreen::capture_chord(const std::string& chord) {
 
 bool EawrOptionsScreen::press_key(const std::string& chord) {
     if (!shown_ || !capturing_) return false;
-    if (*capturing_ == build_tray_capture) { // scripted `key:` step: the key's name, as the real key path sends it
+    if (key_only_capture(*capturing_)) { // scripted `key:` step: the key's name, as the real key path sends it
         if (chord.find("Mouse ") != std::string::npos) return false;
         capture_chord(chord);
         return true;
@@ -2310,7 +2327,7 @@ void EawrOptionsScreen::_input(const Ref<InputEvent>& event) {
     const Ref<InputEventMouseButton> mouse = event;
     if (mouse.is_valid() && capturing_ && !confirm_open()) {
         get_viewport()->set_input_as_handled();
-        if (!mouse->is_pressed() || *capturing_ == build_tray_capture) return; // the tray key takes keys only
+        if (!mouse->is_pressed() || key_only_capture(*capturing_)) return; // the tray and console keys take keys only
         const int number = selection_mouse_number(static_cast<int>(mouse->get_button_index()));
         if (number == 0 || mouse->is_meta_pressed()) return;
         capture_chord(model::selection_mouse_chord_for(number, mouse->is_shift_pressed(),
@@ -2330,9 +2347,10 @@ void EawrOptionsScreen::_input(const Ref<InputEvent>& event) {
             return;
         }
         const Key physical = key->get_physical_keycode() != KEY_NONE ? key->get_physical_keycode() : code;
-        if (*capturing_ == build_tray_capture) {
+        if (key_only_capture(*capturing_)) {
             if (key->is_ctrl_pressed() || key->is_shift_pressed() || key->is_alt_pressed() || key->is_meta_pressed()) {
-                selection_message_ = "The build tray key is one key without Ctrl, Shift or Alt.";
+                selection_message_ = *capturing_ == console_capture ? "The console key is one key without Ctrl, Shift or Alt."
+                                                                   : "The build tray key is one key without Ctrl, Shift or Alt.";
                 rebuild_page();
                 return;
             }

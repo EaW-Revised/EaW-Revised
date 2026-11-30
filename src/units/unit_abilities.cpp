@@ -29,6 +29,17 @@ namespace tactical = sim::tactical;
     return diagnostic;
 }
 
+// SKP content policy (owner 11-26): a unit type is never refused for an ability value this build does not model.
+// The unsupported part degrades and this warning names it, once per message.
+void degrade_note(std::vector<core::Diagnostic>* const notes, std::string message) {
+    if (notes == nullptr) return;
+    auto note = failure(std::move(message));
+    note.severity = core::Severity::warning;
+    const bool known = std::any_of(notes->begin(), notes->end(),
+        [&](const core::Diagnostic& other) { return other.message == note.message; });
+    if (!known) notes->push_back(std::move(note));
+}
+
 [[nodiscard]] bool iequals(const std::string_view left, const std::string_view right) noexcept {
     return core::iequals(left, right);
 }
@@ -151,6 +162,62 @@ bool runs_self_destruct_script(const UnitType& type) noexcept {
     return iequals(type.lua_script, "ObjectScript_Krayt");
 }
 
+// SKP-15 (the #4666 per-type check, owner 11-26): a lenient load never drops a unit type because one part of its ability
+// profile fails the sim's check. The check runs again on each nested handler and each ability alone, the parts that
+// fail are dropped with a note naming them, and a profile nothing is left of is not added: the type stays without
+// abilities. The profile-wide bounds (stealth hold, handler count) are clamped first. Returns whether the profile still
+// has something to add.
+bool neutralise_ability_profile(tactical::UnitAbilityProfile& profile, const std::string& owner,
+    std::vector<core::Diagnostic>* const notes) {
+    const auto valid = [](const tactical::UnitAbilityProfile& candidate) {
+        return static_cast<bool>(tactical::validate_ability_profile(candidate));
+    };
+    if (valid(profile)) return true;
+    if (profile.stealth_detection_frames > tactical::max_ability_frames) {
+        profile.stealth_detection_frames = tactical::max_ability_frames;
+        degrade_note(notes, "unit type '" + owner + "' stealth detection hold is above one hour: it is capped (SKP-15)");
+    }
+    if (profile.special.size() > 256) {
+        profile.special.resize(256);
+        degrade_note(notes, "unit type '" + owner + "' authors more than 256 nested ability handlers: the rest are dropped (SKP-15)");
+    }
+    std::vector<tactical::SpecialAbilityProfile> kept_special;
+    for (auto& handler : profile.special) {
+        tactical::UnitAbilityProfile probe;
+        probe.type_id = profile.type_id;
+        probe.stealth_detection_frames = profile.stealth_detection_frames;
+        probe.special.push_back(handler);
+        if (valid(probe)) {
+            kept_special.push_back(std::move(handler));
+        } else {
+            degrade_note(notes, "unit type '" + owner + "' nested ability handler '" + handler.name
+                + "' fails the ability check: the handler is dropped (SKP-15)");
+        }
+    }
+    profile.special = std::move(kept_special);
+    std::vector<tactical::AbilityProfile> kept_abilities;
+    for (auto& ability : profile.abilities) {
+        auto probe = profile;
+        probe.abilities.assign(1, ability);
+        if (valid(probe)) {
+            kept_abilities.push_back(std::move(ability));
+        } else {
+            degrade_note(notes, "unit type '" + owner + "' ability " + std::string(tactical::to_string(ability.kind))
+                + " fails the ability check: the row is dropped (SKP-15)");
+        }
+    }
+    profile.abilities = std::move(kept_abilities);
+    if (valid(profile)) return true;
+    degrade_note(notes, "unit type '" + owner + "' ability profile still fails the ability check: the type keeps no abilities (SKP-15)");
+    profile.abilities.clear();
+    profile.special.clear();
+    profile.defend_script = false;
+    profile.self_destruct_script = false;
+    profile.mc30_script = false;
+    profile.deploy_poses = false;
+    return valid(profile);
+}
+
 core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std::span<const tactical::PlayerId> humans,
     bool (*allowed)(std::string_view, std::string_view), const bool default_autofire, const ContentErrors policy,
     std::vector<core::Diagnostic>* const skipped, core::LoadNoteBuffer* load_notes) {
@@ -168,8 +235,17 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
     std::uint32_t detection_frames = 30; // WST-09: default 1.0 s, trunc(seconds x 30).
     for (const auto& constant : tables.constants.scalars) {
         if (constant.tag != "Stealth_Detection_Time") continue;
-        if (!constant.value || constant.value->raw() < 0 || constant.value->raw() > 3600 * Fixed::scale)
-            return Result::failure(failure("Stealth_Detection_Time must be in [0, 3600] seconds (WST-09)"));
+        if (!constant.value || constant.value->raw() < 0 || constant.value->raw() > 3600 * Fixed::scale) {
+            if (policy == ContentErrors::strict)
+                return Result::failure(failure("Stealth_Detection_Time must be in [0, 3600] seconds (WST-09)"));
+            // SKP-12 (SKI-24): retail reads the constant as an unchecked float. A lenient load keeps the default for
+            // unreadable text, reads a negative as 0 and caps a huge one at an hour of frames.
+            degrade_note(skipped, "Stealth_Detection_Time is outside [0, 3600] seconds: "
+                + std::string(!constant.value ? "the default 1.0 s applies" : constant.value->raw() < 0
+                    ? "it reads as 0" : "it is capped at 3600 s") + " (SKP-12)");
+            if (constant.value) detection_frames = constant.value->raw() < 0 ? 0 : frames(Fixed::from_raw(3600 * Fixed::scale));
+            continue;
+        }
         detection_frames = frames(constant.value);
     }
     // WAB-77: a craft that some squadron lists as a member never holds its own buzz entry (AB-60); only a craft
@@ -223,7 +299,13 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                     entry.nested_market_purchase_required = unit.team_buzz_droids->market_purchase_required;
                     entry.nested_market_name = unit.team_buzz_droids->name;
                     auto buzz = buzz_profile(tables, unit.id, *unit.team_buzz_droids, table.beam_damage_type);
-                    if (!buzz) return buzz.error();
+                    if (!buzz && policy == ContentErrors::strict) return buzz.error();
+                    if (!buzz) {
+                        // SKP-13 (WAB-71, MV-01): a buzz-droid row this build cannot bind is dropped, the type stays.
+                        degrade_note(skipped, "unit type '" + unit.id + "': " + buzz.error().message
+                            + ": the BUZZ_DROIDS row is dropped (SKP-13)");
+                        continue;
+                    }
                     entry.buzz = buzz.value();
                 }
                 team.abilities.push_back(entry);
@@ -324,7 +406,13 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 entry.nested_market_purchase_required = unit.buzz_droids->market_purchase_required;
                 entry.nested_market_name = unit.buzz_droids->name;
                 auto buzz = buzz_profile(tables, unit.id, *unit.buzz_droids, table.beam_damage_type);
-                if (!buzz) return buzz.error();
+                if (!buzz && policy == ContentErrors::strict) return buzz.error();
+                if (!buzz) {
+                    // SKP-13 (WAB-71, MV-01): a buzz-droid row this build cannot bind is dropped, the type stays.
+                    degrade_note(skipped, "unit type '" + unit.id + "': " + buzz.error().message
+                        + ": the BUZZ_DROIDS row is dropped (SKP-13)");
+                    continue;
+                }
                 entry.buzz = buzz.value();
             }
             if (kind == tactical::AbilityKind::lure) {
@@ -369,17 +457,24 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                     projectile_index = unit.cluster_bomb->projectile_index;
                 }
                 if (projectile_index >= tables.projectiles.size()) {
-                    if (projectile_index != no_index)
+                    if (projectile_index != no_index && policy == ContentErrors::strict)
                         return failure(unit.id + " inconsistent spawned projectile index (WHE-61)");
-                    if (ability.target_position_z_offset.value_or(Fixed{}).raw() != 0)
-                        return failure(unit.id + " unsupported spawned placement offset (U-10)");
+                    if (ability.target_position_z_offset.value_or(Fixed{}).raw() != 0) {
+                        if (policy == ContentErrors::strict)
+                            return failure(unit.id + " unsupported spawned placement offset (U-10)");
+                        // SKP-14 (U-10): nothing is created below, so the offset has nothing to place.
+                        degrade_note(skipped, "unit '" + unit.id + "' ability '" + ability.type
+                            + "' authors Target_Position_Z_Offset with no spawnable object: the offset is ignored (SKP-14)");
+                    }
                     entry.unresolved_spawn = kind == tactical::AbilityKind::cluster_bomb
                         ? unit.cluster_bomb->bomb_type : ability.spawned_object;
                     if (skipped != nullptr) {
+                        // SKP-14 (WHE-61): an empty or unresolved name skips that creation only, never the type.
+                        const auto tag = std::string(kind == tactical::AbilityKind::cluster_bomb ? "Bomb_Type" : "Spawned_Object_Type");
                         auto warning = failure("unit '" + unit.id + "' ability '" + ability.type
-                            + "' unresolved " + (kind == tactical::AbilityKind::cluster_bomb ? "Bomb_Type" : "Spawned_Object_Type")
-                            + " '" + *entry.unresolved_spawn
-                            + "': creation skipped; ability retained (WHE-61)");
+                            + (entry.unresolved_spawn->empty() ? "' authors an empty " + tag
+                                                               : "' unresolved " + tag + " '" + *entry.unresolved_spawn + "'")
+                            + ": creation skipped; ability retained (WHE-61)");
                         warning.severity = core::Severity::warning;
                         skipped->push_back(std::move(warning));
                     }
@@ -542,6 +637,10 @@ core::Result<tactical::AbilityTable> ability_table(const UnitTables& tables, std
                 && special.heal_amount.raw() < 0 && special.heal_percent.raw() > 0)
                 return failure(unit.id + " invalid automatic healing data (negative Heal_Amount with Heal_Percent)");
         // #4666: each type is checked on its own, so a tolerant load skips this type, not the table.
+        if (policy != ContentErrors::strict) {
+            if (neutralise_ability_profile(profile, unit.id, skipped)) table.profiles.push_back(std::move(profile));
+            return std::nullopt;
+        }
         if (auto valid = tactical::validate_ability_profile(profile); !valid) return valid.error();
         table.profiles.push_back(std::move(profile));
         return std::nullopt;

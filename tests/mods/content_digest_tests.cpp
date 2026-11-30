@@ -901,7 +901,8 @@ void test_shared_partial_between_processes() {
         CHECK(next.stats(changed.key).files_hashed == 1 && next.stats(changed.key).files_reused == 2);
     }
     {
-        // Two writers at once: both finish with the uncached digest, and the partial file left behind is readable.
+        // Three writers at once (#8914: three clients of one install share one cache folder): all finish with the uncached digest,
+        // none sees a torn file, and the partial file left behind is readable.
         Scratch scratch;
         const auto mod = scratch.path() / "mod", cache = scratch.path() / "cache";
         for (int i = 0; i < 60; ++i) write(mod / ("d" + std::to_string(i % 4)) / ("f" + std::to_string(i) + ".bin"), std::string(100 + i, static_cast<char>('a' + i % 26)));
@@ -914,14 +915,16 @@ void test_shared_partial_between_processes() {
         options.on_open = [](std::string_view) { std::this_thread::sleep_for(3ms); };
         std::uint64_t hashed_total = 0;
         {
-            ContentDigests a(options), b(options);
+            ContentDigests a(options), b(options), c(options);
             (void)a.lookup(record, true);
             (void)b.lookup(record, true);
+            (void)c.lookup(record, true);
             CHECK(a.wait(record, 60s).sha256 == expected);
             CHECK(b.wait(record, 60s).sha256 == expected);
-            hashed_total = a.stats(record.key).files_hashed + b.stats(record.key).files_hashed;
+            CHECK(c.wait(record, 60s).sha256 == expected);
+            hashed_total = a.stats(record.key).files_hashed + b.stats(record.key).files_hashed + c.stats(record.key).files_hashed;
         }
-        CHECK(hashed_total >= 60 && hashed_total <= 120);
+        CHECK(hashed_total >= 60 && hashed_total <= 180);
         for (const auto& entry : fs::directory_iterator(cache))   // no leftover temporary files
             CHECK(entry.path().string().find(".tmp-") == std::string::npos);
         // Drop the finished digest; a third run reads the partial file the two writers left (a save by the writer that finished

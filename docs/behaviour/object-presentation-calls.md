@@ -31,7 +31,7 @@ plays or draws them; a viewer that takes none (a headless run) loses nothing.
 | OPC-10 | `object.Attach_Particle_Effect(effect name[, bone])` puts a named particle effect on the object. The viewer looks the name up in the particle data. The bone is optional (unverified: no stock script passes one). The call answers nothing (no stock script keeps a result). A dead receiver is ignored. Words: the object ID, the name, the bone when given. | stock script library (one string parameter, result unused); bone form **unverified** |
 | OPC-11 | `Add_Radar_Blip(position or object, name)` adds a permanent radar blip under the name; `Remove_Radar_Blip(name)` removes it. The argument checks follow BHR-04 and BHR-05. Words: the name, the three raw position integers, the object ID or `-` (add); the name (remove). The viewer keeps the blips outside the simulation state. | BHR-04/05 (debug build); presentation words are a project rule |
 | OPC-13 | `Point_Camera_At(object or position)` moves the battle camera to the position. Words: three raw position integers and the object ID or `-`. A parameter without a position is a warning (OPC-02). | stock script library (an object or a position); answer to a missing position **unverified** |
-| OPC-14 | `Enable_Fog(flag)` sets the map's fog master flag and re-applies the environment (R-FOG-03). It is valid only in a land battle; in a space battle it is a warning and stages nothing. | R-FOG-03 (debug build) |
+| OPC-14 | `Enable_Fog(flag)` sets the map's fog master flag and re-applies the environment (R-FOG-03). It is valid only in a land battle; in a space battle it is a warning and stages nothing. | R-FOG-03 (debug build: the call is valid only in a land battle); the space-battle answer (a warning, not a script error) is **unverified**, the least visible choice (OPC-02) |
 | OPC-15 | `GUI_Component_Enable`, `GUI_Component_Visibility`, `GUI_Component_Text` and `GUI_Button_Icon` accept any arguments, do nothing and note an unsupported-API diagnostic per call. | **unverified** argument forms; the battle has no GUI component layer to address |
 
 ## Open (fidelity list)
@@ -39,5 +39,5 @@ plays or draws them; a viewer that takes none (a headless run) loses nothing.
 - The viewer does not yet play, draw or apply any of these requests: sound and music playback, movies, the camera move, the fog flag, the radar
   blip layer and the particle attachment are follow-ups. Until then the calls are accepted and silent.
 - Particle detach and lifetime of an attached effect, bone naming, and a returned handle are not modelled (unverified).
-- The wrong-shape answers of OPC-02, the blip name matching (case) and the GUI argument forms need a debug-build read.
+- The wrong-shape answers of OPC-02, the space-battle answer of `Enable_Fog` (OPC-14), the blip name matching (case) and the GUI argument forms need a debug-build read.
 - `GUI_Component_Flash` (seen in Halo scripts) is not bound.

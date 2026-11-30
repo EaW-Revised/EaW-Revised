@@ -4,6 +4,8 @@
 #endif
 #include <cassert>
 #include <limits>
+#include <set>
+#include <string_view>
 using namespace eawr;
 int main() {
     using namespace viewer::galactic;
@@ -39,6 +41,10 @@ int main() {
         join.phase = BattleDialogPhase::choice; join.join = false; assert(!battle_join_enabled(join, false));
         // a joiner has no auto-resolve: the fighting side's own button stays gated on involvement
         join.join = true; join.choice_ready = join.auto_allowed = true; assert(!battle_auto_enabled(join, false));
+        // #8821: a seat with nothing to choose waits; it can never join and its title says so, with the same countdown
+        join.join_waiting = true; join.join_allowed = false; join.choice_ready = join.auto_allowed = false;
+        assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_WAITING 12");
+        assert(!battle_join_enabled(join, false));
     }
     // An empty or TBD authored number (Thrawn's Revenge: <AI_Combat_Power></AI_Combat_Power>) keeps the default
     // and never refuses; other text reads as the retail float parse (AU-80, AU-82).
@@ -62,6 +68,52 @@ int main() {
     assert(!campaign_bounty_visible(CampaignBounty{false,false,"zero"}));
     assert(campaign_bounty_visible(CampaignBounty{false,true,"zero"}));
     assert(campaign_bounty_visible(CampaignBounty{true,false,"positive"}));
+
+    // #8802: a prompt button that does nothing says why. The four states of the prompt: normal, disabled, refused, timeout.
+    {
+        BattleDialogView prompt; prompt.phase = BattleDialogPhase::choice; prompt.involved = prompt.choice_ready = true;
+        prompt.fight_allowed = prompt.auto_allowed = prompt.tactical_available = true;
+        // Normal (voter): both buttons work and the prompt stays silent.
+        assert(battle_prompt_notice_key(prompt).empty());
+        assert(battle_press_refusal(prompt, BattleChoice::fight, false) == BattleClickRefusal::none);
+        assert(battle_press_refusal(prompt, BattleChoice::auto_resolve, false) == BattleClickRefusal::none);
+        // A press after a choice was sent meets the dialog's own latch, and the latch is not a standing sentence.
+        assert(battle_press_refusal(prompt, BattleChoice::fight, true) == BattleClickRefusal::already_sent);
+        assert(battle_prompt_notice_key(prompt).empty());
+        // Disabled (forced tactical): Auto-Resolve says why, Begin keeps working.
+        prompt.auto_refusal = BattleClickRefusal::forced_tactical; prompt.auto_allowed = false;
+        assert(battle_prompt_notice_key(prompt) == "TEXT_EAWR_BATTLE_FORCED_TACTICAL");
+        assert(battle_press_refusal(prompt, BattleChoice::auto_resolve, false) == BattleClickRefusal::forced_tactical);
+        assert(battle_press_refusal(prompt, BattleChoice::fight, false) == BattleClickRefusal::none);
+        // Refused (a co-op teammate after the side's first choice): both buttons carry the vote sentence.
+        prompt.fight_refusal = prompt.auto_refusal = BattleClickRefusal::side_voted_begin;
+        assert(battle_prompt_notice_key(prompt) == "TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN");
+        prompt.fight_refusal = prompt.auto_refusal = BattleClickRefusal::side_voted_auto;
+        assert(battle_prompt_notice_key(prompt) == "TEXT_EAWR_BATTLE_SIDE_CHOSE_AUTO");
+        assert(battle_press_refusal(prompt, BattleChoice::fight, true) == BattleClickRefusal::side_voted_auto);
+        // Timeout: the deadline sentence.
+        prompt.fight_refusal = prompt.auto_refusal = BattleClickRefusal::timeout_passed;
+        assert(battle_prompt_notice_key(prompt) == "TEXT_EAWR_BATTLE_TIME_UP");
+        // Read-only: a bystander's panel.
+        prompt.fight_refusal = prompt.auto_refusal = BattleClickRefusal::read_only; prompt.involved = false;
+        assert(battle_prompt_notice_key(prompt) == "TEXT_EAWR_BATTLE_NOT_IN_FIGHT");
+        // Not ready and unavailable are transient: no standing sentence, the sentence follows a press.
+        prompt.fight_refusal = prompt.auto_refusal = BattleClickRefusal::not_ready;
+        assert(battle_prompt_notice_key(prompt).empty());
+        assert(battle_refusal_text_key(BattleClickRefusal::not_ready) == "TEXT_EAWR_BATTLE_NOT_READY");
+        // The sentence belongs to the choice prompt only, and every reason has a distinct trace name and a text key.
+        prompt.fight_refusal = BattleClickRefusal::side_voted_begin; prompt.phase = BattleDialogPhase::progress;
+        assert(battle_prompt_notice_key(prompt).empty());
+        assert(battle_press_refusal(prompt, BattleChoice::fight, false) == BattleClickRefusal::none);
+        std::set<std::string_view> names, keys;
+        for (auto reason : {BattleClickRefusal::none, BattleClickRefusal::read_only, BattleClickRefusal::not_ready,
+                BattleClickRefusal::side_voted_begin, BattleClickRefusal::side_voted_auto, BattleClickRefusal::timeout_passed,
+                BattleClickRefusal::forced_tactical, BattleClickRefusal::already_sent, BattleClickRefusal::unavailable}) {
+            assert(names.insert(battle_refusal_name(reason)).second);
+            if (reason != BattleClickRefusal::none) assert(keys.insert(battle_refusal_text_key(reason)).second);
+        }
+        assert(battle_refusal_text_key(BattleClickRefusal::none).empty() && names.size() == 9 && keys.size() == 8);
+    }
     view.phase = BattleDialogPhase::choice;
     bool submitted{};
     unsigned calls{};

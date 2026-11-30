@@ -1,5 +1,5 @@
 function Lib_Helper()
-	local all = Find_All_Objects_Of_Type("Fixture_Ship")
+	local all = Find_All_Objects_With_Hint("Fixture_Ship")
 	return all
 end
 

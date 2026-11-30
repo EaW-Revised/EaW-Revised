@@ -549,6 +549,40 @@ void child_scripts_and_failure() {
     expect(!failed.step(executor) && !failed.submit({{failed.completed_tick(), {1}, 1}, galactic::PauseGalaxy{}}), "failed session isolates every subsequent tick/input");
 }
 
+// A battle script's faults reach the galactic step's diagnostics, which the log and the degradation summary read: the
+// same fault of several instances in one step is one line with their count, and the battle goes on.
+void child_script_faults_reach_the_galactic_tick() {
+    namespace auth = eawr::script::authoritative;
+    const auto setup = eawr::campaign::build_synthetic_campaign(coop_campaign()).value();
+    const auto record = conflict_record(setup);
+    const auto content = battle_content(record);
+    const eawr::sim::InlineExecutor executor;
+    auth::SessionConfig config; config.seed = campaign::child_seed(11, record.id);
+    auth::ModuleManifest manifest;
+    expect(static_cast<bool>(manifest.add("child.lua",
+        "function Main() error('synthetic lookup failure') end\nCreate_Thread('Main')\n")), "failing child module is admitted");
+    auto host = auth::ScriptScheduler::create(config, std::move(manifest));
+    expect(static_cast<bool>(host), "child script host is created");
+    if (!host) return;
+    expect(host.value().create_instance(1, "child.lua") && host.value().create_instance(2, "child.lua"), "two failing instances");
+    auto game = GameSession::create(setup).value();
+    expect(static_cast<bool>(game.stage_battle(record, content, std::move(host).value())), "failing scripts stage on the child");
+    std::vector<eawr::core::Diagnostic> forwarded;
+    for (int i = 0; i < 6; ++i) {
+        auto tick = game.step(executor);
+        expect(static_cast<bool>(tick), "a failing battle script never stops the galactic step");
+        if (!tick) return;
+        for (const auto& row : tick.value().diagnostics)
+            if (row.message.find("synthetic lookup failure") != std::string::npos) forwarded.push_back(row);
+    }
+    expect(forwarded.size() == 1, "the battle script fault reaches the galactic step once");
+    if (forwarded.size() != 1) return;
+    expect(forwarded.front().code == "EAWR-SCRIPT-0211" && forwarded.front().severity == eawr::core::Severity::error
+        && forwarded.front().message.starts_with("battle script at tick ")
+        && forwarded.front().message.find("(2 instances)") != std::string::npos,
+        "the forwarded line keeps the script error code and counts the instances that hit it");
+}
+
 namespace lockstep = eawr::testing::lockstep;
 using Adapter = lockstep::GameSessionAdapter;
 using LoopbackPeer = lockstep::Peer<Adapter>;
@@ -744,6 +778,7 @@ int case_galactic_game_session_tests() {
     battle_context_hash();
     container_result_and_invalid_allocator();
     child_scripts_and_failure();
+    child_script_faults_reach_the_galactic_tick();
     game_session_loopback();
     if (failures != 0) {
         std::cerr << failures << " game session check(s) failed\n";

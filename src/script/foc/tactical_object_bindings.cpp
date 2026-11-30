@@ -180,8 +180,9 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
             return object_call_error("Disable_Capture", (type != nullptr ? type->name : std::string("object")) +
                 " isn't captureable to begin with - no capture point behavior.");
         }
-        context.report(authoritative::codes::unsupported_api,
-            "Disable_Capture skipped: the capture-disable switch of a capture point is not hosted");
+        // SCP-01: simulation state (the capture service reads it): one replayed command, applied next tick.
+        context.issue_command(std::string(verb_disable_capture),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
         return none();
     });
 
@@ -267,6 +268,57 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
                 made.push_back(handle(handle_game_object, unit.id));
         return one(Value{std::move(made)});
     });
+    // Reinforce_Unit(type, position, player[, flag[, flag]]) (debug build, #8632). At least three arguments; the player must be
+    // a player and the type an object type handle (a name string is a script error), the position anything that gives one.
+    // A battle with no parent galactic mode (a skirmish) takes the unit into the player's reinforcement pool and brings it
+    // in at the position: here the same ordered creation Spawn_Unit makes (the nearest free spot, the arrival sequence of a
+    // reinforcement). The call answers a block: IsFinished is true once the unit stands in the world, Result answers the
+    // units (a list of objects; false until then). Deviations: the original's block also waits for the arrival transport's
+    // unloading signal, and a fourth argument of obey-the-reinforcement-rules (room and a valid arrival point, searched on
+    // a ring around the position) is not modelled. A `false` position (the pool-only form), a battle that has a parent
+    // galactic mode and a land battle each answer nothing and report a counted unsupported_api note.
+    global("Reinforce_Unit", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() < 3) return fail("Reinforce_Unit -- Invalid number of parameters.");
+        const auto* owner = as_handle(arguments[2], handle_player);
+        if (owner == nullptr) return fail("Reinforce_Unit -- Invalid parameter for player.");
+        const auto* kind = as_handle(arguments[0], handle_type);
+        if (kind == nullptr) return fail("Reinforce_Unit -- Invalid parameter for type.");
+        if (std::holds_alternative<bool>(arguments[1].data)) {
+            context.report(authoritative::codes::unsupported_api,
+                "Reinforce_Unit skipped: the pool-only form (a false position) is not hosted");
+            return none();
+        }
+        auto position = position_of(*host, arguments[1]);
+        if (!position) if (const auto pending = pending_created_object(*host, context, arguments[1])) position = pending->position;
+        if (!position) return fail("Reinforce_Unit -- Invalid position parameter.");
+        if (host->setup.perception.campaign_game || host->setup.domain != tactical::BattleDomain::space) {
+            context.report(authoritative::codes::unsupported_api, host->setup.domain != tactical::BattleDomain::space
+                ? "Reinforce_Unit skipped: land reinforcement through a script is not hosted"
+                : "Reinforce_Unit skipped: reinforcement in a battle with a parent galactic mode is not hosted");
+            return none();
+        }
+        const auto identity = stage_script_creation(host, context, "Reinforce_Unit", host->type(kind->id), position, owner, true);
+        if (!identity) return core::Result<ValueList>::failure(identity.error());
+        return one(handle(handle_reinforce_block, identity.value()));
+    });
+    // The reinforcement block's methods: the units stand once the ordered commit has made the first one.
+    for (const std::string_view name : {"IsFinished", "Result"}) {
+        const bool finished_only = name == "IsFinished";
+        const auto block_method = [host, finished_only](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+            const auto* block = as_handle(arguments[0], handle_reinforce_block);
+            const bool standing = block != nullptr && host->view != nullptr && host->view->find(block->id) != nullptr;
+            if (finished_only) return one(boolean(standing));
+            if (!standing) return one(boolean(false));
+            std::vector<authoritative::Value> made;
+            // The block's objects answer to their script references (base + k), as Spawn_Unit's list does.
+            for (std::uint64_t member = 0; member < tactical::script_reference_member_limit; ++member) {
+                const ViewUnit* unit = host->view->find(block->id + member);
+                if (unit != nullptr && !unit->container) made.push_back(handle(handle_game_object, block->id + member));
+            }
+            return one(authoritative::Value{std::move(made)});
+        };
+        if (auto added = scripts.register_method(handle_reinforce_block, name, block_method); !added) errors.push_back(added.error());
+    }
     // Spawn_Special_Weapon(type, player): exactly these two arguments, the type a name string. The object stands at the
     // battle's special-weapon source (the first source object in map data order; the origin when the map has none) and
     // the call answers that one object.

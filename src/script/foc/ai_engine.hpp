@@ -1414,6 +1414,8 @@ private:
     [[nodiscard]] Real power(const ViewUnit& unit) const;
     void issue_move(const Plan& plan, const ViewUnit& unit, const math::Vec3& destination);
     void issue_attack(const Plan& plan, const ViewUnit& unit, sim::EntityId target);
+    // WTA-21: TaskForce.Set_Targeting_Priorities gives one member the combat table's priority set `set`.
+    void issue_targeting_set(const Plan& plan, const ViewUnit& unit, std::uint32_t set);
     // FH-40: an attack-move or guard of `target`, or of `destination` when it is zero.
     void issue_order(const Plan& plan, const ViewUnit& unit, std::string_view verb, sim::EntityId target,
         const math::Vec3& destination);

@@ -11,7 +11,7 @@ view, not a census of tags used in a particular battle.
 
 ## What is used and what is not
 
-The registry covers 24,207 class/tag pairs. It records 2,861 as applied and 2,599 as partly applied; 17,622 still need implementation. Parsing a value alone does not count as using it.
+The registry covers 24,207 class/tag pairs. It records 2,865 as applied and 2,599 as partly applied; 17,618 still need implementation. Parsing a value alone does not count as using it.
 
 The remaining pairs are 434 presentation-later, 482 foc-ignores, 75 deferred, 11 by-design, 119 land-or-galactic, 4 multiplayer. Scope labels describe postponed work, not proof that the game ignores those values.
 
@@ -20,7 +20,7 @@ By area (all scopes):
 - **ai**: 460 pairs; 69 applied, 82 partial, 277 todo, 32 ignored, replaced, deferred or outside space skirmish.
 - **combat**: 9,395 pairs; 939 applied, 873 partial, 7,489 todo, 94 ignored, replaced, deferred or outside space skirmish.
 - **data**: 2,442 pairs; 83 applied, 107 partial, 2,194 todo, 58 ignored, replaced, deferred or outside space skirmish.
-- **economy**: 2,330 pairs; 500 applied, 473 partial, 1,230 todo, 127 ignored, replaced, deferred or outside space skirmish.
+- **economy**: 2,330 pairs; 504 applied, 473 partial, 1,226 todo, 127 ignored, replaced, deferred or outside space skirmish.
 - **fighters**: 701 pairs; 18 applied, 118 partial, 528 todo, 37 ignored, replaced, deferred or outside space skirmish.
 - **movement**: 1,752 pairs; 133 applied, 215 partial, 1,321 todo, 83 ignored, replaced, deferred or outside space skirmish.
 - **presentation**: 7,127 pairs; 1,119 applied, 731 partial, 4,583 todo, 694 ignored, replaced, deferred or outside space skirmish.
@@ -56,9 +56,9 @@ Each area's tables below name the missing kinds, current consumers and tracking 
 
 | Status | Space skirmish | Everything |
 |---|---:|---:|
-| applied | 2861 | 2861 |
+| applied | 2865 | 2865 |
 | partial | 2599 | 2599 |
-| todo | 17622 | 17622 |
+| todo | 17618 | 17618 |
 | presentation-later | 0 | 434 |
 | foc-ignores | 482 | 482 |
 | deferred | 75 | 75 |

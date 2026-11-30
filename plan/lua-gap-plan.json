@@ -271,7 +271,6 @@
    "kind": "global",
    "family": "find",
    "names": [
-    "Find_All_Objects_Of_Type",
     "Find_All_Objects_With_Hint",
     "Find_Best_Local_Threat_Center",
     "Find_Nearest",
@@ -2902,7 +2901,6 @@
    "names": [
     "Set",
     "Set_Black_Market_Tutorial",
-    "Set_Cannot_Be_Killed",
     "Set_Check_Contested_Space",
     "Set_Dialog",
     "Set_Event_Parameter",
@@ -2920,21 +2918,6 @@
    "score": 31784
   },
   {
-   "id": "tactical_story.member.override",
-   "host": "tactical_story",
-   "kind": "member",
-   "family": "override",
-   "names": [
-    "Override_Max_Speed"
-   ],
-   "owner_lane": "sk",
-   "mods_blocked": 10,
-   "order": 2,
-   "severity": "high",
-   "call_sites": 1002,
-   "score": 10020
-  },
-  {
    "id": "tactical_story.member.prevent",
    "host": "tactical_story",
    "kind": "member",
@@ -2944,7 +2927,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 3,
+   "order": 2,
    "severity": "high",
    "call_sites": 989,
    "score": 9890
@@ -2960,7 +2943,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 4,
+   "order": 3,
    "severity": "high",
    "call_sites": 978,
    "score": 9780
@@ -2975,7 +2958,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 5,
+   "order": 4,
    "severity": "high",
    "call_sites": 660,
    "score": 6600
@@ -2990,7 +2973,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 6,
+   "order": 5,
    "severity": "high",
    "call_sites": 603,
    "score": 6030
@@ -3005,7 +2988,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 7,
+   "order": 6,
    "severity": "high",
    "call_sites": 564,
    "score": 5640
@@ -3021,7 +3004,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 8,
+   "order": 7,
    "severity": "high",
    "call_sites": 534,
    "score": 5340
@@ -3036,7 +3019,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 9,
+   "order": 8,
    "severity": "high",
    "call_sites": 511,
    "score": 5110
@@ -3052,7 +3035,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 10,
+   "order": 9,
    "severity": "high",
    "call_sites": 371,
    "score": 3710
@@ -3067,7 +3050,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 11,
+   "order": 10,
    "severity": "high",
    "call_sites": 339,
    "score": 3390
@@ -3082,7 +3065,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 12,
+   "order": 11,
    "severity": "high",
    "call_sites": 335,
    "score": 3350
@@ -3098,25 +3081,10 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 13,
+   "order": 12,
    "severity": "high",
    "call_sites": 389,
    "score": 3166
-  },
-  {
-   "id": "tactical_story.global.reinforce",
-   "host": "tactical_story",
-   "kind": "global",
-   "family": "reinforce",
-   "names": [
-    "Reinforce_Unit"
-   ],
-   "owner_lane": "sk",
-   "mods_blocked": 10,
-   "order": 14,
-   "severity": "high",
-   "call_sites": 296,
-   "score": 2960
   },
   {
    "id": "tactical_story.member.suspend",
@@ -3128,7 +3096,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 8,
-   "order": 15,
+   "order": 13,
    "severity": "high",
    "call_sites": 360,
    "score": 2880
@@ -3143,7 +3111,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 8,
-   "order": 16,
+   "order": 14,
    "severity": "high",
    "call_sites": 329,
    "score": 2632
@@ -3158,7 +3126,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 17,
+   "order": 15,
    "severity": "high",
    "call_sites": 238,
    "score": 2380
@@ -3173,7 +3141,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 18,
+   "order": 16,
    "severity": "high",
    "call_sites": 236,
    "score": 2360
@@ -3188,7 +3156,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 19,
+   "order": 17,
    "severity": "high",
    "call_sites": 221,
    "score": 2210
@@ -3203,7 +3171,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 20,
+   "order": 18,
    "severity": "high",
    "call_sites": 194,
    "score": 1940
@@ -3218,7 +3186,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 21,
+   "order": 19,
    "severity": "high",
    "call_sites": 189,
    "score": 1890
@@ -3235,7 +3203,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 22,
+   "order": 20,
    "severity": "high",
    "call_sites": 187,
    "score": 1870
@@ -3250,7 +3218,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 23,
+   "order": 21,
    "severity": "high",
    "call_sites": 185,
    "score": 1850
@@ -3266,7 +3234,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 24,
+   "order": 22,
    "severity": "high",
    "call_sites": 172,
    "score": 1720
@@ -3281,7 +3249,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 25,
+   "order": 23,
    "severity": "high",
    "call_sites": 150,
    "score": 1500
@@ -3296,7 +3264,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 26,
+   "order": 24,
    "severity": "high",
    "call_sites": 150,
    "score": 1500
@@ -3311,7 +3279,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 27,
+   "order": 25,
    "severity": "high",
    "call_sites": 136,
    "score": 1360
@@ -3326,7 +3294,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 28,
+   "order": 26,
    "severity": "high",
    "call_sites": 66,
    "score": 660
@@ -3341,25 +3309,10 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 29,
+   "order": 27,
    "severity": "high",
    "call_sites": 60,
    "score": 600
-  },
-  {
-   "id": "tactical_object.global.reinforce",
-   "host": "tactical_object",
-   "kind": "global",
-   "family": "reinforce",
-   "names": [
-    "Reinforce_Unit"
-   ],
-   "owner_lane": "sk",
-   "mods_blocked": 10,
-   "order": 30,
-   "severity": "high",
-   "call_sites": 57,
-   "score": 570
   },
   {
    "id": "tactical_story.member.unlock",
@@ -3371,7 +3324,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 3,
-   "order": 31,
+   "order": 28,
    "severity": "high",
    "call_sites": 178,
    "score": 534
@@ -3387,7 +3340,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 32,
+   "order": 29,
    "severity": "high",
    "call_sites": 59,
    "score": 516
@@ -3402,7 +3355,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 33,
+   "order": 30,
    "severity": "high",
    "call_sites": 48,
    "score": 480
@@ -3413,7 +3366,6 @@
    "kind": "member",
    "family": "set",
    "names": [
-    "Set_Cannot_Be_Killed",
     "Set_Check_Contested_Space",
     "Set_Event_Parameter",
     "Set_Importance",
@@ -3421,7 +3373,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 9,
-   "order": 34,
+   "order": 31,
    "severity": "high",
    "call_sites": 66,
    "score": 444
@@ -3436,7 +3388,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 3,
-   "order": 35,
+   "order": 32,
    "severity": "high",
    "call_sites": 146,
    "score": 438
@@ -3451,7 +3403,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 36,
+   "order": 33,
    "severity": "high",
    "call_sites": 42,
    "score": 420
@@ -3466,7 +3418,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 37,
+   "order": 34,
    "severity": "high",
    "call_sites": 36,
    "score": 360
@@ -3481,25 +3433,10 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 38,
+   "order": 35,
    "severity": "high",
    "call_sites": 33,
    "score": 330
-  },
-  {
-   "id": "tactical_object.member.override",
-   "host": "tactical_object",
-   "kind": "member",
-   "family": "override",
-   "names": [
-    "Override_Max_Speed"
-   ],
-   "owner_lane": "sk",
-   "mods_blocked": 10,
-   "order": 39,
-   "severity": "high",
-   "call_sites": 27,
-   "score": 270
   },
   {
    "id": "tactical_story.global.zoom",
@@ -3511,7 +3448,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 40,
+   "order": 36,
    "severity": "high",
    "call_sites": 25,
    "score": 250
@@ -3526,7 +3463,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 41,
+   "order": 37,
    "severity": "high",
    "call_sites": 21,
    "score": 210
@@ -3544,7 +3481,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 8,
-   "order": 42,
+   "order": 38,
    "severity": "high",
    "call_sites": 24,
    "score": 178
@@ -3559,7 +3496,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 43,
+   "order": 39,
    "severity": "high",
    "call_sites": 17,
    "score": 170
@@ -3574,7 +3511,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 44,
+   "order": 40,
    "severity": "high",
    "call_sites": 12,
    "score": 120
@@ -3589,7 +3526,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 45,
+   "order": 41,
    "severity": "high",
    "call_sites": 12,
    "score": 120
@@ -3604,7 +3541,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 46,
+   "order": 42,
    "severity": "high",
    "call_sites": 12,
    "score": 120
@@ -3619,7 +3556,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 47,
+   "order": 43,
    "severity": "high",
    "call_sites": 12,
    "score": 120
@@ -3634,7 +3571,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 48,
+   "order": 44,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -3649,7 +3586,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 49,
+   "order": 45,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -3664,7 +3601,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
-   "order": 50,
+   "order": 46,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -3679,7 +3616,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 8,
-   "order": 51,
+   "order": 47,
    "severity": "high",
    "call_sites": 13,
    "score": 104
@@ -3694,7 +3631,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 3,
-   "order": 52,
+   "order": 48,
    "severity": "high",
    "call_sites": 31,
    "score": 93
@@ -3709,7 +3646,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 4,
-   "order": 53,
+   "order": 49,
    "severity": "high",
    "call_sites": 20,
    "score": 80
@@ -3724,7 +3661,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 54,
+   "order": 50,
    "severity": "high",
    "call_sites": 35,
    "score": 61
@@ -3739,7 +3676,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 55,
+   "order": 51,
    "severity": "high",
    "call_sites": 27,
    "score": 54
@@ -3754,7 +3691,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 5,
-   "order": 56,
+   "order": 52,
    "severity": "high",
    "call_sites": 8,
    "score": 40
@@ -3769,7 +3706,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 4,
-   "order": 57,
+   "order": 53,
    "severity": "high",
    "call_sites": 9,
    "score": 36
@@ -3784,7 +3721,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 3,
-   "order": 58,
+   "order": 54,
    "severity": "high",
    "call_sites": 9,
    "score": 27
@@ -3799,7 +3736,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 59,
+   "order": 55,
    "severity": "high",
    "call_sites": 12,
    "score": 24
@@ -3815,7 +3752,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 60,
+   "order": 56,
    "severity": "high",
    "call_sites": 12,
    "score": 23
@@ -3831,7 +3768,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 61,
+   "order": 57,
    "severity": "high",
    "call_sites": 10,
    "score": 17
@@ -3846,7 +3783,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 4,
-   "order": 62,
+   "order": 58,
    "severity": "high",
    "call_sites": 4,
    "score": 16
@@ -3861,7 +3798,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 63,
+   "order": 59,
    "severity": "high",
    "call_sites": 7,
    "score": 14
@@ -3876,7 +3813,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 64,
+   "order": 60,
    "severity": "high",
    "call_sites": 13,
    "score": 13
@@ -3891,7 +3828,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 65,
+   "order": 61,
    "severity": "high",
    "call_sites": 6,
    "score": 12
@@ -3907,7 +3844,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 3,
-   "order": 66,
+   "order": 62,
    "severity": "high",
    "call_sites": 4,
    "score": 10
@@ -3922,7 +3859,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 67,
+   "order": 63,
    "severity": "high",
    "call_sites": 5,
    "score": 10
@@ -3937,7 +3874,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 3,
-   "order": 68,
+   "order": 64,
    "severity": "high",
    "call_sites": 3,
    "score": 9
@@ -3952,7 +3889,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 3,
-   "order": 69,
+   "order": 65,
    "severity": "high",
    "call_sites": 3,
    "score": 9
@@ -3967,7 +3904,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 70,
+   "order": 66,
    "severity": "high",
    "call_sites": 4,
    "score": 8
@@ -3982,7 +3919,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 71,
+   "order": 67,
    "severity": "high",
    "call_sites": 4,
    "score": 8
@@ -3997,24 +3934,9 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 72,
+   "order": 68,
    "severity": "high",
    "call_sites": 8,
-   "score": 8
-  },
-  {
-   "id": "tactical_plan_space.global.reinforce",
-   "host": "tactical_plan_space",
-   "kind": "global",
-   "family": "reinforce",
-   "names": [
-    "Reinforce_Unit"
-   ],
-   "owner_lane": "sk",
-   "mods_blocked": 2,
-   "order": 73,
-   "severity": "high",
-   "call_sites": 4,
    "score": 8
   },
   {
@@ -4027,7 +3949,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 74,
+   "order": 69,
    "severity": "high",
    "call_sites": 7,
    "score": 7
@@ -4043,7 +3965,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 75,
+   "order": 70,
    "severity": "high",
    "call_sites": 7,
    "score": 7
@@ -4058,7 +3980,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 76,
+   "order": 71,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -4074,7 +3996,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 77,
+   "order": 72,
    "severity": "high",
    "call_sites": 4,
    "score": 6
@@ -4089,7 +4011,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 78,
+   "order": 73,
    "severity": "high",
    "call_sites": 3,
    "score": 6
@@ -4104,7 +4026,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 79,
+   "order": 74,
    "severity": "high",
    "call_sites": 6,
    "score": 6
@@ -4119,7 +4041,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 80,
+   "order": 75,
    "severity": "high",
    "call_sites": 2,
    "score": 4
@@ -4134,7 +4056,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 81,
+   "order": 76,
    "severity": "high",
    "call_sites": 4,
    "score": 4
@@ -4149,7 +4071,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 2,
-   "order": 82,
+   "order": 77,
    "severity": "high",
    "call_sites": 2,
    "score": 4
@@ -4164,7 +4086,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 83,
+   "order": 78,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -4179,7 +4101,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 84,
+   "order": 79,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -4194,7 +4116,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 85,
+   "order": 80,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -4209,7 +4131,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 86,
+   "order": 81,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -4224,7 +4146,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 87,
+   "order": 82,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -4239,7 +4161,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 88,
+   "order": 83,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -4254,7 +4176,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 89,
+   "order": 84,
    "severity": "high",
    "call_sites": 1,
    "score": 1
@@ -4269,7 +4191,7 @@
    ],
    "owner_lane": "sk",
    "mods_blocked": 1,
-   "order": 90,
+   "order": 85,
    "severity": "high",
    "call_sites": 1,
    "score": 1

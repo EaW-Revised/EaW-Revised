@@ -332,7 +332,7 @@ void test_hero_damage_modes() {
                     tactical::DamagePayload{units(100), tactical::hull_target}))), "WHE-51: privileged script hit submits");
             }
             if (scenario == 3) expect(static_cast<bool>(session.submit(command(2, 1, 3, 1,
-                tactical::DamagePayload{units(100000), tactical::hull_target}))), "WHE-51: source removal submits");
+                tactical::DamagePayload{units(10000), tactical::hull_target}))), "WHE-51: source removal submits");
             std::vector<std::string> hashes;
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             unsigned hits = 0;
@@ -562,6 +562,119 @@ void test_fire_range_bonus() {
     }
 }
 
+
+void test_script_cannot_be_killed() {
+    // SCK-01: a lethal hit on a unit flagged by Lua Set_Cannot_Be_Killed leaves its hull at what it was before the hit (at least
+    // 1); a hit that does not kill is applied whole; an unflagged unit dies. The flag command is idempotent, replays through
+    // opcode 51 and gives the same hashes on 1 and 8 workers.
+    auto table = durability();
+    auto hull = table.profiles.front();
+    hull.max_shields = Fixed{};
+    for (const bool flagged : {false, true}) {
+        tactical::Hit hit;
+        hit.amount = units(10000);
+        hit.target_cannot_be_killed = flagged;
+        auto health = tactical::full_durability(hull);
+        const auto before = health.hull;
+        const auto applied = tactical::apply_hit(hull, *table.damage, health, hit, 0);
+        expect(applied && applied.value().damage.unit_destroyed == !flagged && (health.hull == before) == flagged
+                && (flagged || health.hull.raw() == 0),
+            flagged ? "SCK-01: a lethal hit on a flagged unit leaves its hull at the value before the hit"
+                    : "SCK-01: an unflagged unit is destroyed by the same hit");
+        tactical::Hit light;
+        light.amount = units(1);
+        light.target_cannot_be_killed = flagged;
+        auto scratched = tactical::full_durability(hull);
+        const auto light_before = scratched.hull;
+        const auto light_applied = tactical::apply_hit(hull, *table.damage, scratched, light, 0);
+        expect(light_applied && scratched.hull.raw() < light_before.raw() && !light_applied.value().damage.unit_destroyed,
+            "SCK-01: a hit that does not kill is applied whole, flag or not");
+    }
+    {
+        // A unit already below 1 hull is put back to 1, not to its smaller health (max(1, before)).
+        tactical::Hit hit;
+        hit.amount = units(10000);
+        hit.target_cannot_be_killed = true;
+        auto health = tactical::full_durability(hull);
+        health.hull = Fixed::from_raw(Fixed::scale / 2);
+        const auto applied = tactical::apply_hit(hull, *table.damage, health, hit, 0);
+        expect(applied && health.hull == units(1) && !applied.value().damage.unit_destroyed,
+            "SCK-01: the restored health is at least 1");
+    }
+
+    std::vector<std::string> baseline;
+    for (const std::size_t workers : {1U, 8U}) {
+        auto raw_health = durability();
+        raw_health.profiles.front().max_shields = Fixed{};
+        const auto run = [&](const unsigned scenario, std::vector<std::string>& hashes) -> bool {
+            auto created = tactical::TacticalSession::create(setup(), {}, raw_health);
+            expect(static_cast<bool>(created), "SCK-01: session creates");
+            if (!created) return false;
+            auto session = std::move(created).value();
+            // Scenario 0: no flag. 1: set twice. 2: set then cleared. 3: set on a unit id that is not alive.
+            std::uint64_t sequence = 0;
+            if (scenario == 1 || scenario == 2) {
+                expect(static_cast<bool>(session.submit(command(2, 1, sequence++, 1, tactical::ScriptCannotBeKilledPayload{true}))),
+                    "SCK-01: the flag command submits");
+                expect(static_cast<bool>(session.submit(command(3, 1, sequence++, 1, tactical::ScriptCannotBeKilledPayload{true}))),
+                    "SCK-01: a second set submits");
+            }
+            if (scenario == 2) expect(static_cast<bool>(session.submit(command(6, 1, sequence++, 1, tactical::ScriptCannotBeKilledPayload{false}))),
+                "SCK-01: the clear command submits");
+            if (scenario == 3) expect(static_cast<bool>(session.submit(command(2, 1, sequence++, 99, tactical::ScriptCannotBeKilledPayload{true}))),
+                "SCK-01: a command naming no live unit still submits");
+            expect(static_cast<bool>(session.submit(command(8, 1, sequence++, 1,
+                tactical::DamagePayload{units(10000), tactical::hull_target}))),
+                "SCK-01: lethal script damage submits");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            for (unsigned frame = 0; frame < 12; ++frame) {
+                const auto step = session.step(executor);
+                expect(static_cast<bool>(step), "SCK-01: step succeeds");
+                if (!step) return false;
+                hashes.push_back(step.value().state_sha256);
+            }
+            const auto final = session.durability_state(1);
+            // Only a unit that carries the flag when the damage lands survives it.
+            const bool survives = scenario == 1;
+            expect(survives ? (final && final->hull.raw() > 0) : !final || final->hull.raw() == 0,
+                survives ? "SCK-01: a flagged unit survives lethal script damage"
+                         : "SCK-01: an unflagged, cleared or unknown-target unit does not");
+            if (scenario == 1) {
+                const auto bytes = tactical::write_replay(session.record());
+                expect(static_cast<bool>(bytes), "SCK-01: the replay with opcode 51 writes");
+                if (bytes) {
+                    const auto parsed = tactical::parse_replay(bytes.value());
+                    bool found = false;
+                    if (parsed) for (const auto& recorded : parsed.value().commands)
+                        if (const auto* payload = std::get_if<tactical::ScriptCannotBeKilledPayload>(&recorded.payload))
+                            found = found || (payload->enabled && recorded.units == std::vector<eawr::sim::EntityId>{1});
+                    expect(found, "SCK-01: opcode 51 round-trips through the replay writer and parser");
+                }
+                const auto checkpoint = session.save_checkpoint_state();
+                expect(static_cast<bool>(checkpoint), "SCK-01: a flagged session checkpoints");
+                if (checkpoint) {
+                    auto fresh = tactical::TacticalSession::from_replay(session.record(), {}, raw_health);
+                    expect(static_cast<bool>(fresh), "SCK-01: the checkpoint factory succeeds");
+                    if (fresh) {
+                        auto restored = std::move(fresh).value();
+                        expect(static_cast<bool>(restored.load_checkpoint_state(checkpoint.value())), "SCK-01: a flagged checkpoint loads");
+                        const auto recaptured = restored.save_checkpoint_state();
+                        expect(recaptured && recaptured.value() == checkpoint.value(),
+                            "SCK-01: the checkpoint round trip keeps its canonical bytes");
+                    }
+                }
+            }
+            return true;
+        };
+        std::vector<std::string> flagged_hashes, plain_hashes;
+        if (!run(1, flagged_hashes) || !run(0, plain_hashes)) return;
+        std::vector<std::string> cleared_hashes, unknown_hashes;
+        if (!run(2, cleared_hashes) || !run(3, unknown_hashes)) return;
+        expect(flagged_hashes != plain_hashes, "SCK-01: the flag changes the world state it guards");
+        if (baseline.empty()) baseline = flagged_hashes;
+        else expect(baseline == flagged_hashes, "SCK-01: the flagged run agrees on 1 and 8 workers");
+    }
+}
 
 void test_script_invulnerable() {
     // TL-03: the Lua Make_Invulnerable flag blocks combat and environment damage (DG-40), leaves privileged
@@ -914,7 +1027,7 @@ void test_script_change_owner_edges() {
         expect(static_cast<bool>(created), "Change_Owner: dead-unit fixture creates");
         if (created) {
             auto world = std::move(created).value();
-            expect(static_cast<bool>(world.submit(command(4, 1, 0, 1, tactical::DamagePayload{units(100000), tactical::hull_target}))),
+            expect(static_cast<bool>(world.submit(command(4, 1, 0, 1, tactical::DamagePayload{units(10000), tactical::hull_target}))),
                 "Change_Owner: lethal damage submits");
             expect(static_cast<bool>(world.submit(command(4, 1, 1, 1, tactical::ScriptChangeOwnerPayload{2}))),
                 "Change_Owner: same-tick change submits");
@@ -1455,6 +1568,119 @@ void test_script_layering() {
     }
 }
 
+void test_script_hide_arrival_show() {
+    // TL-14, TL-17, WR-37 (legacy #8799): a script Hide(true) hides the same model a hyperspace arrival hides and shows, so
+    // the arrival's show frame clears it, and so does a Cancel_Hyperspace that ends the arrival. The eaw-layerz pattern:
+    // Hide(true), Teleport(position), Cinematic_Hyperspace_In(1) in one tick; the ship is hidden while it arrives and seen
+    // from the show frame on. A Hide(true) in the show frame itself, or after the arrival, stays. Checkpointed mid-arrival
+    // (the load clears the flag at the same frame), replayed from the record, and equal at 1/2/4/8 workers.
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        auto initial = setup();
+        initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+            {2, frigate_type, 1, at(2400, 1200), math::identity_quat(), {}},
+            {3, plain_type, 2, at(-2400, 0), math::identity_quat(), {}},
+            {4, frigate_type, 1, at(-2400, 2400), math::identity_quat(), {}},
+            {5, frigate_type, 1, at(2400, -2400), math::identity_quat(), {}}};
+        auto created = tactical::TacticalSession::create(initial, {}, durability(), motion());
+        expect(static_cast<bool>(created), "hide show: fixture creates");
+        if (!created) continue;
+        auto world = std::move(created).value();
+        std::optional<tactical::TacticalSession> loaded; // the mid-arrival checkpoint, stepped alongside
+        std::uint64_t sequence = 0;
+        const auto submit = [&](const std::uint64_t tick, const eawr::sim::EntityId unit, tactical::CommandPayload payload) {
+            const auto order = command(tick, 1, sequence++, unit, std::move(payload));
+            expect(static_cast<bool>(world.submit(order)), "hide show: command submits");
+            if (loaded) expect(static_cast<bool>(loaded->submit(order)), "hide show: the loaded session takes the command");
+        };
+        submit(2, 2, tactical::ScriptHidePayload{true});
+        submit(2, 2, tactical::ScriptHidePayload{true});
+        submit(2, 2, tactical::ScriptTeleportPositionPayload{at(2400, 1200, 40)});
+        submit(2, 2, tactical::ScriptHyperspaceInPayload{1});
+        // Commands go in ascending (tick, player, sequence) order: the session refuses an earlier key after a later one.
+        submit(2, 4, tactical::ScriptHyperspaceInPayload{1});
+        submit(2, 5, tactical::ScriptHyperspaceInPayload{1});
+        submit(3, 1, tactical::ScriptHidePayload{true});
+        submit(4, 4, tactical::ScriptHidePayload{true});
+        submit(6, 4, tactical::ScriptCancelHyperspacePayload{});
+        const auto hidden = [](const tactical::TacticalSession& session, const eawr::sim::EntityId id) {
+            const auto published = session.snapshot();
+            if (published) for (const auto& row : published->instances()) if (row.entity_id == id) return row.script_hidden;
+            return false;
+        };
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        bool hidden_while_arriving = false, shown_at_frame = false, show_hide_kept = false;
+        std::optional<std::uint64_t> landed_tick;
+        for (unsigned frame = 0; frame < 190; ++frame) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "hide show: step succeeds");
+            if (!step) break;
+            hashes.push_back(step.value().state_sha256);
+            if (loaded) {
+                const auto mirrored = loaded->step(executor);
+                expect(mirrored && mirrored.value().state_sha256 == step.value().state_sha256,
+                    "hide show: the checkpoint loaded mid-arrival steps to the same hashes");
+                expect(hidden(*loaded, 2) == hidden(world, 2), "hide show: the loaded session shows the ship at the same frame");
+            }
+            const auto next = world.completed_tick(); // the tick the next step runs
+            const auto arriving = world.arrivals().find(2);
+            if (arriving != world.arrivals().end()) {
+                const auto at_frame = arriving->second.frame;
+                if (at_frame < tactical::arrival_visible_frame && hidden(world, 2)) hidden_while_arriving = true;
+                if (at_frame >= tactical::arrival_visible_frame) {
+                    expect(!hidden(world, 2), "hide show: the arrival's show frame shows the ship the script hid");
+                    shown_at_frame = shown_at_frame || at_frame == tactical::arrival_visible_frame;
+                }
+                expect(arriving->second.exit == at(2400, 1200, 40), "hide show: the arrival ends at the teleported point");
+                if (at_frame == 30 && !loaded) {
+                    // Mid-arrival, still hidden: every command is in the log, so a fresh session replays to the same cursors.
+                    const auto checkpoint = world.save_checkpoint_state();
+                    auto fresh = tactical::TacticalSession::from_replay(world.record(), {}, durability(), motion());
+                    expect(checkpoint && fresh && fresh.value().load_checkpoint_state(checkpoint.value()).has_value(),
+                        "hide show: a checkpoint with the hidden arriving ship loads");
+                    if (checkpoint && fresh) loaded.emplace(std::move(fresh).value());
+                }
+            } else if (hashes.size() > 4 && !landed_tick) {
+                landed_tick = next;
+                expect(!hidden(world, 2), "hide show: the landed ship stays shown");
+                submit(next, 2, tactical::ScriptHidePayload{true});
+            }
+            if (landed_tick && next > *landed_tick)
+                expect(hidden(world, 2), "hide show: a Hide(true) after the arrival stays hidden");
+            // Unit 5 started with unit 2: the next tick is its show frame, and a Hide(true) issued in it stays.
+            const auto fifth = world.arrivals().find(5);
+            if (fifth != world.arrivals().end() && fifth->second.frame + 1 == tactical::arrival_visible_frame)
+                submit(next, 5, tactical::ScriptHidePayload{true});
+            if (fifth != world.arrivals().end() && fifth->second.frame == tactical::arrival_visible_frame)
+                show_hide_kept = hidden(world, 5);
+            if (next == 5) expect(hidden(world, 4) && world.arrivals().contains(4), "hide show: unit 4 is hidden while it arrives");
+            if (next == 7) {
+                expect(!world.arrivals().contains(4) && !hidden(world, 4), "TL-17: Cancel_Hyperspace ends the arrival and shows the ship");
+                expect(hidden(world, 1), "hide show: a ship that is not arriving keeps its Hide(true)");
+            }
+        }
+        expect(hidden_while_arriving, "hide show: the ship is hidden while it arrives");
+        expect(shown_at_frame, "hide show: the hide clears at the show frame itself");
+        expect(show_hide_kept, "hide show: a Hide(true) issued in the show frame stays");
+        expect(landed_tick.has_value(), "hide show: the arrival ends");
+        expect(loaded.has_value(), "hide show: the mid-arrival checkpoint ran");
+        auto replayed = tactical::TacticalSession::from_replay(world.record(), {}, durability(), motion());
+        expect(static_cast<bool>(replayed), "hide show: the record replays");
+        if (replayed) {
+            std::string last;
+            for (std::size_t frame = 0; frame < hashes.size(); ++frame) {
+                const auto step = replayed.value().step(executor);
+                if (!step) break;
+                last = step.value().state_sha256;
+            }
+            expect(!hashes.empty() && last == hashes.back(), "hide show: the replay reaches the same state");
+        }
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "hide show: hashes agree at 1/2/4/8 workers");
+    }
+}
+
 void test_concentrate_damage() {
     for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U}) {
         const bool speed_case = scenario >= 6;
@@ -1520,7 +1746,7 @@ void test_concentrate_damage() {
             if (scenario == 2) expect(static_cast<bool>(session.submit(command(2, 1, 3, 3,
                 tactical::AbilityPayload{ordinary.kind, tactical::AbilityAction::deactivate}))), "release submits before impact");
             if (scenario == 3) expect(static_cast<bool>(session.submit(command(2, 1, 3, 3,
-                tactical::DamagePayload{units(100000), tactical::hull_target}))), "source death submits before impact");
+                tactical::DamagePayload{units(10000), tactical::hull_target}))), "source death submits before impact");
             if (scenario == 7) expect(static_cast<bool>(session.submit(command(8, 1, 3, 3,
                 tactical::AbilityPayload{ordinary.kind, tactical::AbilityAction::deactivate}))), "speed effect releases before impact");
             const eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -1767,7 +1993,7 @@ void test_concentrate_sparse_lifecycle() {
             if (scenario == 2) expect(static_cast<bool>(session.submit(command(3, 1, 2, 1,
                 tactical::AbilityPayload{ordinary.kind, tactical::AbilityAction::activate, 2}))), "lifecycle focus submits");
             if (scenario == 1) expect(static_cast<bool>(session.submit(command(3, 2, 0, 2,
-                tactical::DamagePayload{units(100000)}))), "target death submits alongside birth");
+                tactical::DamagePayload{units(10000)}))), "target death submits alongside birth");
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
             for (unsigned frame = 0; frame < 6; ++frame) {

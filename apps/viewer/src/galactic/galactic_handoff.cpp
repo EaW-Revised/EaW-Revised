@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 
@@ -387,8 +388,29 @@ bool GalacticMode::State::service_space_cycle_proof() {
     return failure.empty();
 }
 
+void GalacticMode::State::start_heap_compaction() {
+    diagnostics::HeapCompactionConfig config;
+    const PackedStringArray arguments = OS::get_singleton()->get_cmdline_user_args();
+    for (int64_t index = 0; index < arguments.size(); ++index)
+        diagnostics::apply_heap_compaction_argument(config, std::string(String(arguments[index]).utf8().get_data()));
+    if (!config.enabled) return;
+    // The slack probe locks the heap for about 0.15 s per GiB of heap: diagnostic runs only.
+    config.measure = MemoryAttribution::enabled();
+    if (!heap_compaction) heap_compaction = std::make_unique<diagnostics::HeapCompactionRunner>();
+    // The line is written from the worker with plain stdio: no Godot object is touched off the main thread.
+    heap_compaction_mark_due = heap_compaction->start(config, [](void*, const std::string& line, const diagnostics::HeapCompactionReport&) {
+        std::fprintf(stdout, "%s\n", line.c_str());
+        std::fflush(stdout);
+    });
+}
+
 bool GalacticMode::State::process_battle_transition(double delta) {
     if (!game || !galaxy) return false;
+    // The compaction ended: take the census mark on the main thread, after the heap has been compacted.
+    if (heap_compaction_mark_due && heap_compaction && !heap_compaction->running()) {
+        heap_compaction_mark_due = false;
+        MemoryAttribution::load_mark("campaign.returned.compacted");
+    }
     sync_battle_viewport();
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
     if (const auto error = game->failure()) {
@@ -405,6 +427,14 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         returned_frame = frames;
         returned_at = std::chrono::steady_clock::now();
         UtilityFunctions::print("EAWR campaign battle: returned conflict=", frame.result->conflict);
+        // PF #8580: the census follows load_mark labels. "returned" must be a label of its own, taken here and not left to
+        // a delayed thread: a run that ends before the delay lost the mark (the 8578 run).
+        MemoryAttribution::load_mark("campaign.returned");
+        // PF #8580: the one heap compaction runs here, at the battle-return transition (the frame that already swaps the battle
+        // presentation for the galaxy view), on a worker thread. The call is off the frame's stack, but the process-heap lock
+        // is not: a main-thread allocation made during the call waits for it, so the duration in the compaction log line is the possible
+        // stall. Never in a later gameplay frame.
+        start_heap_compaction();
         return false;
     }
     if (!frame.conflict) {
@@ -418,6 +448,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
                 scene_lifetime.expired() && !UtilityFunctions::instance_from_id(static_cast<std::int64_t>(tactical_instance)),
                 galaxy_host->get_instance_id() == galaxy_instance});
             returned = false;
+            MemoryAttribution::load_mark("campaign.returned.settled");
         }
         // A restored owner can invalidate a retained feed before its replacement
         // publishes a child. D uses the same teardown hook before swapping.
@@ -575,6 +606,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         const auto planet = std::find_if(metadata.planets.begin(), metadata.planets.end(),
             [&](const auto& row) { return row.id == frame.conflict->planet; });
         if (planet != metadata.planets.end()) map.campaign_planet = planet->name;
+        map.corruption_mission = frame.conflict->corruption_mission;
         map.populate = true; map.interactive = true;
         map.content = battle_content;
         map.shaders = shaders; // The session's cache: the battle reuses the galaxy's programs instead of compiling its own.

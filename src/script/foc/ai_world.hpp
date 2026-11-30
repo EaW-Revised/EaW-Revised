@@ -73,6 +73,9 @@ struct ViewUnit {
     bool can_move{}; // completed SPACE formation eligibility, including active movement locks
     sim::EntityId script_object_id{}; // SSU-05: hidden object's physical allocation, separate from its Lua reference
     std::optional<TswView> tsw; // TSW-02: only on an object whose type has the tactical super weapon behaviour
+    // TL-17: the exit point of the object's hyperspace arrival while it is arriving (completed views only). Get_Position
+    // answers it after the caller's own Cancel_Hyperspace in the same turn, since the original cancel acts at once.
+    std::optional<math::Vec3> arrival_exit;
 };
 
 struct ViewPlayer {
@@ -91,14 +94,24 @@ struct WorldView {
     // The script references of units a direct creation made, ascending, with the unit's physical ID. Rebuilt with the
     // completed view: a creation lands in the ordered commit, not before.
     std::vector<std::pair<std::uint64_t, sim::EntityId>> script_references;
+    // BHR-01: the map's hint objects as hidden rows, ascending by ID inside the hint-object namespace. They are not in
+    // `units` (no scan, selection or enemy query sees them); only a lookup by reference reaches them. Shared across
+    // views, immutable.
+    std::shared_ptr<const std::vector<ViewUnit>> hint_rows;
 
+    [[nodiscard]] const ViewUnit* hint_row(sim::EntityId id) const {
+        if (!hint_rows) return nullptr;
+        const auto found = std::lower_bound(hint_rows->begin(), hint_rows->end(), id,
+            [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
+        return found != hint_rows->end() && found->id == id ? &*found : nullptr;
+    }
     [[nodiscard]] const ViewUnit* find(sim::EntityId id) const {
         const auto found = std::lower_bound(units.begin(), units.end(), id,
             [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
         if (found != units.end() && found->id == id) return &*found;
         const auto reference = std::lower_bound(script_references.begin(), script_references.end(), id,
             [](const auto& row, sim::EntityId key) { return row.first < key; });
-        if (reference == script_references.end() || reference->first != id) return nullptr;
+        if (reference == script_references.end() || reference->first != id) return hint_row(id);
         const auto physical = std::lower_bound(units.begin(), units.end(), reference->second,
             [](const ViewUnit& unit, sim::EntityId key) { return unit.id < key; });
         return physical != units.end() && physical->id == reference->second ? &*physical : nullptr;

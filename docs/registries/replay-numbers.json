@@ -154,6 +154,12 @@
     "constant": "replay_extension_tactical_superweapon",
     "name": "tactical super weapon setup",
     "documented": true
+   },
+   {
+    "tag": 21,
+    "constant": "replay_extension_debug_permitted",
+    "name": "debug permitted",
+    "documented": true
    }
   ],
   "opcodes": [
@@ -455,6 +461,36 @@
     "value": 50,
     "constant": "opcode_script_prevent_ai",
     "name": "script prevent AI usage",
+    "documented": true
+   },
+   {
+    "value": 51,
+    "constant": "opcode_script_cannot_be_killed",
+    "name": "script cannot be killed",
+    "documented": true
+   },
+   {
+    "value": 52,
+    "constant": "opcode_script_max_speed_override",
+    "name": "script max speed override",
+    "documented": true
+   },
+   {
+    "value": 53,
+    "constant": "opcode_script_capture_disable",
+    "name": "script capture disable",
+    "documented": true
+   },
+   {
+    "value": 54,
+    "constant": "opcode_script_targeting_set",
+    "name": "script targeting set",
+    "documented": true
+   },
+   {
+    "value": 55,
+    "constant": "opcode_debug",
+    "name": "debug",
     "documented": true
    }
   ]

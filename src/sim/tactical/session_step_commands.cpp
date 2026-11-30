@@ -530,6 +530,15 @@ core::Result<void> session_detail::Tick::commands() {
     };
 
     if (auto prepared = lanes.prepare_commands(); !prepared) return prepared;
+    // TL-14, WR-37: an arrival shows its model at its show frame, and a script Hide(true) hides that same model, so the show
+    // clears the script hide (a ship a script hid and then sent in with Cinematic_Hyperspace_In appears when it arrives).
+    // Before this tick's commands: a Hide(true) issued in the show frame itself stays. Serial over the few arriving units,
+    // ascending ID.
+    for (const auto& [id, arrival] : arrivals) {
+        if (arrival.frame != arrival_visible_frame) continue;
+        const auto found = staged.find(id);
+        if (found != staged.end()) clear_script_hide(found->second);
+    }
     // ADR-020: rare human gifts build this index lazily, including non-flying members.
     // No allocation/traversal, retained state or rollback work on idle/disabled ticks.
     struct GiftIndex {
@@ -911,6 +920,81 @@ core::Result<void> session_detail::Tick::commands() {
                 if (found == staged.end()) return;
                 auto view = found->second.script_view.value_or(ScriptViewState{});
                 view.hidden = hide->hidden;
+                found->second.script_view = view.any() ? std::optional(view) : std::nullopt;
+            };
+            const auto& born_squadrons = staging_->arrived_squadrons.value();
+            for (const auto id : command.units) {
+                apply(id);
+                const auto group = std::lower_bound(impl_->squadrons.begin(), impl_->squadrons.end(), id,
+                    [](const auto& row, const EntityId value) { return row.container < value; });
+                if (group != impl_->squadrons.end() && group->container == id)
+                    for (const auto member : group->members) apply(member);
+                for (const auto& arrival : born_squadrons)
+                    if (arrival.container == id) for (const auto member : arrival.members) apply(member);
+            }
+            continue;
+        }
+        if (const auto* override_speed = std::get_if<ScriptMaxSpeedOverridePayload>(&command.payload)) {
+            // Lua Override_Max_Speed (SMS-01): a number sets the listed unit's override, false clears it. A dead or unknown
+            // unit is skipped silently. Only the listed unit changes (the original does not touch a team's members).
+            for (const auto id : command.units) {
+                const auto found = staged.find(id);
+                if (found == staged.end()) continue;
+                auto view = found->second.script_view.value_or(ScriptViewState{});
+                view.max_speed_override = override_speed->set ? std::optional(override_speed->speed) : std::nullopt;
+                found->second.script_view = view.any() ? std::optional(view) : std::nullopt;
+            }
+            continue;
+        }
+        if (const auto* capture_disable = std::get_if<ScriptCaptureDisablePayload>(&command.payload)) {
+            // Lua Disable_Capture (SCP-01): true adds one to the listed unit's disable counter, false takes one off, never
+            // below zero. A dead or unknown unit is skipped silently.
+            for (const auto id : command.units) {
+                const auto found = staged.find(id);
+                if (found == staged.end()) continue;
+                auto view = found->second.script_view.value_or(ScriptViewState{});
+                if (capture_disable->disable) {
+                    if (view.capture_disable_count != std::numeric_limits<std::uint32_t>::max()) ++view.capture_disable_count;
+                } else if (view.capture_disable_count != 0) {
+                    --view.capture_disable_count;
+                }
+                found->second.script_view = view.any() ? std::optional(view) : std::nullopt;
+            }
+            continue;
+        }
+        if (const auto* targeting = std::get_if<ScriptTargetingSetPayload>(&command.payload)) {
+            // Lua Set_Targeting_Priorities (WTA-21, EX-59): the listed unit and each live member of a squadron take the set as
+            // a runtime override of the type's Targeting_Priority_Set. A dead or unknown unit is skipped silently, and so
+            // is a set the combat table does not hold (the script host only issues indices it resolved from that table).
+            if (targeting->set >= impl_->combat.priority_sets.size()) continue;
+            const auto apply = [&](const EntityId id) {
+                const auto found = staged.find(id);
+                if (found == staged.end()) return;
+                auto view = found->second.script_view.value_or(ScriptViewState{});
+                view.targeting_set = targeting->set;
+                found->second.script_view = view;
+            };
+            const auto& born_squadrons = staging_->arrived_squadrons.value();
+            for (const auto id : command.units) {
+                apply(id);
+                const auto group = std::lower_bound(impl_->squadrons.begin(), impl_->squadrons.end(), id,
+                    [](const auto& row, const EntityId value) { return row.container < value; });
+                if (group != impl_->squadrons.end() && group->container == id)
+                    for (const auto member : group->members) apply(member);
+                for (const auto& arrival : born_squadrons)
+                    if (arrival.container == id) for (const auto member : arrival.members) apply(member);
+            }
+            continue;
+        }
+        if (const auto* unkillable = std::get_if<ScriptCannotBeKilledPayload>(&command.payload)) {
+            // Lua Set_Cannot_Be_Killed(flag) (SCK-01): boolean, idempotent. A dead or unknown unit is skipped silently; the
+            // flag lands on the listed unit and on each live member of a squadron (the original sets it on the team's
+            // members first, then on the object itself).
+            const auto apply = [&](const EntityId id) {
+                const auto found = staged.find(id);
+                if (found == staged.end()) return;
+                auto view = found->second.script_view.value_or(ScriptViewState{});
+                view.cannot_be_killed = unkillable->enabled;
                 found->second.script_view = view.any() ? std::optional(view) : std::nullopt;
             };
             const auto& born_squadrons = staging_->arrived_squadrons.value();

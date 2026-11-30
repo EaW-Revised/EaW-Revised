@@ -90,7 +90,7 @@ bool session_detail::Tick::squadron_refresh_skips(const LiveUnit*& target, const
         if (target_view != nullptr && state.formation->attack_hardpoint == attack_hull) {
             const auto* selector = attack_leaders[index] != nullptr ? attack_leaders[index] : leader;
             attachment = detail::best_hardpoint(&impl_->combat, impl_->combat.find(selector->state.type_id),
-                *target_view, selector->state.position);
+                *target_view, selector->state.position, selector->script_view ? selector->script_view->targeting_set : std::nullopt);
             if (attachment != nullptr) outcome.attack_hardpoint = attachment->hardpoint;
         }
         if (attachment != nullptr) {

@@ -2126,6 +2126,70 @@ void attack_positioning() {
     expect(!ai::EngineContractAccess::positioning_on(engine, 30), "WTA-23: Enable_Attack_Positioning(false) clears the flag");
 }
 
+// WTA-21: a plan's TaskForce Set_Targeting_Priorities orders the set for each member the filter admits, as after_service takes
+// it (a fresh engine with the positioning fixture: unit 30, an Acclamator with category bit 2, is TaskForce 1's only member).
+void taskforce_targeting_priorities() {
+    namespace math = eawr::sim::math;
+    const auto at = [](std::int64_t x, std::int64_t y) {
+        return math::Vec3{math::Fixed::from_integer(x).value(), math::Fixed::from_integer(y).value(), {}};
+    };
+    auto host = std::make_shared<ai::Host>();
+    auto view = std::make_shared<ai::WorldView>();
+    const auto type = [&](tactical::TypeId id, const char* name, std::int64_t power, std::int64_t reach,
+                          std::int64_t half, bool locomotor) {
+        foc::AiType entry;
+        entry.type_id = id;
+        entry.name = name;
+        entry.category_bits = 2;
+        entry.combat_power = ai::real(power);
+        entry.max_attack_distance = ai::real(reach);
+        entry.bounds_half_x = entry.bounds_half_y = ai::real(half);
+        entry.locomotor = locomotor;
+        host->setup.content.types.push_back(entry);
+    };
+    type(1, "REBEL_SHIP", 1000, 500, 50, true);
+    type(2, "REBEL_STATION", 0, 0, 300, false);
+    type(3, "ACCLAMATOR", 0, 1000, 200, true);
+    for (const foc::AiType& entry : host->setup.content.types) {
+        host->types.emplace(entry.type_id, &entry);
+        host->types_by_name.emplace(entry.name, &entry);
+    }
+    host->setup.players = {foc::AiPlayer{1, "REBEL", false, false, ""}, foc::AiPlayer{2, "EMPIRE", false, true, ""}};
+    for (const foc::AiPlayer& player : host->setup.players) host->players.emplace(player.player, &player);
+    view->players = {foc::detail::ViewPlayer{1, 1, 0}, foc::detail::ViewPlayer{2, 2, 1}};
+    const auto unit = [&](sim::EntityId id, tactical::TypeId kind, tactical::PlayerId owner, math::Vec3 position) {
+        ai::ViewUnit entry;
+        entry.id = id;
+        entry.type = kind;
+        entry.owner = owner;
+        entry.position = position;
+        entry.visible_to = 3;
+        view->units.push_back(entry);
+    };
+    unit(20, 2, 1, at(0, 0));       // the station
+    unit(21, 1, 1, at(-800, 0));    // a Rebel ship on its near (-x) side
+    unit(30, 3, 2, at(-3000, 0));   // the Acclamator, attacking the station
+    view->units.back().order = tactical::OrderKind::attack;
+    view->units.back().order_target = 20;
+    host->view = view;
+    ai::Engine engine(host, {}, {});
+    ai::EngineContractAccess::positioning_fixture(engine);
+    std::int64_t frame = 10;
+    const auto set_orders = [&](const std::string& kind, const std::string& filter) {
+        const auto issued = ai::EngineContractAccess::targeting_priorities(engine, frame++, 7, kind, filter);
+        for (const auth::ScriptCommand& order : issued)
+            expect(order.arguments.size() == 3 && std::get<auth::Handle>(order.arguments[1].data).id == 30
+                    && std::get<ai::Real>(order.arguments[2].data) == ai::real(7),
+                "WTA-21: the order names the member and the set index");
+        return issued.size();
+    };
+    expect(set_orders("none", "") == 1, "WTA-21: without a filter every member takes the set");
+    expect(set_orders("mask", "2") == 1, "WTA-21: a category mask the member's type carries admits it");
+    expect(set_orders("mask", "4") == 0, "WTA-21: a category mask the member's type lacks leaves it alone");
+    expect(set_orders("type", "ACCLAMATOR") == 1, "WTA-21: the member's own type name admits it");
+    expect(set_orders("type", "REBEL_SHIP") == 0, "WTA-21: another type name leaves the member alone");
+}
+
 
 // WTA-24, L-57 (legacy #732): Lock_Current_Orders holds a unit's movement: the free store does not take it back until the
 // movement ends. Only an AI player's mobile object takes the lock; a second lock does not stack.

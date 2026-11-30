@@ -255,6 +255,10 @@ void EawrLanLobby::close_screen(const bool emit) {
 
 void EawrLanLobby::dismiss() { close_screen(false); }
 
+std::uint64_t EawrLanLobby::release_images() {
+    return resources_ && resources_->textures ? resources_->textures->release_images() : 0;
+}
+
 std::optional<skirmish::FixtureOptions> EawrLanLobby::take_start() { return std::exchange(impl_->launch, std::nullopt); }
 
 // ---- Page building ----------------------------------------------------------------------------

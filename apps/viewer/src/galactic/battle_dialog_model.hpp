@@ -19,6 +19,40 @@ namespace eawr::viewer::galactic {
 enum class BattleDialogPhase { hidden, choice, progress, summary };
 // join_first / join_second: the local seat joins the player team (the default side) or the other side (D11).
 enum class BattleChoice { fight, auto_resolve, retreat, continue_galaxy, invade, join_first, join_second };
+// #8802: why a press on the Begin / Auto-Resolve prompt would do nothing. `none` means the press is accepted for dispatch.
+// The prompt shows the reason in its own text (battle_refusal_text_key) and the vote trace logs it (battle_refusal_name).
+enum class BattleClickRefusal : std::uint8_t {
+    none, read_only, not_ready, side_voted_begin, side_voted_auto, timeout_passed, forced_tactical, already_sent, unavailable
+};
+[[nodiscard]] constexpr std::string_view battle_refusal_name(BattleClickRefusal reason) noexcept {
+    switch (reason) {
+    case BattleClickRefusal::none: return "none";
+    case BattleClickRefusal::read_only: return "read-only";
+    case BattleClickRefusal::not_ready: return "not-ready";
+    case BattleClickRefusal::side_voted_begin: return "side-already-voted-begin";
+    case BattleClickRefusal::side_voted_auto: return "side-already-voted-auto";
+    case BattleClickRefusal::timeout_passed: return "timeout-passed";
+    case BattleClickRefusal::forced_tactical: return "forced-tactical";
+    case BattleClickRefusal::already_sent: return "already-sent";
+    case BattleClickRefusal::unavailable: return "unavailable";
+    }
+    return "unavailable";
+}
+// The text-table key of a refusal's sentence (project text with an English default; a mounted table overrides it).
+[[nodiscard]] constexpr std::string_view battle_refusal_text_key(BattleClickRefusal reason) noexcept {
+    switch (reason) {
+    case BattleClickRefusal::none: return {};
+    case BattleClickRefusal::read_only: return "TEXT_EAWR_BATTLE_NOT_IN_FIGHT";
+    case BattleClickRefusal::not_ready: return "TEXT_EAWR_BATTLE_NOT_READY";
+    case BattleClickRefusal::side_voted_begin: return "TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN";
+    case BattleClickRefusal::side_voted_auto: return "TEXT_EAWR_BATTLE_SIDE_CHOSE_AUTO";
+    case BattleClickRefusal::timeout_passed: return "TEXT_EAWR_BATTLE_TIME_UP";
+    case BattleClickRefusal::forced_tactical: return "TEXT_EAWR_BATTLE_FORCED_TACTICAL";
+    case BattleClickRefusal::already_sent: return "TEXT_EAWR_BATTLE_CHOICE_SENT";
+    case BattleClickRefusal::unavailable: return "TEXT_EAWR_BATTLE_CHOICE_UNAVAILABLE";
+    }
+    return {};
+}
 // The owner retains the last returned result and the last automatic outcome
 // independently. Dismissing one must keep the other slot's dismissal intact.
 struct BattleSummaryAcknowledgements {
@@ -100,6 +134,8 @@ struct BattleDialogView {
     bool passive{};
     bool local_invader{}; // the local player attacks: sides[1] is local (WGUI-176 left graph)
     std::string refusal;
+    // #8802: the reason each prompt button does nothing (none while it works), from the same publication that gates it.
+    BattleClickRefusal fight_refusal{}, auto_refusal{};
     double elapsed_seconds{}, display_seconds{}; // validated AutoResolveDisplayTime
     CampaignResults results;
     std::string picture;
@@ -111,17 +147,43 @@ struct BattleDialogView {
     // D11 (owner 11-23, legacy #8082): the local seat's faction is not in the battle, so it chooses a side before the
     // battle starts. join_sides is {the player team (the default for no choice), the other side}; pending_countdown holds
     // the whole seconds left. The two buttons of the pending shell join them.
-    bool join{}, join_allowed{};
+    // #8821: join is also set for a seat with nothing to choose while another seat still does (a fighter, or a seat that
+    // already chose): join_waiting then shows the waiting caption and no buttons; the battle loads for all once decided.
+    bool join{}, join_allowed{}, join_waiting{};
     std::array<BattleDialogSide, 2> join_sides;
     friend bool operator==(const BattleDialogView&, const BattleDialogView&) = default;
 };
+
+// #8802: the sentence a prompt shows on its own for a button that does nothing, empty when every button works. Reasons that
+// are only transient (not ready yet, a choice already sent, any other unavailability) appear after a press instead.
+[[nodiscard]] inline std::string_view battle_prompt_notice_key(const BattleDialogView& view) noexcept {
+    if (view.phase != BattleDialogPhase::choice) return {};
+    for (const auto reason : {view.fight_refusal, view.auto_refusal})
+        switch (reason) {
+        case BattleClickRefusal::read_only:
+        case BattleClickRefusal::side_voted_begin:
+        case BattleClickRefusal::side_voted_auto:
+        case BattleClickRefusal::timeout_passed:
+        case BattleClickRefusal::forced_tactical: return battle_refusal_text_key(reason);
+        default: break;
+        }
+    return {};
+}
+// The refusal a press meets in this view: the dialog's own latch first, then the button's published reason.
+[[nodiscard]] inline BattleClickRefusal battle_press_refusal(const BattleDialogView& view, BattleChoice choice, bool submitted) noexcept {
+    if (view.phase != BattleDialogPhase::choice || (choice != BattleChoice::fight && choice != BattleChoice::auto_resolve))
+        return BattleClickRefusal::none;
+    const auto reason = choice == BattleChoice::fight ? view.fight_refusal : view.auto_refusal;
+    if (reason != BattleClickRefusal::none) return reason;
+    return submitted ? BattleClickRefusal::already_sent : BattleClickRefusal::none;
+}
 
 // GHUD-S75: solo suffixes include their authored punctuation. Multiplayer
 // inserts the separator itself and appends the published whole-second timer.
 inline std::string pending_battle_title(const BattleDialogView& view,
     const std::function<std::string(std::string_view)>& text) {
     if (view.join) {
-        auto value = view.planet + ": " + text("TEXT_EAWR_BATTLE_JOIN_PENDING");
+        auto value = view.planet + ": " + text(view.join_waiting ? "TEXT_EAWR_BATTLE_JOIN_WAITING" : "TEXT_EAWR_BATTLE_JOIN_PENDING");
         if (view.pending_countdown) value += " " + std::to_string(*view.pending_countdown);
         return value;
     }

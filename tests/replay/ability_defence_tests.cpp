@@ -1,4 +1,5 @@
 #include "ability_fixtures.hpp"
+#include "campaign_shape.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
 
 #include <algorithm>
@@ -483,6 +484,40 @@ struct RedirectRun {
 }
 
 } // namespace
+
+
+// #8858 / #7856: a Skirmish_Automatic jammer registers only in a standalone skirmish (SKAUTO-02); the Combat_Automatic
+// control registers in every mode. Shapes: skirmish (neither a native scene nor a campaign binding), single-player
+// campaign, multiplayer campaign live (binding plus a native scene) and multiplayer campaign replay (scene only).
+void test_skirmish_automatic_jammer_by_mode() {
+    for (const auto mode : campaign_shape::all_modes) {
+        for (const bool skirmish_style : {true, false}) {
+            auto setup = laser_defence_setup(800);
+            tactical::EconomyRules money;
+            campaign_shape::bind(setup, money, mode);
+            tactical::SpecialAbilityProfile handler;
+            handler.name = "Auto_Jammer"; handler.kind = tactical::SpecialAbilityKind::sensor_jamming;
+            handler.style = skirmish_style ? tactical::SpecialActivationStyle::skirmish_automatic
+                                           : tactical::SpecialActivationStyle::combat_automatic;
+            handler.initially_enabled = true; handler.service_interval = 1; handler.jamming_duration_frames = 60;
+            tactical::AbilityTable abilities;
+            abilities.profiles = {{crusader_type, {}, false, {handler}}};
+            auto made = tactical::TacticalSession::create(setup, laser_defence_sensors(), laser_defence_durability(), motion(),
+                std::nullopt, laser_defence_combat(true), {}, abilities, money);
+            expect(static_cast<bool>(made), "SKAUTO-02: the jammer mode fixture creates");
+            if (!made) continue;
+            auto session = std::move(made).value();
+            const eawr::platform::ThreadWorkerAdapter executor(1);
+            expect(static_cast<bool>(session.step(executor)) && static_cast<bool>(session.step(executor)),
+                "SKAUTO-02: the jammer mode fixture steps");
+            const auto state = session.ability_state(2);
+            const bool serves = skirmish_style ? campaign_shape::admits_skirmish_automatic(mode) : true;
+            expect(state && state->special.slots[0].jammer_registered == serves,
+                serves ? "SKAUTO-02: the automatic jammer registers in this mode"
+                       : "SKAUTO-02: a Skirmish_Automatic jammer never registers in a galactic-launched battle");
+        }
+    }
+}
 
 
 void test_projectile_defence_producers() {

@@ -771,6 +771,21 @@ void wait_line_names_what_the_lobby_waits_for() {
     expect(ui::lobby_wait_line(room) == "Checking mod files (10 of 20)", "a player's own mod check comes first");
 }
 
+// #8952: after a refused saved-game restore the room says so (and what to do), never the idle "Waiting for every player ...".
+void wait_line_says_a_refused_restore() {
+    ui::LobbyWaitInput room;
+    room.start_off = "Waiting for every player to accept the current setup.";
+    expect(ui::lobby_wait_line(room) == room.start_off, "without a refusal the idle reason shows");
+    room.restore_refused = "The saved game was not restored. Pick another saved game.";
+    expect(ui::lobby_wait_line(room) == room.restore_refused, "a refused restore replaces the idle Waiting line");
+    room.checking_mods = {"Ann"}; room.loading_saved_game = {"Bob"}; room.content_loading = "Loading campaign content...";
+    expect(ui::lobby_wait_line(room) == room.restore_refused, "the refusal comes before players still checking or loading and the content line");
+    room.restoring = "Restoring saved game... please wait (0:10)";
+    expect(ui::lobby_wait_line(room) == room.restoring, "a new restore in progress is said first");
+    room.restoring.clear(); room.preparing = "Preparing the campaign (0:20)";
+    expect(ui::lobby_wait_line(room) == room.preparing, "the preparation is said before it");
+}
+
 // Owner (net-3): the online campaign preparation posted a chat line every second. A status that only counts on reaches
 // chat once when it starts (at most once per 30 s while it is not shown in place); a different line still posts at once.
 std::size_t chat_lines_with(const ui::ChatLog& log, std::string_view text) {
@@ -835,28 +850,6 @@ int main() {
         && !eawr::viewer::room_campaign_tab("mp", "", false, true),
         "campaign changes and staging re-entry choose the room tab while browsing preserves the chosen tab");
     {
-        // #8497: the "campaign has room for N" line comes only when the room holds fewer, and once per room for that number.
-        using eawr::viewer::room_capacity_note_due;
-        std::uint32_t noted = 0;
-        expect(!room_capacity_note_due(3, 3, noted) && !room_capacity_note_due(5, 3, noted) && noted == 0,
-            "a room holding enough players is told nothing");
-        expect(room_capacity_note_due(3, 6, noted) && noted == 6, "a campaign with room for more is named once");
-        expect(!room_capacity_note_due(3, 6, noted) && !room_capacity_note_due(3, 6, noted) && !room_capacity_note_due(3, 5, noted),
-            "picking it (or a smaller one) again repeats nothing");
-        expect(room_capacity_note_due(3, 8, noted) && noted == 8 && !room_capacity_note_due(3, 8, noted), "a larger number is named once more");
-    }
-    {
-        // An ONLINE room is told as on main; a LAN room (the reserved catalog maximum) is never told.
-        using eawr::viewer::room_capacity_note;
-        std::uint32_t online_noted = 0, lan_noted = 0;
-        const auto first = room_capacity_note(true, 3, 6, online_noted);
-        expect(first == "This room holds 3 players; the campaign has room for 6. Open the room again to hold more.",
-            "an online room names the campaign's seats once, with main's words");
-        expect(room_capacity_note(true, 3, 6, online_noted).empty() && room_capacity_note(true, 6, 6, online_noted).empty(),
-            "once per number, and nothing when the room holds enough");
-        expect(room_capacity_note(false, 3, 6, lan_noted).empty() && lan_noted == 0, "a LAN room says nothing and does not count a note");
-    }
-    {
         using eawr::viewer::campaign_tabs;
         const auto both = campaign_tabs(true, true, true);
         expect(both.multiplayer_shown && both.coop_shown && both.coop_selected && !campaign_tabs(true, true, false).coop_selected,
@@ -886,6 +879,7 @@ int main() {
     acceptance_lobby_retries();
     galactic_content_gate_checks();
     wait_line_names_what_the_lobby_waits_for();
+    wait_line_says_a_refused_restore();
     mod_check_tag_shows_each_players_state();
     list_and_sort();
     filtering();

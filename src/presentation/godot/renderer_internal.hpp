@@ -417,6 +417,9 @@ public:
     // Binds the scene's sky cube as eawr_sky_cube on a material of a family that reads it (#8037). A scene that supplied
     // none gets a black one, created on first use, so the reflection term adds nothing.
     void apply_sky_cube_params(RenderingServer& rendering, const RID& material, const MaterialDescription& source) const;
+    [[nodiscard]] SkyCubeCapture capture_sky_cube(std::span<const sim::EntityId> sky_entities, bool allow_partial);
+    // The square 90 degree projection of a sky cube face camera; lives in renderer.cpp beside the player's projection.
+    void project_sky_cube_camera(const RID& camera) const;
     void set_wind(const GodotRenderer::WindState& wind);
 
     void set_shadows_enabled(const bool enabled);
@@ -793,6 +796,9 @@ private:
     RID sun_instance_;
     bool depth_clamp_noted_{};  // EAWR-RENDER-0009 is printed once
     mutable RID sky_cube_;
+    double sky_cube_capture_ms_{0.0};
+    Ref<Image> sky_cube_image_;
+    std::optional<std::array<std::array<float, 3>, 6>> sky_cube_means_;
     std::set<sim::AssetId> non_casting_;
     std::size_t shadow_receiving_{};
     std::size_t shadow_variant_failures_{};

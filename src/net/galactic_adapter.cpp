@@ -390,7 +390,7 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
             if (!inner || tactical::command_body_opcode(inner.value()) != nested->opcode
                 || inner.value().origin == tactical::CommandOrigin::engine
                 || (inner.value().issuing_seat.value != 0 && inner.value().issuing_seat != command.key.seat)
-                || (!reserve && !tactical::human_wire_payload(inner.value().payload))) {
+                || (!reserve && !inner.value().debug && !tactical::human_wire_payload(inner.value().payload))) {
                 refused_.push_back(fail_with<void>(session_errors::admission,
                     "forged or engine-only tactical route cannot cross the human wire").error());
                 tick_commands_.push_back(std::move(command));

@@ -701,15 +701,15 @@ void LiveSessionView::write_report_battle_start(std::ostream& output) const {
                   std::string rows;
                   for (const auto& seat : options_.colour_seats) {
                       const auto colour = gc_side_colours_.seats.find(seat.seat_id);
-                      // #8822: "side" is the BATTLE side (the player the seat's active binding fights for), not the lobby side.
-                      sim::galactic::PlayerId battle_side = gc_seat_policy_ ? 0 : seat.human_side_id; // no policy: the lobby side
-                      if (gc_seat_policy_)
-                          for (const auto& binding : gc_seat_policy_->seats)
-                              if (binding.seat == seat.seat_id && binding.active) battle_side = binding.player;
+                      // #8822/#8872: "side" is the BATTLE side (the player the seat's active binding fights for, in the policy the
+                      // colour table was built from), never the lobby side; "view_side" is this viewer's own side, so a
+                      // per-viewer look check reads the colours of the seats with side == view_side.
+                      const auto battle_side = gc_table_policy_ ? ui::battle_side_of(*gc_table_policy_, seat.seat_id) : 0U;
                       rows += (rows.empty() ? "" : ", ") + std::string("{\"seat\": ")
                           + std::to_string(seat.seat_id.value) + ", \"player\": " + std::to_string(seat.player)
                           + ", \"side\": " + std::to_string(battle_side)
                           + ", \"lobby_side\": " + std::to_string(seat.human_side_id)
+                          + ", \"view_side\": " + std::to_string(gc_view_side_)
                           + ", \"has_colour\": " + (colour == gc_side_colours_.seats.end() ? "false" : "true")
                           + ", \"rgb\": " + (colour == gc_side_colours_.seats.end() ? std::string("null")
                               : "[" + std::to_string(colour->second[0]) + ", " + std::to_string(colour->second[1]) + ", "

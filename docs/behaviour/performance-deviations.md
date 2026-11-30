@@ -43,7 +43,7 @@ Receipts are retained in the worker's `out/pf-5136/`: `gpu/rig/20261027-033033-3
 
 ## Performance options
 
-The main and in-game Options hubs expose **Performance**. Its **Render thread (restart)** selector offers **Separate (default)**; a previously saved Safe choice remains visible, and Safe is available through the launcher.
+The main and in-game Options hubs expose **Performance**. It has no render-thread entry: Separate is the only render-thread mode (owner decision 11-28).
 Apply and Accept save the render-thread preference and selection-hotkey toggle; Cancel discards it; Defaults selects Separate without saving until Apply or Accept.
 The engine mode changes after restarting. Explicit launch flags and manager-selected profile modes retain their startup precedence.
 Frame-rate limit and vsync stay under **Video**. See [player settings](../ui/ui-settings.md).

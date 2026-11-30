@@ -570,9 +570,36 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         stage(context, "attack_positioning", {handle(ai::handle_taskforce, taskforce->id), boolean(on)});
         return none();
     });
-    // EX-59: unhosted targeting overrides must remain visible.
-    method("Set_Targeting_Priorities", [](BindingContext& context, const ValueList&) {
-        context.report(authoritative::codes::unsupported_api, "TaskForce.Set_Targeting_Priorities skipped: per-unit targeting sets are not hosted");
+    // WTA-21 (debug build ETA-09): Set_Targeting_Priorities(set[, filter]) takes one or two arguments. An unknown set name is a
+    // script error, and so is a filter that is neither a category mask nor a type name. At the commit every member whose type
+    // matches the filter (a squadron is judged by its first craft's type) takes the set as an override of its type's set.
+    method("Set_Targeting_Priorities", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.size() != 2 && arguments.size() != 3)
+            return fail("Set_Targeting_Priorities expects a targeting set name and an optional filter");
+        const auto* name = as_text(arguments[1]);
+        if (name == nullptr) return fail("Set_Targeting_Priorities expects a targeting set name");
+        const auto set = host->setup.content.priority_sets.find(upper(*name));
+        if (set == host->setup.content.priority_sets.end()) return fail("Set_Targeting_Priorities -- unknown targeting priority set " + *name);
+        std::string kind = "none", filter;
+        if (arguments.size() == 3) {
+            const auto* text = as_text(arguments[2]);
+            if (text == nullptr) return fail("Set_Targeting_Priorities expects a category or type name filter");
+            bool valid = false;
+            const auto mask = names_to_bits(*host, *text, valid);
+            if (valid && !ai::split_names(*text, "|").empty()) {
+                kind = "mask";
+                filter = std::to_string(mask);
+            } else if (host->types_by_name.contains(upper(*text))) {
+                kind = "type";
+                filter = upper(*text);
+            } else {
+                return fail("Set_Targeting_Priorities -- unknown filter " + *text);
+            }
+        }
+        const ai::TaskForce* taskforce = taskforce_of(*host, arguments[0]);
+        if (taskforce == nullptr) return none();
+        stage(context, "targeting_priorities", {handle(ai::handle_taskforce, taskforce->id),
+            number(LuaNumber(static_cast<std::int64_t>(set->second))), Value::text(kind), Value::text(filter)});
         return none();
     });
     // WTA-24: the TaskForce form locks the current movement of each member that takes a lock (an AI player's mobile object
@@ -1211,7 +1238,8 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     // that original type, and with a non-empty hint string the first whose hint matches without case; nil when none.
     // Find_All_Objects_With_Hint(hint) answers every object whose hint matches, as a table (empty when none).
     // Debug build: a missing or mistyped argument, and a type name that does not resolve, are script errors.
-    // Hint strings on map markers are not decoded yet (fidelity list): until the host sets hint_objects_hosted every call notes it.
+    // The map's hint objects are hidden rows of the world view (hint_object_namespace), filled from the placements' hint
+    // strings; until a host sets hint_objects_hosted every call notes that map hints are not hosted.
     add("Find_Hint", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.empty()) return fail("Find_Hint -- Invalid number of parameters.");
         std::optional<sim::tactical::TypeId> type;
@@ -1357,7 +1385,9 @@ std::optional<UnitDestination> unit_destination(const Host& host, const ViewUnit
             }
         }
     }
-    if (object != nullptr && object->id != mover.id && (mover.squadron == 0 || object->id != mover.squadron))
+    // BHR-01: a map hint object is not a simulation entity, so it is never an order's target object; the order goes to its point.
+    if (object != nullptr && !is_hint_object(object->id) && object->id != mover.id
+        && (mover.squadron == 0 || object->id != mover.squadron))
         destination.object = object->id;
     return destination;
 }

@@ -139,6 +139,12 @@ public:
     }
 };
 
+// #8946: one script host of a restored session whose save was written with another binding list ("ai", "story" or "object").
+struct GalacticBindingUpgrade {
+    std::string host;
+    ScriptBindingUpgrade upgrade;
+};
+
 class ScriptedGalacticSession final {
 public:
     // Fresh world and fresh GC-profile schedulers, with a 1/30 second frame.
@@ -202,6 +208,13 @@ public:
     [[nodiscard]] std::uint64_t script_routing_revision() const noexcept;
     [[nodiscard]] sim::galactic::GalacticReplay record() const;
     [[nodiscard]] core::Result<std::string> script_state_hash();
+    // #8946: the hosts whose save was made with another binding list and was mapped by name on restore (empty for a same-bindings
+    // restore). Each was proved equal to its saved bytes except the binding numbers; the saved script digest could not be compared.
+    [[nodiscard]] const std::vector<GalacticBindingUpgrade>& binding_upgrades() const noexcept;
+    // While on, every script hash this session reports (script_state_hash, and so the game's state hash) is the one the older build
+    // computed for the restored save (saved binding list and numbers). Used once after a restore by name to compare the saved game
+    // hash; off again before the session runs. No effect without an upgrade.
+    void set_pre_upgrade_view(bool on) noexcept;
     [[nodiscard]] core::Result<std::string> script_sync_hash();
     // Only the campaign's final tick barrier may reuse the just-serviced scheduler digests.
     [[nodiscard]] core::Result<std::string> script_hash_for_final_barrier(bool sync_ai);

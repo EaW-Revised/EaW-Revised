@@ -197,6 +197,7 @@ constexpr std::string_view colour_prefix = "MP_Color_";
     const bool land_map = false) {
     MapPlacement placement;
     placement.record = source.key.record_ordinal;
+    if (source.hint) placement.hint = *source.hint;
     for (const auto& field : source.fields) {
         // WGT-121: the authored signed byte is independent of type branch retention.
         if (field.id == 11 && field.bytes.size() == 1) {
@@ -251,6 +252,7 @@ constexpr std::string_view colour_prefix = "MP_Color_";
         if (detail::iequals(behavior, "DUMMY_SPECIAL_WEAPON_SOURCE")) placement.special_weapon_source = true;
         if (detail::iequals(behavior, "DUMMY_TACTICAL_SUPER_WEAPON_TARGET")) placement.tactical_super_weapon_target = true;
         if (detail::iequals(tag, "Behavior") && detail::iequals(behavior, "MARKER")) placement.marker_behavior = true;
+        if (detail::iequals(tag, "Behavior") && detail::iequals(behavior, "HINT")) placement.hint_behavior = true;
     }
     placement.victory_relevant = detail::boolean(text_of(object, "Victory_Relevant")).value_or(false);
     if (placement.tactical_super_weapon_target) placement.death_by_tsw_replacements = detail::tokens(text_of(object, "Death_By_TSW_Replacements"));

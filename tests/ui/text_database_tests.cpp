@@ -275,6 +275,15 @@ void missing_key_contracts() {
         const auto text = lookup.text(key);
         expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a hero ability notice key resolves in the project text table");
     }
+    // #8802: the battle prompt's refusal sentences are project text too.
+    for (const std::string_view key : {
+        "TEXT_EAWR_BATTLE_NOT_IN_FIGHT", "TEXT_EAWR_BATTLE_NOT_READY", "TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN",
+        "TEXT_EAWR_BATTLE_SIDE_CHOSE_AUTO", "TEXT_EAWR_BATTLE_TIME_UP", "TEXT_EAWR_BATTLE_FORCED_TACTICAL",
+        "TEXT_EAWR_BATTLE_CHOICE_SENT", "TEXT_EAWR_BATTLE_CHOICE_UNAVAILABLE"}) {
+        const auto text = lookup.text(key);
+        expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a battle prompt refusal key resolves in the project text table");
+    }
+    expect(lookup.text("TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN") == u"Your side already chose Begin: the battle starts", "the first-choice sentence");
     expect(lookup.text("TEXT_EAWR_HIDDEN_PLANET") == u"Hidden planet", "hidden finder marker uses the text lookup fallback");
     auto hidden_marker = load(encode(sorted({{"TEXT_EAWR_HIDDEN_PLANET", u"Planète cachée"}})));
     expect(hidden_marker && ui::TextLookup(hidden_marker.value()).text("TEXT_EAWR_HIDDEN_PLANET") == u"Planète cachée",

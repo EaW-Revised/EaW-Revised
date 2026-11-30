@@ -45,6 +45,30 @@ struct ObserverOwner final {
     sim::SeatId seat{}; // Observer identity; zero denotes the faction/player fallback.
     friend bool operator==(const ObserverOwner&, const ObserverOwner&) = default;
 };
+// #8872: the active human seats the agreed controller policy binds to a battle side (the player a seat fights for). A joiner
+// from another faction (#8337) counts for the side it joined, not for its lobby faction.
+[[nodiscard]] std::size_t battle_side_humans(const sim::tactical::BattleControllerPolicy& policy,
+    sim::tactical::PlayerId side) noexcept;
+// The battle side a seat fights for under `policy` (an active binding), else zero.
+[[nodiscard]] sim::tactical::PlayerId battle_side_of(const sim::tactical::BattleControllerPolicy& policy, sim::SeatId seat) noexcept;
+// The owner rows are built from the agreed controller policy; this tells when the policy they were built from is stale (the
+// first policy of a borrowed battle may arrive after the rows are first built, and a seat that leaves changes it). `built`
+// is false until `mark` runs.
+class OwnerRosterGate final {
+public:
+    [[nodiscard]] bool stale(const sim::tactical::BattleControllerPolicy* now) const {
+        if (!built_) return true;
+        if (!now) return policy_.has_value();
+        return !policy_ || *policy_ != *now;
+    }
+    void mark(const sim::tactical::BattleControllerPolicy* now) {
+        built_ = true;
+        if (now) policy_ = *now; else policy_.reset();
+    }
+private:
+    bool built_{};
+    std::optional<sim::tactical::BattleControllerPolicy> policy_;
+};
 // Unique human identity; shared owners use the supplied faction label.
 [[nodiscard]] std::string_view resolve_owner_name(sim::tactical::PlayerId player,
     std::span<const ObserverOwner> seats, std::string_view shared_name, std::string_view unnamed_name = {},

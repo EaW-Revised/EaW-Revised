@@ -111,7 +111,7 @@ void register_object_presentation_calls(authoritative::ScriptScheduler& scripts,
     const auto add = [&](std::string_view name, Binding binding) {
         if (auto added = scripts.register_binding(name, std::move(binding)); !added) errors.push_back(added.error());
     };
-    // OPC-03..OPC-09 (#8640): the audio, music, movie and speech calls. Each is a presentation request the viewer plays; none is a world
+    // OPC-03..OPC-07 (#8640): the audio, music, movie and speech calls. Each is a presentation request the viewer plays; none is a world
     // command. Written out (not looped) so the coverage scan reads each name from its registration.
     add("Allow_Localized_SFX", flag_call("Allow_Localized_SFX"));
     add("Weather_Audio_Pause", flag_call("Weather_Audio_Pause"));

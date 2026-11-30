@@ -12,9 +12,22 @@
 
 namespace eawr::presentation::ui {
 
+std::size_t battle_side_humans(const sim::tactical::BattleControllerPolicy& policy, const sim::tactical::PlayerId side) noexcept {
+    return static_cast<std::size_t>(std::count_if(policy.seats.begin(), policy.seats.end(), [side](const auto& binding) {
+        return binding.active && binding.kind == sim::SeatKind::human && binding.player == side; }));
+}
+
+sim::tactical::PlayerId battle_side_of(const sim::tactical::BattleControllerPolicy& policy, const sim::SeatId seat) noexcept {
+    for (const auto& binding : policy.seats)
+        if (binding.seat == seat && binding.active) return binding.player;
+    return 0;
+}
+
 std::string_view resolve_owner_name(const sim::tactical::PlayerId player,
     const std::span<const ObserverOwner> seats, const std::string_view shared_name,
     const std::string_view unnamed_name, const sim::tactical::BattleControllerPolicy* controllers) noexcept {
+    // #8872: a side with two or more humans in the battle (own co-op mates and/or joiners) is shared, whatever the lobby says.
+    if (controllers && !shared_name.empty() && battle_side_humans(*controllers, player) >= 2) return shared_name;
     const ObserverOwner* found = nullptr;
     for (const auto& seat : seats) {
         if (seat.player != player) continue;

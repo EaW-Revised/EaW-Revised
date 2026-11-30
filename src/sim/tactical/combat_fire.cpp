@@ -193,6 +193,12 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // WWP-47: the object weapon's next muzzle bone, else the unit's origin. The shot leaves it,
         // the lead starts there and the weapon's cone opens about the unit's facing there (WWP-53).
         std::optional<Aim> aim;
+        const bool facing_only = own_weapon && weapon.fires_forward;
+        if (facing_only) {
+            auto point = target->position;
+            point.z = take(math::add(point.z, target->profile->ranged_target_z_adjust));
+            aim = Aim{point, no_hardpoint}; // OW-04: no target-point selection draw.
+        }
         // WWP-49: a team container resolved to one of its craft has no aimed hardpoint; a hardpoint
         // weapon's random craft goes straight to the R-10 aim-point search (WWP-19).
         const bool resolved_craft = target != held;
@@ -203,14 +209,15 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // OR-25: the ordered hardpoint of the ordered target, with no fallback to another point.
         if (!resolved_craft && target_id == state_.attack_target && state_.direct) {
             if (const auto* ordered = standing_hardpoint(*target, state_.attack_hardpoint)) {
-                aim = Aim{world_point(*target, ordered->position), ordered->hardpoint};
+                if (facing_only) aim->hardpoint = ordered->hardpoint; // Keep the target reference, not its aim point.
+                else aim = Aim{world_point(*target, ordered->position), ordered->hardpoint};
             }
         }
         if (!aim && !resolved_craft) {
             // WWP-16/72: the hardpoint distance starts at the shooter's adjusted position.
             auto reference_point = unit_.position;
             reference_point.z = take(math::add(reference_point.z, profile_.ranged_target_z_adjust));
-            const auto* chosen = own_weapon ? best_hardpoint(world_.table, &profile_, *target, unit_.position)
+            const auto* chosen = own_weapon ? best_hardpoint(world_.table, &profile_, *target, unit_.position, unit_.priority_override)
                                             : nearest_hardpoint(*target, reference_point);
             if (chosen != nullptr) aim = Aim{world_point(*target, chosen->position), chosen->hardpoint};
             // AB-61: an ion shot at a hardpoint aims at it while it stands (else as above).
@@ -282,10 +289,12 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // WWP-53: the object weapon's cone is tested at its muzzle; the range above stays the unit's.
         const auto cone_origin = muzzled ? muzzle : midpoint;
         // W-10, W-11: the shot leads the target; the weapon must point at the led point.
-        const auto led = lead(weapon, *target, aim->point, muzzle);
+        const auto led = facing_only ? std::optional{aim->point} : lead(weapon, *target, aim->point, muzzle);
         if (!led) return false;
         math::Vec3 scattered{};
-        if (weapon.hardpoint == object_weapon) {
+        if (facing_only) {
+            scattered = *led; // OW-04: no intercept, inaccuracy draws or cone rejection.
+        } else if (weapon.hardpoint == object_weapon) {
             // DG-24, W-09: the object weapon scatters by the spatial distance from its muzzle to
             // the led point, and its cone is tested on the scattered point.
             const auto spatial = take(math::length(math::Vec3{take(math::subtract(led->x, muzzle.x)),
@@ -301,6 +310,11 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         events_.push_back(CombatEvent{world_.frame, CombatEventKind::weapon_fired, unit_.id, weapon.hardpoint,
             target->id, aim->hardpoint, muzzle, scattered,
             (ion ? (unit_.lucky_held ? fired_lucky_shot : fired_ability_shot) : barrage ? fired_barrage_shot : 0U) | (charged ? fired_charged_shot : 0U)});
+        events_.back().facing_only = facing_only;
+        if (facing_only) {
+            events_.back().launch = take(math::normalize(take(math::transform_vector(unit_.transform,
+                math::Vec3{math::Fixed::from_raw(one_raw), {}, {}}))));
+        }
         // RFL-15: a ROCKET is created facing its firing bone's x axis (the muzzle bone, else the fire
         // bone, posed with its turret), else the unit's facing; the aim stays the scattered point.
         if (weapon.shot && weapon.shot->flight && weapon.shot->flight->kind == FlightKind::rocket) {

@@ -4,6 +4,14 @@ These are presentation contracts. Original-game findings live in
 [behaviour](behaviour/README.md); project policies and synthetic fixtures do not
 prove original visual fidelity.
 
+## Render thread
+
+Separate is the only render-thread mode (`rendering/driver/threads/thread_model=2`); there is no option, start file or rig default for another mode. An older launcher (0.1.37) can still pass the removed Safe request (`--render-thread safe` before `--`, or `--safe-render-thread`). It is tolerated for one release and ignored: the viewer prints one line, `EAWR-RENDER-0010`, once per process. Godot reads its own flag before our code, so with it the engine really renders on the main thread and the viewer keeps its threaded paths off; we do not patch the engine for this.
+
+| Code | Meaning |
+|---|---|
+| `EAWR-RENDER-0010` | the removed Safe render-thread request was ignored (the line says when the engine flag was involved) |
+
 ## Colour policy
 
 The viewer renders with Forward+ (Vulkan by default, D3D12 as Godot's automatic

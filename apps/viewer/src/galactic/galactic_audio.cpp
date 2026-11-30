@@ -131,7 +131,8 @@ GalacticAudio::GalacticAudio(godot::Node3D& host, const vfs::Vfs& filesystem,
                 "Music_Event_Tactical_Space_Battle_Pending", "Music_Event_Tactical_Land_Battle_Pending",
                 // WGUI-66/WGP-127: the faction's default advisor cues (stock: droid hint and R2 urgent sounds).
                 "SFXEvent_HUD_Advisor_Message", "SFXEvent_HUD_Advisor_Urgent"};
-            for (int index = 0; index <= static_cast<int>(audio::GalacticSound::land_battle_pending); ++index) {
+            // Every faction-table cue through corruption_commencing (the WGP-204 ability cues and WGP-206 included).
+            for (int index = 0; index <= static_cast<int>(audio::GalacticSound::corruption_commencing); ++index) {
                 const auto cue = static_cast<audio::GalacticSound>(index);
                 if (!audio::galactic_sound_uses_audio_table(cue)) keys.emplace_back(audio::galactic_sound_tag(cue));
             }
@@ -681,6 +682,16 @@ void GalacticAudio::write_report(std::ostream& output) const {
     output << "},\"played_sounds\":{";
     first = true;
     for (const auto& [name, count] : played_sounds_) { output << (first ? "" : ",") << galactic_detail::json(name) << ':' << count; first = false; }
+    // The local faction's loaded galactic cue table: tag -> authored event, for every GalacticSound the faction table serves.
+    output << "},\"faction_cues\":{";
+    first = true;
+    for (int index = 0; index <= static_cast<int>(audio::GalacticSound::corruption_commencing); ++index) {
+        const auto cue = static_cast<audio::GalacticSound>(index);
+        if (audio::galactic_sound_uses_audio_table(cue)) continue;
+        output << (first ? "" : ",") << galactic_detail::json(std::string(audio::galactic_sound_tag(cue)))
+            << ':' << galactic_detail::json(value(faction_fields_, audio::galactic_sound_tag(cue)));
+        first = false;
+    }
     output << "},\"playback_failures\":{";
     first = true;
     for (const auto& [name, count] : playback_failures_) { output << (first ? "" : ",") << galactic_detail::json(name) << ':' << count; first = false; }

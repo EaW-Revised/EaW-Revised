@@ -162,6 +162,14 @@ struct LiveUnit {
     std::optional<ScriptViewState> script_view{};
 };
 
+// TL-14, TL-17, WR-37: a hyperspace arrival's show (its show frame, or a Cancel_Hyperspace that ends it) shows the model a
+// script Hide(true) hid; the other script view flags stay.
+inline void clear_script_hide(LiveUnit& unit) noexcept {
+    if (!unit.script_view || !unit.script_view->hidden) return;
+    unit.script_view->hidden = false;
+    if (!unit.script_view->any()) unit.script_view.reset();
+}
+
 // WNO-23/42: one boundary for capture and conversion. Notifications run with the new
 // owner before target cleanup; callers restore health percentages in the notification.
 template <typename Notify>

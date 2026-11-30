@@ -15,8 +15,9 @@ passed on. It is laid out like a release player zip.
 
 ## Start
 
-1. Extract the whole zip into a folder you can write to (not from inside the zip).
-2. Double-click **`EAWR.exe`**.
+1. Extract the whole zip into a folder you can write to (not from inside the zip). It unpacks to one folder, `@FOLDER@`;
+   keep it near a drive root (for example `C:\Games`), because Windows limits full paths to 260 characters.
+2. Open `@FOLDER@` and double-click **`EAWR.exe`**.
 3. **`EAWR Mods.exe`** starts the mod manager.
 4. You need your own copy of Empire at War with the Forces of Corruption expansion; nothing from the game is
    included.

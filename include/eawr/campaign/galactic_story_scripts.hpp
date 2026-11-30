@@ -39,6 +39,8 @@ inline constexpr std::uint64_t first_story_script_instance = 1'000'000'000;
 // WST-90..93: immutable lookup inputs, rebound from loaded factions and the campaign's player table on load.
 // The faction database includes names with no registered player. `local_player` is the recorded canonical observer's
 // player; multiplayer schedulers deliberately expose no local player (docs/lua-sandbox.md).
+struct GalacticObjectQueryCatalog;
+
 struct GalacticStoryPlayers {
     struct Player {
         sim::galactic::PlayerId id{};
@@ -70,6 +72,9 @@ struct GalacticStoryPlayers {
     // completed world does not hold (each planet's normalized authored base income); null equations refuse the call.
     std::shared_ptr<const GalacticObjectPerception> perception{};
     std::map<sim::galactic::PlanetId, script::numeric::LuaNumber> planet_base_income{};
+    // GOL-11: the type, category and property vocabulary the story scripts' Find_All_Objects_Of_Type filters with. Null when no mounted
+    // story or library module names it (the call then stays unbound, as before); the scripted-campaign setup fills it otherwise.
+    std::shared_ptr<const GalacticObjectQueryCatalog> object_query_catalog{};
     std::uint64_t seed{};
     // The campaign's authored name: the map name of the scoring module's Galactic mode-start event (#8532).
     std::string campaign_name{};
@@ -215,6 +220,8 @@ public:
     [[nodiscard]] bool uses_immediate_effects() const noexcept { return uses_immediate_effects_; }
     // GA-13: a mounted story or library module names EvaluatePerception, so the story host needs the perception equations.
     [[nodiscard]] bool uses_perception() const noexcept { return uses_perception_; }
+    // A mounted story or library module names Find_All_Objects_Of_Type, so the story host needs the object query vocabulary.
+    [[nodiscard]] bool uses_object_query() const noexcept { return uses_object_query_; }
     // The entry of the sub-plot with this file name, or null.
     [[nodiscard]] const Entry* find(std::string_view subplot) const noexcept;
     // The sub-plot file names of these script instances (ascending IDs in, document order out; unknown IDs are skipped).
@@ -236,6 +243,7 @@ private:
     mutable std::vector<std::string> scoring_notes_;
     bool uses_immediate_effects_{};
     bool uses_perception_{};
+    bool uses_object_query_{};
 };
 
 // What the story scripts reach in the plot engine while a campaign runs (WST-37, WST-49, WST-55, WST-56): Get_Story_Plot

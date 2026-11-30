@@ -1,6 +1,7 @@
 #include "eawr/checkpoint/game.hpp"
 
 #include "eawr/core/sha256.hpp"
+#include "eawr/core/work_counters.hpp"
 #include "eawr/sim/galactic/offer_pool.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 #include "encoding_internal.hpp"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <limits>
 #include <set>
 #include <utility>
@@ -461,6 +463,7 @@ core::Result<gc::OfferPool> read_offer_pool(const Checkpoint& saved, std::string
     return core::Result<gc::OfferPool>::success(std::move(*pool));
 }
 Digest capture_commitment(const Checkpoint& saved) {
+    core::work::bump(core::work::Kind::capture_commitment);
     detail::Writer out;
     constexpr std::string_view domain = "eawr-gc-capture-v1";
     out.raw(std::span(reinterpret_cast<const std::uint8_t*>(domain.data()), domain.size()));
@@ -486,8 +489,10 @@ Digest monitor_digest(const Digest& state_digest, std::span<const std::uint8_t> 
     bytes.insert(bytes.end(), network.begin(), network.end());
     return core::sha256(bytes);
 }
+// The digests the resume section binds, handed back so the capturing peer does not parse its own bytes to read them.
+struct ResumeDigests { Digest capture_commitment{}, monitor{}, state{}, frontier{}; };
 core::Result<Section> resume_section(const campaign::GameSession& session, const Checkpoint& saved,
-    const Digest& state_digest, const Digest& frontier_digest) {
+    const Digest& state_digest, const Digest& frontier_digest, ResumeDigests* digests = nullptr) {
     // Bounded roster metadata is copied only at capture, never on an ordinary tick.
     try {
         gc::checkpoint_detail::Writer roster;
@@ -496,8 +501,11 @@ core::Result<Section> resume_section(const campaign::GameSession& session, const
         detail::Writer out;
         const auto tick = session.completed_tick();
         out.u64(tick); out.u64(tick); out.u64(tick); out.u64(tick);
-        out.raw(capture_commitment(saved)); out.raw(state_digest); out.raw(frontier_digest);
-        out.raw(monitor_digest(state_digest, session.network_resume_state())); blob(out, session.network_resume_state());
+        const auto commitment = capture_commitment(saved);
+        const auto monitor = monitor_digest(state_digest, session.network_resume_state());
+        if (digests) *digests = {commitment, monitor, state_digest, frontier_digest};
+        out.raw(commitment); out.raw(state_digest); out.raw(frontier_digest);
+        out.raw(monitor); blob(out, session.network_resume_state());
         out.u32(0); // MP interactive observer is never part of the canonical save.
         out.u32(static_cast<std::uint32_t>(session.galaxy().setup().players.size()));
         for (const auto& player : session.galaxy().setup().players) {
@@ -507,8 +515,34 @@ core::Result<Section> resume_section(const campaign::GameSession& session, const
         return core::Result<Section>::success({static_cast<std::uint16_t>(SectionId::multiplayer_resume), 1, true, std::move(out.bytes())});
     } catch (const gc::checkpoint_detail::Invalid& error) { return fail<Section>(error.what()); }
 }
+// Observer-only phase clock for one capture: nothing it reads enters a section, a digest or a byte.
+class PhaseClock {
+public:
+    explicit PhaseClock(GameCaptureTimings* sink) : sink_(sink) { if (sink_) { start_ = last_ = Clock::now(); } }
+    void lap(std::uint64_t GameCaptureTimings::*field) {
+        if (!sink_) return;
+        const auto now = Clock::now();
+        sink_->*field += micros(now - last_); last_ = now;
+    }
+    void finish() { if (sink_) sink_->total_us = micros(Clock::now() - start_); }
+private:
+    using Clock = std::chrono::steady_clock;
+    static std::uint64_t micros(const Clock::duration span) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(span).count());
+    }
+    GameCaptureTimings* sink_;
+    Clock::time_point start_{}, last_{};
+};
+// What a capturing peer needs besides the container: the history boundary and the resume digests it already computed.
+struct CaptureProbe {
+    GameCaptureTimings* timings{};
+    campaign::HistoryBoundary* frontier{};
+    ResumeDigests* digests{};
+};
 core::Result<Checkpoint> capture(const campaign::GameSession& session, const Identities& build,
-    const mods::ModDescription& description = {}) {
+    const mods::ModDescription& description = {}, const CaptureProbe& probe = {}) {
+    core::work::bump(core::work::Kind::game_capture);
+    PhaseClock clock(probe.timings);
     if (build.content != session.galaxy().setup().content_identity || build.campaign != session.galaxy().setup().campaign_identity)
         return fail<Checkpoint>("save identities disagree with the galaxy", {}, diagnostic_codes::invalid_save);
     if (build.mod_list != Digest{}) return fail<Checkpoint>("reserved mod-list identity must be zero", {}, diagnostic_codes::invalid_save);
@@ -516,12 +550,15 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     if (!mod_bytes) return fail<Checkpoint>("mod description is invalid or exceeds its limits", {}, diagnostic_codes::resource_limit);
     auto recorded = session.checkpoint_recording();
     if (!recorded) return core::Result<Checkpoint>::failure(recorded.error());
+    clock.lap(&GameCaptureTimings::recording_us);
     // The session section stores the recording in its pooled form: the production offer tables go to `pool`, written as
     // the offer-pool section once the production state and the owner barrier have added theirs.
     gc::OfferPool pool;
     auto replay = gc::write_replay(recorded.value().commands, &pool);
     if (!replay) return core::Result<Checkpoint>::failure(replay.error());
+    clock.lap(&GameCaptureTimings::replay_us);
     auto state = galaxy_sections(session, pool);
+    clock.lap(&GameCaptureTimings::sections_us);
     Checkpoint out; out.header.flags = flag_galaxy;
     out.header.identities = build; out.header.seed = session.galaxy().setup().seed;
     out.header.completed_tick = session.completed_tick(); out.header.galactic_frame = session.galaxy().clock().galactic_frame;
@@ -530,11 +567,14 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     // The digest chains the standalone replay bytes (tables inline), exactly what GameSession::history_frontier()
     // seals during play, so a peer or a later save derives the same boundary whatever form its save stores.
     auto sealed = [&] {
+        core::work::bump(core::work::Kind::history_frontier);
         auto standalone = gc::write_replay(recorded.value().commands);
         if (!standalone) return core::Result<campaign::HistoryBoundary>::failure(standalone.error());
         return campaign::history_frontier_of(recorded.value(), standalone.value(), session.completed_tick());
     }();
     if (!sealed) return core::Result<Checkpoint>::failure(sealed.error());
+    if (probe.frontier) *probe.frontier = sealed.value();
+    clock.lap(&GameCaptureTimings::frontier_us);
     if (const auto& key = sealed.value().last_key) {
         out.header.flags |= flag_frontier;
         out.header.frontier = {key->tick, key->seat.value, key->sequence, sealed.value().digest};
@@ -542,9 +582,11 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     const auto add = [&](SectionId id, Bytes bytes, std::uint16_t version = galaxy_section_version) {
         out.sections.push_back({static_cast<std::uint16_t>(id), version, true, std::move(bytes)});
     };
+    clock.lap(&GameCaptureTimings::other_us);
     detail::Writer context;
     context.u64(session.completed_tick()); Digest hash{};
     if (!detail::from_hex(session.state_sha256(), hash)) return fail<Checkpoint>("invalid game digest", {}, diagnostic_codes::invalid_save);
+    clock.lap(&GameCaptureTimings::state_hash_us);
     context.raw(hash); context.u64(static_cast<std::uint64_t>(session.galaxy().clock().strategic_speed.raw()));
     context.u64(static_cast<std::uint64_t>(session.galaxy().clock().tactical_speed.raw()));
     blob(context, state[0]); blob(context, replay.value());
@@ -580,6 +622,7 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
         }
     }
     add(SectionId::session, std::move(context.bytes()));
+    clock.lap(&GameCaptureTimings::other_us);
     // The v1 seats DTO stays unchanged; explicit human sides are in the galaxy session bytes.
     std::vector<Seat> seats;
     for (const auto& row : session.galaxy().seats())
@@ -615,6 +658,7 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     auto conflicts = encode_conflicts_section(recorded.value());
     if (!conflicts) return core::Result<Checkpoint>::failure(conflicts.error());
     add(SectionId::conflicts, std::move(conflicts).value());
+    clock.lap(&GameCaptureTimings::other_us);
     add(SectionId::victory, session.galaxy().setup().victory ? std::move(state[16]) : Bytes(4, 0));
     auto script_save = session.save_galactic_scripts();
     if (!script_save) return core::Result<Checkpoint>::failure(script_save.error());
@@ -630,6 +674,7 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
         script_bytes.value().insert(script_bytes.value().end(), host.value().begin(), host.value().end());
     }
     add(SectionId::scripts, std::move(script_bytes).value());
+    clock.lap(&GameCaptureTimings::scripts_us);
     if (session.battle()) {
         out.header.flags |= flag_child;
         auto conflict = encode_conflict(*session.conflict());
@@ -657,22 +702,26 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
         blob(return_state, encoded_context.value()); blob(return_state, encode_result(*result));
     }
     out.sections.push_back({static_cast<std::uint16_t>(SectionId::tactical_return), 1, true, std::move(return_state.bytes())});
+    clock.lap(&GameCaptureTimings::other_us);
     auto ai_save = session.save_galactic_ai();
     if (!ai_save) return core::Result<Checkpoint>::failure(ai_save.error());
     auto ai_bytes = campaign::encode_galactic_ai_save(ai_save.value());
     if (!ai_bytes) return core::Result<Checkpoint>::failure(ai_bytes.error());
     out.sections.push_back({static_cast<std::uint16_t>(SectionId::galactic_ai), 2, true, std::move(ai_bytes).value()});
+    clock.lap(&GameCaptureTimings::ai_us);
     add(SectionId::galactic_abilities, std::move(state[20]));
     add(SectionId::campaign_scoring, std::move(state[21]));
     auto owner = session.save_checkpoint_state(&pool);
     if (!owner) return core::Result<Checkpoint>::failure(owner.error());
     add(SectionId::galactic_owner, std::move(owner).value());
+    clock.lap(&GameCaptureTimings::owner_us);
     // The pool is complete now. It joins the capture commitment with every other section, so it is added before the
     // resume section computes that commitment and the resume section is then placed ahead of it (IDs ascend).
     add(SectionId::offer_pool, pool.encode());
-    auto resume = resume_section(session, out, hash, sealed.value().digest);
+    auto resume = resume_section(session, out, hash, sealed.value().digest, probe.digests);
     if (!resume) return core::Result<Checkpoint>::failure(resume.error());
     out.sections.insert(out.sections.end() - 1, std::move(resume).value());
+    clock.lap(&GameCaptureTimings::resume_us);
     // Check total size before the final container allocation.
     std::size_t total = header_size;
     for (const auto& section : out.sections) {
@@ -680,6 +729,7 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
             return fail<Checkpoint>("game checkpoint exceeds the byte limit", {}, diagnostic_codes::resource_limit);
         total += section_header_size + section.bytes.size();
     }
+    clock.finish();
     return core::Result<Checkpoint>::success(std::move(out));
 }
 } // namespace
@@ -757,6 +807,26 @@ core::Result<Bytes> save_game_checkpoint(const campaign::GameSession& session, c
     if (!captured) return core::Result<Bytes>::failure(captured.error());
     if (!hints.empty()) captured.value().sections.push_back({static_cast<std::uint16_t>(SectionId::presentation_hints), 1, false, Bytes(hints.begin(), hints.end())});
     return write_checkpoint(captured.value());
+}
+// The agreed capture: the container, its bytes and the proof digests come from one pass. The digests are the ones the resume
+// section binds (the same values inspect_game_resume would read back from the bytes), so the capturing peer neither parses its
+// own save nor recomputes the commitment, and the boundary is kept so the commit does not rebuild it.
+core::Result<GameCapture> capture_game_agreement(const campaign::GameSession& session, const Identities& build) {
+    GameCapture out; ResumeDigests digests;
+    auto captured = capture(session, build, {}, CaptureProbe{&out.timings, &out.frontier, &digests});
+    if (!captured) return core::Result<GameCapture>::failure(captured.error());
+    out.container = std::move(captured).value();
+    const auto written_from = std::chrono::steady_clock::now();
+    auto bytes = write_checkpoint(out.container);
+    if (!bytes) return core::Result<GameCapture>::failure(bytes.error());
+    out.timings.write_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - written_from).count());
+    out.timings.total_us += out.timings.write_us;
+    out.bytes = std::move(bytes).value();
+    out.timings.bytes = out.bytes.size();
+    out.capture_commitment = digests.capture_commitment; out.monitor_digest = digests.monitor;
+    out.state_digest = digests.state; out.frontier_digest = digests.frontier;
+    return core::Result<GameCapture>::success(std::move(out));
 }
 
 namespace {
@@ -1111,11 +1181,145 @@ core::Result<void> restore_checkpoint_publication(campaign::GameSession& session
     return core::Result<void>::success();
 }
 
+// The native AI section is a set of named components; say which of them differ, and where, so a refusal is actionable.
+std::string native_ai_difference(const Bytes& saved_bytes, const Bytes& actual_bytes) {
+    auto saved = campaign::decode_galactic_ai_save(saved_bytes);
+    auto actual = campaign::decode_galactic_ai_save(actual_bytes);
+    if (!saved || !actual || !saved.value().state || !actual.value().state) return {};
+    std::string out;
+    std::set<std::string, std::less<>> names;
+    for (const auto& [name, bytes] : saved.value().state->components) names.insert(name);
+    for (const auto& [name, bytes] : actual.value().state->components) names.insert(name);
+    for (const auto& name : names) {
+        const auto left = saved.value().state->components.find(name), right = actual.value().state->components.find(name);
+        if (left == saved.value().state->components.end() || right == actual.value().state->components.end()) { out += " component " + name + " only on one side"; continue; }
+        if (left->second == right->second) continue;
+        std::size_t at{};
+        while (at < left->second.size() && at < right->second.size() && left->second[at] == right->second[at]) ++at;
+        out += " component " + name + "@" + std::to_string(at) + " (" + std::to_string(left->second.size()) + "/" + std::to_string(right->second.size()) + ")";
+        // A difference in a component's head (names and identities, no state): show both heads as text, printable bytes only.
+        if (at < 160) {
+            const auto head = [&](const std::vector<std::uint8_t>& bytes) {
+                std::string text;
+                for (std::size_t index = 0; index < bytes.size() && index < 600; ++index)
+                    text += bytes[index] >= 32 && bytes[index] < 127 ? static_cast<char>(bytes[index]) : '.';
+                return text;
+            };
+            out += " [saved head: " + head(left->second) + "] [restored head: " + head(right->second) + "]";
+        }
+    }
+    return out;
+}
+
+// #8946: a save made with another list of script bindings was restored by binding name, so its Lua graphs carry other binding
+// numbers and every hash that covers them differs from the saved one. Everything else must still be exactly the saved bytes:
+// the session section may differ only in its state hash (bytes 8..40, which must be the restored session's), the scripts
+// section only in what the proved script hosts and their digest hold, and the resume section only in the digests derived from
+// them (capture commitment, state digest, monitor digest). The script hosts were already proved equal to their saved bytes
+// except for the binding numbers when they were restored.
+bool rebased_session_matches(const Section& saved_section, const Section& actual, const Digest& hash) {
+    if (saved_section.bytes.size() != actual.bytes.size() || saved_section.bytes.size() < 40) return false;
+    if (!std::equal(hash.begin(), hash.end(), actual.bytes.begin() + 8)) return false;
+    return std::equal(saved_section.bytes.begin(), saved_section.bytes.begin() + 8, actual.bytes.begin())
+        && std::equal(saved_section.bytes.begin() + 40, saved_section.bytes.end(), actual.bytes.begin() + 40);
+}
+// The resume section keeps its roster, clocks, frontier and network state; `commitment` masks bytes 32..64 (the capture
+// commitment, which covers rewritten sections) and `digests` the state digest (64..96) and the monitor digest (128..160).
+bool resume_section_matches(const Section& saved_section, const Section& actual, const bool commitment, const bool digests) {
+    if (saved_section.id != actual.id || saved_section.version != actual.version || saved_section.required != actual.required) return false;
+    if (saved_section.bytes.size() != actual.bytes.size() || saved_section.bytes.size() < 160) return false;
+    for (std::size_t at = 0; at < saved_section.bytes.size(); ++at) {
+        const bool masked = (commitment && at >= 32 && at < 64) || (digests && ((at >= 64 && at < 96) || (at >= 128 && at < 160)));
+        if (!masked && saved_section.bytes[at] != actual.bytes[at]) return false;
+    }
+    return true;
+}
+bool rebased_scripts_match(const Section& saved_section, const Section& actual) {
+    if (saved_section.id != actual.id || saved_section.version != actual.version || saved_section.required != actual.required) return false;
+    std::size_t saved_length{}, actual_length{};
+    auto want = decode_scripts(saved_section.bytes, {}, saved_length);
+    auto got = decode_scripts(actual.bytes, {}, actual_length);
+    if (!want || !got || !want.value() || !got.value()) return false;
+    auto expected = *want.value();
+    expected.scripts_sha256 = got.value()->scripts_sha256;
+    expected.ai = got.value()->ai; expected.story = got.value()->story; expected.objects = got.value()->objects;
+    auto encoded = encode_scripts(std::optional<auth::GalacticScriptSave>(std::move(expected)));
+    if (!encoded) return false;
+    Bytes bytes = std::move(encoded).value();
+    bytes.insert(bytes.end(), saved_section.bytes.begin() + static_cast<std::ptrdiff_t>(saved_length), saved_section.bytes.end());
+    return bytes == actual.bytes;
+}
+
+// The note for one script host: how many bindings each side has, the running bindings the save lacked and the ones whose number moved.
+core::LoadNote binding_upgrade_note(const auth::GalacticBindingUpgrade& host) {
+    constexpr std::size_t listed = 12;
+    const auto& upgrade = host.upgrade;
+    const auto list = [&](const std::vector<std::string>& names) {
+        std::string text;
+        for (std::size_t index = 0; index < names.size() && index < listed; ++index) text += (index ? ", " : "") + names[index];
+        if (names.size() > listed) text += ", and " + std::to_string(names.size() - listed) + " more";
+        return text.empty() ? std::string("none") : text;
+    };
+    std::vector<std::string> added, moved;
+    for (std::size_t running = 0; running < upgrade.inverse.size(); ++running) {
+        if (upgrade.inverse[running] == std::numeric_limits<std::uint32_t>::max()) added.push_back(upgrade.running_names[running]);
+        else if (upgrade.inverse[running] != running) moved.push_back(upgrade.running_names[running]);
+    }
+    core::LoadNote note;
+    note.code = "EAWR-LOAD-SCRIPT-BINDINGS";
+    note.object = host.host;
+    note.message = "This save lists " + std::to_string(upgrade.saved_names.size()) + " script bindings and this game has "
+        + std::to_string(upgrade.running_names.size()) + "; the " + host.host + " scripts were matched by binding name. New in this game: "
+        + list(added) + ". Moved to another number: " + list(moved) + ".";
+    return note;
+}
+
+// The note for a restore whose saved goal state names its content groups differently (the content digest, which decides, is equal):
+// the groups only this build lists, and the ones both list with another digest.
+core::LoadNote goal_identity_note(const campaign::GalacticAiGoalIdentityDetail& words) {
+    const auto parse = [](const std::string& text) {
+        std::map<std::string, std::string> groups;
+        std::size_t at = 0;
+        while (at < text.size()) {
+            auto end = text.find(' ', at); if (end == std::string::npos) end = text.size();
+            const auto item = text.substr(at, end - at); const auto equals = item.find('=');
+            if (equals != std::string::npos) groups[item.substr(0, equals)] = item.substr(equals + 1);
+            at = end + 1;
+        }
+        return groups;
+    };
+    const auto before = parse(words.saved), now = parse(words.current);
+    std::string added, changed, removed;
+    for (const auto& [name, digest] : now) {
+        const auto found = before.find(name);
+        if (found == before.end()) added += (added.empty() ? "" : ", ") + name;
+        else if (found->second != digest) changed += (changed.empty() ? "" : ", ") + name;
+    }
+    for (const auto& [name, digest] : before) { static_cast<void>(digest); if (!now.contains(name)) removed += (removed.empty() ? "" : ", ") + name; }
+    core::LoadNote note;
+    note.code = "EAWR-LOAD-GOAL-GROUPS";
+    note.object = "galactic-goals";
+    note.message = "The saved AI goal state lists the content groups of its identity differently from this game (the content identity itself is the same, so the save loads). New in this game: "
+        + (added.empty() ? std::string("none") : added) + ". Listed with another digest: " + (changed.empty() ? std::string("none") : changed)
+        + ". Only in the save: " + (removed.empty() ? std::string("none") : removed) + ".";
+    return note;
+}
+
 core::Result<void> validate_checkpoint_reconstruction(campaign::GameSession& session, const auto& expected_hash, const auto& strategic,
     const auto& tactical, const Checkpoint& saved, const Identities& build,
-    const bool direct, std::string_view path, const HistoryRecovery* recovery = nullptr) {
+    const bool direct, std::string_view path, const HistoryRecovery* recovery = nullptr, const bool rebased = false,
+    std::vector<core::LoadNote>* notes = nullptr) {
     Digest actual{}; (void)detail::from_hex(session.state_sha256(), actual);
-    if (actual != expected_hash || session.galaxy().clock().strategic_speed.raw() != static_cast<std::int64_t>(strategic)
+    // A restore by script binding name hashes differently from the saved game; its hash must still equal the saved one in the view
+    // the older build had (saved binding list and numbers), so no other part of the saved state can have changed.
+    Digest saved_view = actual;
+    if (rebased) {
+        auto* hosts = session.galactic_scripts();
+        hosts->set_pre_upgrade_view(true);
+        (void)detail::from_hex(session.state_sha256(), saved_view);
+        hosts->set_pre_upgrade_view(false);
+    }
+    if (saved_view != expected_hash || session.galaxy().clock().strategic_speed.raw() != static_cast<std::int64_t>(strategic)
         || session.galaxy().clock().tactical_speed.raw() != static_cast<std::int64_t>(tactical)) {
         // Name the sections whose canonical bytes differ so a hash mismatch is actionable.
         std::string detail_text;
@@ -1166,6 +1370,7 @@ core::Result<void> validate_checkpoint_reconstruction(campaign::GameSession& ses
             return actual.bytes == expected;
         }
         if (saved_section.id == static_cast<std::uint16_t>(SectionId::multiplayer_resume)) {
+            if (rebased) return resume_section_matches(saved_section, actual, true, true);
             if (saved_section.bytes.size() != actual.bytes.size() || saved_section.bytes.size() < 64) return false;
             return std::equal(saved_section.bytes.begin(), saved_section.bytes.begin() + 32, actual.bytes.begin())
                 && std::equal(saved_section.bytes.begin() + 64, saved_section.bytes.end(), actual.bytes.begin() + 64);
@@ -1212,6 +1417,30 @@ core::Result<void> validate_checkpoint_reconstruction(campaign::GameSession& ses
             dropped_resume = std::move(resume);
         }
     }
+    // #8946: the goal state's identity text lists the groups of the content digest (documentation, never decisive). A build that lists
+    // other groups recaptures other words after the same restore; with the same digest that is no state change. The saved AI section is
+    // then compared with the current words in place, and the resume section's commitment follows it (as for any rewritten section).
+    std::optional<Section> goal_ai, goal_resume;
+    if (const auto* saved_ai = dropped_ai ? &*dropped_ai : saved.find(SectionId::galactic_ai)) {
+        const auto* now_ai = recaptured.value().find(SectionId::galactic_ai);
+        campaign::GalacticAiGoalIdentityDetail words;
+        if (now_ai && *now_ai != *saved_ai) {
+            if (auto adjusted = campaign::galactic_ai_with_current_goal_identity(saved_ai->bytes, now_ai->bytes, &words)) {
+                Section changed = *saved_ai; changed.bytes = std::move(*adjusted);
+                goal_ai = std::move(changed);
+                if (const auto* saved_resume = dropped_resume ? &*dropped_resume : saved.find(SectionId::multiplayer_resume)) {
+                    if (saved_resume->bytes.size() < 64) return fail<void>("multiplayer-resume section is too short", path, diagnostic_codes::inconsistent);
+                    Checkpoint with_words = saved;
+                    for (auto& part : with_words.sections) if (part.id == static_cast<std::uint16_t>(SectionId::galactic_ai)) part = *goal_ai;
+                    const auto commitment = capture_commitment(with_words);
+                    Section resume = *saved_resume;
+                    std::copy(commitment.begin(), commitment.end(), resume.bytes.begin() + 32);
+                    goal_resume = std::move(resume);
+                }
+                if (notes) notes->push_back(goal_identity_note(words));
+            }
+        }
+    }
     for (const auto& section : saved.sections) {
         if (section.id >= 0x8000 || !known_section(section.id)) continue;
         if (!direct && (section.id == static_cast<std::uint16_t>(SectionId::galactic_owner)
@@ -1230,13 +1459,24 @@ core::Result<void> validate_checkpoint_reconstruction(campaign::GameSession& ses
             }
             continue;
         }
-        const Section& wanted = section.id == static_cast<std::uint16_t>(SectionId::galactic_ai) && dropped_ai ? *dropped_ai
+        const Section& wanted = section.id == static_cast<std::uint16_t>(SectionId::galactic_ai) && goal_ai ? *goal_ai
+            : section.id == static_cast<std::uint16_t>(SectionId::galactic_ai) && dropped_ai ? *dropped_ai
+            : section.id == static_cast<std::uint16_t>(SectionId::multiplayer_resume) && goal_resume ? *goal_resume
             : section.id == static_cast<std::uint16_t>(SectionId::multiplayer_resume) && dropped_resume ? *dropped_resume : section;
+        if (rebased && expected) {
+            const bool matches = section.id == static_cast<std::uint16_t>(SectionId::session) ? rebased_session_matches(wanted, *expected, actual)
+                : section.id == static_cast<std::uint16_t>(SectionId::scripts) ? rebased_scripts_match(wanted, *expected)
+                : section.id == static_cast<std::uint16_t>(SectionId::multiplayer_resume) ? resume_section_matches(wanted, *expected, true, true)
+                : *expected == wanted;
+            if (matches) continue;
+        }
         if (!expected || *expected != wanted) {
             std::size_t at{};
             if (expected) while (at < expected->bytes.size() && at < wanted.bytes.size() && expected->bytes[at] == wanted.bytes[at]) ++at;
             return fail<void>("reconstructed section differs: " + std::string(section_name(section.id))
-                + "@" + std::to_string(at), path, diagnostic_codes::inconsistent);
+                + "@" + std::to_string(at)
+                + (expected && section.id == static_cast<std::uint16_t>(SectionId::galactic_ai) ? native_ai_difference(wanted.bytes, expected->bytes) : std::string{}),
+                path, diagnostic_codes::inconsistent);
         }
     }
     for (const auto& section : recaptured.value().sections)
@@ -1443,12 +1683,20 @@ static core::Result<GameRestore> load_game_checkpoint_impl(std::span<const std::
     }
     if (auto restored = session.restore_galactic_ai(ai_save.value()); !restored)
         return core::Result<GameRestore>::failure(restored.error());
-    if (auto phase = validate_checkpoint_reconstruction(session, expected_hash, strategic, tactical, saved, build, direct, path, recovery); !phase)
+    // #8946: script hosts restored by binding name (saved with another binding list) rebase the hash and what derives from it.
+    const auto* script_hosts = session.galactic_scripts();
+    const std::vector<auth::GalacticBindingUpgrade> binding_upgrades = script_hosts ? script_hosts->binding_upgrades()
+                                                                                    : std::vector<auth::GalacticBindingUpgrade>{};
+    std::vector<core::LoadNote> restore_notes;
+    if (auto phase = validate_checkpoint_reconstruction(session, expected_hash, strategic, tactical, saved, build, direct, path, recovery,
+            !binding_upgrades.empty(), &restore_notes); !phase)
         return core::Result<GameRestore>::failure(phase.error());
     // #4058: the loaded save is the new history boundary; the first step drops the window it was restored with.
     session.schedule_history_rebase(std::move(boundary));
     session.clear_auto_resolve_history(); // WAR-63: result reconstruction does not persist the runtime ring.
-    GameRestore result{std::move(session), saved.header, {resimulated, bytes.size()}, {}, {}, {}};
+    GameRestore result{std::move(session), saved.header, {resimulated, bytes.size()}, {}, {}, {}, {}};
+    result.load_notes = std::move(restore_notes);
+    for (const auto& host : binding_upgrades) result.load_notes.push_back(binding_upgrade_note(host));
     result.mod_findings = mods::compare_descriptions(*mods::decode_description(saved.find(SectionId::mod_list)->bytes), options.mounted_mods);
     if (const auto* hints = saved.find(SectionId::presentation_hints)) result.presentation_hints = hints->bytes;
     if (options.player_load) {

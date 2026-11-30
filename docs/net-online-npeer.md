@@ -165,13 +165,16 @@ unchanged on a room member connection; they do not need new IDs.
    as connected. Start requires the room full to the host's chosen capacity with every
    slot connected, then sends Lock.
 
-**Capacity is the human seat count the host chose, fixed at publish.** This is the LAN
-rule ("Room capacity is fixed while connected; changing required human count rebuilds
-admission", lobby plan): every peer's `GnsOptions::peers` and every pair hello carry the
-same roster size, so it cannot change in place. A refused or departed newcomer leaves a
-vacant slot; the room keeps its members and waits for another newcomer to fill it. To
-play with fewer humans the host changes the human count, which closes this room and
-publishes a new one (new room ID, fresh admissions), as on LAN.
+**Capacity is the room's seat count, fixed at publish.** This is the LAN rule ("Room
+capacity is fixed while connected", lobby plan): every peer's `GnsOptions::peers` and every
+pair hello carry the same roster size, so it cannot change in place. A refused or departed
+newcomer leaves a vacant slot; the room keeps its members and waits for another newcomer to
+fill it. Nobody picks a player count in advance (owner, 2026-11-28) (legacy EAWR-8820): a campaign room is
+always published at the seat limit, eight (`galactic_lobby_room_capacity`), whatever campaign
+the host picks, so the relay and every peer agree on the size before a campaign is known. The
+picked campaign only bounds who is admitted, and the game starts with the humans present (at
+least two, the rest AI); nobody joins after Start. A skirmish room still publishes the human
+count the host chose.
 
 Leave before Start frees the slot: the service pushes a roster without it, the host
 tells every member to close the pair, and a later newcomer gets fresh secrets. A pair
@@ -505,8 +508,9 @@ Landed in `include/eawr/net/mesh_incident.hpp`, `src/net/mesh_incident.cpp`, `Lo
 - **Staging.** `LobbySession` admits a seat when its host pair verifies. A newcomer the mesh refuses (`seat_refused`) is refused
   with `mesh_newcomer_refusal_text` (1762) and a room notice; a closed or locked mesh refuses Start with 1764. Start calls
   `mesh_complete` first. Skirmish then polls `lock_room_progress` for the roster-lock confirmation before the committed
-  broadcast; a pending reply stays frozen and a refused comparison aborts Start with its named reason. Campaigns retain
-  the existing full-capacity lock hook. See LLB-18 in [the staging rules](ui/lan-lobby.md).
+  broadcast; a pending reply stays frozen and a refused comparison aborts Start with its named reason. A campaign room
+  (always published at eight) (legacy EAWR-8820) freezes the roster of the seats present after the campaign preparation through the same
+  roster lock; an online campaign Start with empty seats has no end-to-end test yet (legacy EAWR-8360). See LLB-18 in [the staging rules](ui/lan-lobby.md).
 - **Incident driver (`MeshIncident`).** One per `LockstepSession` with three or more active seats. The incident ID is "incidents
   completed + 1"; the time base is the earliest start heard, in the sender's elapsed milliseconds, so seats that noticed the loss
   at different moments still share the grace and the pledge cutoff. A pair lost three times within two minutes is held lost for
@@ -569,7 +573,7 @@ Landed in `include/eawr/net/mesh_incident.hpp`, `src/net/mesh_incident.cpp`, `Lo
   including sparse members below capacity. The service refuses reservations, incomplete attaches, a changed revision or a
   different mask without changing the room. It pushes the locked roster before confirming the request; only that confirmation
   lets the host commit. Older relays reject the operation and the client names the unsupported protocol and required update.
-  Existing `lock_room` remains the full-capacity campaign/test path.
+  Existing `lock_room` remains the full-capacity test path.
 - **Repair before departure.** The adapter attempts an authenticated replacement during the incident grace. A successful
   repair uses the existing restoration agreement; a failed repair waits for the same decision and departure cutoff.
 - **What the minority side sees.** A seat cut off from the decider receives no confirmation. It cannot continue alone: at the

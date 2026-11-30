@@ -1,5 +1,6 @@
 #include "skirmish_start_support.hpp"
 #include "eawr/sim/tactical/fighters.hpp"
+#include "eawr/skirmish/ai.hpp"
 #include "setup_map_reference.hpp"
 #include "setup_map_golden.hpp"
 
@@ -13,6 +14,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -21,6 +23,42 @@
 namespace skirmish_start_test_support {
 
 // WTA-46 (#735): a lobby AI's level, through the installed XML and the start, scales what its objects spawn with.
+// BHR-01 on installed maps: the loader reads the stored hint strings, the placement facts carry them, and ai_setup lists the
+// hint-bearing placements as hint objects. Counts are of this installed data; no hint text is committed.
+void foc_hint_objects(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalog& catalog, const eawr::units::UnitTables& tables) {
+    struct Case { const char* map; std::size_t strings; std::size_t hint_types; };
+    // A land map and a space map that store hint strings, and a space map whose markers store none.
+    for (const Case& map : {Case{"data/art/maps/_land_planet_anaxes_intimidation.ted", 20, 1},
+                            Case{"data/art/maps/_space_planet_bespin_piracy.ted", 21, 2},
+                            Case{"data/art/maps/_space_planet_coruscant_01.ted", 0, 6},
+                            Case{"data/art/maps/_land_planet_coruscant_02.ted", 0, 13}}) {
+        skirmish::Fixture fixture;
+        fixture.map = map.map;
+        auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables);
+        expect(static_cast<bool>(inputs), "BHR-01 installed: the map's start inputs read");
+        if (!inputs) { std::cerr << eawr::core::format_diagnostic(inputs.error()) << '\n'; continue; }
+        std::size_t strings = 0, hint_types = 0, expected = 0;
+        for (const auto& placement : inputs.value().placements) {
+            strings += placement.hint.empty() ? 0U : 1U;
+            hint_types += placement.hint_behavior ? 1U : 0U;
+            if ((placement.hint_behavior || !placement.hint.empty()) && !placement.type.empty() && placement.position) ++expected;
+        }
+        expect(strings == map.strings, "BHR-01 installed: the stored hint strings reach the placement facts");
+        expect(hint_types == map.hint_types, "BHR-01 installed: the HINT-behaviour placements are found");
+        const auto setup = skirmish::ai_setup(skirmish::SkirmishStart{}, inputs.value(), tables);
+        expect(setup.hint_objects_hosted && setup.hint_objects.size() == expected && expected >= map.strings,
+            "BHR-01 installed: ai_setup lists every hint-bearing placement as a hint object");
+        std::set<eawr::sim::EntityId> references;
+        std::size_t named = 0;
+        for (const auto& object : setup.hint_objects) {
+            references.insert(object.entity);
+            named += object.hint.empty() ? 0U : 1U;
+        }
+        expect(references.size() == setup.hint_objects.size() && named == map.strings,
+            "BHR-01 installed: hint objects have distinct references and keep their stored strings");
+    }
+}
+
 void foc_difficulty_binding(const skirmish::StartInputs& inputs, const eawr::units::UnitTables& tables) {
     using AiLevel = tactical::AiLevel;
     const std::array<tactical::PlayerId, 1> humans{1};
@@ -864,6 +902,7 @@ void foc_start(const std::filesystem::path& fixtures) {
         return;
     }
     foc_difficulty_binding(inputs.value(), tables.value());
+    foc_hint_objects(filesystem.value(), catalog.value().catalog, tables.value());
     expect(inputs.value().placements.size() == 58, "SK-01: 58 placement records");
     // #495, PG-01: the declared extents are the minis' binary32 payloads (13000.0 and 12000.0).
     expect(inputs.value().map_extents == std::pair<std::uint32_t, std::uint32_t>{0x464B2000U, 0x464B2000U},

@@ -38,6 +38,16 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         return OrderResult::failure(make_error(authoritative::codes::command_unroutable, command.verb + ": " + std::move(message)));
     };
     const auto& arguments = command.arguments;
+    // BHR-01: a map hint object is a view-only row, not a simulation entity. An order that names one as its unit or target
+    // is refused here with a diagnostic (never reaching the world as an unknown unit that is skipped without a word).
+    // The in-turn ability use skips an object with no such ability (a hint row has none), so it is not refused here: its
+    // translation failing would end the turn.
+    for (const auto& argument : arguments) {
+        if (command.verb == verb_ability) break;
+        const Handle* named = as_handle(argument, handle_game_object);
+        if (named != nullptr && is_hint_object(named->id))
+            return bad("a map hint object is not a simulation object and cannot take or be the target of this order");
+    }
     if (command.verb == verb_create_object) {
         if (arguments.size() != 5) return bad("expects issuer, type, position, owner and identity");
         const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
@@ -119,6 +129,40 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         const auto* enabled = std::get_if<bool>(&arguments[2].data);
         if (enabled == nullptr) return bad("malformed enabled flag");
         return OrderResult::success(make_order({unit->id}, tactical::ScriptInvulnerablePayload{*enabled}));
+    }
+    if (command.verb == verb_set_cannot_be_killed) {
+        if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer, unit and enabled");
+        const auto* enabled = std::get_if<bool>(&arguments[2].data);
+        if (enabled == nullptr) return bad("malformed enabled flag");
+        return OrderResult::success(make_order({unit->id}, tactical::ScriptCannotBeKilledPayload{*enabled}));
+    }
+    if (command.verb == verb_set_targeting_set) {
+        if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer, unit and set index");
+        const auto* index = std::get_if<LuaNumber>(&arguments[2].data);
+        if (index == nullptr) return bad("malformed set index");
+        const auto whole = static_cast<std::int64_t>(*index);
+        if (whole < 0 || whole > std::numeric_limits<std::uint32_t>::max()) return bad("set index out of range");
+        return OrderResult::success(make_order({unit->id}, tactical::ScriptTargetingSetPayload{static_cast<std::uint32_t>(whole)}));
+    }
+    if (command.verb == verb_disable_capture) {
+        if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer, unit and disable");
+        const auto* disable = std::get_if<bool>(&arguments[2].data);
+        if (disable == nullptr) return bad("malformed disable flag");
+        return OrderResult::success(make_order({unit->id}, tactical::ScriptCaptureDisablePayload{*disable}));
+    }
+    if (command.verb == verb_override_max_speed) {
+        if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer, unit and a speed or false");
+        if (const auto* clear = std::get_if<bool>(&arguments[2].data); clear != nullptr && !*clear)
+            return OrderResult::success(make_order({unit->id}, tactical::ScriptMaxSpeedOverridePayload{false, {}}));
+        const auto* speed = std::get_if<LuaNumber>(&arguments[2].data);
+        if (speed == nullptr) return bad("malformed speed");
+        const auto fixed = numeric::to_fixed(*speed);
+        if (!fixed || fixed.value().raw() < 0) return bad("speed out of range");
+        return OrderResult::success(make_order({unit->id}, tactical::ScriptMaxSpeedOverridePayload{true, fixed.value()}));
     }
     if (command.verb == verb_hide) {
         if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())

@@ -64,6 +64,7 @@ struct Weapon final {
     // Fire_When_In_Defend/Turbo/Power_To_Weapons_Mode (hardpoint only; the flags default to yes).
     std::optional<Fixed> defend_delay_multiplier, turbo_delay_multiplier, power_to_weapons_delay_multiplier;
     bool fire_in_defend_mode{true}, fire_in_turbo_mode{true}, fire_in_power_to_weapons_mode{true};
+    bool fires_forward{}; // OW-04: space object weapon uses the unit facing, without lead/scatter/cone.
     bool operator==(const Weapon&) const = default;
 };
 

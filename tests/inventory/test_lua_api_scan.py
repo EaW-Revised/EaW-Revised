@@ -190,7 +190,7 @@ class FixtureScanTests(unittest.TestCase):
         self.assertNotIn(("galactic_story", "global", "FindPlanet.Get_All_Planets"), self.rows)
 
     def test_library_call_is_blocked_through_the_requiring_script(self):
-        row = self.rows[("galactic_story", "global", "Find_All_Objects_Of_Type")]
+        row = self.rows[("galactic_story", "global", "Find_All_Objects_With_Hint")]
         cell = row["per_profile"]["stock"]
         self.assertEqual((cell["call_sites"], cell["scripts_blocked"], cell["scripts_blocked_directly"]), (1, 1, 0))
         self.assertIn(("galactic_ai", "global", "Lock_Controls"), self.rows)

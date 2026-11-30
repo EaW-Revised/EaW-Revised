@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -177,6 +178,30 @@ private:
     void release_object_impl(gc::PlayerId, sim::EntityId, std::uint64_t);
     [[nodiscard]] FreestoreAssignment assign_impl(gc::PlayerId, sim::EntityId, std::uint64_t);
     [[nodiscard]] core::Result<void> consume_additions_impl(gc::PlayerId, std::size_t);
+    // Atomic shared pointer with load/store. Uses std::atomic<std::shared_ptr> where the standard library has it (C++20 feature test);
+    // libc++ without it (Apple clang/Homebrew LLVM) gets a mutex-guarded equivalent with the same load/store contract.
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+    class PublishedPoolPointer {
+    public:
+        PublishedPoolPointer() = default;
+        PublishedPoolPointer(std::shared_ptr<const FreestorePool> value) : ptr_(std::move(value)) {}
+        std::shared_ptr<const FreestorePool> load() const { return ptr_.load(); }
+        void store(std::shared_ptr<const FreestorePool> value) { ptr_.store(std::move(value)); }
+    private:
+        std::atomic<std::shared_ptr<const FreestorePool>> ptr_{};
+    };
+#else
+    class PublishedPoolPointer {
+    public:
+        PublishedPoolPointer() = default;
+        PublishedPoolPointer(std::shared_ptr<const FreestorePool> value) : ptr_(std::move(value)) {}
+        std::shared_ptr<const FreestorePool> load() const { std::lock_guard<std::mutex> lock(mutex_); return ptr_; }
+        void store(std::shared_ptr<const FreestorePool> value) { std::lock_guard<std::mutex> lock(mutex_); ptr_ = std::move(value); }
+    private:
+        mutable std::mutex mutex_;
+        std::shared_ptr<const FreestorePool> ptr_;
+    };
+#endif
     struct Store {
         std::set<sim::EntityId> members;
         std::map<sim::EntityId, std::uint64_t> reservations;
@@ -184,7 +209,7 @@ private:
         // Derived cache of this player's published pool. A Store is shared between stores (the async lane's probe view and the live
         // store), and the lane thread publishes into it while the sim thread may copy the Store, so it is an atomic pointer: the copy
         // reads it with an atomic load (it keeps the retained pool, as a copy of the whole store does) and a write is an atomic store.
-        mutable std::atomic<std::shared_ptr<const FreestorePool>> published{};
+        mutable PublishedPoolPointer published{};
         Store() = default;
         Store(const Store& other) : members(other.members), reservations(other.reservations), additions(other.additions), published(other.published.load()) {}
         Store& operator=(const Store& other) {

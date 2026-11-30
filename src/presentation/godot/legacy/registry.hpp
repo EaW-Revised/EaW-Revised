@@ -14,6 +14,7 @@
 #include "mesh_bump_light.hpp"
 #include "mesh_bump_reflect_colorize.hpp"
 #include "mesh_glow.hpp"
+#include "mesh_heat.hpp"
 #include "mesh_gloss_colorize.hpp"
 #include "mesh_solid_color.hpp"
 #include "rskin.hpp" // include-guard: keep
@@ -66,6 +67,7 @@ inline constexpr Family families[]{
     mesh_bump_light::family,
     mesh_bump_reflect_colorize::mesh_family,
     mesh_bump_reflect_colorize::rskin_family,
+    mesh_heat::family,
 };
 
 [[nodiscard]] inline std::span<const Family> registry() noexcept {
@@ -137,7 +139,7 @@ inline constexpr Family families[]{
         return false;
     }
     if (family->program == mesh_shield::family.program) return mesh_shield::reads_effect_time(material);
-    if (family->program == mesh_alpha_scroll::family.program) {
+    if (family->program == mesh_alpha_scroll::family.program || family->program == mesh_heat::family.program) {
         const auto scroll = bindings::vector_or(material, "UVScrollRate", {0.0F, 0.0F, 0.0F, 0.0F});
         return scroll[0] != 0.0F || scroll[1] != 0.0F;
     }

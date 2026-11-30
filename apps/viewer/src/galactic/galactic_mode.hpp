@@ -167,6 +167,14 @@ public:
     // setup screen's start path, or calls decline_campaign_switch() to keep this campaign.
     [[nodiscard]] std::optional<campaign::CampaignSwitchTarget> campaign_switch() const;
     void decline_campaign_switch(std::string_view reason);
+    // DC-2: what the developer console asks of the running galaxy. `perf_overlay` is the F3 overlay (it also covers a
+    // retained child battle); `shown` empty toggles, and the result is empty when none can be drawn.
+    struct ConsoleFacts final {
+        bool multiplayer{};
+        bool battle{}; // a battle of this campaign is on screen
+    };
+    [[nodiscard]] ConsoleFacts console_facts() const;
+    [[nodiscard]] std::optional<bool> perf_overlay(std::optional<bool> shown);
     // The window closed: an interactive run writes its report.
     void close();
     // Why ready() or a frame failed; empty while running (e.g. a refused restore_save).

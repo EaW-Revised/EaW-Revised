@@ -271,8 +271,8 @@ core::Result<Projectile> launch_projectile(const CombatEvent& shot, const ShotPr
         projectile.step = math::Vec3{q.take(math::multiply(delta.x, scale)), q.take(math::multiply(delta.y, scale)),
             q.take(math::multiply(delta.z, scale))};
     }
-    // RFL-15: a rocket's creation facing is the shot's launch direction (its straight leg, RFL-12).
-    const bool launched = profile.flight && profile.flight->kind == FlightKind::rocket && shot.launch != math::Vec3{};
+    // RFL-15 / OW-04: an explicit launch direction supplies creation facing, independently of aim.
+    const bool launched = shot.launch != math::Vec3{};
     if (launched) {
         projectile.step = math::Vec3{q.take(math::multiply(shot.launch.x, profile.speed)),
             q.take(math::multiply(shot.launch.y, profile.speed)), q.take(math::multiply(shot.launch.z, profile.speed))};
@@ -287,7 +287,7 @@ core::Result<Projectile> launch_projectile(const CombatEvent& shot, const ShotPr
         projectile.flight = FlightState{};
         projectile.flight->profile = *profile.flight;
         projectile.flight->origin = shot.origin;
-        projectile.flight->aim = shot.aim;
+        projectile.flight->aim = shot.facing_only ? math::Vec3{} : shot.aim; // OW-04: untouched creation output.
     }
     if (q.error) return core::Result<Projectile>::failure(*q.error);
     // MS-02: a homing projectile faces the aim point and holds its target.

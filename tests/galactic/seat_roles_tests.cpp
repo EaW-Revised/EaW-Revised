@@ -626,6 +626,63 @@ void many_human_sides_lockstep() {
         }
     }
 }
+// #8823 (owner rule 1): "A joiner may not choose to retreat unless they play as an AI faction that otherwise has no player."
+// A joiner of a side that has a human of its own faction cannot start the side's retreat; a joiner who took over an AI side can; the
+// side's own human still can. Every peer, on different worker counts inside ONE run, refuses or accepts the same orders.
+void joiner_retreat_rule() {
+    using Adapter = lockstep::GameSessionAdapter; using Peer = lockstep::Peer<Adapter>; using Side = galactic::BattleJoinSide;
+    const eawr::platform::ThreadWorkerAdapter one(1), four(4);
+    struct Scenario { const char* name; std::uint32_t sides, defender, joiner; Side side; std::uint32_t orderer, player; bool expect_retreat; };
+    const std::array<Scenario, 3> scenarios{{
+        {"a joiner on a side with its own human main", 3, 2, 3, Side::first, 3, 1, false},
+        {"the main of that side", 3, 2, 3, Side::first, 1, 1, true},
+        {"a joiner who took over the AI side", 2, 3, 2, Side::second, 2, 3, true}}};
+    for (const auto& scenario : scenarios) {
+        const auto config = n_sides_setup(scenario.sides, true, 3);
+        auto record = conflict(config, scenario.defender, true);
+        campaign_accounts(record);
+        auto tables = content(record);
+        tables.retreat.emplace(); tables.retreat->rules.campaign = true;
+        tables.retreat->rules.players = {{1, 2, true}, {scenario.defender, 2, true}};
+        for (const auto& force : record.forces) {
+            tactical::RetreatActor actor{force.id, force.owner, true, true, true, true}; actor.persistent = true;
+            tables.retreat->actors.push_back(actor);
+        }
+        // A probe peer gives the encoding context of the started battle.
+        auto probe = take(campaign::GameSession::create(config)); check(probe.stage_battle(record, tables, eawr::campaign::ScriptRequirement::none));
+        (void)take(probe.step(one));
+        check(probe.submit({{probe.completed_tick(), {scenario.joiner}, 1}, galactic::JoinBattleSide{record.id, scenario.side}}));
+        (void)take(probe.step(one));
+        expect(probe.battle() && probe.battle()->completed_tick() == 1, std::string(scenario.name) + ": the battle started");
+        tactical::PlayerCommand retreat{{0, scenario.player, 1}, {}, tactical::RetreatPayload{tactical::RetreatAction::start},
+            {scenario.orderer}, tactical::CommandOrigin::seat};
+        const galactic::TacticalLayerCommand input{record.id, tactical::command_body_opcode(retreat),
+            take(tactical::encode_command_body(retreat, probe.battle()->initial_setup()))};
+        std::vector<galactic::GameCommand> commands;
+        commands.push_back({{2, {scenario.joiner}, 1}, galactic::JoinBattleSide{record.id, scenario.side}});
+        commands.push_back({{6, {scenario.orderer}, 2}, input});
+        auto split = lockstep::split_by_issuer<Adapter>(commands, scenario.sides);
+        std::vector<Peer> peers;
+        for (std::size_t peer = 0; peer < scenario.sides; ++peer) {
+            auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(record, tables, eawr::campaign::ScriptRequirement::none));
+            // Peers run on different worker counts inside this one run.
+            peers.push_back({std::move(game), peer % 2 == 0 ? &one : &four, std::move(split[peer]), {}, {}});
+            if (peer != 0) peers.back().before_step = [](campaign::GameSession& session, std::uint64_t) { session.scramble_storage_for_testing(); };
+        }
+        std::vector<Peer*> pointers; for (auto& peer : peers) pointers.push_back(&peer);
+        lockstep::Options options; options.final_tick = 14; options.compare_every = 1; options.input_delay = 1;
+        const auto report = lockstep::run<Adapter>(pointers, options);
+        expect(report.agreed(), std::string(scenario.name) + ": all peers agree every tick: " + report.describe());
+        for (auto& peer : peers) {
+            bool retreating = false;
+            if (peer.session.battle()) for (const auto& row : peer.session.battle()->snapshot()->retreat_views())
+                if (row.player == scenario.player && row.state.phase != tactical::RetreatPhase::idle) retreating = true;
+            expect(retreating == scenario.expect_retreat, std::string(scenario.name) + (scenario.expect_retreat
+                ? ": the retreat starts on every peer" : ": the retreat is refused on every peer"));
+        }
+        expect(peers.front().session.state_sha256() == peers.back().session.state_sha256(), std::string(scenario.name) + ": equal final bytes");
+    }
+}
 void battle_start_events() {
     const eawr::sim::InlineExecutor executor;
     auto config = setup(); config.rules.fiscal_cycle_frames = 1;
@@ -1160,6 +1217,7 @@ void cooperative_no_human_and_solo() {
                 "P7 no-human and solo sides preserve the policy-off faction command model");
         expect(!game.battle()->controller_policy(), "P7 no-human, human-AI and one-human-per-side battles do not enable cooperative splitting");
         auto expected = record.tactical; expected.seed = campaign::child_seed(config.seed, record.id);
+        expected.debug_permitted = config.debug_commands; // DC-4: the child battle takes the galaxy's agreed permission
         expect(game.battle()->initial_setup() == expected,
             "policy-off GC entry preserves every setup field apart from its existing child seed");
         auto supplied = record;
@@ -1272,6 +1330,7 @@ int case_galactic_seat_roles_tests() {
         running = "join_leave_and_return_with_policy"; join_leave_and_return_with_policy();
         running = "join_three_peers_lockstep"; join_three_peers_lockstep();
         running = "many_human_sides_lockstep"; many_human_sides_lockstep();
+        running = "joiner_retreat_rule"; joiner_retreat_rule();
         running = "battle_start_events"; battle_start_events();
         running = "unrelated_ai_activity"; unrelated_ai_activity();
         running = "readiness_departure_and_return"; readiness_departure_and_return();

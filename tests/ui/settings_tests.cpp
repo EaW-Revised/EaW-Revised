@@ -2,6 +2,7 @@
 // round trip, tolerance of damaged files, clamping, and the table of what each retail
 // control does today. The screen and the GPU case are the viewer's (test_options_screen.py).
 
+#include "eawr/presentation/render_thread_request.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
@@ -20,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace eawr;
@@ -715,31 +717,25 @@ void test_performance_thread_settings() {
            "old settings retain automatic thread rules");
 }
 
+void test_render_thread_request_is_tolerated() {
+    namespace rt = eawr::presentation::render_thread_request;
+    const std::vector<std::string> none, engine_safe{"--render-thread", "safe", "--path", "p"},
+        engine_separate{"--render-thread", "separate"}, alias{"--safe-render-thread"};
+    expect(!rt::find_safe_request(none, none).any, "no request: no line");
+    expect(!rt::find_safe_request(engine_separate, none).any, "Separate asks for nothing to ignore");
+    expect(rt::find_safe_request(engine_safe, none).engine_flag, "the engine flag is the one that turns the engine to the main thread");
+    expect(rt::find_safe_request(none, alias).any && !rt::find_safe_request(none, alias).engine_flag,
+           "the alias after -- is logged but changes nothing");
+    expect(rt::safe_request_line(rt::find_safe_request(engine_safe, none)).starts_with("EAWR-RENDER-0010 "),
+           "the line starts with the registered code");
+}
+
 void test_render_thread_settings() {
-    expect(ui::PlayerSettings{}.video.render_thread == ui::RenderThreadSetting::separate,
-           "Separate is the fresh default");
-    for (const auto mode : {ui::RenderThreadSetting::separate, ui::RenderThreadSetting::safe}) {
-        ui::PlayerSettings value; value.video.render_thread = mode;
-        const auto text = ui::serialize_settings(value);
-        expect(ui::parse_settings(text).settings.video.render_thread == mode, "render thread round trips");
-        expect(ui::stored_render_thread(text) == mode, "launcher reader agrees with serialized UI setting");
-    }
-    for (const std::string value : {"-1", "0", "1", "2", "2147483647", "2147483648", "+1", "bad", "",
-                                   "1\nvideo.render_thread=bad", "0\nvideo.render_thread=2",
-                                   "1\nvideo.render_thread=-2", "0\nvideo.render_thread=2147483648",
-                                   "1\nvideo.render_thread=+1"}) {
-        const auto text = "# comment\n eawr-settings 1 \r\n video.render_thread = " + value + "\n";
-        const auto full = ui::parse_settings(text).settings.video.render_thread;
-        expect(ui::stored_render_thread(text).value_or(ui::RenderThreadSetting::separate) == full,
-               "launcher and UI use identical whitespace, invalid-value and clamping rules");
-    }
-    expect(!ui::stored_render_thread("video.render_thread=1"), "no header means project default");
-    expect(!ui::stored_render_thread("eawr-settings 999\nvideo.render_thread=1"), "unsupported version means project default");
-    expect(!ui::stored_render_thread("eawr-settings 1\n"), "absent setting leaves project default alone");
-    expect(!ui::stored_render_thread(""), "missing file leaves project default alone");
-    const std::string bom = "\xEF\xBB\xBF" "eawr-settings 1\nvideo.render_thread=1\n";
-    expect(ui::parse_settings(bom).defaulted && !ui::stored_render_thread(bom),
-           "launcher and UI consistently reject a BOM rather than reading different preferences");
+    // The Safe render thread is removed: an old saved key is ignored and never written again.
+    const auto old = ui::parse_settings("eawr-settings 1\nvideo.render_thread=1\nvideo.vsync=0\n");
+    expect(!old.settings.video.vsync, "other keys of a file with the old render_thread key still load");
+    expect(ui::serialize_settings(old.settings).find("render_thread") == std::string::npos,
+           "the removed render_thread key is not serialized");
 }
 
 void test_defaults() {
@@ -1329,9 +1325,57 @@ void test_build_tray_key() {
     expect(ui::set_build_tray_key(settings, "F6") && ui::build_tray_key(settings) == "F6", "a function key binds");
 }
 
+// DC-2 (#8371): the developer console is on by default, its switch and key round trip, and the key refuses what the
+// console's own input line types and what the game and the build tray already use.
+void test_developer_console_settings() {
+    ui::PlayerSettings settings;
+    expect(settings.gameplay.developer_console, "the console is on by default (owner decision D1)");
+    expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.developer_console, "an absent setting keeps the console on");
+    for (const bool enabled : {false, true}) {
+        ui::PlayerSettings value;
+        value.gameplay.developer_console = enabled;
+        const auto loaded = ui::parse_settings(ui::serialize_settings(value)).settings;
+        expect(loaded == value && loaded.gameplay.developer_console == enabled, "the switch round trips");
+    }
+    expect(ui::parse_settings("eawr-settings 1\ngameplay.developer_console=bogus\n").settings.gameplay.developer_console,
+           "an invalid value keeps the default");
+
+    expect(ui::console_key(settings) == "QuoteLeft", "the console key is the physical key below Escape by default");
+    expect(ui::console_key_usable(settings, "QuoteLeft") && ui::console_key_usable(settings, "F7"), "the default and a free function key bind");
+    expect(ui::set_console_key(settings, "F7") && ui::console_key(settings) == "F7", "the key is rebindable");
+    const auto saved = ui::parse_settings(ui::serialize_settings(settings)).settings;
+    expect(ui::console_key(saved) == "F7", "a rebound key survives a save and a load");
+    for (const auto* refused : {"Escape", "Enter", "Tab", "Space", "Up", "PageUp", "W", "Q", "5", "F3", "F4", "F5", "F6", "F9", "Insert", "Delete", "End", "", "Ctrl+F7", "f7", "Tab Tab"})
+        expect(!ui::set_console_key(settings, refused) && ui::console_key(settings) == "F7",
+               std::string("a key that types, navigates or is the game's is refused: ") + refused);
+    expect(ui::set_console_key(settings, "QuoteLeft") && !settings.keys.contains(std::string(ui::console_command)),
+           "binding the default again stores nothing");
+    settings.keys[std::string(ui::console_command)] = "Escape";
+    expect(ui::console_key(settings) == "QuoteLeft", "a hand-edited reserved key falls back to the default");
+    settings.keys[std::string(ui::console_command)] = "b";
+    expect(ui::console_key(settings) == "QuoteLeft" && !ui::set_console_key(settings, "b"), "a hand-edited letter falls back to the default");
+    settings.keys.erase(std::string(ui::console_command));
+
+    // A key another command holds (a rebound camera key) is refused as well.
+    settings.keys["IDC_EDIT_ATTACK"] = "F10";
+    expect(!ui::console_key_usable(settings, "F10") && !ui::set_console_key(settings, "F10"), "the console refuses a key a stored binding holds");
+    settings.keys.erase("IDC_EDIT_ATTACK");
+
+    // The console and the build tray never share a key, in either order of binding.
+    expect(ui::set_build_tray_key(settings, "F7"), "the tray takes a free function key");
+    expect(!ui::console_key_usable(settings, "F7") && !ui::set_console_key(settings, "F7"), "the console refuses the tray's key");
+    expect(ui::set_console_key(settings, "F8") && !ui::set_build_tray_key(settings, "F8"), "the tray refuses the console's key");
+    expect(ui::build_tray_key(settings) == "F7" && ui::console_key(settings) == "F8", "both bindings stay as they were");
+    ui::PlayerSettings clash;
+    clash.keys[std::string(ui::build_tray_command)] = "F7";
+    clash.keys[std::string(ui::console_command)] = "F7";
+    expect(ui::build_tray_key(clash) == "Tab" && ui::console_key(clash) == "QuoteLeft", "a hand-edited clash gives both their defaults");
+}
+
 } // namespace
 
 int main() {
+    test_developer_console_settings();
     test_build_tray_key();
     test_default_sfx_catalog_unchanged();
     test_selection_layer_config();
@@ -1343,6 +1387,7 @@ int main() {
     test_online_settings();
     test_performance_thread_settings();
     test_render_thread_settings();
+    test_render_thread_request_is_tolerated();
     test_fit_radar_settings();
     test_galactic_build_tray_settings();
     test_space_pauses_settings();

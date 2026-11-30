@@ -22,6 +22,7 @@
 #include "menu_timeline.hpp"
 #include "model_cache_budget.hpp"
 #include "no_fog_option.hpp"
+#include "render_thread_notice.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
 
@@ -430,15 +431,23 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
 bool MapMode::State::configure_ready_options(std::string& lighting_argument, std::string& shadows_argument, std::string& environment_argument, std::string& bloom_argument, std::string& fog_argument_error) {
     State& state = *this;
     if (state.options.populate) state.populate = *state.options.populate;
-    // The Separate render thread: the engine flag `--render-thread safe|separate` wins, else the project's thread model
-    // (2 = Separate). The attract load worker (stages 1-3 off the main thread) and the texture read-ahead of the initial
-    // compose run there only; Safe keeps the inline path.
+    // The Separate render thread is the only mode we run (the project's thread model, 2). The attract load worker
+    // (stages 1-3 off the main thread) and the texture read-ahead of the initial compose run there. An older launcher
+    // (0.1.37) can still pass the removed Safe request as `--render-thread safe` or `--safe-render-thread`: it is
+    // tolerated for 0.3.9 and ignored here (one registered log line, EAWR-RENDER-0010).
     bool separate = static_cast<int>(ProjectSettings::get_singleton()->get_setting(String("rendering/driver/threads/thread_model"), 2)) == 2;
     {
-        const auto engine_args = OS::get_singleton()->get_cmdline_args();
-        for (int i = 0; i + 1 < engine_args.size(); ++i) {
-            if (engine_args[i] == String("--render-thread")) separate = engine_args[i + 1] == String("separate");
-        }
+        // An older launcher's removed Safe request: ignored and logged once under its registered code.
+        const auto strings = [](const auto& list) {
+            std::vector<std::string> out;
+            for (int i = 0; i < list.size(); ++i) out.emplace_back(list[i].utf8().get_data());
+            return out;
+        };
+        const auto engine_list = strings(OS::get_singleton()->get_cmdline_args());
+        const auto user_list = strings(OS::get_singleton()->get_cmdline_user_args());
+        const auto safe_request = presentation::render_thread_request::find_safe_request(engine_list, user_list);
+        if (safe_request.any) note_safe_render_thread_request(safe_request); // once per process
+        if (safe_request.engine_flag) separate = false;
         // The texture read-ahead of the initial compose of every live session (a skirmish, a replay, an attract demo),
         // which also builds the mip chains of #5989 on its reader threads.
         const auto user_args = OS::get_singleton()->get_cmdline_user_args();

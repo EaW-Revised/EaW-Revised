@@ -90,6 +90,7 @@ void GalacticMode::State::request_retreat(sim::tactical::RetreatAction action) {
     const auto observed = platform::campaign_tactical_view_for_observer(frame, sim::SeatId{galaxy->local.seat});
     if (!observed || !observed->retreat) return;
     const auto* published = observed->retreat;
+    if (!observed->retreat_allowed) return; // #8823: the session refuses it too; the button is already disabled
     if (action == RetreatAction::start && published->refusal != RetreatRefusal::none) return;
     if (action == RetreatAction::cancel && (published->state.phase != RetreatPhase::countdown
         || published->state.player != published->player || published->state.forced)) return;
@@ -171,7 +172,7 @@ void GalacticMode::State::service_retreat_controls() {
         tactical->update_retreat_countdown(retreat_view->state, frame.battle->completed_tick(),
             retreat_view->state.playback_playing || tactical->retreat_cinematic_active());
     if (retreat_hud) retreat_hud->set_retreat(presentation::ui::retreat_button_view(
-        retreat_view, frame.battle->completed_tick(), frame.battle->outcome().has_value()));
+        retreat_view, frame.battle->completed_tick(), frame.battle->outcome().has_value(), observed->retreat_allowed));
     retreat_dialog->frame->set_visible(retreat_dialog_open);
     retreat_root->set_mouse_filter(retreat_dialog_open ? Control::MOUSE_FILTER_STOP : Control::MOUSE_FILTER_IGNORE);
     for (auto& gadget : retreat_dialog->gadgets) {
@@ -218,9 +219,12 @@ void GalacticMode::State::service_arrival_cinematic() {
     const auto observed = platform::campaign_tactical_view_for_observer(frame, seat);
     const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
         [&](const auto& candidate) { return candidate.seat == seat; });
+    // #8823: a joiner (its own faction is not the side it commands) only exists in a multiplayer battle. The refusal reads the
+    // published retreat policy, so a joiner whose policy is not published yet is refused too instead of slipping past it.
+    const bool joiner = binding != frame.conflict->seats.end() && binding->player != galaxy->local.player;
     const bool refused = frame.conflict->layer != campaign::BattleLayer::space || !observed
-        || (observed->policy && observed->policy->multiplayer) || !frame.conflict->linked_mission_options.empty()
-        || binding == frame.conflict->seats.end();
+        || (observed->policy && observed->policy->multiplayer) || (joiner && !observed->policy)
+        || !frame.conflict->linked_mission_options.empty() || binding == frame.conflict->seats.end();
     if (refused) {
         arrival_cinematic_done = true;
         return;

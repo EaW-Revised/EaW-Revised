@@ -16,6 +16,10 @@
 #include "fighters_algorithms.hpp"
 
 namespace eawr::sim::tactical {
+math::Fixed formation_member_minimum(const SquadronProfile* profile, const math::Fixed craft_minimum) noexcept {
+    return profile != nullptr ? profile->formation_min_speed : craft_minimum;
+}
+
 using namespace fighters_detail;
 
 const CraftProfile* SquadronTable::find_craft(const TypeId type_id) const noexcept { return find_by_type(craft, type_id); }
@@ -92,7 +96,8 @@ core::Result<void> validate_squadron_table(const SquadronTable& table) {
         if (!std::all_of(squadron.offsets.begin(), squadron.offsets.end(), point) || !distance(squadron.guard_chase_range)
             || !distance(squadron.idle_chase_range) || !distance(squadron.attack_move_response_range)
             || !distance(squadron.formation_tolerance) || !distance(squadron.autonomous_move_extension_vs_attacker)
-            || !distance(squadron.formation_deceleration) || !distance(squadron.formation_type_max_speed)) {
+            || !distance(squadron.formation_deceleration) || !distance(squadron.formation_type_max_speed)
+            || squadron.formation_min_speed.raw() < 0) {
             return invalid(label + ": an offset or range is out of range");
         }
     }

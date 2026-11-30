@@ -59,9 +59,10 @@ net::PeerIndex TcpLanMatch::diagnostic_peer(sim::SeatId seat) {
 
 void TcpLanMatch::attach_stage_observer() {
         if (trace_ || diagnostics_->sink) core_session().set_stage_observer([this](std::string_view event, const net::SeatInput& input, std::uint64_t tick) {
-            const auto* bound = static_cast<const LiveAdapter&>(core_session().active_adapter()).binding(input.key.seat);
+            const auto& adapter = static_cast<const LiveAdapter&>(core_session().active_adapter());
+            const auto* bound = adapter.binding(input.key.seat);
             if (!bound) return;
-            auto decoded = net::decode_tactical_input(input, *bound);
+            auto decoded = net::decode_tactical_input(input, *bound, adapter.debug_permitted_);
             if (!decoded) return;
             if (trace_) trace_->stage(event, input.key, command_kind(decoded.value().payload), tick);
             if (std::holds_alternative<tactical::QuitPayload>(decoded.value().payload))

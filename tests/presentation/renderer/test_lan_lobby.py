@@ -20,6 +20,7 @@ list over UDP, joins it over TCP, and both stagings show both players and the ch
 
 import json
 import os
+import re
 import pathlib
 import shutil
 import socket
@@ -302,12 +303,15 @@ class LanLobbyStructure(unittest.TestCase):
         self.assertIn("--eawr-online-room", mode)
         self.assertIn("FixedOnlineLobbySource", mode)
 
-    def test_a_campaign_room_opens_for_the_playable_rows_and_lists_the_campaign_title(self):
-        # #8130: no "Human players" choice. A campaign room's capacity is the campaign's playable rows (2..8, co-op the seat ceiling), the
-        # room opens with staged capacity like a skirmish room, and it starts with the humans present.
+    def test_a_campaign_room_opens_at_the_seat_limit_and_lists_the_campaign_title(self):
+        # #8130, #8820: no "Human players" choice and no player count in advance. A campaign room, LAN or online, always opens at the seat
+        # limit (eight), the room opens with staged capacity like a skirmish room, and it starts with the humans present.
         staging = (SRC / "lan_lobby_screen_staging.cpp").read_text(encoding="utf-8")
         internal = (SRC / "lan_lobby_screen_internal.hpp").read_text(encoding="utf-8")
-        self.assertIn("net::galactic_lobby_room_capacity(campaigns, impl_->galactic_host_campaign, online, seat_limit, impl_->staging_dialog_rows)", staging)
+        self.assertIn("net::galactic_lobby_room_capacity(static_cast<std::uint32_t>(sim::galactic::galactic_max_human_seats))", staging)
+        self.assertNotIn("galactic_lobby_catalog_capacity", staging)
+        self.assertNotIn("galactic_capacity_fitted", staging + internal)
+        self.assertNotIn("galactic_seat_limit", staging + internal)
         self.assertIn("match_->configure_staging_capacity(true);", staging)
         self.assertNotIn("configure_staging_capacity(false)", staging)
         self.assertNotIn("configure_staging_capacity(impl.host_options.game_type != galactic_game_type)", staging)
@@ -317,20 +321,19 @@ class LanLobbyStructure(unittest.TestCase):
         chat = (SRC / "lan_lobby_screen_chat.cpp").read_text(encoding="utf-8")
         self.assertIn("campaign_display_name(impl_->galactic_campaign)", chat)
 
-    def test_a_reopened_campaign_room_keeps_the_hosts_mode_and_names_its_size_once(self):
+    def test_a_reopened_campaign_room_keeps_the_hosts_mode(self):
         # #8497: a room opened again (also after leaving) opens on the host's last picked campaign, so Co-op stays Co-op; its co-op
-        # capacity follows the staging dialog's rows; the "has room for N" line goes through the once-per-room check.
+        # capacity follows the staging dialog's rows. #8820: the room is at the seat limit from the start, so no "has room for N" line.
         staging = (SRC / "lan_lobby_screen_staging.cpp").read_text(encoding="utf-8")
         galactic = (SRC / "lan_lobby_screen_galactic.cpp").read_text(encoding="utf-8")
         self.assertIn("net::galactic_lobby_host_campaign(campaigns, impl.galactic_host_campaign)", galactic)
         self.assertNotIn("first_hostable_lobby_campaign", staging + galactic)
         self.assertIn("impl.galactic_host_campaign = campaign.name;", galactic)
         self.assertIn("impl.staging_dialog_rows = state.dialog_rows;", staging)
-        # Online rooms keep main's capacity note; LAN rooms (reserved catalog maximum) never show it.
-        self.assertIn("viewer::room_capacity_note(true, held, wanted, impl.capacity_noted)", galactic)
-        gate = "if (impl.join_selection.source() == model::LobbySourceKind::online) {"
-        self.assertIn(gate, galactic)
-        self.assertLess(galactic.index(gate), galactic.index("viewer::room_capacity_note(true"))
+        # #8820: the room's size no longer follows the picked campaign, so the "Open the room again to hold more" note is gone.
+        self.assertNotIn("room_capacity_note", staging + galactic)
+        self.assertNotIn("capacity_noted", staging + galactic)
+        self.assertNotIn("Open the room again", staging + galactic + (SRC / "coop_campaign_tab.hpp").read_text(encoding="utf-8"))
         # The host campaign is remembered only for a pick the room took.
         self.assertGreater(galactic.index("impl.galactic_host_campaign = campaign.name;"), galactic.index("if (!match_->lobby_galactic_game(fresh.value()))"))
         # The pump bounds a saved game's room by the host's last pick the room took, the same number the room list shows.
@@ -1305,7 +1308,7 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertEqual(wide_again["room_capacity"], 8)
         # The room list shows what the selected campaign admits, not the reserved transport.
         self.assertEqual(wide["listed_capacity"], 8)
-        self.assertEqual(small["listed_capacity"], 3, "the three faction campaign is listed as a room for three")
+        self.assertEqual(small["listed_capacity"], 8, "#8820: the three faction campaign is listed as a room for eight (N/8)")
         self.assertEqual(wide_again["listed_capacity"], 8)
         small_shown = [row["kind"] for row in small["rows"] if row["visible"]]
         self.assertEqual(small_shown[:3], ["human", "ai", "ai"], small_shown)
@@ -1326,6 +1329,78 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertEqual(rows[3]["name"], "+9 AI factions", "the line has the fourth row to itself")
         self.assertTrue(rows[3]["visible"])
         self.assertTrue((self.pictures / "gc-rows-four-row-dialog-staging.png").is_file())
+
+    def test_refused_saved_game_restore_is_obvious_for_the_host_and_every_player(self):
+        # #8952: a refused saved-game restore was one truncated grey line and an idle "Waiting for every player ...".
+        # Now the host gets a popup in plain words (what failed, what to do, the code last and small), every player gets a chat line,
+        # the header says what to do instead of waiting, and Load Game stays usable. refuse_fixture:<code> ends the restore the way a
+        # real EAWR-CKP-0109 ("reconstructed section differs: ...") refusal does.
+        names = ["Solo", "Guest B"]
+        tag = "gc-restore-refused"
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            game_port = available.getsockname()[1]
+        ports = free_udp_ports(len(names))
+        host_script = ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "sleep:5", "host:Refused room", "wait:staging@60",
+                       *["wait:room_player:" + player + "@180" for player in names[1:]], "snapshot", "refuse_fixture:EAWR-CKP-0109",
+                       "sleep:4", "snapshot", "shot:result-" + tag, "chat:refused shots done", "sleep:20", "leave"]
+        guest_script = ["sleep:30", "direct:127.0.0.1:" + str(game_port), "wait:room_player:" + names[1] + "@180",
+                        "refuse_fixture:EAWR-CKP-0109", "sleep:4", "snapshot", "wait:chat:refused shots done@240", "leave"]
+        processes, logs = [], []
+        try:
+            for index, player in enumerate(names):
+                report_name = f"{tag}-{index}"
+                actions = [arg for step in (host_script if index == 0 else guest_script) for arg in ("--eawr-lan-do", step)]
+                argv = command(self.cache, report_name, self.pictures, self.pictures / f"{report_name}.png",
+                               "--eawr-lan-name", player, "--eawr-lan-colour", "0",
+                               "--eawr-lan-broadcast-port", str(ports[index]),
+                               *[arg for other in ports if other != ports[index]
+                                 for arg in ("--eawr-lan-broadcast-extra", str(other))],
+                               "--eawr-lan-game-port", str(game_port if index == 0 else 0), *actions)
+                log = (self.pictures / f"{report_name}.log").open("w", encoding="utf-8")
+                logs.append(log)
+                processes.append(subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, text=True))
+            for process in processes:
+                process.wait(timeout=900)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=30)
+            for log in logs:
+                log.close()
+        for index, process in enumerate(processes):
+            output = (self.pictures / f"{tag}-{index}.log").read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(process.returncode, 0, output[-3000:])
+        host_log = (self.pictures / f"{tag}-0.log").read_text(encoding="utf-8", errors="replace")
+        guest_log = (self.pictures / f"{tag}-1.log").read_text(encoding="utf-8", errors="replace")
+        before, refused = load(self, self.pictures, f"{tag}-0", host_log)["snapshots"]
+        (guest_refused,) = load(self, self.pictures, f"{tag}-1", guest_log)["snapshots"]
+        plain = "The saved game could not be rebuilt exactly as it was saved."
+        # The host: a popup, a chat line, a header that says what to do, Load Game usable, nothing technical in the sentences.
+        self.assertFalse(before["box_open"])
+        self.assertTrue(refused["box_open"], "the host gets a popup for the refused restore")
+        popup = [line for line in host_log.splitlines() if "refusal popup:" in line]
+        self.assertEqual(len(popup), 1, popup)
+        self.assertIn("The saved game was not restored.", popup[0])
+        self.assertIn(plain, popup[0])
+        self.assertIn("Pick another saved game, or report this one", popup[0])
+        self.assertLess(len(popup[0].split("refusal popup: ", 1)[1].split(" | ")[1]), 160, "the popup's body stays short enough to read without scrolling")
+        self.assertIn("Error code: EAWR-CKP-0109. The full error is in the viewer log.", popup[0])
+        self.assertNotIn("reconstructed section", popup[0])
+        # One short chat line each (the chat area cuts a long line at its edge): headline, reason, what to do, the code last.
+        chat = refused["chat"]
+        at = chat.index("The saved game was not restored.")
+        self.assertEqual(chat[at + 1:at + 4], [plain, "Pick another saved game, or report this one together with the viewer log.", "Error code: EAWR-CKP-0109"], chat)
+        self.assertFalse(any("reconstructed section" in line for line in chat), chat)
+        self.assertEqual(refused["pointer"]["header"].count("The saved game was not restored. Pick another saved game."), 1, refused["pointer"]["header"])
+        self.assertNotIn("Waiting for every player", refused["pointer"]["header"])
+        self.assertFalse(refused["load_game_disabled"], "the lobby is usable again: Load Game stays enabled")
+        # A guest reads the same plain line in its own chat (no popup: that is the host's).
+        guest_chat = guest_refused["chat"]
+        self.assertEqual(guest_chat[guest_chat.index("The saved game was not restored.") + 1], plain, guest_chat)
+        self.assertFalse(guest_refused["box_open"], "a guest gets the chat line, not the host's popup")
+        self.assertTrue((self.pictures / f"result-{tag}.png").is_file())
 
     def test_campaign_host_options_validate_cancel_and_restore_defaults(self):
         name = "campaign-host-options"
@@ -1415,8 +1490,8 @@ class LanLobbyGraphical(unittest.TestCase):
         # #5512: Host (Campaign) and the staging Load Game press used to run the campaign content load on the UI thread,
         # and the owner's host ended with a lobby whose buttons did nothing. The script waits on frames, so a blocked
         # thread shows as one long gap between two frames and a frozen one ends in the subprocess deadline below.
-        # Both render-thread models run.
-        for render_thread in ("safe", "separate"):
+        # The Separate render thread (the only mode) runs.
+        for render_thread in ("separate",):
             with self.subTest(render_thread=render_thread):
                 name = "campaign-load-game-frames-" + render_thread
                 saves = self.pictures / (name + "-saves")
@@ -1659,7 +1734,7 @@ class LanLobbyGraphical(unittest.TestCase):
         # The owner's host pressed Load Game and nothing answered again: the list's modal layer sat over the lobby and the
         # chat edit kept focus. (a) the list is up, its row and Cancel take a click, (b) after Cancel the lobby buttons
         # (Load Game, New Campaign, Start, Leave) are reached again, and Load Game opens the list a second time.
-        for render_thread in ("safe", "separate"):
+        for render_thread in ("separate",):
             with self.subTest(render_thread=render_thread):
                 name = "campaign-real-clicks-" + render_thread
                 saves = self.populated_saves(name)
@@ -1917,11 +1992,14 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertTrue((self.pictures / "joiner-map-options.png").is_file())
 
     def test_a_gc_slot_with_several_humans_lists_one_player_per_line(self):
-        # #8020: two and three humans share the host's slot of a co-op campaign room. Every human has its own cell (name and
-        # mods state) below the previous one, nothing is cut at 1080p or on an ultrawide window, the host keeps one Kick per
-        # other human, and the same room before the guests join (they wait 30 s) is where the dialog authors it.
-        for count, resolution in ((2, "1920x1080"), (3, "1920x1080"), (2, "3440x1440"), (3, "3440x1440")):
-            names = ["Fordo", "Fordo #2", "Fordo #3"][:count]
+        # #8020, #8853: two to eight humans share the host's slot of a co-op campaign room (a room holds eight). Every human is listed on its
+        # own line, the slot draws one cell (name and mods state) per human below the previous one for as many as the dialog has free
+        # rows under it (every cell lists ALL the humans, so a human past the last cell is still named), nothing is cut at 1080p or on
+        # an ultrawide window, the host keeps one Kick per other human, and the same room before the guests join (they wait 30 s) is
+        # where the dialog authors it.
+        for count, resolution in ((2, "1920x1080"), (3, "1920x1080"), (5, "1920x1080"), (8, "1920x1080"),
+                                  (2, "3440x1440"), (3, "3440x1440"), (5, "3440x1440"), (8, "3440x1440")):
+            names = (["Fordo"] + [f"Fordo #{number}" for number in range(2, 9)])[:count]
             tag = f"gc-stack-{count}-{resolution}"
             with socket.socket() as available:
                 available.bind(("127.0.0.1", 0))
@@ -1971,18 +2049,26 @@ class LanLobbyGraphical(unittest.TestCase):
             self.assertGreaterEqual(full["listed_capacity"], count, "the co-op room is listed with the campaign's human slots")
             self.assertLessEqual(full["listed_capacity"], full["room_capacity"])
             shared = next(row for row in full["rows"] if row["cells"] > 1)
-            # One cell and one line per human, each name once and whole (the room seats guests in the order they connect, which no
-            # test orders); the stack ends on the mods state of each.
-            self.assertEqual(shared["cells"], count)
+            # One line per human, each name once and whole (the room seats guests in the order they connect, which no test orders); the
+            # stack ends on the mods state of each. Up to three humans every one has a cell of its own; with more, the dialog draws as many
+            # cells as it has free rows under the slot (at least three, never more than the humans) and each cell lists all the humans.
+            cells = shared["cells"]
+            self.assertLessEqual(cells, count)
+            self.assertGreaterEqual(cells, min(count, 3), f"{count} humans draw too few cells at {resolution}")
+            if count <= 3:
+                self.assertEqual(cells, count)
             self.assertEqual(len(shared["lines"]), count)
             self.assertCountEqual([line.rsplit(" - ", 1)[0] for line in shared["lines"]], names)
-            # Each cell shows its own player's whole name and a mods state that is not cut (a shorter wording when the full one is wider).
-            self.assertEqual(len(shared["cell_texts"]), count)
-            self.assertCountEqual([cell.rsplit(" - ", 1)[0] for cell in shared["cell_texts"]], names)
+            # Each cell shows one player's whole name and a mods state that is not cut (a shorter wording when the full one is wider);
+            # no player is shown twice.
+            self.assertEqual(len(shared["cell_texts"]), cells)
+            shown = [cell.rsplit(" - ", 1)[0] for cell in shared["cell_texts"]]
+            self.assertEqual(len(set(shown)), cells, shown)
+            self.assertTrue(set(shown) <= set(names), shown)
             for cell in shared["cell_texts"]:
-                self.assertNotIn("\u2026", cell, shared["cell_texts"])
+                self.assertNotIn("…", cell, shared["cell_texts"])
                 self.assertRegex(cell, r" - (mods ready|ready|ok)$")
-            self.assertEqual(shared["line_fits"], [True] * count, "a name is cut at " + resolution)
+            self.assertEqual(shared["line_fits"], [True] * cells, "a name is cut at " + resolution)
             # The host's list: every human on its own line, then a Kick per other human and no more.
             self.assertEqual(shared["items"][:count], shared["lines"])
             self.assertCountEqual(shared["items"][count:], ["Kick " + player for player in names[1:]], shared["items"])
@@ -1998,8 +2084,68 @@ class LanLobbyGraphical(unittest.TestCase):
                 if index == held or after[index]["cells"] != 1 or index not in before:
                     continue
                 # Rows above the shared one stay, rows below move down by the lines the stack adds.
-                self.assertAlmostEqual(after[index]["top"] - before[index]["top"], (count - 1) * pitch if index > held else 0, delta=1.0)
+                self.assertAlmostEqual(after[index]["top"] - before[index]["top"], (cells - 1) * pitch if index > held else 0, delta=1.0)
             self.assertTrue((self.pictures / f"result-{tag}.png").is_file())
+
+    def test_lan_room_list_count_follows_the_host_seats(self):
+        self.room_list_count_run("count", ["host:Count room"], None)
+
+    def test_lan_galactic_coop_room_list_count_follows_the_host_seats(self):
+        # The owner's report (#8853) was a Vanilla co-op galactic room: the same count path, eight seats listed (#8840).
+        self.room_list_count_run("coop", ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Count room", "wait:staging@60",
+                                          "click:EAWR_GC_TAB_COOP", "sleep:20", "campaign:coop"], 8)
+
+    def room_list_count_run(self, tag, host_steps, listed_maximum):
+        # #8853: a third viewer only watches the LAN list while a host opens a room, a guest joins it and leaves again. The count in the
+        # list is the host's own seat count: 1, then 2, then 1 again, and it never counts a guest that is no longer in the room.
+        host_port, join_port, watch_port = free_udp_ports(3)
+        game = "Count room"
+        ports = {"host": host_port, "join": join_port, "watch": watch_port}
+        scripts = {
+            "host": ["name:Alice", *host_steps, "wait:room_player:Bob@240", "sleep:1800"],
+            "join": ["name:Bob", "wait:game:" + game + "@240", "sleep:300", "join:" + game, "wait:room_player:Bob@240", "sleep:600",
+                     "leave", "sleep:600"],
+            "watch": ["name:Carol", "wait:game:" + game + "@240",
+                      *[step for index in range(40) for step in ("snapshot", f"shot:{tag}-list-{index:02d}", "sleep:90")]],
+        }
+        processes, logs = {}, []
+        try:
+            for side, steps in scripts.items():
+                actions = [arg for step in steps for arg in ("--eawr-lan-do", step)]
+                others = [str(port) for name, port in ports.items() if name != side]
+                argv = command(self.cache, tag + "-" + side, self.pictures, self.pictures / f"{tag}-{side}.png",
+                               "--eawr-lan-broadcast-port", str(ports[side]),
+                               *[arg for other in others for arg in ("--eawr-lan-broadcast-extra", other)],
+                               "--eawr-lan-game-port", "0", *actions)
+                log = (self.pictures / f"{tag}-{side}.log").open("w", encoding="utf-8")
+                logs.append(log)
+                processes[side] = subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, text=True)
+                time.sleep(2)
+            for process in processes.values():
+                process.wait(timeout=900)
+        finally:
+            for process in processes.values():
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=30)
+            for log in logs:
+                log.close()
+        for side, process in processes.items():
+            self.assertEqual(process.returncode, 0, (self.pictures / f"{tag}-{side}.log").read_text(encoding="utf-8")[-4000:])
+        watch = load(self, self.pictures, tag + "-watch", (self.pictures / (tag + "-watch.log")).read_text(encoding="utf-8"))
+        counts = []
+        for shot in watch["snapshots"]:
+            for row in shot["games"]:
+                found = re.search(r" \| (\d+)/\d+ \| ", row) if row.startswith(game + " | ") else None
+                if found and (not counts or counts[-1] != int(found.group(1))):
+                    counts.append(int(found.group(1)))
+        print("EAWR #8853 listed count over time:", counts)
+        self.assertEqual(counts[:3], [1, 2, 1], counts)
+        # The fourth state: the host closed its room, and the row is gone from the list once the presence times out.
+        self.assertFalse([row for row in watch["snapshots"][-1]["games"] if row.startswith(game + " | ")],
+                         "the closed host's row is still listed: " + str(watch["snapshots"][-1]["games"]))
+        if listed_maximum is not None:
+            self.assertTrue(any(f" | 1/{listed_maximum} | " in row for shot in watch["snapshots"] for row in shot["games"]), "the room is listed with eight seats")
 
     def test_two_viewers_host_find_join_and_both_stagings_show_both_players(self):
         host_port, join_port = free_udp_ports(2)
@@ -2276,6 +2422,69 @@ $ids = @($p | ForEach-Object { [int]$_.ProcessId });
             self.assertFalse(joined["box_open"], "answering the review closes the box")
             self.assertEqual(joined["page"], "staging")
             self.assertNotEqual(joined["status"], "Connecting...", joined["status"])
+
+    def test_three_viewers_one_data_dir_host_start_unlocks_while_the_mod_hashes(self):
+        # #8914: the owner's setup. Three viewers share ONE install and ONE user-data/cache folder (here: the default user://, nothing
+        # redirects it) and one mod chain with a tree big enough to hash for a while; the host starts first. The host's Start must
+        # not stay off for ever: every snapshot taken while it is off names a reason (the plain "Waiting ..." line or the mod digest
+        # progress "N of M mod files checked."), and Start is on once the other two are in the room and the digests are done.
+        mod = self.mod_room_overlay(self.directory)
+        tree = mod / "Data" / "Art"
+        for index in range(1500):   # a few thousand files hash visibly slower than a three-file mod
+            (tree / f"d{index % 30}").mkdir(parents=True, exist_ok=True)
+            (tree / f"d{index % 30}" / f"f{index}.bin").write_bytes(bytes([index % 251]) * (4096 + index))
+        (tree / "big.bin").write_bytes(b"\x5a" * (96 * 1024 * 1024))
+        names = ["Host", "Guest B", "Guest C"]
+        tag = "gc-mod-hash-room"
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            game_port = available.getsockname()[1]
+        ports = free_udp_ports(len(names))
+        host_script = ["host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Hash room",
+                       "wait:staging@60", *["snapshot", "sleep:4"] * 6,
+                       *["wait:room_player:" + player + "@240" for player in names[1:]], "ready", *["snapshot", "sleep:10"] * 12,
+                       "chat:hash room done", "sleep:10", "leave"]
+        guest_script = ["sleep:30", "direct:127.0.0.1:" + str(game_port), "wait:mod_review@180", "mod_review:yes",
+                        *["wait:room_player:" + player + "@240" for player in names], "ready", "wait:chat:hash room done@400", "leave"]
+        processes, logs = [], []
+        try:
+            for index, player in enumerate(names):
+                report_name = f"{tag}-{index}"
+                actions = [arg for step in (host_script if index == 0 else guest_script) for arg in ("--eawr-lan-do", step)]
+                argv = command(self.cache, report_name, self.pictures, self.pictures / f"{report_name}.png",
+                               "--eawr-lan-name", player, "--eawr-lan-colour", "0", "--eawr-mod-root", str(mod),
+                               "--eawr-lan-broadcast-port", str(ports[index]),
+                               *[arg for other in ports if other != ports[index]
+                                 for arg in ("--eawr-lan-broadcast-extra", str(other))],
+                               "--eawr-lan-game-port", str(game_port if index == 0 else 0), *actions)
+                log = (self.pictures / f"{report_name}.log").open("w", encoding="utf-8")
+                logs.append(log)
+                processes.append(subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, text=True))
+                time.sleep(5 if index == 0 else 1)   # the host is the first client started
+            for process in processes:
+                process.wait(timeout=1200)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+            for log in logs:
+                log.close()
+        for index, process in enumerate(processes):
+            output = (self.pictures / f"{tag}-{index}.log").read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(process.returncode, 0, output[-3000:])
+        host = load(self, self.pictures, f"{tag}-0", (self.pictures / f"{tag}-0.log").read_text(encoding="utf-8", errors="replace"))
+        shots = host["snapshots"]
+        self.assertTrue(shots, "the host took no snapshots")
+        # Print what the host's Start said over time: the eye check of the banner and of the give-up notice.
+        print("EAWR #8914 host Start over time:", json.dumps([(shot["start"]["enabled"], shot["start"]["reason"]) for shot in shots]))
+        for shot in shots:
+            if shot["start"]["enabled"]:
+                continue
+            reason = shot["start"]["reason"]
+            self.assertTrue(reason, "Start was off with no reason shown")
+            if "Checking mod files" in reason:
+                self.assertRegex(reason, r"(\d+ of \d+ mod files checked\.|Looking for the host's mod files\.)", reason)
+        self.assertTrue(shots[-1]["start"]["enabled"], "Start never unlocked: " + str(shots[-1]["start"].get("reason")))
 
 
 if __name__ == "__main__":

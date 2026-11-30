@@ -7,6 +7,7 @@
 #include "eawr/assets/asset_degrade.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/presentation/animation/degraded_clips.hpp"
+#include "galactic/galactic_surface_note.hpp"
 
 #include <array>
 #include <bit>
@@ -134,6 +135,23 @@ void refusals_become_one_note() {
         const auto note = assets::asset_degraded_note(filesystem, std::string(dir) + "w_empty.alo",
             assets::DegradedAsset::model, assets::DegradedStage::load, model.error());
         expect(note.tag == "model" && note.layer.mod_id == "mod", "an empty model gets a model note under its layer");
+    }
+    // A galaxy model whose surface the view cannot draw: one note per surface under the layer that supplied the model.
+    {
+        const auto note = eawr::viewer::galactic::surface_skipped_note(filesystem, std::string(dir) + "w_empty.alo", "galaxy_top",
+            "MeshAdditiveEmissive.fx", "no legacy selector for MeshAdditiveEmissive.fx");
+        expect(note.code == assets::asset_degraded_code && note.tag == "surface" && note.layer.mod_id == "mod",
+               "a skipped surface is a degraded-asset note under the layer that supplied the model");
+        expect(note.object.find("galaxy_top") != std::string::npos && note.authored_value == "MeshAdditiveEmissive.fx"
+                   && note.message.find("not drawn") != std::string::npos,
+               "the note names the mesh, the shader and the cause");
+    }
+    {
+        const auto part = eawr::viewer::galactic::surface_part_skipped_note(filesystem, std::string(dir) + "w_empty.alo",
+            "Sphere01", "Skydome.fx", "cloud layer not drawn");
+        expect(part.code == assets::asset_degraded_code && part.tag == "surface-part" && part.layer.mod_id == "mod"
+                   && part.message.find("without a part") != std::string::npos,
+               "a surface that loses only a part is its own note under the same layer");
     }
     const auto missing = assets::load_animation_or_note(filesystem, std::string(dir) + "w_missing_idle_00.ala");
     expect(!missing.clip && missing.note && missing.note->layer.mod_id == "stock",

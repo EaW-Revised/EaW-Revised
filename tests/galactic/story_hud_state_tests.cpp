@@ -250,6 +250,30 @@ int case_galactic_story_hud_state_tests() {
         assert(!view.apply({1, st::ConsumerRequest{Consumer::gui, "FLASH_GUI", {"b"}}}) && !view.apply({1, st::SoundRequest{"x"}}));
     }
     {
+        // WST-48 position 3 (#8878, Halo's "Morale Percentage: %s/100"): the line keeps the object type, and the text's %s takes
+        // that type's Text_ID text, else its key, else the type name; a line without a variable is unchanged.
+        using st::Consumer;
+        StoryTextState view;
+        assert(view.apply({1, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {"TEXT_LEVEL", "-1", "50", "", "", "", ""}}})
+            && view.lines().size() == 1 && view.lines()[0].variable == "50");
+        assert(view.apply({1, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {"TEXT_PLAIN", "-1"}}}) && view.lines()[1].variable.empty());
+        const auto type_ids = [](std::string_view type) -> std::optional<std::string> {
+            if (type == "50") return std::string("\t 50 ");
+            if (type == "KEYED") return std::string(" TEXT_KEYED ");
+            if (type == "NOID") return std::nullopt;
+            return std::nullopt;
+        };
+        const auto database = [](std::string_view key) {
+            return key == "TEXT_KEYED" ? std::string("Keyed name") : std::string{};
+        };
+        assert(story_text_variable_text("50", type_ids, database) == "50"); // a key with no entry shows as itself
+        assert(story_text_variable_text("KEYED", type_ids, database) == "Keyed name");
+        assert(story_text_variable_text("NOID", type_ids, database) == "NOID" && story_text_variable_text("GONE", type_ids, database) == "GONE");
+        assert(story_text_fill("Morale Percentage: %s/100", "50") == "Morale Percentage: 50/100");
+        assert(story_text_fill("Level %ls of %s", "7") == "Level 7 of %s"); // one variable, the first conversion
+        assert(story_text_fill("No placeholder", "50") == "No placeholder" && story_text_fill("Rate %s", "") == "Rate %s");
+    }
+    {
         // #6291 (GCT-07): the player's cinematic tour asks for the bands over half a second and for the GUI to be hidden;
         // it ends them again unless a story script still wants them.
         StoryHudState view;

@@ -81,6 +81,10 @@ void encode(Encoder& out, const Weapon& weapon) {
         out.text("weapon-min-range-v1");
         out.fixed(weapon.min_range);
     }
+    if (weapon.fires_forward) {
+        out.text("object-weapon-facing-v1");
+        out.flag(true);
+    }
     out.fixed(weapon.cone_width_degrees);
     out.fixed(weapon.cone_height_degrees);
     out.text(weapon.damage_type);

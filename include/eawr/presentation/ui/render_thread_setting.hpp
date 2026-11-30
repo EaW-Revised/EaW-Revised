@@ -10,6 +10,7 @@ namespace eawr::presentation::ui {
 
 // The text form starts with "eawr-settings <version>"; unsupported versions use defaults.
 inline constexpr std::uint32_t settings_version = 1;
+// Kept only so launcher 0.1.37 still builds: #8885 (launcher 0.1.38) deletes this enum and stored_render_thread.
 enum class RenderThreadSetting : int { separate, safe };
 
 // The native launcher reads this one startup-only choice without linking the

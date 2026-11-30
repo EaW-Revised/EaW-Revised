@@ -22,7 +22,7 @@ std::optional<DriverResult> TcpLanMatch::drive_submit(platform::LiveStepContext&
             const tactical::SeatBinding binding{seat.seat, seat.player, true, false};
             const auto frontier = session.next_seal();
             auto submitted = session.submit([&](sim::SeatCommandKey key) {
-                return net::encode_tactical_input(key, binding, {command.units, command.payload});
+                return net::encode_tactical_input(key, binding, {command.units, command.payload, command.debug}); // DC-6 #9035: a console line stays a debug command
             }, adapter_->session_epoch(command.key.tick));
             if (!submitted) {
                 if (submitted.error().code == net::session_errors::admission) { discard_command(command); continue; }

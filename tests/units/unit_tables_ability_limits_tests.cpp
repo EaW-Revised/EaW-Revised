@@ -5,6 +5,7 @@
 
 #include "eawr/assets/map.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
+#include "eawr/sim/tactical/ion.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -307,6 +309,20 @@ void three_abilities_are_kept() {
     expect(!t::validate_ability_profile(twice), "#4666: two abilities of one kind are refused");
 }
 
+bool has_warning(const std::vector<eawr::core::Diagnostic>& rows, const std::string_view text) {
+    return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.severity == eawr::core::Severity::warning && row.message.find(text) != std::string::npos;
+    });
+}
+
+bool has_type_skip(const std::vector<eawr::core::Diagnostic>& rows) {
+    return std::any_of(rows.begin(), rows.end(), [](const auto& row) {
+        return row.message.find("skipped unit type") != std::string::npos;
+    });
+}
+
+// SKP-15 (owner 11-26): one bad ability row never costs a type; the check runs on each row, the bad row is dropped with
+// a note naming it, and the type loads (here with no ability left, so it holds no ability profile).
 void bad_entry_skips_only_its_type() {
     TempTree tree;
     write_fixture(tree.root, with_second_frigate(layer_xml("15", "0.8")));
@@ -325,10 +341,10 @@ void bad_entry_skips_only_its_type() {
         eawr::units::ContentErrors::skip_object, &skipped);
     expect(static_cast<bool>(lenient), "#4666: skip_object builds the rest of the table");
     if (!lenient) return;
-    expect(skipped.size() == 1 && skipped.front().message.find("skipped unit type 'Test_Frigate'") != std::string::npos,
-        "#4666: the report names the one skipped type");
+    expect(!has_type_skip(skipped) && has_warning(skipped, "SKP-15"),
+        "SKP-15: the report names the dropped row and no type is skipped");
     expect(lenient.value().find(eawr::assets::object_type_crc("Test_Frigate")) == nullptr,
-        "#4666: the bad type holds no abilities");
+        "#4666: the type whose only row was bad holds no abilities");
     expect(ability_of(lenient.value(), "Test_Frigate_Two", t::AbilityKind::defend) != nullptr,
         "#4666: the other type keeps its abilities");
     expect(static_cast<bool>(t::validate_abilities(lenient.value())), "#4666: the lenient table validates");
@@ -403,18 +419,6 @@ void replenish_row_without_a_team_type() {
         return row.message.find("skipped unit type") != std::string::npos;
     }), "#5704: a load note, never a type skip");
     expect(static_cast<bool>(t::validate_abilities(lenient.value())), "#5704: the lenient table validates");
-}
-
-bool has_warning(const std::vector<eawr::core::Diagnostic>& rows, const std::string_view text) {
-    return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
-        return row.severity == eawr::core::Severity::warning && row.message.find(text) != std::string::npos;
-    });
-}
-
-bool has_type_skip(const std::vector<eawr::core::Diagnostic>& rows) {
-    return std::any_of(rows.begin(), rows.end(), [](const auto& row) {
-        return row.message.find("skipped unit type") != std::string::npos;
-    });
 }
 
 // #5696: a SELF_DESTRUCT naming an object that is no area blast (the stock contamination objects name the particle
@@ -570,8 +574,11 @@ void large_speed_multiplier_loads() {
     std::vector<eawr::core::Diagnostic> skipped;
     const auto lenient = eawr::units::ability_table(*tables, std::vector<t::PlayerId>{1}, nullptr, true,
         eawr::units::ContentErrors::skip_object, &skipped);
-    expect(lenient && skipped.size() == 1 && skipped.front().message.find("skipped unit type 'Test_Frigate'") != std::string::npos,
-        "WAB-24: tolerant loading diagnoses the overflowing type");
+    // SKP-15: the overflowing row is dropped with a note naming the type; the type itself is not skipped.
+    expect(lenient && !skipped.empty() && !has_type_skip(skipped) && has_warning(skipped, "SKP-15")
+            && skipped.front().message.find("'Test_Frigate'") != std::string::npos
+            && ability_of(lenient.value(), "Test_Frigate", t::AbilityKind::defend) == nullptr,
+        "WAB-24: tolerant loading diagnoses the overflowing row and keeps the type");
     expect(lenient && ability_of(lenient.value(), "Test_Frigate_Two", t::AbilityKind::defend) != nullptr,
         "WAB-24: the independently loaded inherited type remains available");
 }
@@ -1325,9 +1332,307 @@ void area_decal_distance_is_authored() {
     }
 }
 
+
+// What a lenient and a strict combat_table give for the base tables after `edit`.
+struct PolicyRun final {
+    bool strict_refuses{};
+    std::optional<eawr::sim::tactical::CombatTable> lenient;
+    std::vector<eawr::core::Diagnostic> notes;
+    const eawr::sim::tactical::CombatProfile* frigate{};
+};
+
+template <typename Edit>
+PolicyRun policy_run(const eawr::units::UnitTables& base, const Edit& edit) {
+    auto tables = base;
+    edit(tables);
+    PolicyRun run;
+    run.strict_refuses = !eawr::units::combat_table(tables, eawr::units::ContentErrors::strict);
+    auto lenient = eawr::units::combat_table(tables, eawr::units::ContentErrors::skip_object, &run.notes);
+    expect(static_cast<bool>(lenient), "SKP: a lenient load builds the table");
+    if (!lenient) return run;
+    run.lenient = std::move(lenient).value();
+    run.frigate = run.lenient->find(eawr::assets::object_type_crc("Test_Frigate"));
+    return run;
+}
+
+eawr::units::Hardpoint* first_weapon_hardpoint(eawr::units::UnitTables& tables, const std::string_view unit) {
+    for (auto& row : tables.units) {
+        if (row.id != unit) continue;
+        for (auto& hardpoint : row.hardpoints)
+            if (hardpoint.weapon) return &hardpoint;
+    }
+    return nullptr;
+}
+
+// SKP-01..05, SKP-16 (owner 11-26): a value the combat table cannot carry degrades its own part (a clamp, a dropped
+// weapon, a dropped projectile detail) with a named note; the unit type is never skipped for it. Strict loads keep
+// refusing. Stock content authors none of these values.
+void unit_type_policy_combat() {
+    TempTree tree;
+    write_fixture(tree.root, with_second_frigate(layer_xml("15", "0.8")));
+    const auto base = load_layers({tree.root});
+    expect(base.has_value(), "SKP: the policy fixture loads");
+    if (!base) return;
+    // SKP-03 (SKI-08): a negative or huge recharge reads as 0 or the supported maximum, and the weapon stays.
+    auto run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (hardpoint == nullptr) return;
+        hardpoint->weapon->min_recharge_seconds = Fixed::from_raw(raw(-5));
+        hardpoint->weapon->max_recharge_seconds = Fixed::from_raw(raw(100000));
+    });
+    expect(run.strict_refuses, "SKP-03: strict still refuses a recharge outside the range");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-03"), "SKP-03: a note names the clamp, no type is skipped");
+    if (run.frigate != nullptr && !run.frigate->weapons.empty()) {
+        const auto& weapon = run.frigate->weapons.front();
+        expect(weapon.min_recharge_hundredths == 0 && weapon.max_recharge_hundredths == t::max_recharge_hundredths,
+            "SKP-03: the recharge is clamped into the supported range");
+    } else {
+        expect(false, "SKP-03: the type and its weapon stay");
+    }
+    // SKP-05 (SKI-09): a manual cooldown above the clock's range reads as the longest cooldown.
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (hardpoint == nullptr) return;
+        hardpoint->requires_manual_target = true;
+        hardpoint->manual_cooldown_seconds = Fixed::from_raw(raw(5000));
+    });
+    expect(run.strict_refuses, "SKP-05: strict still refuses a manual cooldown above the range");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-05"), "SKP-05: a note names the clamp");
+    expect(run.frigate != nullptr && !run.frigate->weapons.empty()
+            && run.frigate->weapons.front().manual_cooldown_frames == 108000,
+        "SKP-05: the weapon stays with the longest supported cooldown");
+    // SKP-02 (SKI-69): a negative projectile lifetime reads as unauthored and the projectile keeps flying.
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        for (auto& projectile : tables.projectiles)
+            if (projectile.id == "Proj_Test_Turbo") projectile.max_lifetime = Fixed::from_raw(raw(-1));
+    });
+    expect(run.strict_refuses, "SKP-02: strict still refuses a negative lifetime");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-02"), "SKP-02: a note names the repaired lifetime");
+    expect(run.frigate != nullptr && !run.frigate->weapons.empty() && run.frigate->weapons.front().shot
+            && (!run.frigate->weapons.front().shot->flight || !run.frigate->weapons.front().shot->flight->lifetime),
+        "SKP-02: the weapon stays and its projectile has no lifetime");
+    // SKP-04 (EN-08, SKI-07): an engine-disable duration no frame count holds never recovers.
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        for (auto& projectile : tables.projectiles) {
+            if (projectile.id != "Proj_Test_Turbo") continue;
+            projectile.disables_engines_when_power_drained = true;
+            projectile.disable_engines_duration = Fixed::from_raw(raw(200000000));
+        }
+    });
+    expect(run.strict_refuses, "SKP-04: strict still refuses a duration above the frame storage");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-04"), "SKP-04: a note names the saturated duration");
+    expect(run.frigate != nullptr && !run.frigate->weapons.empty() && run.frigate->weapons.front().shot
+            && run.frigate->weapons.front().shot->disable_engines_frames == t::indefinite_engine_disable_frames,
+        "SKP-04: the engines stay disabled with no recovery");
+    // SKP-17 (IS-01): a stun above the supported hour clamps to it; a stun that lasts no frame is dropped, the
+    // projectile and its weapon stay. Strict still refuses both.
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        for (auto& projectile : tables.projectiles) {
+            if (projectile.id != "Proj_Test_Turbo") continue;
+            projectile.ion_stun = true;
+            projectile.ion_stun_duration = Fixed::from_raw(raw(4000));
+        }
+    });
+    expect(run.strict_refuses, "SKP-17: strict still refuses a stun above the supported hour");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-17"), "SKP-17: a note names the clamped stun");
+    expect(run.frigate != nullptr && !run.frigate->weapons.empty() && run.frigate->weapons.front().shot
+            && run.frigate->weapons.front().shot->ion_stun
+            && run.frigate->weapons.front().shot->ion_stun->frames == t::max_ion_stun_frames,
+        "SKP-17: the stun lasts the supported hour");
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        for (auto& projectile : tables.projectiles)
+            if (projectile.id == "Proj_Test_Turbo") projectile.ion_stun = true; // no duration: a stun of no frame
+    });
+    expect(run.strict_refuses, "SKP-17: strict still refuses a stun that lasts no frame");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-17"), "SKP-17: a note names the dropped stun");
+    expect(run.frigate != nullptr && !run.frigate->weapons.empty() && run.frigate->weapons.front().shot
+            && !run.frigate->weapons.front().shot->ion_stun,
+        "SKP-17: the weapon stays and its shot carries no stun");
+    // SKP-16 (the #4589 per-profile fallback): a profile the combat-table check refuses loses only the part the
+    // refusal names. A cone above 720 degrees drops that one weapon; a negative attack distance reads as unauthored.
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (hardpoint == nullptr) return;
+        hardpoint->weapon->cone_width_degrees = Fixed::from_raw(raw(100000));
+    });
+    expect(run.strict_refuses, "SKP-16: strict still refuses an out-of-range cone");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-16"), "SKP-16: a note names the dropped weapon");
+    expect(run.frigate != nullptr && run.frigate->weapons.empty() && !run.frigate->hardpoints.empty(),
+        "SKP-16: the type stays, only the refused weapon is gone");
+    run = policy_run(*base, [](eawr::units::UnitTables& tables) {
+        for (auto& unit : tables.units)
+            if (unit.id == "Test_Frigate") unit.targeting_max_attack_distance = Fixed::from_raw(raw(-5));
+    });
+    expect(run.strict_refuses, "SKP-16: strict still refuses a negative attack distance");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-16"), "SKP-16: a note names the unauthored distance");
+    expect(run.frigate != nullptr && !run.frigate->max_attack_distance && !run.frigate->weapons.empty(),
+        "SKP-16: the type keeps its weapons and reads the distance as unauthored");
+    // The sibling type is untouched by all of it.
+    expect(run.lenient && run.lenient->find(eawr::assets::object_type_crc("Test_Frigate_Two")) != nullptr,
+        "SKP: the other types stay");
+}
+
+// SKP-01, SKP-07, SKP-08, SKP-09 (owner 11-26): geometry and weapon parts this build cannot place degrade that part only
+// and the type stays. `overflow_scale` makes the placement of a point at the largest coordinate overflow the Q24 range.
+// Not seeded here: SKP-06 (manual turret frame), SKP-10 (deploy poses), SKP-11 (survivor bay axis) and the SKP-09
+// Collision_Box_Modifier clamp. They go through the same lenient gate but their fixtures need animation clips, bone
+// frames or indexed collision meshes the synthetic tables do not author.
+void unit_type_policy_geometry() {
+    TempTree tree;
+    write_fixture(tree.root, with_second_frigate(layer_xml("15", "0.8")));
+    const auto base = load_layers({tree.root});
+    expect(base.has_value(), "SKP geometry: the policy fixture loads");
+    if (!base) return;
+    const auto overflow_scale = Fixed::from_raw(raw(2));
+    const auto huge = point(std::numeric_limits<std::int64_t>::max(), 0, 0);
+    const auto find_frigate = [](eawr::units::UnitTables& tables) -> eawr::units::UnitType* {
+        for (auto& row : tables.units)
+            if (row.id == "Test_Frigate") return &row;
+        return nullptr;
+    };
+    // SKP-01: a hardpoint whose point overflows loses its weapon only; the sibling type is untouched.
+    auto run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (unit == nullptr || hardpoint == nullptr) return;
+        unit->scale_factor = overflow_scale;
+        hardpoint->attachment.position = huge;
+    });
+    expect(run.strict_refuses, "SKP-01: strict still refuses a hardpoint point that overflows");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-01"), "SKP-01: a note names the dropped weapon, no type is skipped");
+    expect(run.frigate != nullptr && run.frigate->weapons.empty(), "SKP-01: the type stays and the hardpoint's weapon is gone");
+    // SKP-01: an object weapon whose muzzle bone overflows is dropped, the hardpoint weapon stays.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (unit == nullptr || hardpoint == nullptr) return;
+        unit->scale_factor = overflow_scale;
+        unit->weapon = *hardpoint->weapon;
+        eawr::units::BonePoint muzzle;
+        muzzle.bone = "MUZZLEA_00";
+        muzzle.position = huge;
+        unit->muzzle_bones.push_back(muzzle);
+    });
+    expect(run.strict_refuses, "SKP-01: strict still refuses an object weapon muzzle that overflows");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "the object weapon is dropped"),
+        "SKP-01: a note names the dropped object weapon, no type is skipped");
+    expect(run.frigate != nullptr && run.frigate->weapons.size() == 1,
+        "SKP-01: the type keeps its hardpoint weapon and holds no object weapon");
+    // SKP-08 (UA-05): an ordinary turret whose bone axes cannot be normalised drives no turret; the weapon stays.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (unit == nullptr || hardpoint == nullptr) return;
+        unit->weapon = *hardpoint->weapon;
+        eawr::units::UnitType::ObjectTurret turret;
+        turret.turret.position = point(0, 0, 0);
+        turret.turret.axes = std::array<Vec3, 3>{point(0, 0, 0), point(0, 0, 0), point(0, 0, 0)};
+        unit->object_turret = turret;
+    });
+    expect(run.strict_refuses, "SKP-08: strict still refuses unusable turret axes");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-08"), "SKP-08: a note names the dropped turret geometry");
+    expect(run.frigate != nullptr && run.frigate->weapons.size() == 2 && !run.frigate->weapons.back().object_turret,
+        "SKP-08: the object weapon stays with no turret geometry");
+    // SKP-07 (SKI-10): planetary weapon timings outside [0, 1 h] clamp. The profile needs the object weapon alone.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        auto* hardpoint = first_weapon_hardpoint(tables, "Test_Frigate");
+        if (unit == nullptr || hardpoint == nullptr) return;
+        auto weapon = *hardpoint->weapon;
+        for (auto& row : unit->hardpoints) row.weapon.reset();
+        weapon.min_recharge_seconds = Fixed::from_raw(raw(-5));
+        weapon.pulse_delay_seconds = Fixed::from_raw(raw(5000));
+        unit->weapon = weapon;
+        unit->special_weapon = true;
+        unit->planetary_weapon = eawr::units::UnitType::PlanetaryWeapon{0, 0, 1};
+    });
+    expect(run.strict_refuses, "SKP-07: strict still refuses a planetary timing outside the range");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-07"), "SKP-07: a note names the clamp");
+    expect(run.frigate != nullptr && run.frigate->planetary_weapon && run.frigate->planetary_weapon->recharge_frames == 0
+            && run.frigate->planetary_weapon->pulse_delay_frames == 3600U * 30U,
+        "SKP-07: the timings clamp to 0 and to an hour of frames");
+    // SKP-09 (FD-10): model collision geometry that overflows is dropped, the type stays.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        if (unit == nullptr) return;
+        unit->scale_factor = overflow_scale;
+        unit->model_collision_box = eawr::units::CollisionBounds{point(0, 0, 0), huge};
+    });
+    expect(run.strict_refuses, "SKP-09: strict still refuses a model collision box that overflows");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "SKP-09"), "SKP-09: a note names the dropped geometry");
+    expect(run.frigate != nullptr && !run.frigate->model_collision_box && !run.frigate->collision
+            && run.frigate->meshes.empty() && run.frigate->model_collision_radius.raw() == 0,
+        "SKP-09: the type stays with no collision geometry");
+    // SKP-09: a target bone that cannot be placed is left out and the others stay.
+    run = policy_run(*base, [&](eawr::units::UnitTables& tables) {
+        auto* unit = find_frigate(tables);
+        if (unit == nullptr) return;
+        unit->scale_factor = overflow_scale;
+        eawr::units::BonePoint bad, good;
+        bad.bone = "TARGET_BAD";
+        bad.position = huge;
+        good.bone = "TARGET_GOOD";
+        good.position = point(0, 0, 0);
+        unit->target_bones = {bad, good};
+    });
+    expect(run.strict_refuses, "SKP-09: strict still refuses a target bone that overflows");
+    expect(!has_type_skip(run.notes) && has_warning(run.notes, "target bone this build cannot place"),
+        "SKP-09: a note names the dropped target bone");
+    expect(run.frigate != nullptr && run.frigate->target_bones.size() == 1, "SKP-09: the placeable target bone stays");
+}
+
+// SKP-12, SKP-13 (owner 11-26): the ability table degrades the offending part instead of skipping the type.
+void unit_type_policy_abilities() {
+    TempTree tree;
+    write_fixture(tree.root, with_second_frigate(layer_xml("15", "0.8")));
+    const auto base = load_layers({tree.root});
+    expect(base.has_value(), "SKP: the ability policy fixture loads");
+    if (!base) return;
+    // SKP-12 (SKI-24): Stealth_Detection_Time above an hour caps at an hour; strict refuses the table.
+    auto tables = *base;
+    tables.constants.scalars.push_back({"Stealth_Detection_Time", Fixed::from_decimal("5000").value(), {}});
+    expect(!eawr::units::ability_table(tables, std::vector<t::PlayerId>{1}),
+        "SKP-12: strict still refuses a stealth detection time above an hour");
+    std::vector<eawr::core::Diagnostic> notes;
+    auto lenient = eawr::units::ability_table(tables, std::vector<t::PlayerId>{1}, nullptr, true,
+        eawr::units::ContentErrors::skip_object, &notes);
+    expect(static_cast<bool>(lenient) && has_warning(notes, "SKP-12") && !has_type_skip(notes),
+        "SKP-12: a lenient load builds the table with a note and no type skip");
+    const auto* frigate = lenient ? lenient.value().find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+    expect(frigate != nullptr && frigate->stealth_detection_frames == 3600 * 30, "SKP-12: the hold is capped at an hour of frames");
+    // SKP-13 (WAB-71): a buzz-droid row whose droid type does not exist is dropped, the other abilities stay.
+    tables = *base;
+    tables.constants.scalars.push_back({"Object_Max_Speed_Multiplier_Space", Fixed::from_decimal("1").value(), {}});
+    for (auto& unit : tables.units) {
+        if (unit.id != "Test_Frigate") continue;
+        eawr::units::Ability ability;
+        ability.type = "BUZZ_DROIDS";
+        ability.authored_type = "BUZZ_DROIDS";
+        ability.recharge_seconds = Fixed::from_decimal("120").value();
+        unit.abilities.push_back(std::move(ability));
+        eawr::units::BuzzDroids buzz;
+        buzz.name = "Test_Drones";
+        buzz.object_type = "No_Such_Droid_Type";
+        unit.buzz_droids = std::move(buzz);
+    }
+    expect(!eawr::units::ability_table(tables, std::vector<t::PlayerId>{1}),
+        "SKP-13: strict still refuses a buzz-droid row with no droid type");
+    notes.clear();
+    lenient = eawr::units::ability_table(tables, std::vector<t::PlayerId>{1}, nullptr, true,
+        eawr::units::ContentErrors::skip_object, &notes);
+    expect(static_cast<bool>(lenient) && has_warning(notes, "SKP-13") && !has_type_skip(notes),
+        "SKP-13: a lenient load drops the row with a note and skips no type");
+    expect(lenient && ability_of(lenient.value(), "Test_Frigate", t::AbilityKind::defend) != nullptr
+            && ability_of(lenient.value(), "Test_Frigate", t::AbilityKind::buzz_droids) == nullptr,
+        "SKP-13: the type keeps its other abilities and holds no buzz-droid row");
+}
+
 } // namespace
 
 void ability_limits() {
+    unit_type_policy_combat();
+    unit_type_policy_geometry();
+    unit_type_policy_abilities();
     solo_buzz_entries();
     area_decal_distance_is_authored();
     container_replenishment_loading();

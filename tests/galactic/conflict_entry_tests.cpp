@@ -10,6 +10,7 @@
 #include "eawr/platform/live_game_session.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/scene/scene.hpp"
+#include "eawr/skirmish/start.hpp"
 
 #include <array>
 #include <filesystem>
@@ -163,6 +164,73 @@ void native_rocket_selection() {
         && invalid.error().message.find("Route_2") != std::string::npos
         && invalid.error().message.find(unreachable.id) == std::string::npos,
         "GC route guard reports every failing reachable projectile together");
+}
+
+// SSU-09 in a GC-launched space battle: a type the mounted scripts name only in Lua (a mod's height dummy that its ship
+// script spawns by name) is in the battle's tables, after the battle's own closure and lookup-only, so Find_Object_Type
+// finds it. The campaign's raw tables list the scripts' names as `script_named` (the space-entry load does that).
+void native_script_lookup_selection() {
+    auto raw = synthetic_tables(); raw.campaign_scene = true;
+    for (auto& member : raw.units[2].members) member.craft_index = 3;
+    units::UnitType dummy; dummy.id = "LAYER_Z_DUMMY"; dummy.kind = units::UnitKind::ship; dummy.armor_type = "Armor_Height_Dummy";
+    raw.units.push_back(dummy);
+    units::UnitType broken; broken.id = "Broken_Lookup"; broken.kind = units::UnitKind::ship; broken.constructed_type = "Not_Loaded_Type";
+    raw.units.push_back(broken);
+    units::LoadInput source; source.types = {"Squadron"};
+    auto scene = campaign::native_scene_selection(source, raw); scene.battle_types = {"Squadron"};
+    const auto tables = [&](const auto& roots) {
+        auto result = campaign::native_scene_tables(raw, roots, {});
+        expect(static_cast<bool>(result), "the battle tables build");
+        return result ? std::move(result).value() : units::UnitTables{};
+    };
+    const auto plain = tables(scene);
+    expect(!plain.find("LAYER_Z_DUMMY") && plain.script_named.empty(), "without script names a battle holds only its own closure");
+    raw.script_named = {"Broken_Lookup", "Craft", "LAYER_Z_DUMMY"};
+    const auto battle = tables(scene);
+    std::vector<std::string> ids;
+    for (const auto& unit : battle.units) ids.push_back(unit.id);
+    expect(ids == std::vector<std::string>{"Squadron", "Craft", "LAYER_Z_DUMMY"},
+        "a Lua-named type the battle's forces do not reach joins its tables after the closure; one whose own closure is not prepared stays out");
+    expect(battle.script_named == std::vector<std::string>{"LAYER_Z_DUMMY"} && battle.is_script_named("LAYER_Z_DUMMY")
+        && !battle.is_script_named("Craft"), "only the added type is lookup-only; a named type the closure reaches stays ordinary");
+    expect(battle.lookup_only_armor_types == std::vector<std::string>{"armor_height_dummy"},
+        "an armor name only the lookup-only type uses is indexed after the ordinary names");
+    expect(units::content_identity(battle) != units::content_identity(plain), "the lookup-only type is part of the battle's content identity");
+    const auto recorded = campaign::native_scene_selection(source, battle);
+    expect(recorded.battle_types == std::vector<std::string>{"Squadron", "Craft"}, "the replay header records only the ordinary roots");
+    const auto again = tables(recorded);
+    expect(units::content_identity(again) == units::content_identity(battle) && again.script_named == battle.script_named,
+        "the standalone replay rebuilds the same tables, lookup-only type included");
+}
+
+// SSU-09 in GC battles, content errors: every battle binds its content strictly, so a Lua-named type whose data cannot bind
+// would refuse every GC battle of the campaign. The campaign load admits only the named types whose own closure binds; a
+// broken one is left out of the lookups with a load note, and the battle starts without it.
+void native_script_lookup_admission() {
+    auto raw = synthetic_tables(); raw.campaign_scene = true;
+    for (auto& member : raw.units[2].members) member.craft_index = 3;
+    auto good = raw.units[0]; good.id = "Height_Dummy"; raw.units.push_back(good);
+    auto bad = raw.units[0]; bad.id = "Broken_Height_Dummy";
+    units::Hardpoint unhealthy; unhealthy.id = "HP_Without_Health"; unhealthy.destroyable = true;
+    bad.hardpoints.push_back(unhealthy);
+    raw.units.push_back(bad);
+    raw.script_named = {"Broken_Height_Dummy", "Height_Dummy"};
+    units::LoadInput source; source.types = {"Ship"};
+    auto scene = campaign::native_scene_selection(source, raw); scene.battle_types = {"Ship"};
+    units::SpawnPolicy policy; policy.mode = units::SpawnPolicy::Mode::campaign_scene;
+    const auto unadmitted = campaign::native_scene_tables(raw, scene, {});
+    expect(unadmitted && unadmitted.value().find("Broken_Height_Dummy")
+        && !skirmish::session_content(unadmitted.value(), {}, policy),
+        "control: a broken Lua-named type in a battle's tables refuses its strict content");
+    std::vector<core::LoadNote> notes;
+    campaign::admit_script_lookup_types(raw, &notes);
+    expect(raw.script_named == std::vector<std::string>{"Height_Dummy"}, "only the Lua-named type whose data binds stays a lookup");
+    expect(notes.size() == 1 && notes.front().code == "EAWR-LOAD-0451" && notes.front().object == "Broken_Height_Dummy"
+        && notes.front().action == core::LoadAction::skipped_object, "the broken Lua-named type is reported as a skipped object");
+    const auto battle = campaign::native_scene_tables(raw, scene, {});
+    expect(battle && battle.value().find("Height_Dummy") && !battle.value().find("Broken_Height_Dummy")
+        && battle.value().is_script_named("Height_Dummy") && skirmish::session_content(battle.value(), {}, policy),
+        "the GC battle still binds its content: with the good Lua-named type, without the broken one");
 }
 
 void queued_pending_alerts() {
@@ -1069,6 +1137,6 @@ int main(const int argc, char** argv) {
         return galactic_test::failures == 0 ? 0 : 1;
     }
     if (argc == 3 || argc == 4) return export_installed(argv[1], argv[2], argc == 4 ? argv[3] : "");
-    contracts(); queued_pending_alerts(); native_content_selection(); native_rocket_selection(); battle_choice_admission(); story_toggle_under_pending_battle();
+    contracts(); queued_pending_alerts(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); battle_choice_admission(); story_toggle_under_pending_battle();
     return galactic_test::failures == 0 ? 0 : 1;
 }

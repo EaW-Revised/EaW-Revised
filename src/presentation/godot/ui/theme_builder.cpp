@@ -44,6 +44,12 @@ namespace model = presentation::ui;
             std::max(1, static_cast<int>(std::lround(height * scale_y)))};
 }
 
+// The cache_ key of a slot cut at texel size `texels` and drawn at scale_x, scale_y.
+[[nodiscard]] std::string sized_key(const std::string& key, const Vector2i texels, const double scale_x, const double scale_y) {
+    const Vector2i size = scaled(static_cast<std::uint32_t>(texels.x), static_cast<std::uint32_t>(texels.y), scale_x, scale_y);
+    return key + "__" + std::to_string(size.x) + "x" + std::to_string(size.y);
+}
+
 } // namespace
 
 Ref<Image> texture_image(const assets::Texture& texture, std::string& failure) {
@@ -267,21 +273,30 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
     Rect2i region;
     std::string key;
     if (slot.origin == model::TextureOrigin::atlas) {
+        const assets::AtlasRectangle& rect = slot.rectangle;
+        if (rect.width == 0 || rect.height == 0) return missing_fallback_;
+        region = Rect2i(static_cast<int32_t>(rect.x), static_cast<int32_t>(rect.y), static_cast<int32_t>(rect.width),
+                        static_cast<int32_t>(rect.height));
+        key = "atlas:" + lower(slot.texture);
+        // #8590: a slot that was cut before is answered from cache_ without touching the page, so a page released for a
+        // campaign is not read again for it.
+        if (const auto cached = cache_.find(sized_key(key, region.size, scale_x, scale_y)); cached != cache_.end())
+            return cached->second;
         if (!page_ && !mtd_path_.empty() && page_failure_.empty()) reload_page();
         const Ref<Image> atlas_page = page();
         if (atlas_page.is_null()) return missing_fallback_;
-        const assets::AtlasRectangle& rect = slot.rectangle;
-        region = Rect2i(static_cast<int32_t>(rect.x), static_cast<int32_t>(rect.y), static_cast<int32_t>(rect.width),
-                        static_cast<int32_t>(rect.height));
-        if (rect.width == 0 || rect.height == 0 || region.get_end().x > atlas_page->get_width()
-            || region.get_end().y > atlas_page->get_height()) {
+        if (region.get_end().x > atlas_page->get_width() || region.get_end().y > atlas_page->get_height())
             return missing_fallback_;
-        }
         source = atlas_page;
-        key = "atlas:" + lower(slot.texture);
     } else if (slot.origin == model::TextureOrigin::standalone) {
         auto found = standalone_.find(slot.logical_path);
         if (found == standalone_.end()) {
+            // Released picture whose slot was cut before: answered from cache_ (its size was kept).
+            if (const auto known = standalone_size_.find(slot.logical_path); known != standalone_size_.end()) {
+                if (const auto cached = cache_.find(sized_key("file:" + lower(slot.logical_path), known->second, scale_x, scale_y));
+                    cached != cache_.end())
+                    return cached->second;
+            }
             Ref<Image> image;
             std::string failure;
             const std::string path = lower(slot.logical_path);
@@ -310,6 +325,7 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
                 failure = core::format_diagnostic(loaded.error());
             }
             if (image.is_null()) problems_.push_back(slot.logical_path + ": " + failure);
+            else standalone_size_[slot.logical_path] = Vector2i(image->get_width(), image->get_height());
             found = standalone_.emplace(slot.logical_path, image).first;
         }
         if (found->second.is_null()) return missing_fallback_;
@@ -321,7 +337,7 @@ Ref<Texture2D> UiTextures::texture(const model::ThemeTexture& slot, const double
     }
     const Vector2i size = scaled(static_cast<std::uint32_t>(region.size.x), static_cast<std::uint32_t>(region.size.y),
                                  scale_x, scale_y);
-    key += "__" + std::to_string(size.x) + "x" + std::to_string(size.y);
+    key = sized_key(key, region.size, scale_x, scale_y);
     if (const auto cached = cache_.find(key); cached != cache_.end()) return cached->second;
     // Texel resolution; the size override scales it at draw time, so a piece
     // is resampled once, by the GPU.

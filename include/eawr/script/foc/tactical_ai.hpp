@@ -48,6 +48,7 @@ inline constexpr std::uint32_t handle_game_object = 1; // id: entity ID
 inline constexpr std::uint32_t handle_player = 2;      // id: player ID
 inline constexpr std::uint32_t handle_type = 3;        // id: type ID (object type CRC)
 inline constexpr std::uint32_t handle_type_list = 4;   // id: WeightedTypeList, setup only
+inline constexpr std::uint32_t handle_reinforce_block = 21; // id: the reinforcement's base script reference (Reinforce_Unit, #8632)
 inline constexpr std::uint32_t handle_galactic_planet = 10; // id: galactic planet ID (FindPlanet.Get_All_Planets in a campaign battle)
 inline constexpr std::uint32_t handle_position = 9;    // id: binary32 bits of planar x (high word) and y (low word)
 inline constexpr std::uint64_t first_object_instance = std::uint64_t{1} << 36;
@@ -71,6 +72,10 @@ inline constexpr std::string_view verb_reveal_all = "foc.reveal_all"; // issuer,
 inline constexpr std::string_view verb_special_fire = "foc.special_fire"; // issuer, source, target, admission (WSW-40/41)
 inline constexpr std::string_view verb_tactical_superweapon = "foc.tsw_request"; // issuer, unit, stage (TswStage as a number; TSW-07, legacy #1713)
 inline constexpr std::string_view verb_make_invulnerable = "foc.make_invulnerable"; // issuer, unit, enabled (TL-03)
+inline constexpr std::string_view verb_set_cannot_be_killed = "foc.set_cannot_be_killed"; // issuer, unit, enabled (SCK-01)
+inline constexpr std::string_view verb_override_max_speed = "foc.override_max_speed"; // issuer, unit, number | false (SMS-01)
+inline constexpr std::string_view verb_disable_capture = "foc.disable_capture"; // issuer, unit, disable (SCP-01)
+inline constexpr std::string_view verb_set_targeting_set = "foc.set_targeting_set"; // issuer, unit, set index (WTA-21, EX-59)
 inline constexpr std::string_view verb_despawn = "foc.despawn"; // issuer, unit (#7886)
 inline constexpr std::string_view verb_teleport_and_face = "foc.teleport_and_face"; // issuer, unit, target unit
 inline constexpr std::string_view verb_teleport_position = "foc.teleport_position"; // issuer, unit, x, y, z (Lua Teleport)
@@ -88,7 +93,7 @@ inline constexpr std::string_view verb_take_damage = "foc.take_damage"; // issue
 // text. It never reaches the world (ScriptedTacticalSession::register_presentation_verb); the viewer draws the battle bands.
 inline constexpr std::string_view verb_letter_box = authoritative::verb_tactical_letter_box;
 inline constexpr std::string_view verb_lock_controls = "foc.lock_controls";
-// Lua batch B (OPC-01..OPC-12, docs/behaviour/object-presentation-calls.md): the audio, music, movie, camera, fog, GUI, radar-blip and
+// Lua batch B (OPC-01..OPC-15, docs/behaviour/object-presentation-calls.md): the audio, music, movie, camera, fog, GUI, radar-blip and
 // particle calls of a battle script are one presentation verb. Arguments are text: the Lua call name, then the call's own words
 // (numbers as decimal text, a position as three raw fixed-point integers, an object as its ID). It never reaches the world, the
 // replay, a save or a hash; the viewer plays or draws it.
@@ -186,6 +191,9 @@ struct AiContent {
     std::map<sim::tactical::TypeId, std::uint32_t> projectile_categories; // projectile object type -> ai_projectile_* bits
     std::map<std::string, std::uint64_t, std::less<>> categories; // upper-case name -> bit
     std::map<std::string, std::uint64_t, std::less<>> properties; // upper-case name -> bit
+    // WTA-21: upper-case Priority_Set name -> its index in the combat table (the unit tables' index): the sets a plan's
+    // or object's Set_Targeting_Priorities can name.
+    std::map<std::string, std::uint32_t, std::less<>> priority_sets;
     // RGC-112: canonical name -> existing TypeId, sorted and shared across fresh sessions.
     std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>> catalog_types{};
 };
@@ -460,13 +468,26 @@ inline std::unique_ptr<AiJournal::PhaseSavepoint> AiJournal::begin_phase() {
     return std::unique_ptr<PhaseSavepoint>(new PhaseSavepoint(*this));
 }
 
+// The reference namespace of map hint objects: bit 62 of an object reference, below the script-creation bit and above any
+// physical object ID. A hint object is a hidden, view-only row of the script world (the map's own marker), never a
+// simulation entity, so saves, checkpoints and content digests do not see it.
+inline constexpr sim::EntityId hint_object_namespace = sim::EntityId{1} << 62;
+// True for a reference inside the hint-object namespace (never a script-creation reference, bit 63).
+[[nodiscard]] constexpr bool is_hint_object(const sim::EntityId id) noexcept {
+    return (id & hint_object_namespace) != 0 && (id & sim::tactical::script_creation_namespace) == 0;
+}
+
 // One battle object that carries a hint string (an object of a HINT-behavior type: map markers and props, plus
 // script-spawned teams). Find_Hint and Find_All_Objects_With_Hint search this list in creation order. An entry only
-// answers a lookup while its object is live in the world view.
+// answers a lookup while its object is live in the world view; a map hint object (entity inside hint_object_namespace)
+// is live for the whole battle through the view's hint rows.
 struct AiHintObject {
     sim::tactical::TypeId type{};   // the object's original type
     std::string hint;               // compared without case
     sim::EntityId entity{};
+    // Map hint objects only: where the placement stands. Absent for an entry whose object is a physical entity.
+    std::optional<sim::math::Vec3> position;
+    sim::math::Quat rotation{sim::math::identity_quat()};
 };
 
 struct AiSetup {

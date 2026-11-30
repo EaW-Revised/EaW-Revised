@@ -151,6 +151,19 @@ void Engine::issue_attack(const Plan& plan, const ViewUnit& unit, sim::EntityId 
     queue_order(std::move(command));
 }
 
+void Engine::issue_targeting_set(const Plan& plan, const ViewUnit& unit, const std::uint32_t set) {
+    const auto native_record_write = native_record_scope();
+    native_records_changed(0, {30});
+    mark_native_state_changed();
+    authoritative::ScriptCommand command;
+    command.issuer = plan.instance;
+    command.verb = std::string(verb_set_targeting_set);
+    command.arguments.push_back(Value::number(numeric::LuaNumber(static_cast<std::int64_t>(unit.owner))));
+    command.arguments.push_back(Value{authoritative::Handle{handle_game_object, unit.id}});
+    command.arguments.push_back(Value::number(numeric::LuaNumber(static_cast<std::int64_t>(set))));
+    queue_order(std::move(command));
+}
+
 // EX-30: the move list is the TaskForce's live members that move; with an object destination
 // and an attack, each squadron or TARGETING member attacks it (EX-31: unless refused) and any
 // other member moves to it; an attack-move or guard orders each to the object or point

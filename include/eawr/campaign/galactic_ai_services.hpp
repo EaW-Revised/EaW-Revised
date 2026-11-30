@@ -165,4 +165,11 @@ struct GalacticAiSave {
 };
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> encode_galactic_ai_save(const GalacticAiSave&);
 [[nodiscard]] core::Result<GalacticAiSave> decode_galactic_ai_save(std::span<const std::uint8_t>);
+// #8946: the group lists of the goal state's identity text (documentation of the content digest, which decides) in a saved native AI
+// section and in the one a restored session captured.
+struct GalacticAiGoalIdentityDetail { std::string saved, current; };
+// `saved` (a native AI section) with its goal component's identity text replaced by `current`'s, when both sections read, the content
+// digests are the same and only the group lists differ; nullopt otherwise (including a different digest, which still refuses).
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> galactic_ai_with_current_goal_identity(
+    std::span<const std::uint8_t> saved, std::span<const std::uint8_t> current, GalacticAiGoalIdentityDetail* detail = nullptr);
 } // namespace eawr::campaign

@@ -622,6 +622,7 @@ std::optional<int> MapMode::State::process_comparison_capture() {
             if (state.particles) state.particles->follow_lighting(*state.renderer);
         }
         state.renderer->submit(phase.terrain_only ? state.terrain_snapshot : state.snapshot);
+        state.ensure_sky_cube();
         if (state.fog && !state.renderer->fog_status().ready()) {
             state.completed = true;
             state.failure = "fog renderer rejected selected source during comparison capture";
@@ -698,6 +699,7 @@ std::optional<int> MapMode::State::draw_map_frame(double delta) {
     } else {
         state.renderer->submit(state.snapshot);
     }
+    state.ensure_sky_cube();
     if (state.fog && !state.renderer->fog_status().ready()) {
         state.completed = true;
         const auto fog_status = state.renderer->fog_status();
@@ -1176,6 +1178,44 @@ void MapMode::observe_pointer(const Ref<InputEvent>& event, const presentation::
 }
 
 bool MapMode::story_controls_locked() const noexcept { return state_->story_controls_locked; }
+
+std::optional<bool> MapMode::perf_overlay(const std::optional<bool> shown) {
+    State& state = *state_;
+    const bool now = state.perf != nullptr && state.perf->shown();
+    const bool wanted = shown.value_or(!now);
+    state.set_perf_overlay(wanted);
+    if (wanted && state.perf == nullptr) return std::nullopt; // no host to draw on
+    return state.perf != nullptr && state.perf->shown();
+}
+
+bool MapMode::console_multiplayer() const noexcept { return state_->live_session && state_->live_session->multiplayer(); }
+
+// DC-6 viewer attachment (#9035): the skirmish battle as the console sees it. The view lends its facts and takes the
+// commands on its order scheduler; this adds the cursor and camera points from the battle input.
+struct MapMode::State::ConsoleLink final : presentation::console::BattleLink {
+    explicit ConsoleLink(State& state) : state_(state) {}
+    bool facts(presentation::console::BattleFacts& out) override {
+        if (!state_.live_session || state_.options.attract || !state_.live_session->console_facts(out)) return false;
+        if (state_.battle) {
+            out.cursor = state_.battle->cursor_point();
+            out.camera = state_.battle->view_centre_point();
+        }
+        return true;
+    }
+    bool submit(std::vector<sim::tactical::PlayerCommand> commands) override {
+        return state_.live_session && state_.live_session->console_submit(std::move(commands));
+    }
+    bool set_speed(const std::uint32_t rate) override { return state_.live_session && state_.live_session->console_speed(rate); }
+    bool cheats_used() const override { return state_.live_session && state_.live_session->cheats_used(); }
+
+private:
+    State& state_;
+};
+
+presentation::console::BattleLink& MapMode::console_battle() {
+    if (!state_->console_link) state_->console_link = std::make_unique<State::ConsoleLink>(*state_);
+    return *state_->console_link;
+}
 
 void MapMode::input(const Ref<InputEvent>& event) {
     State& state = *state_;

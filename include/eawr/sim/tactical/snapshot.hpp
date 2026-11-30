@@ -142,7 +142,12 @@ public:
         std::vector<BeaconState> beacons = {},
         std::optional<BattleControllerPolicy> controllers = std::nullopt,
         std::vector<TswView> tsw_views = {},
-        std::vector<SnapshotPredictedPath> predicted_paths = {});
+        std::vector<SnapshotPredictedPath> predicted_paths = {},
+        DebugUse debug_use = {});
+
+    // DC-4 #8372: what the battle's debug commands amount to so far (count 0: a clean battle). Presentation only: not part
+    // of canonical_bytes(), so it moves no snapshot hash.
+    [[nodiscard]] const DebugUse& debug_use() const noexcept { return debug_use_; }
 
     // PL-01: absent unless loaded content opts in; excluded from canonical bytes/checkpoints.
     [[nodiscard]] std::span<const SnapshotPredictedPath> predicted_paths() const noexcept { return predicted_paths_; }
@@ -187,6 +192,7 @@ public:
     [[nodiscard]] std::string sha256() const;
 
 private:
+    DebugUse debug_use_;
     std::vector<SnapshotPredictedPath> predicted_paths_;
     std::vector<RetreatView> retreat_views_;
     std::vector<TswView> tsw_views_;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include "eawr/core/ascii.hpp"
 #include <map>
 #include <string>
@@ -24,6 +25,17 @@ namespace tactical = sim::tactical;
     diagnostic.code = std::string(diagnostic_codes::combat);
     diagnostic.message = std::move(message);
     return diagnostic;
+}
+
+// SKP content policy (owner 11-26): a unit type is never refused for a value outside what this build models. The
+// unsupported part degrades and this warning names it, once per message.
+void degrade_note(std::vector<core::Diagnostic>* const notes, std::string message) {
+    if (notes == nullptr) return;
+    auto note = failure(std::move(message));
+    note.severity = core::Severity::warning;
+    const bool known = std::any_of(notes->begin(), notes->end(),
+        [&](const core::Diagnostic& other) { return other.message == note.message; });
+    if (!known) notes->push_back(std::move(note));
 }
 
 [[nodiscard]] bool same_name(const std::string_view left, const std::string_view right) noexcept {
@@ -54,6 +66,19 @@ namespace tactical = sim::tactical;
     return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(truncated));
 }
 
+// SKI-08 (SKP-03): retail reads these seconds as unchecked floats, so a lenient load clamps what whole() refuses: a
+// negative or unrepresentable product reads as 0 and a product above `limit` as `limit`, and the clamp is named.
+[[nodiscard]] std::uint32_t whole_clamped(const Fixed value, const std::int64_t factor, const std::uint32_t limit,
+    const std::string& what, std::vector<core::Diagnostic>* const notes) {
+    const auto exact = whole(value, factor, what);
+    if (exact && exact.value() <= limit) return exact.value();
+    const bool negative = value.raw() < 0;
+    const auto clamped = negative ? std::uint32_t{0} : limit;
+    degrade_note(notes, what + " authors " + (negative ? "a negative value" : "a value above the supported range")
+        + ": it reads as " + std::to_string(clamped) + " (SKP-03)");
+    return clamped;
+}
+
 struct CategoryBits final {
     const UnitTables& tables;
 
@@ -81,6 +106,40 @@ struct CategoryBits final {
         return core::Result<std::uint64_t>::success(bits);
     }
 };
+
+// SKP-02 (SKI-69): retail parses these flight values as unchecked floats and has no bound or sign rule for them (no
+// retail bound found). A lenient load keeps the projectile and repairs the part the sim's Q24 arithmetic cannot carry:
+// a negative flight distance reads as unauthored, a path input outside the geometry domain is clamped into it, a
+// negative lifetime reads as unauthored and one above the sim limit is clamped, and a rocket with no curve distance
+// cannot be subdivided (RFL-09) so it flies the ordinary way. Each repair is named once.
+void repair_flight(tactical::FlightProfile& flight, const Projectile& projectile, std::vector<core::Diagnostic>* const notes) {
+    const auto name = "projectile '" + projectile.id + "' ";
+    const auto domain = tactical::max_motion_coordinate * Fixed::scale;
+    if (flight.authored_distance.raw() < 0) {
+        flight.authored_distance = {};
+        degrade_note(notes, name + "authors a negative Projectile_Max_Flight_Distance: it reads as unauthored (SKP-02)");
+    }
+    const auto clamp_input = [&](Fixed& value, const char* tag) {
+        if (value.raw() >= 0 && value.raw() <= domain) return;
+        value = Fixed::from_raw(std::clamp<std::int64_t>(value.raw(), 0, domain));
+        degrade_note(notes, name + "authors " + tag + " outside the supported geometry domain: it is clamped (SKP-02)");
+    };
+    clamp_input(flight.curve_distance, "Projectile_Rocket_Curve_Distance");
+    clamp_input(flight.straight_distance, "Projectile_Rocket_Straight_Distance");
+    clamp_input(flight.curve_offset, "Projectile_Rocket_Curve_Offset");
+    constexpr std::int64_t lifetime_limit = (std::int64_t{1} << 18) * Fixed::scale;
+    if (flight.lifetime && flight.lifetime->raw() < 0) {
+        flight.lifetime.reset();
+        degrade_note(notes, name + "authors a negative Projectile_Max_Lifetime: it reads as unauthored (SKP-02)");
+    } else if (flight.lifetime && flight.lifetime->raw() > lifetime_limit) {
+        flight.lifetime = Fixed::from_raw(lifetime_limit);
+        degrade_note(notes, name + "authors a Projectile_Max_Lifetime above the supported range: it is clamped (SKP-02)");
+    }
+    if (flight.kind == tactical::FlightKind::rocket && flight.curve_distance.raw() == 0) {
+        flight.kind = tactical::FlightKind::ordinary;
+        degrade_note(notes, name + "is a ROCKET with no Projectile_Rocket_Curve_Distance above 0: it flies as an ordinary shot (SKP-02)");
+    }
+}
 
 std::optional<core::Diagnostic> bind_projectile_flight(const Projectile& projectile,
     tactical::ShotProfile& shot, std::vector<core::Diagnostic>* notes) {
@@ -115,6 +174,7 @@ std::optional<core::Diagnostic> bind_projectile_flight(const Projectile& project
             flight.straight_distance = input(projectile.rocket_straight_distance, rocket_default_straight_distance,
                 "Projectile_Rocket_Straight_Distance");
         }
+        if (notes != nullptr) repair_flight(flight, projectile, notes);
         if (const auto reason = tactical::flight_profile_error(flight); !reason.empty())
             return failure("projectile '" + projectile.id + "': " + std::string(reason));
         // #5696: only a lenient load (notes present) takes retail's unchecked lifetime; strict keeps the old 3600 s bound.
@@ -183,11 +243,15 @@ struct ShotProfileBuilder final {
             } else {
                 auto frames = whole(seconds, tactical::logical_frames_per_second,
                     projectile.id + " Projectile_Disable_Engines_Duration");
-                if (!frames) return ShotResult::failure(frames.error());
-                if (frames.value() == tactical::indefinite_engine_disable_frames) {
-                    return ShotResult::failure(failure(projectile.id + " engine-disable duration exceeds finite frame storage (EN-08)"));
+                const bool finite = frames && frames.value() != tactical::indefinite_engine_disable_frames;
+                if (!finite && notes == nullptr) {
+                    return ShotResult::failure(frames ? failure(projectile.id + " engine-disable duration exceeds finite frame storage (EN-08)")
+                                                      : frames.error());
                 }
-                shot.disable_engines_frames = frames.value();
+                // SKP-04 (EN-08, SKI-07): a duration no finite frame count holds never recovers, like a negative one.
+                if (!finite) degrade_note(notes, "projectile '" + projectile.id + "' authors a Projectile_Disable_Engines_Duration "
+                    "above the supported range: the engines stay disabled with no recovery (SKP-04)");
+                shot.disable_engines_frames = finite ? frames.value() : tactical::indefinite_engine_disable_frames;
             }
         }
         // IS-01: a stun on detonation. IS-08: a positive Projectile_Ion_Stun_Radius stuns the enemies within it.
@@ -195,7 +259,10 @@ struct ShotProfileBuilder final {
             tactical::IonStunShot stun;
             stun.radius = Fixed::from_raw(std::max<std::int64_t>(projectile.ion_stun_radius.value_or(Fixed{}).raw(), 0));
             const auto seconds = projectile.ion_stun_duration.value_or(Fixed{});
-            stun.frames = static_cast<std::uint32_t>(std::max<std::int64_t>(seconds.raw(), 0) * 30 / Fixed::scale);
+            // The product is bounded first: a duration far above the supported hour must not overflow the arithmetic.
+            const auto bounded_raw = std::clamp<std::int64_t>(seconds.raw(), 0,
+                (static_cast<std::int64_t>(tactical::max_ion_stun_frames) + 1) * Fixed::scale / 30 + Fixed::scale);
+            stun.frames = static_cast<std::uint32_t>(bounded_raw * 30 / Fixed::scale);
             // IS-10: FoC range-checks neither reduction; only an absurd magnitude saturates here.
             const auto reduction = [&](const std::optional<Fixed>& authored) {
                 constexpr auto limit = tactical::ion_reduction_limit * Fixed::scale;
@@ -213,10 +280,25 @@ struct ShotProfileBuilder final {
             stun.speed_reduction = reduction(projectile.ion_stun_speed_reduction);
             stun.rate_reduction = reduction(projectile.ion_stun_shot_rate_reduction);
             stun.stack = projectile.ion_stun_stack_duration;
+            bool keep_stun = true;
             if (!tactical::valid_ion_stun(stun)) {
-                return ShotResult::failure(failure("projectile '" + projectile.id + "' has an invalid ion stun (IS-01)"));
+                if (notes == nullptr)
+                    return ShotResult::failure(failure("projectile '" + projectile.id + "' has an invalid ion stun (IS-01)"));
+                // SKP-17 (IS-01, IS-10): FoC range-checks none of the stun values, so a lenient load keeps the
+                // projectile and degrades the stun: a duration above the supported hour is clamped to it, a stun that
+                // lasts no frame (no duration, or a negative one) has no effect and is dropped. Both are named.
+                const bool too_long = seconds.raw() > static_cast<std::int64_t>(tactical::max_ion_stun_frames) * Fixed::scale / 30;
+                if (too_long) {
+                    stun.frames = tactical::max_ion_stun_frames;
+                    degrade_note(notes, "projectile '" + projectile.id
+                        + "' authors a Projectile_Ion_Stun_Duration above the supported hour: it is clamped (SKP-17)");
+                } else {
+                    keep_stun = false;
+                    degrade_note(notes, "projectile '" + projectile.id
+                        + "' authors an ion stun that lasts no frame: the stun is dropped, the projectile stays (SKP-17)");
+                }
             }
-            shot.ion_stun = stun;
+            if (keep_stun) shot.ion_stun = stun;
         }
         // EN-05, EN-06: only the object weapon draws energy per shot.
         if (!hardpoint) shot.energy_per_shot = projectile.energy_per_shot.value_or(Fixed{});
@@ -260,6 +342,7 @@ struct PointPlacement final {
 struct WeaponProfileBuilder final {
     const CategoryBits& category_bits;
     const std::optional<Fixed>& opportunity_cutoff;
+    std::vector<core::Diagnostic>* notes{}; // lenient loads (SKP-03): a recharge or delay outside the range clamps
 
     core::Result<tactical::WeaponProfile> operator()(const Weapon& weapon, const std::uint32_t hardpoint,
         const std::string& what) const {
@@ -273,6 +356,19 @@ struct WeaponProfileBuilder final {
         auto delay = whole(weapon.pulse_delay_seconds.value_or(Fixed{}), tactical::logical_frames_per_second,
             what + " pulse delay");
         const auto restrictions = category_bits.known_bits(weapon.category_restrictions);
+        if (notes != nullptr) {
+            // SKP-03 (SKI-08): clamp into the range the combat table checks instead of refusing the owner type.
+            const auto clamp = [&](auto& result, const std::optional<Fixed>& seconds, const std::int64_t factor,
+                                   const std::string& label) {
+                const auto limit = tactical::max_recharge_hundredths;
+                if (result && result.value() <= limit) return;
+                result = core::Result<std::uint32_t>::success(
+                    whole_clamped(seconds.value_or(Fixed{}), factor, limit, label, notes));
+            };
+            clamp(minimum, weapon.min_recharge_seconds, 100, what + " recharge");
+            clamp(maximum, weapon.max_recharge_seconds, 100, what + " recharge");
+            clamp(delay, weapon.pulse_delay_seconds, tactical::logical_frames_per_second, what + " pulse delay");
+        }
         if (!minimum) return WeaponResult::failure(minimum.error());
         if (!maximum) return WeaponResult::failure(maximum.error());
         if (!delay) return WeaponResult::failure(delay.error());
@@ -324,9 +420,13 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
     const ProjectilePower& projectile_power, const Fixed& power_sum, const std::optional<std::uint32_t>& barrage_projectile,
     const std::map<std::size_t, std::uint32_t>::iterator& override_projectile,
     const std::map<std::size_t, std::uint32_t>& ion_override, std::vector<core::Diagnostic>* notes,
-    core::LoadNoteBuffer* load_notes) {
+    core::LoadNoteBuffer* load_notes, const bool lenient) {
     for (std::uint32_t index = 0; index < unit.hardpoints.size(); ++index) {
         const auto& hardpoint = unit.hardpoints[index];
+        // SKP-01: on a lenient load a hardpoint this build cannot carry loses its weapon and the type stays; a shot
+        // refusal (ion stun) is not this policy's to degrade and still refuses the type.
+        bool shot_refused = false;
+        const auto append_one = [&]() -> std::optional<core::Diagnostic> {
         profile.hardpoint_meshes.push_back(hardpoint.collision_mesh);
         if (hardpoint.attachment.position) {
             auto position = place(*hardpoint.attachment.position);
@@ -334,7 +434,7 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
             profile.hardpoints.push_back(
                 {index, position.value(), hardpoint.targetable, static_cast<std::uint8_t>(hardpoint.type)});
         }
-        if (!is_weapon(hardpoint.type) || !hardpoint.weapon) continue;
+        if (!is_weapon(hardpoint.type) || !hardpoint.weapon) return std::nullopt;
         const auto& weapon = *hardpoint.weapon;
         auto entry = weapon_profile(weapon, index, unit.id + " " + hardpoint.id);
         if (!entry) return entry.error();
@@ -344,7 +444,14 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
             const auto seconds = hardpoint.manual_cooldown_seconds.value_or(Fixed{});
             auto frames = sim::math::multiply(seconds, Fixed::from_raw(30 * Fixed::scale));
             if (!frames || frames.value().raw() < 0 || frames.value().raw() > 108000LL * Fixed::scale) {
-                return failure(unit.id + " manual cooldown out of range");
+                if (!lenient) return failure(unit.id + " manual cooldown out of range");
+                // SKP-05 (SKI-09): retail reads the cooldown as an unchecked float. A negative one is no cooldown and
+                // a huge one is the longest the player clock holds; the clamp is named.
+                const bool negative = seconds.raw() < 0;
+                frames = core::Result<Fixed>::success(Fixed::from_raw(negative ? 0 : 108000LL * Fixed::scale));
+                degrade_note(notes, "unit type '" + unit.id + "' hardpoint '" + hardpoint.id
+                    + "' authors a manual cooldown outside the supported range: it reads as "
+                    + (negative ? "no cooldown" : "the longest supported cooldown") + " (SKP-05)");
             }
             // WAD-39: the player clock stores nearest whole frames, independently of weapon recharge.
             entry.value().manual_cooldown_frames = static_cast<std::uint32_t>(
@@ -390,14 +497,23 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
                 }
                 if (usable) {
                     bool conditioned = false;
+                    bool frame_refused = false;
                     for (auto* axes : {&turret.coordinate_axes, &turret.axes,
                              turret.barrel ? &turret.barrel_axes : nullptr}) {
                         if (axes == nullptr) continue;
                         auto result = detail::condition_turret_frame(*axes);
-                        if (!result) return failure(unit.id + " " + hardpoint.id + ": " + result.error().message);
+                        if (!result) {
+                            if (!lenient) return failure(unit.id + " " + hardpoint.id + ": " + result.error().message);
+                            // SKP-06 (HPT-09): a turret frame that cannot be made orthonormal drives no manual turret;
+                            // the weapon keeps its other data.
+                            degrade_note(notes, "unit type '" + unit.id + "' hardpoint '" + hardpoint.id
+                                + "': " + result.error().message + ": the manual turret geometry is dropped (SKP-06)");
+                            frame_refused = true;
+                            break;
+                        }
                         conditioned = conditioned || result.value();
                     }
-                    if (conditioned && notes != nullptr) {
+                    if (!frame_refused && conditioned && notes != nullptr) {
                         core::Diagnostic note;
                         note.code = std::string(diagnostic_codes::bone_frame);
                         note.severity = core::Severity::info;
@@ -405,7 +521,8 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
                             + ": HPT-09: slightly sheared authored turret frames orthonormalized in X/Y/Z order";
                         notes->push_back(std::move(note));
                     }
-                    entry.value().manual_turret = turret;
+                    // a refused frame leaves the manual turret unset, as for a hardpoint with no bone frames
+                    if (!frame_refused) entry.value().manual_turret = turret;
                 }
             }
         }
@@ -425,20 +542,20 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
                     + std::to_string(index), diagnostic_codes::combat, load_notes);
         }
         auto shot = shot_profile(weapon, true);
-        if (!shot) return shot.error();
+        if (!shot) { shot_refused = true; return shot.error(); }
         entry.value().shot = std::move(shot).value();
         if (weapon.charged_projectile_index != no_index) {
             auto swapped = weapon;
             swapped.projectile_index = weapon.charged_projectile_index;
             auto charged_shot = shot_profile(swapped, true);
-            if (!charged_shot) return charged_shot.error();
+            if (!charged_shot) { shot_refused = true; return charged_shot.error(); }
             entry.value().charged_shot = std::move(charged_shot).value();
         }
         if (barrage_projectile) {
             auto swapped = weapon;
             swapped.projectile_index = *barrage_projectile;
             auto barrage_shot = shot_profile(swapped, true);
-            if (!barrage_shot) return barrage_shot.error();
+            if (!barrage_shot) { shot_refused = true; return barrage_shot.error(); }
             entry.value().barrage_shot = std::move(barrage_shot).value();
         }
         if (override_projectile != ion_override.end()) {
@@ -446,7 +563,7 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
             auto swapped = weapon;
             swapped.projectile_index = override_projectile->second;
             auto ability_shot = shot_profile(swapped, true);
-            if (!ability_shot) return ability_shot.error();
+            if (!ability_shot) { shot_refused = true; return ability_shot.error(); }
             entry.value().ability_shot = std::move(ability_shot).value();
         }
         // Fire bones fall back to the attachment bone, then to the unit's origin.
@@ -480,14 +597,25 @@ std::optional<core::Diagnostic> append_hardpoint_combat_profiles(const UnitType&
             entry.value().has_fire_b = true;
         }
         profile.weapons.push_back(entry.value());
+        return std::nullopt;
+        };
+        auto error = append_one();
+        if (!error) continue;
+        if (!lenient || shot_refused) return error;
+        degrade_note(notes, "unit type '" + unit.id + "' hardpoint '" + hardpoint.id + "': " + error->message
+            + ": the hardpoint's weapon is dropped and the type keeps its other parts (SKP-01)");
     }
     return std::nullopt;
 }
 
 std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit, tactical::CombatProfile& profile,
     const PointPlacement& place, const WeaponProfileBuilder& weapon_profile, const ShotProfileBuilder& shot_profile,
-    std::optional<std::uint32_t>& barrage_projectile) {
-    if (unit.weapon) {
+    std::optional<std::uint32_t>& barrage_projectile, std::vector<core::Diagnostic>* const notes, const bool lenient) {
+    if (!unit.weapon) return std::nullopt;
+    // SKP-01: on a lenient load an object weapon this build cannot carry is dropped and the type stays; a shot refusal
+    // (ion stun) is not this policy's to degrade and still refuses the type.
+    bool shot_refused = false;
+    const auto append_weapon = [&]() -> std::optional<core::Diagnostic> {
         auto entry = weapon_profile(*unit.weapon, tactical::object_weapon, unit.id + " object weapon");
         if (!entry) return entry.error();
         entry.value().object_turret_required = unit.object_turret.has_value();
@@ -522,17 +650,24 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
                 turret.barrel_pivot = barrel.value();
                 turret.barrel_axes = turn_axes(*authored.barrel.axes);
             }
-            if (!usable) return failure(unit.id + ": ordinary turret has unusable bone axes (UA-05)");
-            entry.value().object_turret = turret;
+            if (!usable && !lenient) return failure(unit.id + ": ordinary turret has unusable bone axes (UA-05)");
+            if (usable) {
+                entry.value().object_turret = turret;
+            } else {
+                // SKP-08 (UA-05): bone axes that cannot be normalised drive no ordinary turret; the weapon fires as one
+                // whose type authors no turret bones.
+                degrade_note(notes, "unit type '" + unit.id + "' ordinary turret has unusable bone axes: the turret geometry is dropped (SKP-08)");
+            }
         }
         entry.value().range = unit.targeting_max_attack_distance.value_or(Fixed{});
+        entry.value().fires_forward = unit.weapon->fires_forward;
         // W-09: the turret extents, both authored, else no cone.
         if (unit.weapon->cone_width_degrees && unit.weapon->cone_height_degrees) {
             entry.value().cone_width = *unit.weapon->cone_width_degrees;
             entry.value().cone_height = *unit.weapon->cone_height_degrees;
         }
         auto shot = shot_profile(*unit.weapon, false, unit.targeting_max_attack_distance);
-        if (!shot) return shot.error();
+        if (!shot) { shot_refused = true; return shot.error(); }
         entry.value().shot = std::move(shot).value();
         if (unit.planetary_weapon) {
             tactical::PlanetaryWeaponProfile special;
@@ -541,8 +676,13 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
             special.valid_targets = unit.planetary_weapon->valid_targets;
             const auto nearest_frames = [&](const std::optional<Fixed> seconds) -> core::Result<std::uint32_t> {
                 const auto value = seconds.value_or(Fixed{});
-                if (value.raw() < 0 || value.raw() > 3600 * Fixed::scale)
-                    return core::Result<std::uint32_t>::failure(failure(unit.id + " special timing out of range"));
+                if (value.raw() < 0 || value.raw() > 3600 * Fixed::scale) {
+                    if (!lenient) return core::Result<std::uint32_t>::failure(failure(unit.id + " special timing out of range"));
+                    // SKP-07 (SKI-10): retail reads these timings as unchecked floats; a negative one reads as 0 and one
+                    // above an hour as an hour.
+                    degrade_note(notes, "unit type '" + unit.id + "' authors a planetary weapon timing outside [0, 3600] s: it is clamped (SKP-07)");
+                    return core::Result<std::uint32_t>::success(value.raw() < 0 ? 0U : 3600U * 30U);
+                }
                 return core::Result<std::uint32_t>::success(static_cast<std::uint32_t>(
                     (value.raw() * 30 + Fixed::scale / 2) / Fixed::scale));
             };
@@ -557,7 +697,7 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
             auto swapped = *unit.weapon;
             swapped.projectile_index = *barrage_projectile;
             auto barrage_shot = shot_profile(swapped, false, unit.targeting_max_attack_distance);
-            if (!barrage_shot) return barrage_shot.error();
+            if (!barrage_shot) { shot_refused = true; return barrage_shot.error(); }
             entry.value().barrage_shot = std::move(barrage_shot).value();
         }
         for (const auto& bone : unit.muzzle_bones) {
@@ -574,7 +714,14 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
             entry.value().muzzle_axes.push_back(axis);
         }
         profile.weapons.push_back(entry.value());
-    }
+        return std::nullopt;
+    };
+    auto error = append_weapon();
+    if (!error) return std::nullopt;
+    if (!lenient || shot_refused) return error;
+    profile.planetary_weapon.reset(); // it needs the object weapon this load dropped
+    degrade_note(notes, "unit type '" + unit.id + "': " + error->message
+        + ": the object weapon is dropped and the type keeps its other parts (SKP-01)");
     return std::nullopt;
 }
 
@@ -635,8 +782,13 @@ std::optional<core::Diagnostic> append_deploy_pose_table(const UnitType& unit, t
     return std::nullopt;
 }
 
+// SKP-09 (FD-10, owner 11-26): on a lenient load a type whose model or collision geometry this build cannot place
+// (a scaled coordinate or broad radius that overflows the Q24 arithmetic, a Collision_Box_Modifier above the limit)
+// keeps the type and loses that geometry, as an oversized prop does (#5704); a target bone that cannot be placed is
+// left out. The notes name each loss.
 std::optional<core::Diagnostic> append_combat_collision_geometry(const UnitType& unit, tactical::CombatProfile& profile,
-    const PointPlacement& place) {
+    const PointPlacement& place, std::vector<core::Diagnostic>* const notes = nullptr, const bool lenient = false) {
+    const auto geometry = [&]() -> std::optional<core::Diagnostic> {
     if (unit.model_collision_box) {
         auto low = place(unit.model_collision_box->min);
         auto high = place(unit.model_collision_box->max);
@@ -710,9 +862,13 @@ std::optional<core::Diagnostic> append_combat_collision_geometry(const UnitType&
         }
         if (unit.collision_box_modifier && unit.collision_box_modifier->raw() > Fixed::scale && profile.collision) {
             if (unit.collision_box_modifier->raw() > tactical::max_sphere_modifier * Fixed::scale) {
-                return failure(unit.id + ": Collision_Box_Modifier above the limit");
+                if (!lenient) return failure(unit.id + ": Collision_Box_Modifier above the limit");
+                degrade_note(notes, "unit type '" + unit.id + "' authors a Collision_Box_Modifier above "
+                    + std::to_string(tactical::max_sphere_modifier) + ": it is clamped there (SKP-09)");
+                profile.sphere_modifier = Fixed::from_raw(tactical::max_sphere_modifier * Fixed::scale);
+            } else {
+                profile.sphere_modifier = *unit.collision_box_modifier;
             }
-            profile.sphere_modifier = *unit.collision_box_modifier;
         }
     }
     // FD-10: enclose every corner under any rotation, including attachments. Pad for mesh
@@ -745,10 +901,28 @@ std::optional<core::Diagnostic> append_combat_collision_geometry(const UnitType&
         if (!rounded) return failure(unit.id + ": model collision broad radius overflows");
         profile.model_collision_radius = rounded.value();
     }
+    return std::nullopt;
+    };
+    if (auto error = geometry()) {
+        if (!lenient) return error;
+        profile.model_collision_box.reset();
+        profile.collision.reset();
+        profile.meshes.clear();
+        profile.mesh_bounds.reset();
+        profile.aimed_routes.clear();
+        profile.sphere_modifier.reset();
+        profile.model_collision_radius = {};
+        degrade_note(notes, "unit type '" + unit.id + "': " + error->message
+            + ": the type keeps no collision geometry (SKP-09)");
+    }
     for (const auto& bone : unit.target_bones) {
         if (!bone.position) continue;
         auto placed = place(*bone.position);
-        if (!placed) return placed.error();
+        if (!placed) {
+            if (!lenient) return placed.error();
+            degrade_note(notes, "unit type '" + unit.id + "' has a target bone this build cannot place: the bone is left out (SKP-09)");
+            continue;
+        }
         profile.target_bones.push_back(placed.value());
     }
     return std::nullopt;
@@ -852,6 +1026,150 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
     return std::nullopt;
 }
 
+// The weapon number a combat-table refusal names ("... of hardpoint 3", "invalid weapon 3", "... object weapon").
+[[nodiscard]] std::optional<std::uint32_t> refused_weapon(const std::string& message) {
+    if (message.find("object weapon") != std::string::npos) return tactical::object_weapon;
+    for (const std::string_view key : {"hardpoint ", "weapon "}) {
+        const auto at = message.rfind(key);
+        if (at == std::string::npos) continue;
+        std::uint64_t number = 0;
+        std::size_t digits = 0;
+        for (auto i = at + key.size(); i < message.size() && message[i] >= '0' && message[i] <= '9'; ++i, ++digits)
+            number = number * 10 + static_cast<std::uint64_t>(message[i] - '0');
+        if (digits != 0 && number <= std::numeric_limits<std::uint32_t>::max()) return static_cast<std::uint32_t>(number);
+    }
+    return std::nullopt;
+}
+
+// SKP-16 (the #4589 per-profile fallback, owner 11-26): the profile in table.profiles.front() fails the combat table's
+// check alone. Instead of dropping the type, the part the refusal names is neutralised (its weapon, turret, geometry,
+// payload or limit) with a note, and the check runs again, until it passes or nothing the refusal names is left to
+// neutralise. Returns whether the type could be kept; the caller drops the type only when it returns false.
+[[nodiscard]] bool neutralise_combat_profile(tactical::CombatTable& table, const std::string& name,
+    std::vector<core::Diagnostic>* const notes) {
+    const auto has = [](const std::string& text, const std::string_view part) { return text.find(part) != std::string::npos; };
+    std::string previous;
+    bool payload_cleared = false;
+    for (std::size_t round = 0; round < 4096; ++round) {
+        const auto result = tactical::validate_combat(table);
+        if (result) return true;
+        const auto message = result.error().message;
+        auto& profile = table.profiles.front();
+        const auto note = [&](const std::string& part) {
+            degrade_note(notes, "unit type " + name + ": " + message + ": " + part + " (SKP-16)");
+        };
+        const auto drop_weapon = [&](const std::uint32_t id, const std::string_view what) {
+            const auto found = std::find_if(profile.weapons.begin(), profile.weapons.end(),
+                [&](const tactical::WeaponProfile& weapon) { return weapon.hardpoint == id; });
+            if (found == profile.weapons.end()) return false;
+            profile.weapons.erase(found);
+            note(std::string(what));
+            return true;
+        };
+        const auto clear_payload = [&] {
+            if (profile.death_projectiles.empty() && !profile.retreat_explosion) return false;
+            profile.death_projectiles.clear();
+            profile.death_projectile_slots.clear();
+            profile.death_projectile_authored = 0;
+            profile.retreat_explosion.reset();
+            note("the death and retreat projectiles are dropped");
+            return true;
+        };
+        const auto clear_geometry = [&] {
+            profile.model_collision_box.reset();
+            profile.collision.reset();
+            profile.meshes.clear();
+            profile.mesh_bounds.reset();
+            profile.aimed_routes.clear();
+            profile.sphere_modifier.reset();
+            profile.model_collision_radius = {};
+            note("the collision geometry is dropped");
+            return true;
+        };
+        bool changed = false;
+        if (message == previous) {
+            // The same refusal after its fix: the death payloads are validated through a copy of the weapon check, so
+            // the weapon the message names may be a payload. Drop the payloads once, then give up.
+            if (payload_cleared) return false;
+            payload_cleared = true;
+            changed = clear_payload();
+        } else if (has(message, "destruction survivor")) {
+            profile.destruction_survivors.reset();
+            note("the destruction survivors are dropped");
+            changed = true;
+        } else if (has(message, "projectile defence radius")) {
+            const auto limit = tactical::max_combat_distance * Fixed::scale;
+            profile.passive_missile_shield_radius = Fixed::from_raw(std::clamp<std::int64_t>(
+                profile.passive_missile_shield_radius.raw(), 0, limit));
+            profile.ranged_target_z_adjust = Fixed::from_raw(std::clamp<std::int64_t>(
+                profile.ranged_target_z_adjust.raw(), -limit, limit));
+            note("the missile-shield radius and ranged-target height are clamped");
+            changed = true;
+        } else if (has(message, "death projectile height")) {
+            profile.ranged_target_z_adjust = {};
+            note("the ranged-target height reads as 0");
+            changed = true;
+        } else if (has(message, "attack distance out of range")) {
+            profile.max_attack_distance.reset();
+            note("the attack distance reads as unauthored");
+            changed = true;
+        } else if (has(message, "too many weapons")) {
+            profile.weapons.resize(tactical::max_weapons_per_type);
+            note("the weapons beyond the supported count are dropped");
+            changed = true;
+        } else if (has(message, "planetary weapon")) {
+            profile.planetary_weapon.reset();
+            note("the planetary weapon is dropped");
+            changed = true;
+        } else if (has(message, "tactical super weapon")) {
+            profile.tactical_super_weapon.reset();
+            note("the tactical super weapon is dropped");
+            changed = true;
+        } else if (has(message, "holder projectile override")) {
+            for (auto& weapon : profile.weapons) weapon.lucky_shots.clear();
+            note("the lucky-shot projectile overrides are dropped");
+            changed = true;
+        } else if (has(message, "invalid object turret") || has(message, "invalid manual turret")) {
+            const auto id = has(message, "invalid object turret") ? std::optional<std::uint32_t>(tactical::object_weapon)
+                                                                  : refused_weapon(message);
+            for (auto& weapon : profile.weapons) {
+                if (!id || weapon.hardpoint != *id) continue;
+                weapon.object_turret.reset();
+                weapon.manual_turret.reset();
+                changed = true;
+            }
+            if (changed) note("the turret geometry is dropped");
+        } else if (has(message, "muzzle bones")) {
+            if (const auto id = refused_weapon(message)) {
+                for (auto& weapon : profile.weapons) {
+                    if (weapon.hardpoint != *id) continue;
+                    weapon.muzzles.clear();
+                    weapon.muzzle_axes.clear();
+                    changed = true;
+                }
+                if (changed) note("the muzzle bones are dropped");
+            }
+        } else if (has(message, "death projectile speed")) {
+            changed = clear_payload();
+        } else if (has(message, "collision meshes need") || has(message, "collision mesh") || has(message, "invalid collision")
+                   || has(message, "mesh bounds") || has(message, "aimed hardpoint route")
+                   || has(message, "with collision meshes")) {
+            changed = clear_geometry();
+        } else if (has(message, "weapon") || has(message, "hardpoint") || has(message, "projectile of")) {
+            if (const auto id = refused_weapon(message)) changed = drop_weapon(*id, "the weapon is dropped");
+            // a refusal naming a weapon the profile does not hold comes from a death or retreat payload
+            if (!changed) changed = clear_payload();
+        } else if (has(message, "target bone")) {
+            profile.target_bones.clear();
+            note("the target bones are dropped");
+            changed = true;
+        }
+        if (!changed) return false;
+        previous = message;
+    }
+    return false;
+}
+
 } // namespace
 
 core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const ContentErrors policy,
@@ -921,6 +1239,9 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
         }
     }
     std::map<std::uint32_t, std::uint32_t> set_index; // unit tables' set index -> combat table's
+    // WTA-21: every loaded set is in the combat table at its unit-tables index, so Lua Set_Targeting_Priorities can name any
+    // of them and the script host reads the same index from the tables.
+    for (std::uint32_t source = 0; source < tables.priority_sets.size(); ++source) set_index.emplace(source, source);
     const auto clear_oversized_geometry = [&](tactical::CombatProfile& profile, const std::string& id) {
         if (policy != ContentErrors::skip_object) return;
         // #5704: oversized scaled props keep their type and lose unsupported collision geometry.
@@ -986,8 +1307,10 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
             if (unit.survivor_bay.axes) {
                 const auto& axis = (*unit.survivor_bay.axes)[0];
                 const auto turned_x = sim::math::subtract(Fixed{}, axis.y);
-                if (!turned_x) return turned_x.error();
-                survivors.bay_direction = Vec3{turned_x.value(), axis.x, axis.z};
+                if (!turned_x && !shot_profile.notes) return turned_x.error();
+                if (turned_x) survivors.bay_direction = Vec3{turned_x.value(), axis.x, axis.z};
+                else degrade_note(shot_profile.notes, "unit type '" + unit.id
+                    + "' has a survivor bay axis this build cannot turn: survivors leave without a bay direction (SKP-11)");
             }
             for (const auto& authored : unit.destruction_survivors) {
                 tactical::DestructionSurvivorChoice choice;
@@ -1014,7 +1337,8 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 survivors.choices.push_back(std::move(choice));
             }
         }
-        const WeaponProfileBuilder weapon_profile{category_bits, opportunity_cutoff};
+        const bool lenient = policy == ContentErrors::skip_object && skipped != nullptr;
+        const WeaponProfileBuilder weapon_profile{category_bits, opportunity_cutoff, lenient ? skipped : nullptr};
         // Compute_AI_Combat_Power (A-06, research AT-09): a weapon hardpoint's share of the type's
         // AI_Combat_Power is its projectile's AI_Combat_Power over the sum of all its weapon
         // hardpoints' projectiles'.
@@ -1025,11 +1349,19 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 unit.id + " AI combat power: ", diagnostic_codes::combat, load_notes);
         }
         if (auto phase_error = append_hardpoint_combat_profiles(unit, profile, place, weapon_profile, shot_profile,
-                projectile_power, power_sum, barrage_projectile, override_projectile, ion_override, skipped, load_notes))
+                projectile_power, power_sum, barrage_projectile, override_projectile, ion_override, skipped, load_notes,
+                lenient))
             return phase_error;
-        if (auto phase_error = append_object_combat_weapon(unit, profile, place, weapon_profile, shot_profile, barrage_projectile))
+        if (auto phase_error = append_object_combat_weapon(unit, profile, place, weapon_profile, shot_profile, barrage_projectile,
+                skipped, lenient))
             return phase_error;
-        if (auto phase_error = append_deploy_pose_table(unit, profile, place)) return phase_error;
+        if (auto phase_error = append_deploy_pose_table(unit, profile, place)) {
+            if (!lenient) return phase_error;
+            // SKP-10 (WDP-01): deploy poses this build cannot place leave the weapons at their bind points.
+            profile.deploy_poses.reset();
+            degrade_note(skipped, "unit type '" + unit.id + "': " + phase_error->message
+                + ": the deploy pose table is dropped (SKP-10)");
+        }
         if (const auto lucky = lucky_override.find(unit_index); lucky != lucky_override.end()
             && !unit.abilities.empty() && same_name(unit.abilities.front().type, "LUCKY_SHOT")) {
             for (auto& weapon : profile.weapons) {
@@ -1046,7 +1378,8 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 }
             }
         }
-        if (auto phase_error = append_combat_collision_geometry(unit, profile, place))
+        if (auto phase_error = append_combat_collision_geometry(unit, profile, place, skipped,
+                policy == ContentErrors::skip_object && skipped != nullptr))
             return phase_error;
         clear_oversized_geometry(profile, unit.id);
         table.footprints.push_back({footprint.value().type_id, footprint.value().radius,
@@ -1128,9 +1461,11 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
     std::sort(table.retaliation_team_types.begin(), table.retaliation_team_types.end(),
         [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
     table.priority_sets.resize(set_index.size());
+    table.priority_set_ids.resize(set_index.size());
     // Each used set, resolved against every type of the table (R-09 set side, attack_priority).
     for (const auto& [source, target] : set_index) {
         auto& set = table.priority_sets[target];
+        table.priority_set_ids[target] = tables.priority_sets[source].id;
         set.unlisted = unlisted_priority;
         for (const auto& unit : tables.units) {
             if (!type_selection.keeps(unit)) continue;
@@ -1160,11 +1495,16 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
                 kept.push_back(std::move(candidate));
                 continue;
             }
+            std::string name = "type " + std::to_string(candidate.type_id);
+            for (const auto& unit : tables.units) {
+                if (type_selection.keeps(unit) && assets::object_type_crc(unit.id) == candidate.type_id) name = "'" + unit.id + "'";
+            }
+            // SKP-16: neutralise the part the refusal names before giving the type up.
+            if (neutralise_combat_profile(table, name, skipped)) {
+                kept.push_back(std::move(table.profiles.front()));
+                continue;
+            }
             if (skipped != nullptr) {
-                std::string name = "type " + std::to_string(candidate.type_id);
-                for (const auto& unit : tables.units) {
-                    if (type_selection.keeps(unit) && assets::object_type_crc(unit.id) == candidate.type_id) name = "'" + unit.id + "'";
-                }
                 skipped->push_back(failure("skipped unit type " + name + ": " + alone.error().message));
             }
         }

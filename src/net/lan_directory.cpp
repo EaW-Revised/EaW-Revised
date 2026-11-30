@@ -7,7 +7,7 @@ namespace eawr::net {
 namespace {
 
 constexpr std::uint8_t magic[4] = {'E', 'W', 'L', 'N'};
-constexpr std::uint8_t wire_version = 1;
+constexpr std::uint8_t wire_version = 2;
 constexpr std::uint8_t kind_presence = 1;
 constexpr std::uint8_t kind_chat = 2;
 
@@ -183,6 +183,7 @@ std::vector<std::uint8_t> encode_presence(const LanPresence& presence) {
     out.u8(static_cast<std::uint8_t>((presence.passworded ? 1U : 0U) | (presence.locked ? 2U : 0U)));
     out.u16(presence.tcp_port);
     out.u8(static_cast<std::uint8_t>(std::min<std::uint32_t>(presence.max_players, 0xFF)));
+    out.u8(static_cast<std::uint8_t>(std::min<std::uint32_t>(presence.players, 0xFF)));
     out.text(presence.build);
     out.text(presence.name);
     out.text(presence.game);
@@ -217,9 +218,9 @@ core::Result<LanMessage> decode_lan_message(const std::span<const std::uint8_t> 
     if (kind == kind_presence) {
         LanPresence presence;
         presence.sender = sender;
-        std::uint8_t location{}, colour{}, flags{}, max_players{};
+        std::uint8_t location{}, colour{}, flags{}, max_players{}, players{};
         if (!in.u32(presence.protocol) || !in.u8(location) || !in.u8(colour) || !in.u8(flags)
-            || !in.u16(presence.tcp_port) || !in.u8(max_players) || !in.text(presence.build, lan_max_text) || !in.text(presence.name, lan_max_text)
+            || !in.u16(presence.tcp_port) || !in.u8(max_players) || !in.u8(players) || !in.text(presence.build, lan_max_text) || !in.text(presence.name, lan_max_text)
             || !in.text(presence.game, lan_max_text) || !in.text(presence.map, lan_max_text) || !in.text(presence.game_type, lan_max_text) || !in.finished()) {
             return Failure::failure(bad("LAN presence is truncated or malformed."));
         }
@@ -231,6 +232,7 @@ core::Result<LanMessage> decode_lan_message(const std::span<const std::uint8_t> 
         presence.passworded = (flags & 1U) != 0;
         presence.locked = (flags & 2U) != 0;
         presence.max_players = max_players;
+        presence.players = players;
         message.presence = std::move(presence);
         return Failure::success(std::move(message));
     }
@@ -342,6 +344,8 @@ std::vector<LanHostedGame> LanDirectory::games() const {
         game.game_type = host.game_type;
         game.address = entry->address + ":" + std::to_string(host.tcp_port);
         game.max_players = host.max_players;
+        if (host.players > 0) game.players = host.players;   // #8853: the host's own seat count
+        game.announced_players = host.players > 0;
         game.passworded = host.passworded;
         game.locked = host.locked;
         game.version_matches = host.protocol == options_.protocol && host.build == options_.build;
@@ -361,7 +365,8 @@ std::vector<LanHostedGame> LanDirectory::games() const {
         const auto named = by_name.find(joiner->presence.game);
         if (named == by_name.end()) continue;
         for (LanHostedGame* game : named->second) {
-            ++game->players;
+            if (!game->announced_players) ++game->players;
+            else if (game->player_names.size() >= game->players) continue;   // the host's count rules; no stale name beyond it
             game->player_names.push_back(joiner->presence.name);
         }
     }

@@ -141,7 +141,7 @@ template <> struct Fields<ConstructionState> {
 };
 
 template <> struct Fields<ScriptViewState> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.hidden, v.unselectable, v.ai_excluded, v.identity); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.hidden, v.unselectable, v.ai_excluded, v.identity, v.cannot_be_killed, v.max_speed_override, v.capture_disable_count, v.targeting_set); }
 };
 
 template <> struct Fields<CorruptSystemsState> {

@@ -13,7 +13,6 @@
 #include "eawr/core/json_text.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
-#include "eawr/presentation/ui/render_thread_setting.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 #include "particle_workers.hpp"
 #include "settings_store.hpp"
@@ -106,8 +105,7 @@ std::string perf_context_fields() {
     out << ",\"render_thread\":\"" << (separate ? "separate" : "main") << '"';
     if (const auto* settings = ActiveSettings::get()) {
         const auto& video = settings->video;
-        out << ",\"render_thread_setting\":\""
-            << (video.render_thread == presentation::ui::RenderThreadSetting::separate ? "separate" : "safe") << "\",\"video\":{"
+        out << ",\"video\":{"
             << "\"windowed\":" << (video.windowed ? "true" : "false") << ",\"vsync\":" << (video.vsync ? "true" : "false")
             << ",\"fps_limit\":" << video.frame_rate_limit << ",\"detail_level\":" << video.detail_level
             << ",\"mip_drop\":" << video.texture_mip_drop << ",\"supersampling\":" << video.supersampling

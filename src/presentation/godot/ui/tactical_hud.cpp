@@ -423,6 +423,10 @@ void TacticalHud::set_retreat(const model::RetreatButtonView& view) {
     if (!state.retreat_button) return;
     state.retreat_button->set_special_disabled(!view.enabled);
     state.retreat_button->set_flashing(view.flashing);
+    // #8823: the reason a joiner cannot retreat, from the text table (a mod table may override the project caption).
+    state.retreat_button->set_tooltip_text(view.joiner_barred
+        ? String::utf8(localized_text("TEXT_EAWR_RETREAT_JOINER_BARRED", "Only the players of this side's own faction can order its retreat.").c_str())
+        : String());
     if (state.retreat_dial && state.retreat_dial->completion != view.dial) {
         state.retreat_dial->completion = view.dial;
         state.retreat_dial->queue_redraw();

@@ -143,6 +143,15 @@ struct ScriptedGalacticSession::Impl {
     CachedScriptHash cached_script_hash;
     // #8427: set by a restore whose save carries the legacy full-archive script digest; cleared by the next step.
     bool legacy_digest{};
+    std::vector<GalacticBindingUpgrade> binding_upgrades; // #8946; set by a restore, never saved or hashed
+    // Nothing computed in the older view may be reused later (nor the other way round), so the digest cache is dropped on every switch.
+    void set_pre_upgrade_view(const bool on) noexcept {
+        if (binding_upgrades.empty()) return;
+        ai.set_pre_upgrade_view(on);
+        story.set_pre_upgrade_view(on);
+        if (objects) objects->set_pre_upgrade_view(on);
+        cached_script_hash = {};
+    }
     static constexpr std::string_view galactic_script_state_identity = "eawr-script-galactic-state-v3";
     static constexpr std::string_view galactic_script_sync_identity = "eawr-script-galactic-sync-state-v3";
     static constexpr std::string_view legacy_state_identity = "eawr-script-galactic-state-v1";
@@ -425,12 +434,30 @@ core::Result<ScriptedGalacticSession> ScriptedGalacticSession::restore_preservin
     if (!ai.uses_galactic_clock() || !story.uses_galactic_clock() || world.completed_tick() != saved.completed_tick ||
         world.clock().galactic_frame != saved.galactic_frame || world.state_sha256() != saved.world_sha256)
         return refuse("the galaxy and script save must belong to the same GC clock barrier");
+    // #8946: a save written with another list of script bindings loads by binding name; each host is then proved equal to its saved
+    // bytes except for the binding numbers (below), since the script digest saved with it cannot be compared.
+    ai.allow_binding_upgrade();
+    story.allow_binding_upgrade();
+    if (objects) objects->allow_binding_upgrade();
+    std::vector<GalacticBindingUpgrade> upgrades;
+    const auto proved = [&](ScriptScheduler& host, const std::string& saved_bytes, const char* name) -> core::Result<void> {
+        if (!host.binding_upgrade()) return core::Result<void>::success();
+        auto older = host.save_before_binding_upgrade();
+        if (!older || older.value() != saved_bytes)
+            return core::Result<void>::failure(error(codes::load_rejected,
+                std::string("the ") + name + " script save differs from the restored state by more than the script binding numbers"));
+        upgrades.push_back({name, *host.binding_upgrade()});
+        return core::Result<void>::success();
+    };
     if (auto loaded = ai.load(saved.ai); !loaded) return refuse(loaded.error().message);
+    if (auto checked = proved(ai, saved.ai, "ai"); !checked) return refuse(checked.error().message);
     if (auto loaded = story.load(saved.story); !loaded) return refuse(loaded.error().message);
+    if (auto checked = proved(story, saved.story, "story"); !checked) return refuse(checked.error().message);
     if (objects.has_value() != saved.objects.has_value()) return refuse("object script host presence differs");
     if (objects) {
         if (!objects->uses_galactic_clock()) return refuse("object scripts require the galactic clock");
         if (auto loaded = objects->load(*saved.objects); !loaded) return refuse(loaded.error().message);
+        if (auto checked = proved(*objects, *saved.objects, "object"); !checked) return refuse(checked.error().message);
         if (objects->completed_tick() > saved.completed_tick || objects->galactic_frame() > saved.galactic_frame ||
             !unique_instances(ai, *objects) || !unique_instances(story, *objects))
             return refuse("object script clocks or identities differ from the barrier");
@@ -503,6 +530,10 @@ core::Result<ScriptedGalacticSession> ScriptedGalacticSession::restore_preservin
     impl->pending = saved.pending;
     impl->next_sequence = saved.next_sequence;
     impl->exhausted_seats = saved.exhausted_seats;
+    impl->binding_upgrades = std::move(upgrades);
+    // #8946: after a restore by binding name the saved digest is compared the way the older build computed it (its binding list and
+    // numbers), so it still binds every byte of the saved Lua state; nothing computed in that view is kept.
+    impl->set_pre_upgrade_view(true);
     auto digest = impl->script_hash();
     if (!digest) return refuse("saved script barrier digest differs");
     if (digest.value() != saved.scripts_sha256) {
@@ -512,6 +543,7 @@ core::Result<ScriptedGalacticSession> ScriptedGalacticSession::restore_preservin
         auto legacy = impl->script_hash();
         if (!legacy || legacy.value() != saved.scripts_sha256) return refuse("saved script barrier digest differs");
     }
+    impl->set_pre_upgrade_view(false);
     impl->world = std::move(world);
     impl->world.defer_history_service(true);
     return core::Result<ScriptedGalacticSession>::success(ScriptedGalacticSession(std::move(impl)));
@@ -705,6 +737,8 @@ core::Result<void> ScriptedGalacticSession::settle_ai() {
         return impl.service_once(executor, gc::GalacticTick{}, impl.ai, impl.ai_engine, false);
     });
 }
+const std::vector<GalacticBindingUpgrade>& ScriptedGalacticSession::binding_upgrades() const noexcept { return impl_->binding_upgrades; }
+void ScriptedGalacticSession::set_pre_upgrade_view(const bool on) noexcept { impl_->set_pre_upgrade_view(on); }
 core::Result<std::string> ScriptedGalacticSession::script_sync_hash() { return impl_->script_hash(true); }
 core::Result<std::string> ScriptedGalacticSession::script_hash_for_final_barrier(bool sync_ai) {
     return impl_->script_hash(sync_ai, sim::InlineExecutor{}, true);

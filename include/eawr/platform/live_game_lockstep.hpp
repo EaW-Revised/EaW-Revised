@@ -1,10 +1,13 @@
 #pragma once
 
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/platform/live_game_session.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -47,6 +50,13 @@ struct LiveGameStepContext {
     std::function<core::Result<void>(RecoveredGameOwner)> adopt_recovered_owner{};
 };
 
+// Filled by the writer's session after the barrier (#8828): the sim-thread publish and the disk thread's write. Shared with the
+// match that owns the per-save log line, which prints the two numbers once `done` is set. Observer only.
+struct SaveWriteTimes {
+    std::atomic<std::uint64_t> publish_us{}, disk_us{};
+    std::atomic<bool> done{};
+};
+
 struct AgreedGameSave {
     sim::galactic::GalacticEvent event;
     std::uint64_t completed_tick{};
@@ -55,6 +65,10 @@ struct AgreedGameSave {
     // The failure is transient (a timing or roster transition overlapped the capture): nothing was saved and the
     // request should simply be issued again, not reported.
     bool retry{};
+    // The agreed container the bytes were written from (#8828). When set, the writer edits its sections for the file and
+    // writes it once, instead of parsing `bytes` again; the bytes stay the agreed ones. Empty for a failure or a fake driver.
+    std::shared_ptr<checkpoint::Checkpoint> container{};
+    std::shared_ptr<SaveWriteTimes> write_times{};
 };
 
 class LiveGameStepDriver {
@@ -62,6 +76,18 @@ public:
     virtual ~LiveGameStepDriver() = default;
     [[nodiscard]] virtual bool may_save(sim::SeatId) const noexcept { return false; }
     [[nodiscard]] virtual std::optional<AgreedGameSave> take_agreed_save() { return {}; }
+    // #8807: the match is over and can no longer run a save barrier. The live session settles every save still waiting
+    // for one, instead of leaving the player's click pending for ever.
+    [[nodiscard]] virtual bool saves_closed() const noexcept { return false; }
+    // #8807: the match ended for a lost connection, so the other players cannot agree on a save, but this peer still
+    // holds the last agreed state. The live session may then write a local, non-agreed save of that state.
+    [[nodiscard]] virtual bool local_save_open() const noexcept { return false; }
+    // #8889: the local seat's SeatLeave has gone out to every other seat (its batch is sealed and sent), or the match no
+    // longer sends anything (it ended). The viewer submits that SeatLeave, then waits for this, for a short bound, before it
+    // tears the session down so a deliberate leave reaches the others at once instead of looking like a lost connection.
+    // Only meaningful after the leave was submitted: a lockstep driver answers false until the batch is sealed. A driver
+    // with no lockstep has nothing to send and answers true.
+    [[nodiscard]] virtual bool leave_settled() const noexcept { return true; }
     // Called once on the simulation thread when the live loop exits, including on failure.
     // No further step calls belong to this live session; release borrowed session references.
     virtual void session_ended() noexcept {}

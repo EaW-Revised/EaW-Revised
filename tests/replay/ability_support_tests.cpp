@@ -1,4 +1,5 @@
 #include "ability_fixtures.hpp"
+#include "campaign_shape.hpp"
 #include "eawr/sim/tactical/fighters.hpp"
 #include "../../src/sim/tactical/combat_internal.hpp"
 #include "../../src/sim/tactical/blast_internal.hpp"
@@ -1122,12 +1123,11 @@ void test_radar_enemy_admission_by_mode() {
     // with or without a joined seat; the minimap's visibility gates still apply downstream. A skirmish (single-player
     // against an AI included) has neither a native scene nor a campaign binding. A campaign battle has a native scene
     // (replay-parser shape) and, live, a campaign binding as well.
-    enum class Mode { skirmish, single_player_campaign, multiplayer_campaign_scene, multiplayer_campaign_live };
+    using campaign_shape::Mode;
     tactical::SpecialAbilityProfile radar;
     radar.name = "Comm_Radar"; radar.kind = tactical::SpecialAbilityKind::enable_radar;
     radar.style = tactical::SpecialActivationStyle::skirmish_automatic;
-    for (const auto mode : {Mode::skirmish, Mode::single_player_campaign, Mode::multiplayer_campaign_scene,
-             Mode::multiplayer_campaign_live}) {
+    for (const auto mode : campaign_shape::all_modes) {
         for (const bool enabled : {false, true}) {
             for (const bool joiner : {false, true}) {
                 radar.initially_enabled = enabled;
@@ -1136,30 +1136,8 @@ void test_radar_enemy_admission_by_mode() {
                 auto start = setup();
                 // The joined seat is a second member of team 1, which owns the radar source, with no unit of its own.
                 if (joiner) start.players.push_back({3, 1, 1, tactical::player_flag_commandable});
-                if (mode != Mode::skirmish)
-                    start.native_scene = tactical::ReplayNativeScene{mode != Mode::single_player_campaign, {}, {}, {}};
-                // A live campaign battle binds accounts (the same rows as the economy rules) and a shared allocator.
                 tactical::EconomyRules money;
-                if (mode == Mode::single_player_campaign || mode == Mode::multiplayer_campaign_live) {
-                    start.campaign.emplace();
-                    start.first_free_entity_id = 4;
-                    money.campaign = true;
-                    for (const auto id : {1U, 2U, 3U}) {
-                        if (id == 3U && !joiner) continue;
-                        tactical::EconomyPlayer account;
-                        account.player = id; account.credit_cap = Fixed{};
-                        money.players.push_back(account);
-                    }
-                    start.campaign->players = money.players;
-                    // The binding is recorded as a replay header, which needs the map record and the native content roots.
-                    start.skirmish.emplace();
-                    start.skirmish->map = "data/art/maps/radar_fixture.ted";
-                    start.skirmish->map_sha256 = std::string(64, '0');
-                    start.skirmish->victory_condition = 1;
-                    for (const auto& player : start.players) start.skirmish->slots.push_back({player.player_id, player.player_id == 1, {}, {}, {}});
-                    start.native_scene->source_types = {"fixture"};
-                    start.native_scene->battle_types = {"fixture"};
-                }
+                campaign_shape::bind(start, money, mode);
                 auto made = tactical::TacticalSession::create(start, {}, durability(), {}, {}, {}, {}, table, money);
                 expect(static_cast<bool>(made), "WRAD-06: radar mode fixture creates");
                 if (!made) continue;
@@ -1190,6 +1168,75 @@ void test_radar_enemy_admission_by_mode() {
     }
 }
 
+
+// #8858 / #7856 (retail finding): a Skirmish_Automatic handler is admitted only when the tactical mode has no parent mode,
+// which is a standalone skirmish. Every battle launched from galactic never admits it: single-player campaign (native
+// scene with the campaign's single-player flavour plus a campaign binding), the multiplayer campaign live shape
+// (campaign binding plus a native scene with the multiplayer flag) and the multiplayer campaign replay shape (native
+// scene only). The control style (Space_Automatic) serves in every mode, so a mode that serves nothing is the rule, not a
+// broken fixture. This covers the healing and passive-damage sites; jamming and ion have their own rows.
+void test_skirmish_automatic_admission_by_mode() {
+    for (const auto mode : campaign_shape::all_modes) {
+        for (const bool skirmish_style : {true, false}) {
+            const bool serves = skirmish_style ? campaign_shape::admits_skirmish_automatic(mode) : true;
+            const auto style = skirmish_style ? tactical::SpecialActivationStyle::skirmish_automatic
+                                              : tactical::SpecialActivationStyle::space_automatic;
+            for (const bool passive : {false, true}) {
+                tactical::TacticalSetup start;
+                start.seed = 8858;
+                start.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 1, 1, tactical::player_flag_commandable},
+                    {3, 3, 3, tactical::player_flag_commandable}};
+                // Owner 99 at the origin; unit 2 is a damaged ally (healing target), unit 3 an enemy (passive damage target).
+                start.units = {{1, 99, 1, at(0, 0), math::identity_quat(), {}},
+                    {2, 100, 1, at(100, 0), math::identity_quat(), {}},
+                    {3, 100, 3, at(200, 0), math::identity_quat(), {}}};
+                tactical::EconomyRules money;
+                campaign_shape::bind(start, money, mode);
+                tactical::DurabilityTable durability;
+                tactical::DamageRules damage_rules; damage_rules.damage_types = 1; damage_rules.armor_types = 1;
+                damage_rules.armor_mods = {units(1)}; damage_rules.shield_recharge_frames = 90; damage_rules.energy_recharge_frames = 150;
+                durability.damage = damage_rules;
+                tactical::CombatTable combat;
+                for (const tactical::TypeId type : {99U, 100U}) {
+                    tactical::DurabilityProfile profile; profile.type_id = type; profile.max_hull = units(1000);
+                    durability.profiles.push_back(profile);
+                    tactical::CombatProfile row; row.type_id = type; row.category_bits = 1;
+                    combat.profiles.push_back(row);
+                }
+                tactical::AbilityTable abilities; abilities.passive_damage_type = 0;
+                tactical::UnitAbilityProfile owner; owner.type_id = 99;
+                tactical::SpecialAbilityProfile handler; handler.name = "Auto"; handler.kind = tactical::SpecialAbilityKind::force_healing;
+                handler.style = style; handler.initially_enabled = true;
+                handler.heal_range = units(550); handler.heal_interval_frames = 15; handler.filter.applicable_categories = 1;
+                if (passive) handler.heal_amount = units(-30); else handler.heal_percent = decimal("0.1");
+                owner.special.push_back(handler); abilities.profiles.push_back(owner);
+                auto made = tactical::TacticalSession::create(start, {}, durability, {}, std::nullopt, combat, {}, abilities, money);
+                expect(static_cast<bool>(made), "SKAUTO-01: the mode fixture creates");
+                if (!made) continue;
+                auto session = std::move(made.value());
+                expect(static_cast<bool>(session.submit(command(1, 1, 2, 2,
+                    tactical::DamagePayload{units(300), tactical::hull_target}))), "SKAUTO-01: the healing target is damaged");
+                eawr::sim::InlineExecutor executor;
+                std::size_t pulses = 0;
+                for (std::uint64_t tick = 0; tick <= 62; ++tick) {
+                    const auto stepped = session.step(executor);
+                    expect(static_cast<bool>(stepped), "SKAUTO-01: the mode fixture steps");
+                    if (!stepped) break;
+                    for (const auto& event : stepped.value().snapshot->combat_events())
+                        pulses += event.kind == tactical::CombatEventKind::heal_pulse ? 1U : 0U;
+                }
+                const auto hull = [&](const eawr::sim::EntityId id) { return session.durability_state(id)->hull.raw(); };
+                const char* what = passive ? "SKAUTO-01: passive damage" : "SKAUTO-01: healing";
+                expect((pulses != 0) == serves, std::string(what)
+                    + (serves ? " serves in this mode" : " never serves in a galactic-launched battle"));
+                if (passive) expect((hull(3) < units(1000).raw()) == serves,
+                    "SKAUTO-01: the passive-damage victim is hurt exactly when the handler serves");
+                else expect((hull(2) > units(700).raw()) == serves,
+                    "SKAUTO-01: the damaged ally is healed exactly when the handler serves");
+            }
+        }
+    }
+}
 
 void test_radar_initially_enabled_source_retains_list() {
     // WRAD-06: a skirmish radar handler that is enabled from battle start (no Initially_Enabled, no hardpoint naming it)

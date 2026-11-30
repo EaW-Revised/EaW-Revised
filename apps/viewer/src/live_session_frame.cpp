@@ -462,6 +462,16 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     collect_frame_events(latest, lost_through);
     observe_frame_ability_lights(latest);
     observe_frame_outcome(latest);
+    cheats_used_ = latest->debug_use().count != 0; // DC-4 #8372: the battle's CHEATS marker
+    if (const auto& use = latest->debug_use(); use.count != console_logged_uses_) {
+        // DC-6 #9035: one godot.log line each time the battle's executed debug commands move (what a console line did).
+        console_logged_uses_ = use.count;
+        std::int64_t credits = -1;
+        for (const auto& view : latest->economy()) if (view.player == player_) credits = view.credits.raw() / sim::math::Fixed::scale;
+        godot::UtilityFunctions::print("EAWR console debug-use count=", static_cast<std::int64_t>(use.count), " tick=",
+            static_cast<std::int64_t>(latest->completed_tick()), " opcode=", static_cast<std::int64_t>(use.last_opcode),
+            " credits=", credits, " objects=", static_cast<std::int64_t>(latest->instances().size()));
+    }
     publish_frame_snapshot(previous, latest, alpha, lost_through);
     // #535: the local player's per-unit fog fade (space-fog-presentation.md FW-16 to FW-18).
     // `visible_now` is exactly what visible_units() and selection keep reading (unchanged); the
@@ -527,6 +537,17 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
             || snapshot_index_.instance(request.entity) == nullptr;
     });
     std::erase_if(script_sound_silent_, [&](const auto& entry) { return snapshot_index_.instance(entry.first) == nullptr; });
+    // TL-14, TL-17, WR-37: the original shows the model and un-silences the attached sound in one step at an arrival's
+    // show (or its cancel). The sim clears its script hide there, so a silence the script set ends once the sim's hide
+    // was seen and has ended; a newer Hide(true) the sim has not applied yet keeps its silence.
+    std::erase_if(script_sound_silent_, [&](const auto& entry) {
+        if (snapshot_index_.is_script_hidden(entry.first)) {
+            script_hidden_seen_.insert(entry.first);
+            return false;
+        }
+        return script_hidden_seen_.erase(entry.first) != 0 && entry.second;
+    });
+    std::erase_if(script_hidden_seen_, [&](const sim::EntityId entity) { return !script_sound_silent_.contains(entity); });
     // Growth can follow the normal idle pass. Refresh its new palettes once before live posing.
     population.pose_pending_units(renderer, pose_workers_);
     record_draw_digest(live, clip_poses, latest->completed_tick());
@@ -1848,6 +1869,73 @@ void LiveSessionView::flash_order_target(const sim::EntityId target) {
         order_flash_elapsed_[root] = 0.0;
     }
     ++order_flashes_started_;
+}
+
+} // namespace eawr::presentation::godot_backend
+
+namespace eawr::presentation::godot_backend {
+
+// DC-6 viewer attachment (#9035, #8991): the console's battle facts. Everything is read from what this view already holds for
+// the local player (its fog-filtered drawn units, its selection, its scheduler); the simulation sees only the commands.
+std::uint64_t LiveSessionView::ConsoleSequences::next(const sim::tactical::PlayerId issuer) {
+    static_cast<void>(issuer); // issues_for() keeps other issuers out; the scheduler refuses a foreign key in any case
+    return scheduler != nullptr ? scheduler->reserve_sequence() : 0U;
+}
+
+bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts) {
+    // A replay, a watched battle and a campaign battle child (GC lends its own facts later) take no console commands here.
+    if (phase_ != Phase::running || !scheduler_ || !setup_ || replay_ || options_.view_only || options_.borrowed_feed) return false;
+    console_sequences_.scheduler = scheduler_.get();
+    console_sequences_.player = player_;
+    facts.me = player_;
+    for (const auto& player : setup_->players)
+        facts.players.push_back({player.player_id, player_faction(player.player_id), player.commandable()});
+    if (!console_types_) {
+        // #8991: only what the factory can create (SSU-03): a squadron, a craft or a type with a footprint; never an upgrade
+        // or a disabled type. Names are the content's own object names, so a mod's units are offered as they are.
+        std::vector<presentation::console::BattleType> types;
+        const auto* table = motion();
+        if (tables_) for (const auto& type : tables_->units) {
+            const auto id = battle::type_id(type.id);
+            const bool squadron = table != nullptr && (table->squadrons.find_squadron(id) != nullptr || table->squadrons.find_craft(id) != nullptr);
+            const bool spawnable = (squadron || economy_.footprint_of(id) != nullptr) && economy_.upgrade(id) == nullptr
+                && !economy_.disabled_types.contains(id);
+            if (spawnable) types.push_back({id, type.id, true});
+        }
+        console_types_ = std::move(types);
+    }
+    facts.types = *console_types_;
+    for (const auto& unit : visible_) facts.units.push_back({unit.entity, unit_type_name(unit.type)});
+    if (order_input_) facts.selection = order_input_->selection();
+    facts.tick = scheduler_->open_tick();
+    facts.permitted = setup_->debug_permitted; // the agreed setup's flag only (SP skirmish: on; LAN: the host's choice)
+    facts.space = setup_->domain == sim::tactical::BattleDomain::space;
+    facts.sequences = &console_sequences_;
+    return true;
+}
+
+bool LiveSessionView::console_submit(std::vector<sim::tactical::PlayerCommand> commands) {
+    if (phase_ != Phase::running || !scheduler_) return false;
+    return static_cast<bool>(scheduler_->issue_debug(std::move(commands)));
+}
+
+bool LiveSessionView::console_speed(const std::uint32_t rate) {
+    if (phase_ != Phase::running || !session_) return false;
+    const auto step = std::find(ui::speed_step_rates.begin(), ui::speed_step_rates.end(), rate);
+    if (options_.lan || session_->agreed_pacing()) {
+        // A shared clock takes the speed steps only (no local fast forward in multiplayer, TP-MP06).
+        return step != ui::speed_step_rates.end() && request_speed(static_cast<std::uint32_t>(step - ui::speed_step_rates.begin()));
+    }
+    const auto tick = session_->completed_tick();
+    if (rate == ui::fast_forward_rate) {
+        if (time_.state() != ui::TimeState::fast_forward && !time_.press_fast_forward(tick)) return false;
+    } else {
+        if (step == ui::speed_step_rates.end()) return false;
+        if (time_.state() == ui::TimeState::fast_forward) static_cast<void>(time_.press_fast_forward(tick));
+        static_cast<void>(time_.set_speed_step(static_cast<std::uint32_t>(step - ui::speed_step_rates.begin()), tick));
+    }
+    apply_time();
+    return true;
 }
 
 } // namespace eawr::presentation::godot_backend

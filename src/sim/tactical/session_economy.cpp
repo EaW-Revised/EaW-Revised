@@ -1476,14 +1476,28 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                 const bool spawnable = motion.squadrons.find_squadron(created->type) != nullptr
                     || motion.squadrons.find_craft(created->type) != nullptr || economy.footprint_of(created->type) != nullptr;
                 if (ledger == nullptr || !player || setup.domain != BattleDomain::space || owner == nullptr || !spawnable
-                    || economy.disabled_types.contains(created->type))
+                    || economy.disabled_types.contains(created->type)) {
+                    // DC-6: a typed console line must not end the battle; a debug creation that cannot be made is a rejection.
+                    if (command.debug) return finish(RejectReason::cannot_produce);
                     return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                         "script object factory cannot create the requested type for this player"));
+                }
                 for (const auto& [id, unit] : staged)
                     if (unit.script_view && unit.script_view->identity >= created->identity
-                        && unit.script_view->identity < created->identity + script_reference_member_limit)
+                        && unit.script_view->identity < created->identity + script_reference_member_limit) {
+                        if (command.debug) return finish(RejectReason::cannot_produce);
                         return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                             "script object factory creation reference is already retained"));
+                    }
+                if (command.debug) {
+                    // DC-6: the checks the script host makes before it stages a creation, so a typed line is refused up front
+                    // (a spawn that fails half way would leave the staged units changed, which only an abort can undo).
+                    const auto layout = motion.squadrons.spawn_layout(created->type);
+                    if (!layout || layout->members == 0 || layout->members > script_reference_member_limit
+                        || layout->teams.size() > script_reference_member_limit - layout->members
+                        || stage.next_id == invalid_entity_id)
+                        return finish(RejectReason::cannot_produce);
+                }
                 CompanySpawn request;
                 request.prototype = UnitState{0, created->type, created->owner};
                 request.prototype.position = created->position;
@@ -1505,16 +1519,22 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
             }
             if (ledger == nullptr || !player || setup.domain != BattleDomain::space || owner == nullptr
                 || profile == nullptr || profile->level_up || !profile->bounties.empty()
-                || economy.disabled_types.contains(created->type))
+                || economy.disabled_types.contains(created->type)) {
+                if (command.debug) return finish(RejectReason::cannot_produce);
                 return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                     "script object factory cannot create the requested type for this player"));
-            if (stage.next_id == invalid_entity_id || (stage.next_id & script_creation_namespace) != 0)
+            }
+            if (stage.next_id == invalid_entity_id || (stage.next_id & script_creation_namespace) != 0) {
+                if (command.debug) return finish(RejectReason::cannot_produce);
                 return Void::failure(detail::diagnostic(diagnostic_codes::resource_limit,
                     "script object factory physical identity space exhausted"));
+            }
             for (const auto& account : stage.ledgers) for (const auto& held : account.completed)
-                if (held.script_identity == created->identity)
+                if (held.script_identity == created->identity) {
+                    if (command.debug) return finish(RejectReason::cannot_produce);
                     return Void::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                         "script object factory creation reference is already retained"));
+                }
             CompletedBuild held;
             held.type = created->type;
             held.object = stage.next_id++;

@@ -1201,6 +1201,8 @@ void BattleAudio::toggle_abilities(const tactical::TacticalSnapshot& snapshot, c
                 }
                 continue;
             }
+            // SND-26 owner policy, #8822 row 6: GUI ability feedback belongs to the seat that controls the unit.
+            if (!live.hears_unit_feedback(instance)) continue;
             switched.emplace(instance.owner, status.kind, status.active);
             tally(audio_trace::Count::ability_switched);
         }
@@ -1250,8 +1252,6 @@ void BattleAudio::toggle_abilities(const tactical::TacticalSnapshot& snapshot, c
     arm_droids(snapshot, live);
     // BA-50: one sound per switch, whatever the number of units it carried (a squadron's craft, a group).
     for (const auto& [owner, kind, on] : switched) {
-        // SND-26 owner policy: GUI ability feedback belongs to this viewer seat only.
-        if (owner != local) continue;
         std::string faction = live.player_faction(owner);
         if (faction.empty() && owner == local) faction = live.local_faction();
         if (faction.empty()) continue;
@@ -1321,7 +1321,7 @@ void BattleAudio::spawned_ability(const tactical::TacticalInstance& instance, co
     if (found == nullptr) return;
     // BA-54 owner policy: XML speech categories follow this viewer's seat; world effects remain audible.
     const bool speech = found->localized || found->unit_response_vo || found->hud_vo || found->ambient_vo;
-    if ((found->gui || speech) && instance.owner != live.local_player()) return;
+    if ((found->gui || speech) && !live.hears_unit_feedback(instance)) return;
     // BA-54: the GUI acknowledgement may already have started the same event.
     for (std::size_t voice = 0; voice < voice_states_.size(); ++voice) {
         if (voices_.playing(voice) == found) return;
@@ -1344,7 +1344,7 @@ void BattleAudio::arm_droids(const tactical::TacticalSnapshot& snapshot, const L
         // WAB-75: the droids' own cue starts once, at their arming frame, for their owner only.
         if (!row.second && tick >= row.first + arming->second.frames) {
             row.second = true;
-            if (instance.owner == live.local_player() && arming->second.cue != nullptr) {
+            if (live.hears_unit_feedback(instance) && arming->second.cue != nullptr) {
                 const auto& rows = instance.fixed_transform.rows;
                 play(arming->second.cue, audio::Vec3{to_double(rows[0][3]), to_double(rows[1][3]), to_double(rows[2][3])},
                     false, "ability_droids_armed", sim::invalid_entity_id, instance.entity_id);

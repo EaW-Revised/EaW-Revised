@@ -39,6 +39,7 @@
 namespace eawr::presentation::godot_backend {
 
 struct SavedBattlePreparation;
+class EawrConsoleOverlay;
 
 class ViewerHost final : public godot::Node3D {
     GDCLASS(ViewerHost, godot::Node3D)
@@ -117,12 +118,19 @@ private:
     void publish_camera_viewport(float width, float height);
     void on_viewport_size_changed();
     void on_map_viewport_size_changed();
+    void on_startup_viewport_size_changed();
     void on_skirmish_start();
     void on_battle_frame_drawn();
     void on_setup_frame_drawn();
     // The world layer, then the camera: #82's selection and orders go before
     // the camera path here.
     void route_world_input(const godot::Ref<godot::InputEvent>& event);
+    // DC-2 (#8371): the developer console. Nothing exists until the first open (no overlay node, no bridge, no
+    // process callback); closed, the cost is one key-event check against the cached console key in _input.
+    struct ConsoleBridge;
+    [[nodiscard]] bool console_toggle_pressed(const godot::Ref<godot::InputEvent>& event);
+    void refresh_console_settings();
+    void open_console();
     // A text control took keyboard focus: held camera keys are cancelled, as
     // on a window focus loss, so none keeps moving while the user types.
     void on_gui_focus_changed(godot::Control* control);
@@ -178,6 +186,11 @@ private:
     void start_replay_battle(const UiGalleryMode::ReplayRequest& request, bool interactive);
 
     std::unique_ptr<Options> options_;
+    std::unique_ptr<ConsoleBridge> console_bridge_;
+    EawrConsoleOverlay* console_{};
+    std::int64_t console_key_code_{};
+    bool console_enabled_{true};
+    std::uint64_t console_settings_generation_{~std::uint64_t{}};
     std::string active_content_profile_{"remake"};
     // `--eawr-map` is a self-contained mode that owns its own renderer and
     // frame loop; this host only parses the option and hands over.

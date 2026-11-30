@@ -164,6 +164,10 @@ enum class OrderKind : std::uint8_t {
     script_prevent_ai = 39, // Lua Prevent_AI_Usage(flag): replay opcode 50, no unit order.
     script_cancel_hyperspace = 42, // Lua Cancel_Hyperspace(): replay opcode 46, no unit order.
     script_suspend_locomotor = 43, // Lua Suspend_Locomotor(flag): replay opcode 49, no unit order.
+    script_cannot_be_killed = 44, // Lua Set_Cannot_Be_Killed(flag): replay opcode 51, no unit order.
+    script_max_speed_override = 45, // Lua Override_Max_Speed(number | false): replay opcode 52, no unit order.
+    script_capture_disable = 46, // Lua Disable_Capture(flag): replay opcode 53, no unit order.
+    script_targeting_set = 47, // Lua Set_Targeting_Priorities(set): replay opcode 54, no unit order.
 };
 
 // The order a unit last accepted: a move or face keeps its point in `destination`, an attack its
@@ -637,6 +641,39 @@ struct ScriptPreventAiPayload {
     friend constexpr bool operator==(const ScriptPreventAiPayload&, const ScriptPreventAiPayload&) noexcept = default;
 };
 
+// Lua `Set_Cannot_Be_Killed(flag)` (rule SCK-01): sets the per-unit script flag on each listed unit and, for a squadron, on
+// each of its members. A lethal direct hit on a flagged unit leaves it at its health before the hit (at least 1). Idempotent,
+// no expiry; only the script host issues it.
+struct ScriptCannotBeKilledPayload {
+    bool enabled{};
+    friend constexpr bool operator==(const ScriptCannotBeKilledPayload&, const ScriptCannotBeKilledPayload&) noexcept = default;
+};
+
+// Lua `Override_Max_Speed(speed)` / `Override_Max_Speed(false)` (rule SMS-01): sets or clears the listed unit's script speed
+// override. The override replaces the type's Max_Speed before every other speed factor; only the unit itself is touched
+// (no squadron fan-out). Only the script host issues it.
+struct ScriptMaxSpeedOverridePayload {
+    bool set{};
+    math::Fixed speed{};
+    friend constexpr bool operator==(const ScriptMaxSpeedOverridePayload&, const ScriptMaxSpeedOverridePayload&) noexcept = default;
+};
+
+// Lua `Disable_Capture(flag)` (rule SCP-01): true adds one to the listed capture point's disable counter, false takes one
+// off (never below zero). While the counter is above zero the point runs no capture service. Only the unit itself is
+// touched. Only the script host issues it.
+struct ScriptCaptureDisablePayload {
+    bool disable{};
+    friend constexpr bool operator==(const ScriptCaptureDisablePayload&, const ScriptCaptureDisablePayload&) noexcept = default;
+};
+
+// Lua `Set_Targeting_Priorities(set)` (rules WTA-21, EX-59): the listed unit and, for a squadron, each of its members take
+// the combat table's priority set `set` (an index in CombatTable::priority_sets) as a runtime override of the type's
+// Targeting_Priority_Set. It stays until a later call replaces it. Only the script host issues it.
+struct ScriptTargetingSetPayload {
+    std::uint32_t set{};
+    friend constexpr bool operator==(const ScriptTargetingSetPayload&, const ScriptTargetingSetPayload&) noexcept = default;
+};
+
 // Lua `Cancel_Hyperspace()`: each listed unit that is still in its hyperspace arrival sequence leaves it at once, standing
 // at the arrival's exit point (TL-17). Any other unit is left alone.
 struct ScriptCancelHyperspacePayload {
@@ -646,7 +683,7 @@ struct ScriptCancelHyperspacePayload {
 using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, DamagePayload, FacePayload,
     AttackMovePayload, GuardPayload, AbilityPayload, BuyPayload, CancelPayload, ReinforcePayload, PadBuildPayload,
     CreditGrantPayload, QuitPayload, PadSellPayload, AreaAbilityPayload, ManualTargetPayload, RevealAllPayload,
-    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload>;
+    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload>;
 
 // Whether a command acts on the issuer's economy (#530) rather than on units.
 [[nodiscard]] constexpr bool economy_command(const CommandPayload& payload) noexcept {
@@ -659,12 +696,35 @@ using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, Dam
 
 // key.player_id is the issuer. Units are nonzero and strictly increasing; a buy lists exactly its
 // station, a cancel or reinforce none (#530), every other command at least one unit.
+// DC-4 #8372: the payloads a debug command (replay opcode 55) may carry. Each is an engine-only payload with its own
+// apply path; the debug wrapper only adds the permission gate and the cheat marker. Anything else is refused.
+[[nodiscard]] constexpr bool debug_allowed_payload(const CommandPayload& payload) noexcept {
+    return std::holds_alternative<CreditGrantPayload>(payload) || std::holds_alternative<RevealAllPayload>(payload)
+        || std::holds_alternative<ScriptCreateObjectPayload>(payload) || std::holds_alternative<ScriptDespawnPayload>(payload)
+        || std::holds_alternative<DamagePayload>(payload) || std::holds_alternative<ScriptInvulnerablePayload>(payload)
+        || std::holds_alternative<ScriptChangeOwnerPayload>(payload) || std::holds_alternative<ScriptTeleportPayload>(payload)
+        || std::holds_alternative<ScriptTeleportPositionPayload>(payload);
+}
+
+// What a battle's debug commands (DC-4 #8372) amount to: read off the commands the battle has executed, never stored as
+// state, so a clean battle's bytes and hashes are untouched. `count` is 0 for a battle that used none.
+struct DebugUse {
+    std::uint64_t count{};
+    std::uint64_t first_tick{};
+    std::uint64_t last_tick{};
+    std::uint8_t last_opcode{}; // the inner payload's replay opcode of the last one
+    friend constexpr bool operator==(const DebugUse&, const DebugUse&) noexcept = default;
+};
+
+// `debug` marks a command that travels as replay opcode 55 (DC-4 #8372): the payload is one of the debug-allowed
+// engine-only payloads, applied through its own path, and only a battle that permits debug commands accepts it.
 struct PlayerCommand {
     CommandKey key;
     std::vector<EntityId> units;
     CommandPayload payload;
     SeatId issuing_seat{};
     CommandOrigin origin{CommandOrigin::ordinary};
+    bool debug{};
     friend bool operator==(const PlayerCommand&, const PlayerCommand&) = default;
 };
 
@@ -681,6 +741,10 @@ struct PlayerCommand {
     if (std::holds_alternative<ScriptHoldFirePayload>(payload)) return OrderKind::script_hold_fire;
     if (std::holds_alternative<ScriptPreventAiPayload>(payload)) return OrderKind::script_prevent_ai;
     if (std::holds_alternative<ScriptSuspendLocomotorPayload>(payload)) return OrderKind::script_suspend_locomotor;
+    if (std::holds_alternative<ScriptCannotBeKilledPayload>(payload)) return OrderKind::script_cannot_be_killed;
+    if (std::holds_alternative<ScriptMaxSpeedOverridePayload>(payload)) return OrderKind::script_max_speed_override;
+    if (std::holds_alternative<ScriptCaptureDisablePayload>(payload)) return OrderKind::script_capture_disable;
+    if (std::holds_alternative<ScriptTargetingSetPayload>(payload)) return OrderKind::script_targeting_set;
     if (std::holds_alternative<ScriptChangeOwnerPayload>(payload)) return OrderKind::script_change_owner;
     if (std::holds_alternative<ScriptTeleportPositionPayload>(payload)) return OrderKind::script_teleport_position;
     if (std::holds_alternative<ScriptHidePayload>(payload)) return OrderKind::script_hide;

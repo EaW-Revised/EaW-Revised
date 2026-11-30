@@ -307,7 +307,8 @@ core::Result<void> session_detail::Tick::PlanLanes::spread_squadrons(const std::
             squadron != nullptr && !squadron->members.empty()) {
             if (const auto* craft = squadron_table.find_craft(squadron->members.front())) {
                 member.max_speed = craft->max_speed;
-                member.min_speed = craft->min_speed;
+                // WMV-48: merging reads the formation member's type without live modifiers.
+                member.min_speed = squadron->formation_min_speed;
                 member.attack_distance = craft->attack_distance;
             }
             // FO-08: the farthest slot plus the craft's soft radius.
@@ -1104,6 +1105,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
     if (damage_rules != nullptr) {
         Hit hit{damage->amount, no_type_index, false, true, true, damage->hardpoint};
         hit.take_damage_multiplier = unit->second.take_damage_mode;
+        hit.target_cannot_be_killed = unit->second.script_view && unit->second.script_view->cannot_be_killed; // SCK-01
         auto applied = apply_hit(*profile, *damage_rules, *unit->second.durability, hit, phase.tick);
         if (!applied) {
             const auto code = applied.error().code == diagnostic_codes::invalid_setup
@@ -1117,6 +1119,11 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
     } else {
         outcome = apply_damage(*profile, *unit->second.durability, damage->hardpoint,
             scale_by_mode(damage->amount, unit->second.take_damage_mode));
+        if (outcome.unit_destroyed && unit->second.script_view && unit->second.script_view->cannot_be_killed) {
+            // SCK-01: the same rescue as apply_hit's, for a session without damage rules.
+            unit->second.durability->hull = std::max(hull_before, math::Fixed::from_raw(math::Fixed::scale));
+            outcome.unit_destroyed = false;
+        }
     }
     if (outcome.invalid_target)
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
@@ -1362,7 +1369,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const
 }
 
 // Lua Cancel_Hyperspace (TL-17): a unit in its hyperspace arrival sequence leaves it at once and stands, stopped, at the
-// sequence's exit point. Any other unit, a dead one, a squadron container and a craft (which fly by their squadron) are
+// sequence's exit point, shown (a script Hide(true) clears too). Any other unit, a dead one, a squadron container and a craft (which fly by their squadron) are
 // skipped, as for Cinematic_Hyperspace_In.
 core::Result<void> session_detail::Tick::PlanLanes::scripted_cancel_hyperspace(const EntityId unit_id) {
     auto& staged = phase.tracked_.value().staged.value();
@@ -1379,6 +1386,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_cancel_hyperspace(c
         return core::Result<void>::success();
     auto& live = found->second;
     live.state.position = arriving->second.exit;
+    clear_script_hide(live); // TL-17: the cancel shows the model
     live.state.order = order_for(StopPayload{}, phase.tick);
     live.speed = math::Fixed{};
     if (live.motion) {

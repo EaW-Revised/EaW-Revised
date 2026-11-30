@@ -1610,6 +1610,56 @@ void test_script_despawn_pad_child() {
     }
 }
 
+// SCP-01: Lua Disable_Capture counts. While a point's counter is above zero it runs no capture service (no progress, no
+// transfer); false takes one off and never goes below zero; the counter is checkpointed and hashed.
+void test_script_capture_disable() {
+    eawr::sim::InlineExecutor executor;
+    // Each scenario lists (frame, disable?) commands against pad 3; the result is the pad owner and progress after `until`.
+    struct Outcome { std::uint32_t owner; std::int64_t progress; std::vector<std::uint8_t> hash; };
+    const auto run = [&](const std::vector<std::pair<std::uint64_t, bool>>& commands, const std::uint64_t until) -> Outcome {
+        auto value = session();
+        std::uint64_t sequence = 0;
+        for (const auto& [frame, disable] : commands)
+            expect(value.submit({{frame, 1, sequence++}, {3}, t::ScriptCaptureDisablePayload{disable}}).has_value(),
+                "SCP-01: the command submits");
+        steps(value, until, executor);
+        const auto pad = value.pads().find(3);
+        return {value.units().back().owner, pad == value.pads().end() ? -1 : pad->second.progress.raw(),
+            value.canonical_state_bytes()};
+    };
+    const auto free_run = run({}, 90);
+    expect(free_run.owner == 1, "SCP-01 fixture: an undisturbed neutral point is captured within 90 frames");
+    const auto disabled = run({{0, true}}, 90);
+    expect(disabled.owner != 1 && disabled.progress == 0, "SCP-01: a disabled point makes no capture progress");
+    const auto restored = run({{0, true}, {20, false}}, 90);
+    expect(restored.owner == 1, "SCP-01: false re-enables the point and the capture completes");
+    const auto double_off = run({{0, true}, {1, true}, {20, false}}, 90);
+    expect(double_off.owner != 1 && double_off.progress == 0, "SCP-01: two disables need two enables");
+    const auto double_back = run({{0, true}, {1, true}, {20, false}, {30, false}}, 120);
+    expect(double_back.owner == 1, "SCP-01: the second enable restores the service");
+    const auto floored = run({{0, false}, {1, false}, {2, true}, {40, false}}, 120);
+    expect(floored.owner == 1, "SCP-01: enables on a zero counter do not bank credit against a later disable");
+    const auto noop = run({{0, false}}, 90);
+    expect(noop.owner == 1 && noop.hash == free_run.hash, "SCP-01: enabling a point that is not disabled changes nothing, hash included");
+    expect(disabled.hash != free_run.hash, "SCP-01: the counter is part of the canonical state");
+    const auto replay = run({{0, true}}, 90);
+    expect(replay.hash == disabled.hash, "SCP-01: the same commands give the same hash");
+
+    // A mid-run checkpoint keeps the counter: the restored session matches byte for byte and stays disabled.
+    auto value = session();
+    expect(value.submit({{0, 1, 0}, {3}, t::ScriptCaptureDisablePayload{true}}).has_value(), "SCP-01: checkpoint fixture command submits");
+    steps(value, 20, executor);
+    const auto saved = value.save_checkpoint_state();
+    expect(saved.has_value(), "SCP-01: a disabled point checkpoints");
+    if (saved) {
+        auto fresh = session();
+        expect(fresh.load_checkpoint_state(saved.value()).has_value(), "SCP-01: the checkpoint restores");
+        expect(fresh.canonical_state_bytes() == value.canonical_state_bytes(), "SCP-01: the checkpoint preserves canonical state");
+        steps(fresh, 90, executor);
+        expect(fresh.units().back().owner != 1, "SCP-01: a restored disabled point stays disabled");
+    }
+}
+
 void test_respawn() {
     eawr::sim::InlineExecutor executor;
     for (const auto seconds : {38U, 45U, 80U}) {
@@ -1820,6 +1870,7 @@ int main() {
     test_transfer_boundary();
     test_transfer_state();
     test_capture();
+    test_script_capture_disable();
     test_capture_time_ledger();
     test_ship_class_capture();
     test_capture_allocations();

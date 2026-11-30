@@ -106,6 +106,17 @@ void lookup_helper_bindings() {
     expect(one_fault(fixture.call("Eval", {auth::Value::text("x"), target, *list})), "OPC-C2: a first parameter that is no player is a script error");
     expect(one_fault(fixture.call("Eval", {player_handle(1), target, auth::Value::text("x")})),
         "OPC-C2: a third parameter that is no weighted type list is a script error");
+
+    // OPC-C2: with an engine attached, a target the engine no longer holds is a script error (the "target is gone" check).
+    ai::Engine engine(fixture.world.host, {}, {});
+    fixture.world.host->engine = &engine;
+    // Without the check the call would fall through to the unsupported-API note, which is also one diagnostic: assert the
+    // code and the text, so the case fails when the check is removed.
+    report = fixture.call("Eval", {player_handle(1), target, *list});
+    expect(report && report->diagnostics.size() == 1 && report->diagnostics.front().code != auth::codes::unsupported_api
+            && report->diagnostics.front().message.find("no longer exists") != std::string::npos,
+        "OPC-C2: an AI target whose object is gone is a script error (not the unsupported-API note)");
+    fixture.world.host->engine = nullptr;
 }
 
 } // namespace foc_contract

@@ -1072,6 +1072,124 @@ void test_deploy_pose_checkpoint() {
     }
 }
 
+// OW-04: facing-only object fire bypasses aim selection, interception, scatter and cone rejection.
+void test_fires_forward() {
+    namespace detail = tactical::detail;
+    detail::CombatWorld world;
+    const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::vector<tactical::SnapshotPlayer> relationships{{1, 1, false}, {2, 2, false}};
+    world.players = owners; world.relationships = relationships; world.seed = 7652; world.frame = 11;
+    tactical::CombatProfile source, victim;
+    victim.category_bits = fighter_bit;
+    victim.ranged_target_z_adjust = units(7);
+    victim.target_bones = {at(0, 40), at(0, -40)};
+    auto weapon = ion();
+    weapon.hardpoint = tactical::object_weapon;
+    weapon.fires_forward = true;
+    weapon.cone_width = weapon.cone_height = units(1);
+    weapon.has_fire_b = false;
+    weapon.muzzles = {at(10, 5)};
+    weapon.muzzle_axes = {at(-1, 0)}; // Distinct from the unit facing.
+    weapon.shot.emplace();
+    weapon.shot->speed = units(10); weapon.shot->max_travel = units(1000);
+    weapon.shot->inaccuracy = {{fighter_bit, units(100)}};
+    source.weapons = {weapon};
+    tactical::CombatState state;
+    state.attack_target = 2; state.direct = true;
+    state.weapons.resize(1); state.weapons[0].pulses_left = 2;
+    detail::CombatUnit self, target;
+    self.id = 1; self.owner = self.team = 1; self.profile = &source; self.combat = &state;
+    self.position = at(40, 50, 10);
+    self.transform = math::identity_matrix();
+    self.transform.rows[0] = {Fixed{}, units(-1), Fixed{}, self.position.x};
+    self.transform.rows[1] = {units(1), Fixed{}, Fixed{}, self.position.y};
+    self.transform.rows[2] = {Fixed{}, Fixed{}, units(1), self.position.z};
+    target.id = 2; target.owner = target.team = 2; target.visible_to = 1; target.profile = &victim;
+    target.position = at(300, 0, 30); target.previous_position = at(-700, 0, 30);
+    target.transform = math::to_matrix(math::identity_quat(), target.position).value();
+    world.units = {self, target};
+    {
+        tactical::CombatRandom random(world.seed, world.frame, 1, 0);
+        detail::combat_detail::UnitCombat service(world, world.units.front());
+        expect(service.attempt(0, 2, random), "OW-04: forward fire admits an off-axis target too fast to intercept");
+        expect(random.draws() == 0, "OW-04: forward fire draws no target bone, scatter or recharge within a burst");
+    }
+    const auto shoot = [&]() -> std::optional<tactical::CombatEvent> {
+        const auto result = detail::step_combat(world, world.units.front());
+        expect(result && result.value().events.size() == 1, "OW-04: forward object weapon publishes one shot");
+        if (!result || result.value().events.size() != 1) return std::nullopt;
+        expect(result.value().aim_offsets.size() == 1 && result.value().aim_offsets[0] == math::Vec3{},
+            "OW-04: no homing inaccuracy offset survives the facing-only branch");
+        return result.value().events.front();
+    };
+    const auto event = shoot();
+    if (!event) return;
+    expect(event->facing_only && event->launch == at(0, 1), "OW-04: direct fire uses unit facing, not the muzzle axis");
+    expect(event->origin == at(35, 60, 10) && event->aim == at(300, 0, 37),
+        "OW-04: launch retains its muzzle and unled height-adjusted target for range accounting");
+    auto projectile = detail::launch_projectile(*event, *weapon.shot, 1, true, 1, {}, units(3));
+    expect(projectile && projectile.value().step == at(0, 10), "OW-04: direct projectile actually flies along the unit facing");
+    expect(projectile && projectile.value().max_travel == units(1030), "OW-04: flight allowance still includes target radius and height");
+    victim.hardpoints = {{7, at(0, 100), true}};
+    state.attack_hardpoint = 7;
+    const auto aimed_reference = shoot();
+    expect(aimed_reference && aimed_reference->target_hardpoint == 7 && aimed_reference->aim == event->aim,
+        "OW-04: an ordered live hardpoint reference survives without changing the facing-only aim");
+    state.attack_hardpoint = tactical::no_hardpoint;
+    victim.hardpoints.clear();
+    auto homing = *weapon.shot; homing.homing = true; homing.turn_rate = units(1);
+    projectile = detail::launch_projectile(*event, homing, 1, true, 2, {});
+    expect(projectile && std::llabs(projectile.value().step.x.raw()) < 64
+        && std::llabs(projectile.value().step.y.raw() - units(10).raw()) < 64 && projectile.value().locked,
+        "OW-04: a missile starts along the facing and retains its target lock");
+    tactical::FlightProfile flight;
+    flight.kind = tactical::FlightKind::rocket;
+    flight.authored_distance = units(1000); flight.straight_distance = units(40);
+    flight.curve_distance = units(50); flight.curve_offset = units(30);
+    source.weapons[0].shot->flight = flight;
+    const auto rocket = shoot();
+    expect(rocket && rocket->launch == at(0, -1), "OW-04/RFL-15: rocket muzzle-axis override remains independent of forward fire");
+    if (rocket) {
+        projectile = detail::launch_projectile(*rocket, *source.weapons[0].shot, 1, true, 3, {});
+        expect(projectile && projectile.value().step == at(0, -10) && projectile.value().flight
+            && projectile.value().flight->aim == math::Vec3{}, "OW-04: facing-only rocket preserves the untouched zero flight target");
+    }
+    source.weapons[0].shot->flight.reset(); source.weapons[0].fires_forward = false;
+    tactical::CombatRandom ordinary_random(world.seed, world.frame, 1, 0);
+    detail::combat_detail::UnitCombat ordinary(world, world.units.front());
+    expect(!ordinary.attempt(0, 2, ordinary_random), "OW-04: false retains ordinary interception refusal");
+    expect(ordinary_random.draws() == 1, "OW-04: false retains target-bone selection before interception");
+
+    // A full session carries the new launch step through the partitioned commit on every worker count.
+    auto combat = table();
+    auto& forward = combat.profiles[4].weapons[0];
+    forward.fires_forward = true; forward.cone_width = forward.cone_height = units(1);
+    forward.shot.emplace(); forward.shot->speed = units(10); forward.shot->max_travel = units(1000);
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        auto value = session(setup({unit(1, gunship_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(300, 300))}), combat);
+        expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "OW-04: forward order accepted");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        bool fired = false;
+        for (unsigned tick = 0; tick < 20; ++tick) {
+            const auto stepped = value.step(executor);
+            expect(static_cast<bool>(stepped), "OW-04: forward session steps");
+            if (!stepped) break;
+            hashes.push_back(stepped.value().state_sha256 + stepped.value().snapshot->sha256());
+            for (const auto& shot : stepped.value().snapshot->combat_events()) {
+                if (shot.kind != tactical::CombatEventKind::weapon_fired || shot.shooter != 1) continue;
+                if (!fired) expect(shot.launch == at(1, 0), "OW-04: first off-axis session shot leaves along +X");
+                fired = true;
+            }
+        }
+        expect(fired, "OW-04: session fires despite its narrow off-axis cone");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "OW-04: forward state and snapshots agree on 1/2/4/8 workers");
+    }
+}
+
 // WWP-47/49/50 (#710): the unit's own weapon aims at the hardpoint attached to its attack target
 // (ordered, else the nearest standing one, G-W3), else a keyed draw over the target's Target_Bones,
 // else the height-adjusted centre; and it leaves its muzzle bones in turn.
@@ -1987,7 +2105,11 @@ void test_best_hardpoint() {
     constexpr std::uint8_t engine = 6;
     const auto unlisted = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
     tactical::CombatTable table;
-    table.priority_sets.resize(1);
+    table.priority_sets.resize(2);
+    auto& rival = table.priority_sets[1]; // WTA-21: the set a Set_Targeting_Priorities override names; engines first
+    rival.unlisted = unlisted;
+    rival.hardpoint_ranks.assign(14, unlisted);
+    rival.hardpoint_ranks[engine] = units(1);
     auto& set = table.priority_sets[0];
     set.unlisted = unlisted;
     set.hardpoint_ranks.assign(14, unlisted);
@@ -2018,6 +2140,16 @@ void test_best_hardpoint() {
     };
     expect(best(&attacker) == 2,
         "WCC-18: the first-listed type wins, targetable or not; a non-destroyable one is no candidate");
+    {
+        const auto* overridden = tactical::detail::best_hardpoint(&table, &attacker, target, at(0, 0), 1U);
+        expect(overridden != nullptr && overridden->hardpoint == 1,
+            "WTA-21: a Set_Targeting_Priorities override replaces the type's set for the best hardpoint");
+        const auto* kept = tactical::detail::best_hardpoint(&table, &attacker, target, at(0, 0), std::nullopt);
+        expect(kept != nullptr && kept->hardpoint == 2, "WTA-21: without an override the type's own set ranks the hardpoints");
+        expect(tactical::detail::best_hardpoint(&table, &attacker, target, at(0, 0), 99U)
+                == tactical::detail::best_hardpoint(nullptr, &attacker, target, at(0, 0)),
+            "WTA-21: an override index the table lacks falls back to the nearest hardpoint");
+    }
     expect(tactical::detail::ordered_aim_point(&table, &attacker, target, at(0, 0)) == at(240, 0),
         "WCC-19: the A-04 and approach aim point is the best hardpoint");
     expect(tactical::detail::ordered_aim_point(&table, &attacker, target, at(0, 0), 1) == at(200, 30),

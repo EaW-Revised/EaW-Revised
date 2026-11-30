@@ -2,6 +2,7 @@
 #include "native_action_shadow_data.hpp"
 #include "native_actor_change_checkpoint.hpp"
 #include "native_force_validation.hpp"
+#include "emptied_transports.hpp"
 #include "native_control_admission.hpp"
 #include "native_production_admission.hpp"
 #include "eawr/sim/galactic/production.hpp"
@@ -2195,6 +2196,15 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                     for (const auto& [child, parent] : parents)
                         if (parent != child && family.contains(parent)) changed |= family.insert(child).second;
                 }
+                // #8552: the emptied company transports above it leave too (the rule of script_removal_family).
+                session_detail::add_emptied_company_transports(family,
+                    impl_->production && impl_->production->nested_creation ? &*impl_->production->nested_creation : nullptr,
+                    [&](EntityId actor) -> const CensusObject* { return parents.contains(actor) ? predicted_actor(actor) : nullptr; },
+                    [&](EntityId parent, auto&& visit) {
+                        for (const auto& row : parents)
+                            if (row.second == parent && row.first != parent)
+                                if (const auto* child = predicted_actor(row.first)) visit(*child);
+                    });
                 if (family.size() > galactic_max_objects) return invalid<void>("script batch removal family is too large");
                 for (const auto id : family) {
                     if (impl_->planets.contains(id) || impl_->routes.contains(id))
@@ -2224,8 +2234,9 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
                 if (auto saved = append_native_effect(step.effect, step.payload); !saved) return saved;
             } else {
                 std::vector<std::uint8_t> payload; detail::put_u64(payload, step.actor);
+                payload.push_back(1); // #8552: written under the emptied-transport rule (see despawn_script_object)
                 if (auto saved = append_native_effect(NativeEffectKind::object_despawn, std::move(payload)); !saved) return saved;
-                const auto family = script_removal_family(step.actor);
+                const auto family = script_removal_family(step.actor, true);
                 if (auto removed = remove_actors(family, {}, false, false); !removed) return removed;
                 // A removal may replace the world's movement publication.
                 movement = impl_->movement_inputs ? std::make_shared<MovementSetup>(*impl_->movement_inputs) : nullptr;

@@ -75,6 +75,11 @@ struct CombatUnit {
     const DurabilityState* durability{};
     const CombatState* combat{};
     bool hold_fire{};             // Lua Prevent_All_Fire: none of its weapons fire
+    // WTA-21: Lua Set_Targeting_Priorities replaced the type's priority set with this index in CombatTable::priority_sets.
+    std::optional<std::uint32_t> priority_override{};
+    [[nodiscard]] std::optional<std::uint32_t> priority_set() const noexcept {
+        return priority_override ? priority_override : profile != nullptr ? profile->priority_set : std::nullopt;
+    }
     bool squadron_idle{};         // FT-07: a squadron craft whose squadron has no target
     bool can_turn{};              // it has a motion profile and is at rest: no plan, no group wait
     // WMV-20: a single ship's unit destination can turn it without a direct combat target.
@@ -169,8 +174,9 @@ struct CombatWorld {
 
 // R-09 / LC-28: a scanner's priority for `target` through its resolved set (lower wins); a scanner without a
 // set scores every candidate 1.0, and a candidate the set excludes has none. Space and land share it.
+// `override_set` is the scanner's Set_Targeting_Priorities index (WTA-21): it replaces the type's set.
 [[nodiscard]] std::optional<math::Fixed> target_priority(const CombatWorld& world, const CombatProfile& scanner,
-    const CombatUnit& target);
+    const CombatUnit& target, std::optional<std::uint32_t> override_set = std::nullopt);
 
 // WHE-32/WPJ-17: derive this frame's recipient stamps and immutable source records.
 [[nodiscard]] core::Result<void> prepare_projectile_defences(CombatWorld& world,
@@ -248,13 +254,15 @@ struct FormationAttackContext {
 // without an attacker profile): the nearest standing targetable hardpoint. Distances are 3D from
 // `from` raised by the attacker's Ranged_Target_Z_Adjust to the hardpoint's point.
 [[nodiscard]] const TargetHardpoint* best_hardpoint(
-    const CombatTable* table, const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from);
+    const CombatTable* table, const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from,
+    std::optional<std::uint32_t> override_set = std::nullopt); // WTA-21: the attacker's Set_Targeting_Priorities index
 
 // A-04's aim point on `target` seen from `from`: its best hardpoint for `attacker` (WCC-18),
 // else its position. The approach checks of #452 use it (docs/behaviour/space-orders.md OR-04).
 // With `hardpoint` (an attack order's, #531 OR-25) that hardpoint's position while it stands.
 [[nodiscard]] math::Vec3 ordered_aim_point(const CombatTable* table, const CombatProfile* attacker,
-    const CombatUnit& target, const math::Vec3& from, std::uint32_t ordered_index = no_hardpoint);
+    const CombatUnit& target, const math::Vec3& from, std::uint32_t ordered_index = no_hardpoint,
+    std::optional<std::uint32_t> override_set = std::nullopt);
 
 // The hardpoint of `target` with HardPoints index `index` while it is targetable and not
 // destroyed, else null (also for no_hardpoint and a target without a combat profile).

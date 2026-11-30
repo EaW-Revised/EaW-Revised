@@ -146,7 +146,15 @@ std::string EawrLoadGameScreen::resolved_row(const model::LoadGameEntry& entry) 
 std::string EawrLoadGameScreen::row_text(const std::size_t index) const {
     const auto& rows = model_.visible();
     if (index >= rows.size()) return {};
-    return rows[index].kind == model::EntryKind::saved_game ? resolved_row(rows[index]) : rows[index].text;
+    if (rows[index].kind != model::EntryKind::saved_game) return rows[index].text;
+    auto text = resolved_row(rows[index]);
+    // DC-4 #8372: a save whose battle used debug commands is marked, so it is never taken for a clean one.
+    if (rows[index].cheated) {
+        std::string marker = context_.boxes.text != nullptr ? data::ui::to_utf8(context_.boxes.text->text("TEXT_EAWR_CHEATS_MARKER")) : std::string{};
+        if (marker.empty() || marker == "TEXT_EAWR_CHEATS_MARKER") marker = "CHEATS";
+        text += "  [" + marker + "]";
+    }
+    return text;
 }
 
 std::string EawrLoadGameScreen::row_date(const std::size_t index) const {

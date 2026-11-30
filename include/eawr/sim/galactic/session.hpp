@@ -275,7 +275,7 @@ public:
     // apply_battle_losses, but no scoring death and no loss story notice.
     [[nodiscard]] core::Result<void> apply_battle_despawns(std::span<const EntityId> despawned);
     // Scripted removal uses the same world cleanup without recording a battle death.
-    [[nodiscard]] core::Result<void> despawn_script_object(EntityId);
+    [[nodiscard]] core::Result<void> despawn_script_object(EntityId, bool emptied_transports = true);
     // WGP-97..103: the saved scoring counters, copied by the campaign end provider before shutdown.
     [[nodiscard]] const CampaignScoreLedger& score_ledger() const noexcept;
     // WGP-102/WGS-177: the forced-player-quit producer marks that player's score as zero.
@@ -589,8 +589,9 @@ public:
     public:
 #ifdef EAWR_GALACTIC_TEST_HOOKS
         // Test hook for the exactness proof of the view-reuse paths. `reuse` is the production behaviour;
-        // `rebuild` restores the earlier redundant builds; `stale` (negative control) skips a reset the compare must notice.
-        enum class ViewReuse { reuse, rebuild, stale, corrupt_blocker };
+        // `rebuild` restores the earlier redundant builds; `stale` (negative control) skips a reset the compare must notice;
+        // `full_income` projects the income of every view from the whole state instead of from the previous view's.
+        enum class ViewReuse { reuse, rebuild, stale, corrupt_blocker, full_income };
         static void set_view_reuse_for_test(ViewReuse) noexcept;
 #endif
         struct Force { NativeProductionRequest request; NativeForcePlacement placement; };
@@ -997,7 +998,7 @@ private:
     friend struct GalacticCheckpointTestAccess;
     [[nodiscard]] std::vector<std::uint8_t> canonical_bytes_with(OfferPool* pool) const;
     class Impl;
-    [[nodiscard]] std::vector<EntityId> script_removal_family(EntityId) const;
+    [[nodiscard]] std::vector<EntityId> script_removal_family(EntityId, bool emptied_transports) const;
     [[nodiscard]] core::Result<void> remove_actors(std::span<const EntityId>, std::span<const BattleKiller>, bool score, bool deliver = true);
     [[nodiscard]] core::Result<NativeTransportLandingReceipt> readmit_native_movement(const NativeActionShadow::IntentRecord&);
     // Async AI: an allocating intent whose identities lie in the lane range below the world counter is readmitted with

@@ -73,7 +73,12 @@ inline constexpr std::uint8_t opcode_script_hyperspace_in = 47; // Lua Cinematic
 inline constexpr std::uint8_t opcode_script_selectable = 48; // Lua Set_Selectable: flag and zero reserved word
 inline constexpr std::uint8_t opcode_script_suspend_locomotor = 49; // flag and zero reserved word
 inline constexpr std::uint8_t opcode_script_prevent_ai = 50; // Lua Prevent_AI_Usage: flag and zero reserved word
-inline constexpr std::uint8_t max_command_opcode = opcode_script_prevent_ai;
+inline constexpr std::uint8_t opcode_script_cannot_be_killed = 51; // Lua Set_Cannot_Be_Killed: flag and zero reserved word
+inline constexpr std::uint8_t opcode_script_max_speed_override = 52; // Lua Override_Max_Speed: set flag, zero reserved word, speed
+inline constexpr std::uint8_t opcode_script_capture_disable = 53; // Lua Disable_Capture: flag and zero reserved word
+inline constexpr std::uint8_t opcode_script_targeting_set = 54; // Lua Set_Targeting_Priorities: set index and zero reserved word
+inline constexpr std::uint8_t opcode_debug = 55; // DC-4 #8372: allow-listed engine-only payload under the debug permission (51-54 are Lua batch A)
+inline constexpr std::uint8_t max_command_opcode = opcode_debug;
 
 [[nodiscard]] core::Diagnostic diagnostic(
     std::string_view code,
@@ -85,6 +90,14 @@ inline constexpr std::uint8_t max_command_opcode = opcode_script_prevent_ai;
 [[nodiscard]] std::size_t payload_prefix_size(std::uint8_t opcode) noexcept;
 // The opcode a command is written with: its order kind, or opcode_attack_hardpoint for an attack on one hardpoint (#531).
 [[nodiscard]] std::uint8_t command_opcode(const PlayerCommand& command) noexcept;
+// The opcode of the payload alone: a debug command (opcode 55) wraps it and names it in the flags byte.
+[[nodiscard]] std::uint8_t payload_opcode(const PlayerCommand& command) noexcept;
+// The opcodes a debug command may wrap (see debug_allowed_payload).
+[[nodiscard]] constexpr bool debug_inner_opcode(const std::uint8_t opcode) noexcept {
+    return opcode == 4 || opcode == opcode_credit_grant || opcode == opcode_reveal_all || opcode == opcode_script_invulnerable
+        || opcode == opcode_script_create_object || opcode == opcode_script_despawn || opcode == opcode_script_teleport
+        || opcode == opcode_script_change_owner || opcode == opcode_script_teleport_position;
+}
 [[nodiscard]] std::size_t command_body_size(const PlayerCommand& command) noexcept;
 
 void append_player(std::vector<std::uint8_t>& bytes, const Player& player);

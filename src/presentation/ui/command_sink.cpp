@@ -331,6 +331,35 @@ core::Result<void> CommandScheduler::issue(const TacticalIntent& intent) {
     return core::Result<void>::success();
 }
 
+std::uint64_t CommandScheduler::reserve_sequence() {
+    const std::lock_guard lock(mutex_);
+    return next_sequence_++;
+}
+
+core::Result<void> CommandScheduler::issue_debug(std::vector<tactical::PlayerCommand> commands) {
+    const std::lock_guard lock(mutex_);
+    // Sequences keep issue order in the queue: only reserved ones, ascending, and none an order took after them.
+    std::uint64_t floor = debug_floor_;
+    for (const auto& command : commands) {
+        if (!command.debug || command.key.player_id != player_ || command.key.sequence < floor || command.key.sequence >= next_sequence_
+            || (!queue_.empty() && command.key.sequence <= queue_.back().key.sequence))
+            return core::Result<void>::failure(failure(diagnostic_codes::invalid_intent, "a console command needs a reserved sequence of this player"));
+        floor = command.key.sequence + 1U;
+    }
+    if (intent_epoch_) open_tick_ = std::max(open_tick_, producer_epoch());
+    for (auto& command : commands) {
+        command.key.tick = open_tick_;
+        if (controller_seat_.value != 0) {
+            command.origin = tactical::CommandOrigin::seat;
+            command.issuing_seat = controller_seat_;
+        }
+        queue_.push_back(std::move(command));
+        if (issue_observer_) issue_observer_(queue_.back().key.sequence, open_tick_);
+    }
+    debug_floor_ = floor;
+    return core::Result<void>::success();
+}
+
 void CommandScheduler::discard_unit_orders(const sim::EntityId entity) {
     const std::lock_guard lock(mutex_);
     std::erase_if(queue_, [entity](const auto& command) {

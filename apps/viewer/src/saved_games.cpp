@@ -5,6 +5,7 @@
 #include "eawr/platform/saved_games.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 
+#include <chrono>
 #include <algorithm>
 #include <ctime>
 #include <iomanip>
@@ -132,6 +133,7 @@ std::vector<ui::LoadGameEntry> saved_game_entries(const std::span<const SavedGam
         if (file.last_write_seconds) entry.date_text = calendar.format(time);
         entry.playable = file.problem.empty();
         entry.problem = file.problem;
+        entry.cheated = file.cheated;
         rows.push_back(std::move(row));
     }
     std::stable_sort(rows.begin(), rows.end(), [](const Row& left, const Row& right) { return left.key < right.key; });
@@ -178,6 +180,7 @@ std::vector<SavedGameFile> DirectorySavedGameStore::files(std::string& problem) 
         file.bytes = slot.bytes;
         file.child = slot.child;
         file.skirmish = slot.skirmish;
+        file.cheated = slot.cheated;
         if (slot.diagnostic) file.problem = slot.diagnostic->message;
         else if (filter_ != SavedGameFilter::all && !slot.campaign && !slot.skirmish) file.problem = "This save records no campaign.";
         files.push_back(std::move(file));
@@ -223,6 +226,35 @@ std::optional<mods::ModDescription> saved_game_mod_description(std::span<const s
     // Version 1 is the mod-description section this viewer understands.
     if (!section || section->version != 1) return {};
     return mods::decode_description(section->bytes);
+}
+
+SavedGameModBlock::SavedGameModBlock(std::filesystem::path directory) {
+    read_ = std::async(std::launch::async, [directory = std::move(directory)] {
+        std::map<std::string, Entry> entries;
+        const DirectorySavedGameStore source(directory);
+        const auto utf8 = directory.generic_u8string();
+        for (const auto& row : source.list().entries) {
+            if (!row.playable) continue;
+            const auto bytes = platform::read_saved_game_bytes(std::string(utf8.begin(), utf8.end()), row.file_name);
+            if (!bytes) continue;
+            Entry entry;
+            const auto saved = checkpoint::parse_checkpoint(bytes.value());
+            entry.recorded = saved && saved.value().find(checkpoint::SectionId::mod_list) != nullptr;
+            if (entry.recorded) entry.description = saved_game_mod_description(bytes.value());
+            entries.emplace(row.file_name, std::move(entry));
+        }
+        return entries;
+    }).share();
+}
+
+std::string SavedGameModBlock::text(const std::string_view name, const mods::ModDescription& mounted,
+    const InstalledModNames& installed) const {
+    if (!read_.valid() || read_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return "Mods: reading saved games";
+    const auto& entries = read_.get();
+    const auto found = entries.find(std::string(name));
+    if (found == entries.end()) return "Mods: unavailable";
+    if (!found->second.recorded) return {}; // a skirmish battle save carries no galactic mod list: no mods claim either way (#9023)
+    return saved_game_mod_details(found->second.description, mounted, installed);
 }
 
 core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& request, const mods::ModDescription& mounted) {
@@ -283,6 +315,13 @@ std::string saved_game_mod_details(const std::optional<mods::ModDescription>& de
     const auto installed_name = [&](const mods::DescriptionEntry& entry) {
         return installed && !entry.key.empty() ? installed(entry.key) : std::string{};
     };
+    // The display name of a saved mod: installed-mod data first (modinfo name, then any name source the caller adds to
+    // `installed`), then the name the save carries, the bare id only as a last resort.
+    const auto display_name = [&](const mods::DescriptionEntry& entry) {
+        const auto known = installed_name(entry);
+        const std::string bare_id = entry.key.rfind("workshop:", 0) == 0 ? entry.key.substr(9) : entry.key;
+        return !known.empty() ? known : !generic(entry.name) ? entry.name : !bare_id.empty() ? bare_id : std::string("Unknown mod");
+    };
     std::string text = "Mods:";
     if (description->entries.empty()) text += description->complete ? " None" : " Unknown";
     for (const auto& entry : description->entries) {
@@ -296,9 +335,7 @@ std::string saved_game_mod_details(const std::optional<mods::ModDescription>& de
         const bool mounted_here = !entry.key.empty() && std::any_of(mounted.entries.begin(), mounted.entries.end(), [&](const auto& m) {
             return m.kind == entry.kind && m.key == entry.key; });
         const bool unchecked_row = !missing && !different && !mounted_here;
-        const std::string bare_id = entry.key.rfind("workshop:", 0) == 0 ? entry.key.substr(9) : entry.key;
-        std::string name = !known.empty() ? known : !generic(entry.name) ? entry.name
-            : !bare_id.empty() ? bare_id : "Unknown mod";
+        std::string name = display_name(entry);
         if (known.empty() && missing && generic(entry.name)) name = "Mod not installed: " + name;
         text += "\n- " + name + (missing ? (known.empty() ? " (missing)" : " (installed, not enabled)")
             : different ? " (different version)" : unchecked_row ? " (not checked yet)" : " (installed)");
@@ -309,7 +346,10 @@ std::string saved_game_mod_details(const std::optional<mods::ModDescription>& de
     std::string unchecked;
     for (const auto& finding : findings) {
         if (finding.kind == mods::FindingKind::reordered || finding.kind == mods::FindingKind::extra) continue;
-        unchecked += "\n" + mods::describe_finding(finding);
+        // The line names the mod the way its row does, never by its Workshop id when a name is known.
+        auto line = finding;
+        if (!line.mod.key.empty()) line.mod.name = display_name(line.mod);
+        unchecked += "\n" + mods::describe_finding(line);
     }
     return text + (unchecked.empty() ? std::string("\nDifferent from mounted mods") : "\nNot fully checked:" + unchecked);
 }

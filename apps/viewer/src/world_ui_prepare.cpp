@@ -123,21 +123,27 @@ RID WorldUiView::art_texture(const std::string& name) const {
     return found != component_textures_.end() ? found->second->get_rid() : atlas_.is_valid() ? atlas_->get_rid() : RID{};
 }
 
+void WorldUiView::refresh_owner_roster(const LiveSessionView& live) {
+    owner_shown_ = nullptr;
+    owner_gate_.mark(live.roster_policy());
+    owner_roster_ = live.observer_owners();
+    owner_lines_.clear();
+    owner_pixels_ = 0; // the next hover shapes every line again
+    for (auto& owner : owner_roster_) {
+        Ref<TextLine> line;
+        line.instantiate();
+        owner_lines_.push_back(line);
+        if (const auto* entry = owner_text_ && !owner.text_key.empty() ? owner_text_->find(owner.text_key) : nullptr)
+            owner.name = data::ui::to_utf8(entry->value);
+    }
+}
+
 void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
                           const std::shared_ptr<GodotShaderCache>& shaders) {
     identity_quads_.clear(); // report views borrow the style strings refreshed below
     prepare_waypoints(filesystem, shaders);
     settings_ = ui::world_ui_settings(filesystem);
     unresolved_.insert(unresolved_.end(), settings_.diagnostics.begin(), settings_.diagnostics.end());
-    owner_shown_ = nullptr;
-    owner_roster_ = live.observer_owners();
-    owner_lines_.clear();
-    owner_pixels_ = 0;
-    for (std::size_t index = 0; index < owner_roster_.size(); ++index) {
-        Ref<TextLine> line;
-        line.instantiate();
-        owner_lines_.push_back(line);
-    }
     // WU-51/52: resolve text and fonts once; the reticle pass only selects a cached name.
     std::optional<data::ui::TextDatabase> text_database;
     if (auto loaded = data::ui::load_language_text_database(filesystem, "ENGLISH")) {
@@ -145,10 +151,8 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     } else {
         unresolved_.push_back("hardpoint text: " + core::format_diagnostic(loaded.error()));
     }
-    for (auto& owner : owner_roster_) {
-        if (const auto* entry = text_database && !owner.text_key.empty() ? text_database->find(owner.text_key) : nullptr)
-            owner.name = data::ui::to_utf8(entry->value);
-    }
+    owner_text_ = text_database;
+    refresh_owner_roster(live);
     std::string tooltip_face, tooltip_small_face;
     const auto reticle_art = ui::hardpoint_reticle_art(filesystem);
     reticle_sizes_ = ui::hardpoint_reticle_sizes(filesystem);

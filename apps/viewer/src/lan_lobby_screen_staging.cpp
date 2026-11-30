@@ -21,9 +21,8 @@ void EawrLanLobby::fill_host_seats() {
         }
     }
     // Transport capacity is an upper bound. The staging rows choose actual players (LLB-18).
-    // Campaign hosting retains its separate human-side configuration.
+    // A skirmish room's bound is its largest map's rows; a campaign room does not use it (#8820: a fixed eight, below).
     const auto seat_limit = map ? network_row_count(*map) : 0U;
-    impl_->galactic_seat_limit = seat_limit;
     if (map && impl_->map_index < 0 && page_ == Page::host_options)
         impl_->map_index = static_cast<int>(map - resources_->maps.data());
     if (impl_->host_options.game_type != galactic_game_type) {
@@ -34,24 +33,14 @@ void EawrLanLobby::fill_host_seats() {
         seats->hide();
         if (auto* label = EAWR_CONTROL(EawrUiLabel, "IDC_TEXT_HOST_CLAN")) label->hide();
     } else {
-        // #8130: the room opens with a seat for every playable row of the campaign (2..8) and starts with the humans present, so there is
-        // nothing for the host to choose. Until the campaign list is known, only the human seat ceiling bounds it. #8497: the campaign
-        // is the one the room opens on (the host's last pick), a co-op one sized to its side's human slots.
+        // #8820: nobody decides player slots in advance. A campaign room, LAN or online, always opens at the seat limit (eight), whatever
+        // campaign the host picks and whether or not the campaign list is known yet; the picked campaign only bounds who is admitted, and
+        // the game starts with the humans present (the rest AI).
         seats->hide();
         if (auto* label = EAWR_CONTROL(EawrUiLabel, "IDC_TEXT_HOST_CLAN")) label->hide();
-        // A LAN room reserves the catalog maximum (a campaign pick then changes only admission). An online room is sized as it always
-        // was, to the campaign it opens on: the relay publishes that size, so the online room list reads as before.
-        const bool online = impl_->join_selection.source() == model::LobbySourceKind::online;
-        std::uint32_t capacity = std::min(seat_limit, static_cast<std::uint32_t>(sim::galactic::galactic_max_human_seats));
-        if (impl_->galactic_backend && impl_->galactic_backend->content_ready()) {
-            const auto& campaigns = impl_->galactic_backend->campaigns();
-            capacity = net::galactic_lobby_room_capacity(campaigns, impl_->galactic_host_campaign, online, seat_limit, impl_->staging_dialog_rows);
-            impl_->galactic_capacity_fitted = !online || net::galactic_lobby_host_campaign(campaigns, impl_->galactic_host_campaign) != nullptr;
-        }
-        if (capacity >= 2) {
-            impl_->human_owners.resize(capacity);
-            std::iota(impl_->human_owners.begin(), impl_->human_owners.end(), 1U);
-        }
+        const std::uint32_t capacity = net::galactic_lobby_room_capacity(static_cast<std::uint32_t>(sim::galactic::galactic_max_human_seats));
+        impl_->human_owners.resize(capacity);
+        std::iota(impl_->human_owners.begin(), impl_->human_owners.end(), 1U);
     }
     state_->loading = was_loading;
 }
@@ -113,7 +102,6 @@ void EawrLanLobby::begin_hosting() {
         show_failure(std::string(model::online_failure_text(model::OnlineFailure::password_locked)));
         return;
     }
-    if (impl.host_options.game_type == galactic_game_type && !impl.galactic_capacity_fitted) fill_host_seats(); // the list is known now
     match_->configure_seats(impl.human_owners);
     match_->configure_staging_capacity(true);
     impl.host_port_mapping = state_->port_mapping && state_->port_mapping->is_pressed();
@@ -204,7 +192,6 @@ void EawrLanLobby::open_staging(const bool host, const std::string& game, const 
     for (const BuiltGadget& gadget : dialog.gadgets) ids.push_back(gadget.id);
     state.dialog_rows = model::staging_row_count(ids);
     impl.staging_dialog_rows = state.dialog_rows;
-    impl.capacity_noted = 0;
 
     if (auto* chat = EAWR_CONTROL(EawrUiEdit, "IDC_LAN_CHAT_EDIT")) {
         chat->set_max_length(static_cast<int>(model::lan_chat_max));

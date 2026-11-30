@@ -24,6 +24,14 @@ target_compile_features(core_flat_id_map_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(core_flat_id_map_tests)
 add_test(NAME core_flat_id_map_contracts COMMAND core_flat_id_map_tests)
 
+add_executable(core_heap_compaction_tests heap_compaction_tests.cpp)
+target_link_libraries(core_heap_compaction_tests PRIVATE eawr::core Threads::Threads)
+target_compile_features(core_heap_compaction_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(core_heap_compaction_tests)
+add_test(NAME core_heap_compaction_contracts COMMAND core_heap_compaction_tests)
+add_test(NAME core_heap_compaction_hook_contracts
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_heap_compaction_hook.py")
+
 add_executable(core_perf_diag_tests perf_diag_tests.cpp)
 target_link_libraries(core_perf_diag_tests PRIVATE eawr::core Threads::Threads)
 target_compile_features(core_perf_diag_tests PRIVATE cxx_std_20)

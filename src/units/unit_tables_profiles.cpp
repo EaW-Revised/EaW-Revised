@@ -321,7 +321,8 @@ void Loader::load_planetary_weapon(Object& object, UnitType& unit) {
     weapon.damage = object.fixed("Projectile_Damage", report_, false);
     weapon.inaccuracy = inaccuracy(object, "Targeting_Fire_Inaccuracy");
     // WSW-45: the source's unauthored object turret extents default to 360/180.
-    if (!flag(object, "Fires_Forward", false).value_or(false)) {
+    weapon.fires_forward = flag(object, "Fires_Forward", false).value_or(false);
+    if (!weapon.fires_forward) {
         weapon.cone_width_degrees = object.fixed("Turret_Rotate_Extent_Degrees", report_, false)
             .value_or(Fixed::from_raw(360 * Fixed::scale));
         weapon.cone_height_degrees = object.fixed("Turret_Elevate_Extent_Degrees", report_, false)
@@ -369,7 +370,9 @@ void Loader::read_object_weapon(Object& object, UnitType& unit, const Frames* mo
     weapon.inaccuracy = inaccuracy(object, "Targeting_Fire_Inaccuracy");
     // W-09: Fires_Forward defaults to no; absent extents default to 360/180 degrees
     // (debug build, OW-01, OW-02). Authored extents are compared whole.
-    if (!flag(object, "Fires_Forward", false).value_or(false)) {
+    const bool fires_forward = flag(object, "Fires_Forward", false).value_or(false);
+    weapon.fires_forward = !land && fires_forward; // Land firing keeps its separate integration.
+    if (!fires_forward) {
         weapon.cone_width_degrees = object.fixed("Turret_Rotate_Extent_Degrees", report_, false)
             .value_or(Fixed::from_raw(360 * Fixed::scale));
         weapon.cone_height_degrees = object.fixed("Turret_Elevate_Extent_Degrees", report_, false)
@@ -697,6 +700,7 @@ void Loader::load_team(Object& object, UnitType& unit) {
         record_layers(*team);
         unit.team_type = team->effective.object_id;
         unit.team_movement.max_speed = team->fixed("Max_Speed", report_, false);
+        unit.team_movement.min_speed = team->fixed("Min_Speed", report_, false);
         unit.team_movement.deceleration = team->fixed("OverrideDeceleration", report_, false);
         unit.lua_script = team->text("Lua_Script"); // SOS-01/19: inherited runtime attachment; a blank override keeps the parent's (ML-24)
         unit.unit_ai = has_behavior(*team, "UNIT_AI"); // WTA-29: the runtime container, not the purchase template

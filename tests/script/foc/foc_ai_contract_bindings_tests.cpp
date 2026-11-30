@@ -1775,6 +1775,12 @@ function Create()
     local orphan = Find_Player('NOACCOUNT')
     noaccount = orphan ~= nil and not pcall(function() Create_Generic_Object(ty, {0, 0, 0}, orphan) end)
 end
+-- SSU-10: a station doctrine script creates its hidden upgrade object at the station's own position and owner.
+function Doctrine(object)
+    doctrine = Create_Generic_Object('RESEARCH', object.Get_Position(), object.Get_Owner())
+    doctrine_ok = doctrine.Is_Valid() and doctrine.Get_Type() == Find_Object_Type('RESEARCH')
+        and doctrine.Get_Owner() == object.Get_Owner()
+end
 function Check()
     retained = created.Is_Valid() and prior.Is_Valid()
         and created.Get_Type().Get_Name() == 'RESEARCH'
@@ -1836,6 +1842,19 @@ end
         const auto multiplayer_cost = scripts.value().read_global(1, "cost");
         expect(multiplayer_cost && multiplayer_cost.value() && std::get<Real>(multiplayer_cost.value()->data) == ai::real(137),
             "SSU-04: skirmish cost uses multiplayer data even when the type also has a campaign price");
+        {
+            // SSU-10: the Remake station doctrine call, with the station's own position and owner handles.
+            auth::ScriptEvent doctrine_event;
+            doctrine_event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 1, 0};
+            doctrine_event.target = 1; doctrine_event.kind = auth::ScriptEvent::Kind::call; doctrine_event.name = "Doctrine";
+            doctrine_event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+            expect(scripts.value().submit_event(doctrine_event).has_value(), "SSU-10: doctrine event submits");
+            const auto doctrine = scripts.value().service(executor);
+            expect(doctrine && doctrine.value().diagnostics.empty() && doctrine.value().commands.size() == 1,
+                "SSU-10: a doctrine script creates its upgrade object at the station's position and owner");
+            const auto ok = scripts.value().read_global(1, "doctrine_ok");
+            expect(ok && ok.value() && std::get<bool>(ok.value()->data), "SSU-10: the created doctrine object answers type and owner");
+        }
         std::uint64_t sequence{};
         for (const auto& request : report.value().commands) {
             const auto translated = foc::tactical_ai_detail::translate_order(request);
@@ -2123,6 +2142,13 @@ function Spawn()
         and not pcall(function() Spawn_Special_Weapon('MISSING', p) end)
     oversized_refused = not pcall(function() Spawn_Unit(Find_Object_Type('LARGE'), {0, 0, 0}, p) end)
     empty_refused = not pcall(function() Spawn_Unit(Find_Object_Type('EMPTY'), {0, 0, 0}, p) end)
+    -- Reinforce_Unit (#8632): a block that is not finished in the step that made it, and checked arguments.
+    local reinforcement = Reinforce_Unit(Find_Object_Type('CRAFT'), {9, 9, 0}, p)
+    reinforce_pending = reinforcement ~= nil and reinforcement.IsFinished() == false and reinforcement.Result() == false
+    reinforce_invalid = not pcall(function() Reinforce_Unit('CRAFT', {0, 0, 0}, p) end)
+        and not pcall(function() Reinforce_Unit(Find_Object_Type('CRAFT'), {0, 0, 0}) end)
+        and not pcall(function() Reinforce_Unit(Find_Object_Type('CRAFT'), {0, 0, 0}, 5) end)
+        and not pcall(function() Reinforce_Unit(Find_Object_Type('CRAFT'), 'not a position', p) end)
 end
 )lua").has_value(), "Spawn_Unit: script loads");
         auto scripts = auth::ScriptScheduler::create({}, modules);
@@ -2141,12 +2167,12 @@ end
         expect(report && report.value().diagnostics.empty(), "Spawn_Unit: the call services without a diagnostic");
         if (report) for (const auto& note : report.value().diagnostics) std::cerr << "Spawn_Unit diagnostic: " << note.code << ": " << note.message << "\n";
         if (!report) return;
-        for (const auto* name : {"count_ok", "handles_ok", "grouping_ok", "lookup_ok", "weapon_ok", "invalid", "oversized_refused", "empty_refused"}) {
+        for (const auto* name : {"count_ok", "handles_ok", "grouping_ok", "lookup_ok", "weapon_ok", "invalid", "oversized_refused", "empty_refused", "reinforce_pending", "reinforce_invalid"}) {
             const auto value = scripts.value().read_global(1, name);
             expect(value && value.value() && std::get_if<bool>(&value.value()->data) && *std::get_if<bool>(&value.value()->data), std::string("Spawn_Unit: ") + name);
         }
         // Three creations, then the two commands on the staged ship, in script order.
-        expect(report.value().commands.size() == 5, "Spawn_Unit: creations and same-step commands are queued in script order");
+        expect(report.value().commands.size() == 6, "Spawn_Unit: creations (Reinforce_Unit's included) and same-step commands are queued in script order");
         std::uint64_t sequence{};
         std::uint64_t wing_base{}, ship_base{};
         for (const auto& request : report.value().commands) {
@@ -2225,6 +2251,7 @@ void mod_ai_calls() {
     world.host->setup.content.categories.emplace("ALL", std::numeric_limits<std::uint64_t>::max());
     world.host->setup.content.categories.emplace("ALL32", 0xffffffffULL);
     world.host->setup.content.properties.emplace("PROP_ALL", std::numeric_limits<std::uint64_t>::max());
+    world.host->setup.content.priority_sets.emplace("CUSTOM_SET", 4); // WTA-21
     world.host->types.clear(); world.host->types_by_name.clear();
     for (const auto& type : world.host->setup.content.types) {
         world.host->types.emplace(type.type_id, &type); world.host->types_by_name.emplace(type.name, &type);
@@ -2253,10 +2280,16 @@ void mod_ai_calls() {
         end
         function Unblock(tf) tf.Unblock_Goal_Proposal() end
         function TeamQuery(player) team_value = player.Get_Team() end
-        function SkippedOverride(object)
-            skipped_no_result = object.Set_Targeting_Priorities('Custom_Set') == nil
-            continued = true
+        function TargetSetOk(object)
+            target_set_exact = object.Set_Targeting_Priorities('Custom_Set') == nil
+            target_set_case = object.Set_Targeting_Priorities('cUsToM_sEt') == nil
+            target_set_done = true
         end
+        function TargetSetDead(dead) dead.Set_Targeting_Priorities('Custom_Set') end
+        function TargetSetUnknown(object) object.Set_Targeting_Priorities('No_Such_Set') end
+        function TargetSetNoArgs(object) object.Set_Targeting_Priorities() end
+        function TargetSetNumber(object) object.Set_Targeting_Priorities(5) end
+        function TargetSetTwoArgs(object) object.Set_Targeting_Priorities('Custom_Set', 'Fighter') end
         function Selectable(object, other, dead)
             selectable_type = object.Is_Selectable()
             selectable_other = other.Is_Selectable()
@@ -2272,10 +2305,11 @@ void mod_ai_calls() {
         function AnimBadName(object) object.Play_Animation(5, false) end
         function AnimBadLoop(object) object.Play_Animation('Idle', 'yes') end
         function AnimBadIndex(object) object.Play_Animation('Idle', false, 'x') end
-        function SkippedMethods(tf, object)
-            skipped_tf_priorities = tf.Set_Targeting_Priorities('Custom_Set') == nil
-            methods_continued = true
-        end
+        function TfSetUnknown(tf) tf.Set_Targeting_Priorities('No_Such_Set') end
+        function TfSetNoArgs(tf) tf.Set_Targeting_Priorities() end
+        function TfSetNumber(tf) tf.Set_Targeting_Priorities(5) end
+        function TfSetBadFilter(tf) tf.Set_Targeting_Priorities('Custom_Set', 'No_Such_Filter') end
+        function TfSetThreeArgs(tf) tf.Set_Targeting_Priorities('Custom_Set', 'Fighter', 'More') end
         function LockOne(object) lock_done = object.Lock_Current_Orders() == nil end
         function LockForce(tf) tf.Lock_Current_Orders() lock_force_done = true end
         function InvulnOk(object, dead)
@@ -2285,6 +2319,26 @@ void mod_ai_calls() {
             invuln_dead = dead.Make_Invulnerable(true) == nil
             invuln_done = true
         end
+        function CannotDieOk(object, dead)
+            cannot_die_on = object.Set_Cannot_Be_Killed(true) == nil
+            cannot_die_off = object.Set_Cannot_Be_Killed(false) == nil
+            cannot_die_dead = dead.Set_Cannot_Be_Killed(true) == nil
+            cannot_die_done = true
+        end
+        function SpeedOk(object, dead)
+            speed_set = object.Override_Max_Speed(2.5) == nil
+            speed_clear = object.Override_Max_Speed(false) == nil
+            speed_true = object.Override_Max_Speed(true) == nil
+            speed_text = object.Override_Max_Speed('fast') == nil
+            speed_dead = dead.Override_Max_Speed(2.5) == nil
+            speed_done = true
+        end
+        function SpeedNoArgs(object) object.Override_Max_Speed() end
+        function SpeedNegative(object) object.Override_Max_Speed(-1) end
+        function CannotDieNoArgs(object) object.Set_Cannot_Be_Killed() end
+        function CannotDieTwoArgs(object) object.Set_Cannot_Be_Killed(true, true) end
+        function CannotDieNumber(object) object.Set_Cannot_Be_Killed(1) end
+        function CannotDieNil(object) object.Set_Cannot_Be_Killed(nil) end
         function InvulnNoArgs(object) object.Make_Invulnerable() end
         function InvulnTwoArgs(object) object.Make_Invulnerable(true, true) end
         function InvulnNumber(object) object.Make_Invulnerable(1) end
@@ -2529,11 +2583,51 @@ void mod_ai_calls() {
         && category_absent && category_absent.value() && !std::get<bool>(category_absent.value()->data)
         && property_union && property_union.value() && std::get<bool>(property_union.value()->data),
         "EX-56: authored category and property unions test any matching bit");
-    invoke(1, "SkippedOverride", {auth::Value{auth::Handle{foc::handle_game_object, 10}}}, 1);
-    for (const auto* name : {"continued", "skipped_no_result"}) {
-        const auto value = scripts.value().read_global(1, name);
-        expect(value && value.value() && std::get<bool>(value.value()->data),
-            "EX-59: counted unsupported setter returns no result and allows the caller to continue");
+    // WTA-21 / EX-59: the object's Set_Targeting_Priorities(set) queues one replay command per valid call, with the set's
+    // index; an unknown set, a wrong argument shape and a dead object queue nothing and report a script error.
+    {
+        expect(scripts.value().create_instance(9060, "CALLS.LUA").has_value(), "WTA-21: valid-call instance");
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 9060, sequence++};
+        event.target = 9060; event.kind = auth::ScriptEvent::Kind::call; event.name = "TargetSetOk";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "WTA-21: valid call queues");
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 2,
+            "WTA-21: two valid calls (the set name in any letter case) queue two commands");
+        if (report && report.value().commands.size() == 2) {
+            for (const auto& command : report.value().commands)
+                expect(command.verb == foc::verb_set_targeting_set && command.arguments.size() == 3
+                    && std::get_if<Real>(&command.arguments[2].data) && std::get<Real>(command.arguments[2].data) == ai::real(4),
+                    "WTA-21: each command carries the issuer, the object and the set's index");
+        }
+        for (const auto* name : {"target_set_exact", "target_set_case", "target_set_done"}) {
+            const auto value = scripts.value().read_global(9060, name);
+            expect(value && value.value() && std::get_if<bool>(&value.value()->data) && std::get<bool>(value.value()->data),
+                "WTA-21: valid calls answer nothing and let the script continue");
+        }
+        std::uint64_t bad_instance = 9070;
+        for (const char* bad : {"TargetSetUnknown", "TargetSetNoArgs", "TargetSetNumber", "TargetSetTwoArgs"}) {
+            expect(scripts.value().create_instance(bad_instance, "CALLS.LUA").has_value(), "WTA-21: each failing call has an instance");
+            auth::ScriptEvent failing;
+            failing.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, bad_instance, sequence++};
+            failing.target = bad_instance++; failing.kind = auth::ScriptEvent::Kind::call; failing.name = bad;
+            failing.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}};
+            expect(scripts.value().submit_event(std::move(failing)).has_value(), "WTA-21: bad call queues");
+            const auto bad_report = scripts.value().service(executor);
+            expect(bad_report && bad_report.value().diagnostics.size() == 1 && bad_report.value().commands.empty()
+                && bad_report.value().diagnostics.front().message.find("Set_Targeting_Priorities") != std::string::npos,
+                "WTA-21: an unknown set or a wrong argument shape is a script error naming Set_Targeting_Priorities");
+        }
+        expect(scripts.value().create_instance(9090, "CALLS.LUA").has_value(), "WTA-21: dead-object instance");
+        auth::ScriptEvent dead;
+        dead.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 9090, sequence++};
+        dead.target = 9090; dead.kind = auth::ScriptEvent::Kind::call; dead.name = "TargetSetDead";
+        dead.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 9999}}};
+        expect(scripts.value().submit_event(std::move(dead)).has_value(), "WTA-21: dead call queues");
+        const auto dead_report = scripts.value().service(executor);
+        expect(dead_report && dead_report.value().diagnostics.size() == 1 && dead_report.value().commands.empty(),
+            "WTA-21: a dead object queues no command and reports a script error");
     }
     // WSU-21: Is_Selectable answers the type's SELECTABLE behaviour; a dead object answers nothing.
     world.host->setup.content.types.front().selectable = true;
@@ -2563,11 +2657,21 @@ void mod_ai_calls() {
             && report.value().diagnostics.front().message.find("Play_Animation") != std::string::npos,
             "TL-02: a wrong argument count or type is a script error naming Play_Animation");
     }
-    invoke(1, "SkippedMethods", {force(1), auth::Value{auth::Handle{foc::handle_game_object, 10}}}, 1);
-    for (const auto* name : {"skipped_tf_priorities", "methods_continued"}) {
-        const auto value = scripts.value().read_global(1, name);
-        expect(value && value.value() && std::get_if<bool>(&value.value()->data) && std::get<bool>(value.value()->data),
-            "EX-59: TaskForce targeting diagnoses its skip, returns no result and continues");
+    // WTA-21: the TaskForce's Set_Targeting_Priorities is hosted (its staged effect is tested with the engine). Here only its
+    // script errors are checked (an unknown set or filter, a wrong argument shape): each is a script error naming the call
+    // and queues nothing.
+    std::uint64_t tf_instance = 9100;
+    for (const char* bad : {"TfSetUnknown", "TfSetNoArgs", "TfSetNumber", "TfSetBadFilter", "TfSetThreeArgs"}) {
+        expect(scripts.value().create_instance(tf_instance, "CALLS.LUA").has_value(), "WTA-21: each failing TaskForce call has an instance");
+        auth::ScriptEvent failing;
+        failing.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, tf_instance, sequence++};
+        failing.target = tf_instance++; failing.kind = auth::ScriptEvent::Kind::call; failing.name = bad;
+        failing.arguments = {force(1)};
+        expect(scripts.value().submit_event(std::move(failing)).has_value(), "WTA-21: bad TaskForce call queues");
+        const auto bad_report = scripts.value().service(executor);
+        expect(bad_report && bad_report.value().diagnostics.size() == 1 && bad_report.value().commands.empty()
+            && bad_report.value().diagnostics.front().message.find("Set_Targeting_Priorities") != std::string::npos,
+            "WTA-21: an unknown set or filter or a wrong argument shape is a script error naming Set_Targeting_Priorities");
     }
     // TL-03: Make_Invulnerable(bool) queues one replay command per valid call (a dead object queues none);
     // every other argument shape is a script error naming the call and queues nothing.
@@ -2605,6 +2709,78 @@ void mod_ai_calls() {
             expect(bad_report && bad_report.value().diagnostics.size() == 1 && bad_report.value().commands.empty()
                 && bad_report.value().diagnostics.front().message.find("Make_Invulnerable") != std::string::npos,
                 "TL-03: a wrong argument count or type is a script error naming Make_Invulnerable and queues no command");
+        }
+    }
+    // SCK-01: Set_Cannot_Be_Killed(bool) queues one replay command per valid call (a dead object queues none); every
+    // other argument shape is a script error naming the call and queues nothing.
+    {
+        expect(scripts.value().create_instance(9020, "CALLS.LUA").has_value(), "SCK-01: valid-call instance");
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 9020, sequence++};
+        event.target = 9020; event.kind = auth::ScriptEvent::Kind::call; event.name = "CannotDieOk";
+        event.arguments = {object_handle, auth::Value{auth::Handle{foc::handle_game_object, 9999}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "SCK-01: valid call queues");
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 2,
+            "SCK-01: two valid calls on a live object queue two commands and the dead object queues none");
+        if (report && report.value().commands.size() == 2) {
+            const bool flags[] = {true, false};
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto& command = report.value().commands[i];
+                expect(command.verb == foc::verb_set_cannot_be_killed && command.arguments.size() == 3
+                    && std::get_if<bool>(&command.arguments[2].data) && std::get<bool>(command.arguments[2].data) == flags[i],
+                    "SCK-01: each command carries the issuer, the object and the requested flag");
+            }
+        }
+        const auto done = scripts.value().read_global(9020, "cannot_die_done");
+        expect(done && done.value() && std::get_if<bool>(&done.value()->data) && std::get<bool>(done.value()->data),
+            "SCK-01: valid calls answer nothing and let the script continue");
+        std::uint64_t bad_instance = 9030;
+        for (const char* bad : {"CannotDieNoArgs", "CannotDieTwoArgs", "CannotDieNumber", "CannotDieNil"}) {
+            expect(scripts.value().create_instance(bad_instance, "CALLS.LUA").has_value(), "SCK-01: each failing call has an instance");
+            auth::ScriptEvent failing;
+            failing.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, bad_instance, sequence++};
+            failing.target = bad_instance++; failing.kind = auth::ScriptEvent::Kind::call; failing.name = bad;
+            failing.arguments = {object_handle};
+            expect(scripts.value().submit_event(std::move(failing)).has_value(), "SCK-01: bad call queues");
+            const auto bad_report = scripts.value().service(executor);
+            expect(bad_report && bad_report.value().diagnostics.size() == 1 && bad_report.value().commands.empty()
+                && bad_report.value().diagnostics.front().message.find("Set_Cannot_Be_Killed") != std::string::npos,
+                "SCK-01: a wrong argument count or type is a script error naming Set_Cannot_Be_Killed and queues no command");
+        }
+    }
+    // SMS-01: Override_Max_Speed(number | false) queues one replay command for a number and one for false; true and a string
+    // change nothing; no argument and a negative number are script errors; a dead object queues none.
+    {
+        expect(scripts.value().create_instance(9040, "CALLS.LUA").has_value(), "SMS-01: valid-call instance");
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, 9040, sequence++};
+        event.target = 9040; event.kind = auth::ScriptEvent::Kind::call; event.name = "SpeedOk";
+        event.arguments = {object_handle, auth::Value{auth::Handle{foc::handle_game_object, 9999}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "SMS-01: valid call queues");
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 2,
+            "SMS-01: a number and false queue two commands; true, a string and the dead object queue none");
+        if (report && report.value().commands.size() == 2)
+            expect(report.value().commands.front().verb == foc::verb_override_max_speed
+                && std::get_if<Real>(&report.value().commands.front().arguments[2].data)
+                && std::get_if<bool>(&report.value().commands.back().arguments[2].data),
+                "SMS-01: the commands carry the speed and the clear");
+        const auto done = scripts.value().read_global(9040, "speed_done");
+        expect(done && done.value() && std::get_if<bool>(&done.value()->data) && std::get<bool>(done.value()->data),
+            "SMS-01: valid calls answer nothing and let the script continue");
+        std::uint64_t bad_instance = 9050;
+        for (const char* bad : {"SpeedNoArgs", "SpeedNegative"}) {
+            expect(scripts.value().create_instance(bad_instance, "CALLS.LUA").has_value(), "SMS-01: each failing call has an instance");
+            auth::ScriptEvent failing;
+            failing.key = {scripts.value().completed_tick() + 1, foc::producer_foc_engine, bad_instance, sequence++};
+            failing.target = bad_instance++; failing.kind = auth::ScriptEvent::Kind::call; failing.name = bad;
+            failing.arguments = {object_handle};
+            expect(scripts.value().submit_event(std::move(failing)).has_value(), "SMS-01: bad call queues");
+            const auto bad_report = scripts.value().service(executor);
+            expect(bad_report && bad_report.value().diagnostics.size() == 1 && bad_report.value().commands.empty()
+                && bad_report.value().diagnostics.front().message.find("Override_Max_Speed") != std::string::npos,
+                "SMS-01: a missing or negative speed is a script error naming Override_Max_Speed and queues no command");
         }
     }
     // HD-30: Take_Damage(amount[, hardpoint name]) queues one scripted-damage command per valid call: the
@@ -3169,6 +3345,44 @@ void category_team_table_order() {
                 && levelled.players[2].difficulty == sim::tactical::AiLevel::hard
                 && levelled.players[3].difficulty == sim::tactical::AiLevel::normal,
             "WTA-47: ai_setup gives each lobby AI its slot's level, and a human stays Normal");
+    }
+    {
+        // BHR-01: the setup lists the hint-bearing placements (HINT behaviour or a stored hint string) in record order.
+        skirmish::StartInputs inputs;
+        const auto placed = [](const std::uint32_t record, const char* type, const bool hint_behavior, const char* hint, const bool at) {
+            eawr::battle::MapPlacement placement;
+            placement.record = record;
+            placement.type = type;
+            placement.hint_behavior = hint_behavior;
+            placement.hint = hint;
+            if (at) placement.position = eawr::sim::math::Vec3{eawr::sim::math::Fixed::from_integer(5).value(), {}, {}};
+            return placement;
+        };
+        inputs.placements = {placed(0, "Generic_Marker_Space", true, "Gate", true), placed(1, "Some_Prop", false, "", true),
+            placed(2, "Generic_Marker_Space", true, "", true), placed(3, "Generic_Marker_Space", true, "NoPosition", false),
+            placed(4, "Patrol_Marker", true, "Gate", true), placed(5, "Story_Zone", false, "Zone", true),
+            placed(6, "Placed_Walker", false, "Guard", true)};
+        skirmish::SkirmishStart start;
+        eawr::battle::StartUnit walker;
+        walker.state.entity_id = 77;
+        walker.type = "Placed_Walker";
+        walker.role = eawr::battle::UnitRole::map_object;
+        walker.record = 6;
+        start.units.push_back(walker);
+        const auto hinted = skirmish::ai_setup(start, inputs, tables);
+        expect(hinted.hint_objects_hosted && hinted.hint_objects.size() == 5
+                && hinted.hint_objects[0].hint == "Gate" && hinted.hint_objects[1].hint.empty()
+                && hinted.hint_objects[2].hint == "Gate" && hinted.hint_objects[2].type == skirmish::type_id("Patrol_Marker")
+                && hinted.hint_objects[3].hint == "Zone" && hinted.hint_objects[3].type == skirmish::type_id("Story_Zone")
+                && hinted.hint_objects[0].type == skirmish::type_id("Generic_Marker_Space"),
+            "BHR-01: ai_setup lists the hint-bearing placements that stand somewhere, in map order, and marks map hints hosted");
+        expect(hinted.hint_objects[0].entity == (foc::hint_object_namespace | 1U)
+                && hinted.hint_objects[2].entity == (foc::hint_object_namespace | 3U)
+                && hinted.hint_objects[0].position && hinted.hint_objects[0].position->x == eawr::sim::math::Fixed::from_integer(5).value(),
+            "BHR-01: a marker's reference follows its list position, and it stands where the map puts it");
+        expect(hinted.hint_objects[4].entity == 77 && hinted.hint_objects[4].hint == "Guard" && !hinted.hint_objects[4].position
+                && hinted.hint_objects[4].type == skirmish::type_id("Placed_Walker"),
+            "BHR-01: a placement that became a simulation object is that object (no row, no position)");
     }
 }
 
@@ -4146,7 +4360,7 @@ void battle_object_bindings() {
         function SfxThree(ship) ship.Play_SFX_Event('A', 1, 2) end
         function SfxName(ship) ship.Play_SFX_Event(7) end
         function SfxTime(ship) ship.Play_SFX_Event('A', 'x') end
-        function CaptureOk(cap) disable_nil = cap.Disable_Capture(true) == nil end
+        function CaptureOk(cap) disable_nil = cap.Disable_Capture(true) == nil and cap.Disable_Capture(false) == nil end
         function CaptureNone(ship) ship.Disable_Capture(true) end
         function CaptureCount(cap) cap.Disable_Capture() end
         function CaptureType(cap) cap.Disable_Capture(1) end
@@ -4211,8 +4425,9 @@ void battle_object_bindings() {
     bad("SfxName", ship, "Play_SFX_Event", "TL-05: a non-string name is a script error");
     bad("SfxTime", ship, "Play_SFX_Event", "TL-05: a non-number second argument is a script error");
     const auto capture_ok = call("CaptureOk", {cap});
-    expect(names(capture_ok, "Disable_Capture", auth::codes::unsupported_api) && flag(capture_ok, "disable_nil"),
-        "TL-06: a capture point accepts Disable_Capture with an unsupported_api note");
+    expect(capture_ok.diagnostics.empty() && flag(capture_ok, "disable_nil")
+            && capture_ok.verbs == std::vector<std::string>{std::string(foc::verb_disable_capture), std::string(foc::verb_disable_capture)},
+        "SCP-01: a capture point queues one replay command per valid Disable_Capture call and notes nothing");
     bad("CaptureNone", ship, "Disable_Capture", "TL-06: a type without the capture-point behaviour is a script error");
     bad("CaptureCount", cap, "Disable_Capture", "TL-06: a missing flag is a script error");
     bad("CaptureType", cap, "Disable_Capture", "TL-06: a non-Boolean flag is a script error");
@@ -4303,6 +4518,14 @@ void layering_object_bindings() {
             ship.Cinematic_Hyperspace_In(1)
             ship.Set_Selectable(true)
             done = true
+        end
+        function Cancelled(ship)
+            before_x = ship.Get_Position().Get_XYZ()
+            ship.Cancel_Hyperspace()
+            after_x, after_y, after_z = ship.Get_Position().Get_XYZ()
+            ship.Teleport(Create_Position(after_x, after_y, after_z + 40))
+            ship.Cinematic_Hyperspace_In(1)
+            late_x = ship.Get_Position().Get_XYZ()
         end
         function Objects(ship, other) ship.Teleport(other) object_teleport = true end
         function TeleportNone(ship) ship.Teleport() end
@@ -4458,6 +4681,29 @@ void layering_object_bindings() {
             const auto round = encoded ? t::decode_command_body(encoded.value(), layered) : eawr::core::Result<t::PlayerCommand>::failure(encoded.error());
             expect(encoded && round && round.value() == command, "layering: opcodes 44, 45, 47 and 48 round-trip");
         }
+    }
+    // TL-17 (legacy #8799): the original cancel acts at once, so an arriving ship that cancels and then reads its position
+    // reads its arrival's exit (and the layering teleport lands there), not the lane point the completed view still holds.
+    // A ship that is not arriving, and a read after a later staged move, answer the view's position.
+    for (const bool arriving : {true, false}) {
+        if (arriving) world.view->units.front().arrival_exit = eawr::sim::math::Vec3{q(900), q(800), q(0)};
+        const auto cancelled = call("Cancelled", {ship});
+        world.view->units.front().arrival_exit.reset();
+        const auto x = arriving ? 900 : 100, y = arriving ? 800 : -200, z = arriving ? 0 : 30;
+        expect(cancelled.diagnostics.empty() && number(cancelled, "before_x") == ai::real(100) && number(cancelled, "after_x") == ai::real(x)
+            && number(cancelled, "after_y") == ai::real(y) && number(cancelled, "after_z") == ai::real(z),
+            arriving ? "TL-17: Get_Position after a staged Cancel_Hyperspace answers the arrival exit"
+                     : "TL-17: a ship that is not arriving keeps its position after Cancel_Hyperspace");
+        expect(number(cancelled, "late_x") == ai::real(100), "TL-17: a later staged hyperspace-in ends the exit answer");
+        const auto teleport = std::find_if(cancelled.commands.begin(), cancelled.commands.end(),
+            [](const auth::ScriptCommand& command) { return command.verb == foc::verb_teleport_position; });
+        std::optional<t::ScriptTeleportPositionPayload> point;
+        if (teleport != cancelled.commands.end()) {
+            if (const auto translated = foc::tactical_ai_detail::translate_order(*teleport))
+                if (const auto* payload = std::get_if<t::ScriptTeleportPositionPayload>(&translated.value().payload)) point = *payload;
+        }
+        expect(point && point->position.x == q(x) && point->position.y == q(y) && point->position.z == q(z + 40),
+            "TL-17: the layering teleport after a cancel lands on the exit plus its height");
     }
     const auto to_object = call("Objects", {ship, fixed});
     expect(to_object.diagnostics.empty() && flag(to_object, "object_teleport") && to_object.commands.size() == 1,

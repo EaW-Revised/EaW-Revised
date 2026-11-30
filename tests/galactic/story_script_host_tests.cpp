@@ -871,9 +871,20 @@ end
 
 // NEW-L22: the debug sinks have no effect and fault nothing.
 void debug_sinks(const std::filesystem::path& root) {
-    auto run = run_scripted(root, "sinks", "function main()\n_ScriptMessage(\"a\")\n_OuputDebug(\"b\")\n_CustomScriptMessage(\"f\", \"c\")\n_MessagePopup(\"d\")\nDumpCallStack()\nObject = nil\nTarget = nil\nBudget = nil\nFreeStore = nil\nPlayerObject = nil\nDone = true\nend\n");
+    auto run = run_scripted(root, "sinks", "function main()\n_ScriptMessage(\"a\")\n_OuputDebug(\"b\")\n_CustomScriptMessage(\"f\", \"c\")\n_MessagePopup(\"d\")\nObject = nil\nTarget = nil\nBudget = nil\nFreeStore = nil\nPlayerObject = nil\nDone = true\nend\n");
     expect(flag_global(run, "Done") && count_code(run.first, auth::codes::script_error) == 0 && count_code(run.first, auth::codes::missing_api) == 0,
         "the debug sinks run without effect or fault");
+    // GOL-20: the stock library's ScriptError sends its message through _ScriptMessage, then concatenates the text
+    // DumpCallStack() answers. The call answers a string (the concatenation would fault on nil), and the message is reported
+    // once as a diagnostic of the instance; a DumpCallStack with no message before it reports nothing.
+    auto errored = run_scripted(root, "script_error",
+        "function main()\n_ScriptMessage(\"first\")\n_ScriptMessage(\"Planet table is empty\")\nStack = DumpCallStack()\n"
+        "Joined = Stack .. \"\\n\"\nAgain = DumpCallStack()\nDone = true\nend\n");
+    int named = 0;
+    for (const auto& diagnostic : errored.first.diagnostics)
+        if (diagnostic.code == std::string(auth::codes::script_error) && diagnostic.message == "ScriptError: Planet table is empty") ++named;
+    expect(flag_global(errored, "Done") && named == 1 && errored.first.diagnostics.size() == 1,
+        "DumpCallStack answers text and reports the last _ScriptMessage once; a second call without a message reports nothing");
 }
 
 // RGC-192..196: which stream every call draws from, told by where the game stream stands after it.
@@ -1205,6 +1216,95 @@ end
         newer.id = 41;
     }
 }
+// GOL-11 for the story scripts (Halo GC, EAWR-SCRIPT-0215): Find_All_Objects_Of_Type is bound in the story host once the setup
+// hands it the object query vocabulary. It filters the completed world's live actors by player, category/property mask or original
+// type (name or handle) like the object scripts' query, answers ascending identity, and stays unbound (named fault) without it.
+void story_find_all_objects(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const auto base = world.snapshot();
+    const auto actor = [](std::uint64_t id, gc::TypeId type, gc::PlayerId owner) {
+        gc::CensusObject row{}; row.id = id; row.original_type = row.current_type = type; row.owner = owner; return row;
+    };
+    auto dead = actor(35, 70, 1); dead.dead = true;
+    auto pending = actor(36, 70, 1); pending.delete_pending = true;
+    gc::NativeSnapshotChanges changes;
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::vector<gc::CensusObject>{
+        actor(44, 71, 1), actor(40, 70, 1), actor(42, 70, 2), dead, pending, actor(41, 72, 2)});
+    const std::shared_ptr<const gc::GalacticSnapshot> published = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Copper", "Indigo"};
+    players.players = {{1, "Copper"}, {2, "Indigo"}};
+    players.types = {{"Hero_Probe", 70}, {"Gain_Structure", 71}, {"Plain_Ship", 72}};
+    auto catalog = std::make_shared<cpn::GalacticObjectQueryCatalog>();
+    catalog->categories = {{"STRUCTURE", 1}, {"FRIGATE", 2}, {"YEARLYMORALEGAIN", 4}};
+    catalog->properties = {{"ISRUSHTARGET", 1}};
+    catalog->types = {{70, {70, "Hero_Probe", 2, 0, true}}, {71, {71, "Gain_Structure", 1 | 4, 0, true}}, {72, {72, "Plain_Ship", 2, 0, true}}};
+    for (const auto& [id, type] : catalog->types) {
+        std::string upper = type.name;
+        for (char& c : upper) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+        catalog->names.emplace(std::move(upper), id);
+    }
+    players.object_query_catalog = catalog;
+    // The script reduces each answer to the owners of its objects in answer order ("C" Copper, "I" Indigo), so the test reads
+    // plain strings; the order is checked against Find_First_Object (the lowest live identity of a type).
+    const auto owners = [](Scripted& run, std::string_view name) {
+        const auto value = take(run.scripts.read_global(run.instance, name));
+        const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
+        return text ? *text : std::string("<missing>");
+    };
+    const eawr::sim::InlineExecutor executor;
+    auto run = run_scripted(root, "find_all", R"LUA(
+function Owners(list)
+    local copper = Find_Player("Copper")
+    local out = ""
+    for _, o in ipairs(list) do
+        if rawequal(o.Get_Owner(), copper) then out = out .. "C" else out = out .. "I" end
+    end
+    return out
+end
+function main()
+    local copper = Find_Player("Copper")
+    local by_type = Find_All_Objects_Of_Type("hero_probe")
+    local mask = Find_All_Objects_Of_Type(Find_Player("Indigo"), "Structure | Frigate")
+    ByType = Owners(by_type)
+    ByHandle = Owners(Find_All_Objects_Of_Type(Find_Object_Type("Hero_Probe")))
+    ByPlayer = Owners(Find_All_Objects_Of_Type(copper))
+    Gain = Owners(Find_All_Objects_Of_Type(copper, "YearlyMoraleGain"))
+    Mask = Owners(mask)
+    Both = Owners(Find_All_Objects_Of_Type(copper, "Hero_Probe"))
+    NoMatch = Owners(Find_All_Objects_Of_Type(copper, "IsRushTarget"))
+    FirstIsLowest = rawequal(by_type[1], Find_First_Object("Hero_Probe")) and rawequal(mask[1], Find_First_Object("Plain_Ship"))
+    SameObject = rawequal(mask[2], by_type[2])
+end
+)LUA", false, 4242, executor, players, [&] { return published; });
+    expect(run.first.diagnostics.empty(), "Find_All_Objects_Of_Type runs in a story script without a fault");
+    expect(owners(run, "ByType") == "CI" && owners(run, "ByHandle") == "CI",
+        "by original type, by name or handle: the live actors (identities 40 and 42; the dead and removal-pending ones left out)");
+    expect(flag_global(run, "FirstIsLowest") && flag_global(run, "SameObject"),
+        "the answer is in ascending identity and its wrappers are the interned ones Find_First_Object returns");
+    expect(owners(run, "ByPlayer") == "CC", "a player alone selects that player's live actors (40 and 44)");
+    expect(owners(run, "Gain") == "C" && owners(run, "Mask") == "II",
+        "a category flag (the mod's YearlyMoraleGain) and an or-mask select through the type's category bits");
+    expect(owners(run, "Both") == "C" && owners(run, "NoMatch").empty(),
+        "player and type combine; a property nothing carries answers an empty table");
+
+    // A name that is no type, category or property is a fault of the asking thread, named; it is never an empty answer.
+    auto bad = run_scripted(root, "find_all_bad", "function main() Find_All_Objects_Of_Type(\"No_Such_Name\") end\n", false, 4242, executor, players,
+        [&] { return published; });
+    bool refused = false;
+    for (const auto& diagnostic : bad.first.diagnostics) refused = refused || diagnostic.message.find("Find_All_Objects_Of_Type: invalid filter 1") != std::string::npos;
+    expect(refused, "an unknown filter name is a named script fault");
+
+    // No vocabulary: the call keeps its named unbound fault, as before.
+    cpn::GalacticStoryPlayers bare = players; bare.object_query_catalog.reset();
+    auto unbound = run_scripted(root, "find_all_unbound", "function main() Find_All_Objects_Of_Type(\"Hero_Probe\") end\n", false, 4242, executor, bare,
+        [&] { return published; });
+    bool named = false;
+    for (const auto& diagnostic : unbound.first.diagnostics) named = named || diagnostic.message.find("Find_All_Objects_Of_Type is unbound") != std::string::npos;
+    expect(named, "without the object query vocabulary the story call still reports the unbound API");
+}
 // #7132: Player.Get_Credits / Get_Tech_Level read the published economy; Set_Tech_Level / Lock_Tech / Unlock_Tech stage one story-effect
 // command each (the session applies it through the story reward provider, tested in story_player_effects_tests). A bad argument is a
 // named fault of that script thread and stages nothing. A restored scheduler carries on from the same point on every worker count.
@@ -1428,6 +1528,49 @@ function main() Object.Despawn(); coroutine.yield(true) end
     expect(log->actions.size() == 2 && log->actions[0].ends_with("/99") && log->actions[1].ends_with("/40")
         && restored_log->actions == log->actions && take(restored.state_hash()) == take(scripts.state_hash()),
         "object scripts run in reverse registration order before and after restore");
+}
+
+// GOL-20 on the object-script host: the same sinks, so an object script that ends itself with the stock library's ScriptError
+// sequence gets text back from DumpCallStack and its message is reported once as a diagnostic.
+void object_script_error_message(const std::filesystem::path& root) {
+    const auto data = root / "object_error" / "loose";
+    std::filesystem::remove_all(root / "object_error");
+    write(data / "scripts" / "gameobject" / "failing.lua", R"LUA(
+function Base_Definitions() ServiceRate = 0 end
+function main()
+    _ScriptMessage("Object script check failed")
+    local stack = DumpCallStack()
+    Joined = stack .. "\n"
+    _ScriptMessage(stack)
+    Again = DumpCallStack()
+    Done = true
+    coroutine.yield(true)
+end
+)LUA");
+    eawr::vfs::MountSpec mount; mount.layer_id = "object-error"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const std::vector<std::pair<eawr::sim::galactic::TypeId, std::string>> types{{7, "Failing"}};
+    const auto content = take(cpn::GalacticObjectScripts::load(files, types));
+    auth::SessionConfig config; config.galactic_clock = true;
+    auto scripts = take(content->create_scheduler(config));
+    take(cpn::register_galactic_object_bindings(scripts, {}));
+    eawr::sim::galactic::CensusObject object{}; object.id = 40; object.original_type = object.current_type = 7;
+    const eawr::sim::InlineExecutor executor;
+    take(content->reconcile(scripts, std::vector{object}, executor));
+    // main first runs on an object's first admitted turn, which may be the second service (GOL-05/06): take both reports.
+    auto report = take(content->service(scripts, 1, executor));
+    const auto later = take(content->service(scripts, 2, executor));
+    report.diagnostics.insert(report.diagnostics.end(), later.diagnostics.begin(), later.diagnostics.end());
+    int named = 0;
+    for (const auto& diagnostic : report.diagnostics)
+        if (diagnostic.code == std::string(auth::codes::script_error) && diagnostic.message == "ScriptError: Object script check failed") ++named;
+    const auto done = take(scripts.read_global((std::uint64_t{1} << 40) + 40, "Done"));
+    std::string seen;
+    for (const auto& diagnostic : report.diagnostics) seen += " [" + diagnostic.code + ": " + diagnostic.message + "]";
+    expect(done && std::get_if<bool>(&done->data) && *std::get_if<bool>(&done->data),
+        "the object script ran to its end (diagnostics:" + seen + ")");
+    expect(named == 1 && report.diagnostics.size() == 1,
+        "an object script gets text from DumpCallStack and its ScriptError message is reported once (diagnostics:" + seen + ")");
 }
 
 void unplaced_type_identities() {
@@ -2185,6 +2328,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         game_mode_and_human(root / "human-mode");
         planet_lookup(root / "planets");
         live_object_and_difficulty(root / "objects");
+        story_find_all_objects(root / "find_all");
         player_economy_and_effects(root / "effects");
         advisor_hints_stub(root / "hints");
         spawn_bindings(root / "spawn");
@@ -2195,6 +2339,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         object_perception_unavailable();
         object_sale_bindings();
         object_registration_order(root);
+        object_script_error_message(root);
         object_start_time_bindings(root);
         unplaced_type_identities();
         attached_object_calls_native(root / "attached-object");

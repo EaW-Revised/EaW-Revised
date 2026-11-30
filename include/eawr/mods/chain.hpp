@@ -30,6 +30,7 @@ struct ModInfo {
     std::optional<std::string> version;
     std::optional<Dependencies> dependencies; // absent permits lower-confidence fallback
     ModRole role = ModRole::unknown; // EAWR extension: role = parent-only | playable
+    std::vector<std::string> dropped_fields; // optional fields with a wrong type/value: ignored, also removed from `metadata`
 };
 [[nodiscard]] std::optional<ModInfo> parse_modinfo(std::string_view text);
 struct KnownChain {

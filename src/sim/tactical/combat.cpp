@@ -55,6 +55,18 @@ const CombatProfile* CombatTable::find(const TypeId type_id) const noexcept {
     return found != profiles.end() && found->type_id == type_id ? &*found : nullptr;
 }
 
+std::optional<std::uint32_t> CombatTable::find_priority_set(const std::string_view name) const noexcept {
+    const auto same = [](const std::string_view left, const std::string_view right) noexcept {
+        return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(), [](const char a, const char b) {
+            const auto lower = [](const char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; };
+            return lower(a) == lower(b);
+        });
+    };
+    for (std::size_t index = 0; index < priority_set_ids.size(); ++index)
+        if (same(priority_set_ids[index], name)) return static_cast<std::uint32_t>(index);
+    return std::nullopt;
+}
+
 const CombatProfile* CombatTable::find_target_type(const TypeId type_id) const noexcept {
     if (const auto* active = find(type_id)) return active;
     const auto found = std::lower_bound(retaliation_team_types.begin(), retaliation_team_types.end(), type_id,

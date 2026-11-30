@@ -93,6 +93,9 @@ public:
     // A campaign the host started itself (a multiplayer lobby's launch, which never passes through the shell's
     // own campaign launcher) owns the frame: the demo battle stops and the menus leave it, as for a launcher start.
     void campaign_started_by_host();
+    // #8590: the host is about to build a campaign the shell did not launch (the lobby's launch): releases the
+    // menu's decoded images first, as the shell's own launchers do, so the campaign build does not stack on them.
+    void release_menu_images();
     // The host's input and window focus, for the attract's idle clock (MAT-06).
     void input(const godot::Ref<godot::InputEvent>& event);
     void window_activated();

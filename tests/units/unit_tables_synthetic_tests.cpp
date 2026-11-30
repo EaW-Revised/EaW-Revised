@@ -844,6 +844,9 @@ void object_weapon_defaults() {
              std::tuple{std::string{"<Turret_Rotate_Extent_Degrees>45</Turret_Rotate_Extent_Degrees>"}, 45, 180},
              std::tuple{std::string{"<Turret_Elevate_Extent_Degrees>45</Turret_Elevate_Extent_Degrees>"}, 360, 45},
              std::tuple{std::string{"<Fires_Forward>no</Fires_Forward>"}, 360, 180},
+             std::tuple{std::string{"<Variant_Of_Existing_Type>Facing_Base</Variant_Of_Existing_Type>"}, 0, 0},
+             std::tuple{std::string{"<Variant_Of_Existing_Type>Facing_Base</Variant_Of_Existing_Type>"
+                                   "<Fires_Forward>no</Fires_Forward>"}, 360, 180},
              std::tuple{std::string{"<Fires_Forward>yes</Fires_Forward>"
                                    "<Turret_Rotate_Extent_Degrees>45</Turret_Rotate_Extent_Degrees>"
                                    "<Turret_Elevate_Extent_Degrees>45</Turret_Elevate_Extent_Degrees>"}, 0, 0}}) {
@@ -851,6 +854,7 @@ void object_weapon_defaults() {
         auto xml = units_xml("3600", "Unit_Select_Test");
         const auto begin = xml.find("<SpaceUnit Name=\"Test_Fighter\">");
         xml.insert(begin + std::string_view{"<SpaceUnit Name=\"Test_Fighter\">"}.size(), tags);
+        xml.insert(begin, "<SpaceUnit Name=\"Facing_Base\"><Fires_Forward>Yes</Fires_Forward></SpaceUnit>");
         write_fixture(tree.root, xml);
         const auto loaded = load(tree.root, models(-40.0F));
         if (!loaded.tables) continue;
@@ -861,6 +865,17 @@ void object_weapon_defaults() {
         expect(weapon.cone_width_degrees == (yaw == 0 ? std::nullopt : std::optional{Fixed::from_raw(raw(yaw))})
                    && weapon.cone_height_degrees == (pitch == 0 ? std::nullopt : std::optional{Fixed::from_raw(raw(pitch))}),
                "W-09: absent Fires_Forward and extents use independent defaults; explicit yes skips the cone");
+        expect(weapon.fires_forward == (yaw == 0), "OW-04: retained facing flag honors inheritance and false override");
+        const auto combat = eawr::units::combat_table(*loaded.tables);
+        const auto* profile = combat ? combat.value().find(eawr::assets::object_type_crc("Test_Fighter")) : nullptr;
+        expect(profile && std::any_of(profile->weapons.begin(), profile->weapons.end(), [&](const auto& value) {
+            return value.hardpoint == eawr::sim::tactical::object_weapon && value.fires_forward == weapon.fires_forward;
+        }),
+            "OW-04: loaded flag reaches the object combat profile");
+        auto cleared = *loaded.tables;
+        for (auto& value : cleared.units) if (value.weapon) value.weapon->fires_forward = false;
+        expect((eawr::units::content_identity(cleared) == eawr::units::content_identity(*loaded.tables)) == (yaw != 0),
+            "OW-04: only the effective true flag adds to immutable content identity");
     }
 }
 

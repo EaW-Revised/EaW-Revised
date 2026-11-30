@@ -157,6 +157,9 @@ public:
         std::shared_ptr<const void> lifetime{std::make_shared<const int>(0)};
         bool owns_pause{};
         std::vector<PendingBattleInput> controller_inputs;
+        // #8454, observation only: the battle script faults already logged for this battle (code, message), bounded.
+        static constexpr std::size_t max_reported_script_faults = 64;
+        std::set<std::pair<std::string, std::string>> reported_script_faults;
         std::string context_hash() const;
     };
     struct Layer {

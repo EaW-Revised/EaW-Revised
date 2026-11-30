@@ -92,42 +92,66 @@ void add_unique_warning(ModRecord& record, std::string code, const std::string& 
     for (const auto& w : record.warnings) if (w.code == code && w.message.ends_with(suffix)) return;
     record.warnings.push_back({std::move(code), record.name + suffix});
 }
+std::optional<Dependencies> parse_dependencies(const J& deps) {
+    if (deps.kind != J::Kind::array) return std::nullopt;
+    Dependencies result;
+    for (std::size_t i = 0; i < deps.array.size(); ++i) {
+        const J& entry = deps.array[i];
+        if (i == 0 && entry.kind == J::Kind::string) {
+            if (entry.string == "FullResolved") result.layout = ResolveLayout::full;
+            else if (entry.string == "ResolveLastItem") result.layout = ResolveLayout::last_item;
+            else if (entry.string != "ResolveRecursive") return std::nullopt;
+            continue;
+        }
+        const auto* type = entry.member("modtype");
+        const auto* id = entry.string_member("identifier");
+        if (!type || type->kind != J::Kind::number || !id || id->empty()) return std::nullopt;
+        const auto separator = id->find(':');
+        const auto workshop_id = id->substr(0, separator);
+        if (type->number == 1 && is_workshop_id(workshop_id)
+            && (separator == std::string::npos || separator + 1 < id->size())) result.parents.push_back("workshop:" + *id);
+        else if (type->number == 0) result.parents.push_back(mods_key(*id));
+        else return std::nullopt;
+    }
+    return result;
+}
+void drop_member(J& object, std::string_view key) {
+    for (std::size_t i = 0; i < object.keys.size(); ++i) {
+        if (object.keys[i] != key) continue;
+        object.keys.erase(object.keys.begin() + static_cast<std::ptrdiff_t>(i));
+        object.values.erase(object.values.begin() + static_cast<std::ptrdiff_t>(i));
+        return;
+    }
+}
+// Whether an optional field has the type/value the reader accepts (`dependencies` is checked by its parser).
+bool optional_field_valid(std::string_view field, const J& value) {
+    if (field == "version") return value.kind == J::Kind::string;
+    if (field == "role") return value.kind == J::Kind::string && parse_mod_role(value.string).has_value();
+    if (field == "dependencies") return parse_dependencies(value).has_value();
+    return true;
+}
+// Only the name is required (spec III.1.2; our steamdata.title fallback stands in for it). Every other field is
+// optional: a field with the wrong type or value is dropped, named in `dropped_fields`, and the rest is kept.
 std::optional<ModInfo> info_from_value(const J& j) {
     if (j.kind != J::Kind::object) return std::nullopt;
     const auto* name = usable_name(j);
     if (!name) return std::nullopt;
     ModInfo info; info.metadata = j; info.name = *name;
+    const auto drop = [&](std::string_view field) {
+        info.dropped_fields.emplace_back(field);
+        drop_member(info.metadata, field);
+    };
     if (const auto* version = j.member("version")) {
-        if (version->kind != J::Kind::string) return std::nullopt;
-        info.version = version->string;
+        if (optional_field_valid("version", *version)) info.version = version->string;
+        else drop("version");
     }
     if (const auto* role = j.member("role")) {
-        if (role->kind != J::Kind::string) return std::nullopt;
-        const auto parsed = parse_mod_role(role->string);
-        if (!parsed) return std::nullopt;
-        info.role = *parsed;
+        if (optional_field_valid("role", *role)) info.role = *parse_mod_role(role->string);
+        else drop("role");
     }
     if (const auto* deps = j.member("dependencies")) {
-        if (deps->kind != J::Kind::array) return std::nullopt;
-        info.dependencies.emplace();
-        for (std::size_t i = 0; i < deps->array.size(); ++i) {
-            const J& entry = deps->array[i];
-            if (i == 0 && entry.kind == J::Kind::string) {
-                if (entry.string == "FullResolved") info.dependencies->layout = ResolveLayout::full;
-                else if (entry.string == "ResolveLastItem") info.dependencies->layout = ResolveLayout::last_item;
-                else if (entry.string != "ResolveRecursive") return std::nullopt;
-                continue;
-            }
-            const auto* type = entry.member("modtype");
-            const auto* id = entry.string_member("identifier");
-            if (!type || type->kind != J::Kind::number || !id || id->empty()) return std::nullopt;
-            const auto separator = id->find(':');
-            const auto workshop_id = id->substr(0, separator);
-            if (type->number == 1 && is_workshop_id(workshop_id)
-                && (separator == std::string::npos || separator + 1 < id->size())) info.dependencies->parents.push_back("workshop:" + *id);
-            else if (type->number == 0) info.dependencies->parents.push_back(mods_key(*id));
-            else return std::nullopt;
-        }
+        if (auto parsed = parse_dependencies(*deps)) info.dependencies = std::move(*parsed);
+        else drop("dependencies");
     }
     return info;
 }
@@ -146,6 +170,13 @@ std::vector<fs::path> top_files(const fs::path& root, bool& incomplete) {
         return steam::path_to_utf8(a.filename()) < steam::path_to_utf8(b.filename());
     });
     return files;
+}
+void warn_dropped_field(ModRecord& record, const std::string& filename, const std::string& field) {
+    add_unique_warning(record, std::string(codes::malformed_modinfo),
+        "its " + filename + " has a wrong-typed or invalid \"" + field + "\" field, which is ignored; the rest is still read; the mod still loads; ask the mod author");
+}
+void warn_dropped_fields(ModRecord& record, const std::string& filename, const ModInfo& info) {
+    for (const auto& field : info.dropped_fields) warn_dropped_field(record, filename, field);
 }
 void apply_info(ModRecord& record, const ModInfo& info) {
     record.name = info.name; record.role = info.role;
@@ -288,7 +319,8 @@ void read_mod_metadata(Catalog& catalog) {
             if (is_main) {
                 main = info_from_value(*json);
                 if (!main) add_unique_warning(record, std::string(codes::malformed_modinfo),
-                    "its modinfo.json could not be read: a field has the wrong type or value; the mod still loads; ask the mod author");
+                    "its modinfo.json could not be read: it has neither a name nor a steamdata title; the mod still loads; ask the mod author");
+                else warn_dropped_fields(record, steam::path_to_utf8(file.filename()), *main);
             } else variants.emplace_back(steam::path_to_utf8(file.filename()), *json);
         }
         if (incomplete) record.warnings.push_back({std::string(codes::scan_incomplete), "top-level metadata scan was incomplete"});
@@ -298,13 +330,27 @@ void read_mod_metadata(Catalog& catalog) {
         std::vector<ModRecord> entries;
         for (auto& [filename, json] : variants) {
             J merged = main ? main->metadata : J{};
-            for (std::size_t i = 0; i < json.keys.size(); ++i) put(merged, json.keys[i], json.values[i]);
+            std::vector<std::string> variant_dropped;
+            for (std::size_t i = 0; i < json.keys.size(); ++i) {
+                // A bad optional field in the variant is dropped here and main's valid value stays (spec III.3.2).
+                if (!optional_field_valid(json.keys[i], json.values[i])) { variant_dropped.push_back(json.keys[i]); continue; }
+                // `custom` merges per key (spec III.3.2); the variant's value wins on a shared key.
+                const J* base_custom = json.keys[i] == "custom" ? merged.member("custom") : nullptr;
+                if (base_custom && base_custom->kind == J::Kind::object && json.values[i].kind == J::Kind::object) {
+                    J combined = *base_custom;
+                    for (std::size_t k = 0; k < json.values[i].keys.size(); ++k)
+                        put(combined, json.values[i].keys[k], json.values[i].values[k]);
+                    put(merged, "custom", std::move(combined));
+                } else put(merged, json.keys[i], json.values[i]);
+            }
             auto info = info_from_value(merged);
             if (!info) {
                 add_unique_warning(record, std::string(codes::malformed_modinfo),
-                    "its " + filename + " could not be read: a field has the wrong type or value; the mod still loads; ask the mod author");
+                    "its " + filename + " could not be read: it has neither a name nor a steamdata title; the mod still loads; ask the mod author");
                 continue;
             }
+            warn_dropped_fields(record, filename, *info);
+            for (const auto& field : variant_dropped) warn_dropped_field(record, filename, field);
             // A variant supplies its own identity/name while other fields inherit.
             info->name = *usable_name(json);
             ModRecord entry = base;

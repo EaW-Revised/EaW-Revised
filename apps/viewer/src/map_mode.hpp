@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace eawr::platform { class TacticalFeed; }
+namespace eawr::presentation::console { class BattleLink; }
 namespace eawr::presentation::ui { struct SavedGameRequest; }
 namespace eawr::sim::tactical {
 enum class RetreatRefusal : std::uint8_t;
@@ -107,6 +108,8 @@ public:
         // UI-11: a campaign battle names its conflict planet independently of the map.
         // The HUD resolves this object identity through its effective Text_ID.
         std::optional<std::string> campaign_planet{};
+        // WGP-206: the borrowed campaign battle carries a corruption mission (its win/lose HUD cue is the corruption pair).
+        bool corruption_mission{};
         std::string campaign_briefing_movie; // prepared while the loading screen owns presentation
         std::filesystem::path report_path;
         std::filesystem::path capture_path;
@@ -227,6 +230,13 @@ public:
     void close_requested();
     void input(const godot::Ref<godot::InputEvent>& event);
     [[nodiscard]] bool story_controls_locked() const noexcept;
+    // DC-2: the developer console's `fps` and its multiplayer gate. `shown` empty toggles; the result is the overlay's
+    // new state, empty when this battle cannot show one.
+    [[nodiscard]] std::optional<bool> perf_overlay(std::optional<bool> shown);
+    [[nodiscard]] bool console_multiplayer() const noexcept;
+    // DC-6 viewer attachment (#9035): the running skirmish battle (space or land) as the console's battle link; its facts are
+    // empty while no battle takes commands. Owned by the mode, valid while the mode lives.
+    [[nodiscard]] presentation::console::BattleLink& console_battle();
     void observe_pointer(const godot::Ref<godot::InputEvent>& event, presentation::ui::InputFocus pointer_focus);
     void focus(bool focused);
     void pointer_left();

@@ -13,10 +13,10 @@ namespace eawr::presentation::godot_backend {
 // also builds the mip chains of #5989), and with how many readers. Presentation only: it changes when a texture is decoded,
 // never what the simulation sees. With the read-ahead on, a texture it fails to decode or has not started is decoded and
 // chained by the loader instead, the same result built on the compose's own thread (a longer load, nothing else); a
-// texture comes out plain only when there is no read-ahead (Safe render thread, the off override, an arrival).
+// texture comes out plain only when there is no read-ahead (the off override, an arrival).
 //
 // On for every live session (a skirmish, a replay, the attract demo: the choice has no attract input, so it cannot go off
-// for a real battle by being wired for the demo only) on the Separate render thread; the Safe render thread has none.
+// for a real battle by being wired for the demo only) on the Separate render thread.
 // The user arguments `--eawr-texture-prefetch off|on` and `--eawr-texture-readers <n>` override it (`on` never beats Safe).
 struct TexturePrefetchChoice final {
     bool enabled{};

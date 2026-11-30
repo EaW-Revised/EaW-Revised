@@ -84,4 +84,21 @@ std::optional<sim::math::Vec3> BattleInput::placement_point() const {
     return sim::math::Vec3{x.value(), y.value(), {}};
 }
 
+namespace {
+std::optional<sim::math::Vec3> plane_point(const std::optional<ui::Vec3f>& point) {
+    if (!point) return std::nullopt;
+    const auto x = scene::fixed_from_binary32((*point)[0]);
+    const auto y = scene::fixed_from_binary32((*point)[1]);
+    if (!x || !y) return std::nullopt;
+    return sim::math::Vec3{x.value(), y.value(), {}};
+}
+} // namespace
+
+std::optional<sim::math::Vec3> BattleInput::cursor_point() const { return plane_point(hover_point_); }
+
+std::optional<sim::math::Vec3> BattleInput::view_centre_point() const {
+    const auto centre = ray(viewport_[0] * 0.5F, viewport_[1] * 0.5F);
+    return plane_point(centre ? ground_point(*centre) : std::nullopt);
+}
+
 } // namespace eawr::presentation::godot_backend

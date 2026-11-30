@@ -94,7 +94,7 @@ public:
 
     // R-09 through the resolved set; a parent without a set scores every candidate 1.0.
     [[nodiscard]] std::optional<math::Fixed> priority(const CombatUnit& target) const {
-        return target_priority(world_, profile_, target);
+        return target_priority(world_, profile_, target, unit_.priority_override);
     }
 
     [[nodiscard]] bool hardpoint_destroyed_on(const CombatUnit& target, const std::uint32_t index) const {

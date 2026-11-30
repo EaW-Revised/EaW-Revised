@@ -409,6 +409,8 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         if (in.remaining() != 0) throw checkpoint_detail::Invalid("trailing child-state bytes");
         // The factory submitted the sealed log. Move its past commands into the immutable record.
         impl_->executed.clear();
+        impl_->debug_scanned = 0;
+        impl_->debug_use = {};
         for (auto it = impl_->pending.begin(); it != impl_->pending.end() && it->first.tick < impl_->completed_tick;) {
             impl_->executed.push_back(it->second);
             it = impl_->pending.erase(it);
@@ -550,7 +552,7 @@ void TacticalSession::Impl::publish_staged(const std::vector<LiveUnit>& live, st
         current_snapshot = std::make_shared<const TacticalSnapshot>(completed_tick, snapshot_players,
             std::move(instances), std::move(events), std::move(combat_events), projectiles, outcome,
             std::vector<SpinningCraft>{}, std::vector<SquadronTarget>{}, squadrons, economy_views(ledgers, shares), pad_views(), quits,
-            losses, productions, manual_clock_views(), economy_cues, ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows), std::move(paths));
+            losses, productions, manual_clock_views(), economy_cues, ability_spawns, retreat_views(), garrison_timer_views(), beacons, setup.controllers, std::move(tsw_rows), std::move(paths), scan_debug_use());
     }
 
 std::vector<GarrisonTimerView> TacticalSession::Impl::garrison_timer_views() const {

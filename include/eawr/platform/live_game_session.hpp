@@ -96,6 +96,9 @@ struct LiveSaveOutcome {
     std::string name;
     LiveSavePhase phase{LiveSavePhase::requested};
     std::optional<core::Diagnostic> diagnostic;
+    // #8807: written from this peer's last agreed state after the match ended; the other players did not agree to it, and
+    // it loads as a single-player continuation.
+    bool local_continuation{};
 };
 struct LiveSaveSlot {
     std::string name;
@@ -106,6 +109,7 @@ struct LiveSaveSlot {
     bool child{};
     std::optional<LiveSaveCampaign> campaign; // absent: the save cannot start its own campaign
     bool skirmish{}; // #3989: a skirmish battle save (one battle and its script host, no galaxy)
+    bool cheated{}; // DC-4 #8372: the save carries the battle-debug section (the battle used debug commands)
     std::optional<core::Diagnostic> diagnostic;
 };
 // Session-free: one slot's repository facts and campaign identity, without a restore.
@@ -303,6 +307,11 @@ struct LiveGameFrame {
 [[nodiscard]] std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame&, sim::galactic::SeatId,
     sim::EntityId conflict, bool first);
 
+// #8821: whether the join choice of the active battle is still open. While it is, no seat (fighters included) enters or
+// loads the battle: everyone does so together on the agreed resolve tick. False when no battle is active, when no seat had
+// a side to choose (no join was opened) and once the join is decided.
+[[nodiscard]] bool battle_join_open(const LiveGameFrame&) noexcept;
+
 // WGM-176: only a published owner deadline may inject the zero resolve preference.
 [[nodiscard]] std::optional<LiveGameOrder> pending_battle_timeout_order(const LiveGameFrame&,
     sim::galactic::SeatId);
@@ -488,6 +497,14 @@ public:
     void submit(sim::galactic::GameCommand command);
     // Admission/capture runs on the simulation thread; file completion is separate.
     [[nodiscard]] std::uint64_t request_save(LiveSaveRequest);
+    // #8807: give up a save that is still waiting for its barrier (a multiplayer peer is not answering). The outcome becomes
+    // failed; a barrier that still runs later saves nothing for this token. False when the token is not waiting.
+    bool cancel_save(std::uint64_t token, std::string reason);
+    // #8889: after a SeatLeave order for the local seat, whether it has gone out to the other seats (or the match no longer
+    // sends). The viewer waits on this, for a short bound, before it stops a network match, so a deliberate leave is a
+    // quit and not a lost connection. Only meaningful after that SeatLeave was submitted (a lockstep match answers false
+    // until its batch is sealed). True for a session without a lockstep driver.
+    [[nodiscard]] bool leave_settled() const;
     [[nodiscard]] std::vector<LiveSaveOutcome> save_outcomes() const;
     [[nodiscard]] bool wait_save(std::uint64_t token, std::chrono::milliseconds timeout) const;
     [[nodiscard]] core::Result<std::vector<LiveSaveSlot>> save_slots() const;

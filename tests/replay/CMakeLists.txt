@@ -23,6 +23,12 @@ add_test(NAME tactical_lockstep_loopback COMMAND tactical_lockstep_loopback_test
     "${EAWR_REPLAY_FIXTURES}" "${PROJECT_SOURCE_DIR}/tests/skirmish/fixtures" "${PROJECT_SOURCE_DIR}/tests/fidelity/fixtures"
     --artifacts "${PROJECT_BINARY_DIR}/loopback-artifacts")
 
+add_executable(tactical_debug_command_tests debug_command_tests.cpp)
+target_link_libraries(tactical_debug_command_tests PRIVATE eawr::sim eawr::platform eawr::checkpoint)
+target_compile_features(tactical_debug_command_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(tactical_debug_command_tests)
+add_test(NAME tactical_debug_command_contracts COMMAND tactical_debug_command_tests "${EAWR_REPLAY_FIXTURES}")
+
 add_executable(tactical_contract_tests tactical_tests.cpp)
 target_link_libraries(tactical_contract_tests PRIVATE eawr::sim eawr::platform eawr::script_authoritative)
 target_compile_features(tactical_contract_tests PRIVATE cxx_std_20)

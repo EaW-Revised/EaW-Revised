@@ -107,6 +107,7 @@ struct LobbyWaitInput {
     std::string own_mod_check;                      // this player's mod check line while it runs
     std::string preparing;                          // the campaign preparation line
     std::string restoring;                          // the host's own saved game restore line
+    std::string restore_refused;                    // #8952: the saved game was refused: the plain sentence and what to do next
     std::string content_loading;                    // the content gate line (Create / Load Game waiting)
     std::vector<std::string> checking_mods;         // players who have not finished checking the host's mods
     std::vector<std::string> loading_saved_game;    // players who have not restored the saved game yet
@@ -343,6 +344,8 @@ struct LobbyPresence {
     std::string game_type;
     std::uint16_t tcp_port{};
     std::uint32_t max_players{2};
+    // hosting only: the seats the host has admitted, itself included; 0 = not announced (#8853).
+    std::uint32_t players{};
     bool passworded{};
     // The host left the staging for the battle: the game is no longer joinable.
     bool locked{};

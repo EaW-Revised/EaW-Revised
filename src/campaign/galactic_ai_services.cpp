@@ -5,6 +5,7 @@
 #include "eawr/core/sync_digest.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
 #include "../script/foc/galactic_ai_funding.hpp"
+#include "../script/foc/galactic_ai_goal_state.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -511,6 +512,26 @@ core::Result<std::vector<std::uint8_t>> encode_galactic_ai_save(const GalacticAi
         bytes.insert(bytes.end(), encoded.value().begin(), encoded.value().end());
     }
     return core::Result<Bytes>::success(std::move(bytes));
+}
+std::optional<std::vector<std::uint8_t>> galactic_ai_with_current_goal_identity(
+    std::span<const std::uint8_t> saved, std::span<const std::uint8_t> current, GalacticAiGoalIdentityDetail* detail) {
+    auto old_save = decode_galactic_ai_save(saved);
+    auto new_save = decode_galactic_ai_save(current);
+    if (!old_save || !new_save || !old_save.value().state || !new_save.value().state) return std::nullopt;
+    const std::string name(script::foc::ai::GoalStateContributor::component);
+    auto& old_components = old_save.value().state->components;
+    const auto& new_components = new_save.value().state->components;
+    const auto old_goals = old_components.find(name);
+    const auto new_goals = new_components.find(name);
+    if (old_goals == old_components.end() || new_goals == new_components.end()) return std::nullopt;
+    script::foc::ai::GoalStateContributor::IdentityDetail words;
+    auto adjusted = script::foc::ai::GoalStateContributor::with_current_identity_detail(old_goals->second, new_goals->second, &words);
+    if (!adjusted) return std::nullopt;
+    old_goals->second = std::move(*adjusted);
+    auto encoded = encode_galactic_ai_save(old_save.value());
+    if (!encoded) return std::nullopt;
+    if (detail) *detail = {std::move(words.saved), std::move(words.current)};
+    return std::move(encoded).value();
 }
 core::Result<GalacticAiSave> decode_galactic_ai_save(std::span<const std::uint8_t> bytes) {
     if (bytes.size() < 17 || bytes[16] > 1) return fail<GalacticAiSave>("invalid native AI save boundary");

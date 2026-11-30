@@ -11,7 +11,7 @@ namespace eawr::presentation::godot_backend {
 //
 //   gpu, gpu_vendor, gpu_type, gpu_api, gpu_driver, renderer, rd_driver    the graphics adapter as the engine reports it
 //   res [w, h], window, vsync, fps_cap                                      window size and mode, vsync mode, engine FPS cap
-//   render_thread, render_thread_setting                                    "separate" or "main" (the running mode) and the saved choice
+//   render_thread                                                           "separate" or "main" (the running mode)
 //   video {...}                                                             the saved detail and render choices
 //   threads {...}                                                           hardware threads, and per pool the saved choice,
 //                                                                           the automatic count and whether it is Automatic

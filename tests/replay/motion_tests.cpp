@@ -1650,6 +1650,64 @@ void test_suspend_locomotor() {
     }
 }
 
+void test_max_speed_override() {
+    // SMS-01: Lua Override_Max_Speed replaces the type's Max_Speed before the other speed factors. A move planned under an
+    // override covers less ground than the same move without one, false clears it for the next plan, the command
+    // round-trips through opcode 52, a checkpoint keeps it, and the hashes agree on 1 and 8 workers.
+    const auto ground = [&](const bool override_first, const bool clear_before_move, std::vector<std::string>& hashes,
+                            const std::size_t workers) -> std::int64_t {
+        tactical::TacticalReplay replay;
+        replay.setup = setup({{1, corvette_type, 1, at(0, 0, -20), yaw(0), {}}});
+        replay.final_tick_count = 200;
+        std::uint64_t sequence = 0;
+        if (override_first) {
+            // A slow override: one unit per frame, against the corvette's 3.72.
+            replay.commands.push_back(command(0, 1, sequence++, 1,
+                tactical::ScriptMaxSpeedOverridePayload{true, units(1)}));
+            if (clear_before_move) replay.commands.push_back(command(1, 1, sequence++, 1, tactical::ScriptMaxSpeedOverridePayload{false, {}}));
+        }
+        replay.commands.push_back(command(2, 1, sequence++, 1, tactical::MovePayload{at(3000, 0, -20)}));
+        const auto encoded = tactical::write_replay(replay);
+        expect(static_cast<bool>(encoded), "speed override: replay writes");
+        if (encoded) {
+            const auto parsed = tactical::parse_replay(encoded.value());
+            expect(parsed && parsed.value().commands == replay.commands, "speed override: replay commands round trip");
+        }
+        auto created = tactical::TacticalSession::from_replay(replay, {}, {}, foc_table());
+        expect(static_cast<bool>(created), "speed override: session creates");
+        if (!created) return -1;
+        auto world = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) {
+            const auto stepped = world.step(executor);
+            expect(static_cast<bool>(stepped), "speed override: session advances");
+            if (!stepped) return -1;
+            hashes.push_back(stepped.value().state_sha256);
+            if (override_first && !clear_before_move && tick == 50) {
+                auto saved = world.save_checkpoint_state();
+                auto fresh = tactical::TacticalSession::from_replay(replay, {}, {}, foc_table());
+                expect(saved && fresh && fresh.value().load_checkpoint_state(saved.value()), "speed override: a flagged checkpoint restores");
+                if (saved && fresh)
+                    expect(world.canonical_state_bytes() == fresh.value().canonical_state_bytes(),
+                        "speed override: the checkpoint preserves canonical state");
+            }
+        }
+        return world.units().front().position.x.raw();
+    };
+    for (const std::size_t workers : {1U, 8U}) {
+        std::vector<std::string> plain, slow, cleared;
+        const auto free_run = ground(false, false, plain, workers);
+        const auto slow_run = ground(true, false, slow, workers);
+        const auto cleared_run = ground(true, true, cleared, workers);
+        expect(free_run > 0 && slow_run >= 0 && slow_run < free_run,
+            "speed override: a move planned under the override covers less ground");
+        expect(cleared_run == free_run, "speed override: false restores the type's speed for the next plan");
+        static std::vector<std::string> slow_reference;
+        if (slow_reference.empty()) slow_reference = slow;
+        else expect(slow_reference == slow, "speed override: hashes agree across worker counts");
+    }
+}
+
 } // namespace
 
 int main(const int argc, char** argv) {
@@ -1661,6 +1719,7 @@ int main(const int argc, char** argv) {
     test_waypoints();
     test_final_facing();
     test_suspend_locomotor();
+    test_max_speed_override();
     test_validation();
     test_motion_normalization();
     test_motion_boundaries();

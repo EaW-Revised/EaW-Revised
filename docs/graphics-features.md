@@ -91,7 +91,7 @@ are in data:
 | Shader detail | per program, next table | mixed | See below |
 | Shadow detail / soft shadows | Godot directional shadow maps (FP-2 retunes), `--eawr-shadows on/off` | ≈3, different technique | No stencil volumes, screen blur or blob shadows |
 | Bloom | `SceneBloom` port after the stored-value decode, map mode only, lit scenes only, environment 0's values, `--eawr-bloom on/off` | on | Bloom source includes particle heat ([rendering.md](rendering.md#bloom)) |
-| Heat distortions | particles only (`PrimHeat` adapter, [rendering.md](rendering.md)) | partial | `MeshHeat`/`RSkinHeat` missing |
+| Heat distortions | particles and `MeshHeat` (`PrimHeat` adapter, `MeshHeat` family, [rendering.md](rendering.md)) | partial | `RSkinHeat` missing; the setting does not gate `MeshHeat` yet |
 
 Shader level per program. Retail at Highest takes the first live technique (commented-out
 techniques do not count):
@@ -141,7 +141,7 @@ rig capture (C) 1.25/1.45.
 | DX8 SPH for BatchMeshGloss, MeshAlphaGloss, BatchMeshAlpha | yes | done | now | Same adapter work as the row above | 1–2 F | 1.35–3.86 | 0.11 | S |
 | Bloom (`SceneBloom` as a stored-space compositor pass, per-scene parameters) | yes, Default_2+ | done | now | Default at retail High and Highest. The rig references include it. | 1–2 N + 1 R + 1 C | 3.97–11.91 | 0.33 | M |
 | Record the rig's applied detail settings with each original capture | — | missing | now | A comparison has to know whether bloom, heat and AA were on | 1 IR | 1.14–2.15 | 0.07 | XS |
-| Mesh heat (`MeshHeat`/`RSkinHeat` via the `PrimHeat` adapter) | yes, Default_2+ | missing | later (live battle presentation) | Engine heat on moving ships | 1–2 F | 1.35–3.86 | 0.11 | S |
+| Mesh heat (`MeshHeat`/`RSkinHeat` via the `PrimHeat` adapter) | yes, Default_2+ | partial: `MeshHeat` draws, `RSkinHeat` missing | later (live battle presentation) | Engine heat on moving ships | 1–2 F | 1.35–3.86 | 0.11 | S |
 | Planet `sph_t3` | yes | reduced | later (before battle sign-off) | Space backdrop in M2 | 1–2 F | 1.35–3.86 | 0.11 | S |
 | Unit programs that fail closed (reflect, RSkin additive/alpha, VColor, scroll, FoC `MeshAdditiveReflection`, terrain meshes) | yes | fail closed | later (space-unit data/live battle presentation unit sets) | Count usage per unit set first | 1 R + 3–5 F | 4.79–11.03 | 0.33 | M |
 | Blob shadows, reinforcement and bombing-run blobs | yes | missing | later (M3) | Land gameplay decals | 1–2 F + 1 R | 2.09–5.24 | 0.15 | S |

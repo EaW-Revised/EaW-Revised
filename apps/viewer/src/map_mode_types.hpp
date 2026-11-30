@@ -65,6 +65,9 @@ struct MapMode::State final {
     // view, whose hooks point at it, so it outlives them.
     LiveSessionView::Options live_options;
     std::unique_ptr<LiveSessionView> live_session;
+    // DC-6 #9035: the console's battle link over live_session and battle (MapMode::console_battle), made on first use.
+    struct ConsoleLink;
+    std::unique_ptr<presentation::console::BattleLink> console_link;
     // #660: keep one capture target through impact; a later volley never steals the camera.
     std::optional<std::uint64_t> followed_projectile;
     std::unique_ptr<SpacePopulation> space_population;
@@ -488,6 +491,13 @@ struct MapMode::State final {
     std::size_t skydome_sun_surfaces{};
     // Surfaces of the sky model the land sky path did not draw, each with its cause.
     std::vector<std::string> skydome_skipped;
+    // The sky dome and sun instances (#8643), rendered once into the scene's sky cube after the first submit.
+    std::vector<sim::EntityId> skydome_entities;
+    std::string sky_cube_status{"not_requested"};
+    std::uint32_t sky_cube_attempts{};
+    double sky_cube_capture_ms{0.0};
+    std::optional<std::array<std::array<float, 3>, 6>> sky_cube_means;
+    void ensure_sky_cube();
 
     std::string water_status{"unsupported"};
     std::string water_cause;
@@ -857,6 +867,8 @@ struct MapMode::State final {
     // #5355 (TP-MP06): the shared battle speed line: who changed it (five presentation seconds) and, while it is not 1x,
     // what really runs. Presentation only; the label is written only when the notice text changed.
     godot::Control* speed_notice{};
+    godot::Control* cheats_marker{}; // DC-4 #8372: the "CHEATS" label shown once the battle used debug commands
+    void update_cheats_marker();
     presentation::ui::SharedSpeedNotice speed_notice_text;
     void update_speed_notice(bool running, const LanView& lan, const std::optional<platform::TacticalFeed::AgreedPacing>& agreed);
     std::string shown_child_pause_notice; // #6276: skip unchanged child pause label writes

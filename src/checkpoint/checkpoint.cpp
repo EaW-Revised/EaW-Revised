@@ -2,6 +2,7 @@
 
 #include "encoding_internal.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/core/work_counters.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -97,6 +98,7 @@ std::string_view section_name(const std::uint16_t id) noexcept {
     case SectionId::multiplayer_resume: return "multiplayer-resume";
     case SectionId::land_state: return "land-state";
     case SectionId::tactical_host: return "tactical-host";
+    case SectionId::battle_debug: return "battle-debug";
     case SectionId::offer_pool: return "offer-pool";
     case SectionId::presentation_hints: return "presentation-hints";
     case SectionId::campaign_identity: return "campaign-identity";
@@ -117,6 +119,7 @@ const Section* Checkpoint::find(const SectionId id) const noexcept {
 }
 
 core::Result<std::vector<std::uint8_t>> write_checkpoint(const Checkpoint& checkpoint) {
+    core::work::bump(core::work::Kind::checkpoint_write);
     using Bytes = std::vector<std::uint8_t>;
     const auto& header = checkpoint.header;
     if ((header.flags & ~known_flags) != 0U) {
@@ -180,6 +183,7 @@ core::Result<std::vector<std::uint8_t>> write_checkpoint(const Checkpoint& check
 }
 
 core::Result<Checkpoint> parse_checkpoint(const std::span<const std::uint8_t> bytes, const std::string_view path) {
+    core::work::bump(core::work::Kind::checkpoint_parse);
     if (bytes.size() > max_bytes) {
         return fail<Checkpoint>(diagnostic_codes::resource_limit,
             std::to_string(bytes.size()) + " bytes exceed the checkpoint limit of " + std::to_string(max_bytes), path);

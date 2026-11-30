@@ -39,6 +39,7 @@ public:
     ~SkirmishSetupMode();
     [[nodiscard]] bool prepare_startup(godot::Node3D& host);
     void dismiss_startup();
+    void resize_startup();
     [[nodiscard]] bool ready(godot::Node3D& host);
     [[nodiscard]] const std::string& failure() const;
     void process();

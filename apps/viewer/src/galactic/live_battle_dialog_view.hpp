@@ -1,6 +1,8 @@
 #pragma once
 
+#include "battle_click_state.hpp"
 #include "battle_dialog_model.hpp"
+#include "battle_seat_view.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/live_game_session.hpp"
 
@@ -108,6 +110,16 @@ private:
     // #8300: a player who is not in the fight gets no alert for it, in multiplayer too.
     return local == entry.defender || local == entry.invader ? entry.planet : 0;
 }
+// #8823: the fighting side whose result a seat reads. A seat of a fighting faction reads its own; a seat whose faction takes
+// no part in the fight and joined a side (D11/D12) reads that side's result, so it sees the same scoreboard the side's own
+// players see. Any other seat (a bystander, a seat with no battle player) keeps `local`. Presentation only.
+[[nodiscard]] inline sim::galactic::PlayerId result_perspective(const campaign::ConflictRecord& entry,
+    const sim::galactic::SeatId seat, const sim::galactic::PlayerId local) {
+    if (local == entry.invader || local == entry.defender) return local;
+    const auto binding = std::find_if(entry.seats.begin(), entry.seats.end(), [&](const auto& row) { return row.seat == seat; });
+    if (binding == entry.seats.end() || (binding->player != entry.invader && binding->player != entry.defender)) return local;
+    return binding->player;
+}
 // Pure projection of the same publication used by command validation. Summary
 // acknowledgement is presentation state, never a parent ResumeGalaxy command.
 [[nodiscard]] inline BattleDialogView live_battle_dialog_view(const platform::LiveGameFrame& frame,
@@ -117,8 +129,18 @@ private:
     if (frame.result_conflict) returned_conflict = frame.result_conflict.get();
     BattleDialogView view;
     // D11: a seat whose faction is not in the active battle chooses a side before it starts.
-    if (frame.battle_join && !frame.battle_join->resolved && frame.conflict && frame.conflict->id == frame.battle_join->conflict
-        && std::find(frame.battle_join->pending.begin(), frame.battle_join->pending.end(), seat) != frame.battle_join->pending.end()) {
+    // #8821: while the join is open nobody loads the battle, so every other active human seat (a fighter, or a seat that
+    // already chose) sees the same panel without buttons: "waiting for players to choose a side" and the countdown.
+    const bool join_open = platform::battle_join_open(frame);
+    const bool join_pending = join_open
+        && std::find(frame.battle_join->pending.begin(), frame.battle_join->pending.end(), seat) != frame.battle_join->pending.end();
+    bool join_waiting = false;
+    if (join_open && !join_pending && frame.latest) {
+        const auto seats = frame.latest->seats();
+        const auto row = std::find_if(seats.begin(), seats.end(), [seat](const auto& value) { return value.seat_id == seat; });
+        join_waiting = row != seats.end() && row->active && row->kind == sim::galactic::SeatKind::human;
+    }
+    if (join_pending || join_waiting) {
         const auto& join = *frame.battle_join;
         const auto& entry = *frame.conflict;
         view.join = true; view.conflict = join.conflict; view.phase = BattleDialogPhase::choice;
@@ -144,17 +166,24 @@ private:
         view.pending_countdown = join.deadline_tick > frame.session_tick
             ? (join.deadline_tick - frame.session_tick + fps - 1) / fps : 0U;
         view.join_allowed = platform::battle_join_order(frame, seat, join.conflict, true).has_value();
+        view.join_waiting = join_waiting;
         return view;
     }
     const auto* admission = frame.pending_conflict ? &frame.pending_conflict->conflict : frame.conflict.get();
-    if (admission && (local == admission->invader || local == admission->defender)) {
+    // #8822 row 9: a seat that joined a side is in the fight through its battle player, whatever its galactic faction is.
+    const auto battle_side = battle_seat_view(frame, seat);
+    const bool in_admission = admission && (local == admission->invader || local == admission->defender
+        || (battle_side.enter && (battle_side.view_player == admission->invader || battle_side.view_player == admission->defender)));
+    if (in_admission) {
         view.tactical_refusal = frame.tactical_refusal;
         view.tactical_refusal_code = frame.tactical_refusal_code;
     }
+    // `viewer` is the side whose view the dialog shows: the local faction, or (#8823) the side a joiner commands.
     const auto describe = [&](std::uint64_t planet, sim::galactic::PlayerId defender, sim::galactic::PlayerId invader,
-                               bool passive = false) {
-        view.involved = local == defender || local == invader;
-        view.local_invader = local == invader;
+                               bool passive = false, sim::galactic::PlayerId viewer = 0) {
+        if (viewer == 0) viewer = local;
+        view.involved = viewer == defender || viewer == invader;
+        view.local_invader = viewer == invader;
         view.passive = passive && !view.involved;
         const bool progress_observer = !view.involved && frame.auto_resolve_progress
             && admission && frame.auto_resolve_progress->conflict == admission->id;
@@ -206,6 +235,12 @@ private:
                 view.pending_countdown = timeout > elapsed ? timeout - elapsed : 0;
             }
         }
+        // #8802: the reason each button does nothing, from the same publication, so the prompt can say why a click is dead.
+        {
+            const auto prompt = battle_prompt_state(frame, seat, local);
+            view.fight_refusal = view.passive ? BattleClickRefusal::read_only : prompt.begin_refusal;
+            view.auto_refusal = view.passive ? BattleClickRefusal::read_only : prompt.auto_refusal;
+        }
         // H073/H074 remain WGM-BP-U01 seams; no extra modal or pending retreat.
         if (pending.arbitration.forced_tactical && !tactical_available && view.refusal.empty() && !view.passive)
             view.refusal = "This conflict requires a tactical battle.";
@@ -256,21 +291,23 @@ private:
         const auto& entry = *returned_conflict;
         const auto& result = *frame.result;
         view.conflict = entry.id;
-        describe(entry.planet, entry.defender, entry.invader);
+        // #8823: a joiner reads the scoreboard of the side it fought for, exactly as that side's own players do.
+        const auto perspective = result_perspective(entry, seat, local);
+        describe(entry.planet, entry.defender, entry.invader, false, perspective);
         if (!view.involved) return {};
         view.phase = BattleDialogPhase::summary;
-        view.won = result.winner == local;
+        view.won = result.winner == perspective;
         if (names.bounty) view.bounty = names.bounty(view.conflict,local);
         if (names.space_picture && entry.layer == campaign::BattleLayer::space)
-            view.picture = names.space_picture(local, view.won);
+            view.picture = names.space_picture(perspective, view.won);
         std::vector<CampaignRecordEntry> record;
         for (const auto& row : result.casualties) {
             const auto type = row.original_type && names.original_type ? names.original_type(row.original_type)
                 : names.tactical_type ? names.tactical_type(row.tactical_type) : std::string{};
             if (!type.empty()) record.push_back({type, row.owner});
         }
-        view.results = campaign_record_results(record, local,
-            [&](auto owner) { return owner == (local == entry.invader ? entry.defender : entry.invader); }, names.type);
+        view.results = campaign_record_results(record, perspective,
+            [&](auto owner) { return owner == (perspective == entry.invader ? entry.defender : entry.invader); }, names.type);
         // WGP-34: logical tactical time, independent of rendering and loading.
         view.results.elapsed_milliseconds = result.tactical_frames / 30 * 1000
             + result.tactical_frames % 30 * 1000 / 30;

@@ -137,6 +137,8 @@ ProfileResult profile_from_json(std::string_view text) {
     if (const auto* launch = v.member("launch")) {
         if (launch->kind != JsonValue::Kind::object || !text_field(*launch, "mode", p.launch.mode)
             || !text_field(*launch, "render_thread", p.launch.render_thread)) return failed(codes::profile_launch, "Invalid launch settings");
+        // The Safe render thread is removed (tolerated for 0.3.9: an old profile still loads, Separate runs).
+        if (p.launch.render_thread == "safe") p.launch.render_thread = "separate";
         if (const auto* cap = launch->member("frame_rate_limit")) {
             if (cap->kind != JsonValue::Kind::null) {
                 if (!integer(*cap, -1, std::numeric_limits<int>::max())) return failed(codes::profile_launch, "Invalid frame_rate_limit (-1..INT_MAX)");

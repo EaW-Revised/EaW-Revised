@@ -409,6 +409,7 @@ public:
     // restore first drops such stale actors (and notes them) instead of refusing the whole save. Fixtures that retain actors outside
     // their synthetic world, behind a stub validator, leave it unbound.
     void bind_freestore_reconcile() { reconcile_stale_freestore_ = true; }
+    [[nodiscard]] bool reconciles_stale_freestore() const noexcept { return reconcile_stale_freestore_; }
     // Async lane: world events the AI has not received yet (they wait for the next window start). A restore checks the saved
     // freestore against the world only after these pending actor batches are replayed onto a staged copy of it.
     using PendingFreestoreReplay = std::function<core::Result<void>(QualifiedFreestore&)>;

@@ -362,9 +362,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--turn-refusals") {
             turn_refusal_logs(); std::cout << "TURN refusal diagnostics passed\n"; return 0;
         }
-        if ((argc == 5 || argc == 6) && std::string_view(argv[1]) == "--wan")
+        if (argc == 5 && std::string_view(argv[1]) == "--wan-rate-probe")
+            return wan_test::rate_probe(std::string_view(argv[2]) == "host", static_cast<std::uint16_t>(std::stoul(argv[3])));
+        if ((argc >= 5 && argc <= 7) && std::string_view(argv[1]) == "--wan")
             return wan_test::peer(std::string_view(argv[2]) == "host", static_cast<std::uint16_t>(std::stoul(argv[3])),
-                std::stoull(argv[4]), argc == 6 ? std::stoull(argv[5]) : 0);
+                std::stoull(argv[4]), argc >= 6 ? std::stoull(argv[5]) : 0,
+                argc == 7 ? static_cast<std::uint32_t>(std::stoul(argv[6])) : 0U);
         invalid_options(); room_contracts(); frames(); mismatch(0); mismatch(1); mismatch(2); link_stats(); lifecycle(); capacity();
         std::cout << "GNS message/lifecycle contracts passed\n"; return 0;
     } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }

@@ -46,6 +46,10 @@ EAWR_PAYLOAD_POLICY(ScriptDespawnPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptTeleportPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptHoldFirePayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptSuspendLocomotorPayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptCannotBeKilledPayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptMaxSpeedOverridePayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptCaptureDisablePayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptTargetingSetPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptChangeOwnerPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptTeleportPositionPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptHidePayload, engine_only);
@@ -117,6 +121,7 @@ struct SeatCommand {
     PlayerId player{}; // Claimed faction is checked against the trusted binding.
     std::vector<EntityId> units;
     CommandPayload payload;
+    bool debug{}; // DC-4 #8372: travels as a debug command (opcode 55); permission is checked by the session
 };
 
 struct AdmittedSeatCommand {
@@ -137,9 +142,13 @@ struct AdmittedSeatCommand {
     if (binding.observer) return refuse("observer cannot issue gameplay");
     if (binding.player == 0 || intent.player != binding.player) return refuse("wrong faction");
     if (campaign.active && campaign.player != binding.player) return refuse("campaign binding is for another faction");
-    if (!human_wire_payload(intent.payload, campaign)) return refuse("engine-only payload or entry route");
-    return core::Result<AdmittedSeatCommand>::success({intent.key,
-        {{intent.key.tick, binding.player, intent.key.sequence}, intent.units, intent.payload}});
+    // DC-4 #8372: a debug command wraps one allow-listed engine payload; whether the battle permits it is the session's gate.
+    if (intent.debug ? !debug_allowed_payload(intent.payload) : !human_wire_payload(intent.payload, campaign))
+        return refuse("engine-only payload or entry route");
+    AdmittedSeatCommand admitted{intent.key,
+        {{intent.key.tick, binding.player, intent.key.sequence}, intent.units, intent.payload}};
+    admitted.command.debug = intent.debug;
+    return core::Result<AdmittedSeatCommand>::success(std::move(admitted));
 }
 
 // Intake cursors are per seat, never per faction. The sealed router subsequently assigns

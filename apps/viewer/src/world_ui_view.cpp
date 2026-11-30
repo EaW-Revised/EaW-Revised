@@ -7,10 +7,13 @@
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/data/ui/command_bar.hpp"
+#include "eawr/presentation/ui/height_stalks.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 
 #include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/text_line.hpp>
 #include <godot_cpp/classes/theme_db.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/variant/basis.hpp>
@@ -38,6 +41,11 @@ using namespace world_ui_detail;
 
 WorldUiView::WorldUiView(Node3D& host) : host_(&host) {
     if (host.get_world_3d().is_valid()) scenario_ = host.get_world_3d()->get_scenario();
+    if (auto* os = OS::get_singleton()) {
+        const auto arguments = os->get_cmdline_user_args();
+        for (int64_t index = 0; index < arguments.size(); ++index)
+            if (arguments[index] == String("--eawr-debug-height-stalks")) height_stalks_ = true;
+    }
     owner_layer_ = memnew(CanvasLayer);
     owner_layer_->set_layer(40); // #5130: above the battle HUD, below modal menus and the cursor.
     host.add_child(owner_layer_);
@@ -67,6 +75,8 @@ void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
     draw_owner_name(frame);
     draw_waypoints(frame, canvas_item);
     if (path_lines_) draw_path_lines(frame);
+    const bool stalks_wanted = height_stalks_ && frame.visible && frame.units && frame.project;
+    if (stalks_wanted) draw_height_stalks(frame, canvas_item);
     if (!frame.visible) {
         if (auto* rendering = RenderingServer::get_singleton()) {
             for (const RID& circle : circles_) rendering->instance_set_visible(circle, false);
@@ -149,6 +159,8 @@ void WorldUiView::draw_owner_name(const Frame& frame) {
     if (!instance) return;
     const auto& visible = frame.live->snapshot_index().visible();
     const bool seen = std::binary_search(visible.begin(), visible.end(), entity);
+    // #8872: the rows follow the live controller policy (it may arrive after the first build, and a seat leaving changes it).
+    if (owner_gate_.stale(frame.live->roster_policy())) refresh_owner_roster(*frame.live);
     const auto* owner = ui::display_owner(*instance, owner_roster_, seen, enabled, frame.live->controller_policy_enabled());
     if (!owner || tooltip_font_.is_null()) return;
     const int pixels = ui::font_pixels({tooltip_points_, false, 1.0},
@@ -190,6 +202,42 @@ void WorldUiView::draw_path_lines(const Frame& frame) {
         }
     }
     path_lines_->frame(enabled, path_line_ships_, frame.live ? frame.live->presented_tick() : 0.0);
+}
+
+// #8454 debug aid, presentation only: a thin stalk from each unit to the battle plane (Z = 0), a small
+// cross where it meets the plane and a "Z +n" label for units off the plane. Cyan above, orange below,
+// grey on the plane. Reads the presented unit positions; nothing reaches the sim.
+void WorldUiView::draw_height_stalks(const Frame& frame, const RID canvas_item) {
+    auto* rendering = RenderingServer::get_singleton();
+    if (!rendering) return;
+    const int pixels = tooltip_font_.is_valid()
+        ? ui::font_pixels({tooltip_points_, false, 1.0}, static_cast<std::uint32_t>(frame.viewport[1])).em_height : 0;
+    std::uint32_t stalks = 0, labels = 0;
+    for (const auto& unit : *frame.units) {
+        if (stalks >= ui::height_stalk_max) break;
+        const float z = unit.position[2];
+        const auto kind = ui::height_stalk_side(z);
+        const auto top = frame.project(unit.position);
+        const auto foot = frame.project(ui::Vec3f{unit.position[0], unit.position[1], 0.0F});
+        if (!top || !foot) continue;
+        const Color colour = kind == ui::HeightStalkSide::above ? Color(0.3F, 0.9F, 1.0F, 0.9F)
+            : kind == ui::HeightStalkSide::below ? Color(1.0F, 0.6F, 0.15F, 0.9F) : Color(0.7F, 0.7F, 0.7F, 0.35F);
+        const Vector2 a((*top)[0], (*top)[1]), b((*foot)[0], (*foot)[1]);
+        rendering->canvas_item_add_line(canvas_item, a, b, colour, 1.0F);
+        rendering->canvas_item_add_line(canvas_item, b + Vector2(-3.0F, 0.0F), b + Vector2(3.0F, 0.0F), colour, 1.0F);
+        rendering->canvas_item_add_line(canvas_item, b + Vector2(0.0F, -3.0F), b + Vector2(0.0F, 3.0F), colour, 1.0F);
+        ++stalks;
+        if (kind == ui::HeightStalkSide::on_plane || pixels <= 0 || labels >= ui::height_stalk_max_labels) continue;
+        if (stalk_labels_.size() <= labels) {
+            Ref<TextLine> line;
+            line.instantiate();
+            stalk_labels_.push_back(line);
+        }
+        const auto& line = stalk_labels_[labels++];
+        line->clear();
+        line->add_string(String::utf8(ui::height_stalk_label(z).c_str()), tooltip_font_, pixels);
+        line->draw(canvas_item, a + Vector2(4.0F, -static_cast<float>(pixels) - 2.0F), colour);
+    }
 }
 
 void WorldUiView::follow_waypoint_lighting(const GodotRenderer& renderer) {

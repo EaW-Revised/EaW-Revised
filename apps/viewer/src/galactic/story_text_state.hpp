@@ -3,6 +3,7 @@
 #include "eawr/core/from_chars.hpp"
 
 #include "eawr/sim/galactic/story_goals.hpp"
+#include "notice_text.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,12 +12,39 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace eawr::viewer::galactic {
+
+// WST-48 position 3: the text variable of a SCREEN_TEXT line is "an object type whose name fills" it. The name shown is the
+// type's Text_ID text when the text database has that key, else the authored Text_ID key itself (the stock rule for a key with
+// no entry: it shows as itself), else the type name when the type has no Text_ID or is not in the catalog. Halo's morale
+// header names a stand-in type per number ("50") whose Text_ID is that number. Evidence: WST-48 (position 3, "an object type
+// whose name fills the text variable"), WGP-128 (optionally resolves an object type for display-name substitution) and WGP-129,
+// debug build (the overlay adapter localizes and optionally formats the supplied type's display name). WGP-129 leaves the
+// format step itself open; the printf-style fill is the project's existing notice filler.
+template <class TextIdOf, class Text>
+[[nodiscard]] std::string story_text_variable_text(std::string_view type_name, const TextIdOf& text_id_of, const Text& text) {
+    constexpr std::string_view blank = " \t\r\n";
+    const std::optional<std::string> id = text_id_of(type_name);
+    if (!id) return std::string(type_name);
+    const auto first = id->find_first_not_of(blank);
+    if (first == std::string::npos) return std::string(type_name);
+    const auto key = id->substr(first, id->find_last_not_of(blank) - first + 1);
+    const std::string shown = text(key);
+    return shown.empty() ? key : shown;
+}
+
+// A %s / %ls in the resolved line takes the variable; a line without one, or without a variable, stays as resolved.
+[[nodiscard]] inline std::string story_text_fill(const std::string& resolved, const std::string& variable) {
+    if (variable.empty()) return resolved;
+    return expand_printf_notice(resolved, std::span<const std::string>(&variable, 1));
+}
+
 
 // The text a story plot puts on the HUD (#236 PR B; WST-47, WST-48): the objective list and the SCREEN_TEXT lines. The
 // class only mirrors the presentation events the session published for this seat; it never reaches the simulation, and
@@ -32,6 +60,7 @@ public:
     enum class Style { plain, hint, system, task };
     struct Line {
         std::string text_id;
+        std::string variable; // parameter 3 as authored: the object type whose name fills the text's %s (empty: none)
         double seconds_left{}; // negative: until removed
         bool teletype{true};
         std::optional<std::array<float, 3>> colour; // three authored numbers; the widget maps them to a colour
@@ -97,8 +126,8 @@ private:
         }
     }
 
-    // WST-48 positions: 1 text id, 2 seconds (default 5, -1 until removed), 3 object type (the widget does not fill the
-    // text variable: unverified), 4 any text removes the line, 5 teletype (default on, 0 off), 6 colour as three
+    // WST-48 positions: 1 text id, 2 seconds (default 5, -1 until removed), 3 object type (kept as `variable`; the widget
+    // fills the text's %s with its name, see story_text_variable_text), 4 any text removes the line, 5 teletype (default on, 0 off), 6 colour as three
     // space-separated numbers, 7 a style word (Hint, System, Task; case-insensitive).
     void screen_text(const std::vector<std::string>& parameters) {
         const auto at = [&](std::size_t slot) -> std::string_view { return slot < parameters.size() ? std::string_view(parameters[slot]) : std::string_view{}; };
@@ -111,6 +140,7 @@ private:
         }
         Line line;
         line.text_id = std::string(id);
+        line.variable = std::string(at(2));
         line.seconds_left = number(at(1)).value_or(default_seconds);
         if (line.seconds_left == 0.0) line.seconds_left = default_seconds; // a zero would end the line at once and read as "none"
         if (const auto teletype = number(at(4))) line.teletype = *teletype != 0.0;

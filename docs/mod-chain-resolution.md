@@ -13,8 +13,11 @@ sections II, III.1, III.2 and IV.1; no reference implementation was read or copi
 It reads `name`, optional string `version`, and ordered `dependencies` with
 `modtype` 0 (Mods-folder path) or 1 (Workshop id). Comments and trailing commas
 are accepted for this format only. Unsupported dependency types or layouts are
-malformed metadata, reported as `EAWR-MODS-0011`; discovery preserves a fallback
-record and can use lower-confidence sources. Version text is preserved rather
+an invalid optional field. Only `name` is required (our `steamdata.title` fallback stands in for it); a file
+without a usable name is malformed and reported as `EAWR-MODS-0011`. A wrong-typed or invalid optional field
+(`version`, `role`, `dependencies`) is dropped on its own: one `EAWR-MODS-0011` line names it, and the name and
+the other fields are kept. A dropped `dependencies` field behaves as absent, so lower-confidence sources apply.
+Discovery preserves a fallback record and can use lower-confidence sources. Version text is preserved rather
 than interpreted as an install constraint.
 
 The default layout is `ResolveRecursive`. `ResolveLastItem` expands only the last
@@ -25,7 +28,7 @@ order constraints fail with the cycle diagnostic.
 
 Each valid `<name>-modinfo.json` adds a record with key
 `<base key>#variant:<filename>`. A main file supplies omitted properties; variant
-dependencies replace the whole dependency list. Each variant must supply its own
+dependencies replace the whole dependency list, while `custom` merges per key (the variant wins on a shared key). Each variant must supply its own
 name. With only variant files, no extra base entry is produced. Malformed variants
 are omitted with a warning; at least a fallback entry survives. Name-qualified
 dependency references such as `100:Variant Name` resolve to the variant's stable

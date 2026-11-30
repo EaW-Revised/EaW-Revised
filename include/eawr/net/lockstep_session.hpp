@@ -6,6 +6,7 @@
 #include "eawr/sim/seat.hpp"
 
 #include <array>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <map>
@@ -122,10 +123,39 @@ inline constexpr std::uint8_t checkpoint_drain_kind = 86, checkpoint_cutoff_kind
 using CheckpointProof = std::array<std::array<std::uint8_t, 32>, 3>;
 // The barrier is led by the lowest-numbered peer that still votes when it begins (the host while it is present), so a
 // save keeps working after the host departs.
+// What one save barrier cost on this peer, by phase (#8828). Wall-clock microseconds read once per phase boundary of a
+// barrier (never per tick); the numbers go to a log line and nowhere else, never into state, a hash or a frame.
+struct CheckpointPeerReport {
+    PeerIndex peer{};
+    // Microseconds from this peer's begin to the arrival of the peer's drain and proof frames (0 when none arrived).
+    std::uint64_t drain_us{}, proof_us{};
+    // Control frames received from the peer in this barrier (a drain, a cutoff, a proof and a release at most).
+    std::uint32_t frames_in{};
+};
+struct CheckpointReport {
+    std::uint64_t epoch{}, cutoff_tick{};
+    // 1 for the first barrier since the last agreed one on this session; counts refused barriers (retries) up to this one.
+    std::uint32_t attempt{};
+    PeerIndex self{}, leader{};
+    bool agreed{};
+    std::string refusal;
+    std::uint32_t voters{};
+    // begin -> cutoff known -> own tick reached the cutoff -> own capture -> every proof in -> release -> commit done.
+    std::uint64_t begin_to_cutoff_us{}, cutoff_to_limit_us{}, capture_us{}, proof_wait_us{}, release_wait_us{}, commit_us{}, total_us{};
+    // The peer whose proof arrived last (own peer when the own capture ended last); valid when has_slowest.
+    bool has_slowest{};
+    PeerIndex slowest{};
+    std::uint64_t slowest_proof_us{};
+    // Control frames this peer sent to each other voter, and received in all.
+    std::uint32_t frames_out_per_peer{}, frames_in{};
+    std::vector<CheckpointPeerReport> peers;
+};
 struct CheckpointCallbacks {
     std::function<core::Result<CheckpointProof>(const std::map<sim::SeatId, std::uint64_t>&)> capture;
     std::function<core::Result<void>()> commit;
     std::function<void(core::Diagnostic)> refused;
+    // Observer only, optional: called once when a barrier ends, after commit (agreed) or after the refusal.
+    std::function<void(const CheckpointReport&)> report;
 };
 
 struct CompletedTick {
@@ -475,7 +505,17 @@ private:
         std::map<PeerIndex, CheckpointProof> proofs;
         std::optional<std::uint64_t> cutoff, decision_since_ms;
         bool captured{}, release{}, proofs_matched{}, refusal_requested{};
+        // Observer-only phase marks for the save report; nothing here is read by a decision.
+        using Mark = std::chrono::steady_clock::time_point;
+        struct Marks {
+            Mark begin{}, cutoff{}, limit{}, capture_start{}, capture_end{}, proofs{}, release{};
+            bool has_cutoff{}, has_limit{}, has_proofs{}, has_release{};
+        } marks;
+        std::vector<std::optional<Mark>> drain_at, proof_at;
+        std::vector<std::uint32_t> frames_in;
+        std::uint32_t frames_out{};
     };
+    void report_checkpoint(const CheckpointBarrier&, bool agreed, std::string refusal, std::uint64_t commit_us);
     [[nodiscard]] core::Result<void> begin_checkpoint();
     [[nodiscard]] core::Result<void> receive_checkpoint(const Received&);
     [[nodiscard]] core::Result<bool> service_checkpoint();
@@ -486,6 +526,7 @@ private:
     std::optional<CheckpointBarrier> checkpoint_;
     std::deque<Received> early_checkpoint_;
     std::uint64_t completed_checkpoint_{};
+    std::uint32_t checkpoint_attempts_{};
     SessionAdapter* adapter_{};
     std::unique_ptr<SessionAdapter> owned_adapter_;
     MessageTransport* transport_{};

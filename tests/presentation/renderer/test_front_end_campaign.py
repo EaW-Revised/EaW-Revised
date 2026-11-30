@@ -71,6 +71,30 @@ class CampaignEntryContracts(unittest.TestCase):
         self.assertIn("page_.reset();", release)
         self.assertIn("!mtd_path_.empty()", release, "a private page with no file to read it back from stays")
 
+    def test_released_page_is_not_read_again_for_a_slot_that_was_cut_before(self):
+        # #8590 follow-up: a slot already in cache_ is answered before the page (or a standalone picture) is read again,
+        # so the first screen opened after a campaign does not pay the page decode for art it already has.
+        textures = (ROOT / "src/presentation/godot/ui/theme_builder.cpp").read_text(encoding="utf-8")
+        texture = textures.split("Ref<Texture2D> UiTextures::texture(", 1)[1].split("\nThemeBuildTask::", 1)[0]
+        atlas = texture.split("if (slot.origin == model::TextureOrigin::atlas) {", 1)[1].split("} else if (slot.origin", 1)[0]
+        self.assertLess(atlas.index("cache_.find(sized_key("), atlas.index("reload_page()"))
+        standalone = texture.split("slot.origin == model::TextureOrigin::standalone) {", 1)[1]
+        self.assertLess(standalone.index("standalone_size_.find("), standalone.index("assets::load_texture(filesystem_"))
+        self.assertIn("standalone_size_[slot.logical_path]", standalone)
+        release = textures.split("std::uint64_t UiTextures::release_images() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("standalone_size_", release, "the kept sizes are what answer a cached slot after the release")
+
+    def test_lan_lobby_and_host_started_campaign_release_before_the_build(self):
+        setup = (SRC / "skirmish_setup_mode.cpp").read_text(encoding="utf-8")
+        release = setup.split("std::uint64_t SkirmishSetupMode::release_for_campaign() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("online_screen->release_images()", release)
+        lobby = (SRC / "lan_lobby_screen.cpp").read_text(encoding="utf-8")
+        self.assertIn("resources_->textures->release_images()", lobby.split("std::uint64_t EawrLanLobby::release_images() {", 1)[1])
+        process = (SRC / "viewer_host_process.cpp").read_text(encoding="utf-8")
+        launch = process.split("if (auto launch = lan->take_galactic_launch()) {", 1)[1].split("return;", 1)[0]
+        self.assertLess(launch.index("release_menu_images()"), launch.index("std::make_unique<GalacticMode>"),
+                        "the lobby's launch releases before the campaign is built, not after")
+
     def test_host_wires_the_campaign_launcher_to_the_galactic_mode(self):
         host = (SRC / "viewer_host_ready.cpp").read_text(encoding="utf-8")
         self.assertIn("front_options.campaign_launcher", host)
@@ -342,6 +366,24 @@ func run():
             data = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(data["campaign"], campaign)
             self.assertEqual(data["failure"], "")
+
+    def test_galactic_conquest_start_plays_only_the_button_press(self):
+        # WGP-205: retail's Galactic Conquest Start plays only the button press, no SFXEvent_GUI_Start_Campaign faction
+        # cue (owner-footage 2026-11-30 retail-campaign-start-*.mp4). The walk reports what Start asked the menu audio for.
+        with tempfile.TemporaryDirectory(prefix="front-end-start-sounds-") as temporary:
+            output = pathlib.Path(temporary)
+            result, _ = front.run_front_end(output, "startsounds", (
+                "--eawr-front-end-test-campaign", "campaign:Sandbox_Rim_Worlds_Empire",
+                "--eawr-attract", "off",
+                "--eawr-galactic-paused", "yes", "--eawr-report", str(output / "startsounds.json"),
+                "--eawr-save-dir", str(output / "saves")))
+            self.assertEqual(result.returncode, 0, result.stdout[-6000:])
+            self.assertIsNotNone(STARTED.search(result.stdout), result.stdout[-6000:])
+            sounds = re.search(r"EAWR front end start sounds: (\d+) last (\S+)", result.stdout)
+            self.assertIsNotNone(sounds, result.stdout[-6000:])
+            self.assertEqual(sounds.group(1), "1", "Start asks for one sound: the button press")
+            self.assertEqual(sounds.group(2), "GUI_Common_Dialog_Button_Press")
+            self.assertNotIn("GUI_Select_", result.stdout)
 
     def test_shared_and_fresh_setup_content_have_identical_campaign_states(self):
         # Same executable, source data, authored campaign and seed. Exercise tick zero and

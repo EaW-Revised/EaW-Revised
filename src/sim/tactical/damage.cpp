@@ -557,7 +557,14 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
     if (q.error) return core::Result<HitOutcome>::failure(*q.error);
     // DG-11: a hit on a destroyable hardpoint that still has health damages only it; on a
     // destroyed one, nothing; any other hit damages the hull (HD-02, HD-20, HD-21).
+    const auto hull_before = state.hull;
     outcome.damage = apply_damage(profile, state, hit.hardpoint, amount);
+    // SCK-01 (debug build, direct damage): a lethal hit on a unit flagged by Lua Set_Cannot_Be_Killed puts its health back to
+    // max(1, health before the hit): the hit is absorbed whole and the unit lives. Any destruction this hit caused is undone.
+    if (hit.target_cannot_be_killed && outcome.damage.unit_destroyed) {
+        state.hull = std::max(hull_before, whole(1));
+        outcome.damage.unit_destroyed = false;
+    }
     if (outcome.damage.destroyed_hardpoint
         && profile.hardpoints[*outcome.damage.destroyed_hardpoint].role == HardpointRole::shield_generator) {
         shield_generators_lost(profile, rules, state, frame);

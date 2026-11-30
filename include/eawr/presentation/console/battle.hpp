@@ -1,0 +1,134 @@
+#pragma once
+
+// DC-6 (#8373): the phase 1 battle commands of the debug console (skirmish and the tactical battles of a campaign), engine
+// free. A command line becomes zero or more tactical debug commands (replay opcode 55, DC-4 #8372) or a local speed request;
+// nothing here touches a session, a replay or a hash. The mode that hosts the console lends the facts (the local player,
+// the selection, the cursor, the names) and submits what comes back through its normal command path.
+
+#include "eawr/presentation/console/core.hpp"
+#include "eawr/presentation/console/session.hpp"
+#include "eawr/sim/tactical/types.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace eawr::presentation::console {
+
+// The commands `money spawn kill reveal speed` (verbs 100-103 of docs/registries/console-verbs.json; `speed` is local).
+[[nodiscard]] const std::vector<Command>& battle_commands();
+
+// One spawn command creates at most this many objects (the design's cap; a larger count is refused, not clamped).
+inline constexpr std::int64_t spawn_count_cap = 50;
+// A creation's script reference (DC-4): the console owns the highest instance of the reference namespace, so it never meets a
+// Lua host's reference; the issuer's command sequence picks the block, which is why a sequence must stay below 2^20.
+inline constexpr std::uint64_t spawn_reference_instance = (std::uint64_t{1} << 37) - 1;
+inline constexpr std::uint64_t spawn_sequence_limit = std::uint64_t{1} << 20;
+// The distance between two objects of one spawn, in world units.
+inline constexpr std::int64_t spawn_spacing_units = 250;
+
+struct BattlePlayer {
+    sim::tactical::PlayerId id{};
+    std::string faction; // the faction's own name; may be empty
+    bool commandable{};
+};
+struct BattleType {
+    sim::tactical::TypeId id{};
+    std::string name;
+    bool spawnable{}; // an object the factory can create for a player (the host filters this; the sim refuses the rest)
+};
+struct BattleUnit {
+    sim::EntityId id{};
+    std::string type_name; // shown beside the numeric id; the id is what the console takes
+};
+
+// The next command sequence of an issuer: strictly increasing per issuer, as the session requires (the host's command sink owns it).
+class SequenceSource {
+public:
+    virtual ~SequenceSource() = default;
+    [[nodiscard]] virtual std::uint64_t next(sim::tactical::PlayerId issuer) = 0;
+    // Whether this source owns `issuer`'s sequences. A battle's command path owns only the local player's (another
+    // faction's key belongs to its own controller, the AI included), so `money` for another faction is refused there.
+    [[nodiscard]] virtual bool issues_for(sim::tactical::PlayerId issuer) const { static_cast<void>(issuer); return true; }
+};
+
+// What the hosting battle lends. Units must be what the local player can see (the fog-filtered snapshot).
+struct BattleFacts {
+    sim::tactical::PlayerId me{};
+    std::vector<BattlePlayer> players;
+    std::vector<BattleType> types;
+    std::vector<BattleUnit> units;
+    std::vector<sim::EntityId> selection;
+    std::optional<sim::math::Vec3> cursor;
+    std::optional<sim::math::Vec3> camera;
+    std::uint64_t tick{};       // the tick the commands are stamped for (the next open one)
+    bool permitted{};           // the battle permits debug commands (the agreed setup)
+    bool space{true};           // creation is space only; the land inner payloads that exist are reveal-all
+    SequenceSource* sequences{};
+};
+
+// The names a battle offers its commands: `me`, `p<N>` and the faction names; the spawnable types; the visible units.
+class BattleNames final : public NameIndex {
+public:
+    explicit BattleNames(const BattleFacts& facts) : facts_(facts) {}
+    [[nodiscard]] std::vector<Name> names(ArgumentType type) const override;
+    [[nodiscard]] std::vector<std::uint64_t> selection(ArgumentType type) const override;
+private:
+    const BattleFacts& facts_;
+};
+
+struct BattleResult {
+    std::string key;  // a TEXT_EAWR_CONSOLE_* key: the command's help key on success, an error key otherwise
+    std::string text; // extra output (suggestions, a count)
+    std::vector<sim::tactical::PlayerCommand> commands; // debug commands to submit, in order
+    std::optional<std::uint32_t> speed_rate; // `speed`: the requested logical frames per second (local, no command)
+    bool refused{};
+    friend bool operator==(const BattleResult&, const BattleResult&) = default;
+};
+
+// Runs one console line against a battle. Only the battle commands are known here; the core commands belong to the session.
+[[nodiscard]] BattleResult execute_battle_line(std::string_view line, const BattleFacts& facts);
+
+// DC-6 viewer attachment (#9035, #8991): what a mode that runs a battle lends the console. The mode fills the facts and
+// takes the commands back through its normal command path (the one orders use: replay and multiplayer see them like any
+// order); nothing here touches the session. A skirmish lends one, a battle inside a campaign can lend another the same way.
+class BattleLink {
+public:
+    virtual ~BattleLink() = default;
+    // This moment's facts, `sequences` included; false while no battle takes commands (loading, results, a replay, a
+    // watched battle). `permitted` is the battle's ONE permission input: the agreed setup's debug-commands flag (replay
+    // header tag 21; a single-player skirmish sets it, a multiplayer battle only when the host allowed it).
+    [[nodiscard]] virtual bool facts(BattleFacts& out) = 0;
+    // Queues the commands in order for the facts' tick; false when the path refused them (nothing is half queued).
+    [[nodiscard]] virtual bool submit(std::vector<sim::tactical::PlayerCommand> commands) = 0;
+    // `speed`: the requested logical frames per second (local pacing, or the shared request in multiplayer).
+    [[nodiscard]] virtual bool set_speed(std::uint32_t rate) = 0;
+    // The battle has used debug commands (its CHEATS marker).
+    [[nodiscard]] virtual bool cheats_used() const = 0;
+};
+
+// The battle half of a ConsoleHost: a host whose running mode lends a BattleLink forwards these calls here. Facts are
+// read again on each call, so names and the permission follow the battle.
+class BattleConsole final {
+public:
+    explicit BattleConsole(BattleLink& link) : link_(link), names_(facts_) {}
+    // False while the link has no battle; then none of the calls below offers anything.
+    [[nodiscard]] bool active() const;
+    [[nodiscard]] CheatStatus cheats() const;
+    // The battle's names (refreshed): `me`, `p<N>`, factions, spawnable types, the visible units.
+    [[nodiscard]] const NameIndex& names() const;
+    // battle_commands() while a battle runs, else none.
+    [[nodiscard]] const std::vector<Command>& commands() const;
+    // Runs a battle line and submits what it queues; `host` gives the localised texts.
+    [[nodiscard]] ConsoleHost::ModeOutcome run(std::string_view line, const ConsoleHost& host);
+
+private:
+    bool refresh() const;
+    BattleLink& link_;
+    mutable BattleFacts facts_;
+    BattleNames names_;
+};
+
+} // namespace eawr::presentation::console

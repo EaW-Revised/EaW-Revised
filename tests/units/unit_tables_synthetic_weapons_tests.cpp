@@ -726,10 +726,19 @@ void rocket_variant_inputs() {
         "RFL-09/16: malformed flight names the projectile and failed input instead of a weapon sentinel");
     std::vector<eawr::core::Diagnostic> skipped;
     const auto lenient = eawr::units::combat_table(malformed, eawr::units::ContentErrors::skip_object, &skipped);
+    // SKP-02: a lenient load keeps the type and the weapon; the ROCKET with no curve distance flies as an ordinary shot
+    // and the note names the projectile and the failed input.
     expect(lenient && std::any_of(skipped.begin(), skipped.end(), [](const auto& note) {
         return note.message.find("Proj_Test_Small") != std::string::npos
-            && note.message.find("Projectile_Rocket_Curve_Distance must be positive") != std::string::npos;
-    }), "RFL-09/16: lenient loading preserves the actionable malformed-flight diagnostic");
+            && note.message.find("Projectile_Rocket_Curve_Distance") != std::string::npos
+            && note.message.find("SKP-02") != std::string::npos
+            && note.message.find("skipped unit type") == std::string::npos;
+    }), "RFL-09/16: lenient loading keeps the type and names the malformed flight input");
+    const auto* kept_craft = lenient ? lenient.value().find(eawr::assets::object_type_crc("Test_Fighter")) : nullptr;
+    expect(kept_craft && !kept_craft->weapons.empty() && kept_craft->weapons[0].shot
+        && (!kept_craft->weapons[0].shot->flight
+            || kept_craft->weapons[0].shot->flight->kind != eawr::sim::tactical::FlightKind::rocket),
+        "SKP-02: the weapon stays and its projectile no longer flies as a rocket");
 
     // RFL-03: synthetic inputs match the projectile reached by UM06_EclipseDefensePad.
     TempTree authored_tree;
@@ -853,22 +862,25 @@ void ion_stun_content_errors() {
         }
         expect(carried, "IS-08: the shot's stun carries the authored radius");
     }
-    // One bad object: a stun longer than the supported hour is refused (IS-01) on every projectile.
+    // A stun longer than the supported hour (IS-01) is refused by a strict load. SKP-17: a lenient load no longer
+    // skips the type; it keeps every profile, clamps the stun to the supported hour and names the cause.
     for (auto& projectile : changed.projectiles) {
         projectile.ion_stun_duration = Fixed::from_raw(raw(4000));
     }
     expect(!eawr::units::combat_table(changed), "content errors: strict (default) refuses the table");
-    std::vector<eawr::core::Diagnostic> skipped;
-    auto lenient = eawr::units::combat_table(changed, eawr::units::ContentErrors::skip_object, &skipped);
-    expect(static_cast<bool>(lenient) && !skipped.empty(),
-        "content errors: a lenient load skips the bad types and reports them");
-    if (!lenient || skipped.empty()) return;
-    expect(skipped.front().message.find("skipped unit type") != std::string::npos
-            && skipped.front().message.find("IS-01") != std::string::npos,
-        "content errors: the report names the type and the cause");
-    expect(lenient.value().profiles.size() + skipped.size() <= changed.units.size()
-            && lenient.value().profiles.size() < combat.value().profiles.size(),
-        "content errors: a skipped type has no profile; the rest stay");
+    std::vector<eawr::core::Diagnostic> notes_lenient;
+    auto lenient = eawr::units::combat_table(changed, eawr::units::ContentErrors::skip_object, &notes_lenient);
+    expect(static_cast<bool>(lenient) && !notes_lenient.empty(),
+        "content errors: a lenient load keeps the table and reports the stun");
+    if (!lenient || notes_lenient.empty()) return;
+    expect(std::none_of(notes_lenient.begin(), notes_lenient.end(), [](const eawr::core::Diagnostic& note) {
+               return note.message.find("skipped unit type") != std::string::npos;
+           }) && std::any_of(notes_lenient.begin(), notes_lenient.end(), [](const eawr::core::Diagnostic& note) {
+               return note.message.find("SKP-17") != std::string::npos;
+           }),
+        "content errors: the report names the cause and does not skip a type");
+    expect(lenient.value().profiles.size() == combat.value().profiles.size(),
+        "content errors: no type is skipped, every profile stays");
 }
 
 void hardpoint_turret_loading() {

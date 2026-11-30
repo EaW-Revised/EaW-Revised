@@ -111,7 +111,7 @@ EAWR.exe (apps/launcher, native, no console) -----+
   |      start: Godot --path launcher -- --eawr-game-root <root>   (GUI window, no console)
   |        manager (launcher repo) <--stdio JSON lines--> eawr_mods_service (game repo, no console)
   |      manager saves the profile via the service, writes launcher/next-action.json {launch-profile <id>}, quits 0
-  |-- launch: Godot [--render-thread safe|separate] --path project -- --eawr-front-end
+  |-- launch: Godot [--render-thread separate] --path project -- --eawr-front-end
   |           --eawr-game-root <root> --eawr-mod-profile <profile file> --eawr-report <...>
   |      game writes launcher/next-action.json {open-manager} or {launch-profile <id>} when asked, quits 0
   |-- stay-open mode uses launcher/game-running.json to signal the running game to the manager

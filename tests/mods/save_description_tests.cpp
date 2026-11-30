@@ -45,6 +45,20 @@ void run() {
     REQUIRE(description_needs_confirmation(saved, {true, {changed, y}}));
     changed.version.reset(); REQUIRE(has(compare_descriptions(saved, {true, {changed, y}}), FindingKind::unknown_version));
     REQUIRE(!description_needs_confirmation(saved, {true, {changed, y}}));
+    // A version missing on BOTH sides loses nothing (identity and checksum still compare): no finding. One side only: one plain line.
+    auto bare_saved = x; bare_saved.version.reset();
+    const auto bare_now = bare_saved;
+    REQUIRE(compare_descriptions({true, {bare_saved, y}}, {true, {bare_now, y}}).empty());
+    REQUIRE(!description_needs_confirmation({true, {bare_saved, y}}, {true, {bare_now, y}}));
+    const auto save_lacks = compare_descriptions({true, {bare_saved, y}}, {true, {x, y}});
+    REQUIRE(save_lacks.size() == 1 && save_lacks[0].kind == FindingKind::unknown_version);
+    REQUIRE(describe_finding(save_lacks[0]) == "X: the save did not record a version; matched by id.");
+    const auto now_lacks = compare_descriptions(saved, {true, {bare_now, y}});
+    REQUIRE(now_lacks.size() == 1 && now_lacks[0].kind == FindingKind::unknown_version);
+    REQUIRE(describe_finding(now_lacks[0]) == "X: the installed mod reports no version; matched by id.");
+    auto newer = x; newer.version = "9";
+    REQUIRE(has(compare_descriptions({true, {bare_saved, y}}, {true, {newer, y}}), FindingKind::unknown_version));
+    REQUIRE(has(compare_descriptions(saved, {true, {newer, y}}), FindingKind::version_changed));
     changed = x; (*changed.checksum)[0] = 1;
     REQUIRE(has(compare_descriptions(saved, {true, {changed, y}}), FindingKind::content_changed));
     REQUIRE(description_needs_confirmation(saved, {true, {changed, y}}));

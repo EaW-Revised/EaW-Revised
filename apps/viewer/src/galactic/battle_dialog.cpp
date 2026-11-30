@@ -1,6 +1,7 @@
 #include "battle_dialog.hpp"
 #include "galactic_mode_internal.hpp"
 #include "ui/hud_icon_text.hpp"
+#include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
 #include <godot_cpp/classes/v_scroll_bar.hpp>
@@ -14,6 +15,9 @@ namespace {
 using namespace viewer::galactic;
 void scroll_changed(double value, int64_t address, int64_t side) {
     reinterpret_cast<BattleDialog*>(address)->scroll(static_cast<std::size_t>(side), value);
+}
+void disabled_press_changed(Ref<InputEvent> event, int64_t address, int64_t choice) {
+    reinterpret_cast<BattleDialog*>(address)->disabled_press(std::move(event), choice);
 }
 std::string phase_name(BattleDialogPhase phase) {
     switch (phase) {
@@ -62,15 +66,15 @@ void BattleDialog::present(viewer::galactic::BattleDialogView view) {
     if (view == view_ && size_ == root_->get_size()) return;
     summary_rows_dirty_ = true;
     const bool changed = view.conflict != view_.conflict || view.phase != view_.phase || view.single_button != view_.single_button
-        || view.join != view_.join || view.passive != view_.passive;
-    if (changed) { submitted_ = false; scroll_ = {}; listed_at_ = -1; }
+        || view.join != view_.join || view.join_waiting != view_.join_waiting || view.passive != view_.passive;
+    if (changed) { submitted_ = false; scroll_ = {}; listed_at_ = -1; pressed_refusal_ = viewer::galactic::BattleClickRefusal::none; }
     if (view.choice_ready && (view.response_revision != view_.response_revision
         || (!view_.choice_ready && view.choice_ready) || view.refusal != view_.refusal)) submitted_ = false;
     view_ = std::move(view);
-    std::string advisor_text;
-    for (const auto& line : view_.advisor) { if (!advisor_text.empty()) advisor_text += '\n'; advisor_text += line; }
-    if (!view_.refusal.empty()) { if (!advisor_text.empty()) advisor_text += '\n'; advisor_text += view_.refusal; }
-    advisor_->set_text(String(advisor_text.c_str()));
+    // A dead press explains itself until the view changes; a button that works again clears its transient reason.
+    if (view_.fight_refusal == viewer::galactic::BattleClickRefusal::none && view_.auto_refusal == viewer::galactic::BattleClickRefusal::none
+        && pressed_refusal_ != viewer::galactic::BattleClickRefusal::already_sent) pressed_refusal_ = viewer::galactic::BattleClickRefusal::none;
+    show_notice();
     advisor_->set_position(Vector2(16, 4));
     advisor_->set_size(Vector2(root_->get_size().x - 32, 30));
     root_->set_visible(visible() && (view_.phase != viewer::galactic::BattleDialogPhase::choice
@@ -79,6 +83,25 @@ void BattleDialog::present(viewer::galactic::BattleDialogView view) {
     if (!visible()) return;
     if (changed || (!dialog_ && !pending_) || size_ != root_->get_size()) rebuild();
     refresh();
+}
+// #8802: the advisor line of the prompt: the authored advisor lines, the session's refusal, then the sentence for a button
+// that does nothing (standing while it stays dead, or the reason of the last dead press).
+void BattleDialog::show_notice() {
+    using namespace viewer::galactic;
+    std::string advisor_text;
+    const auto append = [&](std::string_view line) {
+        if (line.empty()) return;
+        if (!advisor_text.empty()) advisor_text += '\n';
+        advisor_text += line;
+    };
+    for (const auto& line : view_.advisor) append(line);
+    append(view_.refusal);
+    if (view_.phase == BattleDialogPhase::choice) {
+        const auto standing = battle_prompt_notice_key(view_);
+        const auto key = !standing.empty() ? standing : battle_refusal_text_key(pressed_refusal_);
+        if (!key.empty() && style_.text) append(style_.text(key));
+    }
+    advisor_->set_text(String::utf8(advisor_text.c_str()));
 }
 void BattleDialog::service_layout() {
     if (!visible()) return;
@@ -126,7 +149,19 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
         (view_.phase == BattleDialogPhase::progress && choice == BattleChoice::retreat && view_.retreat_allowed) ||
         (view_.phase == BattleDialogPhase::summary && (choice == BattleChoice::continue_galaxy
             || (choice == BattleChoice::invade && !view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet)))));
-    if (!allowed || submitted_ || (!dialog_ && !pending_)) return;
+    if (!allowed || submitted_ || (!dialog_ && !pending_)) {
+        // #8802: a dead press on the prompt says why, and the vote trace logs it.
+        const auto reason = join_choice ? (view_.join ? (submitted_ ? BattleClickRefusal::already_sent : BattleClickRefusal::unavailable)
+                                                       : BattleClickRefusal::none)
+                                        : battle_press_refusal(view_, choice, submitted_);
+        if (reason != BattleClickRefusal::none) {
+            pressed_refusal_ = reason;
+            ++dead_presses_;
+            show_notice();
+            if (refused_) refused_(view_.conflict, choice, reason == BattleClickRefusal::already_sent);
+        }
+        return;
+    }
     ++choices_;
     for (auto& gadget : gadgets()) if (auto* button = Object::cast_to<BaseButton>(gadget.control))
         if (gadget.id != "IDC_ADVANCED_RESOLVE_INFO") button->set_disabled(true);
@@ -141,6 +176,20 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
         if (pointer_choice && style_.pending_click_sound)
             style_.pending_click_sound(single_button, choice == BattleChoice::fight || choice == BattleChoice::join_first);
         if (single_player && view_.conflict == id && view_.phase == BattleDialogPhase::choice) root_->hide();
+    }
+}
+void BattleDialog::disabled_press(Ref<InputEvent> event, int64_t choice) {
+    using namespace viewer::galactic;
+    Ref<InputEventMouseButton> mouse = event;
+    if (mouse.is_null() || !mouse->is_pressed() || mouse->get_button_index() != MOUSE_BUTTON_LEFT) return;
+    const auto first = static_cast<BattleChoice>(choice);
+    const auto wanted = view_.join ? (first == BattleChoice::fight ? BattleChoice::join_first : BattleChoice::join_second) : first;
+    const std::string_view id = first == BattleChoice::fight ? "fight" : "auto";
+    for (auto& gadget : gadgets()) {
+        if (gadget.id != id) continue;
+        // An enabled button emits `pressed` itself and reaches activate() through its relay.
+        if (auto* button = Object::cast_to<BaseButton>(gadget.control); button && button->is_disabled()) activate(wanted, true);
+        return;
     }
 }
 void BattleDialog::toggle_advanced() {
@@ -241,8 +290,15 @@ void BattleDialog::rebuild() {
         else if (gadget.id == "IDC_CONTINUE_BUTTON") {
             caption(gadget, style_.text("TEXT_BUTTON_RETURN_TO_GALACTIC"));
             action(gadget, [this] { activate(BattleChoice::continue_galaxy); });
-        } else if (gadget.id == "fight") action(gadget, [this] { activate(view_.join ? BattleChoice::join_first : BattleChoice::fight, true); });
-        else if (gadget.id == "auto") action(gadget, [this] { activate(view_.join ? BattleChoice::join_second : BattleChoice::auto_resolve, true); });
+        } else if (gadget.id == "fight" || gadget.id == "auto") {
+            const auto choice = gadget.id == "fight" ? BattleChoice::fight : BattleChoice::auto_resolve;
+            action(gadget, [this, choice] {
+                activate(view_.join ? (choice == BattleChoice::fight ? BattleChoice::join_first : BattleChoice::join_second) : choice, true);
+            });
+            // #8802: Godot swallows a click on a disabled button; listen to it so the press is logged and explained.
+            gadget.control->connect("gui_input", callable_mp_static(&disabled_press_changed)
+                .bind(reinterpret_cast<int64_t>(this), static_cast<int64_t>(choice)));
+        }
         else if (gadget.id == "IDC_YOUR_SCROLLBAR" || gadget.id == "IDC_ENEMY_SCROLLBAR") {
             const std::size_t side = gadget.id == "IDC_YOUR_SCROLLBAR" ? 0 : 1;
             const auto position = gadget.control->get_position(); const auto size = gadget.control->get_size();
@@ -298,6 +354,9 @@ void BattleDialog::refresh() {
             // D11: the two buttons of the pending shell join the player team (left) or the other side (right).
             const String join_text = String::utf8(battle_join_caption(view_, id == "fight" ? 0U : 1U, style_.text).c_str());
             control->set_meta("battle_caption", join_text);
+        }
+        if (view_.join_waiting && (id == "fight" || id == "auto" || id == "fight_caption" || id == "auto_caption")) {
+            control->hide(); continue; // #8821: nothing to choose while the other seats choose
         }
         if (view_.join && (id == "fight_caption" || id == "auto_caption"))
             caption(gadget, battle_join_caption(view_, id == "fight_caption" ? 0U : 1U, style_.text));
@@ -437,6 +496,9 @@ std::string BattleDialog::report_json() const {
         << ",\"tactical_admission\":" << viewer::galactic::battle_tactical_report_json(view_, json)
         << ",\"progress\":" << viewer::galactic::auto_resolve_progress(view_.elapsed_seconds, view_.display_seconds)
         << ",\"rebuilds\":" << rebuilds_ << ",\"choices\":" << choices_
+        << ",\"dead_presses\":" << dead_presses_
+        << ",\"pressed_refusal\":" << json(std::string(viewer::galactic::battle_refusal_name(pressed_refusal_)))
+        << ",\"prompt_notice\":" << json(std::string(advisor_->get_text().utf8().get_data()))
         << ",\"summary_refreshes\":" << summary_refreshes_ << ",\"controls\":[";
     std::size_t count{};
     if (dialog_ || pending_) for (const auto& gadget : gadgets()) if (gadget.control) {

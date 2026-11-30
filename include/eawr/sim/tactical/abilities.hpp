@@ -311,17 +311,22 @@ struct LureProfile {
 // WLU-03: whether a LURE switched on at `started` pulses at `tick`.
 [[nodiscard]] bool lure_pulses(const LureProfile& lure, std::uint64_t started, std::uint64_t tick) noexcept;
 
-// Lua Hide(b), Set_Selectable(b) and Prevent_AI_Usage(b) on one unit: the model (and its attached sound) is hidden,
-// the unit refuses selection by players, and the AI's unit selection skips it. None changes combat; all persist until
-// a script changes them. The state is held only while any flag is set.
+// Lua Hide(b), Set_Selectable(b), Prevent_AI_Usage(b) and Set_Cannot_Be_Killed(b) on one unit: the model (and its attached
+// sound) is hidden, the unit refuses selection by players, the AI's unit selection skips it, and (SCK-01) a lethal direct hit
+// leaves it at its health before the hit. All persist until a script changes them. The state is held only while any flag
+// is set.
 struct ScriptViewState {
     bool hidden{};
     bool unselectable{};
     bool ai_excluded{};
+    bool cannot_be_killed{}; // SCK-01: Lua Set_Cannot_Be_Killed
+    std::optional<math::Fixed> max_speed_override; // SMS-01: Lua Override_Max_Speed, replaces the type's Max_Speed
+    std::uint32_t capture_disable_count{}; // SCP-01: Lua Disable_Capture, above zero stops the point's capture service
+    std::optional<std::uint32_t> targeting_set; // WTA-21: Lua Set_Targeting_Priorities, an index in CombatTable::priority_sets that replaces the type's set
     // The script reference (script_creation_namespace bit set) a direct creation gave this object, or zero. Later script
     // commands that name the reference reach the object through it, in the same tick and after.
     std::uint64_t identity{};
-    [[nodiscard]] constexpr bool any() const noexcept { return hidden || unselectable || ai_excluded || identity != 0; }
+    [[nodiscard]] constexpr bool any() const noexcept { return hidden || unselectable || ai_excluded || cannot_be_killed || max_speed_override.has_value() || capture_disable_count != 0 || targeting_set.has_value() || identity != 0; }
     friend constexpr bool operator==(const ScriptViewState&, const ScriptViewState&) noexcept = default;
 };
 

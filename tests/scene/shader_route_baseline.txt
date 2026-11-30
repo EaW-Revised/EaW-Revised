@@ -4,9 +4,7 @@
 # <this file> --print on a mod host.
 # 1770851727 = Remake 4.0, 2794270450 = Clone Wars Holdouts, 3229239424 = French Fried Taters.
 # RSkinShadowVolume: the renderer skips only MeshShadowVolume on purpose, so every other shadow volume program is reported.
-3229239424	MeshHeat.fx
 3229239424	RSkinShadowVolume.fxo
-2794270450	MeshHeat.fx
 2794270450	RSkinShadowVolume.fx
 1770851727	RSkinShadowVolume.fx
 1770851727	TerrainMeshBump.fx
@@ -16,7 +14,6 @@ expansion	RSkinShadowVolume.fx
 expansion	TerrainMeshBump.fx
 expansion	TerrainMeshGloss.fx
 base	MeshCollision.fx
-base	MeshHeat.fx
 base	MeshLightVisualize.fx
 base	MeshSolidColor.fx
 base	RSkinShadowVolume.fx

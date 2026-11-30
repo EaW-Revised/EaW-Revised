@@ -7,6 +7,7 @@
 #include "eawr/net/lobby_session.hpp"
 #include "galactic_acceptance.hpp"
 #include "lan_diagnostics.hpp"
+#include "eawr/platform/save_agreement_log.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -227,32 +228,48 @@ public:
                     return core::Result<net::CheckpointProof>::failure(retained.error());
                 if (auto retained = game->retain_network_resume_state(adapter_->checkpoint_network_state()); !retained)
                     return core::Result<net::CheckpointProof>::failure(retained.error());
-                auto bytes = checkpoint::save_game_checkpoint(*game, checkpoint::game_identities(game->galaxy().setup()));
-                if (!bytes) return core::Result<net::CheckpointProof>::failure(bytes.error());
-                auto container = checkpoint::parse_checkpoint(bytes.value());
-                if (!container) return core::Result<net::CheckpointProof>::failure(container.error());
-                auto metadata = checkpoint::inspect_game_resume(container.value());
-                if (!metadata) return core::Result<net::CheckpointProof>::failure(metadata.error());
-                captured_save_ = std::move(bytes).value();
-                return core::Result<net::CheckpointProof>::success({metadata.value().capture_commitment,
-                    metadata.value().monitor_digest, metadata.value().frontier_digest});
+                // One capture: the container, its bytes, the proof digests and the sealed boundary come from the same pass (#8828).
+                // The digests are the ones the resume section binds, so the peer does not parse its own bytes to read them back.
+                flush_save_line();
+                auto captured = checkpoint::capture_game_agreement(*game, checkpoint::game_identities(game->galaxy().setup()));
+                if (!captured) return core::Result<net::CheckpointProof>::failure(captured.error());
+                const auto proof = net::CheckpointProof{captured.value().capture_commitment,
+                    captured.value().monitor_digest, captured.value().frontier_digest};
+                // Only the writer edits sections for the file; every other peer keeps the bytes and the boundary alone.
+                if (active_save_->producer != local_seat()) captured.value().container = {};
+                capture_ = std::move(captured).value();
+                return core::Result<net::CheckpointProof>::success(proof);
             };
             callbacks.commit = [this, game]() -> core::Result<void> {
-                retain_recovery_checkpoint(std::make_shared<const std::vector<std::uint8_t>>(captured_save_));
-                auto boundary = game->history_frontier();
+                if (!capture_) return core::Result<void>::failure(
+                    make_diagnostic(net::session_errors::options, "save commit has no captured agreement"));
+                auto capture = std::move(*capture_); capture_.reset();
+                // The frontier the capture sealed is the one the session would rebuild now: ticks and input are frozen from
+                // the capture to this commit (the barrier refuses any tick past the cutoff), so rebuilding it would repeat the
+                // recording copy, the replay serialise and the chained hash. The check keeps a changed tick from reusing it.
+                auto boundary = capture.frontier.tick == game->completed_tick()
+                    ? core::Result<campaign::HistoryBoundary>::success(capture.frontier) : game->history_frontier();
+                const bool writer = active_save_ && active_save_->producer == local_seat();
+                finished_ = FinishedCapture{capture.timings, writer, game->completed_tick(), {}};
+                auto shared = std::make_shared<const std::vector<std::uint8_t>>(std::move(capture.bytes));
+                retain_recovery_checkpoint(shared);
                 if (!boundary) return core::Result<void>::failure(boundary.error());
                 game->schedule_history_rebase(std::move(boundary).value());
-                if (active_save_ && active_save_->producer == local_seat())
-                    agreed_save_ = platform::AgreedGameSave{*active_save_, game->completed_tick(), std::move(captured_save_), {}};
-                captured_save_.clear(); active_save_.reset();
+                if (writer) {
+                    finished_.times = std::make_shared<platform::SaveWriteTimes>();
+                    agreed_save_ = platform::AgreedGameSave{*active_save_, game->completed_tick(), *shared, {}, false,
+                        std::make_shared<checkpoint::Checkpoint>(std::move(capture.container)), finished_.times};
+                }
+                active_save_.reset();
                 return core::Result<void>::success();
             };
+            callbacks.report = [this](const net::CheckpointReport& report) { on_save_report(report); };
             callbacks.refused = [this, game](core::Diagnostic error) {
                 if (active_save_ && active_save_->producer == local_seat()) {
                     const bool busy = error.code == net::session_errors::capture_busy;
                     publish_failed_save(platform::AgreedGameSave{*active_save_, game->completed_tick(), {}, std::move(error), busy});
                 }
-                captured_save_.clear(); active_save_.reset();
+                capture_.reset(); active_save_.reset();
             };
             session_->enable_checkpoint_barrier(std::move(callbacks));
             if (!recovery_log_) recovery_log_.emplace(options_.recovery_log_bytes);
@@ -377,12 +394,58 @@ public:
         return view_.phase != GalacticLanPhase::ended && transport_.self() < options_.seats.size()
             && options_.seats[transport_.self()].may_submit && seat == options_.seats[transport_.self()].seat;
     }
+    // #8807: an ended match runs no more save barriers.
+    [[nodiscard]] bool saves_closed() const noexcept {
+        const std::lock_guard lock(mutex_);
+        return view_.phase == GalacticLanPhase::ended;
+    }
+    // #8807: lost connections ended it (no majority of the mesh, a stall, a closed link, a departure that timed out: the
+    // `lost` code set of end_with_failure): the last agreed tick is still held here and no other player can be asked, so a
+    // local save is the only save left. Any other end (a diverged state, a malformed or conflicting frame, a simulation or
+    // option error) may leave this peer's state different from the others', and a seat that left on purpose has its own exit.
+    [[nodiscard]] bool local_save_open() const noexcept {
+        const std::lock_guard lock(mutex_);
+        return view_.phase == GalacticLanPhase::ended && lost_connection_;
+    }
+    // #8889: the local SeatLeave is sealed and sent to every seat (or the match ended and sends nothing).
+    [[nodiscard]] bool leave_settled() const noexcept {
+        const std::lock_guard lock(mutex_);
+        return view_.phase == GalacticLanPhase::ended || leave_sealed_;
+    }
     [[nodiscard]] std::optional<platform::AgreedGameSave> take_agreed_save() {
+        if (pending_save_line_ && pending_save_line_->times && pending_save_line_->times->done.load(std::memory_order_acquire)) flush_save_line();
         // A busy refusal is retried once the transition that caused it has settled, not on every tick of a long one.
         if (!held_retries_.empty() && !agreed_save_ && !session_->transition_pending()) {
             agreed_save_ = std::move(held_retries_.front()); held_retries_.pop_front();
         }
         return std::exchange(agreed_save_, {});
+    }
+    // The one log line per barrier (#8828, #8806 item 2). Observer only: it formats numbers already measured and never touches
+    // state. A refusal prints at once; an agreed save prints at the commit, except the writer's, which waits for its disk write.
+    void on_save_report(const net::CheckpointReport& report) {
+        if (!diagnostics_.sink) { finished_ = {}; return; }
+        platform::SaveAgreementReport row;
+        row.barrier = report; row.tick = adapter_->completed_tick();
+        if (report.agreed) { row.capture = finished_.timings; row.writer = finished_.writer; }
+        else {
+            if (capture_) row.capture = capture_->timings;
+            row.writer = active_save_ && active_save_->producer == local_seat();
+        }
+        diagnostics_.tick = row.tick;
+        if (report.agreed && finished_.writer) { flush_save_line(); pending_save_line_ = PendingSaveLine{std::move(row), finished_.times}; }
+        else emit_save_line(row, nullptr);
+        finished_ = {};
+    }
+    void emit_save_line(const platform::SaveAgreementReport& row, const platform::SaveWriteTimes* times) {
+        if (!diagnostics_.sink) return;
+        // A diagnostic consumer cannot terminate a live match.
+        try { diagnostics_.sink(platform::format_save_line(row, times)); } catch (...) {}
+    }
+    // Prints the writer's waiting line with whatever the disk phase has reached (publish and disk read none if it never wrote).
+    void flush_save_line() {
+        if (!pending_save_line_) return;
+        auto pending = std::move(*pending_save_line_); pending_save_line_.reset();
+        emit_save_line(pending.report, pending.times.get());
     }
     void publish_failed_save(platform::AgreedGameSave failed) {
         // One save is in flight at a time (the live session admits a request only when none is requested or captured), so
@@ -395,6 +458,7 @@ public:
     }
 
     void session_ended() noexcept {
+        try { flush_save_line(); } catch (...) { /* A log line never ends a session. */ }
         if (acceptance_) {
             try { acceptance_->finish(monitor_ && monitor_->agreed_end()); } catch (...) { /* Missing receipt fails verification. */ }
         }
@@ -560,7 +624,7 @@ private:
         attach_recovery_receiver();
         recovery_log_ = std::move(retained); lineage_ = package.frontier.lineage;
         failed_.reset(); recovery_listening_ = false; recovery_auto_attempts_ = 0;
-        recovery_refusal_.clear(); save_service_ready_ = false; captured_save_.clear(); active_save_.reset(); clock_snapshot_.reset();
+        recovery_refusal_.clear(); save_service_ready_ = false; capture_.reset(); pending_save_line_.reset(); active_save_.reset(); clock_snapshot_.reset();
         if (acceptance_) session_->set_stage_observer([this](std::string_view event, const net::SeatInput& input, std::uint64_t tick) {
             acceptance_->event(event, input, tick);
         });
@@ -568,6 +632,7 @@ private:
             const std::lock_guard lock(mutex_);
             const PauseNoticePublication publish_pause(view_, pause_notice_revision_);
             view_.phase = GalacticLanPhase::running; view_.reason = GalacticLanReason::none; view_.diagnostic_code.clear(); view_.message.clear();
+            lost_connection_ = false;
             view_.completed_tick = package.frontier.completed_tick; view_.recovery_refusal.clear(); view_.recovery_anchor = package.checkpoint;
             view_.departed.clear();
             for (std::size_t peer = 0; peer < package.session_frontier->peers.size(); ++peer)
@@ -655,6 +720,13 @@ private:
     void submit(platform::LiveGameStepContext& context, const platform::LiveGameOrder& order) {
         if (recovery_incident_ && recovery_incident_->barrier && adapter_->completed_tick() >= *recovery_incident_->barrier)
             return context.refuse(order, make_diagnostic(net::reconnect_errors::unavailable, "recovery_publication_pending"));
+        // #8889: the adapter fails the whole match on a SeatLeave without a configured seat-control fallback (WGS-P04). A match
+        // without one has no instant leave to send: the order is refused here, nothing is waited for, the leave is today's close.
+        if (std::holds_alternative<galactic::SeatLeave>(order.payload) && !adapter_->game().galaxy().seat_control()) {
+            { const std::lock_guard lock(mutex_); leave_sealed_ = true; }
+            return context.refuse(order, make_diagnostic("EAWR-PLATFORM-0600",
+                "This match has no configured seat-control fallback, so a leave is not announced."));
+        }
         if (order.tick) return context.refuse(order, make_diagnostic("EAWR-PLATFORM-0600",
             "A lockstep live game takes untimed orders only; the agreed batch stamps the tick."));
         if (order.seat != local_seat()) return context.refuse(order, make_diagnostic("EAWR-PLATFORM-0600",
@@ -670,6 +742,7 @@ private:
         auto stamped = session_->submit([&order](sim::SeatCommandKey key) {
             return net::encode_galactic_input(key, order.payload);
         });
+        if (stamped && std::holds_alternative<galactic::SeatLeave>(order.payload)) leave_tick_ = stamped.value().tick;
         if (!stamped) context.refuse(order, stamped.error());
         else if (acceptance_) {
             auto encoded = net::encode_galactic_input(stamped.value(), order.payload);
@@ -698,6 +771,7 @@ private:
         const bool lost = error.code == net::session_errors::stalled || error.code == net::session_errors::link_closed
             || error.code == net::departure_errors::timeout || error.code == "EAWR-NET-1778" || error.code == "EAWR-NET-1779"
             || error.code == "EAWR-NET-1780" || error.code == "EAWR-NET-1781" || error.code == "EAWR-NET-1782";
+        lost_connection_ = lost;
         if (lost && options_.recovery_restore && options_.seats.size() >= 3) {
             recovery_listening_ = true; return Tick::success(std::nullopt);
         }
@@ -778,6 +852,7 @@ private:
                 view_.recovery_anchor.reset();
             }
             view_.departed.push_back(event.key.seat);
+            (event.reason == net::DepartureReason::quit ? view_.departed_quit : view_.departed_lost).push_back(event.key.seat);
             if (event.key.seat == local_seat()) {
                 view_.phase = GalacticLanPhase::ended;
                 view_.reason = GalacticLanReason::local_left;
@@ -788,6 +863,8 @@ private:
                     + std::to_string(event.key.tick) + ". You can continue playing or quit. "
                     "Rejoin is disabled for Galactic multiplayer.";
         }
+        // #8889: sealing a batch sends it to every seat, so once the stamped tick is behind the seal point the leave is out.
+        if (leave_tick_ && !leave_sealed_ && session_->next_seal() > *leave_tick_) leave_sealed_ = true;
         if (view_.phase == GalacticLanPhase::ended) return;
         // The core only reports a completeness wait while the cadence gate is open; keep the last one otherwise.
         if (due) {
@@ -858,11 +935,26 @@ private:
     std::optional<galactic::GalacticEvent> active_save_;
     static constexpr std::size_t max_deferred_orders = 256;
     std::vector<platform::LiveGameOrder> deferred_orders_; // orders given while a save barrier was open (#8802), driver thread only
-    std::vector<std::uint8_t> captured_save_;
+    // The agreed capture between the barrier's capture and its commit or refusal (#8828), simulation thread only.
+    std::optional<checkpoint::GameCapture> capture_;
+    // What the commit hands the per-save log line: the capture phase times, the role, and the writer's disk times.
+    struct FinishedCapture {
+        checkpoint::GameCaptureTimings timings;
+        bool writer{};
+        std::uint64_t tick{};
+        std::shared_ptr<platform::SaveWriteTimes> times;
+    };
+    FinishedCapture finished_;
+    // The writer's line waits for its disk write; every other line goes out at once.
+    struct PendingSaveLine { platform::SaveAgreementReport report; std::shared_ptr<platform::SaveWriteTimes> times; };
+    std::optional<PendingSaveLine> pending_save_line_;
     std::optional<platform::AgreedGameSave> agreed_save_;
     std::deque<platform::AgreedGameSave> held_retries_;
     mutable std::mutex mutex_;
     GalacticLanView view_;
+    bool lost_connection_{}; // #8807: the match ended for a lost connection (guarded by mutex_)
+    std::optional<std::uint64_t> leave_tick_; // #8889: the tick our own SeatLeave was stamped for (driver thread only)
+    bool leave_sealed_{}; // #8889: the batch that carries it has been sealed and sent (guarded by mutex_)
     LanDiagnostics diagnostics_; // simulation thread only
     std::optional<std::uint64_t> net_view_at_;
     std::uint64_t logged_delay_{}, delay_changes_{};
@@ -910,6 +1002,9 @@ std::shared_ptr<platform::LiveGameStepDriver> GalacticLanMatch::driver() {
         }
         void session_ended() noexcept override { state_->session_ended(); }
         bool may_save(sim::SeatId seat) const noexcept override { return state_->may_save(seat); }
+        bool saves_closed() const noexcept override { return state_->saves_closed(); }
+        bool local_save_open() const noexcept override { return state_->local_save_open(); }
+        bool leave_settled() const noexcept override { return state_->leave_settled(); }
         std::optional<platform::AgreedGameSave> take_agreed_save() override { return state_->take_agreed_save(); }
         std::span<const sim::SeatId> clock_refusals() const noexcept override { return state_->clock_refusals(); }
     private:

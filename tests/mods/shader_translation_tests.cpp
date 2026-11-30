@@ -76,7 +76,10 @@ void rejected_modinfo() {
     REQUIRE(catalog.records.size() == 1);
     const auto& selected = catalog.records.front();
     REQUIRE(selected.has_warning(codes::malformed_modinfo));
-    REQUIRE(!selected.metadata.member("modinfo"));
+    // The wrong-typed optional "version" is dropped on its own; the rest of the file (including the opt-out) is kept,
+    // and the policy still fails closed because the file raised EAWR-MODS-0011.
+    REQUIRE(selected.metadata.member("modinfo") && !selected.metadata.member("modinfo")->member("version"));
+    REQUIRE(selected.metadata.member("modinfo")->member("shader_translation"));
     const auto decision = shader_translation_policy(&selected);
     REQUIRE(decision.policy == ShaderTranslationPolicy::malformed);
     REQUIRE(!decision.translation_allowed());

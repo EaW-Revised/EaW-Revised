@@ -298,6 +298,25 @@ func _process(delta):
                     self.assertAlmostEqual(start["music_db"], db(levels["music"]), delta=0.001)
                     self.assertAlmostEqual(start["master_db"], db(levels["master"]), delta=0.001)
 
+    def test_faction_ability_and_corruption_cues_load_and_play(self):
+        # WGP-204/206: the galactic faction-cue table loads every faction cue through the corruption commencing cue (it
+        # once stopped at land_battle_pending, which left the slice/hack/sabotage cues silent in the real viewer).
+        with tempfile.TemporaryDirectory(prefix="galactic-faction-cues-") as temporary:
+            data, _ = self.mixer_run(pathlib.Path(temporary), dict(master=40, sfx=60, speech=30, music=20))
+        audio = data["galactic_audio"]
+        cues = audio["faction_cues"]
+        for tag in ("SFXEvent_Slice_Success", "SFXEvent_Slice_Failure", "SFXEvent_Hack_Success", "SFXEvent_Sabotage_Success",
+                    "SFXEvent_Tactical_Corruption_Mission_Commencing"):
+            self.assertIn(tag, cues, audio)
+        authored = {tag: event for tag, event in cues.items() if event}
+        played = {tag: event for tag, event in authored.items()
+                  if tag in ("SFXEvent_Slice_Success", "SFXEvent_Hack_Success", "SFXEvent_Sabotage_Success",
+                             "SFXEvent_Tactical_Corruption_Mission_Commencing")}
+        self.assertTrue(played, "the stock seat faction authors at least one of the played ability cues: " + json.dumps(cues))
+        for tag, event in played.items():
+            self.assertGreaterEqual(audio["sounds"].get(event, 0), 1, (tag, event, audio["sounds"]))
+            self.assertFalse([key for key in audio["playback_failures"] if key.startswith(event)], audio)
+
     def test_gc_options_preview_cancel_accept_reach_existing_category_routes(self):
         base = dict(master=40, sfx=60, speech=30, music=20)
         with tempfile.TemporaryDirectory(prefix="galactic-options-mixer-") as temporary:

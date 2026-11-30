@@ -1319,6 +1319,40 @@ core::Result<Bytes> GoalStateContributor::encode(Engine& engine) const {
         return core::Result<Bytes>::success(std::move(ar.bytes));
     } catch (const std::exception& error) { return fail<Bytes>(error.what()); }
 }
+std::optional<std::vector<std::uint8_t>> GoalStateContributor::with_current_identity_detail(
+    std::span<const std::uint8_t> saved, std::span<const std::uint8_t> current, IdentityDetail* detail) {
+    // The head is written by Archive::fields(tag, version, identity, ...): each text is a u64 length and its bytes, the version a u32.
+    struct Head { std::string tag, identity; std::uint32_t version{}; std::size_t identity_at{}, rest_at{}; };
+    const auto read = [](std::span<const std::uint8_t> bytes) -> std::optional<Head> {
+        const auto word = [&](std::size_t at, unsigned size) -> std::optional<std::uint64_t> {
+            if (at + size > bytes.size()) return std::nullopt;
+            std::uint64_t value{}; for (unsigned i = 0; i < size; ++i) value |= static_cast<std::uint64_t>(bytes[at + i]) << (8 * i);
+            return value;
+        };
+        Head head; std::size_t at = 0;
+        const auto tag_size = word(at, 8); if (!tag_size || *tag_size > bytes.size()) return std::nullopt; at += 8;
+        if (at + *tag_size > bytes.size()) return std::nullopt;
+        head.tag.assign(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + *tag_size)); at += *tag_size;
+        const auto version = word(at, 4); if (!version) return std::nullopt; head.version = static_cast<std::uint32_t>(*version); at += 4;
+        const auto identity_size = word(at, 8); if (!identity_size) return std::nullopt; at += 8;
+        if (*identity_size > bytes.size() || at + *identity_size > bytes.size()) return std::nullopt;
+        head.identity_at = at;
+        head.identity.assign(bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + *identity_size));
+        head.rest_at = at + *identity_size;
+        return head;
+    };
+    const auto old_head = read(saved), new_head = read(current);
+    if (!old_head || !new_head || old_head->tag != domain || new_head->tag != domain || old_head->version != new_head->version
+        || old_head->identity == new_head->identity) return std::nullopt;
+    const auto words = [](const std::string& text) { const auto split = text.find(' '); return split == std::string::npos ? std::string() : text.substr(split + 1); };
+    if (old_head->identity.substr(0, old_head->identity.find(' ')) != new_head->identity.substr(0, new_head->identity.find(' '))) return std::nullopt;
+    if (detail) *detail = {words(old_head->identity), words(new_head->identity)};
+    std::vector<std::uint8_t> out(saved.begin(), saved.begin() + static_cast<std::ptrdiff_t>(old_head->identity_at - 8));
+    for (unsigned i = 0; i < 8; ++i) out.push_back(static_cast<std::uint8_t>((static_cast<std::uint64_t>(new_head->identity.size()) >> (8 * i)) & 0xFFU));
+    out.insert(out.end(), new_head->identity.begin(), new_head->identity.end());
+    out.insert(out.end(), saved.begin() + static_cast<std::ptrdiff_t>(old_head->rest_at), saved.end());
+    return out;
+}
 core::Result<galactic_ai::NativeState> GoalStateContributor::capture() const {
     if (auto verified = verify_record_sync_hash(); !verified) return core::Result<galactic_ai::NativeState>::failure(verified.error());
     if (!engine_) return fail<galactic_ai::NativeState>("goal contributor has no engine");

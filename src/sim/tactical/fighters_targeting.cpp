@@ -158,7 +158,8 @@ SquadronScan squadron_target(const CombatWorld& world, const SquadronState& stat
     const auto reach_raw = static_cast<std::uint64_t>(chase.raw())
         + static_cast<std::uint64_t>(leader.attack_distance()->raw());
     const auto reach = math::detail::multiply_u64(reach_raw, reach_raw);
-    const PrioritySet* set = leader.profile->priority_set ? &world.table->priority_sets[*leader.profile->priority_set] : nullptr;
+    const auto set_index = leader.priority_set(); // WTA-21: the override replaces the type's set
+    const PrioritySet* set = set_index ? &world.table->priority_sets[*set_index] : nullptr;
     const CombatUnit* best = nullptr;
     Fixed best_priority;
     math::detail::UInt192 best_distance{};

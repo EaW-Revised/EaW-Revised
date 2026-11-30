@@ -1004,6 +1004,11 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
         }
     }
 
+    // OW-04: no loaded stock space object weapon uses the facing-only path.
+    auto cleared_facing = tables;
+    for (auto& value : cleared_facing.units) if (value.weapon) value.weapon->fires_forward = false;
+    expect(eawr::units::content_identity(cleared_facing) == eawr::units::content_identity(tables),
+        "OW-04: retaining Fires_Forward does not change installed stock space content identity");
     const auto identity = eawr::units::content_identity(tables);
     constexpr char digits[] = "0123456789abcdef";
     std::string hex;

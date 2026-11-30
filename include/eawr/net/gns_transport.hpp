@@ -139,6 +139,8 @@ public:
     // Cached native ping observations, sampled by poll at a one-second cadence.
     // Unknown until the first valid estimate; query on the owning I/O thread.
     std::optional<LinkStats> link_stats(PeerIndex peer) const override;
+    SendRateReport set_send_rate_floor(PeerIndex peer, std::uint32_t floor) override;
+    SendRateReport set_send_rate_limits(PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override;
     std::uint64_t edge_identity(PeerIndex peer) const override;
     void fail_repair(PeerIndex peer, unsigned code) override;
     std::optional<std::chrono::microseconds> connection_rtt(PeerIndex peer) const;

@@ -65,6 +65,7 @@ void BroadcastLobbySource::announce(const model::LobbyPresence& presence) {
     announced.game_type = presence.game_type;
     announced.tcp_port = presence.tcp_port;
     announced.max_players = presence.max_players;
+    announced.players = presence.players;
     announced.passworded = presence.passworded;
     announced.locked = presence.locked;
     broadcaster_->set_presence(std::move(announced));

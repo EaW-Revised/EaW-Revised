@@ -145,6 +145,7 @@ std::string lobby_wait_line(const LobbyWaitInput& input) {
     if (!input.own_mod_check.empty()) return input.own_mod_check;
     if (!input.preparing.empty()) return input.preparing;
     if (!input.restoring.empty()) return input.restoring;
+    if (!input.restore_refused.empty()) return input.restore_refused;
     if (!input.content_loading.empty()) return input.content_loading;
     if (!input.checking_mods.empty()) return "Waiting for " + wait_names(input.checking_mods) + " to finish checking mods...";
     if (!input.loading_saved_game.empty()) return "Waiting for " + wait_names(input.loading_saved_game) + " to load the saved game...";

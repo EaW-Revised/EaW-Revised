@@ -107,6 +107,10 @@ class GcBattleColoursRuntime(unittest.TestCase):
         own_seats = sorted(row["seat"] for row in first["gc_colour_seats"]
                            if row["player"] == owner and row["side"] != 0)
         self.assertGreaterEqual(len(own_seats), 2, first["gc_colour_seats"])
+        # #8872: the report names the BATTLE side and this viewer's own side, so a look check reads one viewer's colours.
+        own_rows = [row for row in first["gc_colour_seats"] if row["player"] == owner and row["side"] == row["view_side"]]
+        self.assertGreaterEqual(len(own_rows), 2, first["gc_colour_seats"])
+        self.assertTrue(all(row["has_colour"] and row["rgb"] for row in own_rows), own_rows)
         _, second = self.run_case(directory, "seat_second", 1, seat=own_seats[1], full=True)
 
         def by_seat(live):

@@ -33,6 +33,9 @@ struct CampaignTacticalView {
     const sim::tactical::EconomyView* economy{};
     const sim::tactical::RetreatView* retreat{};
     std::optional<CampaignRetreatPolicy> policy;
+    // #8823 (owner rule 1): false for a joiner who may not order the side's retreat (a human of the side's own faction plays it).
+    // The viewer disables the button for it; the session refuses the order on every peer.
+    bool retreat_allowed{true};
     [[nodiscard]] bool solver_dialog_allowed() const noexcept {
         return retreat && retreat->player == player && retreat->refusal == sim::tactical::RetreatRefusal::none
             && retreat->state.phase == sim::tactical::RetreatPhase::idle

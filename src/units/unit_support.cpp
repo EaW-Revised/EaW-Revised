@@ -790,7 +790,15 @@ void load_priority_sets(const vfs::Vfs& filesystem, const std::vector<std::strin
             sets.insert_or_assign(lower(*name), std::move(set));
         }
     }
-    for (const auto& id : wanted) {
+    // WTA-21: the sets the types name come first (their indices stay), then every other set of the registry in name
+    // order, so a plan's Set_Targeting_Priorities can name any of them.
+    std::vector<std::string> order = wanted;
+    for (const auto& entry : sets) {
+        const std::string& key = entry.first;
+        if (std::none_of(wanted.begin(), wanted.end(), [&key](const std::string& id) { return lower(id) == key; }))
+            order.push_back(attribute(entry.second, "Name").value_or(key));
+    }
+    for (const auto& id : order) {
         const auto found = sets.find(lower(id));
         if (found == sets.end()) {
             report.missing("TargetingPrioritySet", "Name", id, "no Priority_Set with this name");

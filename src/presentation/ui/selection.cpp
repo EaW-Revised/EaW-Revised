@@ -23,6 +23,13 @@ bool can_control(const sim::SeatId local, const sim::tactical::TacticalInstance&
         && instance.controller_seat == local;
 }
 
+bool hears_unit_feedback(const sim::SeatId local, const sim::tactical::PlayerId local_player,
+    const sim::tactical::TacticalInstance& instance, const std::optional<sim::tactical::BattleControllerPolicy>& policy,
+    const bool shared_authorized) noexcept {
+    if (!policy) return instance.owner == local_player;
+    return can_control(local, instance, policy, shared_authorized);
+}
+
 std::vector<sim::SeatId> gift_recipients(const sim::SeatId local,
     const std::optional<sim::tactical::BattleControllerPolicy>& policy) {
     std::vector<sim::SeatId> result;

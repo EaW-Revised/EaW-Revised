@@ -121,6 +121,31 @@ class StarSkyGraphical(unittest.TestCase):
             self.assertGreaterEqual(max(blue), 200, "the dome's light texels show above the terrain")
             self.assertLessEqual(min(blue), 90, "the dome's dark texels show above the terrain")
 
+    def test_land_sky_cube_is_captured_from_the_dome(self):
+        """#8643: the reflective hulls' sky cube is the dome seen from the origin, six 128-texel faces in a 3 x 2 atlas."""
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="eawr-map-sky-cube-") as temporary:
+            path = pathlib.Path(temporary)
+            root = fixture.write_fixture_root(path / "game")
+            code, report, output = run_viewer(root, path / "overview.json", path / "overview.png",
+                                              "--eawr-map-view", "overview")
+            self.assertEqual(code, 0, report.get("failure") or output)
+            sky = report["skydome"]
+            self.assertEqual(sky["status"], "drawn", sky)
+            self.assertEqual(sky["sky_cube"], "captured", sky)
+            # One frame for six faces: the setup time is reported (PF F1) and stays a small bounded cost.
+            self.assertGreater(sky["sky_cube_capture_ms"], 0.0, sky)
+            self.assertLess(sky["sky_cube_capture_ms"], 2000.0, "the capture is a one-off setup cost, not a stall")
+            means = sky["sky_cube_face_means"]
+            self.assertEqual(len(means), 6)
+            self.assertGreater(max(max(face) for face in means), 0.2, "the dome's texels reach the cube")
+            atlas = Image.open(path / "overview.sky-cube.png").convert("RGB")
+            self.assertEqual(atlas.size, (384, 256))
+            blue = list(atlas.tobytes()[2::3])
+            self.assertGreaterEqual(max(blue), 180, "light dome texels are in the cube")
+            self.assertLessEqual(min(blue), 110, "dark dome texels are in the cube")
+
     def test_additive_tile_dome_is_built_and_drawn(self):
         with tempfile.TemporaryDirectory(prefix="eawr-map-additive-sky-") as temporary:
             path = pathlib.Path(temporary)

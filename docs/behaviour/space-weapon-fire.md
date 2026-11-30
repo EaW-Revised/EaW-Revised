@@ -96,11 +96,22 @@ remain UFS-06 / FSC-06/07 for held-target-death research (legacy EAWR-2092).
 | OW-01 | debug build | The type's boolean defaults initialize `Fires_Forward` to no before XML is loaded. |
 | OW-02 | debug build | The type's numeric defaults initialize yaw and pitch extents to 360 and 180 degrees before XML is loaded. |
 | OW-03 | debug build | Object weapon aim uses the resulting flag: yes takes the facing; no takes the led/scattered point into the unit frame and compares whole yaw/pitch extents. Omitted tags have no separate bypass. |
+| OW-04 | debug build, fresh firing and direct-flight audit | `Fires_Forward=yes` returns the firing object's facing before target-point selection, interception, inaccuracy and cone tests. It consumes no draws for those skipped operations. Direct and missile creation uses that facing; the existing ROCKET firing-bone axis override still wins (RFL-15). The scatter offset and retained nonhoming flight target remain their initialized zero values. The target reference and height-adjusted target position used for travel allowance are independent of that facing. |
 
 `unit_tables_contracts` checks the flag and independent extent defaults without game data,
 then checks the affected stock types with game data. Its StarViper contract holds the facing
 fixed, admits targets within the 45-degree yaw and pitch extents, rejects rearward and
 out-of-cone targets, and compares state and snapshot hashes at 1/2/4/8 workers.
+
+The space loader retains the resolved `Fires_Forward` flag, including inherited values and
+explicit false overrides. The object-weapon adapter carries it to both aim admission and
+shot creation; absent/false retains ordinary aim. The true branch uses the unit frame
+for direct launch, independent of muzzle-bone facing; the muzzle position is unchanged.
+Its new immutable identity contribution exists only for true, preserving false/absent
+stock identity. Focused contracts check an off-axis target too fast to intercept, skipped
+random draws, actual direct/missile launch steps, the rocket-axis exception, zero retained
+flight aim and equal state/snapshot hashes at 1/2/4/8 workers. These are consumers of
+already loaded space object weapons, not a new type-admission or land-firing path.
 
 ### M2 weapon arcs
 

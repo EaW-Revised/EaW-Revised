@@ -4,6 +4,7 @@
 #include "path_line_view.hpp"
 
 #include "eawr/data/xml_fwd.hpp"
+#include "eawr/data/ui/text_database.hpp"
 #include "eawr/presentation/camera/controller.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
@@ -118,7 +119,13 @@ private:
     void prepare_waypoints(const vfs::Vfs& filesystem, const std::shared_ptr<GodotShaderCache>& shaders);
     void draw_waypoints(const Frame& frame, godot::RID canvas_item);
     void draw_path_lines(const Frame& frame);
+    // #8454 debug aid: `--eawr-debug-height-stalks` draws a stalk from each unit to Z = 0 with a Z label.
+    void draw_height_stalks(const Frame& frame, godot::RID canvas_item);
     void draw_owner_name(const Frame& frame);
+    // #8872: (re)build the owner rows from the live controller policy, for the battle side every seat fights for.
+    void refresh_owner_roster(const LiveSessionView& live);
+    ui::OwnerRosterGate owner_gate_;
+    std::optional<data::ui::TextDatabase> owner_text_;
     godot::CanvasLayer* owner_layer_{};
     godot::RID owner_canvas_;
     std::vector<ui::ObserverOwner> owner_roster_;
@@ -267,6 +274,8 @@ private:
     godot::Ref<godot::Font> tooltip_font_;
     godot::Ref<godot::Font> tooltip_small_font_;
     int tooltip_points_{7};
+    bool height_stalks_{};                                   // the debug flag, read once; OFF costs one branch
+    std::vector<godot::Ref<godot::TextLine>> stalk_labels_;  // pooled label lines, grown on demand
     int tooltip_small_points_{5};
     godot::Ref<godot::TextLine> tooltip_line_;
     std::string tooltip_text_;

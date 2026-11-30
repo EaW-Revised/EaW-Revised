@@ -697,6 +697,111 @@ void test_target_stickiness_session() {
         "WCC-82: scripted hits track the same damage with and without optional damage rules");
 }
 
+// WTA-21: a unit's Set_Targeting_Priorities override replaces its type's priority set in every target choice.
+void test_targeting_set_override() {
+    namespace d = tactical::detail;
+    auto profiles = table();
+    const auto prefer = [&](const tactical::TypeId first) {
+        tactical::PrioritySet set;
+        set.unlisted = units(9);
+        set.rows = {{transport_type, units(first == transport_type ? 1 : 2)}, {bomber_type, units(first == bomber_type ? 1 : 2)}};
+        std::sort(set.rows.begin(), set.rows.end(), [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
+        profiles.priority_sets.push_back(std::move(set));
+        return static_cast<std::uint32_t>(profiles.priority_sets.size() - 1);
+    };
+    const auto prefer_transport = prefer(transport_type);
+    const auto prefer_bomber = prefer(bomber_type);
+    tactical::CombatState state;
+    d::CombatUnit scanner, candidate, alternate;
+    scanner.id = 1; scanner.owner = 1; scanner.profile = &profiles.profiles[4]; scanner.combat = &state;
+    candidate.id = 2; candidate.type_id = transport_type; candidate.owner = 2;
+    candidate.profile = &profiles.profiles[3]; candidate.visible_to = 1; candidate.position = at(300, 0);
+    alternate.id = 3; alternate.type_id = bomber_type; alternate.owner = 2;
+    alternate.profile = &profiles.profiles[2]; alternate.visible_to = 1; alternate.position = at(400, 0);
+    const auto players = setup({}).players;
+    const std::array<tactical::SnapshotPlayer, 2> relations{{{1, 1, false}, {2, 2, false}}};
+    d::CombatWorld world;
+    world.players = players; world.relationships = relations; world.table = &profiles;
+    world.units = {scanner, candidate, alternate};
+    const std::array<tactical::SpaceBody, 3> bodies{{{1, 1, scanner.position},
+        {2, 2, candidate.position}, {3, 2, alternate.position}}};
+    world.index = tactical::SpaceIndex::build(bodies).value();
+    const auto chosen = [&](const std::optional<std::uint32_t> override_set) {
+        scanner.priority_override = override_set;
+        return d::target_combat(world, scanner, {}, 0, {}).attack_target;
+    };
+    expect(chosen(prefer_transport) == 2, "WTA-21: an override that ranks the transport first takes the transport");
+    expect(chosen(prefer_bomber) == 3, "WTA-21: an override that ranks the bomber first takes the bomber, though it is farther");
+    expect(d::target_priority(world, profiles.profiles[4], candidate, prefer_bomber) == units(2)
+            && d::target_priority(world, profiles.profiles[4], alternate, prefer_bomber) == units(1),
+        "WTA-21: the override's rows score the candidates in place of the type's set");
+    scanner.priority_override = prefer_bomber;
+    expect(scanner.priority_set() == std::optional<std::uint32_t>(prefer_bomber),
+        "WTA-21: the unit's effective set is its override while one is held");
+    scanner.priority_override.reset();
+    expect(scanner.priority_set() == profiles.profiles[4].priority_set,
+        "WTA-21: without an override the effective set is the type's own");
+}
+
+// WTA-21 through a session: replay opcode 54 puts a priority set on the unit; its next scans use it in place of the type's
+// set; the override is hashed, checkpointed and equal for 1/2/4/8 workers; an index the table lacks changes nothing.
+// The fighter and the bomber stand at the same distance from the gunship, so the set alone decides the pick (a nearer
+// candidate with a worse priority is taken, so a nearer one would decide it in some scan orders).
+void test_targeting_set_session() {
+    struct Outcome {
+        eawr::sim::EntityId target{};
+        std::vector<std::string> hashes;
+        std::vector<std::uint8_t> bytes;
+    };
+    const auto run = [](const std::optional<std::uint32_t> set, const std::size_t workers, const bool checkpoint = false) {
+        auto profiles = table();
+        profiles.priority_sets[0].rows = {{fighter_type, units(2)}, {bomber_type, units(3)}, {transport_type, units(1)}};
+        tactical::PrioritySet rival = profiles.priority_sets[0]; // the bomber is the better find
+        rival.rows = {{fighter_type, units(3)}, {bomber_type, units(2)}, {transport_type, units(1)}};
+        profiles.priority_sets.push_back(rival);
+        auto value = session(setup({unit(1, gunship_type, 1, at(0, 0)), unit(2, fighter_type, 2, at(200, 0), true),
+            unit(3, bomber_type, 2, at(0, 200), true)}), profiles);
+        if (set) expect(value.submit({{0, 1, 0}, {1}, tactical::ScriptTargetingSetPayload{*set}}).has_value(),
+            "WTA-21: the set command submits");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        Outcome outcome;
+        for (int tick = 0; tick < 60; ++tick) {
+            auto stepped = value.step(executor);
+            expect(static_cast<bool>(stepped), "WTA-21: the session steps");
+            if (!stepped) break;
+            outcome.hashes.push_back(stepped.value().state_sha256);
+        }
+        outcome.target = value.combat_state(1)->attack_target;
+        outcome.bytes = value.canonical_state_bytes();
+        if (checkpoint) {
+            const auto saved = value.save_checkpoint_state();
+            expect(saved.has_value(), "WTA-21: a unit holding an override checkpoints");
+            if (saved) {
+                auto restored = [&] {
+                    auto again = table();
+                    again.priority_sets[0].rows = {{fighter_type, units(2)}, {bomber_type, units(3)}, {transport_type, units(1)}};
+                    again.priority_sets.push_back(rival);
+                    return session(setup({unit(1, gunship_type, 1, at(0, 0)), unit(2, fighter_type, 2, at(200, 0), true),
+                        unit(3, bomber_type, 2, at(0, 200), true)}), again);
+                }();
+                expect(restored.load_checkpoint_state(saved.value()).has_value(), "WTA-21: the checkpoint restores");
+                expect(restored.canonical_state_bytes() == outcome.bytes, "WTA-21: the checkpoint preserves canonical state");
+            }
+        }
+        return outcome;
+    };
+    const auto baseline = run(std::nullopt, 1);
+    expect(baseline.target == 2, "WTA-21: without an override the type's set picks the fighter");
+    const auto overridden = run(1U, 1, true);
+    expect(overridden.target == 3, "WTA-21: the override set picks the bomber");
+    expect(overridden.bytes != baseline.bytes, "WTA-21: the override is part of the canonical state");
+    for (const std::size_t workers : {std::size_t{2}, std::size_t{4}, std::size_t{8}})
+        expect(run(1U, workers).hashes == overridden.hashes, "WTA-21: the override hashes agree with " + std::to_string(workers) + " workers");
+    const auto unknown = run(9U, 1);
+    expect(unknown.target == 2 && unknown.hashes.size() == baseline.hashes.size(),
+        "WTA-21: an override index the table lacks is ignored and the session goes on");
+}
+
 void test_ship_level_suitability() {
     // A visible terminal-priority target competes with a collidable bomber. Test ship
     // acquisition and object fire independently of the hardpoint opportunity service.

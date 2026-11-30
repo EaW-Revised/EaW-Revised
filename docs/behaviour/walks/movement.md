@@ -321,6 +321,22 @@ flight described by WMV-01..WMV-03 and FM-01..FM-08.
   ordinary space-flight consumer; the remaining land corner merge/shift and
   unadapted land-object gaps stay open.
 
+- **WMV-48** (debug build, E7647-01..04) A formation's minimum speed is the
+  largest `Min_Speed` of its member objects' original types. For a squadron that
+  member is the resolved `Create_Team_Type` container, including inherited values;
+  neither its purchase template nor a child craft supplies the container minimum.
+  The type default is zero. The space speed multiplier scales it once. At upkeep,
+  disabled engines additionally scale that member's minimum; ability and upgrade
+  speed multipliers do not enter this getter. The no-layer merge compatibility test
+  reads the same member-type minimum without an object, so it has no live engine
+  adjustment. A standalone craft is its own formation member and uses its own type.
+  Craft idle/following flight still reads the craft's own minimum, independently of
+  the container. The remake binds this value in the existing command merge and
+  per-formation upkeep paths, adding no roster/world pass. Ordinary layered ship
+  paths retain WMV-41's absence of a speed floor. Remaining seams: formation maximum
+  speed and neighbour selection keep FO-11's stated approximations; escort-specific
+  half-speed caps remain WMV-12's separate consumer.
+
 - **WMV-51** (debug build, E7647-09) `SpaceLocomotorFacingLookaheadAcc`
   advances the facing lookahead toward the type's `MaxFacingLookAheadFrames`
   limit during bomber flight over land. The getter's only consumers are in that

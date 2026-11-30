@@ -64,6 +64,10 @@ struct MapPlacement final {
     // LC-44..53: a land-map placement whose type carries the REINFORCEMENT_POINT behaviour. Stock points are Marker
     // objects, so this keeps them out of the marker set; space maps never set it.
     bool reinforcement_point{};
+    // BHR-01: the type carries the HINT behaviour, so the object joins the battle's hint list; `hint` is the string the
+    // map stores on the placement (empty when it stores none). Both feed the script hosts only: no unit is created.
+    bool hint_behavior{};
+    std::string hint{};
 };
 
 struct LobbyColour final {

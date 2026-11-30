@@ -8,6 +8,7 @@
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
 #include "frame_diag.hpp"
+#include "render_thread_notice.hpp"
 #include "diag_hub_host.hpp"
 #include "eawr/presentation/camera/overview.hpp"
 #include "render_profile_viewport.hpp"
@@ -143,7 +144,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
         const bool separate = !godot::RenderingServer::get_singleton()->is_on_render_thread();
         const char* reason = "separate render thread";
         bool allowed = true;
-        if (!separate) { allowed = false; reason = "safe"; }
+        if (!separate) { allowed = false; reason = "safe"; note_safe_render_thread_request({true, true}); }
         else if (state.particle_workers->count() <= 1) { allowed = false; reason = "one particle worker"; }
         state.particle_lane = std::make_unique<ParticleLane>(*state.particle_workers, allowed, reason);
         godot::UtilityFunctions::print("EAWR particle lane ", allowed ? "on" : "off", " (", reason, ")");
@@ -218,6 +219,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     BattleAudio::Options audio_options{.muted = !audible && !state.options.attract.has_value(),
                                        .attract_silent = state.options.attract.has_value()};
     audio_options.preload = state.live_options.audio_preload;
+    audio_options.corruption_mission = state.options.corruption_mission;
     if (const auto* saved = ActiveSettings::get()) {
         const presentation::ui::SessionValues values = presentation::ui::session_values(*saved);
         audio_options.levels.master = values.master_gain;

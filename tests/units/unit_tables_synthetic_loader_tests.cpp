@@ -2222,8 +2222,9 @@ void synthetic_tables() {
            "the last of a duplicated single-value tag wins");
     expect(has_row(tables.notes, "Test_Frigate", "targeting_max_attack_distance"), "the duplicate is noted");
     expect(frigate.category_mask == std::vector<std::string>{"Frigate", "AntiCorvette"}, "category mask splits on |");
-    expect(frigate.targeting_priority_set_index == 0 && tables.priority_sets.size() == 2,
-           "only referenced priority sets load, in first-reference order");
+    expect(frigate.targeting_priority_set_index == 0 && tables.priority_sets.size() == 3
+               && tables.priority_sets[2].id == "Unused",
+           "referenced priority sets load in first-reference order, then every other set of the registry (WTA-21)");
     expect(frigate.category_bits == 0x210 && frigate.property_flags.empty() && frigate.property_bits == 0,
            "category bits from the enum file; no property flags");
     expect(tables.units[4].property_flags == std::vector<std::string>{"SmallShip"} && tables.units[4].property_bits == 1,
@@ -2232,7 +2233,7 @@ void synthetic_tables() {
                tables.categories[8].value == ~std::uint64_t{0} &&
                tables.properties.size() == 2,
            "dynamic enums load in file order, hexadecimal or decimal, 64 bits");
-    if (tables.priority_sets.size() == 2) {
+    if (tables.priority_sets.size() == 3) {
         using eawr::units::PriorityMatch;
         const auto& set = tables.priority_sets[0];
         const auto& entries = set.attack_priorities;
@@ -2502,6 +2503,45 @@ void synthetic_tables() {
     const auto motion = eawr::units::motion_table(tables);
     expect(static_cast<bool>(motion), "motion table builds");
     if (!motion) return;
+    // WMV-48: formation minimum belongs to the resolved runtime team. Exercise
+    // inheritance, a child override and explicit zero without borrowing purchase/craft data.
+    for (const auto& [child_tags, minimum] : std::array{
+            std::pair{"", "0.4"}, std::pair{"<Min_Speed>0.6</Min_Speed>", "0.6"},
+            std::pair{"<Min_Speed>0</Min_Speed>", "0"}}) {
+        TempTree authored_team;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const auto insert_tags = [&](const std::string& opening, const std::string& tags) {
+            xml.insert(xml.find(opening) + opening.size(), tags);
+        };
+        insert_tags("<Container Name=\"Test_Pair_Base_Container\">", "<Min_Speed>0.4</Min_Speed>");
+        insert_tags("<Container Name=\"Test_Pair_Container\">", child_tags);
+        insert_tags("<Squadron Name=\"Test_Squadron_Pair\">", "<Min_Speed>3</Min_Speed>");
+        insert_tags("<SpaceUnit Name=\"Test_Fighter\">", "<Min_Speed>2</Min_Speed>");
+        write_fixture(authored_team.root, xml);
+        const auto loaded_team = load(authored_team.root, models(-40.0F));
+        expect(loaded_team.tables.has_value(), "WMV-48: authored minimum fixture loads");
+        if (!loaded_team.tables) continue;
+        const auto& team_tables = *loaded_team.tables;
+        const auto* parent = team_tables.find("Test_Squadron_Pair");
+        const auto expected = Fixed::from_decimal(minimum).value();
+        expect(parent && parent->team_movement.min_speed == expected,
+            "WMV-48: resolved container inheritance and explicit zero survive loading");
+        const auto bound = eawr::units::motion_table(team_tables);
+        const auto* profile = bound ? bound.value().squadrons.find_squadron(
+            eawr::assets::object_type_crc("Test_Squadron_Pair")) : nullptr;
+        expect(profile && profile->formation_min_speed == eawr::sim::math::multiply(
+            expected, Fixed::from_decimal("1.2").value()).value(),
+            "WMV-48: formation minimum scales the container value once");
+        const auto* child = bound ? bound.value().squadrons.find_craft(
+            eawr::assets::object_type_crc("Test_Fighter")) : nullptr;
+        expect(child && child->min_speed == Fixed::from_decimal("2.4").value(),
+            "WMV-48: craft flight retains its own minimum");
+    }
+    {
+        const auto* profile = motion.value().squadrons.find_squadron(eawr::assets::object_type_crc("Test_Squadron_Pair"));
+        expect(profile && profile->formation_min_speed == Fixed{},
+            "WMV-48: absent container minimum stays zero instead of using a purchase/craft value");
+    }
     {
         TempTree authored_team;
         auto xml = units_xml("3600", "Unit_Select_Test");
@@ -3049,12 +3089,18 @@ local d = Find_Object_Type(prefix .. "_Built")
 local e = Find_Object_Type("Joined" .. suffix)
 local f = My_Find_Object_Type("Not_The_Lookup")
 local g = Find_Object_Type
+local h = Create_Generic_Object("Doctrine_One", Object.Get_Position(), Object.Get_Owner())
+local i = Create_Generic_Object ( 'doctrine_two' , pos, owner )
+local j = Create_Generic_Object(name_var, pos, owner)
+local k = Create_Generic_Object("Joined_" .. suffix, pos, owner)
+-- Create_Generic_Object("Commented_Doctrine", pos, owner)
+local m = My_Create_Generic_Object("Not_The_Creation", pos, owner)
 )lua", scan);
         std::sort(scan.names.begin(), scan.names.end());
-        expect(scan.names == std::vector<std::string>{"ALPHA_TYPE", "BETA_TYPE", "GAMMA_TYPE"},
-            "SSU-09: only literal lookup arguments are collected, upper-cased");
-        expect(scan.literal_calls == 3 && scan.other_calls == 2,
-            "SSU-09: calls with a built name are counted, not guessed");
+        expect(scan.names == std::vector<std::string>{"ALPHA_TYPE", "BETA_TYPE", "DOCTRINE_ONE", "DOCTRINE_TWO", "GAMMA_TYPE"},
+            "SSU-09/SSU-10: only literal type arguments are collected, upper-cased (SSU-10: the first argument of a creation call)");
+        expect(scan.literal_calls == 5 && scan.other_calls == 4,
+            "SSU-09/SSU-10: calls with a built name are counted, not guessed");
     }
     // A type declared in the game object files that no XML references and only a script names.
     auto xml = units_xml("3600", "Unit_Select_Test");
@@ -3080,6 +3126,9 @@ local g = Find_Object_Type
 <SpaceUnit Name="Unnamed_Dummy">
   <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
 </SpaceUnit>
+<SpaceUnit Name="Created_Dummy">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</SpaceUnit>
 )xml");
     const auto run = [&](const bool scripts, const bool scan) {
         TempTree tree;
@@ -3090,6 +3139,9 @@ local g = Find_Object_Type
                 "local missing = Find_Object_Type(\"No_Such_Declared_Type\")\nlocal known = Find_Object_Type(\"Test_Frigate\")\n");
             // Only the directories a tactical session mounts count: GameObject yes; Story, Interventions and the land AI mode no.
             write(tree.root / "Scripts" / "GameObject" / "dummy_object.lua", "local d = Find_Object_Type(\"Object_Script_Dummy\")\n");
+            // SSU-10: a station doctrine script names the type it creates as the first literal argument of Create_Generic_Object.
+            write(tree.root / "Scripts" / "GameObject" / "dummy_doctrine.lua",
+                "local d = Create_Generic_Object(\"Created_Dummy\", Object.Get_Position(), Object.Get_Owner())\n");
             write(tree.root / "Scripts" / "Story" / "Plots" / "dummy_story.lua", "local d = Find_Object_Type(\"Story_Only_Dummy\")\n");
             write(tree.root / "Scripts" / "Interventions" / "dummy_intervention.lua", "local d = Find_Object_Type(\"Story_Only_Dummy\")\n");
             write(tree.root / "Scripts" / "AI" / "LandMode" / "dummy_land.lua", "local d = Find_Object_Type(\"Land_Mode_Only_Dummy\")\n");
@@ -3130,8 +3182,10 @@ local g = Find_Object_Type
         "SSU-09 scope: a type named from GameObject/ is loaded");
     expect(after.tables->find("Story_Only_Dummy") == nullptr && after.tables->find("Land_Mode_Only_Dummy") == nullptr,
         "SSU-09 scope: a type only Story/, Interventions/ or the land AI mode names is not loaded for a space battle");
-    expect(after.tables->script_named == std::vector<std::string>{"Object_Script_Dummy", "Script_Only_Dummy"},
-        "SSU-09: only the type the scripts alone brought in is lookup-only (not an already loaded one)");
+    expect(before.tables->find("Created_Dummy") == nullptr && after.tables->find("Created_Dummy") != nullptr,
+        "SSU-10: a declared type a script creates with Create_Generic_Object is loaded");
+    expect(after.tables->script_named == std::vector<std::string>{"Created_Dummy", "Object_Script_Dummy", "Script_Only_Dummy"},
+        "SSU-09/SSU-10: only the types the scripts alone brought in are lookup-only (not an already loaded one)");
     expect(after.tables->is_script_named("Script_Only_Dummy") && !after.tables->is_script_named("Test_Frigate"),
         "SSU-09: lookup-only membership answers by exact unit id");
     expect(after.tables->find("No_Such_Declared_Type") == nullptr && after.tables->find("Unnamed_Dummy") == nullptr,
@@ -3155,7 +3209,7 @@ local g = Find_Object_Type
         expect(after.tables->lookup_only_armor_types == std::vector<std::string>{"armor_aaa_only_script"},
             "SSU-09: the tables name the armor types only lookup-only types use");
     }
-    expect(before.tables->units.size() + 2 == after.tables->units.size()
+    expect(before.tables->units.size() + 3 == after.tables->units.size()
         && std::equal(before.tables->units.begin(), before.tables->units.end(), after.tables->units.begin()),
         "SSU-09: the ordinary closure keeps its order; the script-named type follows it");
 }

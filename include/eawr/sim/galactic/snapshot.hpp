@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -22,6 +23,9 @@
 // The published, read-only view of one completed galactic tick: the only galaxy-to-viewer
 // boundary (ADR-011, ADR-019). Presentation reads this header's types and never the session.
 namespace eawr::sim::galactic {
+
+// PF #8542: the shadow view's per-snapshot income projection state (defined beside the projection, never public data).
+struct IncomeProjectionBasis;
 
 // WGA-297: derived publisher generations. A retained record also identifies its
 // publisher across create/restore; these values never enter canonical bytes.
@@ -121,6 +125,24 @@ struct NativeSnapshotChanges {
     std::optional<std::uint64_t> observer_generation{};
     std::shared_ptr<const EconomyInputGeneration> economy_generation{};
     std::shared_ptr<const std::vector<AbilityActorState>> ability_services{};
+    // Derived cache: the income projection state of exactly this view's columns (null: not computed for this view).
+    std::shared_ptr<const IncomeProjectionBasis> income_basis{};
+};
+
+// Lazily built derived cache of one snapshot. Copying a snapshot never copies it: a copy starts empty.
+class IncomeBasisCell {
+public:
+    IncomeBasisCell() = default;
+    IncomeBasisCell(const IncomeBasisCell&) noexcept {}
+    IncomeBasisCell& operator=(const IncomeBasisCell&) noexcept { return *this; }
+    template<class Build> [[nodiscard]] std::shared_ptr<const IncomeProjectionBasis> get(Build&& build) const {
+        const std::lock_guard lock(mutex_);
+        if (!basis_) basis_ = build();
+        return basis_;
+    }
+private:
+    mutable std::mutex mutex_;
+    mutable std::shared_ptr<const IncomeProjectionBasis> basis_;
 };
 
 // Sections the session shares between consecutive publications while their inputs are unchanged. A set pointer
@@ -349,6 +371,12 @@ public:
         }
         return observer_input_generation_;
     }
+    // The income projection state of this snapshot's own columns: the one a native view published, else built once by
+    // `build()` (a function of this snapshot's columns only) and kept. Derived cache, excluded from every hash and byte stream.
+    template<class Build> [[nodiscard]] std::shared_ptr<const IncomeProjectionBasis> income_basis(Build&& build) const {
+        if (native_changes_ && native_changes_->income_basis) return native_changes_->income_basis;
+        return income_basis_cell_.get(std::forward<Build>(build));
+    }
     [[nodiscard]] const std::shared_ptr<const EconomyInputGeneration>& economy_input_generation() const noexcept {
         if (native_base_) {
             if (const auto* changes = native_column(NativeColumn::economy_generation)) return changes->economy_generation;
@@ -458,6 +486,7 @@ private:
     std::shared_ptr<const GalacticSnapshot> native_base_{};
     std::shared_ptr<const NativePlanetRevisions> native_planet_revisions_{};
     std::shared_ptr<const NativeSnapshotChanges> native_changes_{};
+    IncomeBasisCell income_basis_cell_{};
     // Flattened immutable column owners: no predecessor snapshot recursion.
     enum class NativeColumn : std::size_t { fleets, events, fleet_control, movement, economy, production, control, population, observer, victory, production_offers, observations, economy_forecast, originals, actors, observer_generation, economy_generation, ability_services, count };
     std::array<std::shared_ptr<const NativeSnapshotChanges>, static_cast<std::size_t>(NativeColumn::count)> native_columns_{};

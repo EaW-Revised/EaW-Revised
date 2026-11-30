@@ -342,9 +342,10 @@ std::vector<EntityId> CombatWorld::candidates(const math::Vec3& centre, const ma
 
 
 std::optional<math::Fixed> target_priority(const CombatWorld& world, const CombatProfile& scanner,
-    const CombatUnit& target) {
-    if (!scanner.priority_set) return math::Fixed::from_raw(math::Fixed::scale);
-    const auto& set = world.table->priority_sets[*scanner.priority_set];
+    const CombatUnit& target, const std::optional<std::uint32_t> override_set) {
+    const auto index = override_set ? override_set : scanner.priority_set;
+    if (!index) return math::Fixed::from_raw(math::Fixed::scale);
+    const auto& set = world.table->priority_sets[*index];
     const auto found = std::lower_bound(set.rows.begin(), set.rows.end(), target.type_id,
         [](const PriorityRow& row, const TypeId id) { return row.type_id < id; });
     if (found != set.rows.end() && found->type_id == target.type_id) return found->priority;
@@ -422,7 +423,7 @@ CombatState UnitCombat::target_state(const math::Fixed divert, const EntityId fo
                 // nearer firing hardpoint here can admit an out-of-range destination.
                 const auto* hardpoint = standing_hardpoint(*base, formation->base_attack_hardpoint);
                 const auto point = hardpoint != nullptr
-                    ? ordered_aim_point(world_.table, &profile_, *base, unit_.position, hardpoint->hardpoint)
+                    ? ordered_aim_point(world_.table, &profile_, *base, unit_.position, hardpoint->hardpoint, unit_.priority_override)
                     : base->position;
                 const auto reach = take(target_attack_distance(world_.motion, *base, unit_.position,
                     *unit_.attack_distance(), hardpoint != nullptr));

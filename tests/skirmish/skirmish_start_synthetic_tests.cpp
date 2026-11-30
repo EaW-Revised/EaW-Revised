@@ -237,7 +237,14 @@ void synthetic_roster_gate() {
         std::vector<eawr::core::Diagnostic> diagnostics;
         const auto content = eawr::units::ability_table(tables, {}, nullptr, true,
             eawr::units::ContentErrors::skip_object, &diagnostics);
-        expect(content && skirmish::skipped_type_ids(diagnostics) == std::vector<std::string>{"Rejected_Unit"},
+        // SKP-14: a spawn offset with nothing to spawn is ignored, so the ability table rejects no type any more; a
+        // synthetic rejection stands in for a type whose data cannot be read at all.
+        expect(content && skirmish::skipped_type_ids(diagnostics).empty(),
+            "SKP-14: an unplaceable spawn offset degrades, it does not reject the type");
+        eawr::core::Diagnostic unreadable;
+        unreadable.message = "skipped unit type 'Rejected_Unit': synthetic unreadable data";
+        diagnostics.push_back(unreadable);
+        expect(skirmish::skipped_type_ids(diagnostics) == std::vector<std::string>{"Rejected_Unit"},
             "#5064: only the actually rejected type enters the skip set");
         expect(skirmish::content_load_summary(diagnostics) == "1 unit type skipped, 2 units with content warnings",
             "#5064: rejected and retained warning types (a dropped replenish row included) have separate counts");
@@ -245,8 +252,8 @@ void synthetic_roster_gate() {
             const auto* kept = content.value().find(eawr::assets::object_type_crc("Warning_Unit"));
             expect(kept && kept->abilities.size() == 1 && kept->abilities[0].unresolved_spawn
                     && kept->abilities[0].unresolved_spawn->empty() && kept->abilities[0].recharge_frames == 600
-                    && !content.value().find(eawr::assets::object_type_crc("Rejected_Unit")),
-                "#5064: warning retains the authored ability and cooldown; the rejected profile is absent");
+                    && content.value().find(eawr::assets::object_type_crc("Rejected_Unit")) != nullptr,
+                "#5064: warning retains the authored ability and cooldown; SKP-14 keeps the unplaceable-offset type's ability too");
         }
         expect(std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
             return diagnostic.severity == eawr::core::Severity::warning

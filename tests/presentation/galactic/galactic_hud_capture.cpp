@@ -740,7 +740,8 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "battle-choice" && options.hud_fixture != "battle-land" && options.hud_fixture != "battle-progress"
                 && options.hud_fixture != "battle-single" && options.hud_fixture != "battle-begin"
                 && options.hud_fixture != "battle-refusal" && options.hud_fixture != "battle-observer"
-                && options.hud_fixture != "battle-passive"
+                && options.hud_fixture != "battle-passive" && options.hud_fixture != "battle-side-voted"
+                && options.hud_fixture != "battle-timeout" && options.hud_fixture != "battle-forced"
                 && !options.hud_fixture.starts_with("battle-summary")
                 && options.hud_fixture != "battle-invasion" && options.hud_fixture != "battle-invasion-candidate"
                 && !options.hud_fixture.starts_with("score-") && !options.hud_fixture.starts_with("orbit-"))) {
@@ -811,6 +812,11 @@ void CaptureHudFixture::update_hud(GalacticMode::State& state) {
         if (hud_updates == 15) audio->sound(audio::GalacticSound::planet_gained, audio::Vec3{0, 0, 0});
         if (hud_updates == 20) audio->sound(audio::GalacticSound::planet_lost, audio::Vec3{0, 0, 0});
         if (hud_updates == 25) audio->build(audio::GalacticBuildCue::underway, "Death_Star", true);
+        // WGP-204/206: the faction ability and corruption-mission cues come from the same loaded faction table.
+        if (hud_updates == 30) audio->sound(audio::GalacticSound::slice_success);
+        if (hud_updates == 32) audio->sound(audio::GalacticSound::hack_success);
+        if (hud_updates == 34) audio->sound(audio::GalacticSound::sabotage_success);
+        if (hud_updates == 36) audio->sound(audio::GalacticSound::corruption_commencing);
     }
     if (options.campaign == galactic_view::synthetic_campaign && options.hud_fixture == "objectives-audio" && audio) {
         if (const auto* icon = command_catalog.find("objective_icon"); icon && hud_updates == 5) {
@@ -890,12 +896,27 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         view.passive = options.hud_fixture == "battle-passive"; // #8353: the multiplayer prompt of a fight the player is not in
         view.pending_land = options.hud_fixture == "battle-land";
         view.phase = (options.hud_fixture == "battle-choice" || options.hud_fixture == "battle-refusal" || view.pending_land
-            || options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin" || view.passive) ? galactic_view::BattleDialogPhase::choice
+            || options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin" || view.passive
+            || options.hud_fixture == "battle-side-voted" || options.hud_fixture == "battle-timeout"
+            || options.hud_fixture == "battle-forced") ? galactic_view::BattleDialogPhase::choice
             : (options.hud_fixture.starts_with("battle-summary") || options.hud_fixture.starts_with("battle-invasion")) ? galactic_view::BattleDialogPhase::summary
             : galactic_view::BattleDialogPhase::progress;
         view.fight_allowed = !view.passive; view.auto_allowed = options.hud_fixture != "battle-single" && !view.passive;
-        view.single_button = options.hud_fixture == "battle-single";
-        view.tactical_available = options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin";
+        view.single_button = options.hud_fixture == "battle-single" || options.hud_fixture == "battle-forced";
+        view.tactical_available = options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin"
+            || options.hud_fixture == "battle-side-voted" || options.hud_fixture == "battle-timeout"
+            || options.hud_fixture == "battle-forced";
+        // #8802: the reason a prompt button does nothing. Side voted: both buttons are dead; timeout: both still work but the
+        // deadline sentence shows; forced tactical: Begin works and Auto-Resolve is not on offer.
+        if (options.hud_fixture == "battle-side-voted") {
+            view.fight_allowed = view.auto_allowed = false;
+            view.fight_refusal = view.auto_refusal = galactic_view::BattleClickRefusal::side_voted_begin;
+        }
+        if (options.hud_fixture == "battle-timeout")
+            view.fight_refusal = view.auto_refusal = galactic_view::BattleClickRefusal::timeout_passed;
+        if (options.hud_fixture == "battle-forced") {
+            view.auto_allowed = false; view.auto_refusal = galactic_view::BattleClickRefusal::forced_tactical;
+        }
         view.retreat_allowed = view.phase == galactic_view::BattleDialogPhase::progress; view.won = true;
         if (options.hud_fixture == "battle-summary-audio-auto-win"
             || options.hud_fixture == "battle-summary-audio-auto-loss"

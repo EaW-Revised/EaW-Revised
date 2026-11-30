@@ -492,15 +492,15 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
     // list: real entries and the bitfield, with the hero plan attachment that is their only consumer.
     if (install_type_lists) add("EvaluateTypeList", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() != 3)
-            return fail("Evaluate_Type_List: Invalid number of parameters.  Expected 3, got " + std::to_string(arguments.size()) + ".");
+            return fail("EvaluateTypeList: expected 3 parameters, got " + std::to_string(arguments.size()) + ".");
         if (as_handle(arguments[0], handle_player) == nullptr)
-            return fail("Evaluate_Type_List: Invalid parameter type for parameter 1. Expected Player Wrapper.");
+            return fail("EvaluateTypeList: parameter 1 must be a player.");
         const Handle* target = as_handle(arguments[1], ai::handle_ai_target);
         if (target == nullptr) return none();
         if (host->engine != nullptr && host->engine->target(target->id) == nullptr)
-            return fail("Evaluate_Type_List: AI target location is defunct.");
+            return fail("EvaluateTypeList: the AI target no longer exists.");
         if (as_handle(arguments[2], handle_type_list) == nullptr)
-            return fail("Evaluate_Type_List: Invalid parameter type for parameter 3. Expected weighted type list.");
+            return fail("EvaluateTypeList: parameter 3 must be a weighted type list.");
         context.report(authoritative::codes::unsupported_api,
             "EvaluateTypeList: the type lists and the perception bitfield are not hosted; the call answers nil (a weight of zero)");
         return none();
@@ -561,6 +561,26 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (!immediate || !immediate.value().empty()) return immediate;
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
+        // TL-17: the original cancel places the arriving object at its exit at once, so a script that cancels and then
+        // reads the position (the eaw-layerz pattern: Cancel_Hyperspace, then Teleport(Get_Position() + height)) reads the
+        // exit, not the lane point it is still flying from. The cancel itself reaches the sim as a queued command; this
+        // instance's own staged cancel stands in for it here, when it is the caller's latest staged command that moves the
+        // object. Only an arriving ship (the cancel binding already gates on the type; no squadron container or craft, as
+        // the sim skips those).
+        if (unit->arrival_exit && !unit->container && !unit->craft) {
+            const auto* object = as_handle(arguments[0], handle_game_object);
+            const auto staged = context.staged_commands();
+            context.charge_host_work(staged.size());
+            for (auto at = staged.rbegin(); object != nullptr && at != staged.rend(); ++at) {
+                const bool cancel = at->verb == verb_cancel_hyperspace;
+                if (!cancel && at->verb != verb_teleport_position && at->verb != verb_teleport_and_face && at->verb != verb_hyperspace_in)
+                    continue;
+                const auto* moved = at->arguments.size() >= 2 ? as_handle(at->arguments[1], handle_game_object) : nullptr;
+                if (moved == nullptr || moved->id != object->id) continue;
+                if (cancel) return one(position_object(*unit->arrival_exit));
+                break;
+            }
+        }
         return one(position_object(unit->position));
     });
     object("Get_Distance", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
@@ -636,6 +656,43 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return fail("Make_Invulnerable: invalid type for parameter 1.  Expected boolean.");
         const ViewUnit* unit = live_object(*host, arguments[0]);
         context.issue_command(std::string(verb_make_invulnerable),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+        return none();
+    });
+    // SCK-01 (debug build): Set_Cannot_Be_Killed(flag) takes exactly one boolean (a script error otherwise). A valid call
+    // queues one replay command for the next tick (the flag is simulation state) and answers nothing; the sim applies it
+    // to the object and, for a squadron, to each member. A dead object answers nothing like its siblings.
+    object("Set_Cannot_Be_Killed", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        const std::size_t count = arguments.size() - 1;
+        if (count != 1)
+            return fail("Set_Cannot_Be_Killed -- invalid number of parameters.  Expected 1, got " + std::to_string(count) + ".");
+        if (!std::holds_alternative<bool>(arguments[1].data))
+            return fail("Set_Cannot_Be_Killed -- invalid type for parameter 1.  Expected boolean.");
+        if (unit == nullptr) return none();
+        context.issue_command(std::string(verb_set_cannot_be_killed),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
+        return none();
+    });
+    // SMS-01 (debug build): Override_Max_Speed(speed | false). No argument is a script error. A number sets the object's script
+    // speed override (it replaces the type's Max_Speed before the other speed factors), false clears it, and any other value
+    // (true, a string) changes nothing. A negative or out-of-range number is a script error here (the original takes any
+    // float; a negative speed is unverified). The override is simulation state: a valid call queues one replay command for
+    // the next tick and answers nothing; a dead object answers nothing. Only the object itself is touched, never a team's
+    // members.
+    object("Override_Max_Speed", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (arguments.size() < 2) return fail("Override_Max_Speed -- Expected a number or boolean parameter.");
+        if (unit == nullptr) return none();
+        const auto* flag = std::get_if<bool>(&arguments[1].data);
+        const auto* speed = std::get_if<LuaNumber>(&arguments[1].data);
+        if (speed != nullptr) {
+            const auto fixed = numeric::to_fixed(*speed);
+            if (!fixed || fixed.value().raw() < 0) return fail("Override_Max_Speed -- the speed is outside the supported range.");
+        } else if (flag == nullptr || *flag) {
+            return none();
+        }
+        context.issue_command(std::string(verb_override_max_speed),
             {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
         return none();
     });
@@ -888,17 +945,24 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (host->ai_world && host->ai_world->goal_mode() != "SPACE") return fail("Can_Move requires the SPACE movement projection");
         return one(boolean(unit->can_move));
     });
-    // EX-59 / #3844: this state-changing operation is explicitly skipped until
-    // the simulation hosts per-unit targeting sets. Keep the caller running.
+    // EX-59 / WTA-21 / #3844: Set_Targeting_Priorities(set) names one targeting set. An unknown name is a script error. A
+    // valid call queues one replay command for the next tick (the override is simulation state); the sim puts the set on the
+    // object and, for a squadron, on each member, where it replaces the type's Targeting_Priority_Set in every later target
+    // choice. It answers nothing; a dead object answers nothing after a script-error note like its siblings.
     object("Set_Targeting_Priorities", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (live_object(*host, arguments[0]) == nullptr) {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) {
             context.report(authoritative::codes::script_error, "Set_Targeting_Priorities -- this object is already dead");
             return none();
         }
         const auto* name = arguments.size() == 2 ? as_text(arguments[1]) : nullptr;
         if (name == nullptr) return fail("Set_Targeting_Priorities expects one targeting set name");
-        context.report(authoritative::codes::unsupported_api,
-            "Set_Targeting_Priorities skipped override " + *name + ": per-unit targeting sets are not hosted");
+        const auto found = host->setup.content.priority_sets.find(upper(*name));
+        if (found == host->setup.content.priority_sets.end())
+            return fail("Set_Targeting_Priorities -- unknown targeting priority set " + *name);
+        context.issue_command(std::string(verb_set_targeting_set),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0],
+                number(LuaNumber(static_cast<std::int64_t>(found->second)))});
         return none();
     });
     // SOS-19: the immutable container view holds actual live members, including

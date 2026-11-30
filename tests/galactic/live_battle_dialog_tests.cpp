@@ -10,6 +10,7 @@
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/sim/galactic/synthetic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -104,6 +105,54 @@ void retained_results_drain() {
         && acknowledged.returned == 90 && acknowledged.automatic == 90
         && view::live_battle_dialog_view(frame, {1}, 1, acknowledged, names).phase == view::BattleDialogPhase::hidden,
         "one result published in both slots is dismissed once");
+}
+// #8823: a seat that joined a fighting side reads the same end-of-battle scoreboard as that side's own players. A joiner
+// onto a human side and a joiner who took over an AI side both get it; a bystander gets none; a native seat is unchanged.
+void joiner_reads_side_summary() {
+    auto context = std::make_shared<cp::ConflictRecord>();
+    context->id = 80; context->planet = 2; context->invader = 1; context->defender = 2;
+    context->seats = {cp::BattleSeat{{1}, 1}, cp::BattleSeat{{2}, 2}, cp::BattleSeat{{3}, 1}, cp::BattleSeat{{4}, 2}, cp::BattleSeat{{5}, 0}}; // 3 joined the invader, 4 took over the AI defender, 5 only watches
+    eawr::platform::LiveGameFrame frame;
+    frame.result_conflict = context;
+    cp::BattleResult victory; victory.conflict = 80; victory.winner = 1; victory.tactical_frames = 90;
+    frame.result = victory;
+    view::LiveBattleDialogNames names;
+    names.planet = [](auto) { return std::string("Planet"); };
+    names.side = [](auto) { return view::BattleDialogSide{}; };
+    names.type = [](auto) { return view::CampaignResultType{}; };
+    names.space_picture = [](const auto player, const bool won) { return std::to_string(player) + (won ? "w" : "l"); };
+    const view::BattleSummaryAcknowledgements none;
+    // seat, own faction (the joiner's own faction is outside the battle: 7 and 8)
+    const auto native_invader = view::live_battle_dialog_view(frame, {1}, 1, none, names);
+    const auto joined_invader = view::live_battle_dialog_view(frame, {3}, 7, none, names);
+    expect(native_invader.phase == view::BattleDialogPhase::summary && native_invader.won && native_invader.local_invader,
+        "joiner summary: the native invader sees its win");
+    expect(joined_invader.phase == view::BattleDialogPhase::summary && joined_invader.involved && joined_invader.won
+        && joined_invader.local_invader && joined_invader.conflict == native_invader.conflict
+        && joined_invader.picture == native_invader.picture && joined_invader.picture == "1w"
+        && joined_invader.results.elapsed_milliseconds == native_invader.results.elapsed_milliseconds,
+        "joiner summary: a joiner on the winning human side reads the same scoreboard as that side's native seat");
+    const auto native_defender = view::live_battle_dialog_view(frame, {2}, 2, none, names);
+    const auto joined_defender = view::live_battle_dialog_view(frame, {4}, 8, none, names);
+    expect(native_defender.phase == view::BattleDialogPhase::summary && !native_defender.won && !native_defender.local_invader,
+        "joiner summary: the native defender sees its loss");
+    expect(joined_defender.phase == view::BattleDialogPhase::summary && joined_defender.involved && !joined_defender.won
+        && !joined_defender.local_invader && joined_defender.picture == native_defender.picture && joined_defender.picture == "2l",
+        "joiner summary: a joiner who took over the losing AI side reads that side's scoreboard");
+    expect(view::live_battle_dialog_view(frame, {5}, 9, none, names).phase == view::BattleDialogPhase::hidden,
+        "joiner summary: a seat bound to no side (a bystander) still gets no scoreboard");
+    expect(view::live_battle_dialog_view(frame, {6}, 9, none, names).phase == view::BattleDialogPhase::hidden,
+        "joiner summary: a seat with no binding at all gets no scoreboard");
+    // A seat of a fighting faction keeps its own perspective even when a stray binding names the other side.
+    context->seats.push_back(cp::BattleSeat{{7}, 2});
+    expect(view::result_perspective(*context, {7}, 1) == 1 && view::result_perspective(*context, {3}, 7) == 1
+        && view::result_perspective(*context, {4}, 8) == 2 && view::result_perspective(*context, {5}, 9) == 9,
+        "joiner summary: only a seat outside the fight takes the joined side's perspective");
+    // Closing the summary acknowledges it once for the joiner as for anyone.
+    view::BattleSummaryAcknowledgements closed;
+    expect(view::acknowledge_battle_summary(closed, frame, 80)
+        && view::live_battle_dialog_view(frame, {3}, 7, closed, names).phase == view::BattleDialogPhase::hidden,
+        "joiner summary: acknowledging the summary closes it for the joiner");
 }
 void saved_auto_summary_roundtrip() {
     namespace platform = eawr::platform;
@@ -443,6 +492,19 @@ void publication() {
     expect(view::live_battle_dialog_view(active_refusal, {1}, 1, {}, names).tactical_refusal_code
         == frame.tactical_refusal_code,
         "child presentation preparation refusal remains reportable after pending choice closes");
+    // #8822 row 9: a seat of a third faction that joined a side is in the fight through its battle player.
+    {
+        auto joined = std::make_shared<cp::ConflictRecord>(pending->conflict);
+        joined->seats = {{{1}, 1}, {{2}, 2}, {{3}, 2}};
+        active_refusal.conflict = joined;
+        const auto joiner = view::live_battle_dialog_view(active_refusal, {3}, 3, {}, names);
+        expect(joiner.tactical_refusal_code == frame.tactical_refusal_code && joiner.tactical_refusal == frame.tactical_refusal,
+            "a seat that joined a side receives the refusal of the battle it fights in");
+        joined->seats = {{{1}, 1}, {{2}, 2}, {{3}, 0}};
+        const auto bystander = view::live_battle_dialog_view(active_refusal, {3}, 3, {}, names);
+        expect(bystander.tactical_refusal.empty() && bystander.tactical_refusal_code.empty(),
+            "a seat with no battle player (an open join or an observer) still receives no refusal");
+    }
     pending->arbitration.forced_tactical = false;
     frame.battle_choice_responses = {{70, 3, {1}, "unavailable"}, {70, 4, {2}, "other seat"}};
     dialog = view::live_battle_dialog_view(frame, {1}, 1, {}, names);
@@ -860,8 +922,226 @@ void vote_trace() {
     expect(view::VoteTrace::click(frame, seat, 1, 70, true, false, "t").find("choice=begin dispatched=0") != std::string::npos,
         "a click is logged with whether it was dispatched");
 }
+// #8802: the prompt says why a press does nothing, and the trace names the local role and the reason of every press.
+void prompt_refusals() {
+    const auto multiplayer = [](gc::SyntheticGalaxyOptions options) {
+        auto setup = gc::synthetic_galaxy(options); setup.victory.emplace();
+        setup.victory->context.multiplayer = true;
+        for (const auto& player : setup.players) setup.victory->context.players.push_back({player.player_id, {}});
+        for (const auto& planet : setup.planets)
+            setup.victory->context.planets.push_back({planet.id, 1000, planet.owner, planet.owner, planet.owner});
+        return setup;
+    };
+    gc::SyntheticGalaxyOptions three; three.players = 3; three.human_sides = 3; // seats 1..3 are human versus sides
+    gc::SyntheticGalaxyOptions team; team.players = 2; team.coop_seat = true;   // seat 3 is a second human seat of player 1
+    auto versus = checked(gc::GalacticSession::create(multiplayer(three)));
+    auto coop = checked(gc::GalacticSession::create(multiplayer(team)));
+    view::LiveBattleDialogNames names;
+    names.planet = [](auto) { return std::string("Kamino"); };
+    names.side = [](auto owner) { view::BattleDialogSide side; side.name = std::to_string(owner); return side; };
+    names.type = [](auto) { return view::CampaignResultType{}; };
+    const auto make = [&](const auto& session) {
+        eawr::platform::LiveGameFrame frame; frame.latest = session.snapshot(); frame.tactical_available = true; frame.session_tick = 100;
+        auto pending = std::make_shared<cp::PendingConflictView>();
+        pending->conflict.id = 70; pending->conflict.planet = 2; pending->conflict.invader = 1; pending->conflict.defender = 2;
+        pending->arbitration.route = cp::ConflictRoute::vote; pending->choice_ready = true; pending->vote_started = 10;
+        pending->required = {1, 2};
+        frame.pending_conflict = pending;
+        return frame;
+    };
+    // Rebuilds the published alert of `local` for the current votes and deadline (a frame's pending view is immutable).
+    const auto publish = [](eawr::platform::LiveGameFrame& frame, gc::PlayerId local, bool untimed, std::uint64_t elapsed_ms,
+                             std::vector<std::pair<gc::PlayerId, bool>> votes, bool linked = false, bool ready = true) {
+        auto pending = std::make_shared<cp::PendingConflictView>(*frame.pending_conflict);
+        cp::PendingBattleAlertInputs inputs; inputs.local = local;
+        inputs.active_mode = inputs.queue_tactical = inputs.multiplayer = inputs.authorized_issuer = true;
+        inputs.untimed = untimed; inputs.linked_tactical = linked; inputs.timeout_ms = 30000; inputs.elapsed_wall_ms = elapsed_ms;
+        pending->votes = std::move(votes); pending->choice_ready = ready; pending->arbitration.forced_tactical = linked;
+        std::optional<bool> vote;
+        for (const auto& row : pending->votes) if (row.first == local) vote = row.second;
+        pending->alert = cp::pending_battle_alert_view(pending->conflict, inputs, ready, vote);
+        frame.pending_conflict = pending;
+    };
+    const auto project = [&](const eawr::platform::LiveGameFrame& frame, unsigned seat, gc::PlayerId local) {
+        return view::live_battle_dialog_view(frame, {seat}, local, {}, names, frame.tactical_available);
+    };
+    const auto has = [](const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; };
+
+    // Normal: a voter whose side has not chosen sees working buttons and no sentence.
+    auto frame = make(versus);
+    publish(frame, 1, false, 1000, {});
+    auto normal = project(frame, 1, 1);
+    auto state = view::battle_prompt_state(frame, {1}, 1);
+    expect(state.role == view::BattleLocalRole::voter && state.begin_shown && state.begin_enabled && state.auto_shown
+            && state.auto_enabled && state.begin_refusal == view::BattleClickRefusal::none
+            && state.auto_refusal == view::BattleClickRefusal::none,
+        "a voter that has not chosen has both buttons shown and enabled");
+    expect(normal.fight_refusal == view::BattleClickRefusal::none && normal.auto_refusal == view::BattleClickRefusal::none
+            && view::battle_prompt_notice_key(normal).empty() && normal.fight_allowed && normal.auto_allowed,
+        "the normal prompt shows no refusal sentence");
+    view::VoteTrace trace;
+    auto lines = trace.observe(frame, {1}, 1, "t");
+    expect(lines.size() == 1 && has(lines[0], "role=voter begin=enabled auto=enabled"),
+        "the prompt-open line names the local role and the state of both buttons");
+    expect(has(view::VoteTrace::click(frame, {1}, 1, 70, true, true, "t"), "choice=begin dispatched=1 role=voter reason=none"),
+        "an accepted press logs no reason");
+
+    // Refused: the side already chose Begin (a co-op teammate's later click, or the voter's own second click).
+    publish(frame, 1, true, 1000, {{1, true}});
+    auto voted = project(frame, 1, 1);
+    expect(voted.fight_refusal == view::BattleClickRefusal::side_voted_begin
+            && voted.auto_refusal == view::BattleClickRefusal::side_voted_begin
+            && view::battle_prompt_notice_key(voted) == "TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN",
+        "a side that already chose Begin sees why its buttons do nothing");
+    expect(has(view::VoteTrace::click(frame, {1}, 1, 70, false, false, "t"),
+        "choice=auto dispatched=0 role=voter reason=side-already-voted-begin"), "the dead press logs the vote that blocks it");
+    publish(frame, 1, true, 1000, {{1, false}});
+    expect(project(frame, 1, 1).fight_refusal == view::BattleClickRefusal::side_voted_auto
+            && view::battle_prompt_notice_key(project(frame, 1, 1)) == "TEXT_EAWR_BATTLE_SIDE_CHOSE_AUTO",
+        "a side that chose Auto-Resolve says so");
+
+    // Co-op teammate: the second human seat of player 1 is a teammate, and its click after the first choice is refused.
+    auto teamed = make(coop);
+    publish(teamed, 1, true, 1000, {{1, true}});
+    state = view::battle_prompt_state(teamed, {3}, 1);
+    expect(state.role == view::BattleLocalRole::co_op_teammate && !state.begin_enabled
+            && state.begin_refusal == view::BattleClickRefusal::side_voted_begin,
+        "a co-op teammate whose side already chose gets the side-voted refusal");
+    expect(view::battle_prompt_state(teamed, {1}, 1).role == view::BattleLocalRole::co_op_teammate,
+        "both seats of a shared side are teammates");
+    expect(project(teamed, 3, 1).fight_refusal == view::BattleClickRefusal::side_voted_begin
+            && view::battle_prompt_notice_key(project(teamed, 3, 1)) == "TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN",
+        "the teammate's prompt carries the same sentence");
+    expect(has(view::VoteTrace::click(teamed, {3}, 1, 70, true, false, "t"), "role=co-op-teammate reason=side-already-voted-begin"),
+        "the teammate's dead press logs its role and reason");
+
+    // Timeout: the deadline has passed, the battle starts; the buttons keep their dispatch, the sentence says why.
+    frame = make(versus);
+    publish(frame, 1, false, 31000, {});
+    auto late = project(frame, 1, 1);
+    expect(late.fight_refusal == view::BattleClickRefusal::timeout_passed
+            && view::battle_prompt_notice_key(late) == "TEXT_EAWR_BATTLE_TIME_UP" && late.fight_allowed,
+        "a prompt past its deadline says that time ran out");
+    publish(frame, 1, false, 31000, {{1, true}});
+    expect(project(frame, 1, 1).fight_refusal == view::BattleClickRefusal::timeout_passed,
+        "the deadline sentence outranks the vote sentence");
+    publish(frame, 1, true, 99000, {});
+    expect(project(frame, 1, 1).fight_refusal == view::BattleClickRefusal::none, "a co-op vote has no deadline");
+
+    // Forced tactical: the Auto-Resolve choice is not on offer and says why; Begin still works.
+    frame = make(versus);
+    publish(frame, 1, false, 1000, {}, true);
+    auto forced = project(frame, 1, 1);
+    state = view::battle_prompt_state(frame, {1}, 1);
+    expect(forced.auto_refusal == view::BattleClickRefusal::forced_tactical && forced.fight_refusal == view::BattleClickRefusal::none
+            && view::battle_prompt_notice_key(forced) == "TEXT_EAWR_BATTLE_FORCED_TACTICAL" && !forced.auto_allowed
+            && state.begin_enabled && !state.auto_shown,
+        "a forced tactical battle disables Auto-Resolve with a reason and keeps Begin");
+    lines = view::VoteTrace().observe(frame, {1}, 1, "t");
+    expect(lines.size() == 1 && has(lines[0], "begin=enabled auto=hidden:forced-tactical"), "the trace names the forced tactical state");
+    expect(has(view::VoteTrace::click(frame, {1}, 1, 70, false, false, "t"), "choice=auto dispatched=0 role=voter reason=forced-tactical"),
+        "a press on the missing Auto-Resolve logs forced tactical");
+
+    // Not ready: the announcement is up, the choice is not open yet.
+    frame = make(versus);
+    publish(frame, 1, false, 0, {}, false, false);
+    expect(project(frame, 1, 1).fight_refusal == view::BattleClickRefusal::not_ready
+            && view::battle_prompt_notice_key(project(frame, 1, 1)).empty()
+            && has(view::VoteTrace::click(frame, {1}, 1, 70, true, false, "t"), "reason=not-ready"),
+        "a press before the choice opens logs not-ready and shows no standing sentence");
+
+    // Read-only: a human seat whose player is not in the fight sees the panel without buttons and the sentence.
+    frame = make(versus);
+    publish(frame, 3, false, 1000, {});
+    auto bystander = project(frame, 3, 3);
+    state = view::battle_prompt_state(frame, {3}, 3);
+    expect(state.role == view::BattleLocalRole::read_only && !state.begin_shown && !state.auto_shown && !state.begin_enabled,
+        "a human seat outside the fight is read-only with no buttons");
+    expect(bystander.passive && bystander.fight_refusal == view::BattleClickRefusal::read_only
+            && bystander.auto_refusal == view::BattleClickRefusal::read_only
+            && view::battle_prompt_notice_key(bystander) == "TEXT_EAWR_BATTLE_NOT_IN_FIGHT",
+        "the bystander's panel says it is not in this fight");
+    lines = view::VoteTrace().observe(frame, {3}, 3, "t");
+    expect(lines.size() == 1 && has(lines[0], "role=read-only begin=hidden auto=hidden"), "the trace names the read-only role");
+    expect(has(view::VoteTrace::click(frame, {3}, 3, 70, true, false, "t"), "role=read-only reason=read-only"),
+        "the click formatter names the read-only role and reason (the passive prompt draws no buttons, so no real press exists)");
+    // No active human seat at all.
+    auto ai_seat = make(coop);
+    publish(ai_seat, 2, false, 1000, {});
+    expect(view::battle_prompt_state(ai_seat, {2}, 2).role == view::BattleLocalRole::none
+            && view::battle_prompt_state(ai_seat, {2}, 2).begin_refusal == view::BattleClickRefusal::read_only,
+        "an AI seat has no role and no buttons");
+    expect(view::battle_prompt_state(eawr::platform::LiveGameFrame{}, {1}, 1).role == view::BattleLocalRole::none,
+        "no pending conflict means no role");
+    // The dialog's own latch: a press after a choice was already sent.
+    expect(has(view::VoteTrace::click(frame, {1}, 1, 70, true, false, "t", true), "reason=already-sent"),
+        "a press swallowed by the dialog latch logs already-sent");
+}
+// #8802: the battle-start line says who fights, who watches and who stays on the map, and lists #8337's joins when given.
+void battle_roles_trace() {
+    gc::SyntheticGalaxyOptions three; three.players = 3; three.human_sides = 3;
+    auto session = checked(gc::GalacticSession::create(gc::synthetic_galaxy(three)));
+    eawr::platform::LiveGameFrame frame; frame.latest = session.snapshot(); frame.session_tick = 200;
+    auto record = std::make_shared<cp::ConflictRecord>();
+    record->id = 70; record->invader = 1; record->defender = 2;
+    record->seats = {{{1}, 1}, {{2}, 2}};
+    frame.conflict = record;
+    view::VoteTrace trace;
+    auto lines = trace.observe(frame, {1}, 1, "t");
+    expect(lines.size() == 1 && lines[0].find("gc-vote: battle-roles") != std::string::npos
+            && lines[0].find("invader=1 defender=2 fighting_seats=1,2 watching_seats=- map_seats=3 joined=-") != std::string::npos,
+        "the battle start names the fighting seats and the human seat that stays on the map");
+    expect(trace.observe(frame, {1}, 1, "t").empty(), "the roles are logged once per battle");
+    auto watched = std::make_shared<cp::ConflictRecord>(*record);
+    watched->id = 71; watched->seats.push_back({{3}, 0});
+    frame.conflict = watched;
+    lines = trace.observe(frame, {1}, 1, "t");
+    expect(lines.size() == 1 && lines[0].find("fighting_seats=1,2 watching_seats=3 map_seats=- joined=-") != std::string::npos,
+        "a seat bound to no player is listed as watching");
+    // D11: a seat of a third faction bound to a fighting side is a joiner, and its join is traced end to end.
+    auto joined = std::make_shared<cp::ConflictRecord>(*record);
+    joined->id = 72; joined->seats = {{{1}, 1}, {{2}, 2}, {{3}, 1}};
+    frame.conflict = joined;
+    auto join = std::make_shared<eawr::platform::LiveBattleJoin>();
+    join->conflict = 72; join->first_player = 1; join->second_player = 2; join->started_tick = 100; join->deadline_tick = 400;
+    join->pending = {{3}};
+    frame.battle_join = join; frame.session_tick = 200;
+    lines = trace.observe(frame, {3}, 3, "t");
+    expect(lines.size() == 2 && lines[0].find("fighting_seats=1,2,3 watching_seats=- map_seats=- joined=3->1") != std::string::npos
+            && lines[1].find("join-open") != std::string::npos && lines[1].find("conflict=72 seat=3 player=3") != std::string::npos,
+        "the battle start lists the joiner with its side and the join dialog opening follows");
+    expect(trace.observe(frame, {3}, 3, "t").empty(), "an open join logs nothing more until it resolves");
+    auto resolved = std::make_shared<eawr::platform::LiveBattleJoin>(*join);
+    resolved->resolved = true; resolved->pending.clear();
+    frame.battle_join = resolved; frame.session_tick = 450;
+    lines = trace.observe(frame, {3}, 3, "t");
+    expect(lines.size() == 2 && lines[0].find("join-default") != std::string::npos && lines[0].find("side=1") != std::string::npos
+            && lines[1].find("join-resolve") != std::string::npos && lines[1].find("seats=1:1,2:2,3:1") != std::string::npos,
+        "a join that ran into its deadline logs the default side and every seat's battle player");
+    expect(trace.observe(frame, {3}, 3, "t").empty(), "the resolve is logged once");
+    frame.battle_join.reset(); frame.session_tick = 200;
+    frame.conflict.reset();
+    expect(trace.observe(frame, {1}, 1, "t").empty(), "no line when the battle ends");
+    frame.conflict = record;
+    expect(trace.observe(frame, {1}, 1, "t").size() == 1, "the next battle logs its roles again");
+    // The #8337 join seam: dialog open, a click with its chosen side, the deadline default and the resolve per seat.
+    expect(view::VoteTrace::join_dialog_open(frame, {1}, 1, 70, "t", 30000).find("join-open") != std::string::npos
+            && view::VoteTrace::join_dialog_open(frame, {1}, 1, 70, "t", 30000).find("timeout_ms=30000") != std::string::npos,
+        "the join dialog opening is logged with its deadline");
+    expect(view::VoteTrace::join_click(frame, {3}, 3, 70, 2, true, "t").find("join-click utc=t tick=200 conflict=70 seat=3 player=3 side=2 dispatched=1 reason=none")
+            != std::string::npos
+            && view::VoteTrace::join_click(frame, {3}, 3, 70, 2, false, "t", view::BattleClickRefusal::already_sent).find("dispatched=0 reason=already-sent")
+            != std::string::npos,
+        "a join click is logged with the chosen side, whether it dispatched and why not");
+    expect(view::VoteTrace::join_default(frame, {3}, 3, 70, 1, "t").find("join-default") != std::string::npos
+            && view::VoteTrace::join_default(frame, {3}, 3, 70, 1, "t").find("side=1") != std::string::npos,
+        "the deadline default side is logged");
+    expect(view::VoteTrace::join_resolve(frame, {1}, 1, 70, {{{1}, 1}, {{2}, 2}, {{3}, 0}}, "t").find("seats=1:1,2:2,3:0") != std::string::npos
+            && view::VoteTrace::join_resolve(frame, {1}, 1, 70, {}, "t").find("seats=-") != std::string::npos,
+        "the join resolve lists each seat's battle player");
+}
 int case_galactic_live_battle_dialog_tests() {
-    try { retained_results_drain(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); uninvolved_conflict_lifecycle(); }
+    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); uninvolved_conflict_lifecycle(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }
