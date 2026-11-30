@@ -3,6 +3,7 @@
 #include "eawr/assets/memory.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../revised_layer.hpp"
+#include "../sky_dome_shader.hpp"
 #include "eawr/core/ascii.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/gc_load_trace.hpp"
@@ -12,6 +13,7 @@
 #include "family_textures.hpp"
 #include "galactic_texture_chain.hpp"
 #include "galactic_texture_name.hpp"
+#include "galactic_surface_note.hpp"
 #include "galaxy_asset_ahead.hpp"
 #include "texture_volumes.hpp"
 #include "viewer_path.hpp"
@@ -155,7 +157,23 @@ struct SurfaceMaterial final {
         result.declared = plan.textures;
         return result;
     }
-    const scene::LegacySelector* selector = scene::find_legacy_selector(surface.shader);
+    // A Skydome.fx surface (a galaxy model's star sphere) is drawn as the space sky draws it: BaseTexture unlit, the cloud
+    // layer not drawn.
+    if (surface.route == space::SceneRoute::skydome) {
+        if (surface.base_texture.empty()) {
+            result.skip = "the Skydome.fx surface declares no BaseTexture";
+            return result;
+        }
+        result.material.program = std::string(skydome_sky_shader);
+        result.material.bindings.push_back({"eawr_diffuse", std::string{"asset"}});
+        result.declared.emplace_back("BaseTexture", surface.base_texture);
+        return result;
+    }
+    // MeshAdditiveEmissive.fx is a mod effect (the mod ships it compiled only): its additive blend is drawn with the
+    // MeshAdditive adapter and its Emissive value is not read. Approximated, unverified (docs/behaviour/walks/gc-presentation.md, WGP-02a).
+    const std::string_view selector_name = ieq(surface.shader, "MeshAdditiveEmissive.fx") ? std::string_view("MeshAdditive.fx")
+                                                                                         : std::string_view(surface.shader);
+    const scene::LegacySelector* selector = scene::find_legacy_selector(selector_name);
     result.legacy_selector = selector;
     if (selector == nullptr) {
         result.skip = "no legacy selector for " + surface.shader;
@@ -756,6 +774,9 @@ bool GalacticMode::State::upload_models() {
             item.shader = surface.shader;
             item.route = std::string(space::to_string(surface.route));
             const auto skip = [&](std::string cause) {
+                // A backdrop or layer object that loses a surface is a degradation, never silent (the world layer's planets keep their own paths).
+                if (upload.layer != 0)
+                    degraded.add(viewer::galactic::surface_skipped_note(*filesystem, planet.model, surface.mesh_name, surface.shader, cause));
                 item.cause = std::move(cause);
                 upload.surfaces.push_back(std::move(item));
             };
@@ -819,6 +840,20 @@ bool GalacticMode::State::upload_models() {
                 if (auto player = degraded.bind(*filesystem, geometry, *idle_clip, idle_path)) item.idle.emplace(std::move(*player));
             }
             if (effect_clock) upload.effect_clock_assets.push_back(item.asset);
+            // A part of the surface the view does not draw (the sky's cloud layer, or a priority the renderer refused) is
+            // named in the scene report and, on a layer model, noted once.
+            std::string part;
+            if (surface.route == space::SceneRoute::skydome) {
+                part = surface.skipped;
+                // The star sphere draws behind the layer's other surfaces: the space sky's lowest priority (it writes no depth).
+                if (auto ordered = target.set_material_priority(item.asset, -128); !ordered)
+                    part += (part.empty() ? "" : "; ") + std::string("draw order: ") + core::format_diagnostic(ordered.error());
+            }
+            if (!part.empty()) {
+                if (upload.layer != 0)
+                    degraded.add(viewer::galactic::surface_part_skipped_note(*filesystem, planet.model, surface.mesh_name, surface.shader, part));
+                item.cause = std::move(part);
+            }
             item.status = "drawn";
             asset_alternates[item.asset] = item.alternate;
             upload.status = "drawn";

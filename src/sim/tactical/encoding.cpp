@@ -23,6 +23,10 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_selectable: return "script_selectable";
     case OrderKind::script_prevent_ai: return "script_prevent_ai";
     case OrderKind::script_suspend_locomotor: return "script_suspend_locomotor";
+    case OrderKind::script_cannot_be_killed: return "script_cannot_be_killed";
+    case OrderKind::script_max_speed_override: return "script_max_speed_override";
+    case OrderKind::script_capture_disable: return "script_capture_disable";
+    case OrderKind::script_targeting_set: return "script_targeting_set";
     case OrderKind::script_cancel_hyperspace: return "script_cancel_hyperspace";
     case OrderKind::battle_control: return "battle_control";
     case OrderKind::script_invulnerable: return "script_invulnerable";
@@ -220,6 +224,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_special_fire:
     case opcode_land_garrison:
     case opcode_land_unload:
+    case opcode_script_max_speed_override: // set flag, zero reserved word and the speed
         return 16;
     case opcode_gift: // ADR-020: recipient seat and reserved word
     case opcode_tactical_superweapon: // TSW-10: stage and admission
@@ -231,6 +236,9 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_script_selectable: // flag and zero reserved word
     case opcode_script_prevent_ai: // flag and zero reserved word
     case opcode_script_suspend_locomotor: // flag and zero reserved word
+    case opcode_script_cannot_be_killed: // flag and zero reserved word
+    case opcode_script_capture_disable: // flag and zero reserved word
+    case opcode_script_targeting_set: // set index and zero reserved word
     case opcode_script_cancel_hyperspace: // two zero reserved words
     case opcode_script_teleport: // target unit
     case opcode_script_change_owner: // new owner and zero reserved word
@@ -263,6 +271,10 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
 }
 
 std::uint8_t command_opcode(const PlayerCommand& command) noexcept {
+    return command.debug ? opcode_debug : payload_opcode(command);
+}
+
+std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptCreateObjectPayload>(command.payload)) return opcode_script_create_object;
     if (std::holds_alternative<ScriptTeleportPayload>(command.payload)) return opcode_script_teleport;
     if (std::holds_alternative<ScriptHoldFirePayload>(command.payload)) return opcode_script_hold_fire;
@@ -272,6 +284,10 @@ std::uint8_t command_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptSelectablePayload>(command.payload)) return opcode_script_selectable;
     if (std::holds_alternative<ScriptPreventAiPayload>(command.payload)) return opcode_script_prevent_ai;
     if (std::holds_alternative<ScriptSuspendLocomotorPayload>(command.payload)) return opcode_script_suspend_locomotor;
+    if (std::holds_alternative<ScriptCannotBeKilledPayload>(command.payload)) return opcode_script_cannot_be_killed;
+    if (std::holds_alternative<ScriptMaxSpeedOverridePayload>(command.payload)) return opcode_script_max_speed_override;
+    if (std::holds_alternative<ScriptCaptureDisablePayload>(command.payload)) return opcode_script_capture_disable;
+    if (std::holds_alternative<ScriptTargetingSetPayload>(command.payload)) return opcode_script_targeting_set;
     if (std::holds_alternative<ScriptCancelHyperspacePayload>(command.payload)) return opcode_script_cancel_hyperspace;
     if (std::holds_alternative<ScriptChangeOwnerPayload>(command.payload)) return opcode_script_change_owner;
     if (std::holds_alternative<TacticalSuperweaponPayload>(command.payload)) return opcode_tactical_superweapon;
@@ -344,7 +360,7 @@ std::size_t command_body_size(const PlayerCommand& command) noexcept {
     const auto* control = std::get_if<BattleControlPayload>(&command.payload);
     const auto roster = control ? 16U * control->policy.seats.size() + 8U * control->policy.factions.size() : 0U;
     return command_common_size + roster
-        + payload_prefix_size(command_opcode(command)) + target
+        + payload_prefix_size(payload_opcode(command)) + target
         + unit_list_header_size + 8U * command.units.size()
         + (command.origin != CommandOrigin::ordinary ? 16U : 0U)
         + (std::get_if<MovePayload>(&command.payload) != nullptr
@@ -391,7 +407,8 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
     sim::detail::append_u32(bytes, command.key.player_id);
     sim::detail::append_u64(bytes, command.key.sequence);
     bytes.push_back(command_opcode(command));
-    bytes.push_back(0);
+    // DC-4 #8372: a debug command (opcode 55) names its inner payload's opcode in the flags byte.
+    bytes.push_back(command.debug ? payload_opcode(command) : std::uint8_t{0});
     sim::detail::append_u16(bytes, 0);
     if (const auto* tsw = std::get_if<TacticalSuperweaponPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(tsw->stage));
@@ -423,6 +440,19 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_u32(bytes, 0);
     } else if (const auto* suspend = std::get_if<ScriptSuspendLocomotorPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, suspend->enabled ? 1U : 0U);
+        sim::detail::append_u32(bytes, 0);
+    } else if (const auto* override_speed = std::get_if<ScriptMaxSpeedOverridePayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, override_speed->set ? 1U : 0U);
+        sim::detail::append_u32(bytes, 0);
+        sim::detail::append_i64(bytes, override_speed->speed.raw());
+    } else if (const auto* capture_disable = std::get_if<ScriptCaptureDisablePayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, capture_disable->disable ? 1U : 0U);
+        sim::detail::append_u32(bytes, 0);
+    } else if (const auto* targeting = std::get_if<ScriptTargetingSetPayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, targeting->set);
+        sim::detail::append_u32(bytes, 0);
+    } else if (const auto* unkillable = std::get_if<ScriptCannotBeKilledPayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, unkillable->enabled ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
     } else if (const auto* to_point = std::get_if<ScriptTeleportPositionPayload>(&command.payload)) {
         sim::detail::append_i64(bytes, to_point->position.x.raw());
@@ -614,6 +644,9 @@ core::Result<void> validate_command_shape(
         return core::Result<void>::failure(diagnostic(diagnostic_codes::resource_limit,
             std::string(context) + ": unit list exceeds the per-command limit", logical_path));
     }
+    if (command.debug && !debug_allowed_payload(command.payload))
+        return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+            std::string(context) + ": a debug command carries only an allow-listed engine payload", logical_path));
     if (const auto* created = std::get_if<ScriptCreateObjectPayload>(&command.payload);
         created && (!command.units.empty() || created->type == 0
             || (created->identity & script_creation_namespace) == 0

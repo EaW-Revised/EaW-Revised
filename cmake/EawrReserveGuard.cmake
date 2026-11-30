@@ -40,8 +40,9 @@ function(eawr_reserve_check what)
     if(reserved)
         message(FATAL_ERROR
             "This machine is reserved by the owner (${why}): no local ${what}. Build and test on a build "
-            "host instead: python tools/offload/windows_build.py (add --dirty for uncommitted edits, --viewer "
-            "for the viewer extension), python tools/offload/linux_build.py, and pwsh tools/rig/Invoke-RigSuite.ps1 "
+            "host instead: commit, then python tools/offload/windows_build.py --route cross --ref <sha> (add "
+            "--fetch-artifact for the viewer artifact; --dirty or --viewer use the old Windows-pool queue and need "
+            "--windows-pool-ok \"<reason>\"), python tools/offload/linux_build.py, and pwsh tools/rig/Invoke-RigSuite.ps1 "
             "(it builds the viewer remotely while reserved). See docs/worker-offload.md.")
     endif()
 endfunction()

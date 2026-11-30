@@ -241,6 +241,20 @@ def resolve_label(label, suffix, version):
     return label
 
 
+SHORT_NAME_MAX = kit_manifest.SHORT_NAME_MAX
+
+
+def short_name_for(label, commit=None):
+    """The owner kit's one short name, <label>-<sha8> (the kit version): the delivered folder, `<name>.zip` and the zip's top folder.
+    Refused above 22 characters, because the unzipped top folder counts toward the Windows 260-character path limit. Without
+    `commit` it checks the length the name will have (the hash part is always eight characters)."""
+    name = f"{label}-{commit[:8] if commit else '0' * 8}"
+    if len(name) > SHORT_NAME_MAX:
+        raise ValueError(f"--short-name: {name if commit else label + '-<sha8>'} is {len(name)} characters, more than {SHORT_NAME_MAX}; "
+                         f"use a shorter --suffix or --label")
+    return name
+
+
 def subprocess_blob(commit, path, directory):
     """A file of a commit written to `directory`, for tools that read paths."""
     target = Path(directory) / PurePosixPath(path).name
@@ -355,6 +369,9 @@ def main(argv=None):
                         help='release only: the release body as a file of the tagged commit; the update manifest carries it as its notes')
     parser.add_argument('--label', help='the full kit label; it must start with the release version (config/release-version.json)')
     parser.add_argument('--suffix', help='the part after the release version, e.g. c or c-clang; the label is version + suffix')
+    parser.add_argument('--short-name', action='store_true',
+                        help='owner kits only: deliver one short label <version><suffix>-<sha8> (at most 22 characters) as the folder, '
+                             'the <label>.zip and the top folder inside it; a release package keeps its names')
     parser.add_argument('--pin', type=Path)
     parser.add_argument('--engine-dir', type=Path, required=True)
     parser.add_argument('--launcher-artifact', type=Path, required=True)
@@ -392,6 +409,8 @@ def main(argv=None):
         if not args.changes.is_file():
             raise FileNotFoundError(f'changes file missing: {args.changes}')
         release = None
+        if args.short_name and args.release_tag:
+            raise ValueError('--short-name is for owner kits; a release package keeps its names')
         if args.release_tag:
             for flag, given in (('--label', args.label), ('--suffix', args.suffix), ('--pin', args.pin), ('--extra', args.extra),
                                 ('--allow-dirty-tooling', args.allow_dirty_tooling)):
@@ -433,6 +452,8 @@ def main(argv=None):
         if not release:
             version = base_release_version(base, extras)
             args.label = resolve_label(args.label, args.suffix, version)
+            if args.short_name:
+                short_name_for(args.label)  # refuse an over-long name before anything is cut
         args.work.mkdir(parents=True, exist_ok=True)
         meta_path = args.work / 'cut.json'
         if meta_path.exists():
@@ -481,7 +502,8 @@ def main(argv=None):
             launcher_pin=pin, engine=engine_identity(base),
             changes_sha256=kit_manifest.sha256_file(owner_changes), route=route, operator=operator,
             # a Linux cut also pins the patched Linux x64 engine of the base commit; kit_manifest.verify re-derives it from the kit commit
-            linux_engine=linux_engine_identity(base) if args.linux_viewer else None)
+            linux_engine=linux_engine_identity(base) if args.linux_viewer else None,
+            short_name=short_name_for(args.label, commit) if args.short_name else None)
         if release:
             plan['release'] = release
         manifest = kit_manifest.new_manifest(plan, 'release' if release else 'kit')
@@ -512,7 +534,9 @@ def main(argv=None):
         else:
             cmd = [sys.executable, str(ROOT / 'tools/offload/windows_build.py'), '--ref', commit, '--viewer',
                    '--viewer-relay-only', '--preset', 'windows-clang-ninja-relay', '--require-symbols', '--no-test',
-                   '--no-probe-build', '--no-werror-probe', '--package-on-host', str(cfg), '--out', str(build)]
+                   '--no-probe-build', '--no-werror-probe', '--package-on-host', str(cfg), '--out', str(build),
+                   # the old Windows-pool queue on purpose: windows_build.py refuses --package-on-host without it
+                   '--windows-pool-ok', 'release packaging']
             for target in TARGETS:
                 cmd += ['--target', target]
             for host in args.host or ['any']:

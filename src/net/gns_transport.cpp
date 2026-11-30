@@ -1,4 +1,5 @@
 #include "gns_transport_mesh.hpp"
+#include "eawr/net/send_rate_order.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -320,6 +321,62 @@ std::optional<LinkStats> GnsTransport::link_stats(PeerIndex peer) const {
 #endif
     if (peer != impl_->remote() || impl_->state != LinkState::open || impl_->closing) return {};
     return impl_->stats.cached();
+}
+SendRateReport GnsTransport::set_send_rate_limits(PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) {
+    SendRateReport report;
+#if EAWR_HAS_GNS
+    const Impl* link = impl_.get();
+    if (mesh_) link = peer < mesh_->peers ? mesh_->links[peer].get() : nullptr;
+    if (!link || peer != link->remote() || link->stream == k_HSteamNetConnection_Invalid) return report;
+    const auto read = [&](std::uint32_t& rate) {
+        SteamNetConnectionRealTimeStatus_t status{};
+        if (link->sockets().GetConnectionRealTimeStatus(link->stream, &status, 0, nullptr) != k_EResultOK) return false;
+        rate = static_cast<std::uint32_t>(std::max(status.m_nSendRateBytesPerSecond, 0)); report.ping_ms = status.m_nPing;
+        return true;
+    };
+    if (!read(report.before)) return report;
+    report.controlled = true; report.after = report.before;
+    // Direction-aware order (send_rate_steps): the pair never crosses (min <= max at every instant), because the
+    // provider's own thread may read it between the two writes. Unreadable current bounds count as 0 / INT32_MAX.
+    auto* utils = SteamNetworkingUtils();
+    const auto bound = [&](ESteamNetworkingConfigValue which, std::uint32_t fallback) {
+        std::int32_t value = 0; std::size_t size = sizeof(value); ESteamNetworkingConfigDataType type{};
+        const auto result = utils->GetConfigValue(which, k_ESteamNetworkingConfig_Connection, static_cast<std::intptr_t>(link->stream),
+            &type, &value, &size);
+        return result == k_ESteamNetworkingGetConfigValue_OK && value >= 0 ? static_cast<std::uint32_t>(value) : fallback;
+    };
+    const auto steps = send_rate_steps(bound(k_ESteamNetworkingConfig_SendRateMin, 0),
+        bound(k_ESteamNetworkingConfig_SendRateMax, 0x7fffffffU), min_bps, max_bps);
+    for (unsigned i = 0; i < steps.count; ++i)
+        utils->SetConnectionConfigValueInt32(link->stream, steps.step[i].is_max ? k_ESteamNetworkingConfig_SendRateMax
+            : k_ESteamNetworkingConfig_SendRateMin, static_cast<std::int32_t>(steps.step[i].value));
+    read(report.after);
+#else
+    static_cast<void>(peer); static_cast<void>(min_bps); static_cast<void>(max_bps);
+#endif
+    return report;
+}
+SendRateReport GnsTransport::set_send_rate_floor(PeerIndex peer, std::uint32_t floor) {
+    SendRateReport report;
+#if EAWR_HAS_GNS
+    const Impl* link = impl_.get();
+    if (mesh_) link = peer < mesh_->peers ? mesh_->links[peer].get() : nullptr;
+    if (!link || peer != link->remote() || link->stream == k_HSteamNetConnection_Invalid) return report;
+    const auto read = [&](std::uint32_t& rate) {
+        SteamNetConnectionRealTimeStatus_t status{};
+        if (link->sockets().GetConnectionRealTimeStatus(link->stream, &status, 0, nullptr) != k_EResultOK) return false;
+        rate = static_cast<std::uint32_t>(std::max(status.m_nSendRateBytesPerSecond, 0)); report.ping_ms = status.m_nPing;
+        return true;
+    };
+    if (!read(report.before)) return report;
+    report.controlled = true; report.after = report.before;
+    // SendRateMin is a per-connection option: setting it re-seeds the pacing rate the provider holds for this link.
+    SteamNetworkingUtils()->SetConnectionConfigValueInt32(link->stream, k_ESteamNetworkingConfig_SendRateMin, static_cast<std::int32_t>(floor));
+    read(report.after);
+#else
+    static_cast<void>(peer); static_cast<void>(floor);
+#endif
+    return report;
 }
 bool GnsTransport::mesh() const { return mesh_ != nullptr; }
 GnsPairDiagnostic GnsTransport::pair(PeerIndex remote) const {

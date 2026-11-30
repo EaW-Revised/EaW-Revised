@@ -18,7 +18,9 @@ using namespace galactic_test;
 namespace auth = eawr::script::authoritative;
 using eawr::script::numeric::LuaNumber;
 
-auth::ScriptScheduler scheduler(std::uint64_t id, std::string script, bool throttled = false) {
+// `variant` (#8946): 0 the usual binding list; 1 an extra binding registered first (every other number moves); 2 an extra binding
+// registered last; 3 the list without Draw (a binding a save may have used).
+auth::ScriptScheduler scheduler(std::uint64_t id, std::string script, bool throttled = false, int variant = 0) {
     auth::SessionConfig config;
     config.seed = 913;
     config.galactic_clock = true;
@@ -28,13 +30,21 @@ auth::ScriptScheduler scheduler(std::uint64_t id, std::string script, bool throt
     auto created = auth::ScriptScheduler::create(config, std::move(modules));
     expect(static_cast<bool>(created), "GC-profile scheduler created");
     auto scripts = std::move(created).value();
+    const auto extra = [&] {
+        expect(static_cast<bool>(scripts.register_binding("Extra_Binding", [](auth::BindingContext&, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({});
+        })), "extra binding");
+    };
+    if (variant == 1) extra();
     expect(static_cast<bool>(scripts.register_binding("Emit", [](auth::BindingContext& context, const auth::ValueList& arguments) {
         context.issue_command("mark", arguments);
         return eawr::core::Result<auth::ValueList>::success({});
     })), "test command binding");
-    expect(static_cast<bool>(scripts.register_binding("Draw", [](auth::BindingContext& context, const auth::ValueList&) {
-        return eawr::core::Result<auth::ValueList>::success({auth::Value::number(context.random().next_unit())});
-    })), "shared counter-based random stream");
+    if (variant != 3)
+        expect(static_cast<bool>(scripts.register_binding("Draw", [](auth::BindingContext& context, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({auth::Value::number(context.random().next_unit())});
+        })), "shared counter-based random stream");
+    if (variant == 2) extra();
     expect(static_cast<bool>(scripts.create_instance(id, "Main.lua")), "script instance created");
     return scripts;
 }
@@ -1377,9 +1387,75 @@ void sync_digest_identity() {
     expect(live && next && live.value().state_hash.get() == next.value().state_hash.get(),
         "after its first step the legacy restore uses the current digest and matches the live session");
 }
+// #8946: a save made with another list of script bindings restores by binding name, and the saved digest still binds the saved bytes.
+void binding_upgrade_restore() {
+    const eawr::sim::InlineExecutor executor;
+    auto host = digest_host();
+    for (int tick = 0; tick < 6; ++tick) expect(bool(host.step(executor)), "binding upgrade probe step");
+    auto saved = host.save_scripts();
+    expect(saved && !saved.value().pending.empty() && saved.value().objects, "binding upgrade probe saves");
+    if (!saved) return;
+    const auto restore = [&](const auth::GalacticScriptSave& package, const int variant) {
+        auto world = galactic::GalacticSession::from_replay(host.record()).value();
+        while (world.completed_tick() < host.completed_tick()) expect(bool(world.step(executor)), "binding upgrade world replay");
+        return auth::ScriptedGalacticSession::restore(std::move(world), scheduler(1, std::string(loop), false, variant),
+            scheduler(2, std::string(loop), false, variant), package, scheduler(3, std::string(loop), false, variant));
+    };
+    const auto same = restore(saved.value(), 0);
+    expect(bool(same) && same.value().binding_upgrades().empty(), "the same binding list restores with no upgrade");
+    for (const int variant : {1, 2}) {
+        auto restored = restore(saved.value(), variant);
+        expect(bool(restored), "a save of an older binding list restores by name (variant " + std::to_string(variant) + "): "
+            + (restored ? std::string{} : restored.error().message));
+        if (!restored) continue;
+        auto& resumed = restored.value();
+        const auto& upgrades = resumed.binding_upgrades();
+        expect(upgrades.size() == 3 && upgrades[0].host == "ai" && upgrades[1].host == "story" && upgrades[2].host == "object",
+            "every script host reports its binding upgrade");
+        bool moved = false;
+        for (const auto& host_upgrade : upgrades) {
+            const auto& upgrade = host_upgrade.upgrade;
+            expect(upgrade.remap.size() == upgrade.saved_names.size() && upgrade.inverse.size() == upgrade.running_names.size(),
+                "the remap covers the saved list and the inverse the running list");
+            for (std::size_t index = 0; index < upgrade.remap.size(); ++index) {
+                expect(upgrade.running_names.at(upgrade.remap[index]) == upgrade.saved_names[index], "a binding keeps its name");
+                moved = moved || upgrade.remap[index] != index;
+            }
+        }
+        expect(moved == (variant == 1), "binding numbers move only when the new binding came first");
+        // The restored session continues exactly as the one that made the save (its script hash is another, by design).
+        wire(resumed);
+        expect(bool(resumed.set_object_engine(std::make_shared<DigestObjectEngine>())), "upgrade restore object engine installed");
+        auto live = digest_host();
+        for (int tick = 0; tick < 6; ++tick) expect(bool(live.step(executor)), "binding upgrade live replay");
+        for (int tick = 0; tick < 4; ++tick) {
+            const auto original = live.step(executor), next = resumed.step(executor);
+            expect(original && next && live.world().state_sha256() == resumed.world().state_sha256(),
+                "an upgraded restore plays on like the original (tick " + std::to_string(tick) + ")");
+        }
+    }
+    // A binding the save used and this build lacks refuses the restore, naming it.
+    const auto lacking = restore(saved.value(), 3);
+    expect(!lacking && lacking.error().message.find("'Draw'") != std::string::npos
+        && lacking.error().message.find("does not have") != std::string::npos,
+        "a binding the build lacks is refused by name");
+    // The saved digest still binds the saved Lua state: any other change to it is refused, an index-only difference never is.
+    auto tampered = saved.value();
+    const auto at = tampered.story.find("Count");
+    expect(at != std::string::npos, "the saved story graph names Count");
+    if (at != std::string::npos) tampered.story[at] = 'D';
+    const auto changed = restore(tampered, 1);
+    expect(!changed, "a changed byte of the saved Lua state is refused after a binding upgrade");
+    auto digest = saved.value();
+    digest.scripts_sha256 = std::string(64, '0');
+    const auto wrong = restore(digest, 1);
+    expect(!wrong && wrong.error().message.find("script barrier digest differs") != std::string::npos,
+        "a wrong saved digest is refused after a binding upgrade");
+}
 } // namespace
 
 int main() {
+    binding_upgrade_restore();
     hash_reuse_mutations();
     hash_reuse_mutator_misses();
     pause_clocks_and_throttle();

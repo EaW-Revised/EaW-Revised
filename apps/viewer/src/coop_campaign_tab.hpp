@@ -13,23 +13,6 @@ inline bool room_campaign_tab(std::string_view campaign, std::string_view previo
     return campaign != previous_campaign || checkpoint_changed ? single_player_rules : current_tab;
 }
 
-// #8497: whether the host is told that the picked campaign has room for more players than the room holds. Only when it has
-// (a room with room enough says nothing), and once per room for that number: `noted` is the largest number already named in this
-// room (0 after the room opens); a campaign wanting even more names the new number once.
-inline bool room_capacity_note_due(std::uint32_t held, std::uint32_t wanted, std::uint32_t& noted) noexcept {
-    if (wanted <= held || wanted <= noted) return false;
-    noted = wanted;
-    return true;
-}
-
-// The chat line for that case, or nothing. ONLINE rooms only (as on main): an online room is sized to the campaign it opened on, so its
-// host may pick a campaign with more seats than it holds. A LAN room reserves the catalog maximum and never needs the line.
-inline std::string room_capacity_note(bool online, std::uint32_t held, std::uint32_t wanted, std::uint32_t& noted) {
-    if (!online || !room_capacity_note_due(held, wanted, noted)) return {};
-    return "This room holds " + std::to_string(held) + " players; the campaign has room for " + std::to_string(wanted)
-        + ". Open the room again to hold more.";
-}
-
 // Which of the two tabs are drawn, and which one is selected. A tab with no campaign behind it is an empty box (the
 // retail staging lists only the definitions whose Is_Multiplayer matches the mode, WGP-65, and the tab pair is ours), so it is left out and the
 // other one is selected. With nothing to list at all both stay, as the list then says that nothing is available.

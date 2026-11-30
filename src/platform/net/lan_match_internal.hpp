@@ -393,10 +393,12 @@ private:
 };
 class LiveAdapter final : public net::SessionAdapter {
 public:
-    explicit LiveAdapter(tactical::TacticalSetup, std::vector<net::SetupSeat> seats, std::shared_ptr<LanTrace> trace)
+    explicit LiveAdapter(tactical::TacticalSetup setup, std::vector<net::SetupSeat> seats, std::shared_ptr<LanTrace> trace)
         : trace_(std::move(trace)) {
+        debug_permitted_ = setup.debug_permitted;
         for (const auto& seat : seats) bindings_.push_back({seat.seat, seat.player, true, false});
     }
+    bool debug_permitted_{}; // DC-4 #8372: the agreed setup's debug permission; a debug input is refused without it
     platform::LiveStepContext* context{};
     std::shared_ptr<platform::LiveStepContext> staging;
     std::function<core::Result<void>(LiveAdapter&)> activate_if_current;
@@ -463,7 +465,7 @@ public:
             auto decoded = net::decode_match_options(input.bytes);
             return decoded ? core::Result<void>::success() : core::Result<void>::failure(decoded.error());
         }
-        auto decoded = net::decode_tactical_input(input, *bound);
+        auto decoded = net::decode_tactical_input(input, *bound, debug_permitted_);
         return decoded ? core::Result<void>::success() : core::Result<void>::failure(decoded.error());
     }
     core::Result<void> install(std::span<const net::SeatInput> canonical) override {
@@ -492,7 +494,7 @@ public:
                 pending_options_ = decoded.value(); pending_options_seat_ = input.key.seat;
                 continue;
             }
-            auto decoded = net::decode_tactical_input(input, *bound);
+            auto decoded = net::decode_tactical_input(input, *bound, debug_permitted_);
             if (!decoded) return core::Result<void>::failure(decoded.error());
             // The network retires the voter immediately. Its world departure waits
             // with other world inputs until an actual tactical frame is admitted.
@@ -532,7 +534,7 @@ public:
             std::vector<tactical::PlayerCommand> commands;
             for (const auto& input : pending_) {
                 const auto* bound = binding(input.key.seat);
-                auto decoded = net::decode_tactical_input(input, *bound);
+                auto decoded = net::decode_tactical_input(input, *bound, debug_permitted_);
                 if (!decoded) return core::Result<net::CompletedTick>::failure(decoded.error());
                 if (std::holds_alternative<tactical::QuitPayload>(decoded.value().payload)
                     && std::any_of(bindings_.begin(), bindings_.end(), [&](const auto& seat) {
@@ -584,7 +586,7 @@ public:
     bool is_departure(const net::SeatInput& input) const override {
         const auto* bound = binding(input.key.seat);
         if (!bound) return false;
-        auto decoded = net::decode_tactical_input(input, *bound);
+        auto decoded = net::decode_tactical_input(input, *bound, debug_permitted_);
         return decoded && std::holds_alternative<tactical::QuitPayload>(decoded.value().payload);
     }
 private:

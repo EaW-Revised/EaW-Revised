@@ -1430,6 +1430,55 @@ bool frames_until(GcRoom& room, Condition done, unsigned seconds = 120) {
 // #8912: every peer restores at the same time. The host's restore is held back at the moment its offer goes out; the guests must
 // restore the file from the early offer meanwhile, the room must not be agreed (nor the host restored) before the host has restored
 // too, the host's finished restore reproduces the early offer exactly, and the room then agrees.
+// #8912 (review of #8940): the failure paths of the early route. mode 2: the host's restore ends (cancelled) after the guests have the
+// file and have restored: abandon_early_offer must take every guest back to no selection and the host must never agree. mode 3: the
+// host cancels BETWEEN the plan and the sink call (the cancel clears the selection, then the offer is staged): the stale offer must
+// not start a transfer.
+template<class Roster, class Bindings, class Bytes>
+void early_route_failure(GcRoom& room, const Roster& roster, const Bindings& bindings, const Bytes& bytes, const unsigned total, const unsigned mode) {
+    std::atomic<bool> release{false}, cancel{false}, staged{false};
+    std::optional<eawr::core::Result<viewer::GalacticLobbyBackend::PreparedCheckpoint>> prepared;
+    const auto snapshot = room.host().snapshot();
+    std::thread host_restore([&] {
+        prepared.emplace(room.peers[0].backend->prepare_checkpoint(snapshot, roster, bindings, bytes, 1, &cancel,
+            [&](viewer::GalacticLobbyBackend::EarlyOffer offer) {
+                for (unsigned wait = 0; mode == 3 && wait < 24000 && !release; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                room.peers[0].backend->stage_early_offer(std::move(offer));
+                staged = true;
+                for (unsigned wait = 0; mode == 2 && wait < 24000 && !release; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }));
+    });
+    const auto guests_have_nothing = [&] {
+        for (unsigned peer = 1; peer < total; ++peer)
+            if (room.peers[peer].backend->checkpoint_manifest() || room.peers[peer].backend->checkpoint_progress().restored) return false;
+        return true;
+    };
+    if (mode == 2) {
+        const bool restored = frames_until(room, [&] {
+            for (unsigned peer = 1; peer < total; ++peer) if (!room.peers[peer].backend->checkpoint_progress().restored) return false;
+            return true;
+        });
+        expect(restored, "the guests restored from the early offer before the host's restore ended");
+        cancel = true; release = true;           // the host's restore ends without a selection
+        host_restore.join();
+        expect(prepared && !*prepared, "a cancelled host restore returns no selection");
+        room.peers[0].backend->abandon_early_offer();
+        expect(frames_until(room, guests_have_nothing), "a host restore that ended takes every guest back to no selection");
+        expect(!room.peers[0].backend->checkpoint_progress().agreed && !room.peers[0].backend->checkpoint_view(),
+            "the host never agrees a selection whose restore ended");
+        return;
+    }
+    // mode 3: the cancel (selection epoch moves on) happens before the plan's offer is staged
+    room.peers[0].backend->clear_checkpoint();
+    release = true;
+    for (unsigned wait = 0; wait < 24000 && !staged; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    for (unsigned round = 0; round < 400; ++round) { room.round(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    expect(staged && guests_have_nothing(), "an offer made for a selection that was cancelled meanwhile starts no transfer");
+    cancel = true;
+    host_restore.join();
+    expect(!room.peers[0].backend->checkpoint_progress().agreed, "the cancelled selection is never agreed");
+}
+
 template<class Roster, class Bindings, class Bytes>
 void restore_simultaneously(GcRoom& room, const Roster& roster, const Bindings& bindings, const Bytes& bytes, const unsigned total) {
     std::atomic<bool> guests_done{false};
@@ -1645,6 +1694,8 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
         [](const auto& session) { return session.result_ready(); }); ++i) room.round();
     std::vector<net::LobbyResult> results;
     for (auto& session : room.sessions) results.push_back(require(session.take_result()));
+    // A fake departure encoder ({0}) is enough for the monitor gate under test (#8892); the real departure encoder runs only in the
+    // LAN 3-viewer save/quit/reload check, which is the real proof of the encoded path.
     if (three_humans_online) for (auto& result : results)
         result.setup().session().enable_departures([](auto) { return eawr::core::Result<Bytes>::success({0}); });
     for (std::size_t i = 0; i < room.peers.size(); ++i) {
@@ -1676,8 +1727,90 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
 
 // `joiners` humans join the loaded save on faction row 1 (#7869): their bindings carry saved seat 0 and the faction, the
 // backend derives each seat id from the saved seat table, and every peer restores and agrees on the amended game.
+// #8946: a multiplayer save made by a build with another list of script bindings restores by binding name. The host's claim of
+// the saved state hash is compared with the restored hash in the view the older build had: the true claim is accepted, another
+// one is still refused.
+eawr::script::authoritative::ScriptScheduler binding_upgrade_scheduler(std::uint64_t id, bool extra_first) {
+    namespace auth = eawr::script::authoritative;
+    auth::SessionConfig config; config.seed = 913; config.galactic_clock = true;
+    auth::ModuleManifest modules;
+    require(modules.add("Main.lua", std::string("Count = 0\nfunction main()\n    while true do\n        Count = Count + 1\n        Sleep(0.1)\n    end\nend\nCreate_Thread(\"main\")\n")));
+    auto scripts = require(auth::ScriptScheduler::create(config, std::move(modules)));
+    const auto noop = [](auth::BindingContext&, const auth::ValueList&) { return eawr::core::Result<auth::ValueList>::success({}); };
+    if (extra_first) require(scripts.register_binding("Probe_Extra", noop));
+    require(scripts.register_binding("Probe_A", noop));
+    require(scripts.register_binding("Probe_B", noop));
+    require(scripts.create_instance(id, "Main.lua"));
+    return scripts;
+}
+
+void script_binding_upgrade_mp_restore() {
+    auto locals = locals_of(2);
+    GcRoom room(locals, require(net::default_galactic_lobby_options(locals[0]->catalog().front(), difficulty, match_seed, 3, false)), 1);
+    room.admit(1, 1, "human1");
+    auto roster = require(net::galactic_roster_draft(room.host().snapshot(), locals[0]->catalog()));
+    for (auto& seat : roster.seats) seat.seat_id.value += 10;
+    for (auto& team : roster.teams) team.lead.value += 10;
+    cp::MpSessionTerms terms; terms.seed = match_seed;
+    terms.command_quota = static_cast<std::uint32_t>(net::max_batch_commands); terms.byte_quota = static_cast<std::uint32_t>(net::max_batch_bytes);
+    auto source = require(cp::seal_mp_agreement(locals[0]->content, roster, terms));
+    require(source.session->install_galactic_scripts(binding_upgrade_scheduler(1, false), binding_upgrade_scheduler(2, false)));
+    const eawr::platform::ThreadWorkerAdapter workers(1);
+    net::GalacticAdapterOptions clock_options; clock_options.clock_policy = net::GalacticClockPolicy::limited;
+    net::GalacticSessionAdapter source_adapter(*source.session, workers, clock_options);
+    for (std::uint64_t tick = 0; tick < 7; ++tick) require(source_adapter.step());
+    auto sequences = source.session->producer_sequences();
+    for (unsigned peer = 0; peer < 2; ++peer) sequences[sim::SeatId{peer + 11}] = 100 + peer;
+    require(source.session->retain_network_producer_sequences(sequences));
+    require(source.session->retain_network_resume_state(source_adapter.checkpoint_network_state()));
+    const auto bytes = require(eawr::checkpoint::save_game_checkpoint(*source.session,
+        eawr::checkpoint::game_identities(source.session->galaxy().setup())));
+    const auto metadata = require(eawr::checkpoint::inspect_game_resume(require(eawr::checkpoint::parse_checkpoint(bytes))));
+    const auto saved_hash = source.session->state_sha256();
+    const auto restore_with = [&](bool extra_first) {
+        auto content = locals[1]->content;
+        content.restore_session = [extra_first](const cp::CampaignSetupPlan& plan, std::string_view,
+            std::span<const std::uint8_t> saved) -> eawr::core::Result<cp::MpPreparedSession> {
+            eawr::checkpoint::GameLoadOptions load;
+            load.script_requirement = cp::ScriptRequirement::none;
+            load.galactic_scripts = [extra_first] {
+                return eawr::core::Result<eawr::checkpoint::GameLoadOptions::GalacticSchedulers>::success(
+                    {binding_upgrade_scheduler(1, extra_first), binding_upgrade_scheduler(2, extra_first)});
+            };
+            const sim::InlineExecutor executor;
+            auto restored = eawr::checkpoint::load_game_checkpoint(saved,
+                eawr::checkpoint::game_identities(plan.galaxy()), load, executor);
+            if (!restored) return eawr::core::Result<cp::MpPreparedSession>::failure(restored.error());
+            return eawr::core::Result<cp::MpPreparedSession>::success({
+                std::make_shared<cp::GameSession>(std::move(restored).value().session), {}, {}});
+        };
+        return content;
+    };
+    auto same = cp::restore_mp_agreement(restore_with(false), roster, terms, bytes, metadata);
+    expect(bool(same) && same.value().session->galactic_scripts()->binding_upgrades().empty()
+        && same.value().session->state_sha256() == saved_hash, "a save of the same binding list restores to the saved hash");
+    auto upgraded = cp::restore_mp_agreement(restore_with(true), roster, terms, bytes, metadata);
+    expect(bool(upgraded), "a save of another binding list restores in a multiplayer agreement: "
+        + (upgraded ? std::string{} : upgraded.error().message));
+    if (upgraded) {
+        expect(!upgraded.value().session->galactic_scripts()->binding_upgrades().empty()
+            && upgraded.value().session->state_sha256() != saved_hash, "the multiplayer restore reports the upgrade and a rebased hash");
+        expect(upgraded.value().resume && upgraded.value().resume->state_digest == metadata.state_digest,
+            "the agreement keeps the saved resume claim");
+    }
+    // A claim that is not the save's hash in the older view is refused, upgraded or not.
+    auto wrong = metadata;
+    wrong.state_digest[0] ^= 1;
+    for (const bool extra_first : {false, true}) {
+        const auto refused = cp::restore_mp_agreement(restore_with(extra_first), roster, terms, bytes, wrong);
+        expect(!refused && refused.error().message.find("restored_state_hash_mismatch") != std::string::npos,
+            "a state hash claim that differs from the save is refused");
+    }
+}
+
 std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay, bool departed = false, unsigned lobby_failure = 0,
-    bool single_player_rules = false, unsigned joiners = 0, const char* room_difficulty = difficulty, bool simultaneous = false) {
+    bool single_player_rules = false, unsigned joiners = 0, const char* room_difficulty = difficulty, bool simultaneous = false,
+    unsigned early_failure = 0) {
     const unsigned total = count + joiners;
     auto locals = locals_of(total);
     for (auto& local : locals) {
@@ -1874,6 +2007,10 @@ std::string checkpoint_room_resume(unsigned workers, unsigned count, bool relay,
     if (lobby_failure == 2) room.network.fault = [](auto, auto, std::span<const std::uint8_t> frame) {
         eawr::testing::FakeDelivery delivery; delivery.drop = !frame.empty() && frame.front() == net::save_chunk_kind; return delivery;
     };
+    if (early_failure && !selected_by_commit && !lobby_failure && !joiners) {
+        early_route_failure(room, roster, bindings, bytes, total, early_failure);
+        return "early-route-failure";
+    }
     if (simultaneous && !selected_by_commit && !lobby_failure && !joiners) {
         restore_simultaneously(room, roster, bindings, bytes, total);
         selected_by_commit = true;
@@ -2689,8 +2826,8 @@ void d8_campaign_switch() {
     }
 }
 
-// #8497: the host's pump seats a newcomer through galactic_lobby_admission_row. The transport reserves the catalog maximum (here eight) and the
-// selected campaign bounds admission, so a multiplayer room admits exactly what it admitted when its transport was sized to the campaign.
+// #8497, #8820: the host's pump seats a newcomer through galactic_lobby_admission_row. Every campaign room's transport is the seat limit (here
+// eight) and the transport bounds a versus room, so a three faction room admits eight humans: the ones past the third share a side.
 // The joins below are the pump's: one newcomer at a time on the room as it stands, a claimed AI faction planned with its seat.
 std::optional<gc::PlayerId> pump_join(net::GalacticLobbyOptions& options, std::vector<net::LobbySeat>& seats, const gc::MpLobbyCampaign& campaign,
     const std::uint32_t capacity, const bool staged, const std::size_t dialog_rows) {
@@ -2709,75 +2846,91 @@ void d8_admission_with_reserved_capacity() {
     const auto catalog = few.catalog();
     const auto& campaign = catalog.front();
     const auto fresh = require(net::default_galactic_lobby_options(campaign, difficulty, match_seed));
-    // A multiplayer room of three factions, on a transport sized to it (3: what it was before) and on the reserved one (8).
+    // A multiplayer room of three factions, on a transport of three and on the seat limit (8, #8820).
     std::vector<std::optional<gc::PlayerId>> seated[2];
     std::size_t index = 0;
     for (const std::uint32_t capacity : {3U, 8U}) {
         auto options = fresh;
         std::vector<net::LobbySeat> seats{seat_of(0, 1, options, 1, "host")};
-        for (int newcomer = 0; newcomer < 4; ++newcomer) seated[index].push_back(pump_join(options, seats, campaign, capacity, true, 8));
-        // The last join is the fourth human of a three faction room: refused on the reserved transport as on the old one.
-        expect(seats.size() == 3, "a three faction room holds three humans on a transport of " + std::to_string(capacity));
+        for (int newcomer = 0; newcomer < 7; ++newcomer) seated[index].push_back(pump_join(options, seats, campaign, capacity, true, 8));
+        // The transport (the seat limit) bounds the humans, not the three factions: a room of three refuses the fourth, a room of eight
+        // admits all of them.
+        expect(seats.size() == capacity, "a three faction room holds " + std::to_string(capacity) + " humans on a transport of " + std::to_string(capacity));
         // A seat leaves: the room has space again and the next newcomer takes the freed row.
         const auto freed = seats.back().player;
         seats.pop_back();
-        for (auto& candidate : options.rows) if (candidate.player == freed) candidate.human = false;
+        for (auto& candidate : options.rows)
+            if (candidate.player == freed && std::none_of(seats.begin(), seats.end(), [&](const auto& seat) { return seat.selection.slot == freed; }))
+                candidate.human = false;
         expect(pump_join(options, seats, campaign, capacity, true, 8) == std::optional<gc::PlayerId>{freed},
             "after a leave the next newcomer takes the freed row on a transport of " + std::to_string(capacity));
         ++index;
     }
-    expect(seated[0] == seated[1], "extra reserved transport peers do not change which rows multiplayer newcomers get, or who is refused");
-    expect(seated[1].size() == 4 && seated[1][0] == std::optional<gc::PlayerId>{2} && seated[1][1] == std::optional<gc::PlayerId>{3}
-            && !seated[1][2] && !seated[1][3], "two newcomers claim the AI factions; the next ones have no room");
-    // The row helper alone would have seated the fourth human of a room with spare peers (what the transport limit used to refuse).
+    expect(seated[0].size() == 7 && seated[0][0] == std::optional<gc::PlayerId>{2} && seated[0][1] == std::optional<gc::PlayerId>{3}
+            && !seated[0][2], "on a transport of three two newcomers claim the AI factions; the next has no room");
+    // #8820: on the seat limit, every newcomer is admitted: the two first claim the AI factions, the others share a side (the emptiest row).
+    expect(seated[1][0] == std::optional<gc::PlayerId>{2} && seated[1][1] == std::optional<gc::PlayerId>{3}
+            && seated[1][2] == std::optional<gc::PlayerId>{1} && seated[1][3] == std::optional<gc::PlayerId>{2},
+        "two newcomers claim the AI factions; the third and fourth share a side");
+    expect(std::all_of(seated[1].begin(), seated[1].end(), [](const auto& row) { return row.has_value(); }),
+        "all seven newcomers of a three faction room are admitted on a transport of eight");
+    // The fourth joiner of a three faction campaign: admitted by the staged room, shares a side, and the list shows 4/8.
     {
         auto options = fresh;
         std::vector<net::LobbySeat> seats{seat_of(0, 1, options, 1, "host")};
         pump_join(options, seats, campaign, 8, true, 8); pump_join(options, seats, campaign, 8, true, 8);
         auto room = snapshot_of(options, seats);
         room.capacity = 8;
-        expect(net::galactic_lobby_newcomer_row(options, campaign, room, 8).has_value(),
-            "the row choice alone does not bound a room: the admission check does");
-        expect(!net::galactic_lobby_admission_row(options, campaign, room, true, 8).has_value(), "the staged room refuses the fourth human");
-        expect(net::galactic_lobby_admission_row(options, campaign, room, false, 8).has_value(),
-            "a fixed roster (not staged) sized itself to its campaign and is not bounded again");
+        expect(room.seats.size() == 3, "three humans hold the three factions");
+        const auto fourth = net::galactic_lobby_admission_row(options, campaign, room, true, 8);
+        expect(fourth.has_value(), "the staged room admits the fourth human of a three faction campaign");
+        expect(fourth && *fourth >= 1 && *fourth <= 3, "the fourth human shares one of the three sides");
+        expect(net::galactic_lobby_admission_row(options, campaign, room, false, 8).has_value(), "a fixed roster (not staged) admits the same");
+        const auto joined = pump_join(options, seats, campaign, 8, true, 8);
+        expect(joined == fourth, "the pump seats the fourth human on the row the admission chose");
+        expect(std::count_if(seats.begin(), seats.end(), [&](const auto& seat) { return seat.selection.slot == *joined; }) == 2,
+            "that side now has two humans (a co-op pair)");
+        expect(std::count_if(options.rows.begin(), options.rows.end(), [](const auto& row) { return row.human; }) == 3,
+            "the human sides stay the three factions");
+        expect(seats.size() == 4 && net::galactic_lobby_max_humans(campaign, 8, 8) == 8, "the room list shows 4/8");
     }
-    // A co-op campaign of the same catalog on the reserved transport: its side's human slots (eight dialog rows, four campaign rows: five).
+    // #8853: a co-op campaign of the same catalog holds the seat limit too: every human sits on the one side, whatever the dialog rows.
     auto coop = campaign;
     coop.single_player_rules = true;
     {
         auto options = require(net::default_galactic_lobby_options(coop, difficulty, match_seed));
         std::vector<net::LobbySeat> seats{seat_of(0, 1, options, 1, "host")};
         const auto slots = net::galactic_lobby_max_humans(coop, 8, 8);
-        expect(slots == 5, "a co-op campaign holds five humans on eight dialog rows");
+        expect(slots == 8, "a co-op campaign holds eight humans, not the dialog rows its campaign leaves free");
         for (std::uint32_t newcomer = 1; newcomer < slots; ++newcomer)
             expect(pump_join(options, seats, coop, 8, true, 8) == std::optional<gc::PlayerId>{1}, "a co-op newcomer sits beside the host");
-        expect(seats.size() == slots && !pump_join(options, seats, coop, 8, true, 8).has_value(), "the co-op room refuses the sixth human");
+        expect(seats.size() == slots && !pump_join(options, seats, coop, 8, true, 8).has_value(), "the co-op room refuses the ninth human");
     }
 }
 
-// #8557 round 3, item 2: an ONLINE campaign room keeps the sizing it always had. The relay publishes the room's transport size and the online
-// list shows it, so a three faction multiplayer room reads N/3, not the reserved catalog maximum; only a LAN room reserves the maximum.
-void d8_online_room_sizing_unchanged() {
+// #8820: a campaign room is opened at the seat limit (eight) whatever the campaign, LAN and online alike. The relay publishes the room's
+// transport size and the online list shows it, so a three faction multiplayer room reads N/8 and no campaign pick changes the room.
+void d8_room_capacity_is_the_seat_limit() {
     Local few(make_wide_data(3, 0));
     const auto catalog_few = few.catalog();
     auto coop = catalog_few.front();
     coop.name = "Co-op campaign";
     coop.single_player_rules = true;
-    // A catalog of a three faction multiplayer campaign and a five slot co-op one (eight dialog rows): the LAN transport reserves five.
-    const std::vector<gc::MpLobbyCampaign> catalog{catalog_few.front(), coop};
-    const auto& multiplayer = catalog.front();
-    const auto reserved = net::galactic_lobby_catalog_capacity(catalog, 9, 8);
-    expect(reserved == 5, "the LAN transport reserves the larger co-op capacity");
-    expect(net::galactic_lobby_room_capacity(catalog, multiplayer.name, true, 9, 8) == 3, "an online multiplayer room is sized to its three factions");
-    expect(net::galactic_lobby_room_capacity(catalog, coop.name, true, 9, 8) == 5, "an online co-op room is sized to its five human slots");
-    expect(net::galactic_lobby_room_capacity(catalog, "", true, 9, 8) == 3, "an online room opens on the first hostable campaign by default");
-    expect(net::galactic_lobby_room_capacity({}, "", true, 9, 8) == 8, "an online room with no campaign list yet is bounded by the seat ceiling");
-    expect(net::galactic_lobby_room_capacity(catalog, multiplayer.name, false, 9, 8) == reserved, "a LAN room reserves the catalog maximum");
+    expect(net::galactic_lobby_room_capacity(9) == 8, "a room never opens above the eight human seats");
+    expect(net::galactic_lobby_room_capacity(8) == 8, "the seat limit is eight");
+    expect(net::galactic_lobby_room_capacity(5) == 5, "a smaller transport bounds the room");
+    // What the list shows and the room admits: eight for a multiplayer campaign and for a co-op one (#8853, a vanilla co-op room read 5).
+    expect(net::galactic_lobby_max_humans(catalog_few.front(), net::galactic_lobby_room_capacity(9), 8) == 8, "a three faction multiplayer room lists N/8");
+    expect(net::galactic_lobby_max_humans(coop, net::galactic_lobby_room_capacity(9), 8) == 8, "a co-op room lists N/8");
+    // The campaign pick never resizes the room: the same transport admits what each campaign admits.
+    for (std::size_t occupied = 0; occupied <= 8; ++occupied) {
+        expect(net::galactic_lobby_has_admission_space(catalog_few.front(), 8, occupied, 8) == (occupied < 8), "a multiplayer campaign admits up to eight");
+        expect(net::galactic_lobby_has_admission_space(coop, 8, occupied, 8) == (occupied < 8), "a co-op campaign admits up to eight after a mode switch");
+    }
 }
 
-// #8557 round 3, item 1: a saved game's LAN room lists and admits what the host's own picked campaign admits, though its transport reserves
-// the catalog maximum: it never admits more players than the room list shows.
+// #8557 round 3, item 1, #8820: a saved game's LAN room lists and admits what the host's own picked campaign admits: it never admits more
+// players than the room list shows.
 void d8_saved_game_admission_bounded_by_listing() {
     Local few(make_wide_data(3, 0));
     const auto catalog_few = few.catalog();
@@ -2786,16 +2939,16 @@ void d8_saved_game_admission_bounded_by_listing() {
     coop.single_player_rules = true;
     const std::vector<gc::MpLobbyCampaign> catalog{catalog_few.front(), coop};
     const auto& multiplayer = catalog.front();
-    const auto reserved = net::galactic_lobby_catalog_capacity(catalog, 9, 8);
-    // A saved game's LAN room: the host picked the three faction campaign, so the room lists three and admits three, whatever the transport.
+    const std::uint32_t reserved = net::galactic_lobby_room_capacity(9);
+    // A saved game's LAN room: the host picked the three faction campaign, so the room lists eight (the factions are sides, not seats).
     const auto fresh = require(net::default_galactic_lobby_options(multiplayer, difficulty, match_seed));
-    expect(net::galactic_lobby_saved_room_humans(catalog, multiplayer.name, reserved, 8) == 3, "the saved game's room lists the host campaign's three");
-    expect(net::galactic_lobby_saved_room_humans(catalog, coop.name, reserved, 8) == 5, "a host who picked co-op lists the five human slots");
+    expect(net::galactic_lobby_saved_room_humans(catalog, multiplayer.name, reserved, 8) == 8, "the saved game's room lists the host campaign's eight");
+    expect(net::galactic_lobby_saved_room_humans(catalog, coop.name, reserved, 8) == 8, "a host who picked co-op lists eight as well");
     auto options = fresh;
     for (auto& row : options.rows) row.human = true; // a save's rows belong to the save
     std::vector<net::LobbySeat> seats{seat_of(0, 1, options, 1, "host")};
     std::size_t admitted = 0;
-    for (std::uint32_t guest = 1; guest <= 6; ++guest) {
+    for (std::uint32_t guest = 1; guest <= 9; ++guest) {
         auto room = snapshot_of(options, seats);
         room.capacity = reserved;
         const auto row = net::galactic_lobby_saved_admission_row(options, catalog, multiplayer.name, room, true, 8);
@@ -2803,7 +2956,7 @@ void d8_saved_game_admission_bounded_by_listing() {
         seats.push_back(seat_of(guest, guest + 1U, options, *row, "g" + std::to_string(guest)));
         ++admitted;
     }
-    expect(admitted == 2 && seats.size() == 3, "a saved game's room admits the three humans it lists, not the five peers the transport has");
+    expect(admitted == 7 && seats.size() == 8, "a saved game's room admits the eight humans it lists: the fourth on shares a side");
     // A leave gives the space back; a fixed-roster room (not staged) is bounded by its transport only, as before.
     seats.pop_back();
     {
@@ -2813,7 +2966,7 @@ void d8_saved_game_admission_bounded_by_listing() {
         seats.push_back(seat_of(2, 3, options, 1, "again"));
         room = snapshot_of(options, seats);
         room.capacity = reserved;
-        expect(!net::galactic_lobby_saved_admission_row(options, catalog, multiplayer.name, room, true, 8).has_value(), "and is full again at three");
+        expect(!net::galactic_lobby_saved_admission_row(options, catalog, multiplayer.name, room, true, 8).has_value(), "and is full again at eight");
         expect(net::galactic_lobby_saved_admission_row(options, catalog, multiplayer.name, room, false, 8).has_value(),
             "a fixed-roster room is not bounded again by the campaign");
     }
@@ -2833,11 +2986,12 @@ void d8_dialog_row_limit() {
         Local few(make_wide_data(3, 0));
         expect(net::galactic_lobby_human_row_limit(few.catalog().front(), 3) == 3 && net::galactic_lobby_human_row_limit(few.catalog().front(), 4) == 4,
             "three drawn factions on a three row dialog: no row is cut, so no line is kept");
-        // #8130: a room opens with a seat for every playable row (the room's capacity) and starts with the humans present.
+        // #8130, #8820: a room opens at the seat limit whatever its faction count (the factions bound the sides) and starts with the humans present.
         Local one(make_wide_data(1, 2));
-        expect(net::galactic_lobby_max_humans(one.catalog().front(), 9) == 2, "a room is for at least two humans");
-        expect(net::galactic_lobby_max_humans(campaign, 9) == 8 && net::galactic_lobby_max_humans(few.catalog().front(), 9) == 3,
-            "a room holds no more humans than the playable factions, never above eight: no room for nine");
+        expect(net::galactic_lobby_max_humans(one.catalog().front(), 1) == 2, "a room is for at least two humans");
+        expect(net::galactic_lobby_max_humans(one.catalog().front(), 9) == 8, "a one faction campaign still opens at eight: the humans share its side");
+        expect(net::galactic_lobby_max_humans(campaign, 9) == 8 && net::galactic_lobby_max_humans(few.catalog().front(), 9) == 8,
+            "a room holds eight humans whatever the playable factions, never above eight: no room for nine");
         expect(net::galactic_lobby_max_humans(campaign, 5) == 5, "the transport's seats bound the capacity");
         Local many(make_wide_data(8, 1));
         expect(net::galactic_lobby_max_humans(many.catalog().front(), 12) == 8, "a nine seat map still offers eight at most");
@@ -2845,27 +2999,25 @@ void d8_dialog_row_limit() {
         auto coop = few.catalog().front();
         coop.single_player_rules = true;
         expect(net::galactic_lobby_max_humans(coop, 9) == 8, "no staging dialog known: a co-op campaign opens with the seat ceiling");
-        // #8497: with the staging dialog known, a co-op room holds the human slots of its side: the side's own row and the dialog rows
-        // the campaign's rows leave free (four rows here: three factions and the neutral one), within two and the transport's seats.
-        expect(net::galactic_lobby_max_humans(coop, 9, 9) == 6, "nine dialog rows, four campaign rows: the side's row and five free ones");
+        // #8853: the staging dialog's rows no longer bound a co-op room (#8497 capped it at the rows the campaign left free): eight on
+        // every dialog, within the transport's seats.
+        expect(net::galactic_lobby_max_humans(coop, 9, 9) == 8 && net::galactic_lobby_max_humans(coop, 9, 6) == 8
+            && net::galactic_lobby_max_humans(coop, 9, 3) == 8, "a co-op room holds eight whatever the dialog rows");
         expect(net::galactic_lobby_max_humans(coop, 4, 9) == 4, "the transport's seats still bound a co-op room");
-        expect(net::galactic_lobby_max_humans(coop, 9, 6) == 3, "six dialog rows: the side's row and two free ones");
-        expect(net::galactic_lobby_max_humans(coop, 9, 4) == 2 && net::galactic_lobby_max_humans(coop, 9, 3) == 2,
-            "a dialog with no free row still holds two co-op humans");
         expect(net::galactic_lobby_max_humans(coop, 12, 20) == 8, "a tall dialog never lifts a co-op room above eight");
-        const std::vector<gc::MpLobbyCampaign> catalog_with_coop{few.catalog().front(), coop};
-        const auto reserved = net::galactic_lobby_catalog_capacity(catalog_with_coop, 9, 8);
-        expect(reserved == 5, "catalog reserves the larger co-op capacity before the mode is picked");
+        const auto reserved = net::galactic_lobby_room_capacity(9);
+        expect(reserved == 8, "the room opens at the seat limit before the mode is picked");
         for (std::size_t occupied = 0; occupied <= 5; ++occupied) {
-            expect(net::galactic_lobby_has_admission_space(few.catalog().front(), reserved, occupied, 8)
-                    == net::galactic_lobby_has_admission_space(few.catalog().front(), 3, occupied, 8),
-                "extra reserved peers do not change multiplayer admission");
-            expect(net::galactic_lobby_has_admission_space(coop, reserved, occupied, 8) == (occupied < 5),
-                "co-op admits its human slots after a mode switch");
+            expect(net::galactic_lobby_has_admission_space(few.catalog().front(), reserved, occupied, 8) == (occupied < 8),
+                "a multiplayer room admits up to the seat limit");
+            expect(net::galactic_lobby_has_admission_space(few.catalog().front(), 3, occupied, 8) == (occupied < 3),
+                "a smaller transport bounds a multiplayer room");
+            expect(net::galactic_lobby_has_admission_space(coop, reserved, occupied, 8) == (occupied < 8),
+                "co-op admits up to the seat limit after a mode switch");
         }
-        // Multiplayer unchanged: the playable factions, whatever the dialog.
-        expect(net::galactic_lobby_max_humans(few.catalog().front(), 9, 9) == 3 && net::galactic_lobby_max_humans(campaign, 9, 4) == 8
-            && net::galactic_lobby_max_humans(one.catalog().front(), 9, 9) == 2, "a multiplayer room's capacity ignores the dialog rows");
+        // A multiplayer room: the seat limit, whatever the dialog and the playable factions.
+        expect(net::galactic_lobby_max_humans(few.catalog().front(), 9, 9) == 8 && net::galactic_lobby_max_humans(campaign, 9, 4) == 8
+            && net::galactic_lobby_max_humans(one.catalog().front(), 9, 9) == 8, "a multiplayer room's capacity ignores the dialog rows");
     }
     // A four row mod dialog on the eight faction campaign, five humans: the room seats the first three on rows of their own; every other
     // joiner shares one of those rows (a co-op seat, drawn), and a claim of a row past the limit is refused with the dialog named.
@@ -5196,6 +5348,8 @@ int main(int argc, char** argv) {
             static_cast<void>(checkpoint_room_resume(1, failure == 3 ? 3 : 2, false, false, failure, true));
         static_cast<void>(checkpoint_room_resume(1, 2, false, true, 0, true));
         static_cast<void>(checkpoint_room_resume(1, 2, false, false, 0, false, 0, "Hard_Default")); // #8071: a Hard room saves and resumes Hard
+        for (const unsigned mode : {2U, 3U})   // #8912 review: the early route's failure paths, with 2 and 3 peers
+            for (const auto count : {2U, 3U}) static_cast<void>(checkpoint_room_resume(1, count, false, false, 0, false, 0, difficulty, false, mode));
         for (const auto workers : {1U, 2U, 4U, 8U})   // #8912: simultaneous restore; the same state as the host-first route, on every worker count
             for (const auto count : {2U, 3U}) {
                 const auto hash = checkpoint_room_resume(workers, count, false, false, 0, false, 0, difficulty, true);
@@ -5207,6 +5361,7 @@ int main(int argc, char** argv) {
             if (workers == 1) sp_resume_reference = hash;
             else expect(hash == sp_resume_reference, "SP co-op resume is equal across worker counts");
         }
+        script_binding_upgrade_mp_restore();
         codec_and_mode();
         faction_captions_and_selection();
         skirmish_bytes_pinned();
@@ -5232,7 +5387,7 @@ int main(int argc, char** argv) {
         d8_side_ceiling();
         d8_dialog_row_limit();
         d8_admission_with_reserved_capacity();
-        d8_online_room_sizing_unchanged();
+        d8_room_capacity_is_the_seat_limit();
         d8_saved_game_admission_bounded_by_listing();
         d8_campaign_switch();
         two_sides_with_extra_ai();

@@ -232,6 +232,52 @@ class KitManifestTests(unittest.TestCase):
         (folder / 'SHA256SUMS').write_text(sums + '\n')
         self.assertIn('the kit\'s SHA256SUMS differs from the manifest', self.problems(manifest, folder=folder))
 
+    def _short_kit(self, **plan_args):
+        short = '0.3.3c-' + self.repo.kit[:8]
+        manifest = kit_manifest.new_manifest(self.repo.plan(short_name=short, **plan_args))
+        folder = self.root / short
+        folder.mkdir()
+        (folder / 'EAWR.exe').write_bytes(b'exe')
+        sums = f"{hashlib.sha256(b'exe').hexdigest()}  EAWR.exe\n"
+        (folder / 'SHA256SUMS').write_bytes(sums.encode())
+        archive = self.root / (short + '.zip')
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr(short + '/EAWR.exe', 'exe')
+        kit_manifest.add_host(manifest, {'host': 'h', 'received_from': 'log', 'outputs': [
+            {'name': self.player.name, 'size': self.player.stat().st_size, 'sha256': self.digest}]})
+        kit_manifest.add_finish(manifest, {'delivered': {
+            'name': archive.name, 'size': archive.stat().st_size, 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+            'sums_sha256': hashlib.sha256(sums.encode()).hexdigest()}})
+        return short, manifest, folder, archive
+
+    def test_short_name_kit_verifies_with_its_short_folder_zip_and_top_folder(self):
+        short, manifest, folder, archive = self._short_kit()
+        self.assertEqual(manifest['plan']['version']['short_name'], short)
+        self.assertLessEqual(len(short), 22)
+        self.assertEqual(self.problems(manifest, zip_path=archive, folder=folder, require_finish=True), [])
+        self.assertNotIn('short_name', self.repo.plan()['version'])  # opt-in
+
+    def test_short_name_kit_refuses_other_names_and_a_long_top_folder(self):
+        short, manifest, folder, archive = self._short_kit()
+        long_folder = self.root / 'eaw-revised-0.3.3c-aaaaaaaa-windows-x64-player'
+        folder.rename(long_folder)
+        self.assertTrue(any('short-name kit delivers the folder' in p for p in self.problems(manifest, folder=long_folder)))
+        folder = long_folder.rename(folder)
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('eaw-revised-long/EAWR.exe', 'exe')
+        self.assertTrue(any('top-level folder' in p for p in self.problems(manifest, zip_path=archive)))
+        wrong = copy.deepcopy(manifest)
+        wrong['finish']['delivered']['name'] = 'player.zip'
+        self.assertTrue(any('delivers ' + short + '.zip' in p for p in self.problems(wrong)))
+
+    def test_short_name_over_22_characters_or_not_the_kit_version_is_refused(self):
+        long_label = '0.3.3-' + 'x' * 10
+        long_name = f'{long_label}-{self.repo.kit[:8]}'
+        manifest = kit_manifest.new_manifest(self.repo.plan(label=long_label, kit_version=long_name, short_name=long_name))
+        self.assertTrue(any('at most 22 characters' in p for p in self.problems(manifest)))
+        manifest = kit_manifest.new_manifest(self.repo.plan(short_name='other-' + self.repo.kit[:8]))
+        self.assertTrue(any('is not the kit version' in p for p in self.problems(manifest)))
+
     def test_finish_section_edit_is_detected(self):
         manifest = self.manifest()
         kit_manifest.add_finish(manifest, {'delivered': {'name': 'n', 'size': 1, 'sha256': 'a' * 64, 'sums_sha256': 'b' * 64}})
@@ -394,14 +440,6 @@ class FinishManifestTests(unittest.TestCase):
             (root / 'ref/project/main.tscn').unlink()  # a listed file gone from the reference: reported, not hashed
             damaged = finish_kit.compare_layout(root / 'kit', root / 'ref', finish_kit.BUILTIN_ALLOW)
             self.assertEqual((damaged['reference_missing'], damaged['removed']), (['project/main.tscn'], []))
-
-    def test_safe_render_thread_shortcut_is_a_built_in_allowance(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = pathlib.Path(temporary)
-            self.make_tree(root / 'ref', {'EAWR (Safe render thread).cmd': b'cmd', 'EAWR.exe': b'x'})
-            self.make_tree(root / 'kit', {'EAWR.exe': b'x'})
-            found = finish_kit.compare_layout(root / 'kit', root / 'ref', finish_kit.BUILTIN_ALLOW)
-            self.assertEqual((found['added'], found['removed']), ([], []))
 
     def test_changed_engine_launcher_or_library_bytes_fail_unless_named(self):
         with tempfile.TemporaryDirectory() as temporary:

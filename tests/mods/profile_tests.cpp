@@ -106,11 +106,11 @@ int main(int argc, char* argv[]) {
     const auto user = scratch / "user";
     write(user / "mods/profiles/legacy.json", R"({"format":"eawr-mod-profile","version":1,"id":"legacy","name":"Legacy","layers":[],"launch":{"render_thread":"safe"}})");
     const auto legacy = load_profile(user / "mods/profiles/legacy.json");
-    CHECK(legacy.profile && legacy.profile->launch.render_thread == "safe");
+    CHECK(legacy.profile && legacy.profile->launch.render_thread == "separate"); // the removed Safe value is read as Separate
     if (legacy.profile) {
         CHECK(!save_profile(user, *legacy.profile));
         const auto saved_legacy = load_profile(user / "mods/profiles/legacy.json");
-        CHECK(saved_legacy.profile && saved_legacy.profile->launch.render_thread == "safe");
+        CHECK(saved_legacy.profile && saved_legacy.profile->launch.render_thread == "separate");
     }
     CHECK(!save_profile(user, profile));
     const auto file = user / "mods/profiles/sample.json";

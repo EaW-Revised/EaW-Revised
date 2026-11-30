@@ -543,6 +543,14 @@ void checkpoint_panel_text_is_plain_for_the_computer_player_state() {
     expect(plain == eawr::viewer::checkpoint_panel_text(chain) && plain.find("computer-player") != std::string::npos
         && plain.find("provider") == std::string::npos && plain.find("rollback") == std::string::npos, "the AI restore refusals read as one plain sentence");
     expect(eawr::viewer::checkpoint_panel_text(other) == other.message, "any other refusal keeps its own message");
+    // After the #8912 merge the lobby shows checkpoint_failure_text: the AI sentence must survive the transfer-code mapping, and a
+    // transfer code still gets its own sentence.
+    expect(eawr::viewer::checkpoint_failure_text(stock) == plain && eawr::viewer::checkpoint_failure_text(chain) == plain,
+        "a refused computer-player state still shows the plain sentence in the lobby panel");
+    eawr::core::Diagnostic transfer; transfer.message = "checkpoint transfer: host_disconnected";
+    expect(eawr::viewer::checkpoint_failure_text(transfer) == eawr::viewer::checkpoint_refusal_text(transfer.message)
+        && eawr::viewer::checkpoint_failure_text(transfer) != transfer.message, "a transfer refusal code still reads as its sentence");
+    expect(eawr::viewer::checkpoint_failure_text(other) == other.message, "any other refusal still keeps its own message");
 }
 // #5512: the saved-game listing reads and checks every save on a worker. The lobby abandons it after a bounded time and
 // dropping the future must neither wait for the worker nor stop the worker from finishing on its own copy.
@@ -669,6 +677,13 @@ void checkpoint_restore_orchestration() {
         expect(eawr::viewer::checkpoint_restoring_text(seconds(42), false, 0, 4) == "Restoring: step 1 of 4 (0:42)", "a restore that has not reported yet is at step 1");
         expect(eawr::viewer::checkpoint_restoring_text(seconds(90), true, 3, 4).find("step 3 of 4") != std::string::npos, "the wait for the guests says their step");
         expect(eawr::viewer::checkpoint_restoring_text(seconds(5 * 60 + 3), false, 3, 4).find("step 3 of 4") != std::string::npos, "the slow line keeps the step");
+        for (const char* code : {"restore_heartbeat_lost", "host_disconnected", "restored_offer_differs_from_early_offer", "restore_deadline"}) {
+            const auto text = eawr::viewer::checkpoint_refusal_text(std::string("checkpoint transfer: ") + code);
+            expect(text.find(code) == std::string::npos && text.find("checkpoint transfer") == std::string::npos && text.back() == '.',
+                "#8912: a restore refusal code reads as a plain sentence");
+        }
+        expect(eawr::viewer::checkpoint_refusal_text("checkpoint transfer: peer_disconnected") == "checkpoint transfer: peer_disconnected",
+            "every other refusal is shown as before");
         const auto slow = eawr::viewer::checkpoint_restoring_text(seconds(5 * 60 + 3));
         expect(slow.find("Still waiting") != std::string::npos && slow.find("5:03") != std::string::npos
             && slow.find("Refused") == std::string::npos && slow.find("timed out") == std::string::npos, "past the slow mark the line is still not a refusal");
@@ -861,6 +876,35 @@ void saved_mod_details() {
     expect(rows.find("- Thrawn Mod (installed)") != std::string::npos && rows.find("- Old Alliance (installed)") != std::string::npos
         && rows.find("- Mod not installed: 333 (missing)") != std::string::npos && rows.find(", ") == std::string::npos,
         "names come from installed data, one per row, the id only for the mod that is not installed");
+    // #8995: a chain whose mods report no version on either side (the Workshop chain mods have no modinfo): every row is installed,
+    // the version noise is gone, and a name source (the same hook the modinfo names use) replaces the bare ids.
+    mods::DescriptionEntry c1 = a, c2 = a, c3 = a;
+    c1.key = "workshop:3229239424"; c2.key = "workshop:2794270450"; c3.key = "workshop:1770851727";
+    c1.name = "Workshop item 3229239424"; c2.name = "Workshop item 2794270450"; c3.name = "Workshop item 1770851727";
+    for (auto* entry : {&c1, &c2, &c3}) entry->version.reset();
+    const mods::ModDescription chain3{true, {c1, c2, c3}};
+    const auto chain_ids = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{chain3}, chain3);
+    expect(chain_ids == "Mods:\n- 3229239424 (installed)\n- 2794270450 (installed)\n- 1770851727 (installed)\nMatches mounted mods",
+        "mods with no version on either side match quietly (no 'Could not compare the reported version')");
+    const auto chain_names = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{chain3}, chain3,
+        [](const std::string& key) -> std::string {
+            return key == "workshop:3229239424" ? "Remake Clone Wars" : key == "workshop:2794270450" ? "Clone Wars Library" : key == "workshop:1770851727" ? "Remake Core" : "";
+        });
+    expect(chain_names == "Mods:\n- Remake Clone Wars (installed)\n- Clone Wars Library (installed)\n- Remake Core (installed)\nMatches mounted mods",
+        "the display name replaces the Workshop id in every row");
+    // One side reports a version: one plain line under the mod's display name; a real version change still asks.
+    auto mounted_with_version = chain3;
+    mounted_with_version.entries[0].version = "2";
+    const auto one_sided = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{chain3}, mounted_with_version,
+        [](const std::string& key) -> std::string { return key == "workshop:3229239424" ? "Remake Clone Wars" : ""; });
+    expect(one_sided.find("Not fully checked:\nRemake Clone Wars: the save did not record a version; matched by id.") != std::string::npos
+        && one_sided.find("Could not compare") == std::string::npos && one_sided.find("Workshop item") == std::string::npos,
+        "a one-sided version is one plain line with the display name");
+    auto saved_with_version = chain3;
+    saved_with_version.entries[0].version = "1";
+    const auto real = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{saved_with_version}, mounted_with_version);
+    expect(real.find("(different version)") != std::string::npos && real.find("Different from mounted mods") != std::string::npos,
+        "a real version mismatch stays visible");
     // A very long installed name stays whole on its own row (the dialog wraps it); it never joins the next row.
     const std::string long_name(160, 'L');
     const auto long_rows = eawr::viewer::saved_game_mod_details(std::optional<mods::ModDescription>{three}, {true, {x, y}},
@@ -870,6 +914,45 @@ void saved_mod_details() {
     expect(eawr::viewer::saved_game_mod_details(stored, saved) == same,
         "a previously read description can be compared again when mounted details finish loading");
     expect(eawr::viewer::saved_game_mod_details(std::span<const std::uint8_t>{}, saved) == "Mods: unavailable", "invalid saves do not invent mod details");
+}
+
+// #9023: the singleplayer Load Game screen shows the same mods block as the multiplayer dialog: four states.
+void singleplayer_mod_block() {
+    namespace mods = eawr::mods;
+    const fs::path root = fs::temp_directory_path() / "eawr-sp-mod-block-tests";
+    fs::remove_all(root);
+    mods::DescriptionEntry a{mods::DescriptionKeyKind::workshop, "workshop:1", "Alpha", "1", std::array<std::uint8_t, 32>{}};
+    auto b = a; b.key = "workshop:2"; b.name = "Beta";
+    const mods::ModDescription saved{true, {a, b}};
+    const auto save_with = [&](const char* name, const std::optional<mods::ModDescription>& chain) {
+        cp::Checkpoint value;
+        value.header.flags = cp::flag_galaxy;
+        eawr::platform::LiveSaveCampaign identity{"Campaign", "Set", "Faction", "Hard", 7, false};
+        // Sections must ascend: mod_list (12) before the campaign identity (0x8002).
+        if (chain) value.sections.push_back({static_cast<std::uint16_t>(cp::SectionId::mod_list), 1, true, *mods::encode_description(*chain)});
+        value.sections.push_back(eawr::platform::save_detail::encode_campaign(identity));
+        auto bytes = cp::write_checkpoint(value);
+        expect(bytes.has_value(), "the singleplayer fixture writes");
+        if (bytes) write_file(root / (std::string(name) + ".eawrsave"), bytes.value());
+    };
+    save_with("Modded", saved);
+    save_with("Plain", mods::ModDescription{true, {}});
+    save_with("Unrecorded", std::nullopt);
+    eawr::viewer::SavedGameModBlock block(root);
+    std::string text;
+    for (int wait = 0; wait < 500; ++wait) {
+        text = block.text("Modded", saved);
+        if (text != "Mods: reading saved games") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    expect(text == "Mods:\n- Alpha (installed)\n- Beta (installed)\nMatches mounted mods", "a modded save with the same mods shows names and a match");
+    const auto missing = block.text("Modded", mods::ModDescription{true, {a}});
+    expect(missing.find("- Beta (missing)") != std::string::npos && missing.find("Different from mounted mods") != std::string::npos,
+        "a modded save with a mod not mounted names it as missing");
+    expect(block.text("Plain", mods::ModDescription{true, {}}).find("Matches mounted mods") != std::string::npos,
+        "an unmodded save with no mods mounted matches");
+    expect(block.text("Unrecorded", saved).empty(), "a save without a mod list makes no mods claim (skirmish battle saves)");
+    expect(block.text("Nope", saved) == "Mods: unavailable", "an unknown row never invents mods");
 }
 
 void saved_mod_load_review() {
@@ -1178,6 +1261,7 @@ int main() {
     load_list_layer_is_above_the_lobby();
     checkpoint_apply_uses_background_restore();
     saved_mod_details();
+    singleplayer_mod_block();
     saved_mod_load_review();
     concurrent_repository_access();
     if (eawr::test::ui::failures() != 0) {

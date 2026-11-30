@@ -55,7 +55,56 @@ template<class T> T take(eawr::core::Result<T> value) {
 inline void require(eawr::core::Result<void> value) {
     if (!value) throw std::runtime_error(value.error().code + ": " + value.error().message);
 }
-inline int peer(bool host, std::uint16_t port, std::uint64_t ticks, std::size_t bulk_bytes = 0) {
+// Measurement (stage 2 design input): does lowering a live link's minimum/maximum send rate take effect? Each step sets
+// both bounds on the open link, reads the pacing rate at once and 300 ms later, then moves one frame each way and times it.
+inline int rate_probe(bool host, std::uint16_t port) {
+    GnsOptions config; config.build_identity = "wan-contract";
+    config.timeout = 40s; config.handshake_timeout = 40s;
+    auto transport = host ? take(GnsTransport::host("127.0.0.1", port, config))
+                          : take(GnsTransport::connect("127.0.0.1", port, config));
+    if (host) std::cout << "PORT " << transport->port() << std::endl;
+    Buffered buffered(*transport);
+    const auto remote = host ? 1U : 0U;
+    const auto deadline = Clock::now() + 170s;
+    while (transport->link(remote) != LinkState::open) {
+        if (auto frame = transport->poll()) buffered.early.push_back(std::move(*frame));
+        if (transport->diagnostic()) throw std::runtime_error(transport->diagnostic()->message);
+        if (Clock::now() > deadline) throw std::runtime_error("WAN handshake deadline");
+        std::this_thread::sleep_for(1ms);
+    }
+    struct Step { const char* name; std::uint32_t min_bps, max_bps; std::size_t bytes; };
+    const Step steps[] = {
+        {"high", 1024U * 1024U, 1024U * 1024U, 1'000'000}, {"low", 128U * 1024U, 128U * 1024U, 400'000},
+        {"high-again", 1024U * 1024U, 1024U * 1024U, 1'000'000}, {"base", 64U * 1024U, 64U * 1024U * 1024U, 400'000}};
+    for (const auto& step : steps) {
+        const auto report = transport->set_send_rate_limits(remote, step.min_bps, step.max_bps);
+        std::uint32_t later = 0;
+        const auto settle = Clock::now() + 300ms;
+        while (Clock::now() < settle) {
+            if (auto frame = buffered.poll()) throw std::runtime_error("unexpected frame in settle");
+            std::this_thread::sleep_for(1ms);
+        }
+        later = transport->set_send_rate_limits(remote, 0, 0).after;
+        Bytes bulk(step.bytes, 7);
+        const auto start = Clock::now();
+        require(transport->send(remote, bulk));
+        bool received{};
+        while (!received) {
+            if (auto frame = buffered.poll()) { if (frame->frame != bulk) throw std::runtime_error("probe bytes differ"); received = true; }
+            if (transport->diagnostic()) throw std::runtime_error(transport->diagnostic()->message);
+            if (Clock::now() > deadline) throw std::runtime_error("probe deadline");
+            std::this_thread::sleep_for(1ms);
+        }
+        std::cout << "STEP " << step.name << " min=" << step.min_bps << " max=" << step.max_bps << " before=" << report.before
+                  << " after_now=" << report.after << " after_300ms=" << later << " bytes=" << step.bytes << " elapsed_ms="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count() << std::endl;
+    }
+    // Linger so the peer's last frame is still delivered before this side closes the link.
+    for (const auto end = Clock::now() + 2s; Clock::now() < end;) { static_cast<void>(buffered.poll()); std::this_thread::sleep_for(1ms); }
+    std::cout << "RESULT hash=probe" << std::endl;
+    return 0;
+}
+inline int peer(bool host, std::uint16_t port, std::uint64_t ticks, std::size_t bulk_bytes = 0, std::uint32_t bulk_floor = 0) {
     const auto sink = GnsTransport::set_log_sink([](std::string_view line) {
         if (line.find("event=gns-stats ") != std::string_view::npos || line.find("event=gns-quality ") != std::string_view::npos)
             std::cout << line << '\n';
@@ -76,6 +125,12 @@ inline int peer(bool host, std::uint16_t port, std::uint64_t ticks, std::size_t 
     }
     if (bulk_bytes) {
         Bytes bulk(bulk_bytes, 200);
+        if (bulk_floor) {
+            // What a save transfer does at its start: lift this link's floor and report the live rate before and after.
+            const auto rate = transport->set_send_rate_floor(remote, bulk_floor);
+            std::cout << "FLOOR requested=" << bulk_floor << " rate_before=" << rate.before << " rate_after=" << rate.after
+                      << " ping_ms=" << rate.ping_ms << " controlled=" << (rate.controlled ? 1 : 0) << std::endl;
+        }
         require(transport->send(remote, bulk));
         bool received{};
         const auto start = Clock::now();

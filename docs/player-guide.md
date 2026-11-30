@@ -60,10 +60,8 @@ This changes presentation only and takes effect without restarting.
 
 ### Render thread update
 
-Separate rendering is the default. The Safe render thread is unsupported (it may be slow or wrong) and no
-start file for it ships; `EAWR.exe --safe-render-thread` remains only as a crash fallback.
-You can choose **Options > Performance > Render thread (restart)** and apply it; the saved
-choice takes effect when you restart EAWR. An explicit launch flag overrides it.
+Separate rendering is the only mode. The Safe render thread and its Options entry are removed (owner decision 11-28).
+An older launcher that still passes the Safe request is tolerated for one release: the request is ignored and logged.
 
 ## When something goes wrong
 

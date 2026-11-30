@@ -678,6 +678,7 @@ bool EawrLanLobby::run_action(const std::string& action) {
         std::uint32_t battles{};
         return number(argument, battles) && recover_fixture(battles);
     }
+    if (verb == "refuse_fixture" && page_ == Page::staging && match_->galactic_room()) return refuse_fixture(argument);
     // #7881: the host's Load without old battle history button, pressed through the panel's real signal path.
     if (verb == "recover_history" && page_ == Page::staging) return press_load_without_old_battle_history();
     if (verb == "host") return action_host(impl, argument);

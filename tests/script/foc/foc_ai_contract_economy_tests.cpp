@@ -62,7 +62,7 @@ void station_barrier_expiry() {
         if (!scripts) return;
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         std::uint64_t sequence = 0;
-        for (const auto expected : {3, 5}) {
+        for (const auto expected : {5, 3}) {
             world.host->snapshot = session.value().snapshot();
             world.host->view = foc::detail::build_view(session.value(), *world.host->snapshot, &executor);
             unsigned calls = 0;
@@ -83,9 +83,9 @@ void station_barrier_expiry() {
             expect(!ai::EngineContractAccess::has_prepared_pads(engine), "shared inputs: barrier pad rows expire before Lua reads");
             expect(!ai::EngineContractAccess::has_prepared_station_levels(engine),
                 "station expiry: real before_service expires prepared levels on return");
-            expect(session.value().stage_remove(expected == 3 ? 10 : 20).has_value(),
+            expect(session.value().stage_remove(expected == 5 ? 20 : 10).has_value(),
                 "station expiry: station removal between services succeeds");
-            expect(engine.evaluate("Level", 1, nullptr) == ai::real(expected == 3 ? 5 : 0),
+            expect(engine.evaluate("Level", 1, nullptr) == ai::real(expected == 5 ? 3 : 0),
                 "station expiry: later query sees removal instead of stale prepared levels");
             expect(scripts.value().service(executor).has_value(), "station expiry: later script service completes");
             // The faithful execution service is due again after three tactical ticks.
@@ -117,7 +117,7 @@ void shared_station_perception() {
             {2, 1, 2, eawr::sim::tactical::player_flag_commandable},
             {3, 0, 1, eawr::sim::tactical::player_flag_commandable},
             {4, 1, 2, eawr::sim::tactical::player_flag_commandable}};
-        setup.units = {{10, 1, 1, {}}, {20, 2, 2, {}}, {25, 2, 3, {}}};
+        setup.units = {{10, 1, 3, {}}, {20, 2, 2, {}}, {25, 2, 1, {}}};
         eawr::sim::tactical::EconomyRules economy;
         economy.players = {{1, {}, 20}, {2, {}, 20}, {3, {}, 20}, {4, {}, 20}};
         for (auto& player : economy.players) { player.start_tech = 1; player.max_tech = 5; }
@@ -159,7 +159,7 @@ void shared_station_perception() {
         };
         for (const auto player : {1U, 3U})
             expect(level(player) == ai::real(3),
-                "SAE-02: both teammates read the first station, excluding higher allied and enemy levels");
+                "SAE-02: both teammates read the LAST allied station (#9007), ignoring the earlier higher one and the enemy level");
         for (const auto player : {2U, 4U})
             expect(level(player) == ai::real(5),
                 "SAE-02: the opposing team's second player also sees its shared station");
@@ -192,7 +192,7 @@ void shared_station_perception() {
             const auto expected = index == 8 ? 0 : 3 - (3 * (index + 1)) / 9;
             for (const auto player : {1U, 3U})
                 expect(level(player) == ai::real(expected),
-                    "SAE-02: only destroyed destroyable hardpoints reduce the first allied station's level");
+                    "SAE-02: only destroyed destroyable hardpoints reduce the last allied station's level");
             if (index == 2) {
                 first.previous_base_levels.clear();
                 expect(level(1) == Real{},

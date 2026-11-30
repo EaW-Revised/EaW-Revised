@@ -215,6 +215,12 @@ struct ScriptScheduler::Impl {
     std::map<EventKey, ScriptEvent> pending;
     std::map<std::uint64_t, ObjectScript> objects; // instance order, includes completed attachments
     std::set<std::uint64_t> retired; // GC deterministic fault tombstones; never live simultaneously
+    bool binding_upgrade_allowed{}; // #8946: a load may map another binding list by name; never saved or hashed
+    std::optional<ScriptBindingUpgrade> binding_upgrade; // the last load's upgrade; never saved or hashed
+    bool pre_upgrade_view{}; // #8946: describe the state as the older build did while comparing its digest; never saved or hashed
+    [[nodiscard]] const ScriptBindingUpgrade* older_view() const noexcept {
+        return pre_upgrade_view && binding_upgrade ? &*binding_upgrade : nullptr;
+    }
     std::uint64_t completed_tick{};
     std::uint64_t galactic_frame{}; // persisted only by the GC clock profile
     bool aborted{};

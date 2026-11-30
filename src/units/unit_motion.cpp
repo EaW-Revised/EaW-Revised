@@ -400,9 +400,12 @@ void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionT
         squadron.attack_move_response_range = unit.attack_move_response_range.value_or(Fixed{});
         squadron.formation_tolerance = unit.formation_error_tolerance.value_or(Fixed{});
         squadron.autonomous_move_extension_vs_attacker = unit.autonomous_move_extension_vs_attacker.value_or(Fixed{});
+        const auto& member_movement = solo ? unit.movement : unit.team_movement;
+        // WMV-48: the container minimum is independent of its child craft's flight minimum.
+        squadron.formation_min_speed = scaled(member_movement.min_speed.value_or(Fixed{}),
+            unit.id + " formation Min_Speed");
         // WMV-44: only an explicit zero maximum returns the authored override directly.
         // An omitted maximum retains the debug build's nonzero type default and speed ratio.
-        const auto& member_movement = solo ? unit.movement : unit.team_movement;
         const Fixed formation_deceleration = member_movement.deceleration.value_or(Fixed{});
         // WMV-44/E2675-01: the debug-build type maximum defaults to 0.25.
         const Fixed type_maximum = member_movement.max_speed.value_or(Fixed::from_raw(Fixed::scale / 4));

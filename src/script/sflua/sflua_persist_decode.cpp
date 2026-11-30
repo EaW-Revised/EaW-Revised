@@ -394,6 +394,19 @@ private:
 
 using namespace persist_internal;
 
+// #8946: the saved binding indices of the host's C closures become the running session's indices (see RestoreContext).
+// Every other value of the graph stays as saved.
+static void remap_binding_indices(IrGraph& graph, const RestoreContext& context) {
+    for (IrObject& object : graph.objects) {
+        if (object.kind != kind_c_function || object.function == nullptr) continue;
+        if (object.function->shape != UpvalueShape::binding_index && object.function->shape != UpvalueShape::bound_method) continue;
+        int saved = 0;
+        // The validator already proved the shape and the range of this number against the saved binding count.
+        if (object.values.empty() || !whole_number(object.values[0].bits, 0, static_cast<int>(context.binding_count) - 1, saved)) continue;
+        object.values[0].bits = lua_Number(static_cast<int>((*context.binding_remap)[static_cast<::std::size_t>(saved)])).repr;
+    }
+}
+
 ::std::unique_ptr<Sandbox> restore_graph(persist::ByteReader& in, const RestoreContext& context, ::std::string& error) {
     IrGraph graph;
     if (!read_graph(in, graph)) {
@@ -403,6 +416,7 @@ using namespace persist_internal;
     GraphValidator validator(graph, context);
     validator.collect_anchored();
     if (!validator.run(error)) return nullptr;
+    if (context.binding_remap != nullptr) remap_binding_indices(graph, context);
 
     lua_State* state = lua_open();
     if (state == nullptr) {

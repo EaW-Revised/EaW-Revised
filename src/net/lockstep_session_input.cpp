@@ -2,6 +2,7 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/sim/galactic/types.hpp"
 #include <algorithm>
+#include <chrono>
 #include <limits>
 
 namespace eawr::net {
@@ -287,6 +288,7 @@ core::Result<void> LockstepSession::receive(Received received) {
 
 
 core::Result<void> LockstepSession::broadcast_checkpoint(const Bytes& frame) {
+    if (checkpoint_) ++checkpoint_->frames_out;
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
         if (peer == self_ || !(checkpoint_ ? checkpoint_->voters[peer] : timing_voter(peer))) continue;
         if (transport_->link(peer) == LinkState::closed) continue;
@@ -319,6 +321,47 @@ std::vector<Received> LockstepSession::take_early_checkpoint(std::uint64_t epoch
     early_checkpoint_ = std::move(later);
     return mine;
 }
+namespace {
+std::uint64_t micros_between(const std::chrono::steady_clock::time_point from, const std::chrono::steady_clock::time_point to) {
+    return to > from ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(to - from).count()) : 0U;
+}
+} // namespace
+// Observer only: turns the barrier phase marks into the report the save log line prints. Reads the clock once.
+void LockstepSession::report_checkpoint(const CheckpointBarrier& barrier, const bool agreed, std::string refusal,
+    const std::uint64_t commit_us) {
+    if (!checkpoint_callbacks_ || !checkpoint_callbacks_->report) return;
+    const auto& marks = barrier.marks;
+    const auto now = std::chrono::steady_clock::now();
+    CheckpointReport out;
+    out.epoch = barrier.epoch; out.cutoff_tick = barrier.cutoff.value_or(0); out.attempt = checkpoint_attempts_;
+    out.self = self_; out.leader = barrier.leader; out.agreed = agreed; out.refusal = std::move(refusal);
+    out.voters = static_cast<std::uint32_t>(std::count(barrier.voters.begin(), barrier.voters.end(), true));
+    if (marks.has_cutoff) out.begin_to_cutoff_us = micros_between(marks.begin, marks.cutoff);
+    if (marks.has_cutoff && marks.has_limit) out.cutoff_to_limit_us = micros_between(marks.cutoff, marks.limit);
+    if (barrier.captured) out.capture_us = micros_between(marks.capture_start, marks.capture_end);
+    if (marks.has_proofs) out.proof_wait_us = micros_between(marks.capture_end, marks.proofs);
+    if (marks.has_release && marks.has_proofs) out.release_wait_us = micros_between(marks.proofs, marks.release);
+    out.commit_us = commit_us; out.total_us = micros_between(marks.begin, now);
+    out.frames_out_per_peer = barrier.frames_out;
+    for (PeerIndex peer = 0; peer < barrier.voters.size(); ++peer) {
+        if (!barrier.voters[peer]) continue;
+        CheckpointPeerReport row; row.peer = peer;
+        if (peer < barrier.drain_at.size() && barrier.drain_at[peer]) row.drain_us = micros_between(marks.begin, *barrier.drain_at[peer]);
+        if (peer < barrier.proof_at.size() && barrier.proof_at[peer]) row.proof_us = micros_between(marks.begin, *barrier.proof_at[peer]);
+        if (peer < barrier.frames_in.size()) row.frames_in = barrier.frames_in[peer];
+        out.frames_in += row.frames_in;
+        if (peer != self_ && barrier.proof_at.size() > peer && barrier.proof_at[peer] && (!out.has_slowest || row.proof_us > out.slowest_proof_us)) {
+            out.has_slowest = true; out.slowest = peer; out.slowest_proof_us = row.proof_us;
+        }
+        out.peers.push_back(row);
+    }
+    if (barrier.captured) {
+        const auto own = micros_between(marks.begin, marks.capture_end);
+        if (!out.has_slowest || own >= out.slowest_proof_us) { out.has_slowest = true; out.slowest = self_; out.slowest_proof_us = own; }
+    }
+    // A diagnostic consumer cannot end a match or change a barrier.
+    try { checkpoint_callbacks_->report(out); } catch (...) {}
+}
 core::Result<void> LockstepSession::abort_checkpoint(std::string message, bool broadcast, bool busy) {
     if (!checkpoint_) return core::Result<void>::success();
     const auto epoch = checkpoint_->epoch;
@@ -340,6 +383,7 @@ core::Result<void> LockstepSession::abort_checkpoint(std::string message, bool b
         Bytes frame{checkpoint_release_kind}; append(frame, epoch, 8); append(frame, 0, 1);
         if (auto sent = broadcast_checkpoint(frame); !sent) return sent;
     }
+    report_checkpoint(*checkpoint_, false, message, 0);
     completed_checkpoint_ = epoch; checkpoint_.reset(); static_cast<void>(take_early_checkpoint(epoch));
     if (checkpoint_callbacks_->refused)
         checkpoint_callbacks_->refused(diagnostic(busy ? session_errors::capture_busy : session_errors::admission, "Save failed: " + message));
@@ -355,6 +399,9 @@ core::Result<void> LockstepSession::begin_checkpoint() {
     CheckpointBarrier barrier;
     barrier.epoch = epoch; barrier.since_ms = last_now_.value_or(0); barrier.drains.resize(seats_.size());
     barrier.voters.resize(seats_.size());
+    barrier.marks.begin = std::chrono::steady_clock::now();
+    barrier.drain_at.resize(seats_.size()); barrier.proof_at.resize(seats_.size()); barrier.frames_in.resize(seats_.size());
+    ++checkpoint_attempts_;
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
         barrier.voters[peer] = timing_voter(peer);
         if (!barrier.voters[peer]) barrier.drains[peer] = epoch;
@@ -426,7 +473,10 @@ core::Result<void> LockstepSession::receive_checkpoint(const Received& received)
     }
     auto& barrier = *checkpoint_;
     if (epoch != barrier.epoch) return refused<void>(session_errors::malformed, "overlapping save epochs");
+    const auto arrived = std::chrono::steady_clock::now();
+    if (received.from < barrier.frames_in.size()) ++barrier.frames_in[received.from];
     if (kind == checkpoint_drain_kind) {
+        if (received.from < barrier.drain_at.size() && !barrier.drain_at[received.from]) barrier.drain_at[received.from] = arrived;
         std::uint64_t drain{};
         if (!read(body, drain, 8) || !body.empty() || drain < epoch
             || drain > options_.final_tick_count || drain > epoch + input_horizon())
@@ -441,7 +491,9 @@ core::Result<void> LockstepSession::receive_checkpoint(const Received& received)
             || cutoff > options_.final_tick_count || (barrier.cutoff && *barrier.cutoff != cutoff))
             return refused<void>(session_errors::malformed, "invalid host save cutoff");
         barrier.cutoff = cutoff;
+        if (!barrier.marks.has_cutoff) { barrier.marks.cutoff = arrived; barrier.marks.has_cutoff = true; }
     } else if (kind == checkpoint_proof_kind) {
+        if (received.from < barrier.proof_at.size() && !barrier.proof_at[received.from]) barrier.proof_at[received.from] = arrived;
         if (body.size() != 96) return refused<void>(session_errors::malformed, "invalid save proof size");
         CheckpointProof proof{};
         for (auto& digest : proof) { std::copy_n(body.begin(), digest.size(), digest.begin()); body = body.subspan(digest.size()); }
@@ -460,6 +512,7 @@ core::Result<void> LockstepSession::receive_checkpoint(const Received& received)
             return abort_checkpoint("a peer could not capture or agree", true, true);
         }
         barrier.release = true;
+        if (!barrier.marks.has_release) { barrier.marks.release = arrived; barrier.marks.has_release = true; }
     }
     return core::Result<void>::success();
 }
@@ -475,10 +528,14 @@ core::Result<bool> LockstepSession::service_checkpoint() {
             Bytes frame{checkpoint_release_kind}; append(frame, barrier.epoch, 8); append(frame, 1, 1);
             if (auto sent = broadcast_checkpoint(frame); !sent) return core::Result<bool>::failure(sent.error());
             barrier.release = true;
+            barrier.marks.release = std::chrono::steady_clock::now(); barrier.marks.has_release = true;
         }
         if (!barrier.release) return core::Result<bool>::success(true);
+        const auto commit_from = std::chrono::steady_clock::now();
         auto committed = checkpoint_callbacks_->commit();
         if (!committed) return core::Result<bool>::failure(committed.error());
+        report_checkpoint(barrier, true, {}, micros_between(commit_from, std::chrono::steady_clock::now()));
+        checkpoint_attempts_ = 0;
         completed_checkpoint_ = barrier.epoch; checkpoint_.reset();
         return core::Result<bool>::success(false);
     };
@@ -495,6 +552,7 @@ core::Result<bool> LockstepSession::service_checkpoint() {
         });
     }
     if (barrier.proofs_matched && !barrier.decision_since_ms) barrier.decision_since_ms = last_now_.value_or(0);
+    if (barrier.proofs_matched && !barrier.marks.has_proofs) { barrier.marks.proofs = std::chrono::steady_clock::now(); barrier.marks.has_proofs = true; }
     if (barrier.proofs_matched && barrier.release) return finish();
     // Two minutes permits delayed release beyond ordinary completeness timeout.
     // Wall-clock expiry terminates participation, never aborts or commits history.
@@ -519,6 +577,7 @@ core::Result<bool> LockstepSession::service_checkpoint() {
         std::uint64_t cutoff = barrier.epoch;
         for (const auto& drain : barrier.drains) cutoff = std::max(cutoff, *drain);
         barrier.cutoff = cutoff;
+        barrier.marks.cutoff = std::chrono::steady_clock::now(); barrier.marks.has_cutoff = true;
         Bytes frame{checkpoint_cutoff_kind}; append(frame, barrier.epoch, 8); append(frame, cutoff, 8);
         if (auto sent = broadcast_checkpoint(frame); !sent) return core::Result<bool>::failure(sent.error());
     }
@@ -526,13 +585,17 @@ core::Result<bool> LockstepSession::service_checkpoint() {
     if (adapter_->completed_tick() < limit) return core::Result<bool>::success(false);
     if (!barrier.cutoff) return core::Result<bool>::success(true);
     if (adapter_->completed_tick() != limit || !pending_.empty()) return refuse_save("accepted input remains beyond the save barrier");
+    if (!barrier.marks.has_limit) { barrier.marks.limit = std::chrono::steady_clock::now(); barrier.marks.has_limit = true; }
     if (!barrier.captured) {
         std::map<sim::SeatId, std::uint64_t> sequences;
         for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
             if (barrier.voters[peer] && command_cursors_[peer]) sequences.emplace(seats_[peer].seat, *command_cursors_[peer]);
+        barrier.marks.capture_start = std::chrono::steady_clock::now();
         auto captured = checkpoint_callbacks_->capture(sequences);
         if (!captured) return refuse_save(captured.error().message);
+        barrier.marks.capture_end = std::chrono::steady_clock::now();
         barrier.proofs.emplace(self_, captured.value()); barrier.captured = true;
+        barrier.proof_at[self_] = barrier.marks.capture_end;
         Bytes frame{checkpoint_proof_kind}; append(frame, barrier.epoch, 8);
         for (const auto& digest : captured.value()) frame.insert(frame.end(), digest.begin(), digest.end());
         if (auto sent = broadcast_checkpoint(frame); !sent) return core::Result<bool>::failure(sent.error());
@@ -545,6 +608,7 @@ core::Result<bool> LockstepSession::service_checkpoint() {
     }
     barrier.proofs_matched = true;
     barrier.decision_since_ms = last_now_.value_or(0);
+    barrier.marks.proofs = std::chrono::steady_clock::now(); barrier.marks.has_proofs = true;
     return finish();
 }
 

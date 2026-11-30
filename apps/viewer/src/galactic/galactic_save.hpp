@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include "galactic_mode.hpp"
 #include "eawr/platform/live_game_session.hpp"
 #include <future>
@@ -94,6 +95,7 @@ private:
     std::future<core::Result<std::string>> mod_check_;
     presentation::ui::SavedLoadReview mod_review_;
     std::optional<presentation::ui::SavedGameRequest> approved_load_;
+    std::chrono::steady_clock::time_point token_since_{}; // #8807: when the save in flight was requested
     std::uint64_t token_{}, completed_saves_{}, completed_loads_{}, restored_tick_{};
     std::string restored_hash_;
     bool started_from_save_{};

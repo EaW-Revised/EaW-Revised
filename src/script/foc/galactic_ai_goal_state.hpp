@@ -48,6 +48,13 @@ public:
         return engine_ ? std::optional{engine_->native_state_revision()} : std::nullopt;
     }
     static constexpr std::string_view component = "galactic-goals";
+    // #8946: the identity text of a saved goal component is the content digest, then (documentation only) the digests of the groups
+    // it is made of. `saved` with the text of `current` in its place, when both read as this component with the SAME content
+    // digest and only the group words differ; nullopt when the digests differ, either cannot be read, or the texts are the same.
+    // `detail` gets the saved and the current group lists (the words after the digest).
+    struct IdentityDetail { std::string saved, current; };
+    [[nodiscard]] static std::optional<std::vector<std::uint8_t>> with_current_identity_detail(
+        std::span<const std::uint8_t> saved, std::span<const std::uint8_t> current, IdentityDetail* detail = nullptr);
 private:
     friend class Engine;
     [[nodiscard]] core::Result<std::vector<std::uint8_t>> encode(Engine&) const;

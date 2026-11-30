@@ -8,6 +8,8 @@
 #include "../texture_census_journal.hpp"
 #include "live_battle_bounty.hpp"
 #include "galactic_mode_internal.hpp"
+#include "save_dialog_model.hpp"
+#include <thread>
 #include "planet_thumbnails.hpp"
 #include "galactic_error_log.hpp"
 #include "render_profile_viewport.hpp"
@@ -32,6 +34,7 @@
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/cursors.hpp"
+#include "eawr/presentation/ui/selection.hpp"
 
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
@@ -1353,9 +1356,15 @@ bool GalacticMode::ready(Node3D& host) {
         }
         if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second) {
             // D11: the local seat joins a side of a battle its faction is not in; the session command is the authority.
-            const auto order = platform::battle_join_order(owner->game->frame(sim::SeatId{owner->galaxy->local.seat}),
-                sim::SeatId{owner->galaxy->local.seat}, conflict, choice == galactic_view::BattleChoice::join_first);
+            const auto join_frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
+            const bool first = choice == galactic_view::BattleChoice::join_first;
+            const auto order = platform::battle_join_order(join_frame, sim::SeatId{owner->galaxy->local.seat}, conflict, first);
             if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
+            // #8802: the join click and the side it chose (the player team or the other side) are traced too.
+            UtilityFunctions::print(String(galactic_view::VoteTrace::join_click(join_frame, sim::SeatId{owner->galaxy->local.seat},
+                owner->galaxy->local.player, conflict, !join_frame.battle_join ? 0
+                    : first ? join_frame.battle_join->first_player : join_frame.battle_join->second_player,
+                order.has_value(), galactic_view::vote_trace_utc()).c_str()));
             return order.has_value();
         }
         if (choice != galactic_view::BattleChoice::fight && choice != galactic_view::BattleChoice::auto_resolve) return false;
@@ -1367,6 +1376,23 @@ bool GalacticMode::ready(Node3D& host) {
             owner->galaxy->local.player, conflict, choice == galactic_view::BattleChoice::fight, order.has_value(),
             galactic_view::vote_trace_utc()).c_str())); // #8353
         return order.has_value();
+    };
+    // #8802: a press the dialog did not dispatch (a disabled button, or the latch of a choice already sent) is logged too.
+    state.battle_refused_sink = [owner = &state](const std::uint64_t conflict, const galactic_view::BattleChoice choice, const bool already_sent) {
+        if (!owner->game || !owner->galaxy) return;
+        const auto frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
+        if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second) {
+            const bool first = choice == galactic_view::BattleChoice::join_first;
+            UtilityFunctions::print(String(galactic_view::VoteTrace::join_click(frame, sim::SeatId{owner->galaxy->local.seat},
+                owner->galaxy->local.player, conflict, !frame.battle_join ? 0
+                    : first ? frame.battle_join->first_player : frame.battle_join->second_player,
+                false, galactic_view::vote_trace_utc(), already_sent ? galactic_view::BattleClickRefusal::already_sent
+                                                                     : galactic_view::BattleClickRefusal::unavailable).c_str()));
+            return;
+        }
+        UtilityFunctions::print(String(galactic_view::VoteTrace::click(frame, sim::SeatId{owner->galaxy->local.seat},
+            owner->galaxy->local.player, conflict, choice == galactic_view::BattleChoice::fight, false,
+            galactic_view::vote_trace_utc(), already_sent).c_str()));
     };
     state.save_controls = std::make_unique<GalacticSaveControls>(state);
     static_cast<void>(state.save_controls->prepare_options(true));
@@ -1394,6 +1420,9 @@ void GalacticMode::State::service_lan_acceptance_battle() {
     if (options.lan_acceptance_directory.empty() || !game || !galaxy) return;
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
     if (!frame.battle || !frame.conflict || frame.session_tick < acceptance_next_battle_order) return;
+    // #8822: while an uninvolved human is still choosing a side the child sits at tick zero and every seat has no battle
+    // view, so an order now could only be refused. Wait, and keep the cadence for the first order after the join resolves.
+    if (frame.battle_join && !frame.battle_join->resolved) return;
     acceptance_next_battle_order = frame.session_tick + 180;
     const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
         [&](const auto& seat) { return seat.seat == sim::SeatId{galaxy->local.seat}; });
@@ -1413,8 +1442,10 @@ void GalacticMode::State::service_lan_acceptance_battle() {
     };
     for (const auto& unit : frame.battle->instances()) {
         if (!commandable(unit)) continue;
-        if (unit.owner == binding->player) own.push_back(unit.entity_id);
-        else if (sim::tactical::players_hostile(frame.battle->players(), binding->player, unit.owner)) {
+        // The real UI strips what the seat does not control (LiveSessionView::can_control); a co-op partner's units are not ours.
+        if (unit.owner == binding->player) {
+            if (presentation::ui::can_control(binding->seat, unit, frame.battle->controller_policy())) own.push_back(unit.entity_id);
+        } else if (sim::tactical::players_hostile(frame.battle->players(), binding->player, unit.owner)) {
             if (!approach) approach = &unit;
             if (!target && std::find(visible.begin(), visible.end(), unit.entity_id) != visible.end()) target = &unit;
         }
@@ -1550,7 +1581,7 @@ std::optional<int> GalacticMode::process(const double delta) {
     if (state.game && state.battle_dialog && state.galaxy && !state.fixture_enabled(GalacticHudFixture::Feature::battle_dialog)) {
         const auto frame = state.battle_dialog_frame();
         for (const auto& line : state.vote_trace.observe(frame, sim::SeatId{state.galaxy->local.seat},
-                state.galaxy->local.player, frame.pending_conflict || state.vote_trace_open ? galactic_view::vote_trace_utc() : std::string{}))
+                state.galaxy->local.player, frame.pending_conflict || frame.conflict || state.vote_trace_open ? galactic_view::vote_trace_utc() : std::string{}))
             UtilityFunctions::print(String(line.c_str())); // #8353
         state.vote_trace_open = frame.pending_conflict != nullptr;
         if (!state.battle_pending_publication.reuse(frame, sim::SeatId{state.galaxy->local.seat},
@@ -1696,8 +1727,13 @@ std::optional<int> GalacticMode::process(const double delta) {
             // WGCH-09/128, WGM-81: the local owner's corruption voices the chosen slot's authored speech: success (direct begin
             // or mission success), failure (mission failure) and commencing (mission accepted).
             if (state.audio && state.content && published.feedback && published.feedback->player == state.galaxy->local.player)
-                if (const auto art = state.content->art.find(published.feedback->planet); art != state.content->art.end())
-                    state.audio->corruption_success_speech(galactic_view::corruption_voice_event(art->second, published.feedback->kind, published.feedback->slot));
+                if (const auto art = state.content->art.find(published.feedback->planet); art != state.content->art.end()) {
+                    const std::string_view voice = galactic_view::corruption_voice_event(art->second, published.feedback->kind, published.feedback->slot);
+                    state.audio->corruption_success_speech(voice);
+                    // WGP-206: a slot without an authored commencing speech starts the faction's own commencing cue instead.
+                    if (const auto cue = audio::galactic_corruption_commencing_sound(*published.feedback, state.galaxy->local.player, voice))
+                        state.audio->sound(*cue);
+                }
             if (state.audio) state.audio->consume(published, state.galaxy->local.player);
             using Kind = sim::galactic::GalacticEventKind;
             const auto& event = published.event;
@@ -2317,6 +2353,20 @@ bool GalacticMode::radar_click(const galactic_view::PointerPoint point, const fl
 
 bool GalacticMode::leave_requested() const { return state_->leave_requested; }
 
+GalacticMode::ConsoleFacts GalacticMode::console_facts() const {
+    const State& state = *state_;
+    return {static_cast<bool>(state.options.lan_match), state.tactical != nullptr};
+}
+
+std::optional<bool> GalacticMode::perf_overlay(const std::optional<bool> shown) {
+    State& state = *state_;
+    const bool now = state.perf != nullptr && state.perf->shown();
+    const bool wanted = shown.value_or(!now);
+    state.set_perf_overlay(wanted);
+    if (wanted && state.perf == nullptr) return std::nullopt;
+    return state.perf != nullptr && state.perf->shown();
+}
+
 std::optional<campaign::CampaignSwitchTarget> GalacticMode::campaign_switch() const { return state_->campaign_switch; }
 
 void GalacticMode::decline_campaign_switch(const std::string_view reason) {
@@ -2358,6 +2408,24 @@ bool GalacticMode::State::resolve_restore_save() {
 
 void GalacticMode::close() {
     State& state = *state_;
+    // #8889: a deliberate leave of a running network match tells the others first. SeatLeave is an ordinary seat input: the
+    // lockstep sends it in the next sealed batch and every other seat runs the instant quit departure, so they show
+    // "<name> left the game" at once instead of waiting out a timeout. The wait for the send is a hard bound; whatever the
+    // room is waiting for (a lost host, a departure vote, a timeout) never holds the leave back.
+    if (state.game && state.galaxy && state.options.lan_match) {
+        using viewer::galactic::LeaveMatchPhase;
+        const auto phase = state.options.lan_match->view().phase;
+        const auto mapped = phase == GalacticLanPhase::connecting ? LeaveMatchPhase::connecting
+            : phase == GalacticLanPhase::ended ? LeaveMatchPhase::ended : LeaveMatchPhase::active;
+        if (viewer::galactic::leave_signal_due(true, mapped)) {
+            state.game->submit(platform::LiveGameOrder{sim::SeatId{state.galaxy->local.seat}, sim::galactic::SeatLeave{}, {}});
+            const auto began = std::chrono::steady_clock::now();
+            while (!state.game->leave_settled()
+                && !viewer::galactic::leave_signal_expired(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - began).count()))
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     // A child feed retains the campaign owner; release it before the root.
     // Window shutdown keeps the loading/conflict facts for its final report.
     // Battle-return cleanup clears those facts and restores the galaxy UI;

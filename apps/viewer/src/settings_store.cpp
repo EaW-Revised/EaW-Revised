@@ -64,6 +64,11 @@ std::optional<ui::PlayerSettings>& active_storage() {
     return storage;
 }
 
+std::uint64_t& active_generation() {
+    static std::uint64_t generation = 0;
+    return generation;
+}
+
 VideoApplyCounts display_applies;
 
 // The whole monitor rectangles (what a saved window place names), in the window system's desktop pixels.
@@ -149,9 +154,17 @@ const ui::PlayerSettings* ActiveSettings::get() noexcept {
     return active_storage() ? &*active_storage() : nullptr;
 }
 
-void ActiveSettings::set(ui::PlayerSettings settings) { active_storage() = std::move(settings); }
+void ActiveSettings::set(ui::PlayerSettings settings) {
+    active_storage() = std::move(settings);
+    ++active_generation();
+}
 
-void ActiveSettings::clear() noexcept { active_storage().reset(); }
+void ActiveSettings::clear() noexcept {
+    active_storage().reset();
+    ++active_generation();
+}
+
+std::uint64_t ActiveSettings::generation() noexcept { return active_generation(); }
 
 double audio_gain(const int percent) noexcept { return ui::volume_gain(percent); }
 

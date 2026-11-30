@@ -75,6 +75,26 @@ int main() {
         assert(!galactic_event_sound(event, 2, {}, {}, false, {}, notice));
         assert(!galactic_event_sound(event, 0, {}, {}, false, {}, notice));
     }
+    // WGP-206: an accepted mission's commencing notice sounds the faction cue only for the local owner and only when the
+    // chosen slot authors no commencing speech; the speech/hologram notice itself selects no sound.
+    {
+        const Notice commencing{Notice::Kind::corruption_commencing_voiced, 3, 10};
+        assert(!galactic_event_sound(event, 3, {}, {}, false, {}, commencing));
+        assert(galactic_corruption_commencing_sound(commencing, 3, "") == GalacticSound::corruption_commencing);
+        assert(galactic_corruption_commencing_sound(commencing, 3, " 	") == GalacticSound::corruption_commencing);
+        assert(!galactic_corruption_commencing_sound(commencing, 3, "Corruption_1_Mission_Commencing_Speech"));
+        assert(!galactic_corruption_commencing_sound(commencing, 2, ""));
+        assert(!galactic_corruption_commencing_sound(commencing, 0, ""));
+        assert(!galactic_corruption_commencing_sound(Notice{Notice::Kind::corruption_success_voiced, 3, 10}, 3, ""));
+        assert(galactic_sound_tag(GalacticSound::corruption_commencing) == "SFXEvent_Tactical_Corruption_Mission_Commencing");
+        // The win/lose pair: the corruption pair replaces the plain land or space cue.
+        assert(battle_outcome_hud_tag(true, false, true) == "SFXEvent_HUD_Won_Tactical_Corruption_Mission");
+        assert(battle_outcome_hud_tag(false, true, true) == "SFXEvent_HUD_Lost_Tactical_Corruption_Mission");
+        assert(battle_outcome_hud_tag(true, false, false) == "SFXEvent_HUD_Won_Space_Battle");
+        assert(battle_outcome_hud_tag(false, false, false) == "SFXEvent_HUD_Lost_Space_Battle");
+        assert(battle_outcome_hud_tag(true, true, false) == "SFXEvent_HUD_Won_Land_Battle");
+        assert(battle_outcome_hud_tag(false, true, false) == "SFXEvent_HUD_Lost_Land_Battle");
+    }
     assert(galactic_owner_sound(3, 2, 3, true) == GalacticSound::planet_gained);
     assert(galactic_owner_sound(3, 3, 2, true) == GalacticSound::planet_lost);
     assert(!galactic_owner_sound(3, 1, 2, true));
@@ -184,7 +204,7 @@ int main() {
         GalacticSound::mission_added, GalacticSound::construction_options, GalacticSound::starbase_upgraded,
         GalacticSound::enemy_starbase_upgraded, GalacticSound::ally_starbase_upgraded, GalacticSound::blockade,
         GalacticSound::space_battle_pending, GalacticSound::land_battle_pending, GalacticSound::slice_success,
-        GalacticSound::slice_failure, GalacticSound::hack_success, GalacticSound::sabotage_success}) {
+        GalacticSound::slice_failure, GalacticSound::hack_success, GalacticSound::sabotage_success, GalacticSound::corruption_commencing}) {
         const std::vector<Field> table{{std::string(galactic_sound_tag(cue)), "authored"}};
         assert(galactic_sound_event(cue, table, table) == "authored");
     }

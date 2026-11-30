@@ -6,6 +6,7 @@
 #include "eawr/core/text.hpp"
 
 #include "attract_runner.hpp"
+#include "console_gate.hpp"
 #include "menu_timeline.hpp"
 #include "memory_attribution.hpp"
 #include "audio_buses.hpp"
@@ -201,6 +202,8 @@ public:
     }
 
     void play(const std::string_view event_name) {
+        ++plays_;
+        last_played_ = event_name;
         const audio::SfxEvent* event = registry_.find(event_name);
         if (event == nullptr) {
             problems_.push_back("sfx event " + std::string(event_name) + " is not in the data");
@@ -224,6 +227,9 @@ public:
     [[nodiscard]] std::string music_bus() const { return utf8(String(music_player_->get_bus())); }
     [[nodiscard]] std::string music_file() const { return music_.files.empty() ? std::string{} : music_.files.front(); }
     [[nodiscard]] const std::vector<std::string>& problems() const { return problems_; }
+    // How many one-shot events were asked for so far and the last one; the campaign walk checks what Start played.
+    [[nodiscard]] std::size_t plays() const { return plays_; }
+    [[nodiscard]] const std::string& last_played() const { return last_played_; }
 
 private:
     Ref<AudioStreamWAV> sample(const std::string& name) {
@@ -252,6 +258,8 @@ private:
     }
 
     const vfs::Vfs* filesystem_;
+    std::size_t plays_{};
+    std::string last_played_;
     audio::SfxRegistry registry_;
     audio::MusicEvent music_;
     bool have_music_{};
@@ -456,6 +464,8 @@ struct FrontEndMode::State final {
     std::optional<int> poll_campaign();
     std::optional<int> poll_tutorial();
     std::optional<int> run_campaign_test();
+    std::size_t campaign_start_plays{}; // the menu audio's play count just before Start's press sound
+    void report_start_sounds();
     std::optional<int> run_credits_test();
     std::uint8_t credits_stage{};
     std::optional<int> run_tutorial_test();
@@ -881,6 +891,10 @@ void FrontEndMode::State::show_screen() {
         context.store = ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "replays";
         context.saves = std::make_shared<viewer::DirectorySavedGameStore>(save_directory());
         context.launcher = [this](const model::SavedGameRequest& request) { return restore_saved(request); };
+        // #9023: the same mods block the multiplayer dialog shows, read once off the UI thread.
+        context.save_details = [block = std::make_shared<viewer::SavedGameModBlock>(save_directory())](std::string_view name) {
+            return block->text(name, mounted_mod_description().value_or(mods::ModDescription{}), installed_mod_name);
+        };
         context.review_ready = [] { return mounted_mods_ready(); };
         context.review_wait_lease = [] { return mods::ContentDigests::screen_wait_lease(); };
         context.review_progress = [] {
@@ -992,6 +1006,7 @@ void FrontEndMode::State::start_campaign(const model::CampaignStartRequest& requ
     campaign_launching = false;
     if (refusal.empty()) {
         begin_campaign();
+        if (!options.campaign_test.empty()) report_start_sounds();
         UtilityFunctions::print("EAWR front end campaign started: ", text(request.campaign), "; faction ",
                                 text(request.faction), "; difficulty ", text(request.difficulty));
         return;
@@ -999,6 +1014,14 @@ void FrontEndMode::State::start_campaign(const model::CampaignStartRequest& requ
     UtilityFunctions::print("EAWR front end campaign refused: ", text(refusal));
     core::gc_load::trace.cancel();
     show_notice(notice_title.c_str(), refusal);
+}
+
+// WGP-205, test walks only: the front end hands over to the campaign right after Start, so the sounds Start asked for are
+// reported here. Retail's Galactic Conquest Start plays only the button press, no faction start cue.
+void FrontEndMode::State::report_start_sounds() {
+    if (!audio) return;
+    UtilityFunctions::print("EAWR front end start sounds: ", static_cast<int64_t>(audio->plays() - campaign_start_plays),
+                            " last ", text(audio->last_played()));
 }
 
 bool FrontEndMode::State::notice_open() const {
@@ -1101,7 +1124,8 @@ std::optional<int> FrontEndMode::State::poll_campaign() {
         static_cast<void>(nav.back());
         break;
     case CampaignSetupScreen::Action::start:
-        if (audio) audio->play(press_event);
+        campaign_start_plays = audio ? audio->plays() : 0;
+        if (audio) audio->play(press_event); // WGP-205: the press only; retail GC Start plays no faction start cue
         if (const auto request = campaign_screen->take_start()) start_campaign(*request);
         break;
     case CampaignSetupScreen::Action::none: break;
@@ -1912,6 +1936,8 @@ void FrontEndMode::window_activated() {
 
 // The host's multiplayer campaign launch skips start_campaign(), and the host stops calling process() once the
 // campaign runs, so sync_attract would never stop the demo battle behind the campaign's own battles (#4561).
+void FrontEndMode::release_menu_images() { state_->release_for_campaign(); }
+
 void FrontEndMode::campaign_started_by_host() {
     state_->stop_attract("campaign start");
     state_->release_for_campaign();
@@ -1969,7 +1995,7 @@ std::optional<int> FrontEndMode::process() {
     ++state.frames;
     // Escape is read every frame, so a key that closed the settings screen is not a new press on the
     // main menu (which quits).
-    const bool escape = Input::get_singleton()->is_physical_key_pressed(KEY_ESCAPE);
+    const bool escape = console_escape_down(Input::get_singleton()->is_physical_key_pressed(KEY_ESCAPE));
     bool escape_edge = escape && !state.escape_was_down;
     state.escape_was_down = escape;
     const auto screen_at_start = state.nav.current();

@@ -997,9 +997,37 @@ void test_live_recorded_playback() {
 
 } // namespace
 
+void test_arrival_exit_in_turn_rows() {
+    // TL-17 (legacy #8799): object scripts run in this turn, so an arriving unit's row carries its arrival exit (the
+    // completed snapshot's field) and a script's Get_Position after its own Cancel_Hyperspace can answer it; a unit
+    // that is not arriving has none. The frigate is sent in with Cinematic_Hyperspace_In(1) at tick 2 from its own spot.
+    const Fixture fixture;
+    auto turn = std::make_shared<ScriptedTurn>();
+    turn->script = {{6, {}}};
+    auto session = make(fixture, turn);
+    if (!session) return;
+    expect(static_cast<bool>(session->submit({{2, 1, 0}, {frigate}, tactical::ScriptHyperspaceInPayload{1}})),
+        "the hyperspace-in command submits");
+    Trace trace;
+    if (!drive(*session, eawr::sim::InlineExecutor{}, 8, trace)) return;
+    const auto found = turn->seen.find(6);
+    const tactical::ObjectTurnRow* arriving = nullptr;
+    const tactical::ObjectTurnRow* still = nullptr;
+    if (found != turn->seen.end()) for (const auto& row : found->second) {
+        if (row.state.entity_id == frigate) arriving = &row;
+        if (row.state.entity_id == corvette) still = &row;
+    }
+    expect(arriving != nullptr && arriving->arriving && arriving->published.arrival_exit == at(0, 2000)
+            && arriving->state.position != at(0, 2000),
+        "an arriving unit's turn row carries its arrival exit while it still flies the lane");
+    expect(still != nullptr && !still->arriving && !still->published.arrival_exit,
+        "a unit that is not arriving carries no arrival exit");
+}
+
 int main() {
     test_live_recorded_playback();
     test_defend_same_turn();
+    test_arrival_exit_in_turn_rows();
     test_cluster_bomb_same_turn();
     test_speed_replan_same_turn();
     test_order_and_refusals();

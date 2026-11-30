@@ -8,6 +8,8 @@ set(EAWR_VIEWER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/crash_handler.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/startup_window.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/viewer_host.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/viewer_host_console.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/console_overlay.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/viewer_host_ready.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/viewer_host_config.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/viewer_host_scene.cpp"

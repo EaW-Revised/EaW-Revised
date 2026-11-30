@@ -4,6 +4,7 @@
 #include "setup_test_support.hpp"
 #include "eawr/net/galactic_checkpoint_transfer.hpp"
 #include "eawr/net/galactic_checkpoint_worker.hpp"
+#include "eawr/net/transfer_pacer.hpp"
 #include "eawr/core/sha256.hpp"
 #include "fake_transport.hpp"
 
@@ -826,9 +827,9 @@ struct PacingFixture {
     std::shared_ptr<const Bytes> file;
     net::SaveManifest manifest;
 };
-PacingFixture pacing_fixture(std::size_t byte_count = 60 * net::save_chunk_bytes) {
-    auto cohort = peers_of(2);
-    const auto new_game = make_offer(*cohort[0], two_sides());
+PacingFixture pacing_fixture(std::size_t byte_count = 60 * net::save_chunk_bytes, bool eight_seats = false) {
+    auto cohort = peers_of(eight_seats ? 8 : 2);
+    const auto new_game = make_offer(*cohort[0], eight_seats ? coop_eight() : two_sides());
     PacingFixture fixture;
     fixture.file = std::make_shared<const Bytes>(byte_count, std::uint8_t{29});
     auto payload = require(net::decode_galactic_setup(new_game.setup));
@@ -1672,6 +1673,130 @@ void checkpoint_transfer_trace() {
     }
 }
 
+// Stage 1 of the slow-transfer fix: a WAN link seeds its send rate once and then stays at the provider's minimum, so
+// the transfer asks every link for the floor exactly once, when its first chunk leaves, and logs what it found.
+struct RateCall { net::PeerIndex peer; std::uint32_t min_bps, max_bps; };
+class RateFloorTransport final : public net::MessageTransport {
+public:
+    explicit RateFloorTransport(eawr::testing::FakeTransport& native) : native_(native) {}
+    eawr::core::Result<void> send(net::PeerIndex peer, std::span<const std::uint8_t> bytes) override { return native_.send(peer, bytes); }
+    std::optional<net::Received> poll() override { return native_.poll(); }
+    net::LinkState link(net::PeerIndex peer) const override { return native_.link(peer); }
+    net::PeerIndex self() const override { return native_.self(); }
+    std::uint32_t peer_count() const override { return native_.peer_count(); }
+    // Provider model measured on a live link: min == max pins the rate; a release (min < max) leaves the rate where it was.
+    net::SendRateReport set_send_rate_limits(net::PeerIndex peer, std::uint32_t min_bps, std::uint32_t max_bps) override {
+        calls.push_back({peer, min_bps, max_bps});
+        const auto before = current.count(peer) ? current[peer] : net::save_send_rate_base;
+        if (min_bps == max_bps) current[peer] = min_bps;
+        return {before, current.count(peer) ? current[peer] : before, 80, true};
+    }
+    std::vector<RateCall> calls;
+    std::map<net::PeerIndex, std::uint32_t> current;
+private:
+    eawr::testing::FakeTransport& native_;
+};
+
+// Runs one transfer to `guests` receivers over a rate-controlled transport; `abandon` cancels it mid-way. A second
+// transfer on the same transport must re-seed every link at its start, whatever rate the first one left behind.
+void send_rate_floor_case(std::uint32_t guests, bool abandon) {
+    // One guest is the two-seat offer; seven is the eight-seat offer (a manifest names exactly the offer's seats).
+    auto fixture = pacing_fixture(40 * net::save_chunk_bytes, guests == 7);
+    fixture.manifest.peers.clear();
+    for (net::PeerIndex peer = 0; peer <= guests; ++peer) fixture.manifest.peers.push_back(peer);
+    const auto restore = [&](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    eawr::testing::FakeNetwork network(guests + 1);
+    eawr::testing::FakeTransport native_host(network, 0);
+    std::vector<std::unique_ptr<eawr::testing::FakeTransport>> guest;
+    for (net::PeerIndex peer = 1; peer <= guests; ++peer) guest.push_back(std::make_unique<eawr::testing::FakeTransport>(network, peer));
+    RateFloorTransport host(native_host);
+    const auto share = net::save_receiver_rate_floor(guests);
+    for (int transfer = 0; transfer < 2; ++transfer) {
+        const bool cancel = abandon && transfer == 1;
+        // A leftover from "an earlier transfer": every link starts the second transfer at the lowest rate.
+        for (net::PeerIndex peer = 1; peer <= guests; ++peer) host.current[peer] = net::save_send_rate_base;
+        host.calls.clear();
+        std::vector<net::GalacticCheckpointTransfer> receive(guests + 1);
+        net::GalacticCheckpointTransfer send;
+        std::string first_chunk, agreed;
+        send.set_trace([&](std::string_view event, const std::string& detail) {
+            if (event == "first-chunk") first_chunk = detail; else if (event == "agreed") agreed = detail;
+        });
+        auto manifest = fixture.manifest; manifest.epoch = static_cast<std::uint64_t>(transfer + 1);
+        require(send.select(host, manifest, fixture.file, restore, 0));
+        for (std::uint64_t round = 1; round < 400 && !send.view().agreed && !send.view().refusal; ++round) {
+            network.round = round;
+            static_cast<void>(send.pump(host, round * 10));
+            if (cancel && round == 2) { send.cancel(host, "test_abandon"); break; }
+            for (net::PeerIndex peer = 1; peer <= guests; ++peer) {
+                auto& transport = *guest[peer - 1];
+                while (auto frame = transport.poll()) static_cast<void>(receive[peer].receive(transport, *frame, restore, round * 10));
+            }
+            while (auto frame = native_host.poll()) static_cast<void>(send.receive(host, *frame, restore, round * 10));
+            for (net::PeerIndex peer = 1; peer <= guests; ++peer) static_cast<void>(receive[peer].pump(*guest[peer - 1], round * 10));
+        }
+        expect(cancel ? static_cast<bool>(send.view().refusal) : send.view().agreed, "the transfer ends as the case intends");
+        std::map<net::PeerIndex, std::vector<RateCall>> per_peer;
+        for (const auto& call : host.calls) per_peer[call.peer].push_back(call);
+        expect(per_peer.size() == guests, "every receiving link is controlled");
+        for (const auto& [peer, calls] : per_peer) {
+            expect(peer != 0 && calls.size() >= 2, "a receiving link gets its start rate and its release");
+            if (calls.size() < 2) continue;
+            expect(calls.front().min_bps == share && calls.front().max_bps == share,
+                "every transfer re-seeds each link at its stage-1 share, never at a leftover rate");
+            expect(calls.back().min_bps == net::save_send_rate_base && calls.back().max_bps == net::save_send_rate_release_max,
+                "the transport's own bounds go back when the transfer ends or is abandoned");
+            for (std::size_t i = 1; i + 1 < calls.size(); ++i)
+                expect(calls[i].min_bps == calls[i].max_bps && calls[i].min_bps >= net::save_send_rate_base
+                    && calls[i].min_bps <= net::TransferPacerConfig{}.max_rate, "a pacer step pins min = max inside the base and the cap");
+        }
+        expect(first_chunk.find("floor=" + std::to_string(share)) != std::string::npos && first_chunk.find("rate_before=65536") != std::string::npos
+            && first_chunk.find("rate_after=" + std::to_string(share)) != std::string::npos && first_chunk.find("controlled=yes") != std::string::npos,
+            "the first-chunk line shows the re-seed from the leftover rate to the share");
+        if (!cancel) expect(agreed.find("released_rates=1:") != std::string::npos, "the agreed line names the rate each link was left at");
+        // Drop whatever the first transfer left in flight before the next one starts.
+        network.round += 1000;
+        while (native_host.poll()) {}
+        for (auto& transport : guest) while (transport->poll()) {}
+    }
+}
+
+// A reset in the middle of a transfer (nothing refused or cancelled it first) must not leave a link pinned to the
+// transfer's rate: the transport's own bounds go back before the state is dropped.
+void checkpoint_transfer_reset_releases_pins() {
+    auto fixture = pacing_fixture(40 * net::save_chunk_bytes);
+    const auto restore = [&](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+    eawr::testing::FakeNetwork network(2);
+    eawr::testing::FakeTransport native_host(network, 0);
+    RateFloorTransport host(native_host);
+    net::GalacticCheckpointTransfer send;
+    require(send.select(host, fixture.manifest, fixture.file, restore, 0));
+    static_cast<void>(send.pump(host, 10));   // first chunk leaves: the link is pinned to the share
+    expect(!host.calls.empty() && host.calls.back().min_bps == host.calls.back().max_bps, "the link is pinned while the transfer runs");
+    const auto before = host.calls.size();
+    send.reset();
+    expect(host.calls.size() == before + 1 && host.calls.back().peer == 1 && host.calls.back().min_bps == net::save_send_rate_base
+        && host.calls.back().max_bps == net::save_send_rate_release_max, "reset puts the transport's own bounds back on a pinned link");
+    send.reset();
+    expect(host.calls.size() == before + 1, "a second reset does not touch the link again");
+}
+
+void checkpoint_transfer_send_rate_floor() {
+    // 512 KiB/s is the TOTAL: split over the receivers, never under the base, and about 4.2 Mbit of host uplink.
+    static_assert(net::save_send_rate_total == 512U * 1024U && net::save_send_rate_base == 64U * 1024U);
+    static_assert(net::save_receiver_rate_floor(1) == 512U * 1024U);
+    static_assert(net::save_receiver_rate_floor(3) == 512U * 1024U / 3U);
+    static_assert(net::save_receiver_rate_floor(7) == 512U * 1024U / 7U);
+    static_assert(net::save_receiver_rate_floor(8) == 64U * 1024U);
+    static_assert(net::save_receiver_rate_floor(64) == 64U * 1024U);
+    static_assert(net::save_send_rate_total * 8U < 4'400'000U);
+    for (std::uint32_t guests = 1; guests <= 7; ++guests)
+        expect(net::save_receiver_rate_floor(guests) * guests <= net::save_send_rate_total || net::save_receiver_rate_floor(guests) == net::save_send_rate_base,
+            "the receivers' floors add up to at most the total");
+    send_rate_floor_case(1, false); send_rate_floor_case(7, false); send_rate_floor_case(7, true);
+    checkpoint_transfer_reset_releases_pins();
+}
+
 void checkpoint_transfer_contracts() {
     auto cohort = peers_of(2);
     const auto new_game = make_offer(*cohort[0], two_sides());
@@ -1910,7 +2035,7 @@ int main(int argc, char** argv) {
             checkpoint_worker_received_restart(false); checkpoint_worker_received_restart(true);
             checkpoint_worker_stress(); return 0;
         }
-        checkpoint_transfer_contracts(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
+        checkpoint_transfer_contracts(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
         skirmish_layout_pinned(); payload_codec(); local_load_notes(); roster_refusals(); offer_refusals();
         agreement_rules_flavour(); agreement_two_peers(); agreement_eight_seats(); data_driven_factions();
         content_refusals(); incompatible_content(); seed_refusal(); forged_host_digest(); forged_controller_claim(); difficulty_is_agreed_and_a_mismatch_is_refused(); readiness();

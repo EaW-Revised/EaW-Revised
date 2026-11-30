@@ -20,6 +20,7 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [Deliberate deviations](deviations.md): where the remake intentionally differs from the original, with evidence level and owner decision
 - [Asset-name resolution](asset-name-resolution.md): how an authored texture, model, sound or movie name becomes a file (extension retry, model suffix, case), the one shared resolver rule and its named deviations
 - [A refused animation or model never aborts a start](asset-degrade.md): ASD-01, the start-path sites that keep the object, play no clip and publish one load note
+- [A unit type is never refused for a value this build does not model](unit-type-content-policy.md): SKP-01 to SKP-17, the combat and ability parts a lenient load clamps, drops or ignores while the type stays
 - [Galactic frame service schedule](galactic-frame-service-schedule.md): galactic order, cadence, same-frame dependencies and synthetic frame cases; qualified arrival/control and tactical-return probes
 - [Galactic AI frame service schedule](gc-ai-frame-schedule.md): six-system timing, retained-galaxy perception, budget producers and action-admission qualifications for S4
 - [XML registry](xml-registry-edge-cases.md), with [retail admission](xml-registry-retail-addendum.md) and [file-service limits](xml-registry-file-service-addendum.md)

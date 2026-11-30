@@ -33,6 +33,7 @@
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/ui/battle_results.hpp"
+#include "eawr/presentation/console/battle.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/selection.hpp"
@@ -155,6 +156,9 @@ public:
         std::uint64_t refused_{};
     };
     [[nodiscard]] std::vector<ui::ObserverOwner> observer_owners() const;
+    // #8872: the agreed controller policy the owner rows and colours are built from (the latest snapshot's, else the setup's);
+    // null when the battle has none. A new policy means the rows must be rebuilt.
+    [[nodiscard]] const sim::tactical::BattleControllerPolicy* roster_policy() const noexcept;
     [[nodiscard]] bool observer_multiplayer() const noexcept { return options_.observer_multiplayer || multiplayer(); }
     [[nodiscard]] bool multiplayer() const noexcept { return options_.lan != nullptr; }
     [[nodiscard]] LanView lan_view() const {
@@ -338,10 +342,14 @@ public:
     [[nodiscard]] sim::SeatId local_controller_seat() const noexcept { return options_.controller_seat; }
     // #8182: a non-commandable battle view (a spectator): no selection, no orders, no order controls.
     [[nodiscard]] bool view_only() const noexcept { return options_.view_only; }
+    [[nodiscard]] bool shared_authority(const sim::tactical::TacticalInstance& instance) const noexcept;
     [[nodiscard]] bool controller_policy_enabled() const noexcept {
         return battle_frame_.latest && battle_frame_.latest->controller_policy().has_value();
     }
     [[nodiscard]] bool can_control(const sim::tactical::TacticalInstance& instance) const noexcept;
+    // #8822 row 6: whether this seat hears the speech feedback of an ability on `instance`: the controlling seat (a co-op
+    // mate or a joiner hears its own units), or the viewer's own battle player when no controller policy is published.
+    [[nodiscard]] bool hears_unit_feedback(const sim::tactical::TacticalInstance& instance) const noexcept;
     [[nodiscard]] bool can_control(const sim::EntityId entity) const noexcept {
         if (!controller_policy_enabled()) return true;
         const auto* instance = snapshot_index_.instance(entity);
@@ -431,6 +439,17 @@ public:
     using BattleEnd = live_session::BattleEnd;
     [[nodiscard]] const std::optional<BattleEnd>& battle_end() const noexcept { return battle_end_; }
     [[nodiscard]] const ui::BattleResults& results() const noexcept { return results_; }
+    // DC-4 #8372: whether this battle has used debug commands (the HUD's CHEATS marker); read off the latest snapshot.
+    [[nodiscard]] bool cheats_used() const noexcept { return cheats_used_; }
+    // DC-6 viewer attachment (#9035, #8991): the console's battle facts from this view (local player, players, spawnable
+    // types, the units the local player sees, the selection, the open tick, the agreed debug permission, the sequences of
+    // the local player's order scheduler). False while this view takes no orders: loading, results, a replay or a
+    // watched battle. The map mode adds the cursor and camera points.
+    [[nodiscard]] bool console_facts(presentation::console::BattleFacts& facts);
+    // Queues the console's debug commands on the local player's order scheduler (the path orders take).
+    [[nodiscard]] bool console_submit(std::vector<sim::tactical::PlayerCommand> commands);
+    // `speed`: a rate of the speed steps (10 20 30 45 60) or fast forward (120); in multiplayer the shared request.
+    [[nodiscard]] bool console_speed(std::uint32_t rate);
     // WBF-43/48: active Quit records an intentional departure; results Exit returns to staging.
     void quit();
     // The in-game menu's confirmed Quit Game: the same intentional departure as the HUD's quit, but the
@@ -964,6 +983,9 @@ private:
     std::map<sim::EntityId, std::uint64_t> squadron_seen_;       // the tick of the snapshot that first listed it
     std::map<sim::EntityId, BattleEffects::UnitFrame> unit_frames_;
     std::map<sim::EntityId, bool> script_sound_silent_;
+    // TL-14, WR-37: the silenced units the sim has published as script hidden; when the sim's hide ends (an arrival
+    // showed the model) their silence ends with it.
+    std::set<sim::EntityId> script_hidden_seen_;
     std::map<std::pair<sim::EntityId, std::string>, platform::LiveSubObjectHideRequest> pending_sub_object_hides_;
     // #427 BP-21: per unit, the presented tick its last shield colour flash started at, while
     // the flash runs; how many flashes started.
@@ -1081,6 +1103,10 @@ private:
     // GCC-08: the colour seats with the live departures applied, and the controller policy they were built from.
     mutable std::vector<sim::galactic::Seat> gc_live_seats_;
     mutable std::optional<sim::tactical::BattleControllerPolicy> gc_seat_policy_;
+    // #8872: the policy the colour table was built from (the lobby fallback when none is published) and the viewer's own battle
+    // side in it; the test report names seats by this side.
+    mutable std::optional<sim::tactical::BattleControllerPolicy> gc_table_policy_;
+    mutable sim::tactical::PlayerId gc_view_side_{};
     mutable const sim::tactical::TacticalSnapshot* gc_seat_frame_{};
     std::map<std::string, std::array<std::uint8_t, 3>> type_no_colorization_;
     bool colorization_enabled_{true};
@@ -1109,6 +1135,17 @@ private:
     std::uint64_t latest_tick_{};
     std::size_t visible_units_{};
     std::size_t hidden_units_{};
+    bool cheats_used_{};
+    // DC-6 #9035: the console's sequence source on scheduler_ (local player only) and the spawnable types, built once.
+    struct ConsoleSequences final : presentation::console::SequenceSource {
+        ui::CommandScheduler* scheduler{};
+        sim::tactical::PlayerId player{};
+        [[nodiscard]] std::uint64_t next(sim::tactical::PlayerId issuer) override;
+        [[nodiscard]] bool issues_for(sim::tactical::PlayerId issuer) const override { return issuer == player; }
+    };
+    ConsoleSequences console_sequences_;
+    std::uint64_t console_logged_uses_{}; // the debug-command count last logged
+    std::optional<std::vector<presentation::console::BattleType>> console_types_;
     std::size_t next_capture_{};
     std::size_t next_capture_frame_{};
     bool finished_{};

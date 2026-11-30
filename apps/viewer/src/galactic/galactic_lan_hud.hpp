@@ -121,7 +121,9 @@ private:
     }
     for (const auto seat : view.departed) {
         if (!text.empty()) text += '\n';
-        text += seat_name(seat) + " left";
+        // #8889: a deliberate leave says so at once; a closed link, a silent peer or a timeout says the connection was lost.
+        const auto listed = [&](const std::vector<sim::SeatId>& seats) { return std::find(seats.begin(), seats.end(), seat) != seats.end(); };
+        text += seat_name(seat) + (listed(view.departed_quit) ? " left the game" : listed(view.departed_lost) ? " lost connection" : " left");
         const auto at = std::find_if(players.begin(), players.end(), [&](const auto& p) { return p.seat == seat; });
         if (at != players.end() && !at->departure_control.empty()) text += "; " + at->departure_control;
         else text += "; configured faction control takes over";

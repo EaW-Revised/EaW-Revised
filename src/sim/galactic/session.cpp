@@ -5,6 +5,7 @@
 #include "encoding.hpp"
 #include "../replay_internal.hpp"
 #include "session_impl.hpp"
+#include "emptied_transports.hpp"
 #include "session_diagnostic.hpp"
 #include "checkpoint_fields_internal.hpp"
 #include "checkpoint_commands_internal.hpp"
@@ -1312,19 +1313,22 @@ core::Result<void> GalacticSession::apply_battle_despawns(const std::span<const 
     return remove_actors(despawned, {}, false);
 }
 
-core::Result<void> GalacticSession::despawn_script_object(EntityId id) {
+core::Result<void> GalacticSession::despawn_script_object(EntityId id, bool emptied_transports) {
     if (impl_->failed || !impl_->actor_records.contains(id) || impl_->planets.contains(id) || impl_->routes.contains(id))
         return fail<void>(diagnostic_codes::invalid_setup, "script despawn requires a live non-planet actor");
     if (!impl_->native_replaying) {
         std::vector<std::uint8_t> payload;
         detail::put_u64(payload, id);
+        // #8552: the flag byte marks a journal written under the emptied-transport rule; the older eight-byte entry
+        // replays without it, so a save written before the rule still reconstructs the world it saved.
+        if (emptied_transports) payload.push_back(1);
         if (auto saved = append_native_effect(NativeEffectKind::object_despawn, std::move(payload)); !saved) return saved;
     }
-    const auto family = script_removal_family(id);
+    const auto family = script_removal_family(id, emptied_transports);
     return remove_actors(family, {}, false);
 }
 
-std::vector<EntityId> GalacticSession::script_removal_family(EntityId id) const {
+std::vector<EntityId> GalacticSession::script_removal_family(EntityId id, bool emptied_transports) const {
     std::map<EntityId, std::vector<EntityId>> children;
     for (const auto& [child, actor] : impl_->actor_records)
         if (actor.container != child) children[actor.container].push_back(child);
@@ -1335,6 +1339,19 @@ std::vector<EntityId> GalacticSession::script_removal_family(EntityId id) const 
         const auto found = children.find(parent);
         if (found == children.end()) continue;
         for (const auto child : found->second) if (family.insert(child).second) pending.push_back(child);
+    }
+    if (emptied_transports) {
+        const auto* nested = impl_->production && impl_->production->nested_creation ? &*impl_->production->nested_creation : nullptr;
+        session_detail::add_emptied_company_transports(family, nested,
+            [&](EntityId actor) -> const CensusObject* {
+                const auto at = impl_->actor_records.find(actor);
+                return at == impl_->actor_records.end() ? nullptr : &at->second;
+            },
+            [&](EntityId parent, auto&& visit) {
+                const auto found = children.find(parent);
+                if (found == children.end()) return;
+                for (const auto child : found->second) visit(impl_->actor_records.at(child));
+            });
     }
     return {family.begin(), family.end()};
 }

@@ -2,7 +2,52 @@
 
 namespace eawr::tests::map_contracts {
 // --- Placement identity, shape and orientation (T5, T8, T9, D3, D4) ---------
+// BHR-01: a placement's hint string is the mini 1 string of the 1154 group's mini-stream child of its 1100 record.
+void hint_strings() {
+    using namespace eawr::assets;
+    const auto record_with = [](const std::uint32_t serial, const std::vector<std::byte>& hint_group) {
+        std::vector<std::byte> data; add(data, chunk(1200, placement_body(Record{}, serial)));
+        std::vector<std::byte> object; add(object, chunk(1113, data, true));
+        add(object, hint_group);
+        return chunk(1100, object, true);
+    };
+    const auto hint_group = [](const std::vector<std::byte>& stream) {
+        std::vector<std::byte> inner; add(inner, chunk(0, stream));
+        return chunk(1154, inner, true);
+    };
+    std::vector<std::byte> named, empty_text, other_mini, unterminated, no_group, doubled;
+    { std::vector<std::byte> stream; mini(stream, 1, narrow("PatrolPoint")); named = record_with(100, hint_group(stream)); }
+    { std::vector<std::byte> stream; mini(stream, 1, narrow("")); empty_text = record_with(101, hint_group(stream)); }
+    { std::vector<std::byte> stream; mini(stream, 2, narrow("ignored")); other_mini = record_with(102, hint_group(stream)); }
+    { std::vector<std::byte> stream; mini(stream, 1, {std::byte{'a'}, std::byte{'b'}}); unterminated = record_with(103, hint_group(stream)); }
+    no_group = chunk(1100, [&] { std::vector<std::byte> data; add(data, chunk(1200, placement_body(Record{}, 104)));
+        std::vector<std::byte> object; add(object, chunk(1113, data, true)); return object; }(), true);
+    { std::vector<std::byte> stream; mini(stream, 1, narrow("a"));
+      std::vector<std::byte> twice; add(twice, hint_group(stream)); add(twice, hint_group(stream));
+      std::vector<std::byte> data; add(data, chunk(1200, placement_body(Record{}, 105)));
+      std::vector<std::byte> object; add(object, chunk(1113, data, true)); add(object, twice);
+      doubled = chunk(1100, object, true); }
+    Fixture fixture; fixture.records.clear();
+    fixture.raw_records = {named, empty_text, other_mini, unterminated, no_group, doubled};
+    auto loaded = load(fixture);
+    expect(bool(loaded), "hint fixture loads");
+    if (!loaded) return;
+    const auto& q = loaded.value().placements;
+    expect(q.size() == 6, "hint fixture keeps one row per 1100");
+    if (q.size() != 6) return;
+    expect(q[0].hint && *q[0].hint == "PatrolPoint", "the hint string is the group's mini 1, as written");
+    expect(q[1].hint && q[1].hint->empty(), "an empty hint string is present and empty");
+    expect(!q[2].hint, "a hint group without mini 1 has no hint");
+    expect(!q[3].hint, "an unterminated hint string is not read");
+    expect(!q[4].hint, "a record without a hint group has no hint");
+    expect(!q[5].hint, "two hint groups on one record choose neither");
+    expect(count_issue(loaded.value(), MapIssue::placement_record_shape) == 0
+            && count_issue(loaded.value(), MapIssue::placement_stream_invalid) == 0,
+        "a hint group never changes the placement shape accounting");
+}
+
 void placements() {
+    hint_strings();
     using namespace eawr::assets;
     expect(object_type_crc("Skirmish_Build_Pad") == 0x09964BDAU, "public-name CRC vector 1");
     expect(object_type_crc("Base Shield Structure Position") == 0x5AA37424U, "public-name CRC vector 2");

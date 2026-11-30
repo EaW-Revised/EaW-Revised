@@ -46,6 +46,11 @@ namespace eawr::presentation::godot_backend {
 namespace tactical = sim::tactical;
 using namespace live_session_detail;
 
+const tactical::BattleControllerPolicy* LiveSessionView::roster_policy() const noexcept {
+    return battle_frame_.latest && battle_frame_.latest->controller_policy()
+        ? &*battle_frame_.latest->controller_policy() : setup_ && setup_->controllers ? &*setup_->controllers : nullptr;
+}
+
 std::vector<ui::ObserverOwner> LiveSessionView::observer_owners() const {
     std::vector<ui::ObserverOwner> result;
     if (!start_) return result;
@@ -65,8 +70,7 @@ std::vector<ui::ObserverOwner> LiveSessionView::observer_owners() const {
             if (seat->name.empty()) seat->name = name;
         }
     }
-    const auto* controller_policy = battle_frame_.latest && battle_frame_.latest->controller_policy()
-        ? &*battle_frame_.latest->controller_policy() : setup_ && setup_->controllers ? &*setup_->controllers : nullptr;
+    const auto* controller_policy = roster_policy();
     for (const auto& entry : start_->players) {
         std::string name(ui::resolve_owner_name(entry.player.player_id, seats, entry.faction,
             entry.lobby ? std::string_view{} : std::string_view(entry.faction), controller_policy));
@@ -115,9 +119,7 @@ std::vector<ui::ObserverOwner> LiveSessionView::observer_owners() const {
     return result;
 }
 
-bool LiveSessionView::can_control(const tactical::TacticalInstance& instance) const noexcept {
-    if (options_.view_only) return false;
-    if (!controller_policy_enabled()) return true;
+bool LiveSessionView::shared_authority(const tactical::TacticalInstance& instance) const noexcept {
     // Existing authored community/pad rights survive the mobile-seat gate.
     bool shared = instance.control == tactical::UnitControl::shared_structure && is_ally_of_local(instance.owner);
     if (instance.control == tactical::UnitControl::none && is_ally_of_local(instance.owner)) {
@@ -125,7 +127,19 @@ bool LiveSessionView::can_control(const tactical::TacticalInstance& instance) co
         shared = type != presentation_types_.end() && type->second->station_community_property;
         if (const auto* point = economy_.pads.point(instance.type_id)) shared = shared || point->community_property || point->build_pad;
     }
-    return ui::can_control(options_.controller_seat, instance, battle_frame_.latest->controller_policy(), shared);
+    return shared;
+}
+
+bool LiveSessionView::can_control(const tactical::TacticalInstance& instance) const noexcept {
+    if (options_.view_only) return false;
+    if (!controller_policy_enabled()) return true;
+    return ui::can_control(options_.controller_seat, instance, battle_frame_.latest->controller_policy(), shared_authority(instance));
+}
+
+bool LiveSessionView::hears_unit_feedback(const tactical::TacticalInstance& instance) const noexcept {
+    if (!controller_policy_enabled()) return instance.owner == player_;
+    return ui::hears_unit_feedback(options_.controller_seat, player_, instance, battle_frame_.latest->controller_policy(),
+        shared_authority(instance));
 }
 
 const std::vector<ui::ObserverOwner>& LiveSessionView::gift_recipients() const {
@@ -175,6 +189,8 @@ void LiveSessionView::ensure_gc_seat_colours() const {
     gc_seat_policy_ = policy ? std::optional{*policy} : std::nullopt;
     gc_seat_colours_ready_ = true;
     gc_side_colours_ = {};
+    gc_table_policy_.reset();
+    gc_view_side_ = 0;
     gc_live_seats_ = options_.colour_seats;
     // No published policy (no side has two humans in the agreed roster): the saved seats fight for their own lobby faction,
     // the co-op path of #8554, so a co-op room never loses its colours.
@@ -193,6 +209,8 @@ void LiveSessionView::ensure_gc_seat_colours() const {
     if (const auto local = std::find_if(policy->seats.begin(), policy->seats.end(),
             [&](const auto& row) { return row.seat == options_.controller_seat && row.active; }); local != policy->seats.end())
         view_side = local->player;
+    gc_table_policy_ = *policy;
+    gc_view_side_ = view_side;
     std::map<sim::galactic::PlayerId, ui::GcSideLook> looks;
     for (const auto& faction : policy->factions) {
         ui::GcSideLook look;

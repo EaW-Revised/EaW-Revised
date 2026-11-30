@@ -260,8 +260,8 @@ Smart App Control or a managed-PC policy may block it. The packager refuses to w
 or other game file. `EAWR.exe` hashes that engine before starting it and compares the SHA-256 with `godot_sha256` in `runtime.json`; a
 mismatch or a missing hash logs `EAWR-ENGINE-UNPATCHED` and adds `--eawr-engine-unverified` to the viewer arguments
 (play is never blocked; see `apps/launcher/README.md`). The launcher starts `godot/Godot_v4.7.2-stable_win64.exe --path project -- <viewer args>`; the project selects the Separate render thread
-(`rendering/driver/threads/thread_model=2`). The Safe render thread is unsupported (owner decision 10-31): no start file for it ships and no batch file ships in the player zip.
-`EAWR.exe --safe-render-thread` remains only as an engine-level crash fallback.
+(`rendering/driver/threads/thread_model=2`). The Safe render thread is removed (owner decision 11-28): no start file, no Options entry, no preview option. No batch file ships in the player zip.
+An older launcher (0.1.37) that still passes the Safe request is tolerated for 0.3.9 only: the game ignores it and logs one line.
 
 Nothing is written beside the program or the game (legacy EAWR-3963). The packager runs the pinned Godot once, headless,
 to generate the project's `.godot` metadata (`extension_list.cfg`, `global_script_class_cache.cfg`,
@@ -379,7 +379,7 @@ The tracked [owner kit runbook](../tools/release/KIT-RUNBOOK.md) covers the cut 
 One pool job builds and packages a kit; no hand re-run of `package_release.py`:
 
 ```
-python tools/offload/windows_build.py --ref <sha> --viewer --viewer-relay-only --preset windows-clang-ninja-relay --require-symbols --no-test --no-probe-build --no-werror-probe --host <host> --package-on-host cfg.json \
+python tools/offload/windows_build.py --ref <sha> --viewer --viewer-relay-only --preset windows-clang-ninja-relay --require-symbols --no-test --no-probe-build --no-werror-probe --host <host> --package-on-host cfg.json --windows-pool-ok "release packaging" \
   --target sim_headless --target sim_bench --target path_bench --target asset_scan --target asset_validate --target xml_scan --target scene_scan --target sky_scan --target unit_scan --target script_smoke --target hud_movie_prepare --target eawr_launcher --target eawr_mods_start --target eawr_mods_service --target eawr_loadcheck
 ```
 

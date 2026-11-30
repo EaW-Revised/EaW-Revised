@@ -1674,6 +1674,34 @@ static void cooperative_control() {
     }
 }
 
+// #8822 row 6: ability speech follows the controlling seat; a joiner on the other faction's side hears its own units.
+static void unit_feedback_audience() {
+    using namespace eawr;
+    namespace tactical = sim::tactical;
+    namespace ui = presentation::ui;
+    using test::ui::expect;
+    std::optional<tactical::BattleControllerPolicy> policy{std::in_place};
+    // Side 1: seats 1 and 2 (co-op mates). Side 2: seat 3, who joined it from another galactic faction.
+    policy->seats = {{{1}, 1, sim::SeatKind::human, true}, {{2}, 1, sim::SeatKind::human, true},
+        {{3}, 2, sim::SeatKind::human, true}};
+    tactical::TacticalInstance mate_unit, joiner_unit, structure;
+    mate_unit.entity_id = 1; mate_unit.owner = 1;
+    mate_unit.control = tactical::UnitControl::mobile; mate_unit.controller_seat = {2};
+    joiner_unit.entity_id = 2; joiner_unit.owner = 2;
+    joiner_unit.control = tactical::UnitControl::mobile; joiner_unit.controller_seat = {3};
+    structure.entity_id = 3; structure.owner = 2; structure.control = tactical::UnitControl::shared_structure;
+    expect(ui::hears_unit_feedback({3}, 2, joiner_unit, policy), "the joiner hears the ability speech of the unit it controls");
+    expect(!ui::hears_unit_feedback({1}, 1, joiner_unit, policy), "the other side hears nothing of it");
+    expect(ui::hears_unit_feedback({2}, 1, mate_unit, policy), "the co-op mate controlling a unit hears it");
+    expect(!ui::hears_unit_feedback({1}, 1, mate_unit, policy),
+        "a co-op mate does not hear the units it does not control (the owner player alone is not enough)");
+    expect(ui::hears_unit_feedback({3}, 2, structure, policy) && !ui::hears_unit_feedback({1}, 1, structure, policy),
+        "a shared structure speaks to the seats of its side only");
+    policy.reset();
+    expect(ui::hears_unit_feedback({1}, 1, mate_unit, policy) && !ui::hears_unit_feedback({1}, 1, joiner_unit, policy),
+        "no controller policy (skirmish/SP): the viewer's own battle player, unchanged");
+}
+
 void optional_bulk_selection() {
     std::vector<ui::BattleUnit> staged(12);
     for (std::size_t index = 0; index < staged.size(); ++index) {
@@ -1749,6 +1777,7 @@ int main() {
             "WPR-52: selected station and group transfer together");
     }
     cooperative_control();
+    unit_feedback_audience();
     picking();
     neutral_props();
     pick_volumes();

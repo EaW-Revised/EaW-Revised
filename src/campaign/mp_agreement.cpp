@@ -474,8 +474,21 @@ core::Result<MpAgreement> restore_mp_agreement(const MpLocalContent& local, cons
     }
     if (stopped()) return refuse<MpAgreement>("restore_cancelled");
     if (!derived) return Result::failure(derived.error());
+    // #8946: a save whose script bindings were mapped by name restores to a rebased hash (the same on every peer, which derive it
+    // from the same file). The host's claim is then compared with the restored hash in the view the older build had (saved binding
+    // list and numbers), so a claim that does not match the save is still refused.
+    auto* restored_scripts = derived.value().session->galactic_scripts();
+    const bool rebased = restored_scripts && !restored_scripts->binding_upgrades().empty();
+    Digest claimed_view = derived.value().tick_zero;
+    if (rebased) {
+        restored_scripts->set_pre_upgrade_view(true);
+        auto older = digest_from_hex(derived.value().session->state_sha256());
+        restored_scripts->set_pre_upgrade_view(false);
+        if (!older) return Result::failure(older.error());
+        claimed_view = older.value();
+    }
     if (derived.value().session->completed_tick() != metadata.completed_tick
-        || derived.value().tick_zero != metadata.state_digest)
+        || claimed_view != metadata.state_digest)
         return refuse<MpAgreement>("restored_state_hash_mismatch");
     // The saved state matched what the host claimed; now seat the joining humans (the amended hash is what the
     // lockstep tick hashes and the setup's terms digest, which binds every seat id, then hold every peer to).

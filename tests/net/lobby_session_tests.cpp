@@ -1745,8 +1745,46 @@ void preparation_bound_has_one_source() {
         expect(line.find("12 minutes") == std::string::npos && line.find("20 minutes") == std::string::npos, "no stale second number");
 }
 
+// #8952: a refused saved-game restore is told in plain words: the diagnostic code picks one reason and one next step (string table keys),
+// the code is only the small text, an unknown code gets the generic pair, and the host's own Cancel restore is not a refusal.
+void checkpoint_refusal_plain_text() {
+    namespace viewer = eawr::viewer;
+    const auto stub = [](const std::string_view key) { return "[" + std::string(key) + "]"; };
+    const auto pair = [&](const std::string_view code) {
+        const auto text = viewer::checkpoint_refusal_text(code, stub);
+        return text.reason + "|" + text.next;
+    };
+    const std::string report = "[TEXT_EAWR_CKP_REFUSED_NEXT_REPORT]";
+    const std::string same_build = "[TEXT_EAWR_CKP_REFUSED_NEXT_SAME_BUILD]";
+    expect(pair("EAWR-CKP-0109") == "[TEXT_EAWR_CKP_REFUSED_MISMATCH]|" + report, "a CKP-0109 refusal gets its own plain reason and the report step");
+    for (const char* damaged : {"EAWR-CKP-0101", "EAWR-CKP-0105", "EAWR-CKP-0108", "EAWR-CKP-0111"})
+        expect(pair(damaged) == "[TEXT_EAWR_CKP_REFUSED_DAMAGED]|" + report, "a damaged or unreadable file");
+    expect(pair("EAWR-CKP-0102") == "[TEXT_EAWR_CKP_REFUSED_VERSION]|" + same_build, "another version");
+    expect(pair("EAWR-CKP-0103") == "[TEXT_EAWR_CKP_REFUSED_OTHER_BUILD]|" + same_build, "another build");
+    expect(pair("EAWR-CKP-0104") == "[TEXT_EAWR_CKP_REFUSED_TOO_LARGE]|[TEXT_EAWR_CKP_REFUSED_NEXT_PICK]", "too large");
+    expect(pair("EAWR-CKP-0106") == "[TEXT_EAWR_CKP_REFUSED_UNKNOWN_PART]|" + same_build && pair("EAWR-CKP-0107") == pair("EAWR-CKP-0106"), "a part this build does not read");
+    expect(pair("EAWR-CKP-0112") == "[TEXT_EAWR_CKP_REFUSED_OLD_BATTLES]|[TEXT_EAWR_CKP_REFUSED_NEXT_OLD_BATTLES]", "records of another build point at Load without old battle history");
+    expect(pair("EAWR-SIM-0501") == "[TEXT_EAWR_CKP_REFUSED_SETUP]|[TEXT_EAWR_CKP_REFUSED_NEXT_MODS]", "the campaign setup of the save does not fit the game data");
+    for (const char* generic : {"EAWR-CKP-0110", "EAWR-XYZ-9999", ""})
+        expect(pair(generic) == "[TEXT_EAWR_CKP_REFUSED_FAILED]|" + report, "an unknown or empty code gets the generic sentence");
+    const auto text = viewer::checkpoint_refusal_text("EAWR-CKP-0109", stub);
+    expect(text.headline == "[TEXT_EAWR_CKP_REFUSED_HEADLINE]" && text.code == "EAWR-CKP-0109", "the headline and the code travel with the sentences");
+    expect(text.sentence() == text.reason + " " + text.next, "the panel and wait line carry the reason and the next step");
+    expect(text.wait == "[TEXT_EAWR_CKP_REFUSED_WAIT]", "one short line for the header and the wait line");
+    const auto chat = text.chat_lines("Error code:");
+    expect(chat.size() == 4 && chat[0] == text.headline && chat[1] == text.reason && chat[2] == text.next && chat[3] == "Error code: EAWR-CKP-0109",
+        "the chat gets one short line each: headline, reason, what to do, the code last");
+    for (const auto& line : chat)
+        expect(line.find("reconstructed") == std::string::npos && line.find("galactic-ai") == std::string::npos,
+            "the internal message of the diagnostic never reaches the player's sentences");
+    expect(viewer::checkpoint_refusal_text("", stub).chat_lines("Error code:").size() == 3, "no code, no code line");
+    expect(viewer::checkpoint_refusal_is_cancel("checkpoint transfer: selection_cleared")
+        && !viewer::checkpoint_refusal_is_cancel("reconstructed section differs: galactic-ai@1234"), "the host's Cancel restore is not announced as a refusal");
+}
+
 int main() {
     try {
+        checkpoint_refusal_plain_text();
         preparation_bound_has_one_source();
         skirmish_content_admission();
         host_mod_description_refresh();

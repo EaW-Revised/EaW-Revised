@@ -187,6 +187,9 @@ public:
     // player leaves it; the screen is then out of the tree.
     void show(godot::Node& parent, std::optional<presentation::ui::LobbySourceKind> initial_source = std::nullopt);
     [[nodiscard]] bool shown() const noexcept { return shown_; }
+    // #8590: while a campaign runs, drops the CPU copies of this lobby's atlas page and pictures (they are read again
+    // when the lobby needs them). Returns the bytes released.
+    std::uint64_t release_images();
     // A start the battle or campaign load refused (#6816): the lobby's failure box with the error code, the first
     // line of the error and where the full text is. Call after show().
     void show_refusal(const std::string& reason, std::string_view headline);
@@ -271,6 +274,9 @@ private:
     void refresh_checkpoint_staging();
     void open_checkpoint_list();
     void process_checkpoint_read();
+    // #8952: a refused saved-game restore, said plainly: a chat line for the room (this player's own copy) and, for the host, a popup.
+    // `code` may be empty (the generic sentence). The same refusal is shown once.
+    void report_checkpoint_refusal(const std::string& code, const std::string& message, bool popup);
     void checkpoint_closed();
     // Frees the list screen (if any) and restores the lobby's own layer: every exit from a staging room goes through here.
     void close_checkpoint_list();
@@ -284,6 +290,9 @@ private:
     void finish_old_battle_history_recovery();
     bool restore_fixture(int seconds);
     bool recover_fixture(unsigned battles);
+    // #8952 fixture (--eawr-lan-do refuse_fixture:<code>): the same refusal a real restore ends in, with the code the step names
+    // (the internal message "reconstructed section differs: ..." of EAWR-CKP-0109); the host gets the popup, a guest only the chat line.
+    bool refuse_fixture(const std::string& code);
     bool press_cancel_restore();
     bool press_load_without_old_battle_history();
     void new_campaign();

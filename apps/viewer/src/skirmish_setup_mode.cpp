@@ -5,6 +5,7 @@
 #include "eawr/battle/start.hpp"
 #include "eawr/core/text.hpp"
 #include "skirmish_setup_mode.hpp"
+#include "console_gate.hpp"
 #include "menu_timeline.hpp"
 #include "setup_profile_policy.hpp"
 #include "startup_window.hpp"
@@ -128,6 +129,7 @@ struct SkirmishSetupMode::State final {
     Node3D* host{};
     CanvasLayer* layer{};
     CanvasLayer* startup_layer{};
+    TextureRect* startup_picture{};
     std::vector<core::LoadNote> startup_notes;
     ColorRect* background{};
     bool scene_running{};
@@ -278,6 +280,7 @@ struct SkirmishSetupMode::State final {
     void process_back(bool was_editing);
     bool mount();
     void show_startup();
+    void layout_startup();
     bool load();
     bool build();
 };
@@ -428,12 +431,22 @@ void SkirmishSetupMode::State::show_startup() {
         }));
     if (image.is_null()) return;
     auto* rect = memnew(TextureRect);
+    startup_picture = rect;
     startup_layer->add_child(rect);
     rect->set_texture(ImageTexture::create_from_image(image));
     rect->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
     rect->set_stretch_mode(TextureRect::STRETCH_SCALE);
-    rect->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
     rect->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    layout_startup();
+}
+
+void SkirmishSetupMode::State::layout_startup() {
+    if (!startup_picture || !host) return;
+    const auto size = host->get_viewport()->get_visible_rect().size;
+    const auto box = model::fit_16x9({static_cast<std::uint32_t>(std::max(0.0F, size.x)),
+                                     static_cast<std::uint32_t>(std::max(0.0F, size.y))});
+    startup_picture->set_position(Vector2(static_cast<float>(box.x), static_cast<float>(box.y)));
+    startup_picture->set_size(Vector2(static_cast<float>(box.width), static_cast<float>(box.height)));
 }
 
 bool SkirmishSetupMode::State::load() {
@@ -1591,7 +1604,7 @@ void SkirmishSetupMode::State::process_options() {
     }
     // Escape cancels the copy, except the press that closes the win-condition list: that list closed
     // before this frame, so it counts as open when it was open on the frame before.
-    const bool escape_down = Input::get_singleton()->is_physical_key_pressed(KEY_ESCAPE);
+    const bool escape_down = console_escape_down(Input::get_singleton()->is_physical_key_pressed(KEY_ESCAPE));
     const bool win_list_open = win_condition != nullptr && win_condition->get_popup()->is_visible();
     const bool escape_cancels = escape_down && !options_escape_was_down && !win_list_was_open && !win_list_open;
     options_escape_was_down = escape_down;
@@ -1643,7 +1656,7 @@ void SkirmishSetupMode::State::process_options() {
 // The shell's Back is the staging's Cancel (process_cancel); Escape does the same, unless it is closing
 // the options panel or a drop-down list.
 void SkirmishSetupMode::State::process_back(const bool was_editing) {
-    const bool down = Input::get_singleton()->is_physical_key_pressed(KEY_ESCAPE);
+    const bool down = console_escape_down(Input::get_singleton()->is_physical_key_pressed(KEY_ESCAPE));
     bool popup_open = connection->get_popup()->is_visible()
         || (win_condition != nullptr && win_condition->get_popup()->is_visible());
     for (std::size_t row = 0; row < skirmish::local_setup_rows; ++row) {
@@ -1668,7 +1681,12 @@ void SkirmishSetupMode::dismiss_startup() {
     if (state_->startup_layer) {
         state_->startup_layer->queue_free();
         state_->startup_layer = nullptr;
+        state_->startup_picture = nullptr;
     }
+}
+
+void SkirmishSetupMode::resize_startup() {
+    state_->layout_startup();
 }
 
 bool SkirmishSetupMode::ready(Node3D& host) {
@@ -2216,7 +2234,11 @@ BaseButton* SkirmishSetupMode::back_button() const { return state_->staging_canc
 bool SkirmishSetupMode::take_back() { return take_cancel(); }
 
 std::uint64_t SkirmishSetupMode::release_for_campaign() {
-    return state_->textures ? state_->textures->release_images() : 0;
+    std::uint64_t bytes = state_->textures ? state_->textures->release_images() : 0;
+    // The online lobby builds its own UiTextures; its hold on the shared page and its pictures go too.
+    if (state_->online_screen != nullptr && UtilityFunctions::is_instance_id_valid(state_->online_id))
+        bytes += state_->online_screen->release_images();
+    return bytes;
 }
 
 } // namespace eawr::presentation::godot_backend

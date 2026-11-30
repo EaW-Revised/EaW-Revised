@@ -80,6 +80,7 @@ public:
         const auto* result_context = game.latest_tactical_context();
         if (const auto* result = game.latest_tactical_result(); result && result_context
             && (result_context->invader == own->player || result_context->defender == own->player)
+            && game.battle_summary_hold() == result->conflict // only a held summary can be acknowledged; multiplayer never holds one
             && summaries_.insert(result->conflict).second) submit(BattleSummaryAcknowledge{result->conflict});
         // A light ordinary movement every 30 session seconds. Read the data's graph,
         // ownership and fleets; never teleport, inject a conflict or assume campaign names.

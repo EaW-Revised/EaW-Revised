@@ -73,7 +73,6 @@ struct VideoSettings final {
     int window_width{800};
     int window_height{600};
     bool windowed{false};
-    RenderThreadSetting render_thread{RenderThreadSetting::separate}; // Applied at the next launch.
     int particle_threads{}; // 0 selects the existing automatic rule.
     int simulation_threads{}; // 0 selects the existing automatic rule.
     bool depth_prepass{true}; // Read once before renderer startup.
@@ -168,6 +167,7 @@ struct GameplaySettings final {
     bool space_pauses_galactic{true}; // DEV-13: off restores Space as the cinematic tour.
     int gc_battle_colours{0}; // 0: faction-coloured units, 1: participant-coloured units.
     int battle_audio_voices{0}; // #8667: 0 Auto, 1 the original's 32 3D voices, 2 64, 3 128, 4 256, 5 128 and 6 256 with scaled per-sound limits (deviations above 32).
+    bool developer_console{true}; // DC-2 (owner decision D1): the debug console is on until 1.0; Options > Tweaks switches it off.
     int galactic_build_tray{-1}; // GBT-13: -1 follows the layer's default (untouched), 0 off, 1 on (a player's choice).
     int hover_owner_names{1}; // -1 retains the saved mode-dependent choice (MP on, solo off), 0 off, 1 on.
     bool right_button_scroll{false};
@@ -313,6 +313,21 @@ inline constexpr std::array<std::string_view, 15> build_tray_reserved_keys{"Esca
 [[nodiscard]] std::string_view build_tray_key(const PlayerSettings&) noexcept;
 // Rejects an unusable key without changing the saved binding.
 bool set_build_tray_key(PlayerSettings&, std::string_view key);
+
+// DC-2: the developer console's key, a local binding in Options > Controls. The default is the physical key left of 1
+// (the engine's QuoteLeft: ` on US, a superscript 2 on AZERTY, ^ on German, a section sign on Nordic layouts). The text is
+// the engine's key name. Only keys that type nothing into the console's own input line are bindable (a letter or a
+// digit would close the console every time it was typed), and never one the build tray holds or a key the game uses
+// (F3 performance overlay, F4 land overlay, F5/F6 quick load and save, F9; Insert, Delete and End are camera
+// keys a player can bind, so they are never offered, and a key any stored binding already holds is refused too).
+inline constexpr std::string_view console_command = "CONSOLE_TOGGLE";
+inline constexpr std::string_view console_default_key = "QuoteLeft";
+inline constexpr std::array<std::string_view, 11> console_bindable_keys{"QuoteLeft", "F1", "F2", "F7", "F8", "F10", "F11",
+    "F12", "Pause", "ScrollLock", "Print"};
+[[nodiscard]] bool console_key_usable(const PlayerSettings&, std::string_view key) noexcept;
+[[nodiscard]] std::string_view console_key(const PlayerSettings&) noexcept;
+// Rejects an unusable key without changing the saved binding.
+bool set_console_key(PlayerSettings&, std::string_view key);
 
 // Brings numeric fields into their bounds (NaN-free by construction). Online
 // service fields use validate_online_settings and fail closed instead of clamping.

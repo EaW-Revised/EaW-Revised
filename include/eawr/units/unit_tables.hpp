@@ -494,6 +494,9 @@ struct LoadInput final {
     std::string space_map; // WHZ-01: load effective profiles for this map's actual placed types
     // SSU-09: also load the declared game object types the mounted scripts name to Find_Object_Type (after the closure).
     bool script_named_types{true};
+    // SSU-09: the scan's names (script_type_names) when the caller has already scanned the same mounted corpus; null = the
+    // loader scans. The space-entry campaign load keeps the names for its battles (#8454).
+    const std::vector<std::string>* scanned_script_names{};
 };
 
 // Fails only when an input is missing (no catalog or filesystem); every data

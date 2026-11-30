@@ -195,6 +195,16 @@ const EconomicPlanet* location(const IncomeSetup& setup, PlanetId planet) {
         [](const auto& row, auto id) { return row.planet < id; });
     return at != setup.planets.end() && at->planet == planet ? &*at : nullptr;
 }
+const EconomicType* profile(std::span<const EconomicType> types, TypeId type) {
+    const auto at = std::lower_bound(types.begin(), types.end(), type, [](const auto& row, auto id) { return row.type < id; });
+    return at != types.end() && at->type == type ? &*at : nullptr;
+}
+const EconomicType* profile(const session_detail::IncomeSourceTables& tables, TypeId type) { return profile(tables.types, type); }
+const EconomicPlanet* location(const session_detail::IncomeSourceTables& tables, PlanetId planet) {
+    const auto at = std::lower_bound(tables.planets.begin(), tables.planets.end(), planet,
+        [](const auto& row, auto id) { return row.planet < id; });
+    return at != tables.planets.end() && at->planet == planet ? &*at : nullptr;
+}
 } // namespace
 
 namespace {
@@ -446,6 +456,188 @@ void session_detail::project_native_income(IncomeSetup& inputs, const IncomeSetu
     }
 }
 
+// The shadow view's incremental income projection (PF #8542). The gather is split by container section so a view can
+// drop and re-gather only the rows it edited; the resolution (one winner per identity, then the declared sources), the
+// bonus and the contribution are the full projection's own functions, so the basis equals the full projection.
+namespace {
+using session_detail::IncomeSourceRow;
+using session_detail::IncomeSourceRows;
+void append_income_source(std::span<const EconomicType> types, std::uint64_t key, EntityId id, TypeId type, PlanetId planet,
+    PlayerId owner, bool fallback, IncomeSourceRows& rows) {
+    if (profile(types, type)) rows.push_back({key, {{id, type, planet, owner, false, true}, fallback}});
+}
+std::shared_ptr<const std::vector<EconomicSource>> resolve_income_sources(const IncomeSourceRows* const (&sections)[5],
+    const IncomeSetup* schema, std::span<const Planet> planets) {
+    std::vector<session_detail::NativeIncomeSourceCandidate> candidates;
+    std::size_t total = 0;
+    for (const auto* section : sections) total += section->size();
+    candidates.reserve(total);
+    for (const auto* section : sections) for (const auto& row : *section) candidates.push_back(row.candidate);
+    // Same precedence as the full gather: last primary row, otherwise first eligible production fallback; the stable
+    // sort keeps the canonical gather order inside one identity.
+    std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.source.id < b.source.id; });
+    auto sources = std::make_shared<std::vector<EconomicSource>>();
+    for (std::size_t begin = 0; begin < candidates.size();) {
+        auto end = begin + 1;
+        while (end < candidates.size() && candidates[end].source.id == candidates[begin].source.id) ++end;
+        auto selected = begin;
+        for (auto i = begin; i < end; ++i)
+            if (!candidates[i].fallback) selected = i;
+        sources->push_back(candidates[selected].source);
+        begin = end;
+    }
+    if (schema) for (const auto& declared : schema->sources) {
+        const auto at = std::lower_bound(sources->begin(), sources->end(), declared.id,
+            [](const auto& row, auto id) { return row.id < id; });
+        if (declared.planet_source) {
+            auto source = declared;
+            source.owner = std::lower_bound(planets.begin(), planets.end(), source.planet, [](const auto& row, auto id) { return row.id < id; })->owner;
+            if (at != sources->end() && at->id == source.id) *at = source;
+            else sources->insert(at, source);
+        } else if (at != sources->end() && at->id == declared.id) at->enabled = at->enabled && declared.enabled;
+    }
+    return sources;
+}
+// One section after the edits: rows of the changed keys dropped, the current rows of those keys gathered in key order.
+// `gather(key, rows)` appends the candidates of the container row that carries `key` now (nothing if it is gone).
+template<class Gather>
+std::shared_ptr<const IncomeSourceRows> update_income_section(const std::shared_ptr<const IncomeSourceRows>& old,
+    const std::vector<std::uint64_t>& changed, Gather&& gather, std::size_t& regathered) {
+    const auto is_changed = [&](std::uint64_t key) { return std::binary_search(changed.begin(), changed.end(), key); };
+    IncomeSourceRows added;
+    for (const auto key : changed) gather(key, added);
+    regathered += added.size();
+    const bool removed = std::any_of(old->begin(), old->end(), [&](const auto& row) { return is_changed(row.key); });
+    if (!removed && added.empty()) return old;
+    auto out = std::make_shared<IncomeSourceRows>();
+    out->reserve(old->size() + added.size());
+    std::size_t next = 0;
+    for (const auto& row : *old) {
+        if (is_changed(row.key)) continue;
+        while (next < added.size() && added[next].key < row.key) out->push_back(added[next++]);
+        out->push_back(row);
+    }
+    while (next < added.size()) out->push_back(added[next++]);
+    if (*out == *old) return old;
+    return out;
+}
+std::vector<std::pair<PlanetId, math::Fixed>> income_rows(const FiscalSetup& fiscal, std::span<const PlanetIncomeContribution> contributions) {
+    std::vector<std::pair<PlanetId, math::Fixed>> rows;
+    rows.reserve(contributions.size());
+    for (std::size_t i = 0; i < contributions.size(); ++i) rows.emplace_back(fiscal.planets[i].planet, contributions[i].total);
+    return rows;
+}
+} // namespace
+
+void session_detail::gather_fleet_income_sources(std::span<const EconomicType> types, const Fleet& fleet, IncomeSourceRows& rows) {
+    for (const auto& member : fleet.members)
+        append_income_source(types, fleet.id, member.id, member.type, fleet.motion.transit ? 0 : fleet.orbit, fleet.owner, false, rows);
+}
+void session_detail::gather_detached_income_sources(std::span<const EconomicType> types, const DetachedUnit& row, IncomeSourceRows& rows) {
+    append_income_source(types, row.member.id, row.member.id, row.member.type, row.planet, row.owner, false, rows);
+}
+void session_detail::gather_landed_income_sources(std::span<const EconomicType> types, const ControlPlanet& planet, IncomeSourceRows& rows) {
+    for (const auto& row : planet.landed) append_income_source(types, planet.planet, row.id, row.type, planet.planet, row.owner, false, rows);
+}
+void session_detail::gather_production_income_sources(std::span<const EconomicType> types, const PlanetProduction& planet, IncomeSourceRows& rows) {
+    for (const auto& row : planet.objects) append_income_source(types, planet.planet, row.id, row.type, planet.planet, row.owner, true, rows);
+}
+void session_detail::gather_actor_income_sources(std::span<const EconomicType> types, const CensusObject& actor, IncomeSourceRows& rows) {
+    // WGEP-10/73/74: the retained actors also cover detached/landed payloads; see project_native_income.
+    if (actor.id != actor.planet && !actor.dead && !actor.delete_pending)
+        append_income_source(types, actor.id, actor.id, actor.original_type, actor.planet, actor.owner, false, rows);
+}
+
+std::shared_ptr<const IncomeProjectionBasis> session_detail::project_native_income_basis(const NativeIncomeProjectionState& state,
+    const std::shared_ptr<const IncomeProjectionBasis>& previous, const NativeIncomeDelta* delta, const PartitionExecutor& executor,
+    NativeIncomeBasisWork* work) {
+    NativeIncomeBasisWork local; auto& counts = work ? *work : local;
+    const auto types = state.schema ? std::span<const EconomicType>(state.schema->types) : std::span<const EconomicType>{};
+    const bool incremental = previous && delta && previous->fleets && previous->detached && previous->landed
+        && previous->production && previous->actors && previous->sources;
+    auto basis = std::make_shared<IncomeProjectionBasis>();
+    const auto changed_section = [&](const std::shared_ptr<const IncomeSourceRows>& old, const auto* keys, auto&& gather) {
+        return keys && !keys->empty() ? update_income_section(old, *keys, gather, counts.rows_regathered) : old;
+    };
+    if (incremental) {
+        basis->fleets = changed_section(previous->fleets, delta->fleets, [&](std::uint64_t key, IncomeSourceRows& rows) {
+            const auto at = std::lower_bound(state.fleets.begin(), state.fleets.end(), key, [](const auto& row, auto id) { return row.id < id; });
+            if (at != state.fleets.end() && at->id == key) gather_fleet_income_sources(types, *at, rows);
+        });
+        basis->detached = changed_section(previous->detached, delta->detached, [&](std::uint64_t key, IncomeSourceRows& rows) {
+            const auto at = std::lower_bound(state.detached.begin(), state.detached.end(), key, [](const auto& row, auto id) { return row.member.id < id; });
+            if (at != state.detached.end() && at->member.id == key) gather_detached_income_sources(types, *at, rows);
+        });
+        basis->landed = changed_section(previous->landed, delta->landed, [&](std::uint64_t key, IncomeSourceRows& rows) {
+            if (!state.control) return;
+            const auto at = std::lower_bound(state.control->planets.begin(), state.control->planets.end(), key, [](const auto& row, auto id) { return row.planet < id; });
+            if (at != state.control->planets.end() && at->planet == key) gather_landed_income_sources(types, *at, rows);
+        });
+        basis->production = changed_section(previous->production, delta->production, [&](std::uint64_t key, IncomeSourceRows& rows) {
+            if (!state.production) return;
+            const auto at = std::lower_bound(state.production->planets.begin(), state.production->planets.end(), key, [](const auto& row, auto id) { return row.planet < id; });
+            if (at != state.production->planets.end() && at->planet == key) gather_production_income_sources(types, *at, rows);
+        });
+        basis->actors = changed_section(previous->actors, delta->actors, [&](std::uint64_t key, IncomeSourceRows& rows) {
+            const auto at = std::lower_bound(state.actors.begin(), state.actors.end(), key, [](const auto& row, auto id) { return row.id < id; });
+            if (at != state.actors.end() && at->id == key) gather_actor_income_sources(types, *at, rows);
+        });
+    } else {
+        auto fleets = std::make_shared<IncomeSourceRows>(), detached = std::make_shared<IncomeSourceRows>(),
+            landed = std::make_shared<IncomeSourceRows>(), production = std::make_shared<IncomeSourceRows>(), actors = std::make_shared<IncomeSourceRows>();
+        if (state.schema) {
+            for (const auto& fleet : state.fleets) gather_fleet_income_sources(types, fleet, *fleets);
+            for (const auto& row : state.detached) gather_detached_income_sources(types, row, *detached);
+            if (state.control) for (const auto& planet : state.control->planets) gather_landed_income_sources(types, planet, *landed);
+            if (state.production) for (const auto& planet : state.production->planets) gather_production_income_sources(types, planet, *production);
+            for (const auto& actor : state.actors) gather_actor_income_sources(types, actor, *actors);
+        }
+        counts.rows_regathered += fleets->size() + detached->size() + landed->size() + production->size() + actors->size();
+        basis->fleets = std::move(fleets); basis->detached = std::move(detached); basis->landed = std::move(landed);
+        basis->production = std::move(production); basis->actors = std::move(actors);
+    }
+    const bool same_sections = incremental && basis->fleets == previous->fleets && basis->detached == previous->detached
+        && basis->landed == previous->landed && basis->production == previous->production && basis->actors == previous->actors;
+    if (same_sections) return previous; // nothing the income reads was edited
+    const IncomeSourceRows* const sections[5] = {basis->fleets.get(), basis->detached.get(), basis->landed.get(), basis->production.get(), basis->actors.get()};
+    auto sources = resolve_income_sources(sections, state.schema, state.planets);
+    ++counts.sources_rebuilt;
+    if (incremental && *sources == *previous->sources) {
+        // Same resolved sources: the bonus and the contributions read nothing else this view edits.
+        basis->sources = previous->sources; basis->income = previous->income;
+        return basis;
+    }
+    basis->sources = std::move(sources);
+    ++counts.contributions_rebuilt;
+    const IncomeSourceTables tables{types, state.schema ? std::span<const EconomicPlanet>(state.schema->planets) : std::span<const EconomicPlanet>{}, *basis->sources};
+    const auto gambling = state.income ? std::span<const GamblingIncomeState>(state.income->gambling) : std::span<const GamblingIncomeState>{};
+    auto bonuses = project_native_income_bonuses(state.schema ? &tables : static_cast<const IncomeSourceTables*>(nullptr), gambling, state.planets, state.base_credits, executor);
+    if (bonuses) {
+        auto contributions = project_native_income_contributions(*state.fiscal, state.planets, state.base_credits, state.control, state.corruption,
+            state.income, bonuses.value(), *state.edges, executor);
+        if (contributions) basis->income = income_rows(*state.fiscal, contributions.value());
+    }
+    return basis;
+}
+
+std::optional<std::vector<std::pair<PlanetId, math::Fixed>>> session_detail::project_native_income_full(
+    const NativeIncomeProjectionState& state, const PartitionExecutor& executor, std::vector<EconomicSource>* sources) {
+    std::optional<IncomeSetup> inputs;
+    std::vector<NativeIncomeSourceCandidate> candidates;
+    if (state.schema) {
+        inputs = *state.schema;
+        project_native_income(*inputs, *state.schema, state.control, state.planets, state.fleets, state.detached, state.production, state.actors, candidates);
+        if (sources) *sources = inputs->sources;
+    }
+    const auto gambling = state.income ? std::span<const GamblingIncomeState>(state.income->gambling) : std::span<const GamblingIncomeState>{};
+    auto bonuses = project_native_income_bonuses(inputs ? &*inputs : nullptr, gambling, state.planets, state.base_credits, executor);
+    if (!bonuses) return std::nullopt;
+    auto contributions = project_native_income_contributions(*state.fiscal, state.planets, state.base_credits, state.control, state.corruption,
+        state.income, bonuses.value(), *state.edges, executor);
+    if (!contributions) return std::nullopt;
+    return income_rows(*state.fiscal, contributions.value());
+}
+
 const IncomeSetup& GalacticSession::Impl::live_income_inputs() const {
     if (gathered_income_inputs && income_gather_generation == income_input_generation)
         return *gathered_income_inputs;
@@ -553,8 +745,8 @@ core::Result<void> GalacticSession::Impl::service_income(const PartitionExecutor
     return core::Result<void>::success();
 }
 
-core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bonuses(
-    const IncomeSetup* source_inputs, std::span<const GamblingIncomeState> gambling, std::span<const Planet> current,
+static core::Result<std::vector<math::Fixed>> native_income_bonuses_core(
+    const session_detail::IncomeSourceTables* source_inputs, std::span<const GamblingIncomeState> gambling, std::span<const Planet> current,
     std::span<const math::Fixed> base_credits, const PartitionExecutor& executor,
     std::vector<std::vector<PlanetIncomeForecast::Line>>* rows) {
     using Line = PlanetIncomeForecast::Line;
@@ -611,6 +803,20 @@ core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bon
         if (rows) (*rows)[index].push_back({Line::Kind::gambling, source->type, row.income});
     }
     return core::Result<std::vector<math::Fixed>>::success(std::move(totals));
+}
+
+core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bonuses(
+    const IncomeSourceTables* source_inputs, std::span<const GamblingIncomeState> gambling, std::span<const Planet> current,
+    std::span<const math::Fixed> base_credits, const PartitionExecutor& executor) {
+    return native_income_bonuses_core(source_inputs, gambling, current, base_credits, executor, nullptr);
+}
+core::Result<std::vector<math::Fixed>> session_detail::project_native_income_bonuses(
+    const IncomeSetup* source_inputs, std::span<const GamblingIncomeState> gambling, std::span<const Planet> current,
+    std::span<const math::Fixed> base_credits, const PartitionExecutor& executor,
+    std::vector<std::vector<PlanetIncomeForecast::Line>>* rows) {
+    if (!source_inputs) return native_income_bonuses_core(nullptr, gambling, current, base_credits, executor, rows);
+    const session_detail::IncomeSourceTables tables{source_inputs->types, source_inputs->planets, source_inputs->sources};
+    return native_income_bonuses_core(&tables, gambling, current, base_credits, executor, rows);
 }
 
 core::Result<std::vector<math::Fixed>> GalacticSession::Impl::income_bonuses(const PartitionExecutor& executor) const {

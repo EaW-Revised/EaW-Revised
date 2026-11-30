@@ -339,6 +339,40 @@ func _process(delta):
         self.assertEqual(begun["battle_dialog"]["phase"], "hidden")
         self.assertEqual(begun["battle_dialog"]["choices"], 1)
 
+    def test_dead_prompt_press_explains_itself(self):
+        # #8802: Godot never emits `pressed` for a disabled button; the dialog listens to gui_input instead, so a click on a
+        # dead Begin or Auto-Resolve button is explained on the prompt and never dispatched. Four states: normal (silent),
+        # disabled (the side already voted), forced tactical (Auto-Resolve not on offer), timeout (still answerable).
+        normal, _ = self.capture("battle-begin")
+        self.assertEqual(normal["battle_dialog"]["prompt_notice"], "", "a working prompt stays silent")
+        self.assertEqual(normal["battle_dialog"]["dead_presses"], 0)
+        voted, _ = self.capture("battle-side-voted")
+        for name in ("fight", "auto"):
+            self.assertTrue(self.control(voted, name)["disabled"], name + " is dead once the side has voted")
+        self.assertEqual(voted["battle_dialog"]["prompt_notice"], "Your side already chose Begin: the battle starts")
+        self.assertEqual(voted["battle_dialog"]["dead_presses"], 0, "no press yet")
+        for name in ("fight", "auto"):
+            pressed = self.click("battle-side-voted", self.control(voted, name))
+            dialog = pressed["battle_dialog"]
+            self.assertEqual(dialog["choices"], 0, "a dead press never dispatches")
+            self.assertEqual(dialog["dead_presses"], 1, "the disabled " + name + " press reached the dialog")
+            self.assertEqual(dialog["pressed_refusal"], "side-already-voted-begin")
+            self.assertEqual(dialog["prompt_notice"], "Your side already chose Begin: the battle starts")
+            self.assertEqual(dialog["phase"], "choice")
+        forced, _ = self.capture("battle-forced")
+        self.assertFalse(any(row["name"] == "auto" for row in forced["battle_dialog"]["controls"]))
+        self.assertFalse(self.control(forced, "fight")["disabled"])
+        self.assertEqual(forced["battle_dialog"]["prompt_notice"], "Auto-Resolve is not available: this battle must be fought")
+        begun = self.click("battle-forced", self.control(forced, "fight"))
+        self.assertEqual(begun["battle_dialog"]["choices"], 1, "Begin still works on a forced tactical prompt")
+        self.assertEqual(begun["battle_dialog"]["dead_presses"], 0)
+        late, _ = self.capture("battle-timeout")
+        self.assertEqual(late["battle_dialog"]["prompt_notice"], "Time ran out: the battle starts")
+        self.assertFalse(self.control(late, "fight")["disabled"])
+        answered = self.click("battle-timeout", self.control(late, "fight"))
+        self.assertEqual(answered["battle_dialog"]["choices"], 1, "a late press still counts until the session decides")
+        self.assertEqual(answered["battle_dialog"]["dead_presses"], 0)
+
     def test_passive_pending_prompt_has_no_buttons(self):
         # #8353: the multiplayer prompt of a fight the player is not in: the same shell and strip, no buttons, no answer.
         passive, capture = self.capture("battle-passive")

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "session_types.hpp"
+#include "tactical_internal.hpp"
 #include <tuple>
 
 namespace eawr::sim::tactical::session_detail {
@@ -13,6 +14,22 @@ struct SessionStoreCommands {
     std::map<CommandKey, PlayerCommand> pending;
     std::map<PlayerId, std::pair<std::uint64_t, std::uint64_t>> last_submitted;
     std::vector<PlayerCommand> executed;
+    // DC-4 #8372: the debug-command tally over `executed`, extended lazily from the last scanned index (a cache, not state).
+    mutable std::size_t debug_scanned{};
+    mutable DebugUse debug_use{};
+    // The debug tally (DC-4 #8372), read off `executed`; extends the cache by the commands executed since the last call.
+    [[nodiscard]] DebugUse scan_debug_use() const noexcept {
+        if (debug_scanned > executed.size()) { debug_scanned = 0; debug_use = {}; } // a buy was erased from the record
+        for (; debug_scanned < executed.size(); ++debug_scanned) {
+            const auto& command = executed[debug_scanned];
+            if (!command.debug) continue;
+            if (debug_use.count == 0) debug_use.first_tick = command.key.tick;
+            debug_use.last_tick = command.key.tick;
+            debug_use.last_opcode = detail::payload_opcode(command);
+            ++debug_use.count;
+        }
+        return debug_use;
+    }
     explicit SessionStoreCommands(const TacticalSetup& source) : rng_state(source.seed) {}
 };
 

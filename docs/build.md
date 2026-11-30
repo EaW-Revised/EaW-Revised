@@ -129,7 +129,7 @@ Gatekeeper warns. `lto=full` does not finish on the free hosted macOS runner, so
 What the official 4.7.2 download does, so you are not surprised ([engine guard](engine-guard.md)):
 
 - Tests, gates, benchmarks and rig runs refuse it (the viewer exits with code 7, `EAWR-ENGINE-UNPATCHED`).
-- Normal play starts, but only in the Safe render thread mode (`--render-thread safe`, which `play-demo` passes), with
+- Normal play starts, but only with the engine's own `--render-thread safe` (which `play-demo` passes to this stock engine; we have no Safe mode of our own), with
   `UNPATCHED ENGINE` in the window title and the log. It is for trying the game, not for performance numbers or bug reports.
 - `prototypes/godot/install_dependencies.ps1` fetches the official engine for the prototype and the GDExtension build
   only; do not run the viewer's tests on it.

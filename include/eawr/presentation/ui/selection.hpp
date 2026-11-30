@@ -27,6 +27,12 @@ namespace eawr::presentation::ui {
 // opt-in policy absent, callers keep their existing ownership/visibility gates.
 [[nodiscard]] bool can_control(sim::SeatId local, const sim::tactical::TacticalInstance& instance,
     const std::optional<sim::tactical::BattleControllerPolicy>& policy, bool shared_authorized = false) noexcept;
+// #8822 row 6: whether this viewer seat hears the speech/GUI feedback of an ability on `instance`. Policy ON (a campaign
+// battle with controller seats): the controlling seat only, the same rule as can_control, so a co-op mate or a joiner
+// hears its own units and not its mate's. Policy OFF: the legacy rule, the viewer's own battle player.
+[[nodiscard]] bool hears_unit_feedback(sim::SeatId local, sim::tactical::PlayerId local_player,
+    const sim::tactical::TacticalInstance& instance, const std::optional<sim::tactical::BattleControllerPolicy>& policy,
+    bool shared_authorized = false) noexcept;
 [[nodiscard]] std::vector<sim::SeatId> gift_recipients(sim::SeatId local,
     const std::optional<sim::tactical::BattleControllerPolicy>& policy);
 // Inputs are command roots, including selected offscreen roots; instances are ID sorted.

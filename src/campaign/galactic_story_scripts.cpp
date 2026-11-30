@@ -27,6 +27,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -731,6 +732,39 @@ core::Result<auth::ServiceReport> GalacticObjectScripts::service(
     return result;
 }
 
+// Debug sinks (PGDebug, NEW-L22): the engine writes them to its logs; here none writes a file. Two are not plain no-ops (GOL-20):
+// the stock library's `ScriptError` sends its message through `_ScriptMessage` and then asks `DumpCallStack()` for text, which
+// it concatenates, so that call answers a string (empty here: the original's text is not captured). The last `_ScriptMessage`
+// text of the calling instance is held (never saved or hashed: it is read in the same call) and `DumpCallStack` reports it as a
+// diagnostic of the instance, so a script that ends itself with `ScriptError` is named in the log instead of silent.
+static core::Result<void> register_debug_sinks(auth::ScriptScheduler& scheduler) {
+    using Values = core::Result<auth::ValueList>;
+    struct Held { std::mutex lock; std::map<std::uint64_t, std::string> last; };
+    const auto held = std::make_shared<Held>();
+    for (const std::string_view sink : {"_OuputDebug", "_CustomScriptMessage", "_MessagePopup"})
+        if (auto added = scheduler.register_binding(sink, [](auth::BindingContext&, const auth::ValueList&) {
+                return Values::success({}); }); !added) return added;
+    if (auto added = scheduler.register_binding("_ScriptMessage", [held](auth::BindingContext& context, const auth::ValueList& arguments) -> Values {
+            if (const auto* text = arguments.empty() ? nullptr : std::get_if<std::string>(&arguments.front().data)) {
+                const std::scoped_lock lock(held->lock);
+                held->last[context.instance()] = text->substr(0, 400);
+            }
+            return Values::success({});
+        }); !added) return added;
+    return scheduler.register_binding("DumpCallStack", [held](auth::BindingContext& context, const auth::ValueList&) -> Values {
+        std::string message;
+        {
+            const std::scoped_lock lock(held->lock);
+            if (const auto found = held->last.find(context.instance()); found != held->last.end()) {
+                message = std::move(found->second);
+                held->last.erase(found);
+            }
+        }
+        if (!message.empty()) context.report(auth::codes::script_error, "ScriptError: " + message);
+        return Values::success({auth::Value::text("")});
+    });
+}
+
 core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players,
     const std::shared_ptr<GalacticStoryLink>& story_link) {
     using Values = core::Result<auth::ValueList>;
@@ -920,9 +954,7 @@ core::Result<void> register_galactic_object_bindings(auth::ScriptScheduler& sche
         }
         return Values::success({});
     }); !added) return added;
-    for (const std::string_view sink : {"_OuputDebug", "_ScriptMessage", "_CustomScriptMessage", "_MessagePopup", "DumpCallStack"})
-        if (auto added = scheduler.register_binding(sink, [](auth::BindingContext&, const auth::ValueList&) {
-                return Values::success({}); }); !added) return added;
+    if (auto added = register_debug_sinks(scheduler); !added) return added;
     if (auto added = scheduler.register_binding("Script.Debug_Should_Issue_Event_Alert",
             [](auth::BindingContext&, const auth::ValueList&) { return Values::success({auth::Value{false}}); }); !added) return added;
     std::vector<std::string_view> implemented{"Get_Game_Mode", "Find_Object_Type", "Find_All_Objects_Of_Type", "Find_Player", "Find_First_Object",
@@ -1216,6 +1248,8 @@ core::Result<std::shared_ptr<const GalacticStoryScripts>> GalacticStoryScripts::
         if (names_symbol(text, "Spawn_Unit") || names_symbol(text, "Prevent_AI_Usage") || names_symbol(text, "Give_Money")) { out->uses_immediate_effects_ = true; break; }
     for (const auto& [path, text] : out->modules_)
         if (names_symbol(text, "EvaluatePerception")) { out->uses_perception_ = true; break; } // GA-13
+    for (const auto& [path, text] : out->modules_)
+        if (names_symbol(text, "Find_All_Objects_Of_Type")) { out->uses_object_query_ = true; break; } // GOL-11
     // #7073: the scoring module is pinned here; its definitions run once, first, in an instance of their own when the scheduler is made.
     if (auto pinned = pin_scoring_module(files, *out); !pinned) return Result::failure(pinned.error());
     std::uint64_t ordinal = 0;
@@ -1558,6 +1592,33 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
             return DifficultyResult::success({auth::Value::text(difficulties.at(self->id))});
         }); !added) return Result::failure(added.error());
     if (auto added = register_story_world_reads(scheduler.value(), players, reader); !added) return Result::failure(added.error());
+    // GOL-11: Find_All_Objects_Of_Type for the story scripts. The same filter and original-type identity match as the object
+    // scripts' query (parse_galactic_object_filter / matches_galactic_object_filter), over the completed world's actors in
+    // ascending identity, like Find_First_Object; births the same story step staged show after the step publishes.
+    if (players.object_query_catalog) {
+        if (auto added = scheduler.value().register_binding("Find_All_Objects_Of_Type",
+                [catalog = players.object_query_catalog, reader](auth::BindingContext& context, const auth::ValueList& arguments) -> core::Result<auth::ValueList> {
+            using Values = core::Result<auth::ValueList>;
+            auto filter = parse_galactic_object_filter(arguments, *catalog);
+            if (!filter) return Values::failure(filter.error());
+            const auto snapshot = reader ? reader() : nullptr;
+            if (!snapshot) return Values::failure(problem("Find_All_Objects_Of_Type: the galaxy is not available"));
+            const auto records = snapshot->actor_records();
+            context.charge_host_work(records.size() * auth::host_record_visit_units); // the unit the object scripts' query charges
+            std::vector<sim::EntityId> matched;
+            for (const auto& actor : records) {
+                const auto type = catalog->types.find(actor.current_type);
+                auto match = matches_galactic_object_filter(filter.value(), actor, type == catalog->types.end() ? nullptr : &type->second);
+                if (!match) return Values::failure(match.error());
+                if (match.value()) matched.push_back(actor.id);
+            }
+            std::sort(matched.begin(), matched.end()); // the records' own order is not promised; only the matches are sorted
+            auth::ValueList found;
+            found.reserve(matched.size());
+            for (const auto id : matched) found.push_back(auth::Value{auth::Handle{script::foc::handle_game_object, id}});
+            return Values::success({auth::Value{std::move(found)}});
+        }); !added) return Result::failure(added.error());
+    }
     if (auto added = auth::register_galactic_first_object(scheduler.value(), players.types, players.planets,
         std::move(reader)); !added) return Result::failure(added.error());
     std::set<std::uint64_t> advisor_players;
@@ -1763,13 +1824,12 @@ static core::Result<auth::ScriptScheduler> build_story_scheduler(const GalacticS
                 auth::letter_box_binding(std::string(name), std::string(direction), std::string(verb_letter_box))); !added)
             return Result::failure(added.error());
     }
-    // Debug sinks (PGDebug, NEW-L22): the engine writes them to its logs; here they have no effect and write no file.
-    for (const std::string_view sink : {"_OuputDebug", "_ScriptMessage", "_CustomScriptMessage", "_MessagePopup", "DumpCallStack"})
-        if (auto added = scheduler.value().register_binding(sink, [](auth::BindingContext&, const auth::ValueList&) {
-                return core::Result<auth::ValueList>::success(auth::ValueList{}); }); !added) return Result::failure(added.error());
+    // Debug sinks (PGDebug, NEW-L22, GOL-20): no file is written; `ScriptError`'s message is reported as a diagnostic.
+    if (auto added = register_debug_sinks(scheduler.value()); !added) return Result::failure(added.error());
 
     std::vector<std::string_view> implemented{"GlobalValue.Get", "GlobalValue.Set", "Get_Game_Mode", "Find_First_Object", "Find_Object_Type", "Spawn_Unit", "FindPlanet", "FindPlanet.Get_All_Planets", "EvaluatePerception", "Assemble_Fleet", "Find_Player", "DiscreteDistribution.Create", "GameRandom", "_OuputDebug", "_ScriptMessage",
         "_CustomScriptMessage", "_MessagePopup", "DumpCallStack", "Get_Story_Plot", "Story_Event", "Check_Story_Flag", "Letter_Box_In", "Letter_Box_Out"};
+    if (players.object_query_catalog) implemented.push_back("Find_All_Objects_Of_Type");
     // `Object`, `Target`, `Budget`, `FreeStore` and `PlayerObject` are variables of the scripts (Common_Base_Definitions
     // clears them), and the inventory's "Object.x" names are methods of the wrappers they hold; bound as global tables they
     // would be protected and fault every Base_Definitions. Calls on them fail as an index of nil until the wrappers exist.

@@ -253,6 +253,7 @@ core::Result<void> validate_galactic_offer(const SetupOffer& offer) {
 // lockstep's input queues and recovery log. No simulation or file I/O runs here.
 #include "eawr/net/galactic_checkpoint_transfer.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/net/transfer_pacer.hpp"
 
 namespace eawr::net {
 namespace {
@@ -318,7 +319,12 @@ public:
     std::shared_ptr<const Bytes> outgoing;
     Bytes incoming;
     std::vector<std::uint64_t> sent, acked, progress;
-    std::vector<bool> restored;
+    std::vector<bool> restored, floored;
+    // Stage 2: one adaptive pacer per receiving link, created only when the transport can control its send rate.
+    std::vector<std::unique_ptr<TransferPacer>> pacers;
+    std::vector<std::uint64_t> last_pace_log;
+    std::vector<std::uint32_t> released_rate;
+    MessageTransport* pinned_via{};   // the transport that holds a pinned link; set while any link is pinned
     std::uint64_t started{}, last_now{}, local_progress{}, high_epoch{};
     bool published{}, recovery_only{}, awaiting_restore{};
     AsyncRestore async_restore;
@@ -343,6 +349,51 @@ public:
         view.restore_wall_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - restore_began).count());
     }
+    // 512 KiB/s total split over the receivers of this transfer, fixed when the transfer starts.
+    std::uint32_t receiver_floor() const {
+        std::uint32_t receivers = 0;
+        if (selected) for (const auto peer : selected->peers) if (peer != 0) ++receivers;
+        return save_receiver_rate_floor(receivers);
+    }
+    // Puts the transport's own bounds back on a link whose transfer ended or was abandoned (the rate stays where the
+    // pacer left it; a later transfer re-seeds at its start). Safe to call twice.
+    void release_floor(MessageTransport& transport, PeerIndex peer) {
+        if (peer >= floored.size() || !floored[peer]) return;
+        floored[peer] = false;
+        const auto rate = transport.set_send_rate_limits(peer, save_send_rate_base, save_send_rate_release_max);
+        if (peer < released_rate.size()) released_rate[peer] = rate.before;
+        emit("floor-released", at(last_now) + " peer=" + std::to_string(peer) + " rate_before=" + std::to_string(rate.before)
+            + " rate_after=" + std::to_string(rate.after));
+    }
+    // The rate each receiving link was left at, for the 'agreed' line.
+    std::string released_note() const {
+        std::string note;
+        for (PeerIndex peer = 1; peer < released_rate.size(); ++peer)
+            if (released_rate[peer]) note += (note.empty() ? "" : ",") + std::to_string(peer) + ":" + std::to_string(released_rate[peer]);
+        return " released_rates=" + (note.empty() ? std::string("none") : note);
+    }
+    // Applies a pacer decision to the link and logs it (at most every 2 s per peer unless the rate moved a lot).
+    void apply_pace(MessageTransport& transport, PeerIndex peer, std::uint64_t now, bool changed) {
+        auto& pacer = *pacers[peer];
+        if (changed) transport.set_send_rate_limits(peer, pacer.rate(), pacer.rate());
+        if (!changed || now < last_pace_log[peer] + 2000) return;
+        last_pace_log[peer] = now;
+        emit("pace", at(now) + " peer=" + std::to_string(peer) + " rate=" + std::to_string(pacer.rate()) + " goodput=" + std::to_string(pacer.goodput())
+            + " srtt_ms=" + std::to_string(pacer.srtt_ms()) + " min_rtt_ms=" + std::to_string(pacer.min_rtt_ms())
+            + " action=" + TransferPacer::name(pacer.last_action()) + " link_ping_ms=" + std::to_string(link_ping_ms(transport, peer)));
+    }
+    std::uint64_t window_bytes_for(PeerIndex peer) const {
+        return peer < pacers.size() && pacers[peer] ? pacers[peer]->window_bytes() : save_window_chunks * save_chunk_bytes;
+    }
+    bool any_pinned() const { return std::any_of(floored.begin(), floored.end(), [](bool pinned) { return pinned; }); }
+    void release_floors(MessageTransport& transport) {
+        for (PeerIndex peer = 0; peer < floored.size(); ++peer) release_floor(transport, peer);
+        pinned_via = nullptr;
+    }
+    static long long link_ping_ms(MessageTransport& transport, PeerIndex peer) {
+        const auto stats = transport.link_stats(peer);
+        return stats ? std::chrono::duration_cast<std::chrono::milliseconds>(stats->last_rtt).count() : -1;
+    }
     void note_chunk(std::uint64_t now) {
         if (!view.timed_chunks) { view.timed_chunks = true; view.first_chunk_ms = now; }
         view.last_chunk_ms = now;
@@ -350,7 +401,17 @@ public:
     // Fills one peer's window. Called from pump and, on the host, when an acknowledgement frees space,
     // so the next chunks leave in the same frame the acknowledgement arrived in.
     core::Result<void> send_window(MessageTransport& transport, PeerIndex peer, std::uint64_t now) {
-        while (sent[peer] < view.total && sent[peer] - acked[peer] < save_window_chunks * save_chunk_bytes) {
+        while (sent[peer] < view.total && sent[peer] - acked[peer] < window_bytes_for(peer)) {
+            SendRateReport rate;
+            if (peer < floored.size() && !floored[peer]) {
+                // Every transfer re-seeds each link at its own start (the stage-1 share), never inheriting a leftover rate.
+                floored[peer] = true; rate = transport.set_send_rate_limits(peer, receiver_floor(), receiver_floor());
+                if (rate.controlled) {
+                    pinned_via = &transport;
+                    pacers[peer] = std::make_unique<TransferPacer>(receiver_floor());
+                    last_pace_log[peer] = now;
+                }
+            }
             const auto offset = sent[peer];
             const auto length = std::min<std::uint64_t>(save_chunk_bytes, view.total - offset);
             const bool final = offset + length == view.total;
@@ -365,9 +426,12 @@ public:
             if (auto result = transport.send(peer, frame); !result) return refuse(transport, "chunk_send_failed");
             if (!view.timed_chunks) {
                 view.timed_chunks = true; view.first_chunk_ms = now;
-                emit("first-chunk", at(now) + " peer=" + std::to_string(peer) + " window_chunks=" + std::to_string(save_window_chunks));
+                emit("first-chunk", at(now) + " peer=" + std::to_string(peer) + " window_chunks=" + std::to_string(save_window_chunks)
+                    + " floor=" + std::to_string(receiver_floor()) + " rate_before=" + std::to_string(rate.before) + " rate_after=" + std::to_string(rate.after)
+                    + " ping_ms=" + std::to_string(rate.ping_ms) + " controlled=" + (rate.controlled ? "yes" : "no"));
             }
             sent[peer] += length;
+            if (pacers[peer]) pacers[peer]->on_send(sent[peer], now);
         }
         return core::Result<void>::success();
     }
@@ -383,6 +447,7 @@ public:
                 if (peer != transport.self() && (transport.self() == 0 || peer == 0)
                     && transport.link(peer) == LinkState::open) static_cast<void>(transport.send(peer, frame));
         }
+        release_floors(transport);
         Bytes{}.swap(incoming); outgoing.reset(); staged.reset(); async_restore = {}; awaiting_restore = false;
         return core::Result<void>::failure(*view.refusal);
     }
@@ -409,6 +474,7 @@ std::shared_ptr<const Bytes> GalacticCheckpointTransfer::restored_bytes() const 
     return impl_->view.restored && !impl_->view.refusal ? impl_->staged : nullptr;
 }
 void GalacticCheckpointTransfer::reset() {
+    if (impl_->pinned_via && impl_->any_pinned()) impl_->release_floors(*impl_->pinned_via);
     const auto epoch = impl_->high_epoch; const auto recovery_only = impl_->recovery_only;
     impl_ = std::make_unique<Impl>(); impl_->high_epoch = epoch; impl_->recovery_only = recovery_only; impl_->trace = trace_; impl_->restore_progress = restore_progress_;
 }
@@ -439,9 +505,11 @@ core::Result<void> GalacticCheckpointTransfer::select(MessageTransport& transpor
     state->view.received = manifest.byte_length; state->view.restored = !host_pending;
     state->started = now; state->last_now = now; state->local_progress = now;
     state->sent.resize(transport.peer_count()); state->acked.resize(transport.peer_count());
-    state->progress.assign(transport.peer_count(), now); state->restored.resize(transport.peer_count());
+    state->progress.assign(transport.peer_count(), now); state->restored.resize(transport.peer_count()); state->floored.assign(transport.peer_count(), false);
+    state->pacers.resize(transport.peer_count()); state->last_pace_log.assign(transport.peer_count(), 0); state->released_rate.assign(transport.peer_count(), 0);
     state->step_done.assign(transport.peer_count(), 0); state->step_total.assign(transport.peer_count(), 0);
     state->restored[0] = !host_pending; state->selected = std::move(manifest); state->outgoing = std::move(bytes);
+    impl_->release_floors(transport);
     impl_ = std::move(state);
     impl_->emit("selected", impl_->at(now) + " bytes=" + std::to_string(impl_->view.total) + " chunks=" + std::to_string(impl_->view.chunks)
         + " peers=" + std::to_string(impl_->selected->peers.size()));
@@ -456,7 +524,8 @@ void GalacticCheckpointTransfer::host_restored(const std::uint64_t now) {
     state.emit("host-restored", state.at(now));
     if (state.view.agreed) {
         state.emit("agreed", state.at(now) + " wire_ms=" + std::to_string(state.view.last_chunk_ms - state.view.first_chunk_ms)
-            + " restore_ms=" + std::to_string(state.view.restored_ms - state.view.last_chunk_ms) + " pumps=" + std::to_string(state.view.pumps));
+            + " restore_ms=" + std::to_string(state.view.restored_ms - state.view.last_chunk_ms) + " pumps=" + std::to_string(state.view.pumps)
+            + state.released_note());
         state.outgoing.reset();
     }
 }
@@ -601,10 +670,15 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
             || offset > state.sent[received.from] || (offset != state.view.total && offset % save_chunk_bytes != 0))
             return state.refuse(transport, "invalid_progress");
         state.acked[received.from] = offset; state.progress[received.from] = now;
+        if (state.pacers[received.from]) state.apply_pace(transport, received.from, now, state.pacers[received.from]->on_ack(offset, now));
         if (++state.acks_seen % 10 == 1 || offset == state.view.total)
             state.emit("chunk-ack", state.at(now) + " peer=" + std::to_string(received.from) + " acked=" + std::to_string(offset)
-                + " sent=" + std::to_string(state.sent[received.from]) + " total=" + std::to_string(state.view.total));
-        if (offset == state.view.total) state.view.last_chunk_ms = std::max(state.view.last_chunk_ms, now);
+                + " sent=" + std::to_string(state.sent[received.from]) + " total=" + std::to_string(state.view.total)
+                + " ping_ms=" + std::to_string(state.link_ping_ms(transport, received.from)));
+        if (offset == state.view.total) {
+            state.view.last_chunk_ms = std::max(state.view.last_chunk_ms, now);
+            state.release_floor(transport, received.from);
+        }
         // The acknowledgement freed window space: refill it now instead of waiting for the next pump.
         if (!state.restored[received.from]) return state.send_window(transport, received.from, now);
         return core::Result<void>::success();
@@ -620,7 +694,7 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
         if (state.view.agreed) {
             state.emit("agreed", state.at(now) + " wire_ms=" + std::to_string(state.view.last_chunk_ms - state.view.first_chunk_ms)
                 + " restore_ms=" + std::to_string(state.view.restored_ms - state.view.last_chunk_ms)
-                + " pumps=" + std::to_string(state.view.pumps));
+                + " pumps=" + std::to_string(state.view.pumps) + state.released_note());
             state.outgoing.reset();
         }
         return core::Result<void>::success();
@@ -732,6 +806,7 @@ core::Result<void> GalacticCheckpointTransfer::pump(MessageTransport& transport,
         // A guest that holds the file keeps saying so every couple of seconds while it restores; silence means it is gone or stuck.
         if (restoring && state.step_total[peer] && now - state.progress[peer] >= heartbeat_silence_ms)
             return state.refuse(transport, "restore_heartbeat_lost");
+        if (state.pacers[peer]) state.apply_pace(transport, peer, now, state.pacers[peer]->on_tick(now));
         // One bounded window per peer; no checkpoint copy enters send queues in full.
         if (auto window = state.send_window(transport, peer, now); !window) return window;
     }

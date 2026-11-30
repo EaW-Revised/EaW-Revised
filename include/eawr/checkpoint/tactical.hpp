@@ -71,6 +71,9 @@ inline constexpr std::uint16_t child_state_section_version = 8; // Combined camp
 // Version 21 (land jump flight, WLAB-16, #7084): each ability motion record carries the jump phase (0 none, 1 waiting, 2 flying, 3
 // coming down) where the pending flag was, and ends with the frames waited, the planar speed and the flying body's position.
 inline constexpr std::uint16_t land_state_section_version = 21;
+// Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
+// battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
+inline constexpr std::uint16_t battle_debug_section_version = 1;
 // The conflict record is the galactic session's (FT-08); the container bounds it only.
 inline constexpr std::size_t max_conflict_record_bytes = 1U * 1024U * 1024U;
 

@@ -9,7 +9,10 @@
 namespace eawr::units {
 namespace {
 
+// The calls whose first argument names a game object type: Find_Object_Type(name) takes the name alone; Create_Generic_Object(name,
+// position, player) (SSU-10) takes it first, then more arguments.
 constexpr std::string_view lookup_function = "Find_Object_Type";
+constexpr std::string_view creation_function = "Create_Generic_Object";
 
 bool identifier_start(const char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; }
 bool identifier_part(const char c) { return identifier_start(c) || (c >= '0' && c <= '9'); }
@@ -90,7 +93,9 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
         if (!identifier_start(c)) { ++index; continue; }
         const std::size_t start = index;
         while (index < text.size() && identifier_part(text[index])) ++index;
-        if (text.substr(start, index - start) != lookup_function) continue;
+        const auto word = text.substr(start, index - start);
+        const bool creation = word == creation_function;
+        if (word != lookup_function && !creation) continue;
         std::size_t at = skip_space(text, index);
         if (at >= text.size()) continue;
         bool call = false;
@@ -108,9 +113,11 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
             if (at < text.size() && (text[at] == '"' || text[at] == '\'')) {
                 const auto argument = quoted(text, at);
                 const auto close = skip_space(text, argument.end);
-                literal = !argument.escaped && close < text.size() && text[close] == ')' && valid_name(argument.body);
+                // A creation call carries more arguments after the name; a lookup carries the name alone.
+                literal = !argument.escaped && close < text.size() && (text[close] == ')' || (creation && text[close] == ','))
+                    && valid_name(argument.body);
                 name = argument.body;
-                index = literal ? close + 1 : argument.end;
+                index = literal ? (text[close] == ')' ? close + 1 : close) : argument.end;
             } else {
                 index = at;
             }

@@ -33,6 +33,7 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
         entry.abilities = instance->abilities;
         entry.planetary_weapon = instance->planetary_weapon;
         entry.ai_excluded = instance->script_ai_excluded;
+        entry.arrival_exit = instance->arrival_exit;
         if (const auto& durability = instance->durability) {
             entry.hull = durability->hull;
             entry.max_hull = durability->max_hull;
@@ -52,9 +53,33 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
     return entry;
 }
 
+// BHR-01: the setup's map hint objects as hidden view rows, built once per host. A row is derived from the setup alone
+// (no simulation state, never saved or hashed): owned by no player (player id 0 is the "none" value throughout, seats start
+// at 1), fully visible, kept out of the AI's selection. An entry with no position is a physical object and has no row.
+// Null when there is no row.
+inline std::shared_ptr<const std::vector<ViewUnit>> build_hint_rows(const AiSetup& setup) {
+    std::vector<ViewUnit> rows;
+    for (const AiHintObject& object : setup.hint_objects) {
+        if (!object.position || !is_hint_object(object.entity)) continue;
+        ViewUnit row;
+        row.id = object.entity;
+        row.type = object.type;
+        row.position = *object.position;
+        row.rotation = object.rotation;
+        row.visible_to = ~std::uint64_t{};
+        row.ai_excluded = true;
+        rows.push_back(std::move(row));
+    }
+    if (rows.empty()) return nullptr;
+    std::sort(rows.begin(), rows.end(), [](const ViewUnit& left, const ViewUnit& right) { return left.id < right.id; });
+    return std::make_shared<const std::vector<ViewUnit>>(std::move(rows));
+}
+
 inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSession& world, const tactical::TacticalSnapshot& snapshot,
-    const sim::PartitionExecutor* executor = nullptr) {
+    const sim::PartitionExecutor* executor = nullptr,
+    std::shared_ptr<const std::vector<ViewUnit>> hint_rows = nullptr) {
     auto view = std::make_shared<WorldView>();
+    view->hint_rows = std::move(hint_rows);
     view->tick = world.completed_tick();
     const auto snapshot_players = snapshot.players();
     for (std::size_t index = 0; index < snapshot_players.size(); ++index) {
@@ -236,6 +261,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
     if (!prepared) throw std::runtime_error("object turn view preparation failed: " + prepared.error().message);
     view->script_objects = previous.script_objects;
     view->script_references = previous.script_references;
+    view->hint_rows = previous.hint_rows;
     const auto first_script = previous.units.end() - static_cast<std::ptrdiff_t>(previous.script_objects);
     view->units.insert(view->units.end(), first_script, previous.units.end());
     return view;

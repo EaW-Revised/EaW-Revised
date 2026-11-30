@@ -33,6 +33,13 @@ struct LinkStats {
     double loss_pct{};
 };
 
+// What a send-rate floor request found and did on one link (transfer start re-seed).
+struct SendRateReport {
+    std::uint32_t before{}, after{};   // bytes per second the transport paces this link at
+    std::int32_t ping_ms{-1};          // -1 when unknown
+    bool controlled{};                 // false when the transport has no send-rate control
+};
+
 // One reliable, ordered stream per remote peer; the transport frames whole messages.
 class MessageTransport {
 public:
@@ -46,6 +53,13 @@ public:
     // and for adapters without a measurement facility. Consumers can detect
     // stale observations when sample_count stops advancing.
     virtual std::optional<LinkStats> link_stats(PeerIndex) const { return std::nullopt; }
+    // Sets the link's minimum send rate (bytes per second) and reports the rate before and after. A WAN link seeds its
+    // rate from one early RTT sample and has no adaptive growth afterwards, so a bulk transfer lifts the floor for its
+    // own duration and puts the base floor back when it ends. Call on the thread that owns send/poll for this transport.
+    // Adapters without rate control report {}.
+    virtual SendRateReport set_send_rate_floor(PeerIndex, std::uint32_t) { return {}; }
+    // Sets the link's minimum AND maximum send rate (a pacer can then also lower the rate). 0 leaves a bound as it is.
+    virtual SendRateReport set_send_rate_limits(PeerIndex, std::uint32_t /*min_bps*/, std::uint32_t /*max_bps*/) { return {}; }
     // Already decoded application frames awaiting this consumer, not native packet ACKs.
     virtual std::size_t queued_received(PeerIndex) const { return 0; }
     // Changes only when a replacement authenticated stream is published. Zero

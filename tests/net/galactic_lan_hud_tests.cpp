@@ -183,6 +183,21 @@ void notices() {
     expect(departed.find("Piett left; AI takes over Empire") != std::string::npos, "departure names faction fallback");
     expect(departed.find("separate campaigns") != std::string::npos, "two-player split explained");
     expect(departed.find("Rejoin is disabled") != std::string::npos, "recovery policy explained");
+    // #8889: a deliberate leave and a lost connection read differently, and both name who takes the seat over.
+    {
+        auto quit = view; quit.departed_quit = {{7}};
+        const auto text = hud::lan_notice(quit, players);
+        expect(text.find("Piett left the game; AI takes over Empire") != std::string::npos, "a deliberate leave says the player left the game");
+        expect(text.find("lost connection") == std::string::npos, "and does not claim a lost connection");
+        auto lost = view; lost.departed_lost = {{7}};
+        const auto lost_text = hud::lan_notice(lost, players);
+        expect(lost_text.find("Piett lost connection; AI takes over Empire") != std::string::npos, "a lost link says the connection was lost");
+        expect(lost_text.find("left the game") == std::string::npos, "and does not claim a deliberate leave");
+        // The host seat (peer 0, seat 2 here) is told the same way, with its own takeover text.
+        auto host = view; host.departed = {{2}}; host.departed_quit = {{2}};
+        expect(hud::lan_notice(host, players).find("Leia left the game; AI takes over Rebel") != std::string::npos,
+            "the host's deliberate leave is announced like any seat's, with the host seat's takeover");
+    }
     auto coop = players;
     coop[1].departure_control = "Leia retains control of Rebel";
     expect(hud::lan_notice(view, coop).find("AI takes over") == std::string::npos, "co-op departure must not claim AI takeover");

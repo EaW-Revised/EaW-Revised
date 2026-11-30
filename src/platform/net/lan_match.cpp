@@ -81,7 +81,7 @@ std::string online_start_failure_text(const core::Diagnostic& diagnostic, const 
             const bool plain = code.size() <= 16 && code.starts_with("EAWR-NET-")
                 && std::all_of(code.begin(), code.end(), [](const char c) { return c == '-' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'); });
             return "The campaign could not be started because of a network setup error" + (plain ? " (" + std::string(code) + ")" : std::string())
-                + ". This is not a difference in versions, mods or campaign data. Try again.";
+                + ". This is not a difference in versions, mods or campaign data. Try again; if it happens every time, report it with this code.";
         }
         std::string text = "The campaign could not be set up with the other player.";
         if (const auto sentence = setup_difference_sentence(diagnostic.message); !sentence.empty())

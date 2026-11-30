@@ -44,6 +44,17 @@ core::Result<void> parse_commands(
             return fail<Parsed>(diagnostic_codes::malformed, "truncated command common body" + at,
                 logical_path);
         }
+        // DC-4 #8372: opcode 55 wraps an allow-listed inner payload; the flags byte names its opcode.
+        bool debug = false;
+        if (opcode == detail::opcode_debug) {
+            if (!detail::debug_inner_opcode(flags) || reserved != 0) {
+                return fail<Parsed>(diagnostic_codes::invalid_command,
+                    "debug command inner opcode " + std::to_string(flags) + " is not allow-listed" + at, logical_path);
+            }
+            debug = true;
+            opcode = flags;
+            flags = 0;
+        }
         if (flags != 0 || reserved != 0) {
             return fail<Parsed>(diagnostic_codes::version, "unsupported command flags/reserved bits" + at,
                 logical_path);
@@ -159,6 +170,28 @@ core::Result<void> parse_commands(
             if (!reader.read_u32(enabled) || !reader.read_u32(reserved) || enabled > 1 || reserved != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-suspend-locomotor payload" + at, logical_path);
             command.payload = ScriptSuspendLocomotorPayload{enabled != 0};
+        } else if (opcode == detail::opcode_script_max_speed_override) {
+            std::uint32_t set{}, reserved{};
+            std::int64_t speed{};
+            if (!reader.read_u32(set) || !reader.read_u32(reserved) || !reader.read_i64(speed) || set > 1 || reserved != 0
+                || (set == 0 && speed != 0) || speed < 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-max-speed-override payload" + at, logical_path);
+            command.payload = ScriptMaxSpeedOverridePayload{set != 0, math::Fixed::from_raw(speed)};
+        } else if (opcode == detail::opcode_script_capture_disable) {
+            std::uint32_t disable{}, reserved{};
+            if (!reader.read_u32(disable) || !reader.read_u32(reserved) || disable > 1 || reserved != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-capture-disable payload" + at, logical_path);
+            command.payload = ScriptCaptureDisablePayload{disable != 0};
+        } else if (opcode == detail::opcode_script_targeting_set) {
+            std::uint32_t set{}, reserved{};
+            if (!reader.read_u32(set) || !reader.read_u32(reserved) || reserved != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-targeting-set payload" + at, logical_path);
+            command.payload = ScriptTargetingSetPayload{set};
+        } else if (opcode == detail::opcode_script_cannot_be_killed) {
+            std::uint32_t enabled{}, reserved{};
+            if (!reader.read_u32(enabled) || !reader.read_u32(reserved) || enabled > 1 || reserved != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-cannot-be-killed payload" + at, logical_path);
+            command.payload = ScriptCannotBeKilledPayload{enabled != 0};
         } else if (opcode == detail::opcode_script_teleport_position) {
             ScriptTeleportPositionPayload to_point;
             if (!read_vec3(reader, to_point.position))
@@ -495,6 +528,7 @@ core::Result<void> parse_commands(
                 || ((command.origin == CommandOrigin::seat) != (command.issuing_seat.value != 0)))
                 return fail<Parsed>(diagnostic_codes::invalid_issuer, "invalid controller provenance shape" + at, logical_path);
         }
+        command.debug = debug;
         replay.commands.push_back(std::move(command));
     }
     return core::Result<void>::success();
@@ -558,7 +592,7 @@ core::Result<PlayerCommand> decode_command_body(const std::span<const std::uint8
     if (auto shape = detail::validate_command_shape(command, setup.players, "command body", {},
             setup.domain == BattleDomain::land); !shape)
         return core::Result<PlayerCommand>::failure(shape.error());
-    if (command.origin != CommandOrigin::ordinary || std::holds_alternative<GiftPayload>(command.payload)) {
+    if (command.origin != CommandOrigin::ordinary || std::holds_alternative<GiftPayload>(command.payload) || command.debug) {
         if (auto valid = validate_command_provenance(command, setup); !valid)
             return core::Result<PlayerCommand>::failure(valid.error());
     }

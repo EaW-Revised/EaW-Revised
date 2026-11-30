@@ -1,0 +1,16 @@
+money 5000
+money 1500 p2
+money -5
+money 5 FACTION_B
+spawn TYPE_A 3
+spawn TYPE_A 51
+spawn TYPE_B
+spawn TYPE_A 1 FACTION_B 10 20
+kill sel
+kill 20 -silent
+kill 99
+reveal
+reveal p2
+speed 2
+speed 3
+unknown

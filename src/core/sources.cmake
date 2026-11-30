@@ -9,6 +9,7 @@ set(EAWR_CORE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../platform/derived_store.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/degradation_ledger.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/diagnostic.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/heap_compaction.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/host_probe.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/load_note.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/load_profile_io.cpp"

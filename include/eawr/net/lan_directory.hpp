@@ -76,6 +76,9 @@ struct LanPresence {
     std::string game_type;
     std::uint16_t tcp_port{};
     std::uint32_t max_players{2};
+    // hosting only: the seats the host has admitted into its room, itself included (#8853). 0 = not announced: the list then counts
+    // the peers that announce "joining" this game, which keeps a stale count for as long as such a peer keeps broadcasting.
+    std::uint32_t players{};
     bool passworded{};
     // True once the host left the staging for the battle: the game is no longer joinable.
     bool locked{};
@@ -122,7 +125,8 @@ struct LanHostedGame {
     std::string map;
     std::string game_type;
     std::string address; // "<ip>:<tcp port>"
-    std::uint32_t players{1}; // the host plus those joining it
+    std::uint32_t players{1}; // the host plus those joining it, or the host's own announced seat count (announced_players)
+    bool announced_players{}; // players is the host's own count: joiners' broadcasts do not add to it (#8853)
     std::uint32_t max_players{2};
     bool passworded{};
     bool version_matches{true};

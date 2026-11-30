@@ -30,6 +30,14 @@ constexpr eawr::sim::EntityId marker_c = 42;
 constexpr eawr::sim::EntityId other_marker = 43;
 constexpr eawr::sim::EntityId gone_marker = 44; // listed as a hint object, not live in the view
 
+foc::AiHintObject entry(const tactical::TypeId type, std::string hint, const eawr::sim::EntityId entity) {
+    foc::AiHintObject object;
+    object.type = type;
+    object.hint = std::move(hint);
+    object.entity = entity;
+    return object;
+}
+
 struct HintWorld {
     World world;
     std::unique_ptr<auth::ScriptScheduler> scripts;
@@ -62,8 +70,8 @@ struct HintWorld {
         world.host->setup.hint_objects_hosted = true;
         // Creation order: A (dest0), B (dest1), C (dest0 again), the other type (dest0), a dead one (dest0).
         world.host->setup.hint_objects = {
-            {marker_type, "dest0", marker_a}, {marker_type, "Dest1", marker_b}, {marker_type, "DEST0", marker_c},
-            {other_marker_type, "dest0", other_marker}, {marker_type, "dest0", gone_marker}};
+            entry(marker_type, "dest0", marker_a), entry(marker_type, "Dest1", marker_b), entry(marker_type, "DEST0", marker_c),
+            entry(other_marker_type, "dest0", other_marker), entry(marker_type, "dest0", gone_marker)};
     }
     bool start() {
         auth::ModuleManifest manifest;
@@ -211,6 +219,73 @@ void find_all_cases() {
     expect(report && report->diagnostics.empty() && is_nil(fixture.global("found")), "BHR: no hint objects, nil");
 }
 
+// A map hint object is a hidden view row (hint_object_namespace), not a unit of the world: the lookups reach it, a scan does not.
+// The rows come from the production builder (the engine's constructor path), not from the test.
+void map_hint_row_cases() {
+    HintWorld fixture;
+    if (!fixture.start()) return;
+    constexpr auto first = foc::hint_object_namespace | 1U;
+    constexpr auto second = foc::hint_object_namespace | 2U;
+    constexpr auto no_position = foc::hint_object_namespace | 3U;
+    constexpr eawr::sim::EntityId placed_unit = 41; // a physical object that carries a hint: no row
+    auto at = [](const int x, foc::AiHintObject object) {
+        object.position = eawr::sim::math::Vec3{eawr::sim::math::Fixed::from_integer(x).value(), {}, {}};
+        return object;
+    };
+    fixture.world.host->setup.hint_objects = {at(7, entry(marker_type, "patrol0", first)),
+        at(9, entry(other_marker_type, "Patrol0", second)), entry(marker_type, "nowhere", no_position),
+        entry(other_marker_type, "patrol0", placed_unit)};
+    const auto units_before = fixture.world.view->units.size();
+    fixture.world.view->hint_rows = foc::detail::build_hint_rows(fixture.world.host->setup);
+    expect(fixture.world.view->hint_rows && fixture.world.view->hint_rows->size() == 2,
+        "BHR-01: only hint objects with a position become rows (a physical object or an entry without a position has none)");
+    expect(fixture.world.view->units.size() == units_before && fixture.world.view->find(first) != nullptr
+            && fixture.world.view->find(second) != nullptr && fixture.world.view->find(no_position) == nullptr
+            && fixture.world.view->find(foc::hint_object_namespace | 4U) == nullptr,
+        "BHR-01: a lookup by reference reaches the hint rows only");
+    const auto* row = fixture.world.view->find(first);
+    expect(row != nullptr && row->owner == 0 && row->visible_to == ~std::uint64_t{} && row->ai_excluded
+            && row->position.x == eawr::sim::math::Fixed::from_integer(7).value(),
+        "BHR-01: a row stands where the map puts it, owned by no player (id 0), visible, kept out of AI selection");
+    auto report = fixture.call("Hint", {text("MARKER_GENERIC"), text("PATROL0")});
+    expect(report && report->diagnostics.empty() && is_object(fixture.global("found"), first),
+        "BHR-02: Find_Hint answers a map hint object by type and hint without case");
+    report = fixture.call("Hint", {text("MARKER_OTHER")});
+    expect(report && is_object(fixture.global("found"), second), "BHR-02: no hint string answers the first map object of the type");
+    report = fixture.call("All", {text("patrol0")});
+    expect(report && report->diagnostics.empty() && is_count(fixture.global("count"), 3)
+            && is_object(fixture.global("first"), first) && is_object(fixture.global("second"), second)
+            && is_object(fixture.global("third"), placed_unit),
+        "BHR-03: Find_All_Objects_With_Hint lists rows and live physical objects together in list order");
+    // A row is the object: without it the entry no longer answers.
+    fixture.world.view->hint_rows.reset();
+    report = fixture.call("All", {text("patrol0")});
+    expect(report && is_count(fixture.global("count"), 1) && is_object(fixture.global("first"), placed_unit),
+        "BHR-01: a hint entry without its row answers nothing");
+
+    // A marker is never an order's target object: movement-style destinations use its point, and any order that names it
+    // as the unit or the target is refused with a diagnostic.
+    fixture.world.view->hint_rows = foc::detail::build_hint_rows(fixture.world.host->setup);
+    foc::detail::ViewUnit mover;
+    mover.id = marker_a;
+    const auto destination = foc::detail::unit_destination(*fixture.world.host, mover, object_handle(first), true, false);
+    expect(destination && destination->object == 0
+            && destination->position.x == eawr::sim::math::Fixed::from_integer(7).value(),
+        "BHR-01: an order aimed at a marker goes to its point, not to an unknown object");
+    const auto live = foc::detail::unit_destination(*fixture.world.host, mover, object_handle(marker_b), true, false);
+    expect(live && live->object == marker_b, "BHR-01: a physical object stays an order's target object");
+    const auto refuse = [](const eawr::sim::EntityId id) {
+        auth::ScriptCommand command;
+        command.verb = std::string(foc::verb_despawn);
+        command.arguments = {number(1), object_handle(id)};
+        return foc::tactical_ai_detail::translate_order(command);
+    };
+    const auto refused = refuse(first);
+    expect(!refused && refused.error().code == auth::codes::command_unroutable,
+        "BHR-01: an order that names a marker is refused with a diagnostic, never skipped silently");
+    expect(static_cast<bool>(refuse(marker_b)), "BHR-01: the same order on a physical object translates");
+}
+
 void radar_blip_cases() {
     HintWorld fixture;
     if (!fixture.start()) return;
@@ -247,6 +322,22 @@ void radar_blip_cases() {
     expect(one_fault(fixture.call("UnblipNone", {})), "BHR-04/05: Remove_Radar_Blip with no argument is a script error");
     expect(one_fault(fixture.call("UnblipTwo", {})), "BHR-04/05: Remove_Radar_Blip with two arguments is a script error");
     expect(one_fault(fixture.call("Unblip", {number(4)})), "BHR-04/05: Remove_Radar_Blip with a non-string name is a script error");
+
+    // OPC-11: a galactic plan host has no battle radar. It checks the arguments, stages nothing, notes the gap and the script goes on.
+    HintWorld galactic;
+    if (!galactic.start()) return;
+    galactic.world.host->ai_world = std::make_shared<ModeWorld>();
+    const auto noted = [](const std::optional<auth::ServiceReport>& report) {
+        return report && report->commands.empty() && report->diagnostics.size() == 1
+            && report->diagnostics.front().code == auth::codes::unsupported_api;
+    };
+    expect(noted(galactic.call("Blip", {foc::detail::position_handle(eawr::script::numeric::LuaNumber(3), eawr::script::numeric::LuaNumber(4)), text("beacon")}))
+            && galactic.global("done").has_value(),
+        "OPC-11: Add_Radar_Blip on a galactic host stages nothing and notes the gap");
+    expect(noted(galactic.call("Unblip", {text("beacon")})),
+        "OPC-11: Remove_Radar_Blip on a galactic host stages nothing and notes the gap");
+    expect(one_fault(galactic.call("BlipOne", {object_handle(marker_b)})),
+        "OPC-11: the galactic form still checks its arguments");
 }
 
 } // namespace
@@ -254,6 +345,7 @@ void radar_blip_cases() {
 void hint_radar_bindings() {
     find_hint_cases();
     find_all_cases();
+    map_hint_row_cases();
     radar_blip_cases();
 }
 

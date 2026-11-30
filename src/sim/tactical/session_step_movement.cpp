@@ -266,8 +266,15 @@ core::Result<void> session_detail::Tick::prepare_formation_lanes(std::vector<Liv
                 member.position = unit != nullptr ? unit->state.position : leader->position;
                 member.lane = *frame.state->lane;
                 member.max_speed = leader->profile->max_speed;
-                member.min_speed = leader->profile->min_speed;
+                member.min_speed = formation_member_minimum(frame.profile, leader->profile->min_speed);
                 if (frame.profile != nullptr) {
+                    // WMV-48: the container's minimum is independent of its children's
+                    // flight minimum and of ability/upgrade speed multipliers.
+                    if (unit != nullptr && unit->durability && unit->durability->engines_disabled_until) {
+                        auto minimum = math::multiply(member.min_speed, impl_->durability.rules.engines_disabled_speed);
+                        if (!minimum) return core::Result<void>::failure(minimum.error());
+                        member.min_speed = minimum.value();
+                    }
                     // Use this member's existing movement modifier input, never a child's.
                     math::Fixed speed_factor = math::Fixed::from_raw(math::Fixed::scale);
                     if (unit != nullptr) {
@@ -692,7 +699,7 @@ core::Result<void> session_detail::Tick::prepare_craft() {
         if (chosen == nullptr) {
             if (const auto* leader = live_unit(moving, frame.leader))
                 chosen = detail::best_hardpoint(&impl_->combat, impl_->combat.find(leader->state.type_id),
-                    geometry, leader->state.position);
+                    geometry, leader->state.position, leader->script_view ? leader->script_view->targeting_set : std::nullopt);
         }
         if (chosen == nullptr) return core::Result<AttackPoint>::success({target.state.position, attack_hull});
         auto point = math::transform_point(geometry.transform, chosen->position);

@@ -563,7 +563,7 @@ def context_lines(capture: Capture) -> list:
                    f"{c.get('renderer', '?')} on {c.get('rd_driver', '?')}")
     res = c.get("res")
     out.append(f"display: {'x'.join(str(v) for v in res) if res else '?'} {c.get('window', '?')}, vsync {c.get('vsync', '?')}, "
-               f"fps cap {c.get('fps_cap', '?')}, render thread {c.get('render_thread', '?')} (setting {c.get('render_thread_setting', '?')})")
+               f"fps cap {c.get('fps_cap', '?')}, render thread {c.get('render_thread', '?')}")
     video = c.get("video")
     if video:
         out.append("video: " + ", ".join(f"{k} {v}" for k, v in video.items()))

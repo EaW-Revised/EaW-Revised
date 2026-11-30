@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <functional>
 #include <optional>
 #include <memory>
@@ -42,6 +43,7 @@ struct SavedGameFile final {
     std::uint64_t completed_tick{}, galactic_frame{}, bytes{};
     bool child{};            // saved during a tactical battle
     bool skirmish{};         // #3989: a skirmish battle save
+    bool cheated{};          // DC-4 #8372: the battle used debug commands
     std::string problem;     // why the file cannot be read; empty when it parses
 };
 
@@ -105,6 +107,18 @@ enum class SavedGameRestoreStage { checkpoint, owner_start, reconstruction };
 [[nodiscard]] std::optional<mods::ModDescription> saved_game_mod_description(std::span<const std::uint8_t> bytes);
 [[nodiscard]] std::string saved_game_mod_details(const std::optional<mods::ModDescription>& saved,
     const mods::ModDescription& mounted, const InstalledModNames& installed = {});
+
+// #9023: the singleplayer Load Game screen's mods block. One worker reads the save files once (never on the UI thread);
+// until it finishes the block says so, afterwards it is the same text as the multiplayer dialog's (one name per row).
+class SavedGameModBlock final {
+public:
+    explicit SavedGameModBlock(std::filesystem::path directory);
+    [[nodiscard]] std::string text(std::string_view name, const mods::ModDescription& mounted,
+        const InstalledModNames& installed = {}) const;
+    struct Entry final { bool recorded{}; std::optional<mods::ModDescription> description; };
+private:
+    std::shared_future<std::map<std::string, Entry>> read_;
+};
 
 // The staging picker refreshes an already checked snapshot. Reading the list never touches disk.
 class SnapshotSavedGameStore final : public presentation::ui::SavedGameStore {

@@ -291,6 +291,27 @@ void flood() {
     const auto games = joiners.games();
     expect(games.size() == 1 && games[0].players == 5 && games[0].player_names.size() == 5,
            "four joiners are counted for the named game");
+
+    // #8853: a host that announces its own seat count rules the listed count. Peers that keep broadcasting "joining" the game (a refused
+    // or abandoned join) no longer inflate it, and the count follows the host when a seat leaves.
+    net::LanDirectory announced(viewer(1));
+    auto host_presence = hosting(2, "Host", "Alpha");
+    host_presence.players = 2;
+    announced.receive(net::encode_presence(host_presence), "192.0.2.2", start);
+    for (std::uint64_t sender = 10; sender < 14; ++sender) {
+        net::LanPresence join = hosting(sender, "J" + std::to_string(sender), "Alpha");
+        join.location = net::LanLocation::joining;
+        announced.receive(net::encode_presence(join), "192.0.2.5", start);
+    }
+    auto listed = announced.games();
+    expect(listed.size() == 1 && listed[0].players == 2 && listed[0].announced_players && listed[0].player_names.size() == 2,
+           "the host's announced seat count is the listed count, not the number of peers still saying they join");
+    host_presence.players = 1;
+    announced.receive(net::encode_presence(host_presence), "192.0.2.2", start);
+    listed = announced.games();
+    expect(listed.size() == 1 && listed[0].players == 1, "the listed count follows the host when a seat leaves");
+    expect(net::decode_lan_message(net::encode_presence(host_presence)).value().presence->players == 1,
+           "the seat count survives the wire");
 }
 
 // Text from the network (#3014): whatever bytes a datagram carries, the decoder returns valid

@@ -322,7 +322,7 @@ core::Result<void> Tick::land_combat(std::vector<LiveUnit>& live,
                 // unsuitable (retail keeps it and walks to it). A held target that is fogged for the owner is
                 // dropped by land_target_admitted (LC-90).
                 if (land_target_admitted(world, *scanner, current) && land_in_reach(world, *scanner, *current))
-                    current_priority = detail::target_priority(world, *scanner->profile, *current);
+                    current_priority = detail::target_priority(world, *scanner->profile, *current, scanner->priority_override);
                 // An absent, dead, excluded or otherwise unsuitable held target is dropped; the scan below
                 // then runs as for a squad with no target (LC-29: a valid candidate beats an unsuitable one).
                 if (!current_priority) { held.first = invalid_entity_id; current = nullptr; }

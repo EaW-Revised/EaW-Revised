@@ -159,6 +159,10 @@ public:
     void placement_move(std::array<float, 2> point) { pointer_ = point; }
     void placement_drop(std::array<float, 2> point, LiveSessionView& live) { if (!live.view_only()) left_release(point, {}, live); }
     [[nodiscard]] std::optional<sim::math::Vec3> placement_point() const;
+    // DC-6 #9035: the developer console's `cursor` and `camera` points on the battle plane: the ground under the pointer, and
+    // the ground at the centre of the drawn view. Empty without a pointer, a drawn frame or a ground hit.
+    [[nodiscard]] std::optional<sim::math::Vec3> cursor_point() const;
+    [[nodiscard]] std::optional<sim::math::Vec3> view_centre_point() const;
     [[nodiscard]] std::optional<sim::tactical::TypeId> placing() const noexcept { return placing_; }
     // Where a scripted `card=N` gesture points: the HUD's card centre in viewport pixels.
     // #459, #453: where a named HUD control's centre is (scripted hud=<name> gestures).

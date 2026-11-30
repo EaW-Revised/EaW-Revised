@@ -1,4 +1,5 @@
 #include "eawr/platform/live_game_session.hpp"
+#include "eawr/campaign/joiner_retreat.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/platform/degradation_summary.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -168,9 +169,14 @@ std::optional<CampaignTacticalView> campaign_tactical_view_for_observer(const Li
     if (observer == seats.end() || !observer->active || observer->kind != galactic::SeatKind::human) return std::nullopt;
     const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
         [seat](const auto& row) { return row.seat == seat; });
-    if (binding == frame.conflict->seats.end() || binding->player == 0 || binding->player != observer->player
+    if (binding == frame.conflict->seats.end() || binding->player == 0
         || (binding->player != frame.conflict->invader && binding->player != frame.conflict->defender)) return std::nullopt;
+    // #8823: a seat sees the side it commands: its own faction, or (a joiner, D11/D12) the side it joined while its own
+    // faction takes no part in the fight. A seat of a fighting faction bound to the other side stays refused.
+    const bool joiner = observer->player != frame.conflict->invader && observer->player != frame.conflict->defender;
+    if (binding->player != observer->player && !joiner) return std::nullopt;
     CampaignTacticalView view; view.player = binding->player;
+    view.retreat_allowed = campaign::seat_may_order_retreat(seats, *frame.conflict, seat);
     for (const auto& row : frame.battle->economy()) if (row.player == view.player) { view.economy = &row; break; }
     for (const auto& row : frame.battle->retreat_views()) if (row.player == view.player) { view.retreat = &row; break; }
     if (frame.retreat_policy && frame.retreat_policy->conflict == frame.conflict->id) view.policy = frame.retreat_policy;
@@ -201,6 +207,11 @@ std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame& frame, galac
     if (issuer == seats.end() || !issuer->active || issuer->kind != galactic::SeatKind::human) return std::nullopt;
     return LiveGameOrder{seat, galactic::JoinBattleSide{conflict,
         first ? galactic::BattleJoinSide::first : galactic::BattleJoinSide::second}, {}};
+}
+
+bool battle_join_open(const LiveGameFrame& frame) noexcept {
+    const auto& join = frame.battle_join;
+    return join && !join->resolved && frame.conflict && frame.conflict->id == join->conflict;
 }
 
 std::string LiveAwaitedInput::describe() const {
@@ -625,6 +636,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
     }
     shared_tables.reset(); // also when no native AI was prepared: the shared load is never kept past the runtime preparation
     // Restore prepares fresh mounted services without startup placement or AI decisions.
+    std::vector<core::LoadNote> restore_notes; // #8946: script bindings of the save mapped by name
     auto root = [&]() -> core::Result<campaign::CampaignRoot> {
         if (fresh_root) return std::move(*fresh_root);
         const core::gc_load::Scope root_scope("prep.ai_usability.campaign_root");
@@ -644,6 +656,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
         auto restored = checkpoint::load_game_checkpoint(restore_bytes, identities, options, executor);
         load_scope.reset();
         if (!restored) return core::Result<campaign::CampaignRoot>::failure(restored.error());
+        restore_notes = std::move(restored.value().load_notes);
         return core::Result<campaign::CampaignRoot>::success(campaign::CampaignRoot::from_restored(
             campaign::CampaignSetupPlan(plan), std::move(restored).value().session));
     }();
@@ -671,6 +684,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
     step.reset();
     auto impl = std::make_unique<Impl>(std::move(root).value(), std::move(configuration));
     impl->space_load_notes = provider.value()->load_notes();
+    impl->space_load_notes.insert(impl->space_load_notes.end(), restore_notes.begin(), restore_notes.end());
     impl->files = scoring_files;
     impl->native_ai_players = std::move(native_ai_players);
     if (installed_runtime) impl->native_ai_diagnostics = installed_runtime->load_diagnostics; // includes what the install skipped
@@ -1104,14 +1118,24 @@ public:
         return Result::success(campaign_end_publications_.at(observer));
     }
 
+    // Observer only: the disk phase of the agreed save's log line (#8828). The write itself is unchanged.
+    static void finish_write_times(const std::shared_ptr<SaveWriteTimes>& times, const Clock::time_point from) {
+        if (!times) return;
+        times->disk_us.store(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - from).count()), std::memory_order_relaxed);
+        times->done.store(true, std::memory_order_release);
+    }
     void write_disk_save(const auto& job) {
+        const auto disk_from = Clock::now();
         try {
             const auto written = save_detail::write(options_.saves.directory, job.request.name, job.bytes, job.request.overwrite);
+            finish_write_times(job.times, disk_from);
             const std::lock_guard lock(mutex_);
             auto& outcome = save_outcomes_.at(job.token);
             outcome.phase = written ? LiveSavePhase::completed : LiveSavePhase::failed;
             if (!written) outcome.diagnostic = written.error();
         } catch (const std::exception& error) {
+            finish_write_times(job.times, disk_from);
             const std::lock_guard lock(mutex_);
             auto& outcome = save_outcomes_.at(job.token); outcome.phase = LiveSavePhase::failed;
             outcome.diagnostic = diagnostic("EAWR-SAVE-0101", error.what());
@@ -1594,6 +1618,39 @@ public:
         published_.notify_all();
     }
 
+    // #8807: every save still waiting for its barrier settles as rejected (the match ended, or the player gave up on it).
+    // Caller holds mutex_. A barrier that still reaches this peer later finds no request for the token and saves nothing.
+    void settle_open_saves_locked(const core::Diagnostic& error) {
+        if (save_requests_.empty()) return;
+        for (const auto& [token, request] : save_requests_) {
+            (void)request;
+            const auto found = save_outcomes_.find(token);
+            if (found == save_outcomes_.end() || found->second.phase != LiveSavePhase::requested) continue;
+            found->second.phase = LiveSavePhase::rejected; found->second.diagnostic = error;
+        }
+        save_requests_.clear();
+        published_.notify_all();
+    }
+
+    // #8807: a local save of this peer's last agreed state, for a match that ended without the other players. Caller holds
+    // state_mutex_ (the simulation thread is between steps or gone) and not mutex_: the capture is a full checkpoint.
+    core::Result<std::vector<std::uint8_t>> capture_local_save(const LiveSaveRequest& request) {
+        if (!session_) return core::Result<std::vector<std::uint8_t>>::failure(
+            diagnostic("EAWR-SAVE-0104", "Ended campaign has no live save owner."));
+        const auto identities = checkpoint::game_identities(session_->galaxy().setup());
+        const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
+        auto captured = checkpoint::save_game_checkpoint(*session_, identities, request.presentation_hints, mounted);
+        if (!captured) return captured;
+        auto saved = checkpoint::parse_checkpoint(captured.value());
+        if (!saved) return core::Result<std::vector<std::uint8_t>>::failure(saved.error());
+        if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
+            saved.value().sections.push_back(save_detail::encode_campaign(*identity));
+        const auto build = core::build_identity();
+        saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
+            std::vector<std::uint8_t>(build.begin(), build.end())});
+        return checkpoint::write_checkpoint(saved.value());
+    }
+
     void publish_agreed_save(AgreedGameSave saved) {
         const auto found = save_requests_.find(saved.event.value);
         if (found == save_requests_.end() || found->second.seat != saved.event.producer) return;
@@ -1619,12 +1676,24 @@ public:
             return;
         }
         auto& outcome = save_outcomes_.at(token); outcome.completed_tick = saved.completed_tick;
-        if (saved.failure) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = std::move(saved.failure); return; }
-        auto container = checkpoint::parse_checkpoint(saved.bytes);
-        if (!container) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = container.error(); return; }
+        const auto publish_from = Clock::now();
+        // The log line's publish and disk fields (#8828): settled here on every exit that never reaches the disk thread.
+        const auto times = saved.write_times;
+        const auto settle_times = [&](const bool queued) {
+            if (!times) return;
+            times->publish_us.store(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - publish_from).count()), std::memory_order_relaxed);
+            if (!queued) times->done.store(true, std::memory_order_release);
+        };
+        if (saved.failure) { settle_times(false); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = std::move(saved.failure); return; }
+        // The agreed capture already holds the parsed container: edit its sections here instead of parsing the bytes again.
+        auto container = saved.container ? core::Result<checkpoint::Checkpoint>::success(std::move(*saved.container))
+                                         : checkpoint::parse_checkpoint(saved.bytes);
+        if (!container) { settle_times(false); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = container.error(); return; }
         const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
         auto description = mods::encode_description(mounted);
         if (!description) {
+            settle_times(false);
             outcome.phase = LiveSavePhase::failed;
             outcome.diagnostic = diagnostic("EAWR-SAVE-0103", "Mounted mod description is invalid or too large."); return;
         }
@@ -1635,9 +1704,10 @@ public:
         if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
             container.value().sections.push_back(save_detail::encode_campaign(*identity));
         auto bytes = checkpoint::write_checkpoint(container.value());
-        if (!bytes) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = bytes.error(); return; }
+        if (!bytes) { settle_times(false); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = bytes.error(); return; }
         outcome.phase = LiveSavePhase::captured;
-        disk_saves_.push_back({token, std::move(request), std::move(bytes).value()}); disk_wake_.notify_one();
+        settle_times(true);
+        disk_saves_.push_back({token, std::move(request), std::move(bytes).value(), times}); disk_wake_.notify_one();
     }
 
     // Called under both session and publication locks, after the admitted save tick.
@@ -1944,6 +2014,11 @@ public:
                 if (auto saved = options_.step_driver->take_agreed_save()) {
                     const std::lock_guard lock(mutex_); publish_agreed_save(std::move(*saved));
                 }
+                // #8807: a match that ended can run no barrier; a save click waiting for one settles now.
+                if (options_.step_driver->saves_closed()) {
+                    const std::lock_guard lock(mutex_);
+                    settle_open_saves_locked(diagnostic("EAWR-SAVE-0103", "The match ended before the save could be agreed."));
+                }
                 if (!driven) {
                     const std::lock_guard lock(mutex_);
                     failure_ = driven.error();
@@ -2222,7 +2297,7 @@ public:
     bool settle_switch_{};                                                 // the host refused a campaign switch (WST-95)
     std::shared_ptr<const campaign::CampaignSwitchRequest> campaign_switch_pub_; // the request frame() publishes until settled
     std::thread thread_;
-    struct DiskSave { std::uint64_t token{}; LiveSaveRequest request; std::vector<std::uint8_t> bytes; };
+    struct DiskSave { std::uint64_t token{}; LiveSaveRequest request; std::vector<std::uint8_t> bytes; std::shared_ptr<SaveWriteTimes> times{}; };
     std::thread disk_thread_;
     std::condition_variable disk_wake_;
     bool disk_stopping_{};
@@ -2590,6 +2665,8 @@ core::Result<std::unique_ptr<LiveGameSession>> LiveGameSession::start(
         options.services = prepared->impl_->services;
         if (options.saves.directory.empty()) options.saves = prepared->impl_->saves;
         if (!options.saves.campaign) options.saves.campaign = prepared->impl_->saves.campaign; // #3035
+        if (options.load_note_sink && !prepared->impl_->restored.load_notes.empty())
+            options.load_note_sink(prepared->impl_->restored.load_notes); // #8946
         if (options.load_note_sink && !prepared->impl_->restored.mod_findings.empty()) {
             std::vector<core::LoadNote> notes;
             for (const auto& finding : prepared->impl_->restored.mod_findings) {
@@ -2629,6 +2706,24 @@ void LiveGameSession::presentation_ready() {
 }
 LiveGameSession::~LiveGameSession() { stop(); }
 std::uint64_t LiveGameSession::request_save(LiveSaveRequest request) {
+    // #8807: after a lost match this peer may still write its last agreed state. Take the simulation owner first (lock order:
+    // state_mutex_ before mutex_) and capture before the publication lock, so the UI never waits on it for the capture.
+    std::optional<core::Result<std::vector<std::uint8_t>>> local;
+    std::uint64_t local_tick{};
+    const auto& driver = impl_->options_.step_driver;
+    // A save already in flight, or a stopping session, refuses the request below: do not pay for a capture it would discard.
+    const bool refused_early = [&] {
+        const std::lock_guard lock(impl_->mutex_);
+        return impl_->stopping_ || std::any_of(impl_->save_outcomes_.begin(), impl_->save_outcomes_.end(), [](const auto& row) {
+            return row.second.phase == LiveSavePhase::requested || row.second.phase == LiveSavePhase::captured;
+        });
+    }();
+    if (!refused_early && driver && !driver->may_save(request.seat) && driver->local_save_open()
+        && !impl_->options_.saves.directory.empty() && save_detail::valid_name(request.name)) {
+        const std::lock_guard state_lock(impl_->state_mutex_);
+        local = impl_->capture_local_save(request);
+        if (impl_->session_) local_tick = impl_->session_->completed_tick();
+    }
     const std::lock_guard lock(impl_->mutex_);
     if (impl_->save_token_ >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return 0;
     const auto token = ++impl_->save_token_;
@@ -2636,10 +2731,19 @@ std::uint64_t LiveGameSession::request_save(LiveSaveRequest request) {
     const bool busy = std::any_of(impl_->save_outcomes_.begin(), impl_->save_outcomes_.end(), [](const auto& row) {
         return row.second.phase == LiveSavePhase::requested || row.second.phase == LiveSavePhase::captured;
     });
-    if (impl_->options_.step_driver && !impl_->options_.step_driver->may_save(request.seat)) {
-        outcome.phase = LiveSavePhase::rejected;
-        outcome.diagnostic = diagnostic("EAWR-PLATFORM-0600",
-            "This seat cannot save the multiplayer campaign.");
+    if (driver && !driver->may_save(request.seat)) {
+        if (local && !busy && !impl_->stopping_) {
+            outcome.local_continuation = true; outcome.completed_tick = local_tick;
+            if (!*local) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = local->error(); }
+            else {
+                outcome.phase = LiveSavePhase::captured;
+                impl_->disk_saves_.push_back({token, std::move(request), std::move(*local).value()});
+                impl_->disk_wake_.notify_one();
+            }
+        } else {
+            outcome.phase = LiveSavePhase::rejected;
+            outcome.diagnostic = diagnostic("EAWR-PLATFORM-0600", "This seat cannot save the multiplayer campaign.");
+        }
     } else if (impl_->stopping_ || impl_->ended_ || busy || impl_->options_.saves.directory.empty() || !save_detail::valid_name(request.name)) {
         outcome.phase = LiveSavePhase::rejected;
         outcome.diagnostic = diagnostic("EAWR-SAVE-0103", "Save unavailable, already in progress, or name invalid.");
@@ -2658,6 +2762,19 @@ std::uint64_t LiveGameSession::request_save(LiveSaveRequest request) {
         impl_->save_outcomes_.erase(old);
     }
     impl_->wake_.notify_all(); impl_->published_.notify_all(); return token;
+}
+bool LiveGameSession::cancel_save(const std::uint64_t token, std::string reason) {
+    const std::lock_guard lock(impl_->mutex_);
+    const auto found = impl_->save_outcomes_.find(token);
+    if (found == impl_->save_outcomes_.end() || found->second.phase != LiveSavePhase::requested) return false;
+    found->second.phase = LiveSavePhase::failed; found->second.diagnostic = diagnostic("EAWR-SAVE-0105", std::move(reason));
+    impl_->save_requests_.erase(token);
+    impl_->published_.notify_all();
+    return true;
+}
+bool LiveGameSession::leave_settled() const {
+    const auto driver = impl_->options_.step_driver; // set once at construction; the driver's own state is mutex-guarded
+    return !driver || driver->leave_settled();
 }
 std::vector<LiveSaveOutcome> LiveGameSession::save_outcomes() const {
     const std::lock_guard lock(impl_->mutex_); std::vector<LiveSaveOutcome> result;
@@ -2842,6 +2959,8 @@ std::shared_ptr<const CampaignLoadingView> LiveGameSession::loading(sim::galacti
     const std::lock_guard lock(impl_->mutex_);
     const auto& frame = impl_->frame_;
     if (!frame.latest || !frame.conflict) return {};
+    // #8821: nobody loads the battle until its join choice is decided; everyone then loads together.
+    if (battle_join_open(frame)) return {};
     const auto seats = frame.latest->seats();
     const auto local = std::find_if(seats.begin(), seats.end(), [seat](const auto& row) { return row.seat_id == seat; });
     if (local == seats.end() || !local->active || local->kind != galactic::SeatKind::human) return {};

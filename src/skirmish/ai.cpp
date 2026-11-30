@@ -3,6 +3,7 @@
 #include "eawr/skirmish/land_start.hpp"
 #include "eawr/skirmish/placement.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
+#include "eawr/sim/math/trig.hpp"
 
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "../script/foc/ai_equations.hpp"
@@ -36,6 +37,18 @@ numeric_value lua_float(std::uint32_t bits) {
     return numeric_value::from_repr(sign | (static_cast<std::uint64_t>(exponent - 127 + 1023) << 52) | (mantissa << 29));
 }
 
+// The rotation by `yaw` degrees about +Z (the TED yaw unchanged, as the map objects keep it).
+std::optional<sim::math::Quat> hint_yaw_rotation(const sim::math::Fixed yaw_degrees) {
+    const auto half_turn_degrees = sim::math::Fixed::from_integer(720);
+    if (!half_turn_degrees) return std::nullopt;
+    const auto turns = sim::math::divide(yaw_degrees, half_turn_degrees.value());
+    if (!turns) return std::nullopt;
+    const auto half = sim::math::wrap_turn(turns.value());
+    const auto facing = sim::math::normalize(sim::math::Quat{sim::math::Fixed{}, sim::math::Fixed{}, sim::math::sin_turn(half), sim::math::cos_turn(half)});
+    if (!facing) return std::nullopt;
+    return facing.value();
+}
+
 } // namespace
 
 script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inputs, const units::UnitTables& tables) {
@@ -51,9 +64,40 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         if (auto raised = battle::layer_position(*placement.position, placement.layer_z_adjust)) setup.special_weapon_source = raised.value();
         break;
     }
+    // BHR-01: the map's hint objects in record order. A placement is hint-bearing when its type carries the HINT behaviour
+    // or the map stores a non-empty hint string on it (stock scripts look up story zones and placed units by hint though
+    // their types lack the behaviour: docs/behaviour/battle-hint-radar-lua.md). One that became a simulation object at the
+    // start (a map object or placed force of the same record) is that object; the others are hidden view-only rows of the
+    // script world, referenced inside script::foc::hint_object_namespace by their position in this list. A placement
+    // without a resolved type, or a row-only one without a position, has no object to stand for.
+    for (const auto& placement : inputs.placements) {
+        if (!(placement.hint_behavior || !placement.hint.empty()) || placement.type.empty()) continue;
+        script::foc::AiHintObject object;
+        object.type = type_id(placement.type);
+        object.hint = placement.hint;
+        const auto placed = std::find_if(start.units.begin(), start.units.end(), [&](const battle::StartUnit& unit) {
+            return (unit.role == battle::UnitRole::map_object || unit.role == battle::UnitRole::placed)
+                && unit.record == placement.record && unit.type == placement.type;
+        });
+        if (placed != start.units.end()) {
+            object.entity = placed->state.entity_id;
+        } else {
+            if (!placement.position) continue;
+            object.entity = script::foc::hint_object_namespace | (static_cast<sim::EntityId>(setup.hint_objects.size()) + 1U);
+            // Raised by its own Layer_Z_Adjust like every map object (SK-05); the authored position when that does not convert.
+            const auto raised = battle::layer_position(*placement.position, placement.layer_z_adjust);
+            object.position = raised ? raised.value() : *placement.position;
+            if (placement.orientation_degrees)
+                if (const auto rotation = hint_yaw_rotation(placement.orientation_degrees->z)) object.rotation = *rotation;
+        }
+        setup.hint_objects.push_back(std::move(object));
+    }
+    setup.hint_objects_hosted = true;
     setup.perception.campaign_game = false; // SAE-01
     for (const auto& category : tables.categories) setup.content.categories.emplace(upper(category.name), category.value);
     for (const auto& property : tables.properties) setup.content.properties.emplace(upper(property.name), property.value);
+    for (std::uint32_t index = 0; index < tables.priority_sets.size(); ++index)
+        setup.content.priority_sets.emplace(upper(tables.priority_sets[index].id), index); // WTA-21
     for (const auto& projectile : tables.projectiles) {
         // WTA-34: the categories the engine's defensive ability queries test.
         std::uint32_t bits = 0;

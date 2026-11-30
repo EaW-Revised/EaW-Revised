@@ -133,6 +133,9 @@ bool GalacticMode::State::build_battle_dialog() {
             }
             return battle_choice_sink && battle_choice_sink(id, choice);
         });
+    battle_dialog->set_refused_press([this](std::uint64_t id, galactic_view::BattleChoice choice, bool already_sent) {
+        if (battle_refused_sink) battle_refused_sink(id, choice, already_sent);
+    });
     if (options.hud_provider && !options.hud_provider->battle_dialog(*this)) return false;
     return true;
 }

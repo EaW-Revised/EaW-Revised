@@ -188,6 +188,7 @@ void GalacticSaveControls::publish_save() {
     }
     request.presentation_hints = view_hints(std::move(hints));
     token_ = state_.game->request_save(std::move(request));
+    token_since_ = std::chrono::steady_clock::now();
     save_dialog_->frame->hide(); screen_ = Screen::escape;
     if (!state_.interactive) state_.game->advance_to(state_.game->completed_tick() + 1);
 }
@@ -346,13 +347,23 @@ void GalacticSaveControls::service() {
     if (pending_quick_load_ && modal_ == Modal::none && !listing_.valid() && !loading_.valid() && !token_ && !pending_loaded_child_) {
         pending_quick_load_ = false; load("Quick Save");
     }
+    // #8807: a multiplayer save waits for a barrier with every other peer. One that does not answer gives up, so the
+    // progress dialog (and with it Resume and the quit) is never held for ever.
+    if (token_ && state_.game && viewer::galactic::multiplayer_save_expired(state_.options.lan_match != nullptr,
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - token_since_).count())
+        && !state_.game->terminal_save_outcome(token_))
+        static_cast<void>(state_.game->cancel_save(token_, "Save failed: the other players did not answer in time."));
     if (token_ && state_.game) if (const auto terminal = state_.game->terminal_save_outcome(token_)) {
         const auto& outcome = *terminal;
         if (pending_autosave_quit_) {
             pending_autosave_quit_ = false; state_.leave_requested = true; // WGS-165/145: no toast, no hold-back
             quit_autosave_phase_ = outcome.phase;
         } else if (outcome.phase == platform::LiveSavePhase::completed) {
-            ++completed_saves_; show_modal(Modal::acknowledgement, localized("TEXT_SAVED_OK"));
+            ++completed_saves_;
+            // #8807: written from this PC's last agreed state after the match ended; the other players did not agree to it.
+            show_modal(Modal::acknowledgement, outcome.local_continuation
+                ? localized("TEXT_SAVED_OK") + "\nThe match ended, so this save is from this PC only. It loads as a single-player game."
+                : localized("TEXT_SAVED_OK"));
         } else show_modal(Modal::acknowledgement, outcome.diagnostic ? outcome.diagnostic->message : localized("TEXT_SAVE_FAILED"));
         token_ = 0;
     }

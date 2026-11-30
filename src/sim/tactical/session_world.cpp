@@ -228,6 +228,9 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 entry.weapon_delay = ability_factor(unit, AbilityModifier::weapon_delay);
                 entry.fire_rate = ion_fire_rate(unit.ion_stun, world.frame); // IS-06
                 entry.hold_fire = unit.hold_fire;
+                // WTA-21: a Set_Targeting_Priorities index the table does not hold (a hand-edited checkpoint) is ignored.
+                if (unit.script_view && unit.script_view->targeting_set && *unit.script_view->targeting_set < combat.priority_sets.size())
+                    entry.priority_override = unit.script_view->targeting_set;
                 // WFR-01: a hardpoint weapon's fire range grows by the summed category winners.
                 if (unit.upgrade_bonuses[6].raw() != 0)
                     entry.fire_range = math::Fixed::from_raw(math::Fixed::scale + unit.upgrade_bonuses[6].raw());

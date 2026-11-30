@@ -4,6 +4,7 @@
 // replay round trip; identical hashes at 1, 2, 4 and 8 workers.
 
 #include "../support/check.hpp"
+#include "campaign_shape.hpp"
 #include "eawr/sim/tactical/fighters.hpp"
 #include "tactical_ai_internal.hpp"
 #include "tactical_ai_world.hpp"
@@ -685,6 +686,39 @@ void test_named_handler_admission() {
         expect(observe(workers) == baseline, "AB-70: perturbed handler hashes agree at every worker count");
 }
 
+// #8858 / #7856: a Skirmish_Automatic ion handler admits a shot only in a standalone skirmish (SKAUTO-03); the
+// Space_Automatic control admits it in every mode. Shapes: skirmish, single-player campaign, multiplayer campaign live
+// (campaign binding plus a native scene with the multiplayer flag) and multiplayer campaign replay (scene only).
+void test_skirmish_automatic_by_mode() {
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    for (const auto mode : campaign_shape::all_modes) {
+        for (const bool skirmish_style : {true, false}) {
+            auto table = abilities({rebel});
+            table.profiles.front().special.front().style = skirmish_style
+                ? tactical::SpecialActivationStyle::skirmish_automatic : tactical::SpecialActivationStyle::space_automatic;
+            auto start = setup();
+            tactical::EconomyRules money;
+            campaign_shape::bind(start, money, mode);
+            auto made = tactical::TacticalSession::create(start, sensors(), durability(), motion(), std::nullopt,
+                combat(), {}, table, money);
+            expect(static_cast<bool>(made), "SKAUTO-03: the ion mode fixture creates");
+            if (!made) continue;
+            auto world = std::move(made).value();
+            expect(world.submit(shot(0, 0, container, frigate)).has_value(), "SKAUTO-03: the manual ion shot submits");
+            bool active = false;
+            for (unsigned tick = 0; tick < 8; ++tick) {
+                const auto step = world.step(executor);
+                expect(static_cast<bool>(step), "SKAUTO-03: the ion mode fixture steps");
+                if (!step) break;
+                active = active || world.ability_state(container)->slots.front().active;
+            }
+            const bool serves = skirmish_style ? campaign_shape::admits_skirmish_automatic(mode) : true;
+            expect(active == serves, serves ? "SKAUTO-03: the ion handler admits the shot in this mode"
+                : "SKAUTO-03: a Skirmish_Automatic ion handler never admits a shot in a galactic-launched battle");
+        }
+    }
+}
+
 void test_workers() {
     const eawr::sim::InlineExecutor inline_executor;
     const auto reference = run({shot(1, 1, container, frigate)}, {rebel}, inline_executor, 300);
@@ -699,6 +733,7 @@ void test_workers() {
 
 int main() {
     test_named_handler_admission();
+    test_skirmish_automatic_by_mode();
     test_player_shot();
     test_rejections();
     test_new_orders();

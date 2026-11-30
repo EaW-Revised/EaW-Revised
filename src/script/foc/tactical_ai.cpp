@@ -103,7 +103,9 @@ class FreestoreEngine final : public authoritative::ScriptEngine, public tactica
 public:
     FreestoreEngine(HostPtr host, std::shared_ptr<ai::Engine> goals, std::string closure,
         std::vector<std::string> notes)
-        : host_(std::move(host)), goals_(std::move(goals)), closure_(std::move(closure)), startup_notes_(std::move(notes)) {}
+        : host_(std::move(host)), goals_(std::move(goals)), closure_(std::move(closure)), startup_notes_(std::move(notes)) {
+        hint_rows_ = build_hint_rows(host_->setup);
+    }
 
     bool supports_battle_ai(const tactical::PlayerId player) const noexcept override {
         const auto found = host_->players.find(player);
@@ -115,7 +117,7 @@ public:
         scripts_ = &scripts;
         host_->world = &world;
         host_->snapshot = world.snapshot();
-        host_->view = build_view(world, *host_->snapshot);
+        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_);
         const sim::InlineExecutor executor;
         // A root chunk may create threads before Base_Definitions/Object are
         // delivered. Fresh attachments still initialize at the first barrier.
@@ -207,7 +209,7 @@ public:
     }
 
     core::Result<void> initialize_fresh(const tactical::TacticalSession& world, ScriptScheduler& scripts) override {
-        host_->view = build_view(world, *world.snapshot());
+        host_->view = build_view(world, *world.snapshot(), nullptr, hint_rows_);
         host_->world = &world;
         host_->snapshot = world.snapshot();
         std::uint64_t sequence = 0;
@@ -273,7 +275,7 @@ public:
             || has_scoring != unsigned(bool(host_->setup.scoring)) || has_goals != unsigned(bool(goals_))
             || (!has_scoring && !scoring.empty()) || (!has_goals && !native.empty())) return refuse();
         host_->world = &world; host_->snapshot = world.snapshot();
-        host_->view = build_view(world, *host_->snapshot);
+        host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_);
         if (goals_) {
             const std::vector<std::uint8_t> state(native.begin(), native.end());
             if (auto restored = goals_->restore_tactical_native(state, content, scripts); !restored) return restored;
@@ -346,7 +348,7 @@ public:
         executor_ = &executor;
         host_->view = [&] {
             core::tick_profile::Scope scope("serial.ai.view");
-            return build_view(world, *tick.snapshot, &executor);
+            return build_view(world, *tick.snapshot, &executor, hint_rows_);
         }();
         host_->world = &world;
         host_->snapshot = tick.snapshot;
@@ -582,6 +584,7 @@ private:
 
     HostPtr host_;
     std::shared_ptr<ai::Engine> goals_;
+    std::shared_ptr<const std::vector<ViewUnit>> hint_rows_;
     std::string closure_;
     ai::StaggeredServiceClock staggered_clock_;
     LuaNumber staggered_resume_shift_{}; // derived each turn, never continuation state
@@ -830,7 +833,7 @@ core::Result<PreparedAiSession> prepare_session(
             std::sort(omitted_types.begin(), omitted_types.end());
             if (auto admitted = session.omit_object_script_decisions(omitted_types); !admitted) return admitted;
         }
-        for (const std::string_view verb : {verb_move, verb_face, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_take_damage, verb_teleport_and_face, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
+        for (const std::string_view verb : {verb_move, verb_face, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
             if (auto added = session.register_verb(verb, translate_order); !added) return added;
         }
         if (auto added = session.register_presentation_verb(verb_letter_box); !added) return added;

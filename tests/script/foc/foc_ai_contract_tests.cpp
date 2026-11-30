@@ -834,6 +834,23 @@ std::shared_ptr<Host> make_tactical_host() {
         report.commands.push_back(std::move(command));
         static_cast<void>(engine.after_service(report));
     }
+    std::vector<authoritative::ScriptCommand> EngineContractAccess::targeting_priorities(Engine& engine, std::int64_t frame, std::uint32_t set, const std::string& kind, const std::string& filter) {
+        engine.frame_ = frame;
+        authoritative::ServiceReport report;
+        authoritative::ScriptCommand command;
+        command.issuer = first_plan_instance;
+        command.verb = std::string(verb_ai);
+        using authoritative::Value;
+        command.arguments = {Value::text("targeting_priorities"), Value{authoritative::Handle{handle_taskforce, 1}},
+            Value::number(numeric::LuaNumber(static_cast<std::int64_t>(set))), Value::text(kind), Value::text(filter)};
+        report.commands.push_back(std::move(command));
+        static_cast<void>(engine.after_service(report));
+        // after_service hands the orders the request issued back in the report, in place of the request.
+        std::vector<authoritative::ScriptCommand> issued;
+        for (auto& order : report.commands)
+            if (order.verb == verb_set_targeting_set) issued.push_back(std::move(order));
+        return issued;
+    }
     void EngineContractAccess::positioning_service(Engine& engine, std::int64_t frame) {
         engine.frame_ = frame;
         engine.service_attack_positioning();
@@ -2426,6 +2443,7 @@ int main(int argc, char** argv) {
     attack_positioning();
     order_locks();
     order_locks_suspended();
+    taskforce_targeting_priorities();
     target_choice();
     reachable_target_contract();
     retail_soft_error_contract();

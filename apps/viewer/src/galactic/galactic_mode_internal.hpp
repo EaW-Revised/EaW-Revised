@@ -1,5 +1,6 @@
 #pragma once
 #include "galactic_memory.hpp"
+#include "eawr/diagnostics/heap_compaction.hpp"
 #include "../diag_hub_host.hpp"
 #include "../camera_pointer_hold.hpp"
 #include "../battle_cursor.hpp"
@@ -1285,6 +1286,7 @@ struct GalacticMode::State final {
     void capture_arrival_cinematic_frame(std::uint32_t frame);
     void request_retreat(sim::tactical::RetreatAction action);
     std::function<bool(std::uint64_t, galactic_view::BattleChoice)> battle_choice_sink;
+    std::function<void(std::uint64_t, galactic_view::BattleChoice, bool)> battle_refused_sink; // #8802: a press that was not dispatched
     galactic_view::VoteTrace vote_trace; // #8353
     bool vote_trace_open{};
     std::function<std::string(std::string_view)> battle_text;
@@ -1404,6 +1406,10 @@ struct GalacticMode::State final {
     std::chrono::steady_clock::time_point returned_at{};
     std::uint64_t child_ready_tick{};
     bool returned{};
+    // PF #8580: the one heap compaction after a return runs on its own worker (heap_compaction); the frame loop only
+    // starts it and reads its end (heap_compaction_mark_due). Presentation side: no simulation state is read or written.
+    std::unique_ptr<diagnostics::HeapCompactionRunner> heap_compaction;
+    bool heap_compaction_mark_due{};
     double battle_load_ms{};
     std::uint64_t galaxy_memory{}, combined_memory{}, return_memory{};
     std::uint64_t galaxy_video_memory{}, combined_video_memory{}, return_video_memory{};
@@ -1482,6 +1488,7 @@ struct GalacticMode::State final {
     // True while the loading or tactical scene owns the frame.
     [[nodiscard]] bool process_handoff(double delta);
     [[nodiscard]] bool process_battle_transition(double delta);
+    void start_heap_compaction();
     void release_battle_presentation();
     // #3270/#3272: a window resize during the campaign loading screen or battle reaches both.
     void sync_battle_viewport();

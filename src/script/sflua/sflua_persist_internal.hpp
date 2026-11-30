@@ -46,6 +46,9 @@ struct PersistAccess {
 
 namespace persist_internal {
 
+// The integer a number holds exactly, if it is one in [low, high] (sflua_persist_graph.cpp).
+bool whole_number(::std::uint64_t bits, int low, int high, int& out) noexcept;
+
 enum Kind : ::std::uint8_t {
     kind_string = 1,
     kind_table = 2,
@@ -133,7 +136,8 @@ struct IrGraph {
 
 class GraphSaver {
 public:
-    GraphSaver(Sandbox::Impl& sandbox, const CFunctionTable& functions) noexcept;
+    GraphSaver(Sandbox::Impl& sandbox, const CFunctionTable& functions,
+               const ::std::vector<::std::uint32_t>* binding_inverse = nullptr) noexcept;
 
     bool run(persist::ByteWriter& out, ::std::string& error);
 
@@ -177,6 +181,7 @@ private:
 
     Sandbox::Impl& sandbox_;
     const CFunctionTable& functions_;
+    const ::std::vector<::std::uint32_t>* binding_inverse_{};
     ::std::vector<Entry> objects_;
     ::std::unordered_map<const void*, ::std::uint32_t> ids_;
     ::std::unordered_map<const UpVal*, ::std::pair<::std::uint32_t, ::std::uint32_t>> open_;

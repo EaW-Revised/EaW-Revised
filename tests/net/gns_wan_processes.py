@@ -28,6 +28,12 @@ def main():
     parser.add_argument("--queue", type=int, default=4)
     parser.add_argument("--bytes-per-second", type=int, default=125000)
     parser.add_argument("--bulk-bytes", type=int, default=0)
+    # Fails the run when a bulk transfer takes longer than this (the send-rate floor regression guard).
+    # Lifts the link floor before the bulk send, as a save transfer does (0: leave the configured 64 KiB/s minimum).
+    parser.add_argument("--bulk-floor", type=int, default=0)
+    parser.add_argument("--max-bulk-ms", type=int, default=0)
+    # Measurement mode: lower/raise a live link's send-rate bounds and time one frame per step (prints STEP lines).
+    parser.add_argument("--rate-probe", action="store_true")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     processes = []
@@ -37,9 +43,11 @@ def main():
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     def start(name, role, port):
-        command = [args.executable, "--wan", role, str(port), str(args.ticks)]
+        command = [args.executable, "--wan-rate-probe" if args.rate_probe else "--wan", role, str(port), str(args.ticks)]
         if args.bulk_bytes:
             command.append(str(args.bulk_bytes))
+            if args.bulk_floor:
+                command.append(str(args.bulk_floor))
         process = subprocess.Popen(command,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    stdin=subprocess.DEVNULL, creationflags=flags)
@@ -142,6 +150,11 @@ def main():
                 match = re.search(r"^BULK bytes=(\d+) elapsed_ms=(\d+)$", "".join(lines), re.MULTILINE)
                 if match:
                     report.setdefault("bulk", {})[name] = {"bytes": int(match[1]), "elapsed_ms": int(match[2])}
+                floor = re.search(r"^FLOOR requested=(\d+) rate_before=(\d+) rate_after=(\d+) ping_ms=(-?\d+) controlled=(\d)$",
+                                  "".join(lines), re.MULTILINE)
+                if floor:
+                    report.setdefault("floor", {})[name] = dict(zip(
+                        ("requested", "rate_before", "rate_after", "ping_ms", "controlled"), map(int, floor.groups())))
             print(json.dumps(report, indent=2))
             if args.out:
                 args.out.mkdir(parents=True, exist_ok=True)
@@ -150,6 +163,17 @@ def main():
                     (args.out / f"{name}.log").write_text("".join(lines))
             if any(process.returncode for process in processes) or len(results) != 2:
                 return 1
+            if args.bulk_floor:
+                rows = report.get("floor", {})
+                if len(rows) != 2 or not all(row["controlled"] and row["rate_after"] >= args.bulk_floor for row in rows.values()):
+                    raise RuntimeError(f"the floor did not re-seed the live link: {rows}")
+            if args.max_bulk_ms:
+                bulk = report.get("bulk", {})
+                if len(bulk) != 2:
+                    raise RuntimeError("WAN bulk elapsed time missing from a peer")
+                slow = {name: row["elapsed_ms"] for name, row in bulk.items() if row["elapsed_ms"] > args.max_bulk_ms}
+                if slow:
+                    raise RuntimeError(f"WAN bulk transfer slower than {args.max_bulk_ms} ms: {slow}")
             if results["host"]["hash"] != results["client"]["hash"]:
                 raise RuntimeError("WAN canonical input hashes differ")
             return 0

@@ -111,7 +111,7 @@ class LandViewportGpu(unittest.TestCase):
         driver.write_text(DRIVER, encoding="utf-8")
         report = directory / "view.json"
         map_name = "_mp_land_naboo.ted" if domain == "land" else "_mp_space_coruscant.ted"
-        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--render-thread", "safe",
+        command = [os.environ["EAWR_GODOT_EXECUTABLE"],
                    "--resolution", f"{size[0]}x{size[1]}", "--max-fps", "30",
                    "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
                    "--eawr-map", "data/art/maps/" + map_name,

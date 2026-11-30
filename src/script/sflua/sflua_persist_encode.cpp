@@ -3,11 +3,14 @@
 #include "sflua_persist_internal.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace eawr::script::EAWR_SFLUA_NAMESPACE {
 namespace persist_internal {
 
-GraphSaver::GraphSaver(Sandbox::Impl& sandbox, const CFunctionTable& functions) noexcept : sandbox_(sandbox), functions_(functions) {}
+GraphSaver::GraphSaver(Sandbox::Impl& sandbox, const CFunctionTable& functions,
+                       const ::std::vector<::std::uint32_t>* binding_inverse) noexcept
+    : sandbox_(sandbox), functions_(functions), binding_inverse_(binding_inverse) {}
 
 bool GraphSaver::run(persist::ByteWriter& out, ::std::string& error) {
         lua_State* state = sandbox_.state;
@@ -110,9 +113,27 @@ void GraphSaver::write_object(persist::ByteWriter& out, ::std::uint32_t id) {
         }
         case kind_c_function: {
             const CClosure& closure = static_cast<const Closure*>(entry.object)->c;
-            out.text(functions_.find(closure.f)->name);
+            const CFunctionEntry* function = functions_.find(closure.f);
+            out.text(function->name);
             out.u8(closure.nupvalues);
-            for (int index = 0; index < closure.nupvalues; ++index) write_value(out, &closure.upvalue[index]);
+            const bool binding_number = binding_inverse_ != nullptr && closure.nupvalues != 0 &&
+                                        (function->shape == UpvalueShape::binding_index || function->shape == UpvalueShape::bound_method);
+            for (int index = 0; index < closure.nupvalues; ++index) {
+                if (index == 0 && binding_number) {
+                    // #8946: the binding number the older save used for this running binding.
+                    int running = 0;
+                    if (!ttisnumber(&closure.upvalue[0]) ||
+                        !whole_number(nvalue(&closure.upvalue[0]).repr, 0, static_cast<int>(binding_inverse_->size()) - 1, running) ||
+                        (*binding_inverse_)[static_cast<::std::size_t>(running)] == ::std::numeric_limits<::std::uint32_t>::max()) {
+                        fail("a binding the older save did not have is in the graph");
+                        return;
+                    }
+                    out.u8(tag_number);
+                    out.u64(lua_Number(static_cast<int>((*binding_inverse_)[static_cast<::std::size_t>(running)])).repr);
+                    continue;
+                }
+                write_value(out, &closure.upvalue[index]);
+            }
             return;
         }
         case kind_userdata:
@@ -178,14 +199,15 @@ void GraphSaver::write_object(persist::ByteWriter& out, ::std::uint32_t id) {
 
 using namespace persist_internal;
 
-bool save_graph(Sandbox& sandbox, const CFunctionTable& functions, persist::ByteWriter& out, ::std::string& error) {
+bool save_graph(Sandbox& sandbox, const CFunctionTable& functions, persist::ByteWriter& out, ::std::string& error,
+                const ::std::vector<::std::uint32_t>* binding_inverse) {
     Sandbox::Impl& impl = PersistAccess::impl(sandbox);
     if (impl.fault != SandboxFault::none || !impl.sort_scratch.empty() || impl.identity_suspended != 0 ||
         !impl.deep_stacks.empty() || impl.host_calls != 0 || impl.memory_suspended != 0) {
         error = "the state is faulted or inside a call";
         return false;
     }
-    GraphSaver saver(impl, functions);
+    GraphSaver saver(impl, functions, binding_inverse);
     return saver.run(out, error);
 }
 

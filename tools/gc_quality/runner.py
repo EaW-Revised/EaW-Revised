@@ -115,7 +115,9 @@ def client_command(job: dict, plan: dict, job_dir: Path) -> list[str]:
     command = [sys.executable, str(ROOT / "tools" / "offload" / "windows_build.py"), "--dirty",
                "--preset", "windows-msvc-ninja", "--target", "galactic_ai_campaign_tests", "--game-data",
                "--ctest-regex", regex, "--ctest-verbose", "--validation", "batch", "--no-werror-probe", "--no-probe-build",
-               "--lock-timeout", "28800", "--timeout", str(timeout), "--out", str(job_dir)]
+               "--lock-timeout", "28800", "--timeout", str(timeout), "--out", str(job_dir),
+               # --dirty MSVC game-data runs have no cross form: the old Windows-pool queue on purpose.
+               "--windows-pool-ok", "gc quality sweep: --dirty msvc game-data run"]
     for host in job["host"].split(","):  # a preference list, like windows_build.py --host (repeatable)
         command += ["--host", host]
     if plan.get("strict_probe_base"):

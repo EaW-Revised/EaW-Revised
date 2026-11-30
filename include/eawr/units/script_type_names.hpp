@@ -11,7 +11,8 @@ namespace eawr::vfs { class Vfs; }
 
 namespace eawr::units {
 
-// SSU-09: the type names a mounted script corpus passes to Find_Object_Type as one string literal. The scan covers the
+// SSU-09/SSU-10: the type names a mounted script corpus passes to Find_Object_Type as one string literal, or as the first string
+// literal of Create_Generic_Object. The scan covers the
 // effective Lua files under the directories a tactical session of the domain mounts (see script_type_directories:
 // Library, GameObject, FreeStore, Miscellaneous and the domain's AI mode directory; never Story or Interventions, which only
 // the galactic story host runs), skips comments and other strings, and

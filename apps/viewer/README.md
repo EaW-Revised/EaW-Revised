@@ -429,7 +429,7 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
 - `--eawr-live-capture-frames a,b,...`: captures by frame after the warm-up, as
   `<capture stem>_fNNNN.png` (what a paused battle shows).
 - `--eawr-perf-no-render-timing` (with `--eawr-perf-trace`): skip the per-frame render-time queries and never ask the engine to
-  measure the root viewport. With the Separate render thread (the default; `--render-thread safe` opts out) those queries make the engine synchronize with
+  measure the root viewport. With the Separate render thread (the only mode) those queries make the engine synchronize with
   the render thread on every frame, so a trace taken with them distorts the frames it records. The `render_cpu_ms` and `render_gpu_ms`
   columns stay in the header and are empty (not measured); everything else is unchanged, and without the flag the trace is as before.
 - `--eawr-frame-diag` (legacy EAWR-8058) (P3; `--eawr-frame-diag-csv <path>` writes the joined frames, `--eawr-frame-diag-calibrate` reads the

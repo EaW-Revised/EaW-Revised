@@ -27,6 +27,7 @@
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "galactic_ai_world.hpp"
+#include "galactic_ai_actions.hpp"
 #include "../../src/campaign/galactic_ai_usability.hpp"
 #include "eawr/campaign/live_conflict.hpp"
 #include "eawr/campaign/space_entry.hpp"
@@ -77,6 +78,21 @@ int run_all() {
         eawr::data::retail::boolean(fog->text).value(), gc::galactic_max_objects, gc::galactic_max_objects, "Normal_Default",
         ga::retail_service_periods, ga::standard_async_schedule));
     galactic_campaign_gate::check(!setup->lifecycle.players.empty(), "the stock campaign has AI players");
+    {
+        // #8877 (GOL-19): the story scripts' Find_All_Objects_Of_Type vocabulary and the unplaced types follow their one reason (object
+        // scripts, or a story/library module naming the call), and the content identity hashes the unplaced list exactly when it exists.
+        const bool object_reason = setup->object_scripts && !setup->object_scripts->types().empty();
+        const bool story_reason = setup->story_scripts && setup->story_scripts->uses_object_query();
+        const bool unplaced = !setup->story_players.unplaced_types.empty();
+        galactic_campaign_gate::check(!story_reason && setup->story_players.object_query_catalog == nullptr,
+            "stock names no Lua story script, so the story query vocabulary stays off");
+        galactic_campaign_gate::check(unplaced == (object_reason || story_reason),
+            "the unplaced types are built exactly when object scripts or a story module name the query");
+        galactic_campaign_gate::check((setup->story_players.object_query_catalog != nullptr) == story_reason,
+            "the story host gets the query vocabulary exactly when a story module names the call");
+        galactic_campaign_gate::check((setup->content_identity_detail.find("unplaced-types=") != std::string::npos) == unplaced,
+            "the content identity hashes the unplaced types exactly when the list exists");
+    }
     auto observed = std::make_shared<galactic_campaign_gate::Observations>();
     const auto services = must(cp::prepare_live_campaign_services(files, loaded.catalog, data, types, plan, "Normal_Default"));
     auto root_owner = must(cp::CampaignRoot::create(plan, services));
@@ -103,6 +119,13 @@ int run_all() {
     // The failing step: installing the native AI builds the galactic scripts, and a duplicate binding fails right here.
     must(configuration.configure_native_ai(*root_owner.game()));
     galactic_campaign_gate::check(observed->runtimes.size() == 1, "the stock campaign start owns one galactic AI runtime");
+    // #8911/#8947: the production runtime binds the stale-actor reconcile next to its reference validator, so a saved retained
+    // actor the world no longer holds is dropped on load there (stub-validator fixtures leave it unbound).
+    {
+        const auto started = observed->runtimes.front().actions.lock();
+        galactic_campaign_gate::check(started && started->qualified_freestore_available() && started->reconciles_stale_freestore(),
+            "the stock galactic AI binds the stale-actor reconcile with its freestore reference validator");
+    }
     for (std::uint64_t tick = 1; tick <= 8; ++tick) must(root_owner.game()->step(*setup->executor));
     std::cout << "GCAI-RUNTIME-START stock campaign started and stepped 8 ticks" << std::endl;
 
@@ -151,6 +174,11 @@ int run_all() {
                 "a load reproduces the saved checkpoint bytes (tick " + std::to_string(game.completed_tick()) + ")");
             galactic_campaign_gate::check(natives(restored.session) == saved_natives,
                 "a load reproduces the saved perception and native bytes (tick " + std::to_string(game.completed_tick()) + ")");
+            {
+                const auto loaded = observed->runtimes.back().actions.lock();
+                galactic_campaign_gate::check(loaded && loaded->reconciles_stale_freestore(),
+                    "a loaded stock galactic AI binds the stale-actor reconcile too (tick " + std::to_string(game.completed_tick()) + ")");
+            }
             branches.push_back({game.completed_tick(), workers, std::move(executor), std::move(restored), observed->runtimes.back(), 0});
         }
     };
@@ -196,6 +224,34 @@ int run_all() {
     constexpr std::uint64_t window_saves = 16;   // the first save tick and every tick of the async window after it
     constexpr std::uint64_t compared_ticks = 30; // per branch: past the next async publication, where the AI-owned digests surface
     const std::array<std::size_t, 1> one_worker{1};
+    // #8952: the integrity check accepts the restore's own documented drop of a stale AI actor; it must still refuse every other
+    // difference. A saved game whose AI section, or whose multiplayer-resume section, was changed by one byte and sealed again does
+    // not load; the untouched save does.
+    {
+        namespace ck = eawr::checkpoint;
+        const auto untouched = must(ck::save_game_checkpoint(game, identities));
+        const auto loads = [&](const std::vector<std::uint8_t>& file) {
+            eawr::platform::ThreadWorkerAdapter executor(1);
+            return static_cast<bool>(ck::load_game_checkpoint(file, identities, configuration.restore, executor));
+        };
+        const auto tampered = [&](ck::SectionId id, std::size_t offset_from_end) {
+            auto parsed = must(ck::parse_checkpoint(untouched));
+            bool touched = false;
+            for (auto& section : parsed.sections)
+                if (section.id == static_cast<std::uint16_t>(id) && section.bytes.size() > offset_from_end) {
+                    section.bytes[section.bytes.size() - 1 - offset_from_end] ^= 0x01; touched = true;
+                }
+            return std::pair{touched, must(ck::write_checkpoint(parsed))};
+        };
+        galactic_campaign_gate::check(loads(untouched), "the untouched save loads (control for the tamper checks)");
+        const auto ai_flip = tampered(ck::SectionId::galactic_ai, 0);
+        galactic_campaign_gate::check(ai_flip.first && !loads(ai_flip.second), "an AI section changed by one byte, sealed again, does not load");
+        const auto ai_middle = tampered(ck::SectionId::galactic_ai, 4096);
+        galactic_campaign_gate::check(ai_middle.first && !loads(ai_middle.second), "an AI section changed by one byte inside its state does not load");
+        const auto resume_flip = tampered(ck::SectionId::multiplayer_resume, 20);
+        if (resume_flip.first) galactic_campaign_gate::check(!loads(resume_flip.second), "a resume section changed by one byte, sealed again, does not load");
+        std::cout << "GCAI-RUNTIME-START tamper checks: ai=" << ai_flip.first << " ai_state=" << ai_middle.first << " resume=" << resume_flip.first << std::endl;
+    }
     save_and_load(eawr::platform::determinism_worker_counts());
     while (!branches.empty()) {
         const auto control = must(game.step(*setup->executor));

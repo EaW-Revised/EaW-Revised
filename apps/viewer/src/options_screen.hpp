@@ -208,6 +208,11 @@ private:
     int keyboard_page_{1};
     // The binding waiting for a key: a selection action (0, 1) or the galactic build tray key (GBT-07).
     static constexpr std::size_t build_tray_capture = presentation::ui::selection_commands.size();
+    // DC-2: the developer console's key, captured like the tray key (a key press only, no modifiers).
+    static constexpr std::size_t console_capture = build_tray_capture + 1;
+    [[nodiscard]] static constexpr bool key_only_capture(const std::size_t action) noexcept {
+        return action == build_tray_capture || action == console_capture;
+    }
     std::optional<std::size_t> capturing_;
     std::string selection_message_;        // the Controls page's binding status line
     int performance_scroll_{};

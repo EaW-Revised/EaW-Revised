@@ -33,6 +33,7 @@ struct BattleResults {
     std::string picture; // WBF-54: local faction outcome art; presentation only.
     std::string scoring_diagnostic;
     std::string status_message; // LAN departure reason in the results header
+    bool cheats_used{}; // DC-4 #8372: the battle used debug commands; the results screen says so
     friend bool operator==(const BattleResults&, const BattleResults&) = default;
 };
 

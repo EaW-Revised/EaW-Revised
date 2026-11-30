@@ -279,6 +279,13 @@ void retreat_button() {
     view.refusal = RetreatRefusal::none;
     expect(ui::retreat_button_view(view, 400, false) == ui::RetreatButtonView{true, false, 1.0},
         "HCB-15b: an eligible player gets an enabled button without a dial");
+    {
+        // #8823 (owner rule 1): a joiner barred from the side's retreat gets a disabled, non-flashing button with the reason flag.
+        const auto barred = ui::retreat_button_view(view, 400, false, false);
+        expect(!barred.enabled && !barred.flashing && barred.joiner_barred
+            && ui::retreat_button_view(view, 400, false, true) == ui::retreat_button_view(view, 400, false),
+            "#8823: a barred joiner's retreat button is disabled with the reason; an allowed seat is unchanged");
+    }
     expect(ui::retreat_button_view(view, 400, true) == ui::RetreatButtonView{},
         "HCB-15b: a decided battle disables the button");
     for (const auto refusal : {RetreatRefusal::prevention, RetreatRefusal::superweapon, RetreatRefusal::other_player}) {

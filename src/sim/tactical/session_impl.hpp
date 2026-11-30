@@ -141,7 +141,7 @@ public:
     [[nodiscard]] LiveUnit new_unit(const UnitState& unit, const std::uint64_t frame) const;
 
     [[nodiscard]] std::vector<std::size_t> radar_slots(TypeId type) const;
-    [[nodiscard]] bool radar_mode_multiplayer() const;
+    [[nodiscard]] bool skirmish_automatic_admitted() const;
     void record_radar_applied(NamedAbilityLocks&, PlayerId owner, TypeId type) const;
     [[nodiscard]] core::Result<std::vector<SnapshotPlayer>> publish_named_abilities(
         std::vector<LiveUnit>& units, const NamedAbilityLocks&, const RadarRoster&, const PartitionExecutor&) const;

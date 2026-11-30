@@ -195,6 +195,9 @@ struct EngineContractAccess {
     static void positioning_fixture(Engine& engine);
     // The plan script's Enable_Attack_Positioning request, as after_service takes it.
     static void enable_positioning(Engine& engine, std::int64_t frame, bool on);
+    // The plan script's TaskForce Set_Targeting_Priorities request (WTA-21): set index, filter kind (none, mask, type) and filter.
+    // It returns the set orders after_service hands back in the report.
+    static std::vector<authoritative::ScriptCommand> targeting_priorities(Engine& engine, std::int64_t frame, std::uint32_t set, const std::string& kind, const std::string& filter);
     static void positioning_service(Engine& engine, std::int64_t frame);
     static void positioning_point_order(Engine& engine, const math::Vec3& point);
     static void positioning_script_point_order(Engine& engine, const math::Vec3& point);
@@ -414,6 +417,7 @@ void installed_galactic_freestore();
 void attack_positioning();
 void order_locks();
 void order_locks_suspended();
+void taskforce_targeting_priorities();
 void target_choice();
 void threat_decay_constant();
 void proximity_contracts();

@@ -311,7 +311,15 @@ core::Result<MotionProfile> TacticalSession::Impl::limits_of(const LiveUnit& uni
             math::Fixed::from_raw(math::Fixed::scale + unit.upgrade_bonuses[5].raw()));
         if (!upgraded_speed) return core::Result<MotionProfile>::failure(upgraded_speed.error());
         factor = upgraded_speed.value();
-        auto limits = scaled_profile(*motion.find(unit.state.type_id), factor);
+        // SMS-01: a script override replaces the type's Max_Speed before the factors above apply.
+        const auto* base = motion.find(unit.state.type_id);
+        MotionProfile overridden;
+        if (unit.script_view && unit.script_view->max_speed_override) {
+            overridden = *base;
+            overridden.max_speed = *unit.script_view->max_speed_override;
+            base = &overridden;
+        }
+        auto limits = scaled_profile(*base, factor);
         // IS-05: an ion stun cuts the maximum speed only (the ability phase clears an ended stun
         // before any plan of its tick).
         if (limits && unit.ion_stun) {
@@ -541,7 +549,8 @@ bool TacticalSession::Impl::target_hardpoint_standing(const LiveUnit& target, co
 math::Vec3 TacticalSession::Impl::approach_point(const LiveUnit& unit, const bool guard, const LiveUnit& target,
     const detail::CombatUnit* target_view, const std::uint32_t hardpoint) const {
         if (guard || target_view == nullptr) return target.state.position;
-        return detail::ordered_aim_point(&combat, combat.find(unit.state.type_id), *target_view, unit.state.position, hardpoint);
+        return detail::ordered_aim_point(&combat, combat.find(unit.state.type_id), *target_view, unit.state.position, hardpoint,
+            unit.script_view ? unit.script_view->targeting_set : std::nullopt);
     }
 
 core::Result<math::Vec3> TacticalSession::Impl::movement_end(const LiveUnit& unit) {

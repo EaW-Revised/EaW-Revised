@@ -98,29 +98,32 @@ void Engine::prepare_station_levels(const sim::PartitionExecutor* executor) {
 
 Real Engine::station_base_level(tactical::PlayerId id) const {
     if (!host_->economy(id) || !host_->world) return real(host_->setup.perception.base_level);
-    // SAE-02: first qualifying station in player order then entity order;
-    // a dead/damaged station still wins over any later, higher station.
+    // SAE-02 / #9007: retail's BaseLevel loops every allied qualifying starbase with no early
+    // exit, so the LAST one (player order, then entity order) supplies the level, even when
+    // an earlier station is higher or the last one is damaged.
     if (station_levels_) {
+        std::optional<Real> result;
         for (const auto& owner : host_->world->players()) {
             if (!host_->allied(id, owner.player_id)) continue;
             for (const auto& station : *station_levels_)
-                if (station.owner == owner.player_id) return station.level;
+                if (station.owner == owner.player_id) result = station.level;
         }
-        return Real{};
+        return result.value_or(Real{});
     }
     // Queries outside the ordered barrier retain live semantics. In particular,
     // a staged removal or content edit cannot leave a stale prepared answer.
     const auto units = host_->world->units();
+    std::optional<Real> result;
     for (const auto& owner : host_->world->players()) {
         if (!host_->allied(id, owner.player_id)) continue;
         for (const auto& unit : units) {
             if (unit.owner != owner.player_id) continue;
             const auto* type = host_->type(unit.type_id);
             if (type && type->star_base && type->unit_ai && !type->capture_point)
-                return station_level(*host_, *type, unit.entity_id);
+                result = station_level(*host_, *type, unit.entity_id);
         }
     }
-    return Real{};
+    return result.value_or(Real{});
 }
 
 // ---- Threat grid ----------------------------------------------------------------------------

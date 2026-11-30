@@ -147,18 +147,18 @@ int main() {
     eawr::skirmish::drop_skipped_setup(clean, {});
     check(clean == filtered, "clean content retains exact setup bytes");
 
-    // Synthetic authored ability error: both a direct ship launch and a squadron of
-    // rejected craft must disappear from the actual spawner rules, including reserves.
+    // Synthetic unreadable content: both a direct ship launch and a squadron of rejected craft must disappear from
+    // the actual spawner rules, including reserves. Unit-type policy (SKP): no ability or combat value rejects a type
+    // any more, so the rejections are seeded as the diagnostics a loader would publish for data it cannot read.
     namespace t = eawr::sim::tactical;
     using Fixed = eawr::sim::math::Fixed;
     eawr::units::UnitTables tables;
     eawr::units::UnitType bad;
     bad.id = "Bad_Ship";
     bad.hull = Fixed::from_raw(100 * Fixed::scale);
-    eawr::units::Ability ability;
+    eawr::units::Ability ability; // reused below as an authored row with an invalid speed multiplier
     ability.type = "DEFEND";
     ability.modifiers.push_back({"SPEED_MULTIPLIER", Fixed::from_raw(-Fixed::scale)});
-    bad.abilities.push_back(ability);
     tables.units.push_back(bad);
     auto craft = bad;
     craft.id = "Bad_Craft";
@@ -182,13 +182,20 @@ int main() {
     carrier.spawner->reserves_used = true;
     tables.units.push_back(carrier);
     std::vector<eawr::core::Diagnostic> rejected;
+    for (const char* const id : {"Bad_Ship", "Bad_Craft"}) {
+        eawr::core::Diagnostic unreadable;
+        unreadable.message = std::string("skipped unit type '") + id + "': synthetic unreadable data";
+        rejected.push_back(std::move(unreadable));
+    }
     auto content = eawr::skirmish::session_content(tables, {}, {}, eawr::units::ContentErrors::skip_object, &rejected);
-    check(static_cast<bool>(content), "authored ability errors accept the retained content table");
+    check(static_cast<bool>(content), "unreadable content accepts the retained content table");
     if (content) {
         const auto* spawner = content.value().motion.squadrons.find_spawner(eawr::battle::type_id("Carrier"));
         check(spawner && spawner->entries.empty(), "actual spawner rules omit rejected ships, teams and their reserves");
-        check(eawr::skirmish::skipped_type_ids(rejected) == eawr::skirmish::skipped_type_ids_of(tables),
-            "live and replay identity include the same dependent rejected teams");
+        auto rejected_ids = eawr::skirmish::skipped_type_ids(rejected);
+        std::sort(rejected_ids.begin(), rejected_ids.end());
+        check(rejected_ids == std::vector<std::string>{"Bad_Craft", "Bad_Ship", "Bad_Team"},
+            "the live identity includes the dependent rejected team");
         check(std::any_of(content.value().load_notes.begin(), content.value().load_notes.end(), [](const auto& load) {
             return load.code == "EAWR-LOAD-0450" && load.tag == "Starting_Spawned_Units_Tech_0";
         }), "omitted future launches carry a load note");

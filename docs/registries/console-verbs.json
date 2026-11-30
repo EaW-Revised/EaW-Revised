@@ -1,6 +1,52 @@
 {
   "schema": 1,
   "about": "Console verb IDs are permanent and never reused. Blocks: 1-99 core and menu, 100-199 battle, 200-299 galactic, 300-399 launcher and multiplayer. Local commands need no verb.",
-  "blocks": {"core": [1, 99], "battle": [100, 199], "galactic": [200, 299], "multiplayer": [300, 399]},
-  "verbs": []
+  "blocks": {
+    "core": [
+      1,
+      99
+    ],
+    "battle": [
+      100,
+      199
+    ],
+    "galactic": [
+      200,
+      299
+    ],
+    "multiplayer": [
+      300,
+      399
+    ]
+  },
+  "verbs": [
+    {
+      "id": 100,
+      "block": "battle",
+      "name": "money",
+      "class": "S",
+      "note": "tactical debug command wrapping the credit grant (inner opcode 14): amount > 0, credited to the named faction's ledger"
+    },
+    {
+      "id": 101,
+      "block": "battle",
+      "name": "spawn",
+      "class": "S",
+      "note": "tactical debug command wrapping the direct creation (inner opcode 39): one command per object, at most 50; space battles only"
+    },
+    {
+      "id": 102,
+      "block": "battle",
+      "name": "kill",
+      "class": "S",
+      "note": "tactical debug command wrapping damage (inner opcode 4, normal death) or, with -silent, despawn (inner opcode 40)"
+    },
+    {
+      "id": 103,
+      "block": "battle",
+      "name": "reveal",
+      "class": "S",
+      "note": "tactical debug command wrapping reveal all (inner opcode 21); land battles take it too"
+    }
+  ]
 }

@@ -13,9 +13,17 @@ enum class GalacticSound {
     construction_options, starbase_upgraded, enemy_starbase_upgraded,
     ally_starbase_upgraded, blockade, space_battle_pending, land_battle_pending,
     slice_success, slice_failure, hack_success, sabotage_success, // WGP-204
+    corruption_commencing, // WGP-206: the accepted mission's commencing cue when its slot authors no commencing speech
 };
 [[nodiscard]] std::string_view galactic_sound_tag(GalacticSound cue) noexcept;
 [[nodiscard]] bool galactic_sound_uses_audio_table(GalacticSound cue) noexcept;
+// WGP-206: the faction's SFXEvent_Tactical_Corruption_Mission_Commencing, for the local acting owner of an accepted
+// corruption mission, only when the chosen slot authors no commencing speech event (`speech_event` is that slot's text).
+[[nodiscard]] std::optional<GalacticSound> galactic_corruption_commencing_sound(
+    const sim::galactic::GalacticFeedbackNotice&, std::uint32_t local_player, std::string_view speech_event) noexcept;
+// WGP-206: the faction HUD tag of a battle's win/lose cue. A corruption mission takes its own pair instead of the plain
+// space or land cue.
+[[nodiscard]] std::string_view battle_outcome_hud_tag(bool won, bool land, bool corruption_mission) noexcept;
 // WGP-55/59: an admitted local strategic observation. Caller owns the previous
 // usage baseline and must store current even when the returned request is silent.
 // Current includes queued production; baseline initialization/reset/load is a named seam.

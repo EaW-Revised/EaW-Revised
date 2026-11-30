@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 
 #include "map_mode_ready_internal.hpp"
 
@@ -154,6 +155,7 @@ void MapMode::State::compose_skydome(const assets::Map& map, const assets::Objec
                     const auto& light = state.environment.lights[0].direction;
                     land_look::SkyInputs sky_inputs;
                     sky_inputs.toward_sun = assets::Vec3f{-light.x, -light.y, -light.z};
+                    const std::size_t sky_first = instances.size();
                     const auto sky = land_look::compose_sky(*state.renderer, model.value(),
                         lookup_texture, sky_inputs, next_asset, next_entity, instances);
                     if (!sky) {
@@ -166,6 +168,10 @@ void MapMode::State::compose_skydome(const assets::Map& map, const assets::Objec
                         state.skydome_sun_surfaces = sky.value().sun_surfaces;
                         state.skydome_skipped = sky.value().skipped;
                         state.skydome_status = state.skydome_drawn ? "drawn" : "no_dome_surface";
+                        for (std::size_t index = sky_first; index < instances.size(); ++index) {
+                            state.skydome_entities.push_back(instances[index].entity_id);
+                        }
+                        if (!state.skydome_entities.empty()) state.sky_cube_status = "pending";
                     }
                 }
             } else {
@@ -175,6 +181,43 @@ void MapMode::State::compose_skydome(const assets::Map& map, const assets::Objec
         }
     }
 
+}
+
+// #8643: the land sky dome and sun are drawn into the scene's sky cube once, after the first frames' submits have created
+// their instances; the reflective hulls then reflect the background. A scene that never gets a drawable dome keeps the black cube.
+void MapMode::State::ensure_sky_cube() {
+    State& state = *this;
+    const bool partial = state.sky_cube_status == "captured_partial";
+    if ((state.sky_cube_status != "pending" && !partial) || state.renderer == nullptr) return;
+    if (partial && state.sky_cube_attempts >= 300U) return;  // the partial cube stands; the rest of the dome never came
+    // Wait for every dome instance for a while (a submit creates them), then accept a partial set; a partial cube is
+    // replaced by the whole one when the rest of the dome appears. A draw failure is final (the cube stays as it is):
+    // retrying costs a frame each time.
+    constexpr std::uint32_t partial_after = 120U;
+    constexpr std::uint32_t give_up_after = 300U;
+    const auto result = state.renderer->capture_sky_cube(
+        state.skydome_entities, !partial && state.sky_cube_attempts >= partial_after);
+    if (result == GodotRenderer::SkyCubeCapture::failed) {
+        if (!partial) state.sky_cube_status = "failed";
+        state.sky_cube_attempts = give_up_after;
+        return;
+    }
+    if (result != GodotRenderer::SkyCubeCapture::not_ready) {
+        state.sky_cube_status = result == GodotRenderer::SkyCubeCapture::captured ? "captured" : "captured_partial";
+        state.sky_cube_capture_ms = state.renderer->sky_cube_capture_milliseconds();
+        if (const auto means = state.renderer->sky_cube_face_means()) state.sky_cube_means = *means;
+        if (!state.options.report_path.empty()) {
+            auto atlas = state.options.report_path;
+            atlas.replace_extension(".sky-cube.png");
+            if (const auto png = state.renderer->sky_cube_atlas_png(); !png.empty()) {
+                std::ofstream out(atlas, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+            }
+        }
+        return;
+    }
+    // The instances may not exist yet; give the submits a few hundred frames before settling on the black cube.
+    if (++state.sky_cube_attempts >= give_up_after && !partial) state.sky_cube_status = "failed";
 }
 
 } // namespace eawr::presentation::godot_backend

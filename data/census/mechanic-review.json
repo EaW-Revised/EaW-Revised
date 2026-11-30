@@ -6,7 +6,7 @@
       "path": "src/units/unit_abilities.cpp",
       "start": "[[nodiscard]] std::uint32_t frames(",
       "end": "} // namespace eawr::units",
-      "sha256_lf": "9d15caf17abbe20590476b76720e5db719dcd5972458ba6dcd91762c45d27cc6"
+      "sha256_lf": "779cb449ef2ae85383f8882e63f7a39c304bdf58ef18064a337917600b336222"
     },
     "src/units/unit_tables_profiles.cpp#load_spawner": {
       "path": "src/units/unit_tables_profiles.cpp",
@@ -60,7 +60,7 @@
       "path": "src/script/foc/tactical_ai_bindings.cpp",
       "start": "void register_globals(",
       "end": "} // namespace tactical_ai_detail",
-      "sha256_lf": "92694b2bb5cb1a2af5cc61c989ed56b20254b3bfa1485deb30e9fa5b54156453"
+      "sha256_lf": "820a433e566611337080c3d5c01a694a8cc384ff8bf0607bfb85bc1c475d3f4e"
     },
     "src/script/foc/tactical_ai.cpp#unsupported_plan_calls": {
       "path": "src/script/foc/tactical_ai.cpp",
@@ -72,7 +72,7 @@
       "path": "src/sim/tactical/session_abilities.cpp",
       "start": "std::optional<AbilityState> TacticalSession::Impl::entering_abilities(",
       "end": "std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(",
-      "sha256_lf": "360c88e47af0a7927c48a097ec34a195c61b7551ddecc2dc2bf3dd78aeed6895"
+      "sha256_lf": "5a58ceaf8cf979bc81cfb19d02b8784380b2bb6943ec68ae94d8b8f680bee2bb"
     },
     "src/sim/tactical/session_cmd_abilities.cpp#apply_ability": {
       "path": "src/sim/tactical/session_cmd_abilities.cpp",

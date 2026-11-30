@@ -2,6 +2,8 @@
 #include "galactic_support.hpp"
 #include "ability_fixture.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/core/work_counters.hpp"
+#include "eawr/platform/save_agreement_log.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -177,6 +179,68 @@ void pending_actor_checkpoint_roundtrip() {
         "galaxy owner checkpoint retains pending actor AI-usage writes");
     expect(take(restored.save_checkpoint_state()) == bytes, "pending actor changes recapture exactly");
 }
+// #8828: the agreed capture is one pass. It returns the same bytes as the plain save, the digests the resume section binds (the
+// ones inspect_game_resume reads back), the frontier the commit would rebuild, and does each expensive step once.
+void expect_agreed_capture(const campaign::GameSession& game, const cp::Identities& ids, const std::string& where) {
+    using Kind = eawr::core::work::Kind;
+    const auto before = eawr::core::work::Snapshot::take();
+    const auto agreed = take(cp::capture_game_agreement(game, ids));
+    const auto after = eawr::core::work::Snapshot::take();
+    expect(after.since(before, Kind::game_capture) == 1 && after.since(before, Kind::state_hash) == 1
+        && after.since(before, Kind::history_frontier) == 1 && after.since(before, Kind::checkpoint_write) == 1
+        && after.since(before, Kind::capture_commitment) == 1 && after.since(before, Kind::checkpoint_parse) == 0,
+        where + ": an agreed capture runs one capture, one state hash, one frontier, one commitment, one write and no parse");
+    const auto plain = take(cp::save_game_checkpoint(game, ids));
+    expect(agreed.bytes == plain, where + ": the agreed capture's bytes equal the plain save's bytes");
+    const auto parsed = take(cp::parse_checkpoint(plain));
+    const auto resume = take(cp::inspect_game_resume(parsed));
+    expect(agreed.capture_commitment == resume.capture_commitment && agreed.state_digest == resume.state_digest
+        && agreed.frontier_digest == resume.frontier_digest && agreed.monitor_digest == resume.monitor_digest,
+        where + ": the digests returned by the capture are the ones the saved bytes carry");
+    expect(agreed.frontier == take(game.history_frontier()) && agreed.frontier.digest == resume.frontier_digest,
+        where + ": the sealed boundary equals the one a commit would rebuild");
+    expect(take(cp::write_checkpoint(agreed.container)) == take(cp::write_checkpoint(parsed)),
+        where + ": the kept container writes the same bytes as the parsed save");
+    expect(agreed.timings.bytes == plain.size() && agreed.timings.total_us >= agreed.timings.write_us,
+        where + ": the capture timings carry the byte count");
+}
+void agreed_capture_contracts() {
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto config = multiplayer_setup(true, true);
+        auto game = take(campaign::GameSession::create(config));
+        const auto ids = cp::game_identities(config);
+        const auto seat = config.seats.front().seat_id;
+        expect_agreed_capture(game, ids, "tick 0, " + std::to_string(workers) + " workers");
+        check(game.submit({{0, seat, 17}, galactic::PauseGalaxy{}}));
+        for (int tick = 0; tick < 3; ++tick) (void)take(game.step(executor));
+        expect_agreed_capture(game, ids, "tick 3, " + std::to_string(workers) + " workers");
+    }
+}
+// The log line names every phase of the barrier, the bytes, the slowest peer and the disk write.
+void save_log_line_contracts() {
+    eawr::platform::SaveAgreementReport report;
+    report.tick = 300; report.writer = true;
+    auto& barrier = report.barrier;
+    barrier.agreed = true; barrier.self = 1; barrier.leader = 0; barrier.voters = 3; barrier.attempt = 2; barrier.epoch = 290; barrier.cutoff_tick = 300;
+    barrier.has_slowest = true; barrier.slowest = 2; barrier.slowest_proof_us = 4'200'000;
+    barrier.peers = {{0, 1000, 2000, 3}, {1, 0, 3000, 0}, {2, 1500, 4'200'000, 4}};
+    report.capture.bytes = 2'200'000;
+    eawr::platform::SaveWriteTimes times; times.publish_us = 1500; times.disk_us = 8000; times.done = true;
+    const auto line = eawr::platform::format_save_line(report, &times);
+    expect(line.rfind(std::string(eawr::platform::save_log::agreed) + " ", 0) == 0, "the line starts with the registered save code");
+    for (const char* field : {"seat=", "tick=", "epoch=", "cutoff_tick=", "attempt=2", "leader=", "voters=3", "role=writer", "bytes=2200000",
+            "begin_to_cutoff_ms=", "cutoff_to_limit_ms=", "capture_ms=", "recording_ms=", "replay_ms=", "sections_ms=", "frontier_ms=",
+            "hash_ms=", "scripts_ms=", "ai_ms=", "owner_ms=", "resume_ms=", "other_ms=", "serialise_ms=", "proof_wait_ms=",
+            "release_wait_ms=", "commit_ms=", "total_ms=", "slowest_peer=2", "slowest_proof_ms=4200.0", "frames_out_per_peer=",
+            "frames_in=", "publish_ms=1.5", "disk_ms=8.0", "peers=0:drain_ms=1.0:proof_ms=2.0:frames=3"})
+        expect(line.find(field) != std::string::npos, std::string("the save line carries ") + field);
+    report.writer = false; report.barrier.agreed = false; report.barrier.refusal = "a roster or timing transition overlaps capture";
+    const auto refused = eawr::platform::format_save_line(report, nullptr);
+    expect(refused.rfind(std::string(eawr::platform::save_log::refused) + " ", 0) == 0 && refused.find("role=peer") != std::string::npos
+        && refused.find("refusal=\"a roster") != std::string::npos && refused.find("publish_ms=none disk_ms=none") != std::string::npos,
+        "a refused barrier prints its own code, the refusal reason and no disk fields");
+}
 void resume_metadata_contracts() {
     for (const unsigned workers : {1U, 2U, 4U, 8U}) {
         eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -340,10 +404,15 @@ function main()
 end
 Create_Thread("main")
 )LUA";
-auth::ScriptScheduler gc_scheduler(std::uint64_t id) {
+// `extra_first` (#8946): a build with one more script binding registered ahead of the others, so every binding number moves.
+auth::ScriptScheduler gc_scheduler(std::uint64_t id, bool extra_first = false) {
     auth::SessionConfig config; config.seed = 913; config.galactic_clock = true;
     auth::ModuleManifest modules; check(modules.add("Main.lua", std::string(scheduled_script)));
     auto scheduler = take(auth::ScriptScheduler::create(config, std::move(modules)));
+    if (extra_first)
+        check(scheduler.register_binding("Extra_Binding", [](auth::BindingContext&, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({});
+        }));
     check(scheduler.register_binding("Emit", [](auth::BindingContext& context, const auth::ValueList& arguments) {
         context.issue_command("mark", arguments);
         return eawr::core::Result<auth::ValueList>::success({});
@@ -1264,6 +1333,14 @@ void corpus(const std::filesystem::path& directory) {
                 auto original = take(campaign::GameSession::from_replay(replay));
                 while (original.completed_tick() < saved_tick) (void)take(original.step(serial));
                 const auto saved = take(cp::save_game_checkpoint(original, identities));
+                {   // #8828: the agreed capture of the same state is byte-identical and carries the digests the bytes carry.
+                    const auto agreed = take(cp::capture_game_agreement(original, identities));
+                    const auto resume = take(cp::inspect_game_resume(take(cp::parse_checkpoint(saved))));
+                    expect(agreed.bytes == saved && agreed.capture_commitment == resume.capture_commitment
+                        && agreed.frontier_digest == resume.frontier_digest && agreed.monitor_digest == resume.monitor_digest
+                        && agreed.state_digest == resume.state_digest && agreed.frontier == take(original.history_frontier()),
+                        "the agreed capture equals the plain save on a corpus state");
+                }
                 auto restored = take(cp::load_game_checkpoint(saved, identities, {}, pool));
                 expect(restored.work.resimulated_ticks == 0, "direct restore performs zero historical steps");
                 expect(restored.session.state_sha256() == original.state_sha256(), "restored barrier equals saved state");
@@ -2619,6 +2696,138 @@ Bytes resealed(cp::Checkpoint checkpoint) {
             std::copy(commitment.begin(), commitment.end(), section.bytes.begin() + 32);
     return take(cp::write_checkpoint(checkpoint));
 }
+// #8946: the identity text of a saved goal state is the content digest and, as documentation, the digests of its groups. A build that
+// lists other groups captures other words after the same restore; with the same digest that is no state change, with another digest
+// it still is one.
+void goal_identity_detail_contracts() {
+    const std::string digest(64, 'a');
+    const auto word = [](Bytes& out, std::uint64_t value, unsigned size) { for (unsigned i = 0; i < size; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8 * i))); };
+    const auto component = [&](const std::string& identity) {
+        Bytes out; const std::string tag = "eawr-galactic-goals-v4";
+        word(out, tag.size(), 8); out.insert(out.end(), tag.begin(), tag.end());
+        word(out, 20, 4);
+        word(out, identity.size(), 8); out.insert(out.end(), identity.begin(), identity.end());
+        const std::string rest = "configuration and state bytes";
+        out.insert(out.end(), rest.begin(), rest.end());
+        return out;
+    };
+    const auto section = [&](const std::string& identity) {
+        campaign::GalacticAiSave save; save.completed_tick = 7; save.galactic_frame = 7;
+        save.state.emplace();
+        save.state->components["galactic-goals"] = component(identity);
+        save.state->components["funding"] = Bytes{1, 2, 3};
+        return take(campaign::encode_galactic_ai_save(save));
+    };
+    const auto saved = section(digest + " types=11111111 object-scripts=22222222");
+    const auto current = section(digest + " types=11111111 object-scripts=33333333 unplaced-types=44444444");
+    campaign::GalacticAiGoalIdentityDetail words;
+    const auto adjusted = campaign::galactic_ai_with_current_goal_identity(saved, current, &words);
+    expect(adjusted.has_value() && *adjusted == current, "the same digest with other group words reads as the current words, nothing else changed");
+    expect(words.saved == "types=11111111 object-scripts=22222222" && words.current == "types=11111111 object-scripts=33333333 unplaced-types=44444444",
+        "both group lists are reported");
+    expect(!campaign::galactic_ai_with_current_goal_identity(saved, saved), "an unchanged identity is not a difference");
+    expect(!campaign::galactic_ai_with_current_goal_identity(saved, section(std::string(64, 'b') + " types=11111111")),
+        "another content digest is never normalised");
+    auto other_state = saved; other_state.back() ^= 1;
+    const auto damaged = campaign::galactic_ai_with_current_goal_identity(other_state, current);
+    expect(damaged.has_value() && *damaged != current, "a state byte outside the identity text is kept as saved (the caller compares the rest)");
+    expect(!campaign::galactic_ai_with_current_goal_identity(Bytes{1, 2, 3}, current), "an unreadable section is not normalised");
+}
+// #8946: a save written by a build with another list of script bindings loads by binding name. Its state hash, and what derives
+// from it, are rebased; every other byte of the saved game must still be exactly what was saved, and the saved hash must still
+// hold in the view the older build had.
+void script_binding_upgrade_checkpoint() {
+    auto config = setup(); config.seats.push_back({{99}, config.players.front().player_id, galactic::SeatKind::script, 0, true, 0});
+    const auto identities = cp::game_identities(config); const eawr::sim::InlineExecutor executor;
+    auto game = take(campaign::GameSession::create(config));
+    check(game.install_galactic_scripts(gc_scheduler(1), gc_scheduler(2)));
+    check(configure_gc(*game.galactic_scripts()));
+    for (int tick = 0; tick < 40; ++tick) (void)take(game.step(executor));
+    const auto saved = take(cp::save_game_checkpoint(game, identities));
+    const auto script_save = take(game.save_galactic_scripts()); // the same barrier: the scripts section's own fields
+    expect(script_save.has_value(), "the game saves its scripts");
+    auto upgraded = scripted_options();
+    upgraded.galactic_scripts = [] { return eawr::core::Result<cp::GameLoadOptions::GalacticSchedulers>::success(
+        {gc_scheduler(1, true), gc_scheduler(2, true)}); };
+    // The same binding list: no upgrade, no note, nothing rebased.
+    {
+        auto same = take(cp::load_game_checkpoint(saved, identities, scripted_options(), executor));
+        expect(same.load_notes.empty() && same.session.galactic_scripts()->binding_upgrades().empty()
+            && same.session.state_sha256() == game.state_sha256(), "a save of the same binding list loads as before");
+    }
+    auto restored = take(cp::load_game_checkpoint(saved, identities, upgraded, executor));
+    expect(restored.session.galactic_scripts()->binding_upgrades().size() == 2, "the AI and story hosts report their upgrade");
+    expect(restored.load_notes.size() == 2 && restored.load_notes.front().code == "EAWR-LOAD-SCRIPT-BINDINGS"
+        && restored.load_notes.front().message.find("Extra_Binding") != std::string::npos
+        && restored.load_notes.front().message.find("Emit") != std::string::npos,
+        "the load note names the bindings that are new and the ones that moved");
+    expect(restored.session.state_sha256() != game.state_sha256(), "the rebased hash is another one");
+    // The restored game plays on exactly like the one that made the save.
+    const auto resaved = take(cp::save_game_checkpoint(restored.session, identities));
+    expect(resaved != saved, "a new save holds the running binding list");
+    {
+        auto again = take(cp::load_game_checkpoint(resaved, identities, upgraded, executor));
+        expect(again.load_notes.empty() && again.session.galactic_scripts()->binding_upgrades().empty()
+            && again.session.state_sha256() == restored.session.state_sha256()
+            && take(cp::save_game_checkpoint(again.session, identities)) == resaved,
+            "the new save loads without an upgrade and round-trips");
+    }
+    for (int tick = 0; tick < 12; ++tick) {
+        (void)take(game.step(executor)); (void)take(restored.session.step(executor));
+        expect(game.galaxy().state_sha256() == restored.session.galaxy().state_sha256(),
+            "the upgraded restore plays on like the original (tick " + std::to_string(tick) + ")");
+    }
+    // The upgraded restore is the same game on 1/2/4/8 workers: it ends in one state, and that state is the original's world.
+    {
+        std::string reference;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            const eawr::platform::ThreadWorkerAdapter pool(workers);
+            auto fresh = take(cp::load_game_checkpoint(saved, identities, upgraded, pool));
+            auto live = take(cp::load_game_checkpoint(saved, identities, scripted_options(), pool));
+            for (int tick = 0; tick < 10; ++tick) { (void)take(fresh.session.step(pool)); (void)take(live.session.step(pool)); }
+            expect(fresh.session.galaxy().state_sha256() == live.session.galaxy().state_sha256(),
+                "an upgraded restore equals the same-list restore on " + std::to_string(workers) + " workers");
+            const auto hash = fresh.session.state_sha256();
+            if (reference.empty()) reference = hash;
+            expect(hash == reference, "an upgraded restore ends in the same hash on every worker count");
+        }
+    }
+    // A binding the save used and this build lacks refuses the load.
+    {
+        auto lacking = scripted_options();
+        lacking.galactic_scripts = [] {
+            auth::SessionConfig settings; settings.seed = 913; settings.galactic_clock = true;
+            const auto bare = [&](std::uint64_t id) {
+                auth::ModuleManifest modules; check(modules.add("Main.lua", std::string(scheduled_script)));
+                auto value = take(auth::ScriptScheduler::create(settings, std::move(modules)));
+                check(value.create_instance(id, "Main.lua")); return value;
+            };
+            return eawr::core::Result<cp::GameLoadOptions::GalacticSchedulers>::success({bare(1), bare(2)});
+        };
+        const auto refused = cp::load_game_checkpoint(saved, identities, lacking, executor);
+        expect(!refused, "a save that uses a binding this build lacks is refused");
+    }
+    // Tampering is still caught: a state change that stays internally consistent (the saved hash is then the other one). A changed
+    // byte of a saved Lua graph is refused by the script host's own digest check (scripted_session_tests, binding_upgrade_restore).
+    const auto parsed = take(cp::parse_checkpoint(saved));
+    for (const auto section_id : {cp::SectionId::players, cp::SectionId::planets, cp::SectionId::scripts}) {
+        auto damaged = parsed;
+        for (auto& section : damaged.sections) {
+            if (section.id != static_cast<std::uint16_t>(section_id)) continue;
+            if (section_id == cp::SectionId::scripts) {
+                // A byte outside the host blobs: the first character of the saved script digest text.
+                const auto& digest = script_save->scripts_sha256;
+                const auto at = std::search(section.bytes.begin(), section.bytes.end(), digest.begin(), digest.end());
+                expect(at != section.bytes.end(), "the saved scripts section holds the script digest text");
+                if (at != section.bytes.end()) *at = static_cast<std::uint8_t>(*at == '0' ? '1' : '0');
+            } else if (!section.bytes.empty()) {
+                section.bytes[section.bytes.size() / 2] ^= 0x01;
+            }
+        }
+        expect(!cp::load_game_checkpoint(resealed(damaged), identities, upgraded, executor),
+            "an upgraded restore of a tampered " + std::string(cp::section_name(static_cast<std::uint16_t>(section_id))) + " section is refused");
+    }
+}
 // `summary`: also rewrite the latest battle summary's record (the return section).
 Bytes with_other_build_battle(const Bytes& saved, eawr::sim::EntityId id, const Bytes& replacement, std::size_t& swapped,
     Records which = Records::all, bool summary = true) {
@@ -2848,7 +3057,7 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--other-build-battle-records") {
             other_build_battle_records(argv[2]); other_build_pending_record(argv[2]); return failures == 0 ? 0 : 1;
         }
-        pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); nested_child_commands(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
+        pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
         admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); observer_load_clock(); child_return_and_future_input();
         scripted_child_barriers(); child_casualty_return(); child_despawn_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");

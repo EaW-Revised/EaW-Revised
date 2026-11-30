@@ -92,7 +92,20 @@ void StoryTextWidget::redraw(GalacticMode::State& state) {
                 shown.reveal = std::move(old->reveal);
                 shown.text = std::move(old->text);
             } else {
-                const auto text = godot::String::utf8(resolve(line.text_id).c_str());
+                // WST-48 position 3: the text's %s takes the named object type's name (its Text_ID text).
+                std::string variable;
+                if (!line.variable.empty()) {
+                    variable = viewer::galactic::story_text_variable_text(line.variable,
+                        [&](std::string_view type_name) -> std::optional<std::string> {
+                            if (!state.audio_catalog) return std::nullopt;
+                            const auto type = state.audio_catalog->resolve(type_name, data::Category::game_object);
+                            if (!type) return std::nullopt;
+                            const auto* field = type.value().value("Text_ID");
+                            return field ? std::optional<std::string>(field->value.raw_text) : std::nullopt;
+                        },
+                        [&](std::string_view key) { const auto* value = text_ ? text_->find(std::string(key)) : nullptr; return value ? data::ui::to_utf8(value->value) : std::string{}; });
+                }
+                const auto text = godot::String::utf8(viewer::galactic::story_text_fill(resolve(line.text_id), variable).c_str());
                 godot::Ref<godot::TextParagraph> paragraph;
                 paragraph.instantiate();
                 // The current story column remains placeholder chrome; wrap the full text

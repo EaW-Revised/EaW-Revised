@@ -171,6 +171,9 @@ core::Result<void> validate_controllers(const TacticalSetup& setup) {
 
 core::Result<void> validate_command_provenance(const PlayerCommand& command, const TacticalSetup& setup) {
     const auto invalid = [] { return fail<void>(diagnostic_codes::invalid_issuer, "invalid command controller provenance", {}); };
+    // DC-4 #8372: a debug command is refused unless the battle's agreed setup permits debug commands.
+    if (command.debug && !setup.debug_permitted)
+        return fail<void>(diagnostic_codes::invalid_command, "debug commands are not permitted in this battle", {});
     if (std::holds_alternative<BattleControlPayload>(command.payload)
         && (command.origin != CommandOrigin::engine || !setup.controllers)) return invalid();
     if (std::holds_alternative<GiftPayload>(command.payload)) {

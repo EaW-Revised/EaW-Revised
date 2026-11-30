@@ -142,9 +142,6 @@ bool EawrLanLobby::prefetch_galactic_content(const bool needs_mod_digests) {
 // A fresh host does not wait for the mod content digests, Load Game does (galactic_press_gate).
 void EawrLanLobby::finish_pending_galactic() {
     Impl& impl = *impl_;
-    // Once the campaign list is known, the room's seats follow the campaign's playable rows.
-    if (page_ == Page::host_options && impl.host_options.game_type == galactic_game_type && !impl.galactic_capacity_fitted
-        && impl.galactic_backend && impl.galactic_backend->content_ready()) fill_host_seats();
     if (!impl.host_pending && !impl.load_pending) { impl.load_digest_wait.reset(); impl.pending_text.clear(); impl.content_wait_since.reset(); return; }
     // A prefetch thread that could not start is retried here; the buttons never wait on a load nobody runs.
     const bool host_ready = !impl.host_pending || prefetch_galactic_content(false);
@@ -871,14 +868,7 @@ bool EawrLanLobby::galactic_item_selected(const int64_t index, const std::string
             auto fresh = net::default_galactic_lobby_options(campaign, impl.galactic_options->difficulty, impl.galactic_options->seed,
                 impl.galactic_options->input_delay);
             if (!fresh) { note_chat(model::ChatKind::error, fresh.error().message); break; }
-            // A LAN room's transport reserves the catalog maximum and admission follows the selected campaign. An ONLINE room is sized to the
-            // campaign it opened on (as before): the host is told once when the picked campaign has room for more players than it holds.
-            if (impl.join_selection.source() == model::LobbySourceKind::online) {
-                const auto wanted = net::galactic_lobby_max_humans(campaign, impl.galactic_seat_limit, impl.staging_dialog_rows);
-                const auto held = static_cast<std::uint32_t>(impl.human_owners.size());
-                if (const auto note = viewer::room_capacity_note(true, held, wanted, impl.capacity_noted); !note.empty())
-                    note_chat(model::ChatKind::normal, note);
-            }
+            // #8820: the room is at the seat limit (eight) from the start, LAN and online alike; the picked campaign only bounds admission.
             if (!match_->lobby_galactic_game(fresh.value())) {
                 if (const auto lobby = match_->lobby_state(); lobby && lobby->notice) note_chat(model::ChatKind::error, lobby->notice->message);
             } else {

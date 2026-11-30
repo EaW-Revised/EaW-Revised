@@ -1,6 +1,7 @@
 #include "game_session_impl.hpp"
 #include "game_session_diagnostic.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/core/work_counters.hpp"
 #include "eawr/script/foc/galactic_ai_state.hpp"
 #include "eawr/sim/tactical/admission.hpp"
 #include "eawr/sim/galactic/victory.hpp"
@@ -1583,7 +1584,7 @@ core::Result<void> GameSession::restore_actor_representations(std::span<const st
     return restored;
 }
 std::string GameSession::hash_components() const { return impl_->hash_components(); }
-std::string GameSession::state_sha256() const { auto hash = impl_->hash(); return hash ? std::move(hash).value() : std::string{}; }
+std::string GameSession::state_sha256() const { core::work::bump(core::work::Kind::state_hash); auto hash = impl_->hash(); return hash ? std::move(hash).value() : std::string{}; }
 core::Result<int> GameSession::timeline(ModeId id) const {
     if (id == ModeId{SessionMode::galaxy, 0}) return core::Result<int>::success(impl_->timelines->galaxy.value);
     const auto& child = impl_->timelines->child;

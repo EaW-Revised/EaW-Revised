@@ -311,6 +311,18 @@ Identities tactical_identities(const Digest& content) {
     return result;
 }
 
+namespace {
+std::vector<std::uint8_t> encode_battle_debug(const tactical::DebugUse& use) {
+    detail::Writer out;
+    out.u32(1);
+    out.u64(use.count);
+    out.u64(use.first_tick);
+    out.u64(use.last_tick);
+    out.u32(use.last_opcode);
+    return std::move(out.bytes());
+}
+} // namespace
+
 core::Result<std::vector<std::uint8_t>> save_tactical_checkpoint(const tactical::TacticalSession& session,
     const std::span<const tactical::PlayerCommand> queued, const std::span<const Seat> seats, const Identities& build) {
     using Bytes = std::vector<std::uint8_t>;
@@ -350,6 +362,13 @@ core::Result<std::vector<std::uint8_t>> save_tactical_checkpoint(const tactical:
         checkpoint.sections.push_back({static_cast<std::uint16_t>(SectionId::land_state), land_state_section_version,
             false, std::move(land).value()});
     }
+    // DC-4 #8372: a battle that used debug commands says so, outside every hash; a clean battle writes no section.
+    if (const auto use = session.debug_use(); use.count != 0) {
+        const auto id = static_cast<std::uint16_t>(SectionId::battle_debug);
+        const auto at = std::find_if(checkpoint.sections.begin(), checkpoint.sections.end(),
+            [&](const Section& section) { return section.id > id; });
+        checkpoint.sections.insert(at, Section{id, battle_debug_section_version, false, encode_battle_debug(use)});
+    }
     return write_checkpoint(checkpoint);
 }
 
@@ -372,7 +391,7 @@ core::Result<TacticalRestore> load_tactical_checkpoint(const std::span<const std
         const auto id = static_cast<SectionId>(section.id);
         if (known_section(section.id) && id != SectionId::seats && id != SectionId::child_log
             && id != SectionId::child_state && id != SectionId::land_state && id != SectionId::tactical_host
-            && id != SectionId::presentation_hints) {
+            && id != SectionId::presentation_hints && id != SectionId::battle_debug) {
             return inconsistent("section " + std::string(section_name(section.id)) + " belongs to a galaxy, not a tactical checkpoint");
         }
     }
@@ -441,6 +460,13 @@ core::Result<TacticalRestore> load_tactical_checkpoint(const std::span<const std
         return restored;
     }();
     if (!session) return core::Result<TacticalRestore>::failure(session.error());
+    // DC-4 #8372: the marker section must say exactly what the battle's own log says.
+    const auto* debug_section = checkpoint.find(SectionId::battle_debug);
+    const auto used = session.value().debug_use();
+    if ((debug_section != nullptr) != (used.count != 0)
+        || (debug_section != nullptr && (debug_section->version != battle_debug_section_version
+            || debug_section->bytes != encode_battle_debug(used))))
+        return inconsistent("section battle-debug disagrees with the battle's debug commands");
     return core::Result<TacticalRestore>::success(
         TacticalRestore{std::move(session).value(), std::move(seats).value(), header, work});
 }

@@ -13,10 +13,11 @@ template<class T> core::Result<T> refused(std::string_view code, std::string mes
     error.message = std::move(message);
     return core::Result<T>::failure(std::move(error));
 }
-tactical::TacticalSetup envelope_setup(const tactical::SeatBinding& binding) {
+tactical::TacticalSetup envelope_setup(const tactical::SeatBinding& binding, const bool debug = false) {
     tactical::TacticalSetup setup;
     setup.players.push_back({binding.player, 0, 0, tactical::player_flag_commandable});
     setup.queue_identities = true;
+    setup.debug_permitted = debug; // the envelope only carries the command; the session decides the permission
     return setup;
 }
 }
@@ -25,30 +26,35 @@ core::Result<Bytes> encode_tactical_input(sim::SeatCommandKey key, const tactica
     const LocalIntent& intent) {
     if (key.tick >= tactical::max_ticks)
         return refused<Bytes>(session_errors::malformed, "tactical input tick exceeds session limit");
-    auto admitted = tactical::admit_human_command(binding, {key, binding.player, intent.units, intent.payload});
+    auto admitted = tactical::admit_human_command(binding, {key, binding.player, intent.units, intent.payload, intent.debug});
     if (!admitted) return refused<Bytes>(session_errors::admission, admitted.error().message);
-    auto encoded = tactical::write_replay({envelope_setup(binding), key.tick + 1, {admitted.value().command}});
+    auto encoded = tactical::write_replay({envelope_setup(binding, intent.debug), key.tick + 1, {admitted.value().command}});
     if (!encoded) return refused<Bytes>(session_errors::malformed, encoded.error().message);
     if (encoded.value().size() > max_batch_bytes - 41)
         return refused<Bytes>(session_errors::resource_limit, "tactical input exceeds frame byte budget");
     return encoded;
 }
 
-core::Result<tactical::SeatCommand> decode_tactical_input(const SeatInput& input, const tactical::SeatBinding& binding) {
+core::Result<tactical::SeatCommand> decode_tactical_input(const SeatInput& input, const tactical::SeatBinding& binding,
+    const bool debug_permitted) {
     if (input.key.tick >= tactical::max_ticks || input.bytes.size() > max_batch_bytes)
         return refused<tactical::SeatCommand>(session_errors::malformed, "invalid tactical input size or tick");
     auto decoded = tactical::parse_replay(input.bytes);
     if (!decoded) return refused<tactical::SeatCommand>(session_errors::malformed, decoded.error().message);
     const auto& replay = decoded.value();
-    if (replay.setup != envelope_setup(binding) || replay.final_tick_count != input.key.tick + 1 || replay.commands.size() != 1)
+    if (replay.commands.size() == 1 && replay.commands.front().debug && !debug_permitted)
+        return refused<tactical::SeatCommand>(session_errors::admission, "debug commands are off in this session");
+    if (replay.setup != envelope_setup(binding, replay.setup.debug_permitted) || replay.final_tick_count != input.key.tick + 1 || replay.commands.size() != 1)
         return refused<tactical::SeatCommand>(session_errors::malformed, "input replay envelope is not canonical");
     const auto& command = replay.commands.front();
     if (command.key.tick != input.key.tick || command.key.sequence != input.key.sequence)
         return refused<tactical::SeatCommand>(session_errors::malformed, "opaque command stamp disagrees with seat envelope");
-    tactical::SeatCommand intent{input.key, command.key.player_id, command.units, command.payload};
+    if (replay.setup.debug_permitted != command.debug)
+        return refused<tactical::SeatCommand>(session_errors::malformed, "debug envelope disagrees with its command");
+    tactical::SeatCommand intent{input.key, command.key.player_id, command.units, command.payload, command.debug};
     auto admitted = tactical::admit_human_command(binding, intent);
     if (!admitted) return refused<tactical::SeatCommand>(session_errors::admission, admitted.error().message);
-    const auto canonical = encode_tactical_input(input.key, binding, {command.units, command.payload});
+    const auto canonical = encode_tactical_input(input.key, binding, {command.units, command.payload, command.debug});
     if (!canonical) return core::Result<tactical::SeatCommand>::failure(canonical.error());
     if (canonical.value() != input.bytes)
         return refused<tactical::SeatCommand>(session_errors::malformed, "noncanonical tactical command encoding");
@@ -68,7 +74,7 @@ const tactical::SeatBinding* TacticalSessionAdapter::binding(sim::SeatId seat) c
 core::Result<void> TacticalSessionAdapter::validate(const SeatInput& input) const {
     const auto* bound = binding(input.key.seat);
     if (!bound) return refused<void>(session_errors::admission, "tactical input has unbound seat");
-    const auto command = decode_tactical_input(input, *bound);
+    const auto command = decode_tactical_input(input, *bound, session_.debug_permitted());
     if (!command) return core::Result<void>::failure(command.error());
     return core::Result<void>::success();
 }
@@ -77,7 +83,7 @@ core::Result<void> TacticalSessionAdapter::install(std::span<const SeatInput> ca
     for (const auto& input : canonical) {
         const auto* bound = binding(input.key.seat);
         if (!bound) return refused<void>(session_errors::admission, "tactical input has unbound seat");
-        auto command = decode_tactical_input(input, *bound);
+        auto command = decode_tactical_input(input, *bound, session_.debug_permitted());
         if (!command) return core::Result<void>::failure(command.error());
         decoded.push_back(std::move(command).value());
     }
@@ -134,7 +140,7 @@ std::optional<tactical::PlayerId> TacticalSessionAdapter::player_for_seat(sim::S
 bool TacticalSessionAdapter::is_departure(const SeatInput& input) const {
     const auto* bound = binding(input.key.seat);
     if (!bound) return false;
-    const auto command = decode_tactical_input(input, *bound);
+    const auto command = decode_tactical_input(input, *bound, session_.debug_permitted());
     return command && std::holds_alternative<tactical::QuitPayload>(command.value().payload);
 }
 

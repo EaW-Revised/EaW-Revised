@@ -2,6 +2,7 @@
 
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/core/load_note.hpp"
 #include "eawr/mods/save_description.hpp"
 
 namespace eawr::checkpoint {
@@ -47,6 +48,25 @@ struct GameResumeMetadata {
     std::map<sim::SeatId, std::uint64_t> producer_sequences;
 };
 [[nodiscard]] core::Result<GameResumeMetadata> inspect_game_resume(const Checkpoint&);
+
+// Observer-only wall-clock microseconds of one capture, by phase (#8828). Written once per capture, never read by the
+// simulation, never part of a section, a hash or a byte.
+struct GameCaptureTimings {
+    std::uint64_t recording_us{}, replay_us{}, sections_us{}, frontier_us{}, state_hash_us{}, scripts_us{}, ai_us{},
+        owner_us{}, resume_us{}, other_us{}, write_us{}, total_us{};
+    std::uint64_t bytes{};
+};
+// One agreed-save capture of a live game: the container (so a later step can edit sections without a parse), its bytes, the
+// three proof digests plus the monitor digest the resume section binds, and the history boundary the capture sealed. The
+// bytes are exactly what save_game_checkpoint returns with no hints and an empty mod description.
+struct GameCapture {
+    Checkpoint container;
+    std::vector<std::uint8_t> bytes;
+    Digest capture_commitment{}, state_digest{}, frontier_digest{}, monitor_digest{};
+    campaign::HistoryBoundary frontier;
+    GameCaptureTimings timings;
+};
+[[nodiscard]] core::Result<GameCapture> capture_game_agreement(const campaign::GameSession&, const Identities&);
 // The commitment the resume section binds to every other section (and the header). A tool or test that rewrites a
 // section must store the new value in the resume section, bytes 32..64, or the load refuses the file.
 [[nodiscard]] Digest game_capture_commitment(const Checkpoint&);
@@ -111,6 +131,8 @@ struct GameRestore {
     std::vector<std::uint8_t> presentation_hints;
     std::vector<sim::galactic::GameCommand> first_commands;
     std::vector<mods::DescriptionFinding> mod_findings;
+    // #8946: one note per script host whose save was made with another list of script bindings and was mapped by name.
+    std::vector<core::LoadNote> load_notes;
 };
 
 [[nodiscard]] core::Result<GameRestore> load_game_checkpoint(std::span<const std::uint8_t> bytes,

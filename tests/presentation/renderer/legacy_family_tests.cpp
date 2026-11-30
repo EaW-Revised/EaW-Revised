@@ -44,7 +44,7 @@ void check(const bool condition, const std::string_view message) {
 
 // The selector with the fewest bindings the family admits: every family
 // keeps the effect initializers for unauthored parameters, except that
-// MeshGlossColorize and MeshAlphaGloss need a GlossTexture and the bump
+// MeshGlossColorize and MeshAlphaGloss need a GlossTexture, MeshHeat a DistortionTexture and the bump
 // colorize pair a NormalTexture.
 [[nodiscard]] MaterialDescription admissible(const legacy::Family& family, const RenderPass pass) {
     MaterialDescription material = selector(family, pass);
@@ -53,6 +53,9 @@ void check(const bool condition, const std::string_view message) {
     }
     if (family.authored_binormals) {
         material.bindings = {{"BaseTexture", std::string("hull.dds")}, {"NormalTexture", std::string("hull_b.dds")}};
+    }
+    if (family.program == "MeshHeat.fx") {
+        material.bindings = {{"DistortionTexture", std::string("heat.dds")}};
     }
     if (family.program == "MeshAlphaGloss.fx" || family.program == "RSkinAlphaGloss.fx") {
         material.bindings = {{"BaseTexture", std::string("rock.tga")}, {"GlossTexture", std::string("rock_gloss.tga")}};

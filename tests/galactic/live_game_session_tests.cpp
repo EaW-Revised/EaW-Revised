@@ -1651,6 +1651,51 @@ void child_readiness_and_return() {
             && !eawr::platform::campaign_tactical_view_for_observer(frozen, {3})
             && !eawr::platform::campaign_tactical_view_for_observer(frozen, {999}),
             "campaign tactical projection rejects AI, uninvolved and unknown seats");
+        // #8823: seat 3 (a human of faction 3, outside the fight) joined a side. It gets the retreat/cinematic view of the
+        // side it commands, the same one the side's own seat gets; a native seat and a bystander are unchanged.
+        {
+            auto joined = frozen;
+            // The fixture's seat 3 is an AI seat: read the frame against the same galaxy with seat 3 a human of faction 3.
+            auto roster = initial;
+            for (auto& row : roster.seats) if (row.seat_id.value == 3) { row.kind = eawr::sim::SeatKind::human; row.human_side_id = 3; }
+            joined.latest = eawr::sim::galactic::GalacticSession::create(roster).value().snapshot();
+            auto record =std::make_shared<eawr::campaign::ConflictRecord>(*frozen.conflict);
+            record->seats.push_back(eawr::campaign::BattleSeat{{3}, 1});
+            joined.conflict = record;
+            const auto native = eawr::platform::campaign_tactical_view_for_observer(joined, {1});
+            const auto joiner = eawr::platform::campaign_tactical_view_for_observer(joined, {3});
+            expect(native && joiner && joiner->player == native->player && joiner->retreat == native->retreat
+                && joiner->economy == native->economy && joiner->policy == native->policy,
+                "#8823: a joiner on a human side gets the retreat view its side's native seat gets");
+            // Retreat is keyed by the battle player alone (no per-seat rule in the sim or the viewer): a same-faction co-op mate
+            // (seat 4, faction 1) reads and commands exactly what the joiner does, no more and no less (table v3: a joiner is a mate).
+            const auto mate = eawr::platform::campaign_tactical_view_for_observer(joined, {4});
+            expect(mate && joiner && mate->player == joiner->player && mate->retreat == joiner->retreat
+                && mate->economy == joiner->economy && mate->policy == joiner->policy
+                && mate->solver_dialog_allowed() == joiner->solver_dialog_allowed(),
+                "#8823: a joiner has exactly the retreat view and authority of a co-op mate of the joined side");
+            // Owner rule 1: a joiner of a side that has a human of its own faction (seat 1, faction 1) may not order its retreat;
+            // the native seat and the co-op mate keep it.
+            expect(native && mate && joiner && native->retreat_allowed && mate->retreat_allowed && !joiner->retreat_allowed,
+                "#8823: only the joiner of a side with its own human is barred from ordering the retreat");
+            auto ai_side = std::make_shared<eawr::campaign::ConflictRecord>(*frozen.conflict);
+            ai_side->seats.push_back(eawr::campaign::BattleSeat{{3}, 2});
+            joined.conflict = ai_side;
+            const auto took_over = eawr::platform::campaign_tactical_view_for_observer(joined, {3});
+            expect(took_over && took_over->player == 2, "#8823: a joiner who took over the AI side gets that side's retreat view");
+            expect(took_over && took_over->retreat_allowed,
+                "#8823: a joiner who took over a side no human of its own faction plays may order its retreat");
+            auto stray = std::make_shared<eawr::campaign::ConflictRecord>(*frozen.conflict);
+            stray->seats.push_back(eawr::campaign::BattleSeat{{3}, 0});
+            joined.conflict = stray;
+            expect(!eawr::platform::campaign_tactical_view_for_observer(joined, {3}),
+                "#8823: a seat bound to no side stays without a view");
+            auto crossed = std::make_shared<eawr::campaign::ConflictRecord>(*frozen.conflict);
+            for (auto& row : crossed->seats) if (row.seat == eawr::sim::SeatId{1}) row.player = 2; // faction 1 may not command side 2
+            joined.conflict = crossed;
+            expect(!eawr::platform::campaign_tactical_view_for_observer(joined, {1}),
+                "#8823: a seat of a fighting faction bound to the other side stays refused");
+        }
         auto stale_policy = frozen;
         stale_policy.retreat_policy = eawr::platform::CampaignRetreatPolicy{entry.id + 1, true, false, false};
         const auto stale_retreat = eawr::platform::campaign_tactical_view_for_observer(stale_policy, {1});

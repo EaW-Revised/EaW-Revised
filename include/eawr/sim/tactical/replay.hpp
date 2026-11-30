@@ -52,6 +52,7 @@ inline constexpr std::uint16_t replay_extension_battle_domain = 17; // BF-1: abs
 inline constexpr std::uint16_t replay_extension_controllers = 18; // ADR-020: versioned optional controller policy
 inline constexpr std::uint16_t replay_extension_market_purchases = 19; // WGEP-145
 inline constexpr std::uint16_t replay_extension_tactical_superweapon = 20; // TSW-03/04: target list and conflict gate, only with a TSW object
+inline constexpr std::uint16_t replay_extension_debug_permitted = 21; // DC-4 #8372: debug commands are permitted in this battle; absent = off
 inline constexpr std::size_t replay_max_bytes = 256U * 1024U * 1024U;
 
 // Recorded lobby settings are load-time metadata, never part of canonical simulation state.
@@ -183,6 +184,7 @@ struct TacticalSetup {
     std::optional<ReplayNativeScene> native_scene{};
     std::optional<AttractPoolReturn> attract_pool; // MAT-15/16: the demo attract's pool return, opt-in
     std::optional<TswSetup> tsw; // TSW-03/04: the super weapon targets and the conflict gate; absent without a TSW object
+    bool debug_permitted{}; // DC-4 #8372: header tag 21; absent = debug commands (opcode 55) are refused
     BattleDomain domain{BattleDomain::space};
     std::optional<BattleControllerPolicy> controllers{};
     friend bool operator==(const TacticalSetup&, const TacticalSetup&) = default;

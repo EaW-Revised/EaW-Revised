@@ -2831,15 +2831,27 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             if (const auto* galactic_type = types.find(type.name); galactic_type && galactic_type->build_cost_credits)
                 out->story_players.type_build_costs.emplace(id, *galactic_type->build_cost_credits);
         }
-        if (!out->object_scripts->types().empty()) {
+        {
+            // The scripts follow the plots: a campaign whose plots cannot be listed here simply runs none. Loaded before the object
+            // query vocabulary below, which a story script that names Find_All_Objects_Of_Type needs too (GOL-11).
+            auto plots = load_story_plots(files, data, plan);
+            if (!plots) out->load_diagnostics.push_back("story script: plots not listed: " + plots.error().message);
+            const std::vector<sim::galactic::story::SubPlotDef> none;
+            out->story_scripts = require(GalacticStoryScripts::load(files, plots ? std::span<const sim::galactic::story::SubPlotDef>(plots.value().subplots) : std::span<const sim::galactic::story::SubPlotDef>(none)));
+            for (const auto& line : out->story_scripts->notes()) out->load_diagnostics.push_back("story script: " + line);
+        }
+        const bool story_object_query = out->story_scripts && out->story_scripts->uses_object_query();
+        if (!out->object_scripts->types().empty() || story_object_query) {
             // One floor for every id source: the plan's type bindings, one identity per planet location (load_world_object_scripts
             // hands those out after the bindings), and the selection content's own types (already in story_players.types).
             sim::galactic::TypeId floor{};
             for (const auto& binding : plan.type_bindings()) floor = std::max(floor, binding.id);
             for (const auto& location : plan.locations()) if (location.planet) ++floor;
+            // A story script that names Find_All_Objects_Of_Type also resolves a defined type nothing has placed by name (Halo's morale
+            // header names a stand-in type per number): the same unplaced list serves Find_Object_Type, Is_Valid and the query.
             assign_unplaced_object_types(catalog, floor, out->story_players);
         }
-        if (!out->object_scripts->types().empty()) {
+        if (!out->object_scripts->types().empty() || story_object_query) {
             phase.emplace("prep.ai_runtime.object_query_unit_tables");
             units::LoadInput input; input.catalog = &catalog; input.filesystem = &files;
             input.script_named_types = false; // SSU-09 applies to tactical sessions; this load only names galactic types
@@ -2853,6 +2865,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             if (core::gc_load::trace.active()) core::gc_load::trace.mark(std::string("prep.ai_runtime.object_query_unit_tables.shared=") + (shared_hit ? "hit" : "own"));
             phase.emplace("prep.ai_runtime.object_query_catalog");
             out->object_query_catalog = require(make_galactic_object_query_catalog(vocabulary, out->story_players.types, out->story_players.unplaced_types));
+            if (story_object_query) out->story_players.object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>(out->object_query_catalog);
         }
         phase.emplace("prep.ai_runtime.story_scripts");
         out->story_players.campaign_name = std::string(plan.campaign_name());
@@ -2860,14 +2873,6 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         out->story_players.shared_local_player = shared_story_local_player(plan);
         for (const auto& location : plan.locations()) {
             if (location.planet) out->story_players.planets.emplace_back(location.original_type, location.planet->id);
-        }
-        {
-            // The scripts follow the plots: a campaign whose plots cannot be listed here simply runs none.
-            auto plots = load_story_plots(files, data, plan);
-            if (!plots) out->load_diagnostics.push_back("story script: plots not listed: " + plots.error().message);
-            const std::vector<sim::galactic::story::SubPlotDef> none;
-            out->story_scripts = require(GalacticStoryScripts::load(files, plots ? std::span<const sim::galactic::story::SubPlotDef>(plots.value().subplots) : std::span<const sim::galactic::story::SubPlotDef>(none)));
-            for (const auto& line : out->story_scripts->notes()) out->load_diagnostics.push_back("story script: " + line);
         }
         // RGC-163: the plan files of all five directories are read; one registry serves every mode, so a plan joins the galactic
         // catalog when it names a galactic goal type (the first directory keeps every plan that loads). Keep the frozen
@@ -2956,7 +2961,11 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         if (!out->object_scripts->types().empty()) {
             group("object-scripts");
             field(out->object_scripts->fingerprint());
-            // The unplaced type identities come from the whole catalog's name set, which this digest otherwise sees only for placed types.
+        }
+        if (!out->object_scripts->types().empty() || !out->story_players.unplaced_types.empty()) {
+            group("unplaced-types");
+            // The unplaced type identities come from the whole catalog's name set, which this digest otherwise sees only for placed types;
+            // object scripts and story scripts both read them (the story scripts' Find_Object_Type, Is_Valid and object query).
             field(std::to_string(out->story_players.unplaced_types.size()));
             for (const auto& [name, id] : out->story_players.unplaced_types) { field(name); field(std::to_string(id)); }
         }

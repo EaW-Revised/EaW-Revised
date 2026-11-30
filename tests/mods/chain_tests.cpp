@@ -62,11 +62,22 @@ void parsing() {
     lower_names.chains.push_back({"10", "Known chain name", {}, ModRole::unknown});
     apply_known_chains(named, lower_names);
     REQUIRE(named.records.front().name == "Local Steam title");
-    for (const auto* bad : {"{", "[]", "{}", "{\"name\":null}", "{\"name\":\"\"}",
-                           R"({"name":"x","version":1})", R"({"name":"x","dependencies":null})",
+    for (const auto* bad : {"{", "[]", "{}", "{\"name\":null}", "{\"name\":\"\"}", "/*broken",
+                           R"({"version":"1.0","dependencies":[{"modtype":0,"identifier":"Base"}]})"}) REQUIRE(!parse_modinfo(bad));
+    // Only the name is required (spec III.1.2). A wrong-typed OPTIONAL field is dropped and named; the rest is kept (#8964).
+    for (const auto* bad : {R"({"name":"x","version":1})", R"({"name":"x","dependencies":null})",
                            R"({"name":"x","dependencies":["Unknown"]})", R"({"name":"x","dependencies":[{"modtype":1,"identifier":"abc"}]})",
                            R"({"name":"x","dependencies":[{"modtype":0.5,"identifier":"abc"}]})",
-                           R"({"name":"x","dependencies":[{"modtype":0,"identifier":""}]})", "/*broken"}) REQUIRE(!parse_modinfo(bad));
+                           R"({"name":"x","dependencies":[{"modtype":0,"identifier":""}]})", R"({"name":"x","role":5})",
+                           R"({"name":"x","role":"nonsense"})"}) {
+        const auto lenient = parse_modinfo(bad);
+        REQUIRE(lenient && lenient->name == "x" && lenient->dropped_fields.size() == 1);
+        REQUIRE(!lenient->metadata.member(lenient->dropped_fields[0]));
+    }
+    const auto partial = parse_modinfo(R"({"name":"Keep","version":["x"],"dependencies":[{"modtype":0,"identifier":"Base"}]})");
+    REQUIRE(partial && partial->name == "Keep" && !partial->version && partial->dropped_fields == (std::vector<std::string>{"version"}));
+    REQUIRE(partial->dependencies && partial->dependencies->parents == (std::vector<std::string>{"mods:Base"}));
+    REQUIRE(parse_modinfo(R"({"name":"x","version":"1"})")->dropped_fields.empty());
     REQUIRE(!parse_modinfo(std::string(kMaxModText + 1, ' ')));
     const auto known = parse_known_chains(R"({"format":"eawr-known-chains","version":1,"unknown":true,"chains":[{"id":"10","name":"Synthetic","parents":["20","30"],"role":"parent-only","other":1}]})");
     REQUIRE(known.warnings.empty() && known.chains.size() == 1 && known.chains[0].parents[1] == "30");
@@ -155,6 +166,49 @@ void resolution() {
     REQUIRE(catalog.records[0].name != "Known name");
     catalog.records[0].metadata = J{}; apply_known_chains(catalog, known);
     REQUIRE(catalog.records[0].name == "Known name");
+}
+// eaw.modinfo spec IV.2 test cases (ResolveRecursive): our order must equal the spec's breadth-first order (#8967).
+void spec_resolution() {
+    using Graph = std::vector<std::pair<std::string, std::vector<std::string>>>;
+    const auto resolve = [](const Graph& graph) {
+        std::vector<ModRecord> records;
+        for (const auto& [name, deps] : graph) {
+            std::string list;
+            for (const auto& d : deps) list += std::string(list.empty() ? "" : ",") + R"({"modtype":0,"identifier":")" + d + R"("})";
+            records.push_back(record("mods:" + name, R"({"name":")" + name + R"(","dependencies":[)" + list + "]}"));
+        }
+        for (const auto& [name, deps] : graph) for (const auto& d : deps)
+            if (std::none_of(records.begin(), records.end(), [&](const auto& r) { return r.key == "mods:" + d; })) records.push_back(record("mods:" + d));
+        return resolve_chain("mods:A", records, {});
+    };
+    const auto order = [](const Chain& c) {
+        std::string text;
+        for (const auto& l : c.layers) text += std::string(text.empty() ? "" : ",") + l.substr(5);
+        return text;
+    };
+    const std::vector<std::pair<const char*, std::pair<Graph, const char*>>> cases{
+        {"A", {{{"A", {"B", "C"}}, {"B", {"D"}}, {"C", {"E"}}}, "A,B,C,D,E"}},
+        {"B", {{{"A", {"C", "B"}}, {"B", {"D"}}, {"C", {"E"}}}, "A,C,B,E,D"}},
+        {"C", {{{"A", {"B", "C"}}, {"B", {"D"}}, {"C", {"D"}}, {"D", {"E"}}}, "A,B,C,D,E"}},
+        {"D", {{{"A", {"B", "C", "D"}}, {"B", {"E"}}, {"C", {"E"}}, {"D", {"E"}}}, "A,B,C,D,E"}},
+        {"E", {{{"A", {"B", "C"}}, {"B", {"E"}}, {"C", {"D"}}, {"E", {"D"}}}, "A,B,C,E,D"}},
+        {"F", {{{"A", {"B", "C"}}, {"B", {"D"}}, {"C", {"E"}}, {"E", {"D"}}}, "A,B,C,E,D"}},
+        {"G", {{{"A", {"B", "C", "D", "E", "F", "G"}}}, "A,B,C,D,E,F,G"}},
+        {"H", {{{"A", {"B", "C"}}, {"B", {"D"}}, {"C", {"G"}}, {"D", {"E", "F"}}, {"G", {"I"}}, {"F", {"I"}}}, "A,B,C,D,G,E,F,I"}},
+        {"I", {{{"A", {"C", "B"}}, {"C", {"D"}}, {"B", {"E"}}, {"E", {"X"}}, {"X", {"D", "F"}}, {"D", {"F"}}}, "A,C,B,E,X,D,F"}},
+        {"J", {{{"A", {"B", "C", "D"}}, {"B", {"X"}}, {"C", {"X", "F"}}, {"D", {"E"}}, {"E", {"X", "F"}}}, "A,B,C,D,E,X,F"}},
+    };
+    for (const auto& [label, test] : cases) {
+        const auto c = resolve(test.first);
+        if (order(c) != test.second) throw std::runtime_error(std::string("spec IV.2 case ") + label + ": got " + order(c) + ", spec " + test.second);
+        REQUIRE(c.launchable && !has(c, codes::chain_cycle));
+    }
+    // Cycles K (A:A), L (A:B, B:A), M (A:B, B:C,D, D:E, E:A).
+    for (const auto& graph : {Graph{{"A", {"A"}}}, Graph{{"A", {"B"}}, {"B", {"A"}}},
+                              Graph{{"A", {"B"}}, {"B", {"C", "D"}}, {"D", {"E"}}, {"E", {"A"}}}}) {
+        const auto c = resolve(graph);
+        REQUIRE(!c.launchable && has(c, codes::chain_cycle));
+    }
 }
 void player_orders() {
     std::vector<ModRecord> records{
@@ -291,6 +345,66 @@ void files() {
     f.write("Upload2/modinfo.json", R"({"publishedfileid": "1", "title": "t", "dependencies": 5})");
     upload_input.manual_folders = {f.root / "Upload2"};
     REQUIRE(count_0011(discover(upload_input).records[0]) == 1);
+    // #8964: a wrong-typed optional field costs only that field, with a warning naming it.
+    f.write("Lenient/Data/XML/a.xml", "synthetic");
+    f.write("Lenient/modinfo.json", R"({"name":"Lenient","version":7,"dependencies":[{"modtype":0,"identifier":"Base"}]})");
+    input.manual_folders = {f.root / "Lenient"};
+    const auto lenient = discover(input);
+    REQUIRE(lenient.records.size() == 1 && lenient.records[0].name == "Lenient");
+    REQUIRE(count_0011(lenient.records[0]) == 1 && lenient.records[0].warnings.front().message.find("\"version\"") != std::string::npos);
+    REQUIRE(!lenient.records[0].metadata.member("modinfo")->member("version"));
+    auto lenient_rows = lenient.records; lenient_rows.push_back(record("mods:Base"));
+    REQUIRE(resolve_chain(lenient_rows[0].key, lenient_rows, {}).layers.back() == "mods:Base");
+    // #8966: `custom` merges per key (spec III.3.2); the variant wins on a shared key; other properties still replace.
+    f.write("Merge/Data/XML/a.xml", "synthetic");
+    f.write("Merge/modinfo.json", R"({"name":"Main","custom":{"keep":1,"both":"main"},"summary":"s"})");
+    f.write("Merge/v-modinfo.json", R"({"name":"Var","custom":{"both":"variant","extra":true}})");
+    input.manual_folders = {f.root / "Merge"};
+    const auto merged = discover(input);
+    REQUIRE(merged.records.size() == 2);
+    const auto* custom = merged.records[1].metadata.member("modinfo")->member("custom");
+    REQUIRE(custom && custom->member("keep") && custom->member("extra") && custom->string_member("both") && *custom->string_member("both") == "variant");
+    REQUIRE(*merged.records[0].metadata.member("modinfo")->member("custom")->string_member("both") == "main");
+    REQUIRE(merged.records[1].metadata.member("modinfo")->string_member("summary") != nullptr);
+    // Variant with bad optional fields: main's valid values stay, one 0011 per dropped field, the rest of the variant applies.
+    f.write("VarBad/Data/XML/a.xml", "synthetic");
+    f.write("VarBad/modinfo.json", R"({"name":"Main","version":"1.0.0","dependencies":[{"modtype":0,"identifier":"Base"}]})");
+    f.write("VarBad/v-modinfo.json", R"({"name":"Var","dependencies":null,"version":3,"summary":"variant"})");
+    input.manual_folders = {f.root / "VarBad"};
+    const auto var_bad = discover(input);
+    REQUIRE(var_bad.records.size() == 2);
+    const auto* var_info = var_bad.records[1].metadata.member("modinfo");
+    REQUIRE(var_info && var_info->member("dependencies") && var_info->string_member("version") && *var_info->string_member("version") == "1.0.0");
+    REQUIRE(var_info->string_member("summary") && *var_info->string_member("summary") == "variant");
+    REQUIRE(count_0011(var_bad.records[1]) == 2 && count_0011(var_bad.records[0]) == 2);
+    auto var_rows = var_bad.records; var_rows.push_back(record("mods:Base"));
+    REQUIRE(resolve_chain(var_rows[1].key, var_rows, {}).layers.back() == "mods:Base");
+    // A dropped `dependencies` counts as absent, so the known-parents fallback applies.
+    f.write("NoDeps/Data/XML/a.xml", "synthetic");
+    f.write("NoDeps/modinfo.json", R"({"name":"NoDeps","dependencies":"Base"})");
+    input.manual_folders = {f.root / "NoDeps"};
+    const auto no_deps = discover(input);
+    REQUIRE(count_0011(no_deps.records[0]) == 1 && !no_deps.records[0].metadata.member("modinfo")->member("dependencies"));
+    auto no_deps_rows = no_deps.records; no_deps_rows.push_back(record("mods:Base"));
+    REQUIRE(resolve_chain(no_deps_rows[0].key, no_deps_rows, {}, {{no_deps_rows[0].key, {"mods:Base"}}}).layers.back() == "mods:Base");
+    // `custom` merges one level only (spec III.3.2: per key/value pair): a nested object is replaced by the variant's;
+    // a main without `custom` just takes the variant's; a non-object variant `custom` replaces by reference.
+    f.write("Deep/Data/XML/a.xml", "synthetic");
+    f.write("Deep/modinfo.json", R"({"name":"Main","custom":{"nest":{"a":1,"b":2},"n":1}})");
+    f.write("Deep/v-modinfo.json", R"({"name":"V1","custom":{"nest":{"a":9}}})");
+    f.write("Deep/w-modinfo.json", R"({"name":"V2","custom":5})");
+    input.manual_folders = {f.root / "Deep"};
+    const auto deep = discover(input);
+    REQUIRE(deep.records.size() == 3);
+    const auto* nest = deep.records[1].metadata.member("modinfo")->member("custom")->member("nest");
+    REQUIRE(nest && nest->member("a") && !nest->member("b") && deep.records[1].metadata.member("modinfo")->member("custom")->member("n"));
+    REQUIRE(deep.records[2].metadata.member("modinfo")->member("custom")->kind != J::Kind::object);
+    f.write("NoCustom/Data/XML/a.xml", "synthetic");
+    f.write("NoCustom/modinfo.json", R"({"name":"Main"})");
+    f.write("NoCustom/v-modinfo.json", R"({"name":"Var","custom":{"k":1}})");
+    input.manual_folders = {f.root / "NoCustom"};
+    const auto no_custom = discover(input);
+    REQUIRE(no_custom.records.size() == 2 && no_custom.records[1].metadata.member("modinfo")->member("custom")->member("k"));
     f.write("Only/Data/a.txt", "synthetic");
     f.write("Only/v-modinfo.json", R"({"name":"Only variant"})");
     input.manual_folders = {f.root / "Only"};
@@ -357,6 +471,6 @@ void files() {
 }
 }
 void test_chains() {
-    try { parsing(); resolution(); player_orders(); files(); }
+    try { parsing(); resolution(); spec_resolution(); player_orders(); files(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; std::exit(1); }
 }

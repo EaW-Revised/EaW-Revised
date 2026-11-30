@@ -304,6 +304,8 @@ core::Result<void> session_detail::Tick::prepare_capture_jobs(std::vector<Captur
                 [](const LiveUnit& unit, const EntityId key) { return unit.state.entity_id < key; });
             if (found == inputs.end() || found->state.entity_id != id
                 || (found->durability && found->durability->hull.raw() <= 0)) continue;
+            // SCP-01: a point under Disable_Capture runs no capture service.
+            if (found->script_view && found->script_view->capture_disable_count != 0) continue;
             const auto* profile = impl_->economy.pads.point(found->state.type_id);
             if (profile != nullptr) capture_jobs.push_back({id, static_cast<std::size_t>(found - inputs.begin()),
                 profile, state, found->state.owner, found->state.owner, 0});
@@ -415,6 +417,7 @@ core::Result<void> session_detail::Tick::commit_environmental_hits(std::vector<L
         const auto shields = unit.durability->shields;
         hit.take_damage_multiplier = unit.take_damage_mode;
         hit.target_script_invulnerable = unit.script_invulnerable;
+        hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
         hit.defense = math::Fixed::from_raw(unit.upgrade_bonuses[4].raw()
             + (unit.arrival_vulnerable_until ? impl_->economy.vulnerability.raw() : 0));
         const auto applied = apply_hit(*profile, *damage_rules, *unit.durability, hit, tick);
@@ -596,6 +599,7 @@ void session_detail::Tick::service_asteroid_contact(LiveUnit& unit, std::size_t&
             hit.defense = math::Fixed::from_raw(unit.upgrade_bonuses[4].raw() + arrival_defense.raw());
             hit.take_damage_multiplier = predicted->take_damage_mode;
             hit.target_script_invulnerable = predicted->script_invulnerable;
+            hit.target_cannot_be_killed = predicted->script_view && predicted->script_view->cannot_be_killed;
             asteroid_scratch.deliveries[index].push_back(hit);
             if (!redirect_recipients(unit.state.entity_id).empty()) continue;
             auto outcome = apply_hit(profile, *damage_rules, *predicted->durability, hit, tick);

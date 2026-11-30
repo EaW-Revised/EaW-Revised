@@ -248,6 +248,10 @@ public:
     // this battle has not destroyed it). False without a TSW setup. The script readiness call reads it with the phase.
     [[nodiscard]] bool tsw_gate_open() const noexcept;
     [[nodiscard]] BattleDomain domain() const noexcept;
+    // DC-4 #8372: whether this battle permits debug commands (replay header tag 21), and what its debug commands so far
+    // amount to (count 0: none, the battle is clean). The tally is read off the executed commands, not stored.
+    [[nodiscard]] bool debug_permitted() const noexcept;
+    [[nodiscard]] DebugUse debug_use() const noexcept;
     [[nodiscard]] EntityId next_entity_id() const noexcept;
     [[nodiscard]] std::uint64_t rng_state() const noexcept;
     // Campaign-only policy. Entry content supplies authored times and actor qualifications.

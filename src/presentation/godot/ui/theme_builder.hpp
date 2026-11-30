@@ -30,6 +30,7 @@
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/variant/vector2i.hpp>
 #include <godot_cpp/classes/theme.hpp>
 
 #include <atomic>
@@ -121,6 +122,9 @@ private:
     std::string mtd_path_;
     std::string page_failure_;
     std::map<std::string, godot::Ref<godot::Image>> standalone_;
+    // The size of each standalone picture that was read, kept when release_images() drops the pixels, so a slot
+    // that is already in cache_ is answered without reading the picture again.
+    std::map<std::string, godot::Vector2i> standalone_size_;
     std::map<std::string, godot::Ref<godot::ImageTexture>> cache_;
     godot::Ref<godot::ImageTexture> empty_;
     godot::Ref<godot::Texture2D> missing_fallback_;

@@ -183,6 +183,13 @@ public:
     // Producer side. Thread-safe; a failure queues nothing and uses no sequence.
     [[nodiscard]] core::Result<void> issue(const TacticalIntent& intent) override;
 
+    // DC-6 (#9035): the developer console's debug commands, built from this player's reserved sequences. reserve_sequence()
+    // takes the next sequence as issue() would; issue_debug() queues the commands, in order, at the open tick with the same
+    // stamp issue() gives (seat origin included). Every command must be a debug command of this player whose sequence it
+    // reserved and has not queued yet, ascending; otherwise nothing is queued. Producer side, thread-safe.
+    [[nodiscard]] std::uint64_t reserve_sequence();
+    [[nodiscard]] core::Result<void> issue_debug(std::vector<sim::tactical::PlayerCommand> commands);
+
     // Enables snapshot reservations. Retire strictly after the assigned execution tick;
     // untaken inputs and LAN producer epochs alone never acknowledge execution.
     void present_snapshot(std::uint64_t completed_tick);
@@ -218,6 +225,7 @@ private:
     const sim::SeatId controller_seat_;
     mutable std::mutex mutex_;
     std::uint64_t next_sequence_;
+    std::uint64_t debug_floor_{}; // the lowest sequence a debug command may still take (reserved, not yet queued)
     std::uint64_t open_tick_;
     // LAN owns the future execution stamp. Its producer records the live epoch,
     // and a consumer drains intents even when that epoch has already been visited.

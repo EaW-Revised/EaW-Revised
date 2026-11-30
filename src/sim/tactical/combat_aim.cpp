@@ -184,18 +184,20 @@ const TargetHardpoint* nearest_hardpoint(const CombatUnit& target, const math::V
 }
 
 const TargetHardpoint* best_hardpoint(
-    const CombatTable* table, const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from) {
+    const CombatTable* table, const CombatProfile* attacker, const CombatUnit& target, const math::Vec3& from,
+    const std::optional<std::uint32_t> override_set) {
     if (target.profile == nullptr) return nullptr;
     auto reference = from;
     if (attacker != nullptr) {
         auto raised = math::add(reference.z, attacker->ranged_target_z_adjust);
         if (raised) reference.z = raised.value();
     }
-    if (table == nullptr || attacker == nullptr || !attacker->priority_set
-        || *attacker->priority_set >= table->priority_sets.size()) {
+    // WTA-21: a Set_Targeting_Priorities override replaces the type's set for the hardpoint rank too.
+    const auto set_index = override_set ? override_set : attacker != nullptr ? attacker->priority_set : std::nullopt;
+    if (table == nullptr || attacker == nullptr || !set_index || *set_index >= table->priority_sets.size()) {
         return nearest_hardpoint(target, reference);
     }
-    const auto& set = table->priority_sets[*attacker->priority_set];
+    const auto& set = table->priority_sets[*set_index];
     const auto* health = target.durability_profile;
     const TargetHardpoint* best = nullptr;
     math::Fixed best_rank{};
@@ -223,10 +225,10 @@ const TargetHardpoint* best_hardpoint(
 }
 
 math::Vec3 ordered_aim_point(const CombatTable* table, const CombatProfile* attacker, const CombatUnit& target,
-    const math::Vec3& from, const std::uint32_t ordered_index) {
+    const math::Vec3& from, const std::uint32_t ordered_index, const std::optional<std::uint32_t> override_set) {
     if (target.profile == nullptr) return target.position;
     const auto* chosen = standing_hardpoint(target, ordered_index);
-    if (chosen == nullptr) chosen = best_hardpoint(table, attacker, target, from);
+    if (chosen == nullptr) chosen = best_hardpoint(table, attacker, target, from, override_set);
     if (chosen == nullptr) return target.position;
     auto point = math::transform_point(target.transform, chosen->position);
     return point ? point.value() : target.position;
@@ -521,6 +523,7 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
                 <= weapon.manual_turret->yaw_extent.raw();
         }
         const bool turret = weapon.hardpoint == object_weapon;
+        if (turret && weapon.fires_forward) return true; // OW-04: no pointing cone.
         if (turret && (weapon.cone_width.raw() == 0 || weapon.cone_height.raw() == 0)) {
             return true;
         }
@@ -561,6 +564,11 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
             const auto reach = parent_projectile || fallback ? take(math::add(this->fire_reach(weapon), radius)) : this->fire_reach(weapon);
             return within_range(midpoint, point, reach, metric) && pointable(weapon, midpoint, point);
         };
+        if (weapon.hardpoint == object_weapon && weapon.fires_forward) {
+            auto point = target.position;
+            if (target.profile) point.z = take(math::add(point.z, target.profile->ranged_target_z_adjust));
+            return acceptable(point, true) ? std::optional{Aim{point, no_hardpoint}} : std::nullopt;
+        }
         if (target.profile != nullptr) {
             for (const auto& bone : target.profile->target_bones) {
                 const auto point = world_point(target, bone);
@@ -685,7 +693,7 @@ void UnitCombat::face_target() {
         if (ordered != nullptr) aim = world_point(*target, ordered->position);
         if (!destination_turn && ordered == nullptr) {
             // WCC-19: else the attacker's best hardpoint of the target (WCC-18).
-            if (const auto* best = best_hardpoint(world_.table, &profile_, *target, unit_.position)) {
+            if (const auto* best = best_hardpoint(world_.table, &profile_, *target, unit_.position, unit_.priority_override)) {
                 aim = world_point(*target, best->position);
             }
         }

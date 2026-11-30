@@ -605,6 +605,13 @@ core::Result<void> parse_header_extensions(
                 return fail<Parsed>(diagnostic_codes::malformed, "replay header extension tags must increase", logical_path);
             }
             previous_tag = tag;
+            if (tag == replay_extension_debug_permitted) {
+                std::uint32_t debug_version{};
+                if (length != 4 || !reader.read_u32(debug_version) || debug_version != 1)
+                    return fail<Parsed>(diagnostic_codes::malformed, "invalid debug-permitted extension body", logical_path);
+                replay.setup.debug_permitted = true;
+                continue;
+            }
             if (tag == replay_extension_tactical_superweapon) {
                 // TSW-03/04: version 1 = target list, then the conflict flags; every byte accounted for.
                 Reader body(bytes.subspan(reader.offset(), length));
@@ -839,7 +846,7 @@ core::Result<void> parse_header_extensions(
                 && replay.setup.cinematic_seats.empty() && !replay.setup.match_identity
                 && !replay.setup.departure_policy && replay.setup.beacon_rules.empty()
                 && !replay.setup.attract_pool && !replay.setup.native_scene && object_turn_count == 0
-                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw)) {
+                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted)) {
             return fail<Parsed>(diagnostic_codes::malformed, "invalid replay header extension length", logical_path);
         }
     }

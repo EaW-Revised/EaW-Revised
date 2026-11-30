@@ -4,6 +4,7 @@
 #include "eawr/presentation/lighting/distance_fog.hpp"
 #include "renderer_prewarm_arrays.hpp"
 #include "eawr/presentation/shader_activation.hpp"
+#include <chrono>
 #include <cstring>
 
 namespace eawr::presentation::godot_backend {
@@ -459,15 +460,107 @@ void GodotRenderer::Impl::apply_sky_cube_params(
     RenderingServer& rendering, const RID& material, const MaterialDescription& source) const {
     if (!legacy::reads_sky_cube(source)) return;
     if (!sky_cube_.is_valid()) {
-        TypedArray<Image> faces;
-        for (int face = 0; face < 6; ++face) {
-            Ref<Image> image = Image::create_empty(1, 1, false, Image::FORMAT_RGBA8);
-            image->fill(Color(0.0F, 0.0F, 0.0F, 1.0F));
-            faces.push_back(image);
-        }
-        sky_cube_ = rendering.texture_2d_layered_create(faces, RenderingServer::TEXTURE_LAYERED_CUBEMAP);
+        // One black texel per face: the reflection term adds nothing until a scene renders its cube.
+        Ref<Image> black = Image::create_empty(
+            legacy::sky_cube::atlas_columns, legacy::sky_cube::atlas_rows, false, Image::FORMAT_RGBA8);
+        black->fill(Color(0.0F, 0.0F, 0.0F, 1.0F));
+        sky_cube_ = rendering.texture_2d_create(black);
     }
     if (sky_cube_.is_valid()) rendering.material_set_param(material, StringName("eawr_sky_cube"), sky_cube_);
+}
+
+GodotRenderer::SkyCubeCapture GodotRenderer::Impl::capture_sky_cube(
+    const std::span<const sim::EntityId> sky_entities, const bool allow_partial) {
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (rendering == nullptr || !scenario_.is_valid()) return SkyCubeCapture::failed;
+    // A cheap readiness check first: a cube baked from part of the dome would stay for the whole scene, so every given
+    // instance must exist unless the caller accepts a partial set after waiting long enough.
+    std::vector<RID> instances;
+    instances.reserve(sky_entities.size());
+    for (const sim::EntityId entity : sky_entities) {
+        const auto found = instances_.find(entity);
+        if (found != instances_.end() && found->second.rid.is_valid()) instances.push_back(found->second.rid);
+    }
+    if (instances.empty()) return SkyCubeCapture::not_ready;
+    const bool whole = instances.size() == sky_entities.size();
+    if (!whole && !allow_partial) return SkyCubeCapture::not_ready;
+    const auto started = std::chrono::steady_clock::now();
+    // The sky instances join a layer of their own; only the capture cameras are limited to it, the scene camera still sees
+    // every layer.
+    constexpr std::uint32_t sky_layer = 1U << 19U;
+    for (const RID& instance : instances) rendering->instance_set_layer_mask(instance, 1U | sky_layer);
+    constexpr std::int32_t edge = legacy::sky_cube::face_edge;
+    constexpr std::size_t face_count = legacy::sky_cube::faces.size();
+    // One viewport and camera per face, all drawn by ONE forced draw (one frame instead of one per face).
+    std::array<RID, face_count> viewports{};
+    std::array<RID, face_count> cameras{};
+    for (std::size_t face = 0; face < face_count; ++face) {
+        viewports[face] = rendering->viewport_create();
+        cameras[face] = rendering->camera_create();
+        rendering->viewport_set_size(viewports[face], edge, edge);
+        rendering->viewport_set_scenario(viewports[face], scenario_);
+        rendering->viewport_set_transparent_background(viewports[face], false);
+        rendering->viewport_set_msaa_3d(viewports[face], RenderingServer::VIEWPORT_MSAA_DISABLED);
+        rendering->viewport_set_screen_space_aa(viewports[face], RenderingServer::VIEWPORT_SCREEN_SPACE_AA_DISABLED);
+        project_sky_cube_camera(cameras[face]);
+        rendering->camera_set_cull_mask(cameras[face], sky_layer);
+        const legacy::sky_cube::Face& view = legacy::sky_cube::faces[face];
+        const legacy::sky_cube::Vec3 right = legacy::sky_cube::right_of(view);
+        Transform3D transform;
+        transform.basis = Basis(Vector3(right[0], right[1], right[2]), Vector3(view.up[0], view.up[1], view.up[2]),
+            Vector3(-view.forward[0], -view.forward[1], -view.forward[2]));
+        rendering->camera_set_transform(cameras[face], transform);
+        rendering->viewport_attach_camera(viewports[face], cameras[face]);
+        rendering->viewport_set_active(viewports[face], true);
+        rendering->viewport_set_update_mode(viewports[face], RenderingServer::VIEWPORT_UPDATE_ONCE);
+    }
+    rendering->force_draw(false, 0.0);
+    Ref<Image> atlas = Image::create_empty(
+        legacy::sky_cube::atlas_width, legacy::sky_cube::atlas_height, false, Image::FORMAT_RGBA8);
+    bool complete = true;
+    std::array<std::array<float, 3>, 6> means{};
+    for (std::size_t face = 0; face < face_count && complete; ++face) {
+        Ref<Image> drawn = rendering->texture_2d_get(rendering->viewport_get_texture(viewports[face]));
+        if (drawn.is_null() || drawn->is_empty() || drawn->get_width() != edge || drawn->get_height() != edge) {
+            complete = false;
+            break;
+        }
+        drawn->convert(Image::FORMAT_RGBA8);
+        {
+            const PackedByteArray pixels = drawn->get_data();
+            std::array<double, 3> sum{};
+            const int64_t count = pixels.size() / 4;
+            for (int64_t pixel = 0; pixel < count; ++pixel) {
+                for (std::size_t channel = 0; channel < 3; ++channel) sum[channel] += pixels[pixel * 4 + static_cast<int64_t>(channel)];
+            }
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                means[face][channel] = count > 0 ? static_cast<float>(sum[channel] / (255.0 * static_cast<double>(count))) : 0.0F;
+            }
+        }
+        const auto texel = legacy::sky_cube::atlas_texel(face, 0, 0);
+        atlas->blit_rect(drawn, Rect2i(0, 0, edge, edge), Vector2i(texel[0], texel[1]));
+    }
+    for (std::size_t face = 0; face < face_count; ++face) {
+        rendering->viewport_set_active(viewports[face], false);
+        rendering->free_rid(viewports[face]);
+        rendering->free_rid(cameras[face]);
+    }
+    if (!complete) return SkyCubeCapture::failed;
+    const RID cube = rendering->texture_2d_create(atlas);
+    if (!cube.is_valid()) return SkyCubeCapture::failed;
+    if (sky_cube_.is_valid()) rendering->free_rid(sky_cube_);
+    sky_cube_ = cube;
+    sky_cube_image_ = atlas;
+    sky_cube_means_ = means;
+    for (const auto& [asset, resource] : resources_) {
+        if (resource.material.is_valid()) apply_sky_cube_params(*rendering, resource.material, resource.description);
+        const auto consumer = fog_consumers_.find(asset);
+        if (consumer != fog_consumers_.end() && consumer->second.material.is_valid()) {
+            apply_sky_cube_params(*rendering, consumer->second.material, resource.description);
+        }
+    }
+    sky_cube_capture_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    return whole ? SkyCubeCapture::captured : SkyCubeCapture::captured_partial;
 }
 
 

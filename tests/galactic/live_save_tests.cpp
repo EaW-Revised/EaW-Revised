@@ -66,6 +66,25 @@ void save_input_contract() {
     expect(!save_menu_enabled(child).save && !save_menu_enabled(child).load, "multiplayer child refuses both");
     child.tactical = false;
     expect(save_menu_enabled(child).save && !save_menu_enabled(child).load, "multiplayer galaxy refuses only load");
+    // #8807: leaving a match writes the quit autosave only in a plain single-player galaxy; a co-op preview, a network match
+    // (its autosave would wait for a barrier with every other peer) and a tactical child leave without one.
+    expect(quit_writes_autosave(false, false, false), "single-player quit writes the reserved autosave");
+    expect(!quit_writes_autosave(true, false, false) && !quit_writes_autosave(false, true, false)
+        && !quit_writes_autosave(true, true, false) && !quit_writes_autosave(false, false, true)
+        && !quit_writes_autosave(false, true, true), "co-op preview, network match and tactical quits write no autosave");
+    // #8807: a multiplayer save that gets no answer gives up at the patience limit, never earlier, never in single player.
+    expect(!multiplayer_save_expired(true, 0) && !multiplayer_save_expired(true, multiplayer_save_patience_ms - 1)
+        && multiplayer_save_expired(true, multiplayer_save_patience_ms)
+        && multiplayer_save_expired(true, multiplayer_save_patience_ms + 60000), "the multiplayer save wait ends at the limit");
+    expect(!multiplayer_save_expired(false, multiplayer_save_patience_ms * 100), "a single-player save is never given up on");
+    // #8889: a deliberate leave of a running network match sends SeatLeave first, for at most the bound; nothing else does.
+    expect(leave_signal_due(true, LeaveMatchPhase::active), "a running network match tells the others");
+    expect(!leave_signal_due(true, LeaveMatchPhase::connecting) && !leave_signal_due(true, LeaveMatchPhase::ended)
+        && !leave_signal_due(true, LeaveMatchPhase::none), "a match that has not started, has ended or is absent sends nothing");
+    expect(!leave_signal_due(false, LeaveMatchPhase::active), "a single-player game has no one to tell");
+    expect(!leave_signal_expired(0) && !leave_signal_expired(leave_signal_bound_ms - 1), "the leave wait runs up to the bound");
+    expect(leave_signal_expired(leave_signal_bound_ms) && leave_signal_expired(60000), "and is over at the bound");
+    expect(leave_signal_bound_ms == 750, "the bound is 750 ms");
     expect(!save_menu_enabled({true}).open, "cinematic blocks Escape activation");
     expect(selected_save_overwrite("Alpha", "Alpha") && !selected_save_overwrite("alpha", "Alpha")
         && !selected_save_overwrite("", "Alpha"), "WGS-157 selected description comparison is exact");

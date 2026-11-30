@@ -52,6 +52,51 @@ void owner_names() {
     expect(!ui::display_owner(instance, roster, true), "hover: absent roster entry has no invented name");
 }
 
+// #8872: the owner rows follow the BATTLE side. Seat 1 is a Rebel (player 1), seat 2 an Empire human (player 3) who joined the
+// Rebel side, seat 3 the lone Underworld human (player 2), seat 4 an AI seat of the Rebels that stood down.
+void battle_side_rows() {
+    using sim::tactical::ControllerBinding;
+    sim::tactical::BattleControllerPolicy policy;
+    policy.seats = {{{1}, 1, sim::SeatKind::human, true}, {{2}, 1, sim::SeatKind::human, true},
+        {{3}, 2, sim::SeatKind::human, true}, {{4}, 1, sim::SeatKind::ai, false}};
+    policy.factions = {{1, sim::tactical::FactionController::humans}, {2, sim::tactical::FactionController::humans}};
+    expect(ui::battle_side_humans(policy, 1) == 2 && ui::battle_side_humans(policy, 2) == 1 && ui::battle_side_humans(policy, 3) == 0,
+        "battle side: a joiner counts for the side it joined, an AI seat never counts");
+    expect(ui::battle_side_of(policy, {2}) == 1 && ui::battle_side_of(policy, {3}) == 2 && ui::battle_side_of(policy, {4}) == 0
+            && ui::battle_side_of(policy, {9}) == 0,
+        "battle side: a seat fights for its binding's player; a stood-down or unknown seat has none");
+    // The lobby names one Rebel (seat 1's player) only: the joiner's lobby faction is not in the battle. The side still has two
+    // humans, so its player-level row is the shared faction label, not the first human's name.
+    const std::array<ui::ObserverOwner, 2> lobby{{{1, "Alice", {}}, {2, "Cara", {}}}};
+    expect(ui::resolve_owner_name(1, lobby, "Rebels", {}, &policy) == "Rebels", "joined side: shared faction label");
+    expect(ui::resolve_owner_name(2, lobby, "Underworld", {}, &policy) == "Cara", "lone side keeps its human's name");
+    expect(ui::resolve_owner_name(1, lobby, "Rebels") == "Alice", "no policy: the lobby name is unchanged");
+    expect(ui::resolve_owner_name(1, lobby, {}, {}, &policy).empty() || ui::resolve_owner_name(1, lobby, {}, {}, &policy) == "Alice",
+        "an empty shared label never invents a name");
+    // The joiner's own row is bound to the side it fights for, so hovering one of its units names it.
+    const std::array<ui::ObserverOwner, 3> rows{{{1, "Rebels", {}}, {1, "Alice", {}, {}, {1}}, {1, "Bob", {}, {}, {2}}}};
+    sim::tactical::TacticalInstance unit;
+    unit.owner = 1;
+    unit.control = sim::tactical::UnitControl::mobile;
+    unit.controller_seat = {2};
+    expect(ui::display_owner(unit, rows, true, true, true) == &rows[2], "joiner's unit shows the joiner's name");
+    unit.controller_seat = {1};
+    expect(ui::display_owner(unit, rows, true, true, true) == &rows[1], "main's unit shows the main's name");
+    // The rows are rebuilt when the policy changes, and only then.
+    ui::OwnerRosterGate gate;
+    expect(gate.stale(nullptr) && gate.stale(&policy), "gate: stale before the first build");
+    gate.mark(nullptr);
+    expect(!gate.stale(nullptr) && gate.stale(&policy), "gate: a policy that arrives later makes the rows stale");
+    gate.mark(&policy);
+    expect(!gate.stale(&policy) && gate.stale(nullptr), "gate: fresh at the built policy");
+    auto left = policy;
+    left.seats[1].active = false; // the joiner leaves
+    expect(gate.stale(&left), "gate: a seat that leaves makes the rows stale");
+    gate.mark(&left);
+    expect(!gate.stale(&left) && gate.stale(&policy), "gate: tracks the latest policy");
+    expect(ui::battle_side_humans(left, 1) == 1, "battle side: the joiner left, the side is single again");
+}
+
 void controller_owner_names() {
     sim::tactical::BattleControllerPolicy policy;
     policy.seats = {{{11}, 1, sim::SeatKind::human, true}, {{12}, 1, sim::SeatKind::human, true}};
@@ -816,6 +861,7 @@ int main() {
     expect(ui::hero_world_identity(false, true), "WU-47: an explicit head admits an unnamed hero");
     expect(!ui::hero_world_identity(false, false), "WU-47: ordinary ships and generic identity alone get no head");
     owner_names();
+    battle_side_rows();
     controller_owner_names();
     waypoints();
     ability_overlays();

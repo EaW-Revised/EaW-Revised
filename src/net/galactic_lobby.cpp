@@ -59,31 +59,16 @@ std::size_t galactic_lobby_human_row_limit(const gc::MpLobbyCampaign& campaign, 
     return std::min(rows, galactic_lobby_max_human_sides);
 }
 
-std::uint32_t galactic_lobby_max_humans(const gc::MpLobbyCampaign& campaign, const std::uint32_t seat_limit, const std::size_t dialog_rows) noexcept {
-    const auto playable = static_cast<std::uint32_t>(std::count_if(campaign.factions.begin(), campaign.factions.end(),
-        [](const gc::MpLobbyFaction& faction) { return faction.playable && !faction.neutral; }));
-    const auto ceiling = std::max<std::uint32_t>(2U, std::min<std::uint32_t>(seat_limit, static_cast<std::uint32_t>(gc::galactic_max_human_seats)));
-    if (!campaign.single_player_rules) return std::clamp<std::uint32_t>(playable, 2U, ceiling);
-    if (dialog_rows == 0) return ceiling;
-    // #8497: every campaign row takes a dialog row (a short list draws them all); the co-op side's further seats stack on the rows left.
-    const std::size_t spare = dialog_rows > campaign.factions.size() ? dialog_rows - campaign.factions.size() : 0U;
-    const auto slots = static_cast<std::uint32_t>(std::min<std::size_t>(1U + spare, gc::galactic_max_human_seats));
-    return std::clamp<std::uint32_t>(slots, 2U, ceiling);
+std::uint32_t galactic_lobby_max_humans(const gc::MpLobbyCampaign&, const std::uint32_t seat_limit, const std::size_t) noexcept {
+    // #8820, #8853: nobody picks a player count in advance. Every campaign room, versus or co-op, opens at the seat limit whatever the
+    // campaign's faction count or the staging dialog's rows: the factions bound the human SIDES, and a human past the last free faction
+    // shares a side as a co-op seat. The dialog draws every human of a shared row: a slot's stacked cells each list all of its humans
+    // (#8020), so a human past the cells that fit is still named, and a Kick entry is offered for each.
+    return std::max<std::uint32_t>(2U, std::min<std::uint32_t>(seat_limit, static_cast<std::uint32_t>(gc::galactic_max_human_seats)));
 }
 
-std::uint32_t galactic_lobby_catalog_capacity(const std::span<const gc::MpLobbyCampaign> campaigns,
-    const std::uint32_t seat_limit, const std::size_t dialog_rows) noexcept {
-    std::uint32_t capacity = 0;
-    for (const auto& campaign : campaigns) capacity = std::max(capacity, galactic_lobby_max_humans(campaign, seat_limit, dialog_rows));
-    return capacity;
-}
-
-std::uint32_t galactic_lobby_room_capacity(const std::span<const gc::MpLobbyCampaign> campaigns, const std::string_view host_campaign,
-    const bool online, const std::uint32_t seat_limit, const std::size_t dialog_rows) noexcept {
-    if (!online) return galactic_lobby_catalog_capacity(campaigns, seat_limit, dialog_rows);
-    const auto* hostable = galactic_lobby_host_campaign(campaigns, host_campaign);
-    return hostable != nullptr ? galactic_lobby_max_humans(*hostable, seat_limit, dialog_rows)
-                               : std::min(seat_limit, static_cast<std::uint32_t>(gc::galactic_max_human_seats));
+std::uint32_t galactic_lobby_room_capacity(const std::uint32_t seat_limit) noexcept {
+    return std::min(seat_limit, static_cast<std::uint32_t>(gc::galactic_max_human_seats));
 }
 
 bool galactic_lobby_has_admission_space(const gc::MpLobbyCampaign& campaign, const std::uint32_t transport_capacity,

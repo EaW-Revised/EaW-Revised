@@ -164,6 +164,7 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 18 | land-state | terrain identity, occupancy, squad paths, movement and retained contacts | optional v8, absent for space |
 | 20 | tactical-host | a standalone battle's script host: Lua scheduler, routed script commands, routing cursors, native AI | skirmish saves, v1, below |
 | 21 | offer-pool | the one copy of every planet's production offer table | required, galaxy v56, [Offer pool](#offer-pool) |
+| 22 | battle-debug | a battle used debug commands: first tick, count, last inner opcode (marker for the Load list); written only when used | optional, standalone battle saves, v1 |
 | 0x8000 | presentation-hints | camera and selection per seat; never hashed | player saves |
 | 0x8001 | live-input | deferred local orders and future command envelopes outside the completed simulation frontier | live player saves, v3; v4 when its two recordings reference the offer pool (every live save of a galaxy checkpoint) |
 | 0x8002 | campaign-identity | authored campaign/set/difficulty, saving seat/faction and optional custom startup economy/hero values (WGP-190) | player saves of authored campaigns, v2 |
@@ -1174,3 +1175,28 @@ A poll writes the matching selected player's proposed-goal record; the resulting
 raw desire already belongs to ordinary goal state. There is no success latch,
 background retry, periodic modifier or reversal record. An unsuccessful poll
 changes no proposal. Tactical block archives retain their existing field inventory.
+
+## Save log
+
+Every peer prints one line per save barrier. It is an observer: its numbers come from clocks read once per phase of a barrier (never
+per tick) and never enter state, a hash, a save byte or a network frame. An agreed save prints at the commit; the writer's line
+waits for its disk write (or, if the session ends first, prints with the publish and disk fields `none`).
+
+| Code | Meaning |
+|---|---|
+| `EAWR-SAVE-0201` | an agreed save: every voter proved the same capture and the leader released it |
+| `EAWR-SAVE-0202` | a barrier that ended without a save; `refusal="..."` names why, and `attempt` counts the refused barriers up to it |
+
+Fields, in order: `seat`, `tick`, `epoch` (the trigger tick), `cutoff_tick`, `attempt`, `leader`, `voters`, `role` (`writer` or
+`peer`), `bytes`; then milliseconds for `begin_to_cutoff` (drain frames until the leader's cutoff is known), `cutoff_to_limit`
+(this peer's own ticks to the cutoff), `capture` (the whole own capture) split into `recording`, `replay`, `sections`, `frontier`
+(the sealed history boundary), `hash` (the full state hash including script and AI state), `scripts`, `ai`, `owner`, `resume`,
+`other` and `serialise` (the container write); `proof_wait` (own capture end until the last proof arrived: the wait for the slowest
+peer), `release_wait`, `commit` and `total`; then `slowest_peer` with `slowest_proof_ms` (arrival of its proof, from this peer's
+begin), `frames_out_per_peer`, `frames_in`, the writer's `publish_ms` (sim thread) and `disk_ms` (disk thread), and `peers=` with
+one `<peer>:drain_ms=..:proof_ms=..:frames=..` row per voter.
+
+One agreed save does its capture, history boundary, state hash, capture commitment and container write once per peer. The peer
+keeps the container it wrote and the boundary it sealed, so the commit does not rebuild the boundary and the writer edits the
+container for the file instead of parsing its own bytes; the saved bytes, the proof digests and the boundary are those of the plain
+save (tests count the calls, and compare the bytes with `save_game_checkpoint`).

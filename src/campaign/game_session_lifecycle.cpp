@@ -4,9 +4,11 @@
 #include "checkpoint_owner_internal.hpp"
 #include "battle_return_internal.hpp"
 #include "eawr/campaign/invasion_offer.hpp"
+#include "eawr/campaign/joiner_retreat.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/core/work_counters.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 
@@ -79,6 +81,8 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
         || (!reserved_admission && record.id < impl_->world().next_entity_id()))
         return fail<void>("conflict setup must reserve its ID and the shared allocator boundary");
     record.tactical.seed = child_seed(impl_->world().setup().seed, record.id);
+    // DC-4 #8372: a battle inside a campaign permits debug commands exactly when the galaxy's agreed setup does.
+    record.tactical.debug_permitted = impl_->world().setup().debug_commands;
     // ADR-020: final campaign entries derive control from the authoritative roster,
     // never a lobby option or a provider's preselected policy. Ordinary tactical
     // setups without campaign metadata keep their faction command model.
@@ -203,7 +207,8 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
     child.value().set_shared_mode_service([owner = impl_.get()] { return owner->update_child_timeline(); });
     impl_->staged.emplace(Impl::Child{.conflict = std::move(record), .session = std::move(child).value(),
         .sequences = {}, .killers = {}, .galaxy_hash = {}, .script_hash = std::move(script_hash).value(),
-        .conflict_hash = std::move(record_hash).value(), .world_hash = world_hash, .controller_inputs = {}});
+        .conflict_hash = std::move(record_hash).value(), .world_hash = world_hash, .controller_inputs = {},
+        .reported_script_faults = {}});
     return core::Result<void>::success();
 }
 core::Result<void> GameSession::queue_conflict(ConflictRecord record, Arbitration arbitration) { return impl_->queue_conflict(std::move(record), arbitration); }
@@ -527,6 +532,11 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 else if ((impl.world().seat_control() || tick_context.agreed_child_pacing) && issuer->kind == galactic::SeatKind::human
                     && !tactical::human_wire_payload(decoded.value().payload, impl.reserve_admission(player)))
                     out.diagnostics.push_back(fail<void>("human battle seat cannot issue engine-only orders").error());
+                else if (std::holds_alternative<tactical::RetreatPayload>(decoded.value().payload)
+                    && !seat_may_order_retreat(impl.world().seats(), impl.child->conflict, command.key.seat))
+                    // #8823 (owner rule 1): a joiner may not start or cancel a retreat while a human of the side's own faction
+                    // plays it. Decided here from the agreed seat table and bindings, so every peer refuses the same order.
+                    out.diagnostics.push_back(fail<void>("a joiner may not order a retreat of a side with a human of its own faction").error());
                 else {
                     if (impl.child->conflict.tactical.controllers) {
                         auto producer = tactical::decode_command_body(order->body, impl.child->conflict.tactical, player);
@@ -820,6 +830,25 @@ core::Result<void> GameSession::step_child(StepContext& tick_context, const sim:
     out.battle_state_hash = world_hash;
     out.diagnostics.insert(out.diagnostics.end(), stepped.value().refused_input.begin(), stepped.value().refused_input.end());
     out.diagnostics.insert(out.diagnostics.end(), stepped.value().world.diagnostics.begin(), stepped.value().world.diagnostics.end());
+    // #8454: what the battle's scripts ran into (an engine call refused, an uncaught error that ends a thread) is published
+    // with the step like the galactic scripts' faults, so the log and the degradation summary see it. Observation only:
+    // never an input, a hash or a reason to stop the battle. One line per distinct fault per battle (as a skirmish logs
+    // them), with the count of this step's instances.
+    {
+        std::map<std::pair<std::string, std::string>, std::size_t> counted;
+        for (const auto& row : stepped.value().scripts.diagnostics) ++counted[{row.code, row.message}];
+        for (const auto& [text, count] : counted) {
+            if (impl.child->reported_script_faults.size() >= Impl::Child::max_reported_script_faults
+                || !impl.child->reported_script_faults.insert(text).second) continue;
+            core::Diagnostic note; note.code = text.first;
+            note.severity = text.first == "EAWR-SCRIPT-0216" || text.first == "EAWR-SCRIPT-0217"
+                ? core::Severity::warning : core::Severity::error;
+            note.message = "battle script at tick " + std::to_string(stepped.value().scripts.tick) + ": " + text.second
+                + (count > 1 ? " (" + std::to_string(count) + " instances)" : std::string{});
+            note.source_id = core::degradation::campaign_source();
+            out.diagnostics.push_back(std::move(note));
+        }
+    }
     for (const auto& [id, killer] : stepped.value().world.deaths) impl.child->killers[id] = killer;
     const auto& outcome = impl.child->session.world().outcome();
     if (outcome && stepped.value().world.completed_tick > outcome->end_tick) {
@@ -1796,7 +1825,8 @@ core::Result<void> GameSession::load_checkpoint_state(std::span<const std::uint8
             owner.emplace(Impl::Child{.conflict = std::move(saved->conflict), .session = std::move(hosted).value(),
                 .sequences = std::move(saved->sequences), .killers = std::move(saved->killers),
                 .galaxy_hash = std::move(galaxy).value(), .script_hash = std::move(scripts).value(),
-                .conflict_hash = std::move(conflict).value(), .world_hash = hash, .controller_inputs = {}});
+                .conflict_hash = std::move(conflict).value(), .world_hash = hash, .controller_inputs = {},
+                .reported_script_faults = {}});
             owner->owns_pause = saved->owns_pause;
             owner->controller_inputs = std::move(saved->controller_inputs);
             galactic::CommandOrderKey previous{};
@@ -1905,6 +1935,7 @@ core::Result<HistoryBoundary> history_frontier_of(const GameRecording& recording
     return core::Result<HistoryBoundary>::success(std::move(out));
 }
 core::Result<HistoryBoundary> GameSession::history_frontier() const {
+    core::work::bump(core::work::Kind::history_frontier);
     auto recorded = checkpoint_recording();
     if (!recorded) return core::Result<HistoryBoundary>::failure(recorded.error());
     auto replay = galactic::write_replay(recorded.value().commands);

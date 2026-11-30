@@ -3,6 +3,8 @@
 #include "startup_trace.hpp"
 #include "render_profile_viewport.hpp"
 
+#include <sstream>
+
 namespace eawr::presentation::godot_backend {
 
 void MapMode::State::write_report_scene(std::ostream& output) const {
@@ -50,6 +52,20 @@ void MapMode::State::write_report_scene(std::ostream& output) const {
         << ", \"drawn\": " << (skydome_drawn ? "true" : "false")
         << ", \"dome_surfaces\": " << skydome_dome_surfaces
         << ", \"sun_surfaces\": " << skydome_sun_surfaces
+        << ", \"sky_cube\": " << json(sky_cube_status)
+        << ", \"sky_cube_capture_ms\": " << sky_cube_capture_ms
+        << ", \"sky_cube_face_means\": " << [this] {
+               std::ostringstream text;
+               text << "[";
+               if (sky_cube_means) {
+                   for (std::size_t face = 0; face < 6; ++face) {
+                       text << (face == 0 ? "" : ", ") << "[" << (*sky_cube_means)[face][0] << ", "
+                            << (*sky_cube_means)[face][1] << ", " << (*sky_cube_means)[face][2] << "]";
+                   }
+               }
+               text << "]";
+               return text.str();
+           }()
         << ", \"skipped\": [";
     for (std::size_t index = 0; index < skydome_skipped.size(); ++index) {
         output << (index == 0 ? "" : ", ") << json(skydome_skipped[index]);

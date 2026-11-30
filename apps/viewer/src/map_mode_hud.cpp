@@ -1695,6 +1695,7 @@ void MapMode::State::sync_battle_hud() {
         save_notice_until.reset();
     }
     if (shared_speed) update_speed_notice(running, lan, agreed_pace);
+    update_cheats_marker();
     if (live_session->multiplayer()) {
         if (!lan_overlay) {
             auto* layer = memnew(CanvasLayer); layer->set_layer(40); perf_host->add_child(layer);
@@ -1785,10 +1786,32 @@ void MapMode::State::sync_battle_hud() {
     if (results_shown) {
         auto results = live_session->results();
         results.status_message = live_session->multiplayer() ? lan_message(lan) : std::string{};
+        // DC-4 #8372: a battle that used debug commands says so on its results screen.
+        if (results.cheats_used) {
+            const auto line = hud->localized_text("TEXT_EAWR_CHEATS_RESULTS", "Cheats were used in this battle.");
+            results.status_message = results.status_message.empty() ? line : results.status_message + "\n" + line;
+        }
         hud->set_results(results);
     }
     hud->set_battle(departure ? lan.victory : end ? std::optional<bool>(end->result == presentation::ui::BattleResult::victory) : std::nullopt,
                     departure || (end && end->ended_frame));
+}
+
+// DC-4 #8372: a small label that appears once the battle has used a debug command and stays for the rest of it.
+// Nothing is built before the first debug command.
+void MapMode::State::update_cheats_marker() {
+    if (!live_session || !perf_host || !hud || !hud->hud()) return;
+    if (!live_session->cheats_used()) return;
+    if (!cheats_marker) {
+        auto* layer = memnew(CanvasLayer); layer->set_layer(41); perf_host->add_child(layer);
+        auto* label = memnew(EawrUiLabel); label->set_name("CheatsMarker"); label->set_role("L_Text");
+        label->set_theme(hud->hud()->get_theme());
+        label->set_position(Vector2(24, 76)); label->set_size(Vector2(300, 28));
+        label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        label->set_text(String::utf8(hud->localized_text("TEXT_EAWR_CHEATS_MARKER", "CHEATS").c_str()));
+        layer->add_child(label);
+        cheats_marker = label;
+    }
 }
 
 // #5355 (TP-MP06): who changed the shared battle speed, for five presentation seconds, and while the agreed rate is not

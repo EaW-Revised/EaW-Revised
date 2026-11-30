@@ -748,6 +748,30 @@ const std::optional<GodotRenderer::LightingState>& GodotRenderer::lighting() con
 
 void GodotRenderer::set_wind(const WindState& wind) { impl_->set_wind(wind); }
 
+GodotRenderer::SkyCubeCapture GodotRenderer::capture_sky_cube(
+    const std::span<const sim::EntityId> sky_entities, const bool allow_partial) {
+    return impl_->capture_sky_cube(sky_entities, allow_partial);
+}
+
+double GodotRenderer::sky_cube_capture_milliseconds() const { return impl_->sky_cube_capture_ms_; }
+
+std::optional<std::array<std::array<float, 3>, 6>> GodotRenderer::sky_cube_face_means() const {
+    return impl_->sky_cube_means_;
+}
+
+std::vector<std::byte> GodotRenderer::sky_cube_atlas_png() const {
+    if (impl_->sky_cube_image_.is_null()) return {};
+    const PackedByteArray packed = impl_->sky_cube_image_->save_png_to_buffer();
+    std::vector<std::byte> bytes(static_cast<std::size_t>(packed.size()));
+    if (!bytes.empty()) std::memcpy(bytes.data(), packed.ptr(), bytes.size());
+    return bytes;
+}
+
+// The projection of a sky cube face camera. The viewport-aspect check allows camera_set_perspective in this file only.
+void GodotRenderer::Impl::project_sky_cube_camera(const RID& camera) const {
+    RenderingServer::get_singleton()->camera_set_perspective(camera, 90.0F, 0.1F, 20000.0F);
+}
+
 void GodotRenderer::set_shadows_enabled(const bool enabled) { impl_->set_shadows_enabled(enabled); }
 
 void GodotRenderer::set_scene_bloom(const std::optional<lighting::bloom::SceneBloom>& bloom) {

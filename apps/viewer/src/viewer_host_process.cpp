@@ -332,6 +332,10 @@ void ViewerHost::start_replay_battle(const UiGalleryMode::ReplayRequest& request
     get_viewport()->connect("size_changed", callable_mp(this, &ViewerHost::on_map_viewport_size_changed));
 }
 
+void ViewerHost::on_startup_viewport_size_changed() {
+    if (skirmish_setup_) skirmish_setup_->resize_startup();
+}
+
 void ViewerHost::_process(const double delta) {
     if (completed_) return;
     refresh_render_viewport_sizes();
@@ -586,6 +590,9 @@ void ViewerHost::process_battle_setup_frame() {
                 campaign_options.lan_acceptance_directory = skirmish_setup_->gc_acceptance_directory();
                 campaign_options.report_path = campaign_options.lan_acceptance_directory / "report.json";
             }
+            // #8590: the lobby's launch builds the campaign here, so the menu's decoded images are released first.
+            if (front_end_) front_end_->release_menu_images();
+            else skirmish_setup_->release_for_campaign();
             auto* campaign_host = memnew(Node3D);
             add_child(campaign_host);
             auto campaign = std::make_unique<GalacticMode>(std::move(campaign_options));

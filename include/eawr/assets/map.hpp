@@ -153,6 +153,10 @@ struct Placement final {
     std::optional<SourceVec3> position;
     std::optional<SourceVec3> orientation_degrees; // roll X, pitch Y, yaw Z
     OrientationStatus orientation_status{OrientationStatus::absent};
+    // The placement's hint string: the sibling hint group 1154 of the 1100 record, whose mini 1 is a
+    // NUL-terminated string. Empty when the group is present with an empty string; absent when the group, the
+    // mini or its terminator is missing (an optional property, so no notice).
+    std::optional<std::string> hint;
     std::vector<RawField> fields;
 };
 

@@ -3,7 +3,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include "../support/check.hpp"
 #include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/gc_profile.hpp"
@@ -49,6 +52,39 @@ int main() {
     expect(measured[static_cast<std::size_t>(gp::Phase::ai_barrier_wall)].calls == 1
         && measured[static_cast<std::size_t>(gp::Phase::snapshot_ai)].calls == 1,
         "enabled nested scopes count both owner and snapshot");
+    {
+        // #8542: the goal_allocate parts are real phases with their own names; every name is set and unique (a missing initialiser in
+        // gp::names would leave an empty string that still compiles).
+        std::set<std::string_view> seen;
+        bool all_named = true;
+        for (const auto name : gp::names) all_named = all_named && !name.empty() && seen.insert(name).second;
+        expect(all_named, "every profile phase has a unique non-empty name");
+        const std::array<std::pair<gp::Phase, std::string_view>, 6> alloc_parts{{
+            {gp::Phase::goal_alloc_validate, "goal_alloc_validate"}, {gp::Phase::goal_alloc_counts, "goal_alloc_counts"},
+            {gp::Phase::goal_alloc_like, "goal_alloc_like"}, {gp::Phase::goal_alloc_equation, "goal_alloc_equation"},
+            {gp::Phase::goal_alloc_plans, "goal_alloc_plans"}, {gp::Phase::goal_alloc_commit, "goal_alloc_commit"}}};
+        for (const auto& [phase, name] : alloc_parts)
+            expect(gp::names[static_cast<std::size_t>(phase)] == name, "goal_alloc part name matches its phase");
+        expect(static_cast<std::size_t>(gp::Phase::goal_alloc_commit) < static_cast<std::size_t>(gp::Phase::ai_adopt)
+            && static_cast<std::size_t>(gp::Phase::ai_lane_wait) < static_cast<std::size_t>(gp::Phase::perception),
+            "goal_alloc parts sit in the serial wall group, before the per-thread CPU sums");
+        gp::enabled.store(true);
+        const auto base = gp::snapshot();
+        {
+            gp::Scope outer(gp::Phase::goal_allocate);
+            std::optional<gp::Scope> part;
+            part.emplace(gp::Phase::goal_alloc_validate);
+            part.emplace(gp::Phase::goal_alloc_commit);
+        }
+        gp::enabled.store(false);
+        const auto parts = gp::difference(base, gp::snapshot());
+        expect(parts[static_cast<std::size_t>(gp::Phase::goal_allocate)].calls == 1
+            && parts[static_cast<std::size_t>(gp::Phase::goal_alloc_validate)].calls == 1
+            && parts[static_cast<std::size_t>(gp::Phase::goal_alloc_commit)].calls == 1
+            && parts[static_cast<std::size_t>(gp::Phase::goal_alloc_equation)].calls == 0,
+            "an emplaced part ends the previous one and each counts once under the allocation");
+        expect(gp::current == nullptr, "the part scopes unwind");
+    }
     gp::Snapshot synthetic{};
     const auto put = [&](gp::Phase phase, std::uint64_t ns) {
         synthetic[static_cast<std::size_t>(phase)] = {1, ns, ns};

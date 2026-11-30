@@ -34,7 +34,7 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 9> original_
 
 void registry_contracts() {
     const auto registry = legacy::registry();
-    check(registry.size() == 28,
+    check(registry.size() == 29,
         "the registry includes skinned families and the missing-effect placeholder");
     const std::vector<std::tuple<std::string_view, std::string_view, std::string_view, bool, bool, bool>> expected{
         {"MeshAdditive.fx", "t0", "t0_p0", false, true, false},
@@ -65,6 +65,7 @@ void registry_contracts() {
         {"MeshBumpLight.fx", "sph_t2", "sph_t2_p0", true, false, true},
         {"MeshBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
         {"RSkinBumpReflectColorize.fx", "sph_t2", "sph_t2_p0", true, false, true},
+        {"MeshHeat.fx", "t0", "t0_p0", false, true, false},
     };
     for (std::size_t index = 0; index < expected.size() && index < registry.size(); ++index) {
         const auto& [program, technique, pass_name, opaque, transparent, shadows] = expected[index];
@@ -287,8 +288,8 @@ void source_contracts() {
         const auto reflect_source = legacy::shader_source(reflect);
         check(rejection(reflect).empty() && reflect_source && legacy::reads_sky_cube(reflect)
                   && legacy::authored_binormals(reflect) && legacy::receives_shadows(reflect)
-                  && reflect_source->find("uniform samplerCube eawr_sky_cube") != std::string_view::npos
-                  && reflect_source->find("texture(eawr_sky_cube, eawr_reflection).rgb * normal_texel.a")
+                  && reflect_source->find("uniform sampler2D eawr_sky_cube") != std::string_view::npos
+                  && reflect_source->find("texture(eawr_sky_cube, eawr_sky_cube_uv(eawr_reflection)).rgb * normal_texel.a")
                       != std::string_view::npos
                   && reflect_source->find("eawr_light_specular") == std::string_view::npos
                   && reflect_source->find("eawr_light_scale.rgb * eawr_unit_light_scale)") == std::string_view::npos
@@ -304,6 +305,46 @@ void source_contracts() {
               && legacy::mesh_bump_reflect_colorize::rskin_shader(RenderPass::opaque).find("frame_normal = normal_world")
                   != std::string_view::npos,
         "the mesh program frames the light on the object normal, the skinned program on the skinned world normal");
+    // The sky cube atlas (#8643; CEM-23): the engine-free reference holds the face table, and the adapter's GLSL repeats it.
+    namespace cube = legacy::sky_cube;
+    check(cube::atlas_width == 384 && cube::atlas_height == 256 && cube::face_edge == 128,
+        "the sky cube is six 128-texel faces in a 3 x 2 atlas");
+    for (std::size_t face = 0; face < cube::faces.size(); ++face) {
+        const auto& view = cube::faces[face];
+        const auto right = cube::right_of(view);
+        check(cube::dot(view.forward, view.up) == 0.0F && cube::dot(right, view.forward) == 0.0F
+                  && cube::dot(right, view.up) == 0.0F
+                  && cube::dot(cube::cross(right, view.up), view.forward) == -1.0F,
+            "each face basis is orthonormal and right-handed with the camera looking along -z of (right, up, -forward)");
+        // The face centre and four points inside its image (half way to the corners; the corners themselves are ties
+        // between faces) map back to the pixel they were rendered at.
+        const auto centre = cube::locate(view.forward);
+        check(centre.face == face && centre.u == 0.5F && centre.v == 0.5F, "a face's forward direction is its centre");
+        for (const float x : {-1.0F, 1.0F}) {
+            for (const float y : {-1.0F, 1.0F}) {
+                const cube::Vec3 point{view.forward[0] + 0.5F * x * right[0] + 0.5F * y * view.up[0],
+                    view.forward[1] + 0.5F * x * right[1] + 0.5F * y * view.up[1],
+                    view.forward[2] + 0.5F * x * right[2] + 0.5F * y * view.up[2]};
+                const auto at = cube::locate(point);
+                check(at.face == face && at.u == 0.5F + 0.25F * x && at.v == 0.5F - 0.25F * y,
+                    "a point right x / up y of a face's centre lands at column (x + 1) / 2, row (1 - y) / 2");
+            }
+        }
+    }
+    check(cube::locate({0.2F, 0.1F, -3.0F}).face == 5U && cube::locate({-2.0F, 1.0F, 1.0F}).face == 1U
+              && cube::locate({0.0F, 5.0F, 4.0F}).face == 2U && cube::locate({0.0F, -5.0F, 4.0F}).face == 3U,
+        "the major axis picks the face: -z, -x, +y, -y");
+    check(cube::atlas_texel(0, 0, 0) == std::array<std::int32_t, 2>{0, 0}
+              && cube::atlas_texel(4, 5, 6) == std::array<std::int32_t, 2>{128 + 5, 128 + 6}
+              && cube::atlas_texel(5, 127, 127) == std::array<std::int32_t, 2>{2 * 128 + 127, 128 + 127},
+        "face i is at atlas column i % 3, row i / 3");
+    const std::string lookup(cube::glsl_lookup);
+    check(lookup.find("up = vec3(0.0, 0.0, d.y >= 0.0 ? 1.0 : -1.0);") != std::string::npos
+              && lookup.find("vec3 right = cross(forward, up);") != std::string::npos
+              && lookup.find("0.5 - 0.5 * dot(d, up) * inverse_depth") != std::string::npos
+              && lookup.find("clamp(tile, vec2(0.5 / 128.0), vec2(1.0 - 0.5 / 128.0))") != std::string::npos
+              && lookup.find("vec2(mod(face, 3.0), floor(face / 3.0))") != std::string::npos,
+        "the adapter lookup uses the reference's face basis, image orientation, half-texel inset and atlas layout");
     check(!legacy::reads_sky_cube(selector(legacy::mesh_bump_light::family, RenderPass::opaque))
               && !legacy::reads_sky_cube(selector(legacy::bump_colorize::mesh_family, RenderPass::opaque)),
         "only the reflect pair reads the sky cube");
@@ -331,6 +372,37 @@ void source_contracts() {
     reflect_in.sky = {0.0F, 0.0F, 0.0F};
     check(legacy::mesh_bump_reflect_colorize::reference_pixel(reflect_in)[1] == 2.0F * 0.5F * 1.25F,
         "a black sky cube adds nothing: the surface keeps the bump colorize look");
+    auto heat = selector(legacy::mesh_heat::family, RenderPass::transparent);
+    check(!rejection(heat).empty(), "MeshHeat diagnoses an absent DistortionTexture binding");
+    heat.bindings = {{"DistortionTexture", std::string("heat.dds")},
+        {"UVScrollRate", eawr::assets::Vec4f{0.5F, -0.25F, 0.0F, 0.0F}}, {"eawr_effect_time", 3.0F}};
+    const auto heat_source = legacy::shader_source(heat);
+    const auto heat_uniforms = legacy::uniforms(heat);
+    check(rejection(heat).empty() && heat_source && legacy::reads_effect_time(heat) && !legacy::receives_shadows(heat)
+              && heat_source->find("UV + eawr_effect_time * eawr_uv_scroll_rate") != std::string_view::npos
+              && heat_source->find("2.0 * (texture(DistortionTexture, eawr_scrolled_uv).xy - vec2(0.5))") != std::string_view::npos
+              && heat_source->find("texture(eawr_scene, SCREEN_UV + weight * eawr_distortion_amount * distort).rgb")
+                  != std::string_view::npos
+              && heat_source->find("ALPHA = weight * min(length(distort), 1.0);") != std::string_view::npos
+              && value_of<std::array<float, 2>>(heat_uniforms, "eawr_uv_scroll_rate")[1] == -0.25F
+              && value_of<float>(heat_uniforms, "eawr_effect_time") == 3.0F
+              && value_of<float>(heat_uniforms, "eawr_distortion_amount") == legacy::mesh_heat::distortion_amount
+              && legacy::mesh_heat::shader(RenderPass::opaque).empty(),
+        "MeshHeat is the transparent-only scrolling distortion sample of the scene copy, weighted by vertex alpha x offset magnitude");
+    heat.bindings = {{"DistortionTexture", std::string("heat.dds")}};
+    check(rejection(heat).empty() && !legacy::reads_effect_time(heat), "a zero scroll rate needs no per-tick clock write");
+    heat.bindings = {{"DistortionTexture", eawr::assets::Vec4f{0.0F, 0.0F, 0.0F, 0.0F}}};
+    check(!rejection(heat).empty(), "MeshHeat refuses a DistortionTexture bound as a value");
+    const auto neutral = legacy::mesh_heat::reference_distortion({0.5F, 0.5F}, 1.0F);
+    const auto pushed = legacy::mesh_heat::reference_distortion({1.0F, 0.0F}, 0.5F);
+    check(neutral.offset[0] == 0.0F && neutral.offset[1] == 0.0F && neutral.weight == 0.0F
+              && pushed.offset[0] == 0.5F * legacy::mesh_heat::distortion_amount
+              && pushed.offset[1] == -0.5F * legacy::mesh_heat::distortion_amount
+              && pushed.weight == 0.5F * 1.0F && legacy::mesh_heat::reference_distortion({1.0F, 0.5F}, 1.0F).weight == 1.0F
+              && legacy::mesh_heat::reference_distortion({1.0F, 1.0F}, 0.0F).weight == 0.0F
+              && legacy::mesh_heat::reference_distortion({1.0F, 0.5F}, 2.0F).weight == 1.0F
+              && legacy::mesh_heat::reference_distortion({0.75F, 0.5F}, 1.0F).weight == 0.5F,
+        "heat distortion: a neutral texel moves and blends nothing, red and green are a signed offset, the blend weight is the clamped vertex alpha x offset magnitude");
     auto skin_alpha = selector(legacy::rskin::alpha_family, RenderPass::transparent);
     skin_alpha.bindings = {{"Diffuse", eawr::assets::Vec4f{0.25F, 0.5F, 0.75F, 0.375F}}};
     check(rejection(skin_alpha).empty()

@@ -10,6 +10,7 @@ BattleResults battle_results(const sim::tactical::TacticalSnapshot& snapshot,
     const sim::tactical::PlayerId local_player,
     const std::function<ResultType(sim::tactical::TypeId)>& type_info) {
     BattleResults result;
+    result.cheats_used = snapshot.debug_use().count != 0;
     const auto players = snapshot.players();
     const auto local = std::find_if(players.begin(), players.end(),
         [local_player](const auto& player) { return player.player_id == local_player; });

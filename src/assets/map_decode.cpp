@@ -334,6 +334,23 @@ void classify_orientation(Map& map, Placement& placement, const Chunk& payload) 
     }
 }
 
+// The hint string of a persisted-object record: 1100/1154 is a group holding one mini-stream child (id 0) whose mini 1
+// is a NUL-terminated string. Absent when any part is missing or malformed; the optional property is never a notice.
+std::optional<std::string> extract_hint(const Chunk& record, const Source& source) {
+    const auto groups = directs(record, 1154);
+    if (groups.size() != 1) return std::nullopt;
+    const auto streams = directs(*groups.front(), 0);
+    if (streams.size() != 1) return std::nullopt;
+    const auto minis = detail::parse_minis(*streams.front(), source);
+    if (!minis) return std::nullopt;
+    std::optional<std::string> hint;
+    for (const auto& mini : minis.value()) {
+        std::string text;
+        if (mini.type == 1 && read_string(mini, text)) hint = std::move(text);
+    }
+    return hint;
+}
+
 // Contract path 1/258/1/1100/1113/1200, walked by direct children only.  Every
 // 1100 keeps its ordinal; one without exactly one 1113/1200 payload stays an
 // unresolved row instead of vanishing or being split.
@@ -393,6 +410,7 @@ void extract_placements(Map& map, const Chunk& main, const ObjectTypeCatalog& ca
                   payload->payload.size(), "placement lacks a valid type CRC", record_ordinal, 1);
         }
         classify_orientation(map, placement, *payload);
+        placement.hint = extract_hint(record, map.source);
         map.placements.push_back(std::move(placement));
     }
 }

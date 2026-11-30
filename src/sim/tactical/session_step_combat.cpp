@@ -746,6 +746,7 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
         + impl_->concentrate_defense(unit, staged, staging_->ledgers.value()).raw());
     hit.take_damage_multiplier = unit.take_damage_mode;
     hit.target_script_invulnerable = unit.script_invulnerable;
+    hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
     const auto hull = unit.durability->hull, shields = unit.durability->shields;
     auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick);
     if (!taken) return core::Result<void>::failure(taken.error());
@@ -787,6 +788,7 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     if (!hit) return core::Result<void>::failure(hit.error());
     hit.value().take_damage_multiplier = target->second.take_damage_mode;
     hit.value().target_script_invulnerable = target->second.script_invulnerable;
+    hit.value().target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
     // WHE-51: modes are current at delivery; a removed shooter contributes identity. WTA-46: the
     // difficulty damage scale follows the projectile's owner, so it survives its shooter.
     const auto caused = impl_->caused_damage(
@@ -1214,6 +1216,7 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
         projectile.internal_damage_misc, modifier, projectile.energy_damage};
     hit.take_damage_multiplier = target->second.take_damage_mode;
     hit.target_script_invulnerable = target->second.script_invulnerable;
+    hit.target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
     hit.cause_damage_multiplier = caused.value();
     // WRB-06..WRB-10: after the combat damage modifier and before shields and hull, a Redirect_Blaster handler
     // of the target may deflect the shot: no direct damage, and a fresh projectile of the target's owner.
@@ -1347,6 +1350,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
             + impl_->concentrate_defense(unit, staged, staging_->ledgers.value()).raw());
         hit.take_damage_multiplier = unit.take_damage_mode;
         hit.target_script_invulnerable = unit.script_invulnerable;
+        hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
         const auto hull = unit.durability->hull, shields = unit.durability->shields;
         auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick);
         if (!taken) return core::Result<void>::failure(taken.error());
@@ -1440,6 +1444,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
         hit.cause_damage_multiplier = caused.value();
         hit.take_damage_multiplier = target->second.take_damage_mode;
         hit.target_script_invulnerable = target->second.script_invulnerable;
+        hit.target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
         auto redirected = redirect_damage(service.target, hit, [&](const EntityId id, Hit share) {
             return deliver_redirected(id, share, source->second.state.owner, service.source);
         });
@@ -1733,6 +1738,7 @@ core::Result<void> session_detail::Tick::service_buzz_droids(UnitStage& staged, 
         Hit hit{amount, damage_type, false, true, true, hardpoint, false, true, {}};
         hit.take_damage_multiplier = target->second.take_damage_mode;
         hit.target_script_invulnerable = target->second.script_invulnerable;
+        hit.target_cannot_be_killed = target->second.script_view && target->second.script_view->cannot_be_killed;
         const auto hull_before = target->second.durability->hull;
         const auto shields_before = target->second.durability->shields;
         const auto taken = apply_hit(*impl_->health_profile(target->second), *damage_rules, *target->second.durability, hit, tick);

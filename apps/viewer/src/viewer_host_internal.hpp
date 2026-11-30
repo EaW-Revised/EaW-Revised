@@ -4,6 +4,7 @@
 // nested run records, the namespace aliases they use and the helpers the
 // units share.
 #include "viewer_host.hpp"
+#include "viewer_host_console.hpp"
 #include "capture_viewport.hpp"
 #include "model_preview.hpp"
 #include "render_profile_viewport.hpp"

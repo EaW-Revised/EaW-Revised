@@ -241,7 +241,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         || !replay.setup.cinematic_seats.empty() || !identity.empty()
         || replay.setup.departure_policy.has_value() || !replay.setup.beacon_rules.empty()
         || replay.setup.attract_pool.has_value() || replay.setup.native_scene.has_value()
-        || !replay.object_turns.empty() || replay.setup.domain != BattleDomain::space || !controllers.empty() || !tsw_bytes.empty();
+        || !replay.object_turns.empty() || replay.setup.domain != BattleDomain::space || !controllers.empty() || !tsw_bytes.empty() || replay.setup.debug_permitted;
     const bool wide_header = replay.setup.native_scene.has_value();
     const auto header_size = replay_header_size + (wide_header ? 2U : 0U) + (extensions ? 4U : 0U)
         + (replay.setup.match_policy ? 8U : 0U) + (replay.setup.skirmish ? 4U + metadata.size() : 0U)
@@ -259,7 +259,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         + (replay.setup.domain == BattleDomain::space ? 0U : 12U)
         + (controllers.empty() ? 0U : 4U + controllers.size())
         + (market_purchases.empty() ? 0U : 4U + market_purchases.size())
-        + (tsw_bytes.empty() ? 0U : 4U + tsw_bytes.size());
+        + (tsw_bytes.empty() ? 0U : 4U + tsw_bytes.size())
+        + (replay.setup.debug_permitted ? 8U : 0U);
     if (header_size > (wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max())) {
         return fail<Bytes>(diagnostic_codes::resource_limit, "encoded replay header size " + std::to_string(header_size) + " exceeds the "
             + std::to_string(wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max()) + "-byte limit", {});
@@ -319,7 +320,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             + (replay.setup.beacon_rules.empty() ? 0U : 1U) + (replay.setup.attract_pool ? 1U : 0U) + (replay.setup.native_scene ? 1U : 0U)
             + (replay.object_turns.empty() ? 0U : 1U)
             + (replay.setup.domain == BattleDomain::space ? 0U : 1U) + (controllers.empty() ? 0U : 1U)
-            + (market_purchases.empty() ? 0U : 1U) + (tsw_bytes.empty() ? 0U : 1U));
+            + (market_purchases.empty() ? 0U : 1U) + (tsw_bytes.empty() ? 0U : 1U)
+            + (replay.setup.debug_permitted ? 1U : 0U));
     }
     if (replay.setup.match_policy) {
         sim::detail::append_u16(bytes, replay_extension_match_policy);
@@ -441,6 +443,11 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         sim::detail::append_u16(bytes, replay_extension_tactical_superweapon);
         sim::detail::append_u16(bytes, static_cast<std::uint16_t>(tsw_bytes.size()));
         bytes.insert(bytes.end(), tsw_bytes.begin(), tsw_bytes.end());
+    }
+    if (replay.setup.debug_permitted) {
+        sim::detail::append_u16(bytes, replay_extension_debug_permitted);
+        sim::detail::append_u16(bytes, 4);
+        sim::detail::append_u32(bytes, 1); // debug-permitted extension version
     }
     for (const auto& player : replay.setup.players) {
         detail::append_player(bytes, player);

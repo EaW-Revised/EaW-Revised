@@ -2,6 +2,7 @@
 #include "session_impl.hpp"
 #include "native_action_shadow_data.hpp"
 #include "native_force_validation.hpp"
+#include "emptied_transports.hpp"
 #include "native_fleet_admission.hpp"
 #include "native_control_admission.hpp"
 #include "native_production_admission.hpp"
@@ -66,10 +67,12 @@ std::atomic<int> view_reuse_mode{0}; // NativeActionShadow::ViewReuse
 bool rebuild_views() noexcept { return view_reuse_mode.load(std::memory_order_relaxed) == 1; }
 bool stale_views() noexcept { return view_reuse_mode.load(std::memory_order_relaxed) == 2; }
 bool corrupt_blocker() noexcept { return view_reuse_mode.load(std::memory_order_relaxed) == 3; }
+bool full_income() noexcept { return view_reuse_mode.load(std::memory_order_relaxed) == 4; }
 #else
 constexpr bool rebuild_views() noexcept { return false; }
 constexpr bool stale_views() noexcept { return false; }
 constexpr bool corrupt_blocker() noexcept { return false; }
+constexpr bool full_income() noexcept { return false; }
 #endif
 }
 #ifdef EAWR_GALACTIC_TEST_HOOKS
@@ -257,26 +260,49 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::NativeActionShadow::Dat
             const auto* production = changes.production ? &*changes.production : (inherited->production() ? &*inherited->production() : nullptr);
             const auto* fleet_control = changes.fleet_control ? &*changes.fleet_control : (inherited->fleet_control() ? &*inherited->fleet_control() : nullptr);
             const auto detached = fleet_control ? std::span<const DetachedUnit>(fleet_control->detached_units) : std::span<const DetachedUnit>{};
-            std::optional<IncomeSetup> inputs;
-            std::vector<session_detail::NativeIncomeSourceCandidate> candidates;
-            if (income_schema) {
-                inputs = *income_schema;
-                session_detail::project_native_income(*inputs, *income_schema, control, inherited->planets(), fleets, detached, production, actors, candidates);
-            }
-            const auto* income = inherited->income() ? &*inherited->income() : nullptr;
-            const auto gambling = income ? std::span<const GamblingIncomeState>(income->gambling) : std::span<const GamblingIncomeState>{};
             const InlineExecutor executor;
-            auto bonuses = session_detail::project_native_income_bonuses(inputs ? &*inputs : nullptr, gambling, inherited->planets(), *base_income, executor);
-            generation.income.reset();
-            if (bonuses) {
-                auto contributions = session_detail::project_native_income_contributions(*fiscal_schema, inherited->planets(), *base_income, control,
-                    inherited->economy_corruption() ? &*inherited->economy_corruption() : nullptr, income, bonuses.value(), *income_edges, executor);
-                if (contributions) {
-                    generation.income.emplace();
-                    for (std::size_t i = 0; i < contributions.value().size(); ++i)
-                        generation.income->emplace_back(fiscal_schema->planets[i].planet, contributions.value()[i].total);
-                }
+            const auto* income = inherited->income() ? &*inherited->income() : nullptr;
+            const auto* corruption = inherited->economy_corruption() ? &*inherited->economy_corruption() : nullptr;
+            const auto make_state = [&](std::span<const Fleet> state_fleets, std::span<const DetachedUnit> state_detached,
+                const PoliticalControlSetup* state_control, const ProductionSetup* state_production, std::span<const CensusObject> state_actors) {
+                return session_detail::NativeIncomeProjectionState{income_schema.get(), fiscal_schema.get(), std::span<const math::Fixed>(*base_income),
+                    income_edges.get(), inherited->planets(), state_fleets, state_detached, state_control, state_production, state_actors, corruption, income};
+            };
+            // The projection state of the predecessor: the one its view published, else built once from its columns.
+            const auto previous = inherited->income_basis([&] {
+                const auto* before_fleet_control = inherited->fleet_control() ? &*inherited->fleet_control() : nullptr;
+                return session_detail::project_native_income_basis(make_state(inherited->fleets(),
+                    before_fleet_control ? std::span<const DetachedUnit>(before_fleet_control->detached_units) : std::span<const DetachedUnit>{},
+                    inherited->control() ? &*inherited->control() : nullptr, inherited->production() ? &*inherited->production() : nullptr,
+                    inherited->actor_records()), nullptr, nullptr, executor);
+            });
+            // The rows this view edited against the predecessor (only what the income gather reads).
+            const auto keys = [](const auto& rows) { std::vector<std::uint64_t> out; out.reserve(rows.size()); for (const auto& row : rows) out.push_back(row.first); return out; };
+            std::vector<std::uint64_t> edited_fleets, edited_detached, edited_actors, edited_planets;
+            session_detail::NativeIncomeDelta delta;
+            if (changes.fleets) { edited_fleets = keys(fleet_rows); delta.fleets = &edited_fleets; }
+            if (changes.actors) { edited_actors = keys(actor_rows); delta.actors = &edited_actors; }
+            if (changes.fleet_control) { edited_detached = keys(detached_rows); delta.detached = &edited_detached; }
+            if (changes.control || changes.production) {
+                edited_planets.assign(touched.begin(), touched.end());
+                std::sort(edited_planets.begin(), edited_planets.end());
+                edited_planets.erase(std::unique(edited_planets.begin(), edited_planets.end()), edited_planets.end());
+                if (changes.control) delta.landed = &edited_planets;
+                if (changes.production) delta.production = &edited_planets;
             }
+            const auto basis_state = make_state(fleets, detached, control, production, actors);
+            const bool whole_state = full_income();
+            const auto basis = session_detail::project_native_income_basis(basis_state, whole_state ? nullptr : previous, whole_state ? nullptr : &delta, executor);
+#ifdef EAWR_GALACTIC_TEST_HOOKS
+            { // the incremental projection must equal the legacy whole-state projection, sources and totals
+                std::vector<EconomicSource> full_sources;
+                const auto full = session_detail::project_native_income_full(basis_state, executor, &full_sources);
+                if (full != basis->income || (income_schema && full_sources != *basis->sources))
+                    throw std::logic_error("the incremental shadow income projection differs from the full projection");
+            }
+#endif
+            generation.income = basis->income;
+            changes.income_basis = basis;
         }
         last_generation = std::make_shared<const EconomyInputGeneration>(std::move(generation));
         changes.economy_generation = last_generation;
@@ -711,6 +737,23 @@ core::Result<void> GalacticSession::NativeActionShadow::stage_script_removal(Ent
         return invalid<void>("script removal requires a live object in the current batch");
     detach();
     data_->script_removed.insert(id);
+    // #8552: the emptied company transports above it are tombstoned with it (the commit removes them too).
+    {
+        std::set<EntityId> family{id};
+        const auto* nested = data_->base->production() && data_->base->production()->nested_creation
+            ? &*data_->base->production()->nested_creation : nullptr;
+        session_detail::add_emptied_company_transports(family, nested,
+            [&](EntityId at) -> const CensusObject* { const auto* row = data_->actor(at); return row ? row : created_object(at); },
+            [&](EntityId parent, auto&& visit) {
+                for (const auto& row : data_->base->actor_records())
+                    if (row.container == parent && row.id != parent && !script_removed(row.id)) visit(row);
+                for (const Data* layer = data_.get(); layer; layer = layer->read_parent.get()) for (const auto& force : layer->forces)
+                    for (const auto& row : force->placement.originals)
+                        if (row.container == parent && row.id != parent && !script_removed(row.id)) visit(row);
+            });
+        family.erase(id);
+        for (const auto above : family) data_->script_removed.insert(above);
+    }
     Data::ScriptStep step; step.kind = Data::ScriptStep::Kind::despawn; step.actor = id;
     data_->script_steps.push_back(std::move(step));
     ++data_->script_journal_count;

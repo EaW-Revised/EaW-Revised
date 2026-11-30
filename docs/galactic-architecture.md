@@ -21,7 +21,7 @@ conflicts are fought in the M2 tactical engine or auto-resolved. Multiplayer GC 
 M6, but every M3 decision below keeps it possible: the galaxy is a lockstep simulation
 from its first commit. **Coop GC is supported from the start** (owner, 2026-10-07), tracked as coop GC
 (legacy EAWR-2013): up to eight human seats either share one side against AI or form up to eight
-human sides in versus play (one faction each, bounded by the campaign's playable factions). The seat model in
+human sides in versus play (one faction each, bounded by the campaign's playable factions: the factions bound the SIDES, not the humans, who share a side past the last free faction) (legacy EAWR-8820). The seat model in
 [section 4](#seats-and-coop-galactic-conquest) is part of the command envelope, not a
 later add-on.
 
@@ -421,7 +421,8 @@ session commands. Tests prove recorded causal input reproduces every derived eff
 
 Owner requirement, tracked as coop GC (legacy EAWR-2013): one to eight humans play symmetrically,
 either all on one side against AI or on up to eight human sides in versus play (one faction
-each, bounded by the campaign's playable factions; at most eight humans in total, so 4v4, 3v1 or
+each, bounded by the campaign's playable factions, which bound the sides, not the seats: a room holds eight humans whatever its faction count and
+the humans past the last free faction share a side (legacy EAWR-8820); at most eight humans in total, so 4v4, 3v1 or
 any other split up to eight). The lobby offers more than two sides with the multi-faction lobby step. Setup
 refuses a side beyond the cap (galactic_max_human_sides). Vanilla GC is the
 one-seat case; the faction table has no fixed count and includes non-playable owners.
@@ -481,7 +482,10 @@ one-seat case; the faction table has no fixed count and includes non-playable ow
   owners and removes every temporary assignment on return. Checkpoint and child-log restore
   retain the join state (open or decided) so save/load cannot silently grant or lose control.
   The viewer shows one small dialog on the galaxy with two buttons and the countdown, in the
-  pending battle prompt's style; the view-only battle view (legacy EAWR-8182) stays for the later spectate
+  pending battle prompt's style. While a join is open no seat enters or loads the battle, the fighters
+  included (legacy EAWR-8821): they wait on the galaxy with the same dialog without buttons ("waiting for
+  players to choose a side" and the countdown), and every seat enters and loads together once the join
+  is decided. This is presentation only. The view-only battle view (legacy EAWR-8182) stays for the later spectate
   mode and no seat gets it today.
 - **Per-seat presentation.** Selection, control groups and camera are per seat and live in the
   viewer, never in the simulation; a player-save stores them per seat in the unhashed

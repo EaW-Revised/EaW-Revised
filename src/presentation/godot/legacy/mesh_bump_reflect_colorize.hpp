@@ -3,6 +3,7 @@
 #include "bindings.hpp"
 #include "bump_colorize.hpp"
 #include "family.hpp"
+#include "sky_cube.hpp"
 
 #include <array>
 #include <cmath>
@@ -35,9 +36,10 @@
 // (ZWriteEnable TRUE, AlphaBlendEnable FALSE); the adapter keeps its opaque contract and FW-19's per-instance
 // geometry transparency supplies the live unit blend.
 //
-// Sky cube. The effect names the engine-supplied sky cube as its fourth sampler. The renderer binds one cube texture
-// as eawr_sky_cube on every material of a family with reads_sky_cube; until a scene supplies its background the
-// bound cube is black, so the reflection term adds nothing and the surface keeps the bump colorize look.
+// Sky cube. The effect names the engine-supplied sky cube as its fourth sampler. The renderer binds the scene's sky
+// cube (sky_cube.hpp: six faces in one atlas texture) as eawr_sky_cube on every material of a family with
+// reads_sky_cube; a scene that renders none (every space scene, as in retail) binds a black one, so the reflection term
+// adds nothing and the surface keeps the bump colorize look.
 //
 // Colour policy (docs/rendering.md): the arithmetic runs on stored texel and constant values, as the compiled
 // ps_1_1 does, and ALBEDO is the stored result; Colorization binds as a stored value like bump_colorize.
@@ -49,7 +51,7 @@ render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_
 
 uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D NormalTexture : filter_linear_mipmap, repeat_enable;
-uniform samplerCube eawr_sky_cube : filter_linear, repeat_disable;
+uniform sampler2D eawr_sky_cube : filter_linear, repeat_disable;
 uniform vec3 eawr_emissive = vec3(0.0);
 uniform vec3 eawr_diffuse = vec3(1.0);
 uniform vec3 eawr_specular = vec3(1.0);
@@ -72,7 +74,7 @@ varying vec3 eawr_reflection;
 vec3 eawr_stored_albedo(vec3 stored_rgb) {
     return stored_rgb;
 }
-
+@SKY_CUBE_UV@
 void vertex() {
     mat3 model_basis = mat3(MODEL_MATRIX);
     vec3 position_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -108,20 +110,29 @@ void fragment() {
     vec3 normal_vector = 2.0 * (normal_texel.rgb - 0.5);
     float n_dot_l = clamp(dot(normal_vector, eawr_tangent_light), 0.0, 1.0);
     vec3 diffuse = 2.0 * surface * (n_dot_l * eawr_diffuse * eawr_light_diffuse + eawr_vertex_diffuse);
-    vec3 reflection = eawr_specular * texture(eawr_sky_cube, eawr_reflection).rgb * normal_texel.a;
+    vec3 reflection = eawr_specular * texture(eawr_sky_cube, eawr_sky_cube_uv(eawr_reflection)).rgb * normal_texel.a;
     vec3 stored_rgb = diffuse + reflection;
     ALBEDO = eawr_stored_albedo(stored_rgb);
 }
 )GODOT";
 
+// The head with the sky cube lookup (sky_cube.hpp) in place of its marker.
+[[nodiscard]] inline std::string head_with_lookup() {
+    std::string head(shader_head);
+    constexpr std::string_view marker_text = "@SKY_CUBE_UV@";
+    const std::size_t marker = head.find(marker_text);
+    head.replace(marker, marker_text.size(), std::string(sky_cube::glsl_lookup));
+    return head;
+}
+
 [[nodiscard]] inline std::string_view mesh_shader(const RenderPass pass) noexcept {
-    static const std::string source = std::string(shader_head)
+    static const std::string source = head_with_lookup()
         + std::string(bump_colorize::mesh_frame_normal) + std::string(shader_tail);
     return pass == RenderPass::opaque ? std::string_view(source) : std::string_view{};
 }
 
 [[nodiscard]] inline std::string_view rskin_shader(const RenderPass pass) noexcept {
-    static const std::string source = std::string(shader_head)
+    static const std::string source = head_with_lookup()
         + std::string(bump_colorize::rskin_frame_normal) + std::string(shader_tail);
     return pass == RenderPass::opaque ? std::string_view(source) : std::string_view{};
 }

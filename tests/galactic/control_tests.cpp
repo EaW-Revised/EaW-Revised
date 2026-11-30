@@ -2892,6 +2892,183 @@ void script_despawn_leaves_no_dangling_rows() {
     }
 }
 
+    // Fleet 10 holds ships 20 (type 1) and transports 21, 31 (type 2); fleet 11 holds transport 22. Each transport's cargo is
+    // added here: 61 and 62 in 21, 63 in 22 (the only member of fleet 11); type 1 is the dummy's type.
+    // The transports' original type is the company type 3 (transport type 2, content type 1), as the creation path records it;
+    // with `company` false it is the plain transport type 2, which is not a company.
+gc::GalacticSetup emptied_company_fixture(bool company, bool nested = false) {
+        auto config = native_force_fixture();
+        for (auto& row : config.production->nested_creation->types) {
+            if (row.type == 2) row.role = gc::NestedCreationRole::transport;
+            if (row.type == 3) { row.role = gc::NestedCreationRole::company; row.transport = 2; row.members = {1}; }
+        }
+        for (auto& row : config.census->types) if (row.type == 3) { row.company = true; row.transport = 2; row.members = {1, 2}; }
+        if (company) for (auto& actor : config.census->objects) if (actor.id == 21 || actor.id == 22) actor.original_type = 3;
+        const auto add = [&](eawr::sim::EntityId id, eawr::sim::EntityId container) {
+            gc::CensusObject actor; actor.id = id; actor.original_type = actor.current_type = 1; actor.owner = 1; actor.planet = 2;
+            actor.container = container; actor.combat_role = gc::ActorCombatRole::ordinary;
+            config.census->objects.push_back(actor);
+            for (auto& row : config.movement->contents) if (row.container == container) row.children.push_back({id, 1});
+        };
+        add(61, 21); add(62, 21); add(63, 22);
+        std::sort(config.census->objects.begin(), config.census->objects.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        if (nested) {
+            // A company landing craft 64 inside transport 21, carrying dummy 65 (the contents row of 21 lists it as a type-2 child).
+            gc::CensusObject inner; inner.id = 64; inner.original_type = 3; inner.current_type = 2; inner.owner = 1; inner.planet = 2;
+            inner.container = 21; inner.combat_role = gc::ActorCombatRole::transport;
+            gc::CensusObject dummy = inner; dummy.id = 65; dummy.original_type = dummy.current_type = 1; dummy.container = 64;
+            dummy.combat_role = gc::ActorCombatRole::ordinary;
+            config.census->objects.push_back(inner); config.census->objects.push_back(dummy);
+            for (auto& row : config.movement->contents) if (row.container == 21) row.children.push_back({64, 2});
+            config.movement->contents.push_back({64, {{65, 1}}});
+            std::sort(config.census->objects.begin(), config.census->objects.end(), [](const auto& x, const auto& y) { return x.id < y.id; });
+            std::sort(config.movement->contents.begin(), config.movement->contents.end(), [](const auto& x, const auto& y) { return x.container < y.container; });
+        }
+        return config;
+}
+
+// #8552: a company's dummy despawned by its script leaves its transport empty; retail destroys an emptied transport, and the
+// planet's space panel would list the leftover as the company type (the Governors' Palace icon). The emptied company transport
+// leaves with its last content and takes its outer fleet when nothing else is in it; a transport that still carries something,
+// a container that is not a company transport, and a journal written before the rule are untouched.
+void script_despawn_removes_emptied_company_transport() {
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    const auto fixture = [](bool company) { return emptied_company_fixture(company); };
+    const auto has = [](const gc::GalacticSession& world, eawr::sim::EntityId id) {
+        const auto records = world.snapshot()->actor_records();
+        return std::any_of(records.begin(), records.end(), [&](const auto& actor) { return actor.id == id; });
+    };
+    const auto in_fleet = [](const gc::GalacticSession& world, eawr::sim::EntityId id) {
+        for (const auto& fleet : world.snapshot()->fleets())
+            for (const auto& member : fleet.members) if (member.id == id) return true;
+        return false;
+    };
+    const auto fleet_exists = [](const gc::GalacticSession& world, gc::FleetId id) {
+        const auto fleets = world.snapshot()->fleets();
+        return std::any_of(fleets.begin(), fleets.end(), [&](const auto& fleet) { return fleet.id == id; });
+    };
+    std::vector<std::uint8_t> reference_state;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(fixture(true)));
+        expect(has(world, 21) && has(world, 61) && has(world, 62), "#8552 fixture: the transport carries two dummies");
+        // The first dummy: the transport still carries the second.
+        require(world.despawn_script_object(61));
+        expect(!has(world, 61) && has(world, 21) && in_fleet(world, 21), "#8552 a transport that still carries something stays");
+        // The last dummy: the emptied company transport goes, its fleet keeps the other members.
+        require(world.despawn_script_object(62));
+        expect(!has(world, 62) && !has(world, 21) && !in_fleet(world, 21), "#8552 the emptied company transport leaves with its last content");
+        expect(has(world, 20) && has(world, 31) && fleet_exists(world, 10), "#8552 the fleet keeps its other members");
+        // The only member: the fleet leaves with the transport, so the orbit lists nothing.
+        require(world.despawn_script_object(63));
+        expect(!has(world, 22) && !fleet_exists(world, 11), "#8552 an emptied company transport that was its fleet's only member takes the fleet");
+        auto replay = take(gc::GalacticSession::from_replay(world.record()));
+        require(replay.replay_native_barrier(executor));
+        expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), "#8552 the journal replays to the same world");
+        const auto saved = take(world.save_checkpoint_state());
+        auto restored = take(gc::GalacticSession::from_replay(world.record()));
+        require(restored.load_checkpoint_state(saved));
+        expect(restored.canonical_state_bytes() == world.canonical_state_bytes(), "#8552 a checkpoint round trip lands on the same bytes");
+        if (reference_state.empty()) reference_state = world.canonical_state_bytes();
+        expect(world.canonical_state_bytes() == reference_state, "#8552 the world is equal on 1/2/4/8 workers");
+    }
+    {
+        // A container that is not a company transport keeps its retail behaviour (nothing removes it).
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        auto world = take(gc::GalacticSession::create(fixture(false)));
+        require(world.despawn_script_object(61)); require(world.despawn_script_object(62));
+        expect(has(world, 21) && in_fleet(world, 21), "#8552 only a company transport is removed when emptied");
+    }
+    {
+        // A journal written before the rule (the eight-byte entry) replays without it: such a save keeps reconstructing the
+        // world it saved, shell included.
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        auto world = take(gc::GalacticSession::create(fixture(true)));
+        require(world.despawn_script_object(61)); require(world.despawn_script_object(62));
+        auto record = world.record();
+        std::size_t legacy = 0;
+        for (auto& effect : record.native_effects) if (effect.kind == gc::NativeEffectKind::object_despawn && effect.payload.size() == 9) {
+            effect.payload.resize(8); ++legacy;
+        }
+        expect(legacy == 2, "#8552 each journaled despawn carries the rule flag");
+        auto old_replay = take(gc::GalacticSession::from_replay(record));
+        require(old_replay.replay_native_barrier(executor));
+        expect(has(old_replay, 21) && !has(old_replay, 62), "#8552 an eight-byte journal entry replays the earlier removal (shell stays)");
+    }
+}
+
+// #8552: the game path of the same rule. A script's Despawn stages in the shadow (stage_script_removal), is validated by the
+// commit overlay and lands in the commit; the three must agree on which actors leave. The private batch view (object_valid) shows
+// the emptied transports as gone before the publish, and the published world matches it, for the nested case in either order,
+// with an AI actor-change filter that drops the removed rows' notifications, on 1/2/4/8 workers.
+void script_batch_despawn_removes_emptied_company_transports() {
+    namespace auth = eawr::script::authoritative;
+    namespace campaign = eawr::campaign;
+    const auto take = [](auto result) {
+        if (!result) throw std::runtime_error(result.error().message);
+        return std::move(result).value();
+    };
+    const auto require = [](auto result) { if (!result) throw std::runtime_error(result.error().message); };
+    struct Order { const char* name; std::vector<eawr::sim::EntityId> steps; bool inner_goes, outer_goes; };
+    // 21 carries 61, 62 and the inner company transport 64 (carrying 65).
+    const std::array<Order, 4> orders{{
+        {"inner dummy only: inner transport leaves, the outer keeps its dummies", {65}, true, false},
+        {"inner dummy first, then both outer dummies: both transports leave", {65, 61, 62}, true, true},
+        {"outer dummies first, then the inner dummy: both transports leave", {61, 62, 65}, true, true},
+        {"one outer dummy and the inner dummy: the outer keeps the other", {61, 65}, true, false},
+    }};
+    std::vector<std::uint8_t> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto& order : orders) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto world = take(gc::GalacticSession::create(emptied_company_fixture(true, true)));
+        std::vector<gc::GalacticSession::NativeActorChange> delivered;
+        world.set_native_actor_changes_handler([&](const auto&, auto changes) {
+            delivered.insert(delivered.end(), changes.begin(), changes.end());
+            return eawr::core::Result<void>::success();
+        });
+        campaign::GalacticWorldImmediateRules rules;
+        rules.credit_multipliers.emplace(1, f(1));
+        rules.ai_players.insert(1);
+        campaign::add_galactic_object_world_rules(rules, {}, executor);
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+        auto batch = take(host->capture());
+        const auto handle = [](eawr::sim::EntityId id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
+        const auto valid = [&](eawr::sim::EntityId id) {
+            const auto rows = take(batch->query("galactic.object_valid", {handle(id)}));
+            return rows.size() == 1 && std::get<bool>(rows.front().data);
+        };
+        for (const auto id : order.steps) require(batch->apply("galactic.object_despawn", {handle(id)}));
+        const std::string name = std::string("#8552 batch: ") + order.name + " (" + std::to_string(workers) + " workers)";
+        expect(valid(64) == !order.inner_goes && valid(21) == !order.outer_goes && valid(22),
+            (name + ": the private view agrees with the rule").c_str());
+        require(host->publish(std::move(batch)));
+        const auto present = [&](eawr::sim::EntityId id) {
+            const auto records = world.snapshot()->actor_records();
+            return std::any_of(records.begin(), records.end(), [&](const auto& actor) { return actor.id == id; });
+        };
+        expect(present(64) == !order.inner_goes && present(21) == !order.outer_goes && present(22) && present(31),
+            (name + ": the published world agrees with the private view").c_str());
+        expect(present(20) && present(31), (name + ": the rest of the fleet stays").c_str());
+        // The AI is told about the removed transports, and never about a kept one.
+        const auto lost = [&](eawr::sim::EntityId id) {
+            return std::any_of(delivered.begin(), delivered.end(), [&](const auto& row) {
+                return row.actor == id && row.kind == gc::GalacticSession::NativeActorChange::Kind::lost; });
+        };
+        expect(lost(64) == order.inner_goes && lost(21) == order.outer_goes, (name + ": loss notices match the removals").c_str());
+        auto replay = take(gc::GalacticSession::from_replay(world.record()));
+        require(replay.replay_native_barrier(executor));
+        expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), (name + ": the journal replays to the same world").c_str());
+        if (&order == &orders[1]) {
+            if (reference.empty()) reference = world.canonical_state_bytes();
+            expect(world.canonical_state_bytes() == reference, (name + ": equal on 1/2/4/8 workers").c_str());
+        }
+    }
+}
+
 // The commit of a removal batch is all-or-nothing: a journal that cannot take the batch's entries in order is refused before
 // the first credit, force or removal reaches the world, and the session stays playable.
 void world_script_despawn_is_atomic() {
@@ -4914,7 +5091,7 @@ int main(int argc, const char* const argv[]) {
         if (argc == 2 && std::string_view(argv[1]) == "--capture-build-list") {
             capture_build_and_ground_views(); return galactic_test::failures == 0 ? 0 : 1;
         }
-        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); object_host_is_human_and_game_message(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier();
+        selected_landing_commands(); ground_layout_commands(); load_guard_contracts(); authored_mixed_surface_owners(); native_view_reuse_is_exact(); native_invasion_cash_reconciliation(); native_finish_orbit_reconciliation(); native_production_reconciliation(); native_force_reconciliation(); world_immediate_host_contract(); world_script_despawn_contract(); script_despawn_leaves_no_dangling_rows(); script_despawn_removes_emptied_company_transport(); script_batch_despawn_removes_emptied_company_transports(); world_script_despawn_is_atomic(); world_script_force_failure_is_atomic(); world_script_journal_bound_contract(); world_script_birth_probe_contract(); world_script_sale_contract(); object_host_is_human_and_game_message(); world_script_perception_diagnostic(); world_script_perception_contract(); orbital_stand_in_leaves_by_script_contract(); wide_galactic_lua_handles(); independent_native_barrier();
         native_control_reconciliation(); native_action_barrier_control(); capture_build_and_ground_views(); surface_roster_paths(); landfleet_observer_roster(); captured_planet_observer_facts(); payload_ground_capability(); initial_control_provider(); control_and_outcome_extensions(); landed_census_checkpoint(); categories(); live_special_categories(); live_special_lifecycle(); space_only_conquest(); alignment_strength(); transitions(); replay_checkpoint_and_hooks(); political_fiscal_deadline(); station_production_presence(); first_capture_rewards(); signed_capture_rewards(); capture_structure_cleanup(); ground_structure_base_level(); hostile_landing_refreshes_ground_base_level(); tactical_built_persistence(); native_capture_notices(); landing_admission_and_result(); selected_units_invade_defended_ground(); child_battle_control(); adapter();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;

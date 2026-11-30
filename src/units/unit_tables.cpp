@@ -76,17 +76,20 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
         // Space battles only: the land loads (pads, land starts) keep their closure.
         if (input_.script_named_types && input_.domain == sim::tactical::BattleDomain::space) {
             const auto mark = queue_.size();
-            auto scan = [&] {
-                core::load_profile::Scope scan_scope(core::load_profile::Phase::script_type_scan);
-                return script_type_names(*input_.filesystem, false);
-            }();
-            if (!scan) {
-                report_.missing("Data/Scripts", "Find_Object_Type", "", scan.error().message);
-            } else {
-                for (const auto& name : scan.value().names) {
-                    const auto* definition = input_.catalog->find(name, data::Category::game_object);
-                    if (definition != nullptr) enqueue(definition->id, UnitKind::ship);
-                }
+            std::vector<std::string> scanned;
+            const auto* names = input_.scanned_script_names;
+            if (names == nullptr) {
+                auto scan = [&] {
+                    core::load_profile::Scope scan_scope(core::load_profile::Phase::script_type_scan);
+                    return script_type_names(*input_.filesystem, false);
+                }();
+                if (!scan) report_.missing("Data/Scripts", "Find_Object_Type", "", scan.error().message);
+                else scanned = std::move(scan.value().names);
+                names = &scanned;
+            }
+            for (const auto& name : *names) {
+                const auto* definition = input_.catalog->find(name, data::Category::game_object);
+                if (definition != nullptr) enqueue(definition->id, UnitKind::ship);
             }
             if (!drain()) return;
             std::set<std::string> added;

@@ -319,8 +319,9 @@ bool reference_ok(sf::Sandbox& sandbox, int reference, sf::ReferenceKind kind, b
 class InstanceReader {
 public:
     InstanceReader(ByteReader& in, const Shared& shared, const sf::CFunctionTable& functions, std::uint64_t completed_tick,
-        std::uint64_t galactic_frame) noexcept
-        : in_(in), shared_(shared), functions_(functions), completed_tick_(completed_tick), galactic_frame_(galactic_frame) {}
+        std::uint64_t galactic_frame, const ScriptBindingUpgrade* upgrade) noexcept
+        : in_(in), shared_(shared), functions_(functions), completed_tick_(completed_tick), galactic_frame_(galactic_frame),
+          upgrade_(upgrade) {}
 
     core::Result<std::unique_ptr<Instance>> read() {
         auto instance = std::make_unique<Instance>();
@@ -469,7 +470,10 @@ public:
         context.functions = &functions_;
         context.limits.identities = quotas.identities;
         context.limits.memory_bytes = quotas.memory_bytes;
-        context.binding_count = static_cast<std::uint32_t>(shared_.bindings.size());
+        // A save of another binding list is checked against its own count and its indices are remapped (#8946).
+        context.binding_count = upgrade_ ? static_cast<std::uint32_t>(upgrade_->remap.size())
+                                         : static_cast<std::uint32_t>(shared_.bindings.size());
+        context.binding_remap = upgrade_ ? &upgrade_->remap : nullptr;
         context.module_source = [&](std::string_view chunk_name) -> const std::string* {
             return chunk_name.size() > 1 && chunk_name.front() == '@' ? shared_.manifest.find(chunk_name.substr(1)) : nullptr;
         };
@@ -542,6 +546,7 @@ private:
     const sf::CFunctionTable& functions_;
     std::uint64_t completed_tick_;
     std::uint64_t galactic_frame_;
+    const ScriptBindingUpgrade* upgrade_;
 };
 
 } // namespace
@@ -552,7 +557,20 @@ core::Result<std::string> ScriptScheduler::save() {
     return save(executor);
 }
 
-core::Result<std::string> ScriptScheduler::save(const sim::PartitionExecutor& executor) {
+core::Result<std::string> ScriptScheduler::save(const sim::PartitionExecutor& executor) { return save_with(executor, nullptr); }
+
+void ScriptScheduler::allow_binding_upgrade() noexcept { impl_->binding_upgrade_allowed = true; }
+void ScriptScheduler::set_pre_upgrade_view(const bool on) noexcept { impl_->pre_upgrade_view = on; }
+const std::optional<ScriptBindingUpgrade>& ScriptScheduler::binding_upgrade() const noexcept { return impl_->binding_upgrade; }
+core::Result<std::string> ScriptScheduler::save_before_binding_upgrade() {
+    if (!impl_->binding_upgrade)
+        return core::Result<std::string>::failure(detail::make_error(codes::invalid_request, "the last load applied no binding upgrade"));
+    const sim::InlineExecutor executor;
+    return save_with(executor, &*impl_->binding_upgrade);
+}
+
+core::Result<std::string> ScriptScheduler::save_with(const sim::PartitionExecutor& executor, const ScriptBindingUpgrade* older) {
+    if (!older) older = impl_->older_view();
     if (auto usable = impl_->check_usable(); !usable) return core::Result<std::string>::failure(usable.error());
     const auto refuse = [](std::string message) {
         return core::Result<std::string>::failure(detail::make_error(codes::save_refused, std::move(message)));
@@ -569,7 +587,10 @@ core::Result<std::string> ScriptScheduler::save(const sim::PartitionExecutor& ex
     detail::write_identity(out, impl_->shared->config, impl_->managed_handles);
     detail::write_config(out, impl_->shared->config);
     out.text(impl_->shared->manifest_digest);
-    detail::write_bindings(out, impl_->shared->bindings);
+    if (older) {
+        out.u32(static_cast<std::uint32_t>(older->saved_names.size()));
+        for (const auto& name : older->saved_names) out.text(name);
+    } else detail::write_bindings(out, impl_->shared->bindings);
     out.u64(impl_->completed_tick);
     if (impl_->shared->config.galactic_clock || impl_->shared->config.query_clock) out.u64(impl_->galactic_frame);
     if (impl_->shared->config.galactic_clock) {
@@ -596,9 +617,9 @@ core::Result<std::string> ScriptScheduler::save(const sim::PartitionExecutor& ex
             return false;
         }
         detail::write_instance(writer, instance);
-        if (impl_->shared->config.galactic_clock && instance.sync_graph_bytes) {
+        if (!older && impl_->shared->config.galactic_clock && instance.sync_graph_bytes) {
             writer.raw(*instance.sync_graph_bytes);
-        } else if (!detail::sf::save_graph(*instance.sandbox, *functions, writer, reason)) {
+        } else if (!detail::sf::save_graph(*instance.sandbox, *functions, writer, reason, older ? &older->inverse : nullptr)) {
             reason = "instance " + std::to_string(instance.id) + ": " + reason;
             return false;
         }
@@ -679,10 +700,41 @@ core::Result<void> ScriptScheduler::load(std::string_view bytes) try {
         !checked) {
         return checked;
     }
-    if (auto checked = expect([&](detail::ByteWriter& out) { detail::write_bindings(out, shared.bindings); },
-                              "the save belongs to a session with other bindings");
-        !checked) {
-        return checked;
+    // #8946: the saved binding list may be an older one. Unless the host allowed an upgrade, the lists must be equal as before.
+    // An allowed upgrade identifies a binding by its NAME: every saved name must exist in this session (a binding the save used
+    // and this session lacks refuses the load) and be unique, and the Lua graphs' binding numbers are rewritten to this session's.
+    // The remap is indexed by the saved index, so it is the same on every peer (no hash-map iteration decides anything).
+    std::optional<ScriptBindingUpgrade> upgrade;
+    {
+        const std::uint32_t saved_count = in.count(sizeof(std::uint32_t));
+        std::vector<std::string> saved_names;
+        for (std::uint32_t index = 0; in.ok() && index < saved_count; ++index) {
+            if (!in.charge(sizeof(std::string))) return detail::reject("binding list");
+            saved_names.push_back(in.text());
+        }
+        if (!in.ok()) return detail::reject("the save belongs to a session with other bindings");
+        bool same = saved_names.size() == shared.bindings.size();
+        for (std::size_t index = 0; same && index < saved_names.size(); ++index) same = saved_names[index] == shared.bindings[index].name;
+        if (!same) {
+            if (!impl_->binding_upgrade_allowed) return detail::reject("the save belongs to a session with other bindings");
+            std::map<std::string, std::uint32_t> running;
+            for (std::uint32_t index = 0; index < shared.bindings.size(); ++index) running.emplace(shared.bindings[index].name, index);
+            ScriptBindingUpgrade built;
+            built.inverse.assign(shared.bindings.size(), std::numeric_limits<std::uint32_t>::max());
+            built.remap.reserve(saved_names.size());
+            for (std::uint32_t index = 0; index < saved_names.size(); ++index) {
+                const auto found = running.find(saved_names[index]);
+                if (found == running.end())
+                    return detail::reject("the save uses the script binding '" + saved_names[index] + "' that this session does not have");
+                if (built.inverse[found->second] != std::numeric_limits<std::uint32_t>::max())
+                    return detail::reject("the save lists the script binding '" + saved_names[index] + "' twice");
+                built.inverse[found->second] = index;
+                built.remap.push_back(found->second);
+            }
+            for (const auto& entry : shared.bindings) built.running_names.push_back(entry.name);
+            built.saved_names = std::move(saved_names);
+            upgrade = std::move(built);
+        }
     }
 
     const std::uint64_t completed_tick = in.u64();
@@ -746,7 +798,7 @@ core::Result<void> ScriptScheduler::load(std::string_view bytes) try {
     const std::uint32_t instance_count = in.count(detail::min_instance_bytes);
     for (std::uint32_t index = 0; index < instance_count; ++index) {
         if (!in.charge(sizeof(detail::Instance))) return detail::reject("truncated save or trailing bytes");
-        detail::InstanceReader reader(in, shared, *functions, completed_tick, galactic_frame);
+        detail::InstanceReader reader(in, shared, *functions, completed_tick, galactic_frame, upgrade ? &*upgrade : nullptr);
         auto instance = reader.read();
         if (!instance) return core::Result<void>::failure(instance.error());
         const std::uint64_t id = instance.value()->id;
@@ -777,6 +829,7 @@ core::Result<void> ScriptScheduler::load(std::string_view bytes) try {
     impl_->pending = std::move(pending);
     impl_->completed_tick = completed_tick;
     impl_->galactic_frame = galactic_frame;
+    impl_->binding_upgrade = std::move(upgrade);
     impl_->aborted = false;
     return core::Result<void>::success();
 } catch (const std::bad_alloc&) {
@@ -803,6 +856,7 @@ core::Result<std::string> ScriptScheduler::sync_hash(const sim::PartitionExecuto
     std::string error;
     const auto* functions = detail::function_table(error);
     if (!functions) return refuse(error);
+    const ScriptBindingUpgrade* const older = impl_->older_view();
     struct Graph {
         detail::Instance* instance{};
         std::array<std::uint64_t, 3> sandbox_key{};
@@ -819,7 +873,7 @@ core::Result<std::string> ScriptScheduler::sync_hash(const sim::PartitionExecuto
         if (!instance.inbox.empty() || instance.current_thread != -1 || instance.exit_requested
             || instance.outcome != InstanceOutcome::running) return refuse("sync digest needs a completed script barrier");
         const std::array sandbox_key{instance.sandbox->identity_count(), instance.sandbox->memory_measured(), instance.sandbox->memory_charged()};
-        const bool changed = instance.sync_graph_dirty || instance.sync_graph_digest.empty() || !instance.sync_graph_bytes
+        const bool changed = older || instance.sync_graph_dirty || instance.sync_graph_digest.empty() || !instance.sync_graph_bytes
             || instance.sync_graph_sandbox_key != sandbox_key;
         if (changed || verify_graphs) {
             Graph graph;
@@ -831,7 +885,7 @@ core::Result<std::string> ScriptScheduler::sync_hash(const sim::PartitionExecuto
     }
     const auto encode = [&](Graph& graph) {
         detail::ByteWriter writer;
-        if (!detail::sf::save_graph(*graph.instance->sandbox, *functions, writer, graph.error)) return;
+        if (!detail::sf::save_graph(*graph.instance->sandbox, *functions, writer, graph.error, older ? &older->inverse : nullptr)) return;
         if (!writer.ok()) { graph.error = "sync graph exceeds its canonical value bounds"; return; }
         const auto& bytes = writer.bytes();
         graph.digest = core::sync_state_digest(std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
@@ -859,6 +913,7 @@ core::Result<std::string> ScriptScheduler::sync_hash(const sim::PartitionExecuto
     // worker schedule. A failed phase publishes no new cache entries.
     for (const auto& graph : graphs) if (!graph.valid) return refuse(graph.error);
     for (auto& graph : graphs) {
+        if (older) continue; // the pre-upgrade digests below are used once and cached nowhere
         auto& instance = *graph.instance;
         instance.sync_graph_digest = std::move(graph.digest);
         instance.sync_graph_bytes = std::move(graph.bytes);
@@ -869,7 +924,11 @@ core::Result<std::string> ScriptScheduler::sync_hash(const sim::PartitionExecuto
     detail::ByteWriter out;
     out.text("eawr-script-sync-state-v1");
     detail::write_identity(out, impl_->shared->config, impl_->managed_handles); detail::write_config(out, impl_->shared->config);
-    out.text(impl_->shared->manifest_digest); detail::write_bindings(out, impl_->shared->bindings);
+    out.text(impl_->shared->manifest_digest);
+    if (older) {
+        out.u32(static_cast<std::uint32_t>(older->saved_names.size()));
+        for (const auto& name : older->saved_names) out.text(name);
+    } else detail::write_bindings(out, impl_->shared->bindings);
     out.u64(impl_->completed_tick);
     if (impl_->shared->config.galactic_clock || impl_->shared->config.query_clock) out.u64(impl_->galactic_frame);
     if (impl_->shared->config.galactic_clock) {
@@ -885,10 +944,11 @@ core::Result<std::string> ScriptScheduler::sync_hash(const sim::PartitionExecuto
     out.u32(static_cast<std::uint32_t>(impl_->pending.size()));
     for (const auto& [key, event] : impl_->pending) { static_cast<void>(key); detail::write_event(out, event); }
     out.u32(static_cast<std::uint32_t>(impl_->instances.size()));
+    std::size_t graph_index = 0;
     for (const auto& [id, owned] : impl_->instances) {
         static_cast<void>(id); auto& instance = *owned;
         detail::write_instance(out, instance);
-        out.text(instance.sync_graph_digest);
+        out.text(older ? graphs[graph_index++].digest : instance.sync_graph_digest);
     }
     if (!out.ok()) return refuse("sync metadata exceeds its canonical value bounds");
     const auto& bytes = out.bytes();

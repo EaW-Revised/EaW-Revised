@@ -34,6 +34,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/monitor_bench.enabled")
     add_test(NAME net_desync_monitor_benchmark COMMAND net_desync_session_tests --monitor-benchmark)
     set_tests_properties(net_desync_monitor_benchmark PROPERTIES LABELS "benchmark;batch-only" RUN_SERIAL TRUE TIMEOUT 28800)
 endif()
+add_executable(net_tactical_debug_tests tactical_debug_tests.cpp)
+target_link_libraries(net_tactical_debug_tests PRIVATE eawr::net eawr::platform)
+eawr_target_project_warnings(net_tactical_debug_tests)
+add_test(NAME net_tactical_debug_contracts COMMAND net_tactical_debug_tests)
 add_executable(net_setup_tests setup_tests.cpp)
 target_link_libraries(net_setup_tests PRIVATE eawr::net eawr::platform eawr::skirmish)
 eawr_target_project_warnings(net_setup_tests)
@@ -43,6 +47,11 @@ target_link_libraries(net_setup_tcp_tests PRIVATE eawr::net eawr::platform)
 eawr_target_project_warnings(net_setup_tcp_tests)
 add_test(NAME net_setup_tcp_contracts COMMAND net_setup_tcp_tests "${PROJECT_BINARY_DIR}/setup-tcp-artifacts")
 # #3768: the galactic-campaign-v1 setup offer (roster codec, two-peer and eight-seat agreement, every refusal before a shared step).
+# Stage 2: the adaptive save-transfer pacer against a deterministic fluid bottleneck (single links, a capacity drop, shared uplinks).
+add_executable(net_transfer_pacer_tests transfer_pacer_tests.cpp)
+target_link_libraries(net_transfer_pacer_tests PRIVATE eawr::net)
+eawr_target_project_warnings(net_transfer_pacer_tests)
+add_test(NAME net_transfer_pacer_contracts COMMAND net_transfer_pacer_tests)
 add_executable(net_galactic_setup_tests galactic_setup_tests.cpp)
 target_link_libraries(net_galactic_setup_tests PRIVATE eawr::net eawr::platform eawr::campaign)
 eawr_target_project_warnings(net_galactic_setup_tests)
@@ -219,7 +228,22 @@ add_test(NAME net_gns_wan_lockstep COMMAND "${Python3_EXECUTABLE}"
 add_test(NAME net_gns_wan_bulk COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_gns_transport_tests>"
     --loss 0 --ticks 60 --bulk-bytes 65536 --out "${PROJECT_BINARY_DIR}/gns-wan-bulk-artifacts")
-set_tests_properties(net_gns_wan_zero_loss net_gns_wan_lockstep net_gns_wan_bulk PROPERTIES
+# 1 MB (one frame, under the 1 MiB limit) across a 20 Mbit / 80 ms path: at the 64 KiB/s minimum this takes ~16 s, with the 512 KiB/s floor about 2 s.
+add_test(NAME net_gns_wan_bulk_20mbit COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_gns_transport_tests>"
+    --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --bulk-bytes 1000000 --bulk-floor 524288 --max-bulk-ms 8000
+    --out "${PROJECT_BINARY_DIR}/gns-wan-bulk-20mbit-artifacts")
+# Measurement only (stage 2 design input): does lowering a live link's send-rate bounds take effect? Prints STEP lines.
+add_test(NAME net_gns_wan_rate_probe COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_gns_transport_tests>"
+    --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --rate-probe
+    --out "${PROJECT_BINARY_DIR}/gns-wan-rate-probe-artifacts")
+# Baseline for the number above: the same path without the floor lift (prints elapsed, asserts only completion).
+add_test(NAME net_gns_wan_bulk_20mbit_base COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gns_wan_processes.py" "$<TARGET_FILE:net_gns_transport_tests>"
+    --loss 0 --ticks 60 --rtt-ms 80 --bytes-per-second 2500000 --queue 64 --bulk-bytes 1000000
+    --out "${PROJECT_BINARY_DIR}/gns-wan-bulk-20mbit-base-artifacts")
+set_tests_properties(net_gns_wan_zero_loss net_gns_wan_lockstep net_gns_wan_bulk net_gns_wan_bulk_20mbit net_gns_wan_bulk_20mbit_base net_gns_wan_rate_probe PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 200 RUN_SERIAL TRUE LABELS optional-gns)
 add_executable(net_gns_campaign_wan_tests gns_campaign_wan_tests.cpp)
 target_link_libraries(net_gns_campaign_wan_tests PRIVATE eawr::net)

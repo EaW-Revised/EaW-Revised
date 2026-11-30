@@ -196,7 +196,7 @@ class SummaryTests(unittest.TestCase):
         rows.insert(1, dict(r="context", t=1, cpu="Test CPU @ 3.0GHz", cores=12, logical=20, p_cores=8, e_cores=4, p_logical=16,
                             topology=True, gpu="Test GPU", gpu_type="discrete", gpu_driver="Vendor 1.2.3", gpu_api="1.3",
                             renderer="forward_plus", rd_driver="vulkan", res=[2560, 1440], window="fullscreen", vsync="on",
-                            fps_cap=120, render_thread="separate", render_thread_setting="separate",
+                            fps_cap=120, render_thread="separate",
                             video={"detail_level": 2}, threads={"hardware": 20, "sim": {"setting": 0, "automatic": 18,
                             "mode": "automatic", "resolved": 18}, "particles": {"setting": 8, "automatic": 8, "mode": "manual",
                             "resolved": 8}}))

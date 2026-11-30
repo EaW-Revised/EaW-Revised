@@ -333,6 +333,9 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
             setup_ = skirmish::recording_setup(fixture, *start_);
         }
         if (options_.lan && !attract) *setup_ = lan_recording_setup(fixture, *start_);
+        // DC-4 #8372: a single-player skirmish permits debug commands from the start (using one is what marks the game);
+        // a LAN match keeps them off until its lobby allows them, and a demo battle has no player to type them.
+        if (!options_.lan && !attract) setup_->debug_permitted = true;
         setup_->queue_identities = true; // PU-17/63.
         content_ = std::move(local->content);
         victory_ = skirmish::victory_rules(*start_, tables.value());

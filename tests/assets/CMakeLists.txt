@@ -51,6 +51,7 @@ add_test(NAME name_resolution_table COMMAND name_resolution_table_tests)
 
 add_executable(asset_degrade_tests asset_degrade_tests.cpp)
 target_link_libraries(asset_degrade_tests PRIVATE eawr::assets eawr::presentation)
+target_include_directories(asset_degrade_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/viewer/src")
 target_compile_features(asset_degrade_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(asset_degrade_tests)
 add_test(NAME asset_degrade_contracts COMMAND asset_degrade_tests)

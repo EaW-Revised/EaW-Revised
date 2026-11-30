@@ -56,6 +56,7 @@ int main(int argc, char* argv[]) {
     test_station_radar_and_named_locks();
     test_radar_lifecycle_work_budget();
     test_radar_enemy_admission_by_mode();
+    test_skirmish_automatic_admission_by_mode();
     test_radar_initially_enabled_source_retains_list();
     test_replenished_radar_creation();
     test_hardpoint_dependencies();
@@ -84,15 +85,18 @@ int main(int argc, char* argv[]) {
     test_targeted_autofire();
     test_laser_defence();
     test_projectile_defence_producers();
+    test_skirmish_automatic_jammer_by_mode();
     test_projectile_defence_transaction();
     test_impact_shooter_bonus();
     test_fire_range_bonus();
     test_script_invulnerable();
+    test_script_cannot_be_killed();
     test_script_despawn();
     test_script_despawn_return_record();
     test_script_despawn_cleanup();
     test_script_hold_fire();
     test_script_layering();
+    test_script_hide_arrival_show();
     test_script_creation_reference();
     test_script_change_owner();
     test_script_change_owner_edges();

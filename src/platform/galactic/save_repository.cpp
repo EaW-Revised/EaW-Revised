@@ -102,6 +102,7 @@ LiveSaveSlot describe_unlocked(const std::string& directory, std::string_view na
     if ((parsed.value().header.flags & checkpoint::flag_galaxy) == 0 && slot.child
         && parsed.value().find(checkpoint::SectionId::tactical_host) != nullptr) {
         slot.skirmish = true;
+        slot.cheated = parsed.value().find(checkpoint::SectionId::battle_debug) != nullptr;
         return slot;
     }
     auto campaign = decode_campaign(parsed.value());

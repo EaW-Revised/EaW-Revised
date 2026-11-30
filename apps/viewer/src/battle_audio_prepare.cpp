@@ -45,6 +45,7 @@
 #include <utility>
 
 #include "battle_audio_internal.hpp"
+#include "eawr/presentation/audio/galactic.hpp"
 #include "eawr/presentation/audio/hardpoint_loss.hpp"
 
 namespace eawr::presentation::godot_backend {
@@ -324,7 +325,8 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             reinforcement_sounds_[index] = event(tag(faction.value(), keys[index]), std::string(local_faction));
         }
         for (std::size_t side = 0; side < outcome_events_.size(); ++side) {
-            const std::string_view key = side == 0 ? "SFXEvent_HUD_Won_Space_Battle" : "SFXEvent_HUD_Lost_Space_Battle";
+            // WGP-206: a corruption mission takes the faction's own win/lose pair instead of the space cue.
+            const std::string_view key = audio::battle_outcome_hud_tag(side == 0, false, options_.corruption_mission);
             if (const auto* value = faction.value().value(key)) {
                 data::tag_trace::used(value->value);
                 outcome_events_[side] = event(trim(value->value.raw_text), std::string(local_faction));

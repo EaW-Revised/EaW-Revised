@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -179,6 +180,20 @@ inline constexpr std::chrono::minutes checkpoint_restore_slow_after{5};
 // state with the elapsed time, never a refusal.
 // The line while a cancelled restore is still ending: no new restore starts beside it (#7858).
 inline std::string checkpoint_finishing_text() { return "Finishing the cancelled restore..."; }
+// #8912: the transfer's refusals are codes ("checkpoint transfer: restore_heartbeat_lost"); the lobby shows a sentence for the ones the
+// simultaneous restore adds, and every other refusal as it always was.
+inline std::string checkpoint_refusal_text(const std::string& message) {
+    struct Row { const char* code; const char* text; };
+    static constexpr Row rows[] = {
+        {"restore_heartbeat_lost", "A player stopped answering while restoring the saved game. Apply the saved seats to try again."},
+        {"host_disconnected", "The host left while the saved game was restoring."},
+        {"restored_offer_differs_from_early_offer", "The saved game did not restore the same way the other players were told. Apply the saved seats to try again."},
+        {"restore_deadline", "Restoring the saved game took over an hour and was stopped. Apply the saved seats to try again."},
+    };
+    for (const auto& row : rows)
+        if (message.find(row.code) != std::string::npos) return row.text;
+    return message;
+}
 // #8912: with `steps` set the line also says where the restore is ("Restoring: step 3 of 4"); the step of the slowest player when waiting.
 inline std::string checkpoint_restoring_text(const std::chrono::steady_clock::duration elapsed, const bool others = false,
                                              const std::uint32_t step = 0, const std::uint32_t steps = 0) {
@@ -201,6 +216,9 @@ inline std::string checkpoint_panel_text(const core::Diagnostic& error) {
         return "The saved game's computer-player state could not be restored. The reason is in the game log.";
     return error.message;
 }
+// What the lobby panel shows for a refused restore: the plain computer-player sentence (#8911) first, then the sentences for the
+// transfer's codes (#8912); every other refusal keeps its message.
+inline std::string checkpoint_failure_text(const core::Diagnostic& error) { return checkpoint_refusal_text(checkpoint_panel_text(error)); }
 // The saved-game listing reads and checks every save on a worker; the lobby gives up on it after this long (#5512).
 inline constexpr std::chrono::seconds checkpoint_listing_limit{30};
 inline bool checkpoint_listing_expired(std::chrono::steady_clock::time_point started, std::chrono::steady_clock::time_point now,
@@ -317,6 +335,56 @@ inline std::vector<net::SetupSeat> reconcile_checkpoint_bindings(const sim::gala
 inline bool checkpoint_start_blocked(const bool host, const bool pending, const bool refused, const bool has_checkpoint,
     const net::SaveTransferView& transfer) {
     return pending || refused || (has_checkpoint && !(host ? transfer.agreed : transfer.restored));
+}
+// #8952: a refused saved-game restore must be obvious and plain. The diagnostic code picks one reason and one next step (string table
+// keys, English defaults in the built-in text table: a mod or translation overrides each); an unknown code gets the generic pair.
+// The code itself is only the small text. `message` of the diagnostic stays in the viewer log, never in the player's sentence.
+struct CheckpointRefusalKeys {
+    std::string_view reason;
+    std::string_view next;
+};
+[[nodiscard]] inline CheckpointRefusalKeys checkpoint_refusal_keys(const std::string_view code) noexcept {
+    if (code == "EAWR-CKP-0101" || code == "EAWR-CKP-0105" || code == "EAWR-CKP-0108" || code == "EAWR-CKP-0111")
+        return {"TEXT_EAWR_CKP_REFUSED_DAMAGED", "TEXT_EAWR_CKP_REFUSED_NEXT_REPORT"};
+    if (code == "EAWR-CKP-0102") return {"TEXT_EAWR_CKP_REFUSED_VERSION", "TEXT_EAWR_CKP_REFUSED_NEXT_SAME_BUILD"};
+    if (code == "EAWR-CKP-0103") return {"TEXT_EAWR_CKP_REFUSED_OTHER_BUILD", "TEXT_EAWR_CKP_REFUSED_NEXT_SAME_BUILD"};
+    if (code == "EAWR-CKP-0104") return {"TEXT_EAWR_CKP_REFUSED_TOO_LARGE", "TEXT_EAWR_CKP_REFUSED_NEXT_PICK"};
+    if (code == "EAWR-CKP-0106" || code == "EAWR-CKP-0107")
+        return {"TEXT_EAWR_CKP_REFUSED_UNKNOWN_PART", "TEXT_EAWR_CKP_REFUSED_NEXT_SAME_BUILD"};
+    if (code == "EAWR-CKP-0109") return {"TEXT_EAWR_CKP_REFUSED_MISMATCH", "TEXT_EAWR_CKP_REFUSED_NEXT_REPORT"};
+    if (code == "EAWR-CKP-0112") return {"TEXT_EAWR_CKP_REFUSED_OLD_BATTLES", "TEXT_EAWR_CKP_REFUSED_NEXT_OLD_BATTLES"};
+    if (code == "EAWR-SIM-0501") return {"TEXT_EAWR_CKP_REFUSED_SETUP", "TEXT_EAWR_CKP_REFUSED_NEXT_MODS"};
+    return {"TEXT_EAWR_CKP_REFUSED_FAILED", "TEXT_EAWR_CKP_REFUSED_NEXT_REPORT"};   // EAWR-CKP-0110 and anything unknown
+}
+// The sentences of one refusal, each looked up through `text` (key -> UTF-8 text, the screen's string-table lookup).
+struct CheckpointRefusalText {
+    std::string headline;   // "The saved game was not restored."
+    std::string reason;     // what failed, in plain words
+    std::string next;       // what the player can do
+    std::string code;       // the small text; empty when the refusal carries none
+    std::string wait;       // one short line for the lobby header and the wait line (a long sentence overlaps the staging controls)
+    [[nodiscard]] std::string sentence() const { return reason + " " + next; }
+    // The chat lines: one short line each (the chat area cuts a long line at its edge): the headline, the reason, what to do, the code last.
+    [[nodiscard]] std::vector<std::string> chat_lines(const std::string& code_label) const {
+        std::vector<std::string> lines{headline, reason, next};
+        if (!code.empty()) lines.push_back(code_label + " " + code);
+        return lines;
+    }
+};
+template <class Text>
+[[nodiscard]] CheckpointRefusalText checkpoint_refusal_text(const std::string_view code, Text&& text) {
+    const auto keys = checkpoint_refusal_keys(code);
+    CheckpointRefusalText out;
+    out.headline = text(std::string_view("TEXT_EAWR_CKP_REFUSED_HEADLINE"));
+    out.reason = text(keys.reason);
+    out.next = text(keys.next);
+    out.wait = text(std::string_view("TEXT_EAWR_CKP_REFUSED_WAIT"));
+    out.code = std::string(code);
+    return out;
+}
+// The one refusal that is the host's own choice (the Cancel restore button, or a changed seat), not a failure to explain.
+[[nodiscard]] inline bool checkpoint_refusal_is_cancel(const std::string_view message) noexcept {
+    return message == "checkpoint transfer: selection_cleared";
 }
 struct IdentityFactionName {
     std::string operator()(const std::string& faction) const { return faction; }

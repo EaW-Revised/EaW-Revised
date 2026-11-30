@@ -215,7 +215,7 @@ core::Result<void> TacticalSession::submit(const PlayerCommand& command) {
         // A campaign token is qualified by its owner/pool at the ordered call.
         // Other embedded engine routes must not reach execution with a human seat.
         if (seat != seats.end() && seat->kind == SeatKind::human
-            && !std::holds_alternative<ReinforcePayload>(command.payload) && !human_wire_payload(command.payload))
+            && !std::holds_alternative<ReinforcePayload>(command.payload) && !command.debug && !human_wire_payload(command.payload))
             return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                 "human controller cannot issue an engine-only tactical route"));
     }
@@ -299,6 +299,8 @@ bool TacticalSession::tsw_gate_open() const noexcept {
     return impl_->setup.tsw && ::eawr::sim::tactical::tsw_gate_open(impl_->setup.tsw->conflict) && !impl_->tsw_world.planet_destroyed;
 }
 BattleDomain TacticalSession::domain() const noexcept { return impl_->setup.domain; }
+bool TacticalSession::debug_permitted() const noexcept { return impl_->setup.debug_permitted; }
+DebugUse TacticalSession::debug_use() const noexcept { return impl_->scan_debug_use(); }
 EntityId TacticalSession::next_entity_id() const noexcept { return impl_->next_id; }
 std::uint64_t TacticalSession::rng_state() const noexcept { return impl_->rng_state; }
 std::span<const Player> TacticalSession::players() const noexcept { return impl_->setup.players; }

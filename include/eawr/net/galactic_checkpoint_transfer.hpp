@@ -18,6 +18,18 @@ inline constexpr std::size_t save_chunk_bytes = 64U * 1024U;
 // acknowledgement arrives, so a small save needs a couple of frames, not one per window.
 inline constexpr std::size_t save_window_bytes = 2U * 1024U * 1024U;
 inline constexpr std::size_t save_window_chunks = save_window_bytes / save_chunk_bytes;
+// Send-rate floors (bytes/s). The provider seeds a WAN link's rate once and 64 KiB/s then pinned an 86 MB save at
+// ~62 KB/s (23 min). A transfer lifts each receiving link's floor for its own duration: 512 KiB/s TOTAL, split over
+// the receivers still downloading (never below the base), so the host's uplink need is about 4.2 Mbit whatever the
+// room size. The base floor goes back on a link when its transfer ends or is abandoned.
+inline constexpr std::uint32_t save_send_rate_base = 64U * 1024U;
+// The transport's own maximum, put back on a link when its transfer ends.
+inline constexpr std::uint32_t save_send_rate_release_max = 64U * 1024U * 1024U;
+inline constexpr std::uint32_t save_send_rate_total = 512U * 1024U;
+[[nodiscard]] constexpr std::uint32_t save_receiver_rate_floor(std::uint32_t receivers) noexcept {
+    const auto share = receivers ? save_send_rate_total / receivers : save_send_rate_total;
+    return share > save_send_rate_base ? share : save_send_rate_base;
+}
 inline constexpr std::size_t save_description_limit = 160, save_date_limit = 80;
 // Manifest extension 2 carries display-only text; an absent extension is the legacy lobby form.
 inline constexpr std::uint8_t save_display_metadata_version = 2;
@@ -96,7 +108,10 @@ public:
     using Trace = std::function<void(std::string_view event, const std::string& detail)>;
     void set_trace(Trace);
     void cancel(MessageTransport&, std::string reason);
-    void reset(); // explicit New Campaign only; stale epoch high-water mark survives
+    // Explicit New Campaign only; stale epoch high-water mark survives. A link still pinned to a transfer rate is put back
+    // to the transport's own bounds first (the transport that pinned it must still be alive; every in-tree owner resets
+    // while it holds the transport).
+    void reset();
     [[nodiscard]] SaveTransferView view() const;
     [[nodiscard]] const SaveManifest* manifest() const;
     // The verified lobby receiver buffer, retained without a second file copy.

@@ -40,6 +40,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 SCHEMA = "eawr-kit-manifest/1"
@@ -203,8 +204,10 @@ def orchestrator(repo: Path) -> dict:
 
 def build_plan(repo: Path, *, base: str, kit: str, label: str, kit_version: str, overlay: list[str],
                launcher_pin: dict, engine: tuple[str, dict], changes_sha256: str, route: dict,
-               operator: dict | None = None, linux_engine: tuple[str, dict] | None = None) -> dict:
-    """The plan section for a kit commit. Everything in it is derived from git objects or the arguments."""
+               operator: dict | None = None, linux_engine: tuple[str, dict] | None = None,
+               short_name: str | None = None) -> dict:
+    """The plan section for a kit commit. Everything in it is derived from git objects or the arguments. `short_name` (an owner kit
+    cut with --short-name) is the one label of the delivered folder, its zip and the zip's top folder."""
     for name, value in (("base", base), ("kit", kit)):
         if not HEX40.fullmatch(value):
             raise ManifestError(f"{name} commit must be a full lowercase hash")
@@ -232,6 +235,8 @@ def build_plan(repo: Path, *, base: str, kit: str, label: str, kit_version: str,
         "orchestrator": operator if operator is not None else orchestrator(repo),
         "route": route,
     }
+    if short_name is not None:
+        plan["version"]["short_name"] = short_name
     if linux_engine is not None:
         # The Linux x64 player ships its own pinned patched engine file; the plan pins it like the Windows one.
         plan["inputs"]["linux_engine"] = {"label": linux_engine[0], "files": dict(sorted(linux_engine[1].items()))}
@@ -355,6 +360,42 @@ def player_output(manifest: dict) -> dict:
     if len(outputs) != 1:
         raise ManifestError("the host section must list exactly one player archive")
     return outputs[0]
+
+
+SHORT_NAME_MAX = 22  # the Windows 260-character path limit counts the unzipped top folder: owner kits keep it short
+SHORT_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*-[0-9a-f]{8}")
+
+
+def _short_name_problems(manifest: dict, zip_path: Path | None, folder: Path | None) -> list[str]:
+    """A kit cut with --short-name delivers <label>.zip holding one top folder <label>, with label = kit version (<version><suffix>-<sha8>)."""
+    plan = manifest["plan"]
+    short = plan["version"].get("short_name")
+    if short is None:
+        return []
+    problems = []
+    if manifest.get("mode") != "kit":
+        problems.append("a release package never uses a short name")
+    if short != plan["version"].get("kit_version"):
+        problems.append(f"the short name {short!r} is not the kit version {plan['version'].get('kit_version')!r}")
+    if not isinstance(short, str) or not SHORT_NAME.fullmatch(short) or len(short) > SHORT_NAME_MAX:
+        problems.append(f"the short name {short!r} is not <label>-<sha8> of at most {SHORT_NAME_MAX} characters")
+        return problems
+    if not short.endswith("-" + plan["source"]["kit_sha"][:8]):
+        problems.append("the short name does not end with the kit commit's first eight characters")
+    delivered = (manifest.get("finish") or {}).get("delivered")
+    if delivered is not None and delivered.get("name") != short + ".zip":
+        problems.append(f"the delivered archive is {delivered.get('name')!r}, a short-name kit delivers {short}.zip")
+    if folder is not None and Path(folder).name != short:
+        problems.append(f"the kit folder is {Path(folder).name!r}, a short-name kit delivers the folder {short}")
+    if zip_path is not None and Path(zip_path).is_file() and delivered is not None:
+        try:
+            with zipfile.ZipFile(zip_path) as archive:
+                tops = {name.split("/", 1)[0] for name in archive.namelist()}
+        except zipfile.BadZipFile:
+            return problems + ["the archive is not a zip file"]
+        if tops != {short}:
+            problems.append(f"the archive's top-level folder is {sorted(tops)}, a short-name kit holds only {short}/")
+    return problems
 
 
 def _shape(plan) -> list[str]:
@@ -563,6 +604,7 @@ def verify(manifest: dict, *, zip_path: Path | None = None, folder: Path | None 
     problems += _linux_engine_shape_problems(plan or {})
     if problems:
         return problems
+    problems += _short_name_problems(manifest, zip_path, folder)
     if digest(plan) != manifest.get("plan_sha256"):
         problems.append("plan_sha256 does not match the plan")
     if manifest.get("mode") not in MODES:

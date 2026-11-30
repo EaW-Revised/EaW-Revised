@@ -12,6 +12,7 @@
 #include "eawr/presentation/ui/settings.hpp"
 
 #include <filesystem>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -43,6 +44,9 @@ public:
     [[nodiscard]] static const presentation::ui::PlayerSettings* get() noexcept;
     static void set(presentation::ui::PlayerSettings settings);
     static void clear() noexcept;
+    // Changes with every set() and clear(): a cheap "did the settings change" check for code that caches a value (the
+    // console's key and switch, checked once per key event).
+    [[nodiscard]] static std::uint64_t generation() noexcept;
 };
 
 // What one apply did, for the report: each entry names an option and what happened to it.

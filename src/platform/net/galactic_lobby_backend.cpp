@@ -1268,6 +1268,11 @@ void GalacticLobbyBackend::pump_transfer(net::MessageTransport& transport, const
     {
         std::optional<EarlyOffer> early;
         { const std::lock_guard lock(mutex_); if (early_ && early_->manifest.epoch != early_selected_epoch_) early = early_; }
+        if (early && early->manifest.epoch <= selection_epoch_) {
+            // Cancelled or replaced while it was being made: nobody asked for this transfer any more.
+            { const std::lock_guard lock(mutex_); early_.reset(); }
+            early.reset();
+        }
         if (early && !resume_) {
             if (!same_resume_room(early->snapshot, snapshot)) {
                 transfer_->cancel(transport, "room_changed_during_restore");

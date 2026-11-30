@@ -36,7 +36,7 @@ import kit_manifest  # noqa: E402  (this file's own copy only reads and writes t
 ROOT = Path(__file__).resolve().parents[2]
 
 # Files whose bytes (not name) carry the version, or that every kit rewrites: never reported as layout differences.
-BUILTIN_ALLOW = ["EAWR (Safe render thread).cmd", "README.md",  # the Safe shortcut is gone since launcher 0.1.15
+BUILTIN_ALLOW = ["README.md",
                   "SHA256SUMS", "launcher-pin.json"]
 # Pinned inputs: the engine and the launcher project must be byte-equal to the reference kit's, whatever the allow lists say,
 # unless --allow-binary-diff names them. Own binaries (exe/dll outside these folders) are rebuilt for every kit.
@@ -415,6 +415,12 @@ def main():
     x = Path(tempfile.mkdtemp(prefix='finish-', dir=a.work))
     extract_player(meta["player_zip"], x)
     (top,) = [p for p in x.iterdir() if p.is_dir()]
+    short = plan["version"].get("short_name")
+    if short is not None:  # a --short-name kit: the host's long top folder becomes the short label
+        if release:
+            raise SystemExit("a release package never uses a short name")
+        if top.name != short:
+            top = top.rename(top.with_name(short))
     say(f"extracted {top.name}: {len(tree(top))} files")
     # Name-specific patterns (EAWR.exe, Revised/*) are judged against the real file lists, now that they are known.
     known = set(tree(top))
@@ -504,12 +510,12 @@ def main():
         section = (payload / "tools/release/kit-readme.template.md").read_text(encoding="utf-8")
         extras = [e["path"] for e in plan["source"]["overlay"][2:]]
         for key, val in {"@LABEL@": label, "@SHA8@": kit_sha[:8], "@BASESHA@": base_sha, "@LAUNCHER@": pin["launcher_version"],
-                         "@CHANGES@": changes,
+                         "@CHANGES@": changes, "@FOLDER@": top.name,
                          "@EXTRAS_TEXT@": extras_text(extras, manifest)}.items():
             section = section.replace(key, val)
         readme = top / "README.md"
         readme.write_text(section + readme.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
-        pre = x / "pre-layer.zip"
+        pre = x / (short + ".zip" if short is not None else "pre-layer.zip")
         files = sorted(p for p in top.rglob("*") if p.is_file() and p.name != pr.PLAYER_SUMS)
         date_time = zip_time(repo, kit_sha)
         with zipfile.ZipFile(pre, "w", zipfile.ZIP_DEFLATED) as z:

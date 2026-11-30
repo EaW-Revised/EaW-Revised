@@ -17,6 +17,27 @@ struct SaveMenuEnabled { bool open{}, save{}, load{}; };
     return {!facts.cinematic, !both && !(facts.multiplayer_campaign && facts.tactical),
         !both && !facts.multiplayer_campaign};
 }
+// #8807: a multiplayer save needs every other player to answer a barrier. When one does not, the click gives up after this
+// long instead of holding the dialog and the quit for ever.
+inline constexpr std::int64_t multiplayer_save_patience_ms = 15000;
+[[nodiscard]] constexpr bool multiplayer_save_expired(bool multiplayer, std::int64_t waited_ms) {
+    return multiplayer && waited_ms >= multiplayer_save_patience_ms;
+}
+// WGS-143/165: leaving a multiplayer match writes no autosave (it would need a barrier with every other peer, and a
+// stalled one never answers). A network match counts, not only the co-op preview.
+[[nodiscard]] constexpr bool quit_writes_autosave(bool coop_preview, bool network_match, bool tactical) {
+    return !coop_preview && !network_match && !tactical;
+}
+// #8889: a deliberate leave of a running network match sends SeatLeave first, so the other players see "left the game" at
+// once and not a lost connection after a timeout. Not before the match has started (connecting) and not after it ended
+// (nothing is sent any more); the single-player game has no one to tell.
+enum class LeaveMatchPhase { none, connecting, active, ended };
+[[nodiscard]] constexpr bool leave_signal_due(bool network_match, LeaveMatchPhase phase) {
+    return network_match && phase == LeaveMatchPhase::active;
+}
+// How long closing waits for that SeatLeave to be sent. A hard bound: nothing the room is waiting for may hold a leave.
+inline constexpr std::int64_t leave_signal_bound_ms = 750;
+[[nodiscard]] constexpr bool leave_signal_expired(std::int64_t waited_ms) { return waited_ms >= leave_signal_bound_ms; }
 [[nodiscard]] constexpr bool reserved_save_name(std::string_view name) {
     return name == "[AutoSave]" || name == "[QuickSave]";
 }

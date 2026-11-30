@@ -84,6 +84,7 @@ struct SquadronProfile {
     math::Fixed formation_deceleration{}; // WMV-44: this member type, not its child craft
     math::Fixed formation_type_max_speed{}; // WMV-44: scaled own type maximum; zero bypasses the ratio
     std::uint32_t max_squad_size{10}; // FL-06: partition successful craft in input order
+    math::Fixed formation_min_speed{}; // WMV-48: resolved member type, scaled once; not the child craft
     friend bool operator==(const SquadronProfile&, const SquadronProfile&) = default;
 };
 

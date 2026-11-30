@@ -164,7 +164,12 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
                     row.published = impl_->instance_for(unit, unit_transform(unit).value(), tick, &special_weapons_);
                     row.attack_target = unit.combat ? unit.combat->attack_target : invalid_entity_id;
                     row.moving = unit.motion && unit.motion->kind != MotionKind::none;
-                    row.arriving = staging_->arrivals->contains(unit.state.entity_id);
+                    // TL-17 (legacy #8799): object scripts run in this turn, so the row carries the arrival's exit the way the
+                    // finished snapshot does; a script's Get_Position after its own Cancel_Hyperspace answers it.
+                    if (const auto arriving = staging_->arrivals->find(unit.state.entity_id); arriving != staging_->arrivals->end()) {
+                        row.arriving = true;
+                        row.published.arrival_exit = arriving->second.exit;
+                    }
                     if (const auto* profile = unit.durability ? impl_->health_profile(unit) : nullptr;
                         profile && profile->damage_tracking)
                         row.time_till_dead = time_to_death(*profile, *unit.durability);

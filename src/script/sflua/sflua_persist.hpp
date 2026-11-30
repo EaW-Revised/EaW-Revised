@@ -56,12 +56,21 @@ private:
 // must be at a tick barrier: no running call, an idle main thread, and every
 // other thread unstarted, finished or suspended in coroutine.yield called from
 // a Lua function. Reads only; allocates nothing inside the state.
-[[nodiscard]] bool save_graph(Sandbox& sandbox, const CFunctionTable& functions, persist::ByteWriter& out, ::std::string& error);
+// `binding_inverse` (#8946, optional): for each RUNNING binding index, the index an older save used for the same binding. The
+// graph is then written the way that older save wrote it (only the binding numbers differ), so a restore that remapped the
+// numbers can be proved faithful by comparing this encoding with the saved bytes. Null: the running indices are written.
+[[nodiscard]] bool save_graph(Sandbox& sandbox, const CFunctionTable& functions, persist::ByteWriter& out, ::std::string& error,
+                              const ::std::vector<::std::uint32_t>* binding_inverse = nullptr);
 
 struct RestoreContext {
     const CFunctionTable* functions{};
     SandboxLimits limits;
+    // The session's binding count, or the SAVED binding count when `binding_remap` is set.
     ::std::uint32_t binding_count{};
+    // #8946: a save made with another binding list. For each saved binding index, the index the running session gives the same
+    // binding (looked up by name, so the order does not matter). The restore checks the saved indices against `binding_count`
+    // and rewrites them to the running ones; nothing else in the graph changes. Null: the lists are the same, no rewrite.
+    const ::std::vector<::std::uint32_t>* binding_remap{};
     // Source bytes of a chunk name ("@PATH"), nullptr when the session has no
     // such module.
     ::std::function<const ::std::string*(::std::string_view chunk_name)> module_source;

@@ -42,6 +42,7 @@ std::string_view galactic_sound_tag(const GalacticSound cue) noexcept {
     case GalacticSound::slice_failure: return "SFXEvent_Slice_Failure";
     case GalacticSound::hack_success: return "SFXEvent_Hack_Success";
     case GalacticSound::sabotage_success: return "SFXEvent_Sabotage_Success";
+    case GalacticSound::corruption_commencing: return "SFXEvent_Tactical_Corruption_Mission_Commencing";
     }
     return {};
 }
@@ -57,6 +58,20 @@ std::optional<GalacticSound> galactic_owner_sound(const std::uint32_t local_play
     // WGM-194: exact old-local identity and an existing playable new owner.
     if (previous_owner == local_player && new_owner && new_owner_playable) return GalacticSound::planet_lost;
     return std::nullopt;
+}
+
+std::optional<GalacticSound> galactic_corruption_commencing_sound(const sim::galactic::GalacticFeedbackNotice& notice,
+    const std::uint32_t local_player, const std::string_view speech_event) noexcept {
+    using Kind = sim::galactic::GalacticFeedbackNotice::Kind;
+    if (!local_player || notice.player != local_player || notice.kind != Kind::corruption_commencing_voiced) return std::nullopt;
+    for (const char c : speech_event) if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return std::nullopt;
+    return GalacticSound::corruption_commencing;
+}
+
+std::string_view battle_outcome_hud_tag(const bool won, const bool land, const bool corruption_mission) noexcept {
+    if (corruption_mission) return won ? "SFXEvent_HUD_Won_Tactical_Corruption_Mission" : "SFXEvent_HUD_Lost_Tactical_Corruption_Mission";
+    if (land) return won ? "SFXEvent_HUD_Won_Land_Battle" : "SFXEvent_HUD_Lost_Land_Battle";
+    return won ? "SFXEvent_HUD_Won_Space_Battle" : "SFXEvent_HUD_Lost_Space_Battle";
 }
 
 std::string galactic_sound_event(const GalacticSound cue, std::span<const Field> faction,

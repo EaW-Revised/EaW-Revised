@@ -189,6 +189,9 @@ void ViewerHost::on_skirmish_start() {
 }
 
 void ViewerHost::_input(const Ref<InputEvent>& event) {
+    // DC-2: an open console takes its keys in its own _input (it is the last child, so it runs first); this is only the
+    // press that opens it. Closed, a key event costs one compare against the cached console key.
+    if (console_toggle_pressed(event)) return;
     sync_modal_holds();
     if (map_mode_ && map_mode_->story_controls_locked() && !input_focus(*get_viewport()).modal_open) {
         const auto* mouse = Object::cast_to<InputEventMouseButton>(event.ptr());

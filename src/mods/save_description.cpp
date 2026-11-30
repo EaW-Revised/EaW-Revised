@@ -200,8 +200,11 @@ std::vector<DescriptionFinding> compare_descriptions(const ModDescription& saved
             if (fully_identified(current)) out.push_back({FindingKind::missing, e, {}, {}});
         }
         else {
-            if (!e.version || !it->version) out.push_back({FindingKind::unknown_version, e, e.version.value_or(""), it->version.value_or("")});
-            else if (*e.version != *it->version) out.push_back({FindingKind::version_changed, e, *e.version, *it->version});
+            // Neither side reporting a version loses no information (identity and content are still compared): no finding.
+            // Only a one-sided version is worth a line.
+            if (e.version.has_value() != it->version.has_value())
+                out.push_back({FindingKind::unknown_version, e, e.version.value_or(""), it->version.value_or("")});
+            else if (e.version && it->version && *e.version != *it->version) out.push_back({FindingKind::version_changed, e, *e.version, *it->version});
             if (!e.checksum || !it->checksum) out.push_back({FindingKind::checksum_unavailable, e, {}, {}});
             else if (*e.checksum != *it->checksum) out.push_back({FindingKind::content_changed, e, {}, {}});
         }
@@ -241,7 +244,10 @@ std::string describe_finding(const DescriptionFinding& f) {
     case FindingKind::content_changed: return "The content checksum differs for mod: " + name;
     case FindingKind::checksum_unavailable: return "Could not compare the content checksum of mod: " + name;
     case FindingKind::unknown_identity: return "Could not compare the identity of mod: " + name;
-    case FindingKind::unknown_version: return "Could not compare the reported version of mod: " + name;
+    case FindingKind::unknown_version:
+        return name + ": " + (f.saved_detail.empty() && !f.current_detail.empty() ? "the save did not record a version"
+            : f.current_detail.empty() && !f.saved_detail.empty() ? "the installed mod reports no version" : "only one side reports a version")
+            + "; matched by id.";
     case FindingKind::incomplete: return "Mod details are incomplete.";
     }
     return {};

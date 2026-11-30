@@ -86,7 +86,6 @@ const IntField fields[] = {
     EAWR_SETTINGS_FIELD("video.windowed", video.windowed, 0, 1),
     EAWR_SETTINGS_FIELD("video.supersampling", video.supersampling, 0, 2),
     EAWR_SETTINGS_FIELD("video.vsync", video.vsync, 0, 1),
-    EAWR_SETTINGS_FIELD("video.render_thread", video.render_thread, 0, 1),
     EAWR_SETTINGS_FIELD("video.particle_threads", video.particle_threads, 0, 64),
     EAWR_SETTINGS_FIELD("video.simulation_threads", video.simulation_threads, 0, 256),
     EAWR_SETTINGS_FIELD("video.depth_prepass", video.depth_prepass, 0, 1),
@@ -106,6 +105,7 @@ const IntField fields[] = {
     EAWR_SETTINGS_FIELD("gameplay.space_pauses_galactic", gameplay.space_pauses_galactic, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.gc_battle_colours", gameplay.gc_battle_colours, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.battle_audio_voices", gameplay.battle_audio_voices, 0, 6),
+    EAWR_SETTINGS_FIELD("gameplay.developer_console", gameplay.developer_console, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.galactic_build_tray", gameplay.galactic_build_tray, -1, 1),
     EAWR_SETTINGS_FIELD("gameplay.animated_loading_background", gameplay.animated_loading_background, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.hover_owner_names", gameplay.hover_owner_names, -1, 1),
@@ -391,8 +391,18 @@ bool set_selection_key(PlayerSettings& settings, const std::size_t action, const
     return true;
 }
 
+namespace {
+// The stored text of a command's binding, usable or not: the two keys that must differ compare each other's raw text so
+// neither check calls the other.
+std::string_view stored_key(const PlayerSettings& settings, const std::string_view command, const std::string_view fallback) {
+    const auto found = settings.keys.find(std::string(command));
+    return found != settings.keys.end() ? std::string_view(found->second) : fallback;
+}
+} // namespace
+
 bool build_tray_key_usable(const PlayerSettings& settings, const std::string_view key) noexcept {
     if (key.empty() || key.size() > 32 || key.find('+') != std::string_view::npos) return false;
+    if (key == stored_key(settings, console_command, console_default_key)) return false; // DC-2: the console holds it
     // The engine's key names start with a capital letter or a digit and a one-letter name is a capital ("B", "Tab",
     // "F6"); a hand-edited "b" is refused (and falls back to Tab) rather than kept as a binding that never fires.
     if (!((key.front() >= 'A' && key.front() <= 'Z') || (key.front() >= '0' && key.front() <= '9'))) return false;
@@ -417,6 +427,28 @@ bool set_build_tray_key(PlayerSettings& settings, const std::string_view key) {
     if (!build_tray_key_usable(settings, key)) return false;
     if (key == build_tray_default_key) settings.keys.erase(std::string(build_tray_command));
     else settings.keys[std::string(build_tray_command)] = key;
+    return true;
+}
+
+bool console_key_usable(const PlayerSettings& settings, const std::string_view key) noexcept {
+    if (std::find(console_bindable_keys.begin(), console_bindable_keys.end(), key) == console_bindable_keys.end()) return false;
+    if (key == stored_key(settings, build_tray_command, build_tray_default_key)) return false;
+    // A key some other command holds (a rebound camera or ability key) is that command's.
+    for (const auto& [command, bound] : settings.keys)
+        if (command != console_command && bound == key) return false;
+    return true;
+}
+
+std::string_view console_key(const PlayerSettings& settings) noexcept {
+    const auto found = settings.keys.find(std::string(console_command));
+    if (found != settings.keys.end() && console_key_usable(settings, found->second)) return found->second;
+    return console_default_key;
+}
+
+bool set_console_key(PlayerSettings& settings, const std::string_view key) {
+    if (!console_key_usable(settings, key)) return false;
+    if (key == console_default_key) settings.keys.erase(std::string(console_command));
+    else settings.keys[std::string(console_command)] = key;
     return true;
 }
 

@@ -468,6 +468,7 @@ void ViewerHost::begin_front_end_startup() {
         return;
     }
     MenuTimeline::mark("startup_splash_prepared");
+    get_viewport()->connect("size_changed", callable_mp(this, &ViewerHost::on_startup_viewport_size_changed));
     startup_splash_pending_ = true;
 }
 
@@ -549,6 +550,9 @@ void ViewerHost::ready_battle_setup() {
         MenuTimeline::mark("front_end_ready");
         MenuTimeline::report("front_end_ready");
     }
+    const auto startup_resize = callable_mp(this, &ViewerHost::on_startup_viewport_size_changed);
+    if (get_viewport()->is_connected("size_changed", startup_resize))
+        get_viewport()->disconnect("size_changed", startup_resize);
     skirmish_setup_->dismiss_startup();
     skirmish_setup_->start_button()->connect("pressed", callable_mp(this, &ViewerHost::on_skirmish_start));
     set_process_input(true);

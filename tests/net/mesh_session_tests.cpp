@@ -758,6 +758,13 @@ int main() {
         cut_scenario("crash of one of four", 4, {{3, 0}, {3, 1}, {3, 2}}, {0, 1, 2}, {{3, net::mesh_errors::no_majority}});
         // Pairs ab, cd and ea lost among five: {b, c, e} beats {b, d, e} by the lowest seat list; b decides.
         cut_scenario("clique of five", 5, {{0, 1}, {2, 3}, {4, 0}}, {1, 2, 4}, {{0, net::mesh_errors::no_majority}, {3, net::mesh_errors::left}});
+        // #8807: the host and a peer crash in the same step (every pair of both gone). The online game runs the mesh incident, so
+        // one decision removes both seats and their votes are no longer required: the other four finish the match with equal
+        // hashes. Without the incident (the LAN path) the same loss waits on votes that never come; the live-driver tests hold
+        // that case (simultaneous_double_drop_without_mesh_ends_cleanly).
+        cut_scenario("two crashes of six, host and peer 2", 6,
+            {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {2, 1}, {2, 3}, {2, 4}, {2, 5}}, {1, 3, 4, 5},
+            {{0, net::mesh_errors::no_majority}, {2, net::mesh_errors::no_majority}});
         pair_loss_proposal_needs_a_decision();
         host_timing_takes_the_per_pair_minimum();
         host_loss_freezes_timing();

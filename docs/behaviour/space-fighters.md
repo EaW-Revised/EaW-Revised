@@ -751,13 +751,14 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   starting level fall into their rows within a second: the back row slows toward `Min_Speed`
   until it is within 20 units of its place. Project: the formation's maximum is the slowest
   squadron's `Max_Speed` (FoC keeps its own value, not read); FoC also caps a speed-up at the
-  maximum plus the square root of twice the deceleration times the deviance or side error, which
-  the remake drops (it binds only when a squadron is faster than the formation, and the craft
-  table has no deceleration); every moving squadron of the formation counts as a neighbour (FoC
+  maximum plus the square root of twice the deceleration times the deviance or side error,
+  applied from the formation member's resolved type (WMV-42/44); every moving squadron
+  of the formation counts as a neighbour (FoC
   counts only a neighbour that is formation-moving too and whose current formation offset index
   equals the squadron's, taken from a per-object neighbourhood list; what that index and the list
-  are was not traced, formation-upkeep neighbour verification); FoC reads the team container's `Min_Speed` where the remake takes
-  the craft's.
+  are was not traced, formation-upkeep neighbour verification). WMV-48 supplies the
+  resolved team container's `Min_Speed` to merge compatibility and row correction;
+  the craft's own minimum remains its separate idle/following flight input.
 - Constants the space formation reads (debug build, in-flight squadron separation): `FormationMinimumSideError` and
   `FormationMaximumSideError` (the upkeep's lane steer, FO-10), wired. Land only (movement-constant coverage audit):
   `MaxLandFormationFormupFrames` and the skip-land-form-up flag gate the stage-point form-up path,

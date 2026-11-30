@@ -458,14 +458,11 @@ struct EawrLanLobby::Impl final {
     model::HostOptions host_options;
     std::vector<sim::tactical::PlayerId> human_owners{1, 2};
     std::uint32_t direct_seats{2};
-    // A campaign room opens with a seat for every playable row of the campaign (human_owners) and starts with the humans present (#8130).
-    bool galactic_capacity_fitted{};    // the room's seats were fitted to the campaign list on the host options page
+    // A campaign room always opens at the seat limit, eight (human_owners), and starts with the humans present (#8130, #8820).
     // #8497: the campaign the host last picked in staging; a room opened again (also after leaving) opens on it, so it keeps its mode.
     std::string galactic_host_campaign;
-    std::uint32_t galactic_seat_limit{}; // the transport's seats of the room (the map's rows) when the room was opened
-    std::uint32_t capacity_noted{};      // the largest "campaign has room for N" already told in this room (0 after it opens)
     std::uint32_t listed_capacity{};    // the seat count the host last announced to the room list
-    std::size_t staging_dialog_rows{};  // the staging dialog's player rows, once it was built: a co-op room's human slots follow it
+    std::size_t staging_dialog_rows{};  // the staging dialog's player rows, once it was built (the stacked cells and the AI line follow it; no longer a room-size bound, #8853)
     bool host_port_mapping{};           // the router mapping the host asked for, kept for a re-opened room
     skirmish::SetupSelection selection;
     bool custom_maps{};
@@ -558,6 +555,10 @@ struct EawrLanLobby::Impl final {
     std::string logged_start_reason; // last reason observed, so its explanation is logged only on change
     std::vector<net::PeerIndex> checkpoint_bound_peers; // the room's peers the bindings were fitted to (#6121)
     std::string checkpoint_description, checkpoint_date, checkpoint_problem;
+    // #8952: the diagnostic code of the restore refusal that checkpoint_problem holds (valid while checkpoint_problem_code_for equals
+    // checkpoint_problem; a seat or room-change sentence is not a restore refusal), and the refusal already shown as a popup and
+    // a chat line, so a refusal is announced once.
+    std::string checkpoint_problem_code, checkpoint_problem_code_for, checkpoint_refusal_announced;
     // #7858: what the host is busy with (reading the save, waiting for content, a cancelled restore), shown as a plain line: only
     // checkpoint_problem is a refusal. The restore's own elapsed-time line is derived each frame from the running job.
     std::string checkpoint_status;

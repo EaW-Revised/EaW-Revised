@@ -1636,6 +1636,8 @@ int main(int argc, char** argv) {
         test_displayed_health_damaged();
     test_target_stickiness();
     test_target_stickiness_session();
+    test_targeting_set_override();
+    test_targeting_set_session();
     test_restrictions_and_fog();
     test_noncollidable_opportunity_target();
     test_special_weapon_service();
@@ -1650,6 +1652,7 @@ int main(int argc, char** argv) {
     test_hardpoint_turret();
     test_fire_bone_pole();
     test_object_weapon_cone();
+    test_fires_forward();
     test_unit_weapon_targeting_and_muzzles();
     test_deploy_pose_weapon_bones();
     test_deploy_pose_checkpoint();

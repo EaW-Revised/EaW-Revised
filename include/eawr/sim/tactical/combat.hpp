@@ -190,6 +190,7 @@ struct WeaponProfile {
         }
     }
     std::vector<HolderShotProfile> lucky_shots{}; // WLK-02: each holder keeps its authored override.
+    bool fires_forward{}; // OW-04: facing-only object weapon, independent of its muzzle axis.
     friend bool operator==(const WeaponProfile&, const WeaponProfile&) = default;
 };
 [[nodiscard]] const std::optional<ShotProfile>& lucky_shot(const WeaponProfile&, TypeId holder) noexcept;
@@ -497,11 +498,16 @@ struct TargetFootprint {
 struct CombatTable {
     std::vector<CombatProfile> profiles; // strictly increasing type_id
     std::vector<PrioritySet> priority_sets;
+    // WTA-21: the authored Priority_Set name of each priority_sets entry (empty for a hand-built table), so a script can
+    // name a set. A name is looked up case-insensitively.
+    std::vector<std::string> priority_set_ids{};
     std::vector<FactionId> pad_neutral_factions{}; // WHZ-51: authored neutral factions for ordinary combat
     std::vector<TypeId> unit_ai_types{}; // WTA-29: sorted type admission, including team containers
     // Metadata only: team companies are never inserted into the active combat profiles.
     std::vector<CombatProfile> retaliation_team_types{}; // WTA-29: strictly increasing type_id
     [[nodiscard]] const CombatProfile* find(TypeId type_id) const noexcept;
+    // WTA-21: the index of the priority set named `name` (case-insensitive), nullopt for an unknown name.
+    [[nodiscard]] std::optional<std::uint32_t> find_priority_set(std::string_view name) const noexcept;
     // WTA-29/WCC-25: target identity survives subsequent scans without company weapons.
     [[nodiscard]] const CombatProfile* find_target_type(TypeId type_id) const noexcept;
     // FD-10: geometry-only map solids never acquire weapons, combat state or target admission.
@@ -752,9 +758,12 @@ struct CombatEvent {
     // projectile_expired: target is the projectile ID, aim its terminal pose,
     // selected_target its original target, and outcome a ProjectileExpiryReason.
     // RFL-15: a ROCKET shot's world launch direction (unit length): the firing bone's x axis, else the
-    // unit's facing; zero for other shots, which leave toward aim. Excluded from the event encoding;
-    // it reaches the hashed state through the projectile's step.
+    // unit's facing. OW-04: a facing-only object shot instead uses the unit's x axis. Zero means
+    // aim-directed. Excluded from event encoding; it reaches hashed state through projectile step.
     math::Vec3 launch{};
+    // OW-04: facing-only creation leaves the retained flight aim and homing scatter offset zero.
+    // Transient launch metadata, excluded from canonical event encoding.
+    bool facing_only{};
     friend constexpr bool operator==(const CombatEvent&, const CombatEvent&) noexcept = default;
 };
 

@@ -1105,6 +1105,33 @@ core::Result<void> Engine::after_service(authoritative::ServiceReport& report) {
                 owner->positioning.emplace(unit, state);
             }
             record(plan, plan->player, "attack_positioning", tf->second.name + (*on ? " on" : " off") + members_of(tf->second.units));
+        } else if (operation == "targeting_priorities" && tf != taskforces_.end() && arguments.size() == 5) {
+            // WTA-21: every member whose type matches the filter (a squadron is judged by its first craft's type) takes the set
+            // as an override; the sim gives it to each craft of a squadron member too. No filter matches every member.
+            const auto set = number_of(arguments[2]);
+            const std::string kind = text_of(arguments[3]);
+            const std::string filter = text_of(arguments[4]);
+            if (!set) continue;
+            std::uint64_t mask{};
+            if (kind == "mask") {
+                const auto parsed = std::from_chars(filter.data(), filter.data() + filter.size(), mask);
+                if (parsed.ec != std::errc{} || parsed.ptr != filter.data() + filter.size()) continue;
+            }
+            std::size_t applied = 0;
+            for (const sim::EntityId id : tf->second.units) {
+                const ViewUnit* unit = host_->view->find(id);
+                if (unit == nullptr) continue;
+                const AiType* type = host_->type(unit->type);
+                if (type != nullptr && type->squadron) {
+                    if (const AiType* craft = host_->type(type->squadron_unit)) type = craft;
+                }
+                if (kind == "mask" && (type == nullptr || (type->category_bits & mask) == 0)) continue;
+                if (kind == "type" && (type == nullptr || type->name != filter)) continue;
+                issue_targeting_set(*plan, *unit, static_cast<std::uint32_t>(truncate(*set)));
+                ++applied;
+            }
+            record(plan, plan->player, "targeting_priorities", tf->second.name + " set " + std::to_string(truncate(*set))
+                + (kind == "none" ? std::string{} : " filter " + filter) + " members " + std::to_string(applied));
         } else if (operation == "block_proposal") {
             ++player->proposal_blocks;
             ++player->proposal_blockers[plan->goal];

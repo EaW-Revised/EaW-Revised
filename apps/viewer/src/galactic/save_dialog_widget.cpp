@@ -389,7 +389,10 @@ void GalacticSaveControls::dismiss_modal(bool yes) {
 // complete when the host tears the session down; the autosave result never holds the quit back (WGS-145).
 void GalacticSaveControls::begin_quit() {
     const bool tactical = state_.game && state_.game->save_menu_facts().tactical;
-    if (!state_.game || tactical || state_.options.coop_preview || token_ || loading_.valid()) {
+    // #8807: a network match leaves without a save, like the co-op preview: the autosave would wait for a barrier with
+    // every other peer, and with a peer gone it never settles.
+    if (!state_.game || !viewer::galactic::quit_writes_autosave(state_.options.coop_preview, state_.options.lan_match != nullptr, tactical)
+        || token_ || loading_.valid()) {
         state_.leave_requested = true; return;
     }
     pending_name_ = "Auto Save"; pending_overwrite_ = true; pending_quick_ = false; pending_autosave_quit_ = true;

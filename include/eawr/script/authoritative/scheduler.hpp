@@ -408,6 +408,17 @@ struct ObjectScript {
     friend bool operator==(const ObjectScript&, const ObjectScript&) = default;
 };
 
+// #8946: a save written by a build with another list of script bindings. A binding is identified by its NAME: the load maps the
+// saved list onto the running one (any order, extra running bindings allowed) and rewrites the binding numbers inside the Lua
+// graphs, nothing else. `remap[saved index]` is the running index; `inverse[running index]` is the saved index, or the maximum
+// uint32 for a running binding the save did not have.
+struct ScriptBindingUpgrade {
+    std::vector<std::string> saved_names;
+    std::vector<std::string> running_names;
+    std::vector<std::uint32_t> remap;
+    std::vector<std::uint32_t> inverse;
+};
+
 class ScriptScheduler {
 public:
     [[nodiscard]] static core::Result<ScriptScheduler> create(SessionConfig config, ModuleManifest manifest);
@@ -560,6 +571,19 @@ public:
     // failure (EAWR-SCRIPT-0213) the scheduler is unchanged. No script code
     // runs: no chunk, initializer or binding installation.
     [[nodiscard]] core::Result<void> load(std::string_view bytes);
+    // #8946: by default load() refuses a save of another binding list (every other part must still match). After this call a
+    // load of such a save maps the bindings by name (see ScriptBindingUpgrade) and records the upgrade; a save whose list has a
+    // name this session lacks, or a repeated name, is still refused. A load of the same list leaves no upgrade.
+    void allow_binding_upgrade() noexcept;
+    // The upgrade the last successful load applied; empty when that load needed none.
+    [[nodiscard]] const std::optional<ScriptBindingUpgrade>& binding_upgrade() const noexcept;
+    // The state saved the way the older build saved it: the saved binding list and the saved binding numbers. After an upgrade
+    // load it must equal the bytes that were loaded, which proves the load changed nothing but the binding numbers.
+    [[nodiscard]] core::Result<std::string> save_before_binding_upgrade();
+    // While on (and the last load applied an upgrade), save(), state_hash() and sync_hash() describe the state the way the older
+    // build did (its binding list and numbers), touching no cache, so a digest the older build saved can be compared. The host
+    // turns it off again before the session runs.
+    void set_pre_upgrade_view(bool on) noexcept;
     // Lowercase hex SHA-256 of the versioned script state (state_hash_identity
     // over the canonical save): every value that can affect future ticks.
     [[nodiscard]] core::Result<std::string> state_hash();
@@ -573,6 +597,8 @@ public:
     [[nodiscard]] std::uint64_t sync_graph_encodes() const noexcept;
 
 private:
+    // save(): `older` null. save_before_binding_upgrade(): the upgrade the last load applied (saved names, saved numbers, no cached graphs).
+    [[nodiscard]] core::Result<std::string> save_with(const sim::PartitionExecutor& executor, const ScriptBindingUpgrade* older);
     [[nodiscard]] core::Result<void> install_binding(std::string_view name, Binding binding, bool free_random);
     struct Impl;
     explicit ScriptScheduler(std::unique_ptr<Impl> impl) noexcept;

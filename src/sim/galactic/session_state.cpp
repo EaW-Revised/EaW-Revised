@@ -1003,9 +1003,11 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
     });
     impl->native_replayers.emplace(NativeEffectKind::object_despawn, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
         sim::detail::Reader in(effect.payload); EntityId actor{};
-        if (!in.read_u64(actor) || !actor || in.remaining())
+        std::uint8_t flags{};
+        if (!in.read_u64(actor) || !actor || (in.remaining() && (!in.read_u8(flags) || flags != 1 || in.remaining())))
             return fail<void>(diagnostic_codes::invalid_setup, "invalid script despawn journal");
-        return world.despawn_script_object(actor);
+        // #8552: the eight-byte entry of a build before the emptied-transport rule replays without it.
+        return world.despawn_script_object(actor, flags == 1);
     });
     impl->native_replayers.emplace(NativeEffectKind::ability_lifecycle, [](GalacticSession& world, const NativeEffect& effect, const PartitionExecutor&) {
         sim::detail::Reader in(effect.payload); EntityId actor{}; std::uint8_t operation{};

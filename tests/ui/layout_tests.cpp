@@ -482,6 +482,26 @@ void fit_16x9_contracts() {
     expect(rect_near(layout::fit_16x9({1920U, 1U}), {959.0, 0.0, 1.0, 1.0}, 0.0), "UI-L6 a one-pixel-high viewport keeps a one-pixel box");
 }
 
+void startup_splash_fit_contracts() {
+    // Pins the fit_16x9 table at the window sizes the startup splash is shown at (incl. the 1600x900 and
+    // 1680x720 real-window capture sizes). It does not drive SkirmishSetupMode::State::layout_startup or the
+    // resize hookup: that wiring is covered by the real-window startup captures.
+    struct Row { std::uint32_t width, height; double x, y, w, h; };
+    const Row rows[] = {
+        {1024, 768, 0, 96, 1024, 576},
+        {1920, 1200, 0, 60, 1920, 1080},
+        {1920, 1080, 0, 0, 1920, 1080},
+        {2560, 1080, 320, 0, 1920, 1080},
+        {3840, 1080, 960, 0, 1920, 1080},
+        {1600, 900, 0, 0, 1600, 900},
+        {1680, 720, 200, 0, 1280, 720},
+    };
+    for (const auto& row : rows) {
+        const auto box = layout::fit_16x9({row.width, row.height});
+        expect(rect_near(box, {row.x, row.y, row.w, row.h}, 0.0), "fit_16x9 table at startup splash window sizes");
+    }
+}
+
 void font_contracts() {
     // UI-F1 table: 7 pt and 10 pt at every tested height.
     struct Row {
@@ -812,6 +832,7 @@ void layout_contracts() {
     game_menu_centres_on_live_viewport();
     aspect_correct_dialog_contracts();
     fit_16x9_contracts();
+    startup_splash_fit_contracts();
     scroll_panel_contracts();
     font_contracts();
     corpus_contracts();

@@ -70,6 +70,8 @@ public:
         // slider previews play on the same SFX and music buses. The refusals are counted
         // (attract_silenced()).
         bool attract_silent{};
+        // WGP-206: the battle carries a corruption mission, so the win/lose HUD cue is the faction's corruption pair.
+        bool corruption_mission{};
         audio::MixLevels levels{};
         audio::Admission admission{};
         // Hidden diagnostic opt-out for same-binary loading comparisons.

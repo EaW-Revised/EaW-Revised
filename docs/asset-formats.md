@@ -394,6 +394,21 @@ remains `unsupported_three_axis_order` until a clean composition-order contract 
 available, a missing or malformed mini 5 is `absent`, and a NaN or infinite component is
 `nonfinite`.
 
+Placement hint (`Placement::hint`): a `1100` record may carry a sibling group `1154` (next to `1113`) with one
+mini-stream child `0`; its mini 1 is a NUL-terminated string, the placement's hint. Stock markers and story props carry
+strings such as a patrol point or objective name; an empty string means "no hint" and is kept empty. A missing group, a
+missing mini, an unterminated string or more than one `1154` group leave `hint` absent without a notice (the property is
+optional). Other optional record groups (`1134`, `1142`, `1146`) are not decoded.
+
+Evidence for the hint layout (our own decode of the 269 installed stock TED maps, 2026-11-29; no hint text is committed):
+3,596 of 191,083 object records carry exactly one `1154` group; each holds exactly one child `0` whose only mini is mini 1,
+a NUL-terminated string. 2,450 strings are non-empty (446 on types with the `HINT` behaviour, 2,004 on other types such as
+story zones and placed units) and 1,146 are empty. Of the 1,630 distinct literal (type, hint) pairs in the stock scripts'
+`Find_Hint` calls, 1,496 (92%) match a stored string on a placement of that type, which is how the field is tied to the
+script-visible hint. **Unverified in the debug build:** the field-to-hint mapping rests on that match; a headless decompile
+check of the object loader is open (fidelity list). The installed-data test `skirmish_start_installed_contracts` pins the
+per-map counts for four maps.
+
 Placement mini 2 is the owning player index (signed 32-bit). On the reference and Alderaan maps it
 follows the catalog's faction load order (0 Rebel, 1 Empire, 2 Pirates, 3 Neutral, 7 Hostile); the
 static scene takes that faction's `<Color>` as the placement's team colour (`scene::team_colour_statuses`).

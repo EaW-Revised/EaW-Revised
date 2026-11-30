@@ -42,6 +42,10 @@ struct GalacticLanView {
     std::uint64_t completed_tick{};
     std::vector<net::PeerIndex> waiting_for;   // peers the frontier waits on (phase waiting_for_peer)
     std::vector<sim::SeatId> departed;         // seats with an agreed departure, in agreement order
+    // #8889: why they went, for the notice. A seat in neither list left for a reason the match did not record (a rebuilt
+    // roster after a recovery) and gets the plain wording. quit = the player left on purpose (SeatLeave); lost = a closed
+    // link, a silent peer, a departure that timed out or a lost pair.
+    std::vector<sim::SeatId> departed_quit, departed_lost;
     std::string diagnostic_code, message;
     std::vector<GalacticLanClockRefusal> clock_refusals; // Latest refusal per seat; UI frames may skip ticks.
     std::optional<net::GalacticRecoveryAnchor> recovery_anchor;

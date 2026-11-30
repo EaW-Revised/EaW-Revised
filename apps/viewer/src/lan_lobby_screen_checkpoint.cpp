@@ -3,6 +3,7 @@
 #include "checkpoint_lobby_model.hpp"
 #include "coop_campaign_tab.hpp"
 #include "saved_games.hpp"
+#include "eawr/presentation/ui/message_box.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/net/lan_directory.hpp"
@@ -149,6 +150,30 @@ void EawrLanLobby::open_checkpoint_list() {
 
 void EawrLanLobby::checkpoint_chosen(String, String) { checkpoint_closed(); }
 
+void EawrLanLobby::report_checkpoint_refusal(const std::string& code, const std::string& message, const bool popup) {
+    Impl& impl = *impl_;
+    if (viewer::checkpoint_refusal_is_cancel(message)) return;   // the host's own Cancel restore is not a failure to explain
+    const std::string key = code + "|" + message;
+    if (impl.checkpoint_refusal_announced == key) return;
+    impl.checkpoint_refusal_announced = key;
+    const auto lookup = [this](const std::string_view text_key) { return utf8(resolved(resources_->text, std::string(text_key))); };
+    const auto text = viewer::checkpoint_refusal_text(code, lookup);
+    const auto code_label = lookup("TEXT_EAWR_CKP_REFUSED_CODE");
+    // Everyone in the room reads it in their own chat (each viewer adds the line from the refusal it holds).
+    for (const auto& line : text.chat_lines(code_label)) note_chat(model::ChatKind::notice, line);
+    lobby_line("saved game refused" + (code.empty() ? std::string{} : " (" + code + ")") + ": " + message);
+    if (!popup) return;
+    // The host's popup: what failed, what to do next, and the code in the last (small) line.
+    model::MessageBoxRequest request;
+    request.lines[0] = text.headline;
+    request.lines[1] = text.reason + " " + text.next;
+    request.lines[2] = (code.empty() ? std::string{} : code_label + " " + code + ". ") + lookup("TEXT_EAWR_CKP_REFUSED_LOG");
+    for (auto& literal : request.literal_lines) literal = true;
+    const std::string everything = request.lines[0] + "\n" + request.lines[1] + "\n" + request.lines[2];
+    lobby_line("refusal popup: " + request.lines[0] + " | " + request.lines[1] + " | " + request.lines[2]);
+    open_failure_box(std::move(request), everything);
+}
+
 void EawrLanLobby::process_checkpoint_read() {
     Impl& impl = *impl_;
     finish_old_battle_history_recovery();
@@ -175,7 +200,7 @@ void EawrLanLobby::process_checkpoint_read() {
                                        : core::Result<void>::failure(prepared.error());
                 impl.checkpoint_applied = static_cast<bool>(result);
                 if (!result) impl.galactic_backend->abandon_early_offer();   // #8912: the guests were already restoring from the early offer
-                impl.checkpoint_problem = result ? std::string{} : viewer::checkpoint_panel_text(result.error());
+                impl.checkpoint_problem = result ? std::string{} : viewer::checkpoint_failure_text(result.error());   // #8911 + #8912 texts
                 lobby_line(std::string("saved game restore finished after ") + seconds_text(std::chrono::steady_clock::now() - impl.checkpoint_prepare.started())
                     + (result ? ": selected, the transfer to the other players starts" : ": refused (" + result.error().message + ")"));
                 impl.checkpoint_wait_started = std::chrono::steady_clock::now();   // the guests' restores are waited for from here
@@ -186,6 +211,8 @@ void EawrLanLobby::process_checkpoint_read() {
                     const auto line = std::string("EAWR checkpoint refused: ") + (was_prepared ? "commit: " : "restore: ")
                         + result.error().code + " " + result.error().message;
                     UtilityFunctions::print(String::utf8(line.data(), static_cast<std::int64_t>(line.size())));
+                    impl.checkpoint_problem_code = result.error().code; impl.checkpoint_problem_code_for = impl.checkpoint_problem;
+                    report_checkpoint_refusal(result.error().code, impl.checkpoint_problem, true);
                 }
             }
             impl.rows_signature.clear(); impl.checkpoint_signature.clear();
@@ -216,6 +243,8 @@ void EawrLanLobby::process_checkpoint_read() {
             impl.galactic_backend->abandon_early_offer();
             impl.checkpoint_problem = "The saved game could not be restored.";
             lobby_line("saved game restore failed");
+            impl.checkpoint_problem_code.clear(); impl.checkpoint_problem_code_for = impl.checkpoint_problem;
+            report_checkpoint_refusal({}, impl.checkpoint_problem, true);
             impl.checkpoint_signature.clear();
         } else if (polled.state == State::stale) {
             impl.checkpoint_signature.clear();
@@ -256,7 +285,12 @@ void EawrLanLobby::process_checkpoint_read() {
         }
     }();
     if (impl.checkpoint_request_active != impl.checkpoint_request || !impl.host || !match_->galactic_room()) return;
-    if (!read) { impl.checkpoint_problem = read.error().message; impl.checkpoint_status.clear(); return; }
+    if (!read) {
+        impl.checkpoint_problem = read.error().message; impl.checkpoint_status.clear();
+        impl.checkpoint_problem_code = read.error().code; impl.checkpoint_problem_code_for = impl.checkpoint_problem;
+        report_checkpoint_refusal(read.error().code, impl.checkpoint_problem, true);
+        return;
+    }
     auto result = std::move(read).value();
     impl.checkpoint_candidate = std::move(result.candidate); impl.checkpoint_bytes = std::move(result.bytes);
     impl.checkpoint_problem.clear(); impl.checkpoint_status.clear(); impl.checkpoint_bindings.clear();
@@ -387,6 +421,8 @@ void EawrLanLobby::finish_old_battle_history_recovery() {
         impl.checkpoint_problem = recovered.error().message;
         const auto line = std::string("EAWR checkpoint refused: history recovery: ") + recovered.error().code + " " + recovered.error().message;
         UtilityFunctions::print(String::utf8(line.data(), static_cast<std::int64_t>(line.size())));
+        impl.checkpoint_problem_code = recovered.error().code; impl.checkpoint_problem_code_for = impl.checkpoint_problem;
+        report_checkpoint_refusal(recovered.error().code, impl.checkpoint_problem, true);
         return;
     }
     const auto notice = old_battle_history_notice(recovered.value());
@@ -420,6 +456,20 @@ bool EawrLanLobby::recover_fixture(const unsigned battles) {
                               "was written by an older build (this build reads 7 and 8)";
     impl.checkpoint_recoverable = true; impl.checkpoint_recover_fixture = battles;
     ++impl.checkpoint_request;
+    impl.rows_signature.clear(); impl.checkpoint_signature.clear();
+    return true;
+}
+
+bool EawrLanLobby::refuse_fixture(const std::string& code) {
+    Impl& impl = *impl_;
+    const auto room = match_->lobby_state();
+    if (!room || room->snapshot.phase != net::LobbyPhase::staging || !impl.galactic_backend) return false;
+    const std::string message = "reconstructed section differs: galactic-ai@1234 (fixture)";
+    if (impl.host) {
+        impl.checkpoint_problem = message; impl.checkpoint_problem_code = code; impl.checkpoint_problem_code_for = message;
+        impl.checkpoint_applied = false; impl.checkpoint_status.clear();
+    }
+    report_checkpoint_refusal(code, message, impl.host);
     impl.rows_signature.clear(); impl.checkpoint_signature.clear();
     return true;
 }
@@ -671,8 +721,31 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     if (auto* description = EAWR_CONTROL(Control, "EAWR_CAMPAIGN_DESCRIPTION")) description->hide();
     const auto checkpoint = impl.galactic_backend->checkpoint_view();
     const auto transfer = impl.galactic_backend->checkpoint_progress();
-    const std::string problem = impl.host ? impl.checkpoint_problem
-        : transfer.refusal ? transfer.refusal->message : std::string{};
+    std::string problem = impl.host ? impl.checkpoint_problem
+        : transfer.refusal ? viewer::checkpoint_refusal_text(transfer.refusal->message) : std::string{};
+    // #8952: a refused restore reads as a plain sentence in the panel and the header (the host's own refusal, a guest's refusal as the
+    // host sees it, the host's refusal as a guest sees it), and is announced once as a chat line (the host also gets the popup).
+    std::string refused_plain;
+    {
+        std::string code;
+        bool restore_refusal = false;
+        if (impl.host && !problem.empty()) {
+            restore_refusal = impl.checkpoint_problem_code_for == problem;
+            if (restore_refusal) code = impl.checkpoint_problem_code;
+        } else if (transfer.refusal && !viewer::checkpoint_refusal_is_cancel(transfer.refusal->message)) {
+            restore_refusal = true;
+            code = transfer.refusal->code;
+        }
+        if (restore_refusal) {
+            report_checkpoint_refusal(code, problem, impl.host);
+            const auto lookup = [this](const std::string_view text_key) { return utf8(resolved(resources_->text, std::string(text_key))); };
+            const auto refusal = viewer::checkpoint_refusal_text(code, lookup);
+            refused_plain = refusal.wait;   // the header and the wait line: one short line
+            problem = refusal.sentence();   // the panel row: the plain reason and what to do
+        } else if (problem.empty()) {
+            impl.checkpoint_refusal_announced.clear();   // the next refusal is announced again
+        }
+    }
     // #7858: a restore in progress is a busy line with its elapsed time, on the host (own restore, then the guests') and on a guest.
     const auto now = std::chrono::steady_clock::now();
     std::string status = impl.host ? impl.checkpoint_status : std::string{};
@@ -724,6 +797,7 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     else if (!impl.host && restoring_now) waiting.restoring = status;
     else if (impl.host && (impl.checkpoint_prepare.finishing() || (checkpoint && impl.checkpoint_applied && !transfer.agreed && !transfer.refusal)))
         waiting.restoring = status;
+    waiting.restore_refused = refused_plain;   // #8952: never an idle "Waiting for every player ..." after a refusal
     if (impl.host) waiting.content_loading = impl.pending_text;
     if (room->mod_checks_known)
         for (const auto& check : room->mod_checks) if (!check.done) waiting.checking_mods.push_back(player_name(check.peer));
@@ -735,7 +809,7 @@ void EawrLanLobby::refresh_checkpoint_staging() {
         const auto title = utf8(resolved(resources_->text, impl.host ? "TEXT_INTERNET_HOST_GAME_TITLE" : "TEXT_INTERNET_JOIN_GAME_TITLE"));
         auto header_status = impl.checkpoint_listing.valid() && impl.checkpoint_listing_request == impl.checkpoint_request
             ? std::string("Checking saved games")
-            : !checkpoint && !impl.checkpoint_candidate ? (!problem.empty() ? problem : !status.empty() ? status : impl.checkpoint_list_note) : std::string{};
+            : !checkpoint && !impl.checkpoint_candidate ? (!refused_plain.empty() ? refused_plain : !problem.empty() ? problem : !status.empty() ? status : impl.checkpoint_list_note) : std::string{};
         if (header_status.empty()) header_status = wait_line;
         label->set_text(text(viewer::checkpoint_staging_title(title, header_status)));
     }

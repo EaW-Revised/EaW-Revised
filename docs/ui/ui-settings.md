@@ -42,7 +42,7 @@ as the defaults. No compatibility is kept before 1.0: change the format, bump th
 | ST-N1 | Quickmatch default, connection speed, preferred faction, lobby locale | integers | 1 (land), 0 (modem), 0 (random), -1 (the game language) | debug build |
 | ST-N2 | Online service (project-authored) | host, port, trust mode, certificate pin or CA file, relay-only preference, TURN provider | eaw.ernst.work, port 27020, system trust, empty pin and CA file, relay-only off, TURN auto | owner-requested public service defaults |
 | ST-K3 | Camera keys | arrows / WASD | arrows (retail) | owner request |
-| ST-P3 | Render thread (Performance page, restart required) | Separate (legacy Safe shown when saved) | Separate | owner request |
+| ST-P3 | Render thread: removed (Separate is the only mode; no Options entry) | none | Separate | owner request, 11-28 |
 | ST-K1 | Key overrides (command name to key text) | map | empty: the project's keys | project |
 
 The retail anti-aliasing level is not stored: its slider drives the render profile (section 4).
@@ -216,9 +216,9 @@ Driven audio recordings keep their explicit audio-pace render clock, including r
 
 Both Options hubs add **Performance**. This project-owned page uses the loaded dialog skin and
 button styles. The panel is tall enough to show every row without a scroll bar; the scroll area is only
-a fallback for a screen too short to hold the panel. The render-thread selector moves here from Video; frame-rate limit and vsync
-remain under Video. **Separate (default)** takes effect after restart. A previously saved Safe choice remains visible; Safe is otherwise available through the launcher. Apply and Accept
-save only this preference; Cancel discards it; Defaults selects Separate and saves only after
+a fallback for a screen too short to hold the panel. There is no render-thread entry (Separate is the only mode, owner decision 11-28; an old saved `video.render_thread` key is ignored). Frame-rate limit and vsync
+remain under Video. Apply and Accept
+save only this page's preferences; Cancel discards them; Defaults resets them and saves only after
 Apply or Accept. Other Video settings are preserved.
 
 The [performance-deviation registry](../behaviour/performance-deviations.md) defines the approved
@@ -316,6 +316,11 @@ tray off; clicking the checkbox stores an explicit choice, which wins. Apply/Acc
 discards edits and Defaults returns to the untouched state. The layer default is never saved. The
 switch applies at once; the tray itself arrives with the later build tray slices
 ([spec](galactic-build-tray.md)).
+
+**Developer console** (DC-2) is a default-on checkbox in Options > Tweaks, stored as
+`gameplay.developer_console`; Options > Controls binds its key (`key.CONSOLE_TOGGLE`, default `QuoteLeft`, the
+physical key below Esc). Apply/Accept saves, Cancel discards, Defaults restores. The key and the switch apply at the
+next key press without a restart. See [the console](../debug-console.md).
 
 ### Tweaks defaults (owner decision 2026-11-17)
 
