@@ -318,6 +318,7 @@ private:
         ui::SquadronIconRect frame{}, inner{};
         ui::Rgb tint{}; // WU-21: the unselected frame's owner tint
         sim::tactical::PlayerId owner{};
+        ui::Rgb icon_tint{}; // WU-21a (#9033): the icon image's modulate (owner colour, or white: frame only)
     };
     std::vector<IdentityGeometry> identity_geometry_;
     struct GridSample final {

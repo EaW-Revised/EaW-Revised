@@ -1,6 +1,7 @@
 #include "revised_layer.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "options_screen.hpp"
+#include "root_resize_settle.hpp"
 #include "eawr/presentation/ui/build_tray_files.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
 #include "dialog_rectangles.hpp"
@@ -29,10 +30,12 @@
 #include <godot_cpp/classes/global_constants.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
+#include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/line_edit.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/popup_menu.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/scroll_container.hpp>
 #include <godot_cpp/classes/viewport.hpp>
@@ -56,6 +59,10 @@ namespace model = presentation::ui;
 namespace data = eawr::data::ui;
 
 namespace {
+
+constexpr std::array<const char*, 4> battle_audio_hint_keys{
+    "TEXT_EAWR_BATTLE_AUDIO_HINT_32", "TEXT_EAWR_BATTLE_AUDIO_HINT_64",
+    "TEXT_EAWR_BATTLE_AUDIO_HINT_128", "TEXT_EAWR_BATTLE_AUDIO_HINT_256"};
 
 class OptionsTiming final {
 public:
@@ -450,6 +457,7 @@ void EawrOptionsScreen::show(Node& parent, const Page start) {
     parent.add_child(this);
     set_visible(true);
     shown_ = true;
+    set_process(true);
     set_process_input(true);
     draft_ = committed_;
     page_ = start;
@@ -463,7 +471,8 @@ void EawrOptionsScreen::show(Node& parent, const Page start) {
 }
 
 void EawrOptionsScreen::on_viewport_resized() {
-    if (!shown_ || !resources_) return;
+    // #9053: the page is rebuilt once when a window drag settles (the settle re-emits size_changed).
+    if (!shown_ || !resources_ || root_resize_settling()) return;
     Viewport* viewport = get_viewport();
     if (!viewport) return;
     const Vector2 size = viewport->get_visible_rect().size;
@@ -529,6 +538,7 @@ void EawrOptionsScreen::close_screen() {
         resize_connected_ = false;
     }
     set_process_input(false);
+    set_process(false);
     clear_page();
     set_visible(false);
     if (Node* parent = get_parent()) parent->remove_child(this);
@@ -617,6 +627,42 @@ void EawrOptionsScreen::rebuild_page() {
             const auto position = service.controls.insert(back, std::move(performance));
             service.controls.insert(position + 1, std::move(tweaks));
         }
+    }
+    if (page_ == Page::audio) {
+        // Add a row immediately above the authored footer and move that footer down.
+        int footer = service.rect.height;
+        for (const auto& control : service.controls) {
+            if (control.id_name == "IDC_RESTORE_DEFAULT" || control.id_name == "IDC_CANCEL" ||
+                control.id_name == "IDC_OK" || control.id_name == "IDC_APPLY") footer = std::min(footer, control.rect.y);
+        }
+        constexpr int row_height = 34;
+        constexpr int hint_height = 90;
+        int rows_bottom = 0;
+        for (const auto& control : service.controls) {
+            if (control.id_name == "IDC_RESTORE_DEFAULT" || control.id_name == "IDC_CANCEL" ||
+                control.id_name == "IDC_OK" || control.id_name == "IDC_APPLY" || control.statement == "GROUPBOX") continue;
+            rows_bottom = std::max(rows_bottom, control.rect.y + control.rect.height);
+        }
+        const int row_top = std::max(footer, rows_bottom + 8);
+        const int grow = row_top + row_height + hint_height - footer;
+        for (auto& control : service.controls) {
+            if (control.id_name == "IDC_RESTORE_DEFAULT" || control.id_name == "IDC_CANCEL" ||
+                control.id_name == "IDC_OK" || control.id_name == "IDC_APPLY") control.rect.y += grow;
+        }
+        service.rect.height += grow;
+        data::DialogControl label;
+        label.statement = "LTEXT"; label.id_name = "IDC_BATTLE_AUDIO_VOICES_LABEL";
+        label.text = "TEXT_EAWR_BATTLE_AUDIO_VOICES";
+        label.rect = {12, row_top + 4, service.rect.width / 2 - 18, 24};
+        label.style = {"WS_VISIBLE"}; service.controls.push_back(label);
+        data::DialogControl combo;
+        combo.statement = "COMBOBOX"; combo.id_name = "IDC_BATTLE_AUDIO_VOICES";
+        combo.rect = {service.rect.width / 2, row_top + 2, service.rect.width / 2 - 12, 26};
+        combo.style = {"WS_VISIBLE", "WS_TABSTOP", "CBS_DROPDOWNLIST"}; service.controls.push_back(combo);
+        data::DialogControl hint;
+        hint.statement = "LTEXT"; hint.id_name = "IDC_BATTLE_AUDIO_VOICES_HINT";
+        hint.rect = {12, row_top + row_height, service.rect.width / 2 - 18, hint_height - 4};
+        hint.style = {"WS_VISIBLE"}; service.controls.push_back(hint);
     }
     if (page_ == Page::keyboard) {
         // ST-K3: append the owner-requested preset to the loaded keyboard page.
@@ -800,11 +846,14 @@ void EawrOptionsScreen::rebuild_page() {
             check.id_name = "IDC_GALACTIC_BUILD_TRAY";
             check.text = "TEXT_EAWR_GALACTIC_BUILD_TRAY"; check.rect.y = 246;
             performance.controls.push_back(check);
+            check.id_name = "IDC_PLANET_NAME_BACKING";
+            check.text = "TEXT_EAWR_PLANET_NAME_BACKING"; check.rect.y = 278;
+            performance.controls.push_back(check);
             // DC-2: the Developer console check sits at 278; the colours row and everything under it move down one row.
             check.id_name = "IDC_DEVELOPER_CONSOLE";
-            check.text = "TEXT_EAWR_DEVELOPER_CONSOLE"; check.rect.y = 278;
+            check.text = "TEXT_EAWR_DEVELOPER_CONSOLE"; check.rect.y = 310;
             performance.controls.push_back(check);
-            constexpr int console_row = 32;
+            constexpr int console_row = 64;
             int colours_y = 278 + console_row;
             int colours_label_y = 280 + console_row;
             if (auto layout = eawr::data::load_document(*resources.filesystem, "data/xml/RevisedTweaks.xml")) {
@@ -820,12 +869,18 @@ void EawrOptionsScreen::rebuild_page() {
             combo.id_name = "IDC_GC_BATTLE_COLOURS";
             combo.rect = {width / 2, colours_y, width / 2 - 12, 26};
             performance.controls.push_back(combo);
-            label("IDC_BATTLE_AUDIO_VOICES_LABEL", "TEXT_EAWR_BATTLE_AUDIO_VOICES", {12, colours_y + 36, width / 2 - 18, 24});
-            combo.id_name = "IDC_BATTLE_AUDIO_VOICES";
+            // #9033 WU-21a: the unit icons in battle row sits one row under the colours row.
+            label("IDC_UNIT_ICON_COLOURS_LABEL", "TEXT_EAWR_UNIT_ICON_COLOURS", {12, colours_label_y + 34, width / 2 - 18, 24});
+            combo.id_name = "IDC_UNIT_ICON_COLOURS";
             combo.rect = {width / 2, colours_y + 34, width / 2 - 12, 26};
             performance.controls.push_back(combo);
         }
 
+        int footer_top = page_ == Page::tweaks ? 344 : 192;
+        for (const auto& control : performance.controls) {
+            footer_top = std::max(footer_top, control.rect.y + control.rect.height + 8);
+        }
+        performance.rect.height = std::max(performance.rect.height, footer_top + 90);
         const auto button = [&](const char* id, const char* caption, const int column, const int row) {
             const auto authored = std::find_if(service.controls.begin(), service.controls.end(),
                                                [id](const auto& control) { return control.id_name == id; });
@@ -841,7 +896,7 @@ void EawrOptionsScreen::rebuild_page() {
             control.id_name = id; control.id.reset();
             if (caption != nullptr) control.text = caption;
             const int button_width = (width - 36) / 2;
-            control.rect = {12 + column * (button_width + 12), (page_ == Page::tweaks ? 344 : 192) + row * 30, button_width, 24};
+            control.rect = {12 + column * (button_width + 12), footer_top + row * 30, button_width, 24};
             performance.controls.push_back(std::move(control));
         };
         button("IDC_RESTORE_DEFAULT", "TEXT_EAWR_DEFAULTS", 0, 0);
@@ -922,7 +977,7 @@ void EawrOptionsScreen::rebuild_page() {
             gadget.control->set_size(Vector2(static_cast<float>(gadget.rect.width), static_cast<float>(gadget.rect.height)));
         }
         // Options Tweaks supports ordinary keyboard focus as well as pointer input.
-        if ((page_ == Page::tweaks && (gadget.kind == "button" || gadget.kind == "check" || gadget.kind == "combo"))
+        if (((page_ == Page::tweaks || page_ == Page::audio) && (gadget.kind == "button" || gadget.kind == "check" || gadget.kind == "combo"))
             || (page_ == Page::hub && (gadget.id == "IDC_MAIN_OPTIONS_TWEAKS" || gadget.id == "IDC_IN_GAME_OPTIONS_TWEAKS"))) {
             gadget.control->set_focus_mode(Control::FOCUS_ALL);
             // A thin outline makes keyboard focus visible without changing the shared kit.
@@ -1071,6 +1126,17 @@ void EawrOptionsScreen::rebuild_page() {
             }
         }
     }
+    // Extra rows and thick skins can make a dialog taller than the window.
+    // Keep the entire panel visible without changing its internal row layout.
+    Control* frame = state.dialog->frame;
+    const Vector2 frame_size = frame->get_size();
+    if (frame_size.x > 0.0F && frame_size.y > 0.0F) {
+        const float fit = std::min({1.0F, size.x * 0.98F / frame_size.x, size.y * 0.98F / frame_size.y});
+        if (fit < 1.0F) {
+            frame->set_scale(Vector2(fit, fit));
+            frame->set_position((size - frame_size * fit) / 2.0F);
+        }
+    }
 }
 
 void EawrOptionsScreen::disable(Control& control, const std::string& id, const std::string& reason) {
@@ -1194,6 +1260,26 @@ void EawrOptionsScreen::wire_page() {
             }
         }
         if (has("IDC_USE_MOVIE_SUBTITLES")) check("IDC_USE_MOVIE_SUBTITLES")->set_pressed_no_signal(audio.subtitles);
+        if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_BATTLE_AUDIO_VOICES"])) {
+            const auto caption = [this](const char* id, const char* fallback) {
+                return text(resources_->text ? data::to_utf8(resources_->text->text(id)) : fallback);
+            };
+            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_ORIGINAL", "32 (original)"));
+            for (const char* count : {"64", "128", "256"}) combo->add_item(text(count));
+            combo->select(model::battle_audio_choice_index(draft_.gameplay.battle_audio_voices));
+            combo->set_tooltip_text(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_TOOLTIP", "How many sounds can play at once in a battle."));
+            for (int i = 0; i < model::battle_audio_voice_choices; ++i) {
+                const char* key = battle_audio_hint_keys[static_cast<std::size_t>(i)];
+                combo->get_popup()->set_item_tooltip(i, caption(key, key));
+            }
+            combo->get_popup()->connect("id_focused", callable_mp(this, &EawrOptionsScreen::on_battle_audio_choice_focused));
+            combo->get_popup()->connect("popup_hide", callable_mp(this, &EawrOptionsScreen::on_battle_audio_popup_closed));
+            if (auto* hint = Object::cast_to<EawrUiLabel>(state.controls["IDC_BATTLE_AUDIO_VOICES_HINT"])) {
+                hint->set_wrap(true);
+                hint->set_clip_contents(true);
+            }
+            on_battle_audio_choice_focused(model::battle_audio_choice_index(draft_.gameplay.battle_audio_voices));
+        }
         break;
     }
     case Page::video: {
@@ -1299,17 +1385,18 @@ void EawrOptionsScreen::wire_page() {
             combo->select(draft_.gameplay.gc_battle_colours);
             combo->set_tooltip_text(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_GC_COLOURS_TOOLTIP")) : "This choice applies only to your view."));
         }
-        if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_BATTLE_AUDIO_VOICES"])) {
+        if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_UNIT_ICON_COLOURS"])) {
             const auto caption = [this](const char* id, const char* fallback) {
                 return text(resources_->text ? data::to_utf8(resources_->text->text(id)) : fallback);
             };
-            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_AUTO", "Auto"));
-            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_ORIGINAL", "32 (original)"));
-            for (const char* count : {"64", "128", "256"}) combo->add_item(text(count));
-            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_128_SCALED", "128, scaled sound limits (not original)"));
-            combo->add_item(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_256_SCALED", "256, scaled sound limits (not original)"));
-            combo->select(draft_.gameplay.battle_audio_voices);
-            combo->set_tooltip_text(caption("TEXT_EAWR_BATTLE_AUDIO_VOICES_TOOLTIP", "How many sounds can play at once in a battle."));
+            combo->add_item(caption("TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL", "Retail (icon tinted)"));
+            combo->add_item(caption("TEXT_EAWR_UNIT_ICON_COLOURS_FRAME", "Frame colour only"));
+            combo->select(draft_.gameplay.unit_icon_colours == 1 ? 1 : 0);
+            combo->set_tooltip_text(caption("TEXT_EAWR_UNIT_ICON_COLOURS_TOOLTIP", "How the unit icons in battle show whose unit it is."));
+            combo->get_popup()->set_item_tooltip(0, caption("TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL_HINT",
+                "As in the original game: the unit icons in battle are coloured with the owner's player colour."));
+            combo->get_popup()->set_item_tooltip(1, caption("TEXT_EAWR_UNIT_ICON_COLOURS_FRAME_HINT",
+                "Only the frame around the unit icons in battle shows the player colour; the icon keeps its own colours."));
         }
         if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_SELECTION_HOTKEYS"])) {
             combo->add_item(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_OFF")) : "TEXT_EAWR_OFF"));
@@ -1321,6 +1408,7 @@ void EawrOptionsScreen::wire_page() {
         if (has("IDC_SPACE_PAUSES_GALACTIC")) check("IDC_SPACE_PAUSES_GALACTIC")->set_pressed_no_signal(draft_.gameplay.space_pauses_galactic);
         if (has("IDC_DEVELOPER_CONSOLE")) check("IDC_DEVELOPER_CONSOLE")->set_pressed_no_signal(draft_.gameplay.developer_console);
         if (has("IDC_GALACTIC_BUILD_TRAY")) check("IDC_GALACTIC_BUILD_TRAY")->set_pressed_no_signal(model::galactic_build_tray_enabled(draft_.gameplay, draft_.galactic_build_tray_layer_default));
+        if (has("IDC_PLANET_NAME_BACKING")) check("IDC_PLANET_NAME_BACKING")->set_pressed_no_signal(draft_.gameplay.planet_name_backing);
         if (has("IDC_ANIMATED_LOADING_BACKGROUND")) check("IDC_ANIMATED_LOADING_BACKGROUND")->set_pressed_no_signal(draft_.gameplay.animated_loading_background);
         if (has("IDC_HOVER_OWNER_NAMES")) check("IDC_HOVER_OWNER_NAMES")->set_pressed_no_signal(model::hover_owner_names_enabled(draft_.gameplay, options_.multiplayer));
         if (has("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")) check("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")->set_pressed_no_signal(draft_.gameplay.reinforcement_areas_only_while_placing);
@@ -1395,6 +1483,11 @@ void EawrOptionsScreen::wire_page() {
                 control->set_step(1.0);
                 control->set_value_no_signal(value);
             }
+        }
+        // #9031: the five steps and the 1x default are the tactical slider's (TM-01, settings.hpp speed_step_*; retail's
+        // galactic lookup reads the same five rates, WGM-119).
+        if (auto* galactic = has("IDC_STRATEGIC_GAME_SPEED_SLIDER") ? slider("IDC_STRATEGIC_GAME_SPEED_SLIDER") : nullptr) {
+            galactic->set_tooltip_text(text("The speed a new galactic game starts at. Accept during a galactic game also sets it now."));
         }
         const std::array<std::pair<const char*, bool>, 8> checks{{
             {"IDC_ABSOLUTE_SCROLLING", play.absolute_scrolling},
@@ -1492,6 +1585,36 @@ void EawrOptionsScreen::wire_page() {
 
 // --- Signals -------------------------------------------------------------------------------
 
+void EawrOptionsScreen::on_battle_audio_choice_focused(const int64_t index) {
+    if (!state_ || index < 0 || index >= model::battle_audio_voice_choices) return;
+    const auto found = state_->controls.find("IDC_BATTLE_AUDIO_VOICES_HINT");
+    const auto combo_it = state_->controls.find("IDC_BATTLE_AUDIO_VOICES");
+    if (found == state_->controls.end() || combo_it == state_->controls.end()) return;
+    auto* hint = Object::cast_to<EawrUiLabel>(found->second);
+    auto* combo = Object::cast_to<EawrUiCombo>(combo_it->second);
+    if (hint && combo) {
+        const String value = combo->get_popup()->get_item_tooltip(static_cast<int>(index));
+        if (hint->get_text() != value) hint->set_text(value);
+    }
+}
+
+void EawrOptionsScreen::_process(double) {
+    if (!shown_ || page_ != Page::audio || !state_) return;
+    const auto found = state_->controls.find("IDC_BATTLE_AUDIO_VOICES");
+    if (found == state_->controls.end()) return;
+    auto* combo = Object::cast_to<EawrUiCombo>(found->second);
+    if (combo && combo->get_popup()->is_visible()) {
+        on_battle_audio_choice_focused(combo->get_popup()->get_focused_item());
+    }
+}
+
+void EawrOptionsScreen::on_battle_audio_popup_closed() {
+    if (!state_) return;
+    const auto found = state_->controls.find("IDC_BATTLE_AUDIO_VOICES");
+    if (found == state_->controls.end()) return;
+    if (auto* combo = Object::cast_to<EawrUiCombo>(found->second)) on_battle_audio_choice_focused(combo->get_selected());
+}
+
 void EawrOptionsScreen::update_advanced_dirty() {
     dirty_ = draft_.video.detail[model::detail_slot_particle] != committed_.video.detail[model::detail_slot_particle]
         || draft_.video.detail[model::detail_slot_heat] != committed_.video.detail[model::detail_slot_heat];
@@ -1512,7 +1635,8 @@ void EawrOptionsScreen::update_tweaks_dirty() {
         || draft_.gameplay.space_pauses_galactic != committed_.gameplay.space_pauses_galactic
         || draft_.gameplay.developer_console != committed_.gameplay.developer_console
         || draft_.gameplay.gc_battle_colours != committed_.gameplay.gc_battle_colours
-        || draft_.gameplay.battle_audio_voices != committed_.gameplay.battle_audio_voices
+        || draft_.gameplay.unit_icon_colours != committed_.gameplay.unit_icon_colours
+        || draft_.gameplay.planet_name_backing != committed_.gameplay.planet_name_backing
         || draft_.gameplay.galactic_build_tray != committed_.gameplay.galactic_build_tray
         || draft_.gameplay.animated_loading_background != committed_.gameplay.animated_loading_background
         || draft_.gameplay.hover_owner_names != committed_.gameplay.hover_owner_names
@@ -1547,11 +1671,12 @@ void EawrOptionsScreen::on_toggled(const bool pressed, String id) {
         update_advanced_dirty();
         return;
     }
-    if (page_ == Page::tweaks && (name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY")) {
+    if (page_ == Page::tweaks && (name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY" || name == "IDC_PLANET_NAME_BACKING")) {
         if (name == "IDC_HOVER_OWNER_NAMES") draft_.gameplay.hover_owner_names = pressed ? 1 : 0;
         else if (name == "IDC_FIT_RADAR_TO_GALAXY") draft_.gameplay.fit_radar_to_galaxy = pressed;
         else if (name == "IDC_SPACE_PAUSES_GALACTIC") draft_.gameplay.space_pauses_galactic = pressed;
         else if (name == "IDC_DEVELOPER_CONSOLE") draft_.gameplay.developer_console = pressed;
+        else if (name == "IDC_PLANET_NAME_BACKING") draft_.gameplay.planet_name_backing = pressed;
         else if (name == "IDC_GALACTIC_BUILD_TRAY") draft_.gameplay.galactic_build_tray = pressed ? 1 : 0; // GBT-13: a click is an explicit choice
         else if (name == "IDC_ANIMATED_LOADING_BACKGROUND") draft_.gameplay.animated_loading_background = pressed;
         else draft_.gameplay.reinforcement_areas_only_while_placing = pressed;
@@ -1618,14 +1743,19 @@ void EawrOptionsScreen::on_value_changed(const double value, String id) {
 void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
     if (loading_ || !state_) return;
     const std::string name = utf8(id);
+    if (page_ == Page::tweaks && name == "IDC_UNIT_ICON_COLOURS" && (index == 0 || index == 1)) {
+        draft_.gameplay.unit_icon_colours = static_cast<int>(index);
+        update_tweaks_dirty();
+        return;
+    }
     if (page_ == Page::tweaks && name == "IDC_GC_BATTLE_COLOURS" && (index == 0 || index == 1)) {
         draft_.gameplay.gc_battle_colours = static_cast<int>(index);
         update_tweaks_dirty();
         return;
     }
-    if (page_ == Page::tweaks && name == "IDC_BATTLE_AUDIO_VOICES" && index >= 0 && index < presentation::ui::battle_audio_voice_choices) {
-        draft_.gameplay.battle_audio_voices = static_cast<int>(index);
-        update_tweaks_dirty();
+    if (page_ == Page::audio && name == "IDC_BATTLE_AUDIO_VOICES" && index >= 0 && index < presentation::ui::battle_audio_voice_choices) {
+        draft_.gameplay.battle_audio_voices = model::battle_audio_choice_value(static_cast<int>(index));
+        on_battle_audio_choice_focused(index);
         return;
     }
     if (page_ == Page::save_game && name == "IDC_SAVE_GAME_LIST") {
@@ -1783,6 +1913,7 @@ void EawrOptionsScreen::sync_draft_from_controls() {
         if (const auto v = value("IDC_FIT_RADAR_TO_GALAXY")) draft_.gameplay.fit_radar_to_galaxy = *v > 0.5;
         if (const auto v = value("IDC_SPACE_PAUSES_GALACTIC")) draft_.gameplay.space_pauses_galactic = *v > 0.5;
         if (const auto v = value("IDC_DEVELOPER_CONSOLE")) draft_.gameplay.developer_console = *v > 0.5;
+        if (const auto v = value("IDC_PLANET_NAME_BACKING")) draft_.gameplay.planet_name_backing = *v > 0.5;
         if (const auto v = value("IDC_GALACTIC_BUILD_TRAY")) draft_.gameplay.galactic_build_tray = *v > 0.5 ? 1 : 0;
         if (const auto v = value("IDC_ANIMATED_LOADING_BACKGROUND")) draft_.gameplay.animated_loading_background = *v > 0.5;
         if (const auto v = value("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING"))
@@ -1807,6 +1938,7 @@ void EawrOptionsScreen::sync_draft_from_controls() {
         break;
     case Page::gameplay:
         if (const auto v = value("IDC_GAME_SPEED_SLIDER")) draft_.gameplay.tactical_speed = static_cast<int>(*v + 0.5);
+        if (const auto v = value("IDC_STRATEGIC_GAME_SPEED_SLIDER")) draft_.gameplay.strategic_speed = static_cast<int>(*v + 0.5);
         break;
     case Page::network: {
         const auto edit = [&](const char* id) { const auto found = state.controls.find(id); return found != state.controls.end()
@@ -1827,6 +1959,7 @@ void EawrOptionsScreen::sync_draft_from_controls() {
 
 void EawrOptionsScreen::commit_page(const bool leave) {
     const model::VideoSettings previous_video = committed_.video;
+    const model::GameplaySettings previous_gameplay = committed_.gameplay;
     sync_draft_from_controls();
     if (page_ == Page::network) {
         if (const auto error = model::validate_online_settings(draft_.network)) {
@@ -1837,7 +1970,7 @@ void EawrOptionsScreen::commit_page(const bool leave) {
     static_cast<void>(model::clamp_settings(draft_));
     // Only this page's section is committed: the others are the saved ones still.
     switch (page_) {
-    case Page::audio: committed_.audio = draft_.audio; break;
+    case Page::audio: committed_.audio = draft_.audio; committed_.gameplay.battle_audio_voices = draft_.gameplay.battle_audio_voices; break;
     case Page::video: committed_.video = draft_.video; break;
     case Page::advanced_video:
         // The other detail controls are refused, so only these two slots are committed (#6560).
@@ -1856,7 +1989,8 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.gameplay.space_pauses_galactic = draft_.gameplay.space_pauses_galactic;
         committed_.gameplay.developer_console = draft_.gameplay.developer_console;
         committed_.gameplay.gc_battle_colours = draft_.gameplay.gc_battle_colours;
-        committed_.gameplay.battle_audio_voices = draft_.gameplay.battle_audio_voices;
+        committed_.gameplay.unit_icon_colours = draft_.gameplay.unit_icon_colours;
+        committed_.gameplay.planet_name_backing = draft_.gameplay.planet_name_backing;
         committed_.gameplay.galactic_build_tray = draft_.gameplay.galactic_build_tray;
         committed_.gameplay.animated_loading_background = draft_.gameplay.animated_loading_background;
         committed_.gameplay.hover_owner_names = draft_.gameplay.hover_owner_names;
@@ -1873,6 +2007,7 @@ void EawrOptionsScreen::commit_page(const bool leave) {
     apply_committed(previous_video);
     // The viewer's other readers (the next battle's buses, the live speed step) see the same record.
     ActiveSettings::set(committed_);
+    if (options_.gameplay_committed) options_.gameplay_committed(previous_gameplay, committed_.gameplay);
     dirty_ = false;
     if (leave) leave_to_hub();
     else if (state_) {
@@ -1902,7 +2037,7 @@ void EawrOptionsScreen::cancel_page() {
 void EawrOptionsScreen::defaults_page() {
     const model::PlayerSettings defaults;
     switch (page_) {
-    case Page::audio: draft_.audio = defaults.audio; break;
+    case Page::audio: draft_.audio = defaults.audio; draft_.gameplay.battle_audio_voices = defaults.gameplay.battle_audio_voices; break;
     case Page::performance:
         draft_.video.particle_threads = defaults.video.particle_threads;
         draft_.video.simulation_threads = defaults.video.simulation_threads;
@@ -1917,7 +2052,8 @@ void EawrOptionsScreen::defaults_page() {
         draft_.gameplay.space_pauses_galactic = defaults.gameplay.space_pauses_galactic;
         draft_.gameplay.developer_console = defaults.gameplay.developer_console;
         draft_.gameplay.gc_battle_colours = defaults.gameplay.gc_battle_colours;
-        draft_.gameplay.battle_audio_voices = defaults.gameplay.battle_audio_voices;
+        draft_.gameplay.unit_icon_colours = defaults.gameplay.unit_icon_colours;
+        draft_.gameplay.planet_name_backing = defaults.gameplay.planet_name_backing;
         draft_.gameplay.galactic_build_tray = defaults.gameplay.galactic_build_tray;
         draft_.gameplay.animated_loading_background = defaults.gameplay.animated_loading_background;
         draft_.gameplay.hover_owner_names = defaults.gameplay.hover_owner_names;
@@ -1926,8 +2062,9 @@ void EawrOptionsScreen::defaults_page() {
         update_tweaks_dirty();
         return;
     case Page::gameplay:
-        // The honoured option only: the others are not editable here, so Defaults leaves them.
+        // The honoured options only: the others are not editable here, so Defaults leaves them.
         draft_.gameplay.tactical_speed = defaults.gameplay.tactical_speed;
+        draft_.gameplay.strategic_speed = defaults.gameplay.strategic_speed;
         break;
     case Page::keyboard:
         draft_.camera_wasd = defaults.camera_wasd;

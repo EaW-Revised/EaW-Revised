@@ -66,6 +66,7 @@ inline void empty_placement(scene::Placement& placement) {
     placement.issues.clear();
     placement.capture_point = false;
     placement.particle_root = false;
+    placement.attachment_owner = false;
 }
 
 // #6144: a land map's static composition keeps no placement whose record the start removed. The placement is emptied

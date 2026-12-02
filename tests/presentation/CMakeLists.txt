@@ -11,6 +11,13 @@ target_compile_features(console_battle_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(console_battle_tests)
 add_test(NAME console_battle_transcript COMMAND console_battle_tests
     "${PROJECT_SOURCE_DIR}/tests/console/battle_commands.txt" "${PROJECT_SOURCE_DIR}/tests/console/transcripts/sk_phase1.jsonl")
+# DC-5 (#8378): the phase 1 galaxy commands (golden transcript of the envelope bytes, permission, caps, fog, help texts).
+add_executable(console_galaxy_tests ../console/galaxy_tests.cpp)
+target_link_libraries(console_galaxy_tests PRIVATE eawr::presentation eawr::ui_data eawr::sim eawr::sim_galactic)
+target_compile_features(console_galaxy_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(console_galaxy_tests)
+add_test(NAME console_galaxy_transcript COMMAND console_galaxy_tests
+    "${PROJECT_SOURCE_DIR}/tests/console/galaxy_commands.txt" "${PROJECT_SOURCE_DIR}/tests/console/transcripts/gc_phase1.jsonl")
 add_executable(console_battle_effect_tests ../console/battle_effect_tests.cpp)
 target_link_libraries(console_battle_effect_tests PRIVATE eawr::presentation eawr::ui_data eawr::sim eawr::platform)
 target_compile_features(console_battle_effect_tests PRIVATE cxx_std_20)

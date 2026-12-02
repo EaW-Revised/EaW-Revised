@@ -8,11 +8,15 @@
 #include <unordered_map>
 #include "eawr/platform/campaign_battle_view.hpp"
 #include "eawr/sim/galactic/types.hpp"
+#include "eawr/presentation/console/galaxy.hpp"
 #include "eawr/presentation/galactic_pause.hpp"
 #include "eawr/presentation/camera/camera.hpp"
+#include "eawr/presentation/camera/strategic_scroll.hpp"
 
 // Private to the galactic mode's translation units (galactic_*.cpp).
 #include "galactic_mode.hpp"
+#include "galactic_lan_roster.hpp"
+#include <godot_cpp/classes/theme.hpp>
 #include <chrono>
 #include <future>
 #include "eawr/assets/ui_map_markers.hpp"
@@ -298,6 +302,8 @@ struct GalacticMode::State final {
     std::shared_ptr<const sim::galactic::GalacticSnapshot> published_snapshot;
     bool published_system_hold{};
     godot::Label* departure_hint{};
+    godot::Label* cheats_marker{}; // DC-3 #8377: "CHEATS" beside the top bar once a debug command was applied
+    std::unique_ptr<presentation::console::GalaxyLink> console_link; // DC-5 #8378: made on the console's first use
     [[nodiscard]] bool pause_allows(presentation::GalacticPausedAction action) const {
         return published_snapshot && galaxy && presentation::galactic_pause_allows(*published_snapshot,
             sim::SeatId{galaxy->local.seat}, action, published_system_hold);
@@ -317,6 +323,30 @@ struct GalacticMode::State final {
     std::string lan_notice_text;
     std::uint64_t lan_clock_refusal_seen{};
     godot::Label* lan_notice_label{};
+    // #8803: the players list of a multiplayer galaxy map. Closed until its button or Ctrl+P opens it.
+    struct LanRoster {
+        godot::Control* root{};             // mounted under the hud; holds the button and the panel
+        godot::Control* button{};           // EawrUiButton
+        godot::Control* panel{};            // EawrUiFrame, rebuilt when the rows change
+        std::vector<galactic_view::LanRosterRow> shown;
+        godot::Vector2 hud_size;
+        godot::Ref<godot::Theme> theme; // the kit theme at hud_size, built once per size
+        galactic_view::LanRosterWords words; // resolved once from the text table
+        std::uint64_t signature{};           // lan_roster_signature of the rows now shown: rows are rebuilt only when it changes
+        bool words_loaded{};
+        bool open{};
+        bool built{};
+        bool ended{};                        // the match is over: the button is disabled and Ctrl+P does nothing
+        std::uint64_t builds{};
+    } lan_roster;
+    // The kit theme at a reference size (the dialogs' own theme), for panels the retail dialogs do not author.
+    std::function<godot::Ref<godot::Theme>(godot::Vector2)> kit_theme_builder;
+    void service_lan_roster(const GalacticLanView& view);
+    void show_lan_roster(const std::vector<galactic_view::LanRosterRow>& rows, bool ended, std::uint64_t signature);
+    [[nodiscard]] bool lan_roster_current(std::uint64_t signature, bool ended);
+    void service_lan_roster_fixture();
+    void toggle_lan_roster();
+    [[nodiscard]] std::vector<galactic_view::LanRosterRow> lan_roster_view(const GalacticLanView& view) const;
     // #5507: a refused hero-ability drop always says why (same label look as the LAN notice, 4 s).
     godot::Label* ability_notice_label{};
     std::uint64_t ability_notice_until_msec{}, ability_event_cursor{};
@@ -418,7 +448,7 @@ struct GalacticMode::State final {
         std::uint32_t width{}, height{};
         galactic_view::CameraState tier{};
         double alpha{};
-        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{};
+        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{}, name_backing{};
         friend bool operator==(const HudLabelKey&, const HudLabelKey&) = default;
     };
     std::optional<HudLabelKey> hud_label_key;
@@ -444,7 +474,7 @@ struct GalacticMode::State final {
     // Everything a placement reads that is neither the planet's own facts nor its screen point.
     struct PlanetLabelEnvironment final {
         std::uint32_t width{}, height{};
-        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{};
+        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{}, name_backing{};
         friend bool operator==(const PlanetLabelEnvironment&, const PlanetLabelEnvironment&) = default;
     };
     std::unordered_map<galactic_view::ObjectId, PlanetLabelRecord> planet_label_records;
@@ -763,6 +793,8 @@ struct GalacticMode::State final {
         galactic_view::Retained<std::optional<sim::galactic::TypeId>> shown_ship;
         galactic_view::Retained<galactic_view::PlayerId> shown_owner;
         galactic_view::Retained<bool> shown_stealth;
+        galactic_view::Retained<bool> shown_lit; // GFDH-04: the held-stack empty look
+        bool ground_lit{};
         std::vector<viewer::galactic::FleetStackEntry> contents;
         std::optional<sim::galactic::TypeId> best;
         galactic_view::ObjectId ground_planet{}; // GGS-01: aggregate key 3; never an orbit slot.
@@ -1134,6 +1166,9 @@ struct GalacticMode::State final {
     std::map<galactic_view::SeatId, galactic_view::PlanetCamera> flights;
     galactic_view::CameraConstants camera_constants;
     std::optional<presentation::camera::Constants> edge_scroll_constants;
+    // WGUI-140/141: the Strategic_* scroll set; nullopt when a mod's GameConstants omit one of the four (the project pan stays).
+    std::optional<presentation::camera::StrategicScrollConstants> strategic_scroll_constants;
+    presentation::camera::StrategicScrollState strategic_scroll_state;
     std::string constants_sha256;
     std::optional<galactic_view::CameraLighting> applied_light;
     std::optional<FixedCamera> cached_camera;
@@ -1321,6 +1356,10 @@ struct GalacticMode::State final {
 
     std::uint64_t audio_event_cursor{};
     std::uint64_t audio_event_gaps{};
+    // WST-108..110: plays the story's speech lines and reports each finished one to the session.
+    void service_story_speech();
+    std::uint64_t story_speech_reported{}; // without audio: the newest line already reported finished
+    std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech_seen; // the publication last handed to the audio
     // WGUI-66: the advisor text queue. Urgent lines go to the front and cut the removal delay; ordinary lines append.
     struct AdvisorLine {
         godot::String text;
@@ -1434,6 +1473,10 @@ struct GalacticMode::State final {
     [[nodiscard]] bool refresh_game();
     [[nodiscard]] bool queue_requested_build();
     void request_pause(bool value);
+    // #9031: the saved Options > galactic game speed, once, when a NEW game starts (a restored game keeps its saved speed).
+    void apply_saved_galactic_speed();
+    // #9031: Accept in the in-game Options changed the galactic speed step: the running game takes it now (clock-bar order).
+    void apply_options_galactic_speed(int before, int after);
     void toggle_pause(); // a press on what the pause button shows (the request in flight, else the agreed state)
     // WST-37: raises a clicked HUD component to this seat's story plots as STORY_CLICK_GUI.
     void submit_gui_click(const std::string& component);

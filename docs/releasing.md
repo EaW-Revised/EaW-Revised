@@ -1,7 +1,7 @@
 # Releasing
 
 Release assets are built on the pool from the exact public tag. The public repository's
-`.github/workflows/release.yml` only verifies native Linux ARM64 and Apple Silicon after publication. Nothing is published automatically: a maintainer
+`.github/workflows/release.yml` (source: `tools/oss/public/.github/workflows/`, like `sign-release.yml`) only verifies native Linux ARM64 and Apple Silicon after publication. Nothing is published automatically: a maintainer
 reviews and publishes the **draft** release.
 
 ## Private crash symbols
@@ -84,6 +84,7 @@ while the owner has paused release work.
 | 15–40 min | Incremental pool Release/Debug tools and online-enabled viewers, package and hash. ARM/Apple hosted verification starts only after publication, outside this critical path. | 40 / 120 min |
 | As pool archives finish | Fresh-user harness on exact player and Debug bytes; prepare draft, upload tested archives, sums, notes and pool provenance. | 55 / 150 min |
 | After all gates below | Owner approves; maintainer publishes manually. | T0+60 / T0+180 min |
+| After the owner OKs the release | Copy `docs/console-guide.md` into the Console page of the public repository wiki (`EaW-Revised.wiki.git`) through the public export rules and the publish scan (`tools/publish_scan`). Nothing else goes to the wiki. | With publication |
 | After publication | ARM/Apple verification may open a follow-up ticket; it never blocks or pulls a release. | Outside publication path |
 
 The **critical path** is delta export/review → exact tag → pool build/package →
@@ -236,6 +237,8 @@ the Debug package is not published.
 ### The player folder
 
 Set `EAWR_REVISED_LAYER_DIR` or pass `--revised-layer <dir>` to provide the Revised layer source containing `Data/Audio` and `Data/XML`. It is copied to `Revised/Data` beside `EAWR.exe`; player and Debug packages require it; `--allow-missing-revised-layer` permits a preview without it and warns. `--public` requires the exact reviewed layer recorded in `tools/release/revised-layer-manifest.json`; missing, extra or changed files fail packaging. The advisor selection voices are included. The pool wrapper accepts `-RevisedLayer`, `-AllowMissingRevisedLayer`, and `-Public`. For a pool package produced with `-AllowMissingRevisedLayer`, run `python tools/release/add_revised_layer.py <extracted-player-folder> --revised-layer <dir> --zip <player.zip>` locally to add it and refresh the folder checksums and zip. Never commit layer content.
+
+The layer root also carries `revised.ico`, the Revised logo the launcher shows for the built-in Revised row (it looks in `Revised/`, then `Revised/Data`, an `.ico` first). The repository owns it like the layer XML templates (`tools/revised_icon/revised.ico`, a `REPO_LAYER_FILES` row with a reviewed manifest row), and the same file is the application icon of `EAWR.exe` and `EAWR Mods.exe`: to change the logo, replace that one file and refresh its manifest row and its `image_allowlist` digest in `tools/publish_scan/config.json`.
 
 `package_release.py --godot <Godot_v4.7.2-stable_win64.exe> --launcher <EAWR.exe>` also writes the player zip
 (Windows x64). These existing commands keep the normal layout and never fetch a manager pin.

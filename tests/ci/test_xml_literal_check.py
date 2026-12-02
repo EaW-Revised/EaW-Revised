@@ -14,7 +14,7 @@ import xml_literal_check as gate  # noqa: E402
 
 # Merge-base size of the allowlist: fallback pin when git or origin/main is missing (the gate compares against the base).
 # Raising it takes a reviewed growth_override in the allowlist plus an edit here.
-ALLOWLIST_PIN = 43
+ALLOWLIST_PIN = 59
 _DIRS = []
 TAGS = ["Volume_Saturation_Distance", "Laser_Beam_Z_Scale_Factor", "Encyclopedia_Delay"]
 
@@ -428,6 +428,41 @@ class LiteralGateTests(unittest.TestCase):
         problems = Repo("double d{301.0}; // Volume_Saturation_Distance\n", [entry(text)]).check()
         self.assertTrue(any("stale allowlist entry" in p for p in problems))
         self.assertTrue(any("names XML tag" in p for p in problems))
+
+    def test_numeric_string_next_to_a_quoted_tag_is_flagged(self):
+        # #9080: stock values written as strings were invisible because literals() blanks every string.
+        for text in ('{"Volume_Saturation_Distance", "300"},',
+                     'auto d = read("Volume_Saturation_Distance", "0.9");',
+                     'pair p{"Encyclopedia_Delay", ".25"};'):
+            problems = Repo(text + "\n").check()
+            self.assertEqual(len(problems), 1, text)
+            self.assertIn("names XML tag", problems[0])
+        problems = Repo('{"Volume_Saturation_Distance", "300"}, {"Encyclopedia_Delay", "4"},\n').check()
+        self.assertIn('"300", "4"', problems[0])
+
+    def test_numeric_string_rule_keeps_false_positives_low(self):
+        for text in ('auto v = parse_version("24");  // Volume_Saturation_Distance',  # tag only in a comment
+                     'auto v = format("%d", "24");',                                # no tag at all
+                     'auto d = read("Volume_Saturation_Distance", "1");',            # trivial value
+                     'auto d = read("Volume_Saturation_Distance", "fast");',         # not a number
+                     'auto d = read("Volume_Saturation_Distance", "v1.2");'):
+            self.assertEqual(Repo(text + "\n").check(), [], text)
+
+    def test_allowlisted_numeric_string_passes(self):
+        text = '{"Volume_Saturation_Distance", "300"},'
+        self.assertEqual(Repo(text + "\n", [entry(text, ticket=9080)]).check(), [])
+        problems = Repo('{"Volume_Saturation_Distance", "301"},\n', [entry(text, ticket=9080)]).check()
+        self.assertTrue(any("stale allowlist entry" in p for p in problems))
+
+    def test_numeric_string_with_a_backed_marker_passes(self):
+        source = (
+            'double load() {\n'
+            '    if (!has("Volume_Saturation_Distance")) report("missing Volume_Saturation_Distance");\n'
+            '    return read("Volume_Saturation_Distance", "300"); // xml-fallback: Volume_Saturation_Distance\n'
+            '}\n'
+        )
+        self.assertEqual(Repo(source).check(), [])
+        self.assertEqual(len(Repo(source.replace('report("missing Volume_Saturation_Distance");', "{}")).check()), 1)
 
     def test_stale_entry_fails(self):
         problems = Repo("int x = 5;\n", [entry("gone")]).check()

@@ -225,6 +225,7 @@ void test_motion_boundaries() {
     fixed([](auto& t) -> auto& { return t.rules.expansion_distance; }, 1, 262144 * one, "EAWR-LOAD-0151");
     fixed([](auto& t) -> auto& { return t.rules.guard_range; }, 0, 262144 * one, "EAWR-LOAD-0153");
     fixed([](auto& t) -> auto& { return t.nebula_disable_seconds; }, 0, 3600 * one, "EAWR-LOAD-0154");
+    fixed([](auto& t) -> auto& { return t.squadrons.space_idle_speed; }, 0, 1024 * one, "EAWR-LOAD-0158"); // WSQ-05
     fixed([](auto& t) -> auto& { return t.profiles[0].max_speed; }, one / 16, 1024 * one, "EAWR-LOAD-0155");
     fixed([](auto& t) -> auto& { return t.profiles[0].acceleration; }, one / 4096, 1024 * one, "EAWR-LOAD-0155");
     fixed([](auto& t) -> auto& { return t.profiles[0].deceleration; }, one / 4096, 1024 * one, "EAWR-LOAD-0155");

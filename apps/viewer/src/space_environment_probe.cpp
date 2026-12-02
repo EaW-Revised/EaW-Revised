@@ -55,11 +55,14 @@ void inject_button(const MouseButton button, const Vector2 position, const bool 
     Input::get_singleton()->parse_input_event(event);
 }
 
-void inject_motion(const Vector2 position, const Vector2 relative, const bool alt = false,
+// A pointer move from `from` by `relative`: the event lands at from + relative,
+// as a real move does. While a middle drag holds the pointer (#5990, Windows)
+// the adapter measures the drag from the position, not Godot's relative.
+void inject_motion(const Vector2 from, const Vector2 relative, const bool alt = false,
                    const bool ctrl = false) {
     Ref<InputEventMouseMotion> event;
     event.instantiate();
-    event->set_position(position);
+    event->set_position(from + relative);
     event->set_relative(relative);
     event->set_alt_pressed(alt);
     event->set_ctrl_pressed(ctrl);

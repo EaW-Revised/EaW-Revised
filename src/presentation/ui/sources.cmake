@@ -46,6 +46,7 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/path_lines.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/cursors.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/settings.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/key_map.cpp"
     ${EAWR_PLATFORM_UI_FILE_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/player_profile.cpp"
 )

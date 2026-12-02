@@ -235,6 +235,44 @@ function main() Count = 1; Sleep(0.1); Count = 2; while true do coroutine.yield(
     take(failed_restored.load(failed_save));
     expect(take(broken->reconcile(failed_restored, std::vector{failed_actor}, broken_executor)).empty()
         && failed_restored.instances().empty(), "a failed attachment is not retried on restore");
+    {
+        // #9050: an object script diagnostic names the script module, the type's XML name, the object id and the tick.
+        const std::vector<std::pair<eawr::sim::galactic::TypeId, std::string>> type_names{{7, "BEACON"}};
+        const auto named = take(cpn::GalacticObjectScripts::load(files, types, type_names));
+        expect(named->fingerprint() == content->fingerprint(), "#9050 the type names are log text and never change the content fingerprint");
+        eawr::sim::galactic::CensusObject beacon{}; beacon.id = 101; beacon.original_type = beacon.current_type = 7;
+        eawr::sim::galactic::CensusObject other{}; other.id = 202; other.original_type = other.current_type = 9;
+        std::vector<auth::ScriptDiagnostic> rows;
+        const auto row = [](std::uint64_t instance, std::uint64_t tick, std::string text) {
+            auth::ScriptDiagnostic made; made.code = "EAWR-SCRIPT-0211"; made.message = std::move(text); made.tick = tick; made.instance = instance;
+            return made;
+        };
+        constexpr std::uint64_t base = std::uint64_t{1} << 40;
+        rows.push_back(row(base + 101, 5, "thread 0: boom"));
+        rows.push_back(row(base + 202, 6, "thread 1: boom"));
+        rows.push_back(row(base + 303, 7, "thread 2: boom"));
+        rows.push_back(row(41, 8, "story row"));
+        rows.push_back(row(base + 101, 9, "data/scripts/gameobject/beacon.lua: failed to load"));
+        named->describe_diagnostics(rows, std::vector{beacon, other});
+        expect(rows[0].message == "data/scripts/gameobject/beacon.lua (BEACON): thread 0: boom",
+            "#9050 the row names the script and the object type");
+        expect(rows[1].message == "object (unknown type): thread 1: boom", "#9050 an object without a named type");
+        expect(rows[2].message == "object (unknown type): thread 2: boom", "#9050 a removed object");
+        expect(rows[3].message == "story row", "#9050 a row of another host is left alone");
+        expect(rows[4].message == "data/scripts/gameobject/beacon.lua: failed to load", "#9050 a load failure already names its module");
+        // Published: one fault of two objects of one type is one line with a count and the first object; a single one names it.
+        eawr::sim::galactic::CensusObject twin = beacon; twin.id = 102;
+        std::vector<auth::ScriptDiagnostic> fresh{row(base + 102, 5, "thread 0: boom"), row(base + 101, 5, "thread 0: boom"),
+            row(base + 202, 6, "thread 1: other")};
+        named->describe_diagnostics(fresh, std::vector{beacon, twin, other});
+        const auto published = cpn::publish_object_script_diagnostics(fresh);
+        expect(published.size() == 2, "#9050 the same fault of two objects is one published line");
+        expect(published.size() == 2 && published[0].message
+                == "object script: data/scripts/gameobject/beacon.lua (BEACON): thread 0: boom (2 instances, first object #101 tick 5)",
+            ("#9050 the grouped line counts the objects and names the first: " + (published.empty() ? std::string{} : published[0].message)).c_str());
+        expect(published.size() == 2 && published[1].message == "object script: object (unknown type): thread 1: other (object #202 tick 6)",
+            "#9050 a single object's line names it and its tick");
+    }
     auto duplicate = types; duplicate.push_back({8, "Beacon"});
     expect(!cpn::GalacticObjectScripts::load(files, duplicate), "duplicate scripted type identities are rejected");
     const std::vector<std::pair<eawr::sim::galactic::TypeId, std::string>> no_scripts{{7, ""}};

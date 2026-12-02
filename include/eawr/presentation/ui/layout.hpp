@@ -80,6 +80,7 @@ struct PixelRect {
 // is the whole viewport. A viewport with no room for a box (a side under 1 px
 // or a box under 1 px) yields an empty box.
 [[nodiscard]] PixelRect fit_16x9(Viewport viewport) noexcept;
+[[nodiscard]] PixelRect fit_content(Viewport viewport, Viewport content) noexcept;
 
 struct ReferencePoint {
     double x{};

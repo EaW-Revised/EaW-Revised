@@ -2,18 +2,21 @@
 
 [All areas and legend](README.md)
 
-| Status | Space skirmish | Everything |
-|---|---:|---:|
-| applied | 83 | 83 |
-| partial | 107 | 107 |
-| todo | 2194 | 2194 |
-| presentation-later | 0 | 0 |
-| foc-ignores | 58 | 58 |
-| deferred | 0 | 0 |
-| by-design | 0 | 0 |
-| land-or-galactic | 0 | 0 |
-| multiplayer | 0 | 0 |
-| **Total** | **2442** | **2442** |
+| Status | Pairs |
+|---|---:|
+| applied | 108 |
+| &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 23 |
+| partial | 110 |
+| todo | 2166 |
+| &nbsp;&nbsp;todo: checked and missing | 0 |
+| &nbsp;&nbsp;todo: not checked yet | 2166 |
+| presentation-later | 0 |
+| foc-ignores | 58 |
+| deferred | 0 |
+| by-design | 0 |
+| land-or-galactic | 0 |
+| multiplayer | 0 |
+| **Total** | **2442** |
 
 Tables group the exact object class families listed together in the registry. Object kinds
 are station, ship, squadron or craft when specified; an empty kind list means the whole
@@ -168,10 +171,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | CanCellStack | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | CategoryMask | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Converted_To_Enemy_Die_Time_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Good_Against | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Good_Against | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Encyclopedia_Unit_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Vulnerable_To | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Vulnerable_To | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Combustible | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -192,10 +195,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | @Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Behavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | CategoryMask | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Encyclopedia_Good_Against | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Good_Against | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Encyclopedia_Unit_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Vulnerable_To | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Vulnerable_To | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Is_Dummy | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Homogeneous | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Ship_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -327,7 +330,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | IsDeathClone | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Presence_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Ship_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Ship_Class | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | none recorded | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Unit_Abilities_Data/Unit_Ability/Alternate_Description_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Unit_Abilities_Data/Unit_Ability/Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Variant_Of_Existing_Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -418,7 +421,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Destruction_Survivors | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Encyclopedia_Unit_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Fires_Forward | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Fires_Forward | partial | loaded space object weapons (src/sim/tactical/combat_fire.cpp); resolved loaded space types (src/units/unit_tables_profiles.cpp); missing: unadmitted and metadata-only types; land and galactic consumers | OW-04, RFL-15, W-09; OW-01, OW-04 | 7652 | src/sim/tactical/combat_fire.cpp; src/units/unit_tables_profiles.cpp | Selected loaded space object weapons retain the resolved flag and use facing-only creation under OW-04, skipping target-point, lead, scatter and cone work. Inheritance alone does not deploy a template, transport or dummy object; land and galactic consumers remain separate.; basis: reviewed |
 | Has_Space_Evaluator | partial | ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); new ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); admitted ordinary live space body evaluator metadata (src/skirmish/ai.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried | GS-10, SG-AI-01; GS-10, SG-AI-01; GS-10, SG-AI-01 | 6215 | src/script/foc/tactical_ai_world.hpp; src/skirmish/ai.cpp | The shared effective flag reader, AI type adapter and goal-target providers do not look at the XML element label (SG-CLS-01/02), so a dummy structure body that is already admitted to the live space view is covered (SG-AI-01). Whether this definition is admitted at all is a separate qualification; an authored flag alone does not deploy it. Owning lane: SK.; basis: reviewed |
 | Is_Dummy | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Named_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -501,8 +504,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Object_Importance_Decay_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Overrun_Auto_Resolve_Multiple | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Stealth_Detection_Time | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Overrun_Auto_Resolve_Multiple | applied | whole class (src/campaign/auto_resolve_live.cpp) | WAR-04, WAR-05, WAR-50, WAR-69, WGM-45, WGM-93 | — | src/campaign/auto_resolve_live.cpp | Admission reads the WAR-05 powers and weaker-side hero blocks only for a nonzero multiple in single player; the overrun loser retreats every round and the result screen is skipped. Omitted: EAR-61 zero.; debug build EAR-35, EAR-36, EAR-61, GUV-13: single-player arbitration compares weaker power x multiple with stronger power (strict); stock comments the entry out and the code default 0.0 disables it (docs/behaviour/walks/gc-autoresolve.md WAR-04, WAR-05; gc-movement-control.md WGM-45, WGM-93); basis: reviewed |
+| Stealth_Detection_Time | applied | whole class (include/eawr/sim/tactical/abilities.hpp); whole class (src/units/unit_abilities.cpp) | WST-09; SKP-12, WST-09 | — | include/eawr/sim/tactical/abilities.hpp; src/units/unit_abilities.cpp | src/units/unit_support.cpp validates the optional seconds; unit_abilities.cpp binds trunc(seconds x 30) to the ability profile; stealth_invisible uses that hold (absent = 30 frames, the debug-build 1.0 s default). Stock data does not author it.; debug build EST-09; basis: reviewed |
 | Unit_Presence_Relaxation_Time | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 
 ## GameObjectType
@@ -1029,8 +1032,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Converted_To_Enemy_Die_Time_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Destruction_Survivors | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Good_Against | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Vulnerable_To | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Good_Against | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Encyclopedia_Vulnerable_To | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Has_Space_Evaluator | partial | ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); new ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); admitted ordinary live space body evaluator metadata (src/skirmish/ai.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried | GS-10, SG-AI-01; GS-10, SG-AI-01; GS-10, SG-AI-01 | 6215 | src/script/foc/tactical_ai_world.hpp; src/skirmish/ai.cpp | The shared effective flag reader, AI type adapter and goal-target providers do not look at the XML element label (SG-CLS-01/02), so a hero body that is already admitted to the live space view is covered (SG-AI-01). Whether this definition is admitted at all is a separate qualification; an authored flag alone does not deploy it. Owning lane: SK.; basis: reviewed |
 | Is_Combustible | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Dummy | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -1172,7 +1175,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Cash_Point_Transition_Time_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Decoration | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Is_Marker | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Is_Marker | applied | whole class (src/scene/space_population.cpp) | none recorded | 6215 | src/scene/space_population.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Lua_Script | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## MarkerMode
@@ -1223,8 +1226,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Behavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Include_In_UI_Map_Header | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Discardable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Is_Marker | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Marker_For_Specific_Object_Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Is_Marker | applied | whole class (src/scene/space_population.cpp) | none recorded | 6215 | src/scene/space_population.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Marker_For_Specific_Object_Type | applied | whole class (src/skirmish/inputs.cpp) | none recorded | 6215 | src/skirmish/inputs.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Variant_Of_Existing_Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 
 ## Mega_Files
@@ -2288,7 +2291,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | @Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Behavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Ion_Storm | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Is_Nebula | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Is_Nebula | applied | whole class (src/scene/space_population.cpp) | none recorded | 6215 | src/scene/space_population.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Space_Planets
 
@@ -2666,7 +2669,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Prev_Level_Base | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Prev_Level_Default | foc-ignores | application not recorded | — | — | — | SG-CLS-04: no original object-definition handler or game tag consumer exists for this authored legacy name; fresh table/string/symbol checks are negative. This is not an alias for a similarly named supported behavior or field.; DCL-LEGACY; basis: reviewed |
 | Property_Flags | partial | loaded tactical object category/property queries (src/script/foc/tactical_ai_bindings.cpp); loaded space target priority candidates (src/units/unit_priority.cpp); selected loaded space type closure (src/units/unit_tables_decode.cpp); resolved masks of eligible loaded space types (src/units/unit_tables_profiles.cpp); missing: distinct runtime-container and logical purchase mask representation, land and galactic consumers outside this source audit, objects and behavior shapes outside the loaded space type closure | EX-56, SG-CLS-03; R-09, SG-CLS-03; SG-CLS-01, SG-CLS-03; SG-CLS-03 | 4532 | src/script/foc/tactical_ai_bindings.cpp; src/units/unit_priority.cpp; src/units/unit_tables_decode.cpp; src/units/unit_tables_profiles.cpp | SG-CLS-03 source audit: the shared space decoder and existing target/query consumers use resolved type data without a mod element-label gate. This qualifies only eligible loaded types, not arbitrary object admission or current/purchase container identity parity.; basis: reviewed |
-| Ship_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Ship_Class | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | none recorded | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Sort_Order_Adjust | foc-ignores | application not recorded | — | — | — | TCFA-17: debug-build tag-table and whole-image string lookup found no parser or consumer for this authored name; preserve the existing ignored-tag disposition.; DB-NOTAG |
 | Unit_Abilities_Data/Unit_Ability/Alternate_Description_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
@@ -2708,10 +2711,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Can_Be_Neutralized_By_Major_Heroes | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Can_Be_Neutralized_By_Minor_Heroes | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | CategoryMask | partial | loaded tactical object category/property queries (src/script/foc/tactical_ai_bindings.cpp); loaded space target priority candidates (src/units/unit_priority.cpp); selected loaded space type closure (src/units/unit_tables_decode.cpp); resolved masks of eligible loaded space types (src/units/unit_tables_profiles.cpp); missing: distinct runtime-container and logical purchase mask representation, land and galactic consumers outside this source audit, objects and behavior shapes outside the loaded space type closure | EX-56, SG-CLS-03; R-09, SG-CLS-03; SG-CLS-01, SG-CLS-03; SG-CLS-03 | 4532 | src/script/foc/tactical_ai_bindings.cpp; src/units/unit_priority.cpp; src/units/unit_tables_decode.cpp; src/units/unit_tables_profiles.cpp | SG-CLS-03 source audit: the shared space decoder and existing target/query consumers use resolved type data without a mod element-label gate. This qualifies only eligible loaded types, not arbitrary object admission or current/purchase container identity parity.; basis: reviewed |
-| Encyclopedia_Good_Against | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Good_Against | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Encyclopedia_Unit_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Vulnerable_To | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Vulnerable_To | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Is_Generic_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Named_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Lua_Script | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -2749,7 +2752,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Is_Discardable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Sort_Order_Adjust | foc-ignores | application not recorded | — | — | — | TCFA-17: debug-build tag-table and whole-image string lookup found no parser or consumer for this authored name; preserve the existing ignored-tag disposition.; DB-NOTAG |
-| SpaceBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| SpaceBehavior | applied | whole class (apps/viewer/src/battle_source_local.cpp); whole class (apps/viewer/src/battle_source_replay.cpp); whole class (src/scene/idle_tags.cpp) | FW-24; FW-24; BP-31, R-ROT-01, RO-1 | 6215 | apps/viewer/src/battle_source_local.cpp; apps/viewer/src/battle_source_replay.cpp; src/scene/idle_tags.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Variant_Of_Existing_Type | partial | selected registered game-object definitions, including mod element labels (src/data/xml_merge.cpp); missing: consumer-specific list/copy exceptions and types outside the loaded space closure, original registration/completion order and ten-pass admission lifecycle (ML-20/22) | ML-23, SG-CLS-01, SG-CLS-02 | 1431 | src/data/xml_merge.cpp | SG-CLS-02: the shared catalog resolver applies the variant chain and effective overrides without an XML element-label gate. This qualifies inheritance for selected registered definitions, not every authored record or full original parser parity; completion order and consumer-specific exceptions remain explicit.; basis: reviewed |
 
 ## SpaceProp_LowOrbit
@@ -2774,10 +2777,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Is_Discardable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Impassable_Asteroid | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Ion_Storm | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Is_Nebula | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Is_Nebula | applied | whole class (src/scene/space_population.cpp) | none recorded | 6215 | src/scene/space_population.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Lua_Script | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Sort_Order_Adjust | foc-ignores | application not recorded | — | — | — | TCFA-17: debug-build tag-table and whole-image string lookup found no parser or consumer for this authored name; preserve the existing ignored-tag disposition.; DB-NOTAG |
-| SpaceBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| SpaceBehavior | applied | whole class (apps/viewer/src/battle_source_local.cpp); whole class (apps/viewer/src/battle_source_replay.cpp); whole class (src/scene/idle_tags.cpp) | FW-24; FW-24; BP-31, R-ROT-01, RO-1 | 6215 | apps/viewer/src/battle_source_local.cpp; apps/viewer/src/battle_source_replay.cpp; src/scene/idle_tags.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Variant_Of_Existing_Type | partial | selected registered game-object definitions, including mod element labels (src/data/xml_merge.cpp); missing: consumer-specific list/copy exceptions and types outside the loaded space closure, original registration/completion order and ten-pass admission lifecycle (ML-20/22) | ML-23, SG-CLS-01, SG-CLS-02 | 1431 | src/data/xml_merge.cpp | SG-CLS-02: the shared catalog resolver applies the variant chain and effective overrides without an XML element-label gate. This qualifies inheritance for selected registered definitions, not every authored record or full original parser parity; completion order and consumer-specific exceptions remain explicit.; basis: reviewed |
 
 ## SpaceProp_Planet
@@ -2904,10 +2907,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | CategoryMask | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Close_Enough_Angle_For_Move_Start | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Converted_To_Enemy_Die_Time_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Good_Against | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Good_Against | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Encyclopedia_Unit_Class | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Vulnerable_To | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Vulnerable_To | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | IsDeathClone | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -3183,7 +3186,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Exit_Door_Distance | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Fine_Tune_Occupied_Passability | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Fire_Category_Restrictions | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Fires_Forward | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Fires_Forward | partial | loaded space object weapons (src/sim/tactical/combat_fire.cpp); resolved loaded space types (src/units/unit_tables_profiles.cpp); missing: unadmitted and metadata-only types; land and galactic consumers | OW-04, RFL-15, W-09; OW-01, OW-04 | 7652 | src/sim/tactical/combat_fire.cpp; src/units/unit_tables_profiles.cpp | Selected loaded space object weapons retain the resolved flag and use facing-only creation under OW-04, skipping target-point, lead, scatter and cone work. Inheritance alone does not deploy a template, transport or dummy object; land and galactic consumers remain separate.; basis: reviewed |
 | Force_Strength | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Has_Space_Evaluator | partial | ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); new ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); admitted ordinary live space body evaluator metadata (src/skirmish/ai.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried | GS-10, SG-AI-01; GS-10, SG-AI-01; GS-10, SG-AI-01 | 6215 | src/script/foc/tactical_ai_world.hpp; src/skirmish/ai.cpp | The shared effective flag reader, AI type adapter and goal-target providers do not look at the XML element label (SG-CLS-01/02), so a template body that is already admitted to the live space view is covered (SG-AI-01). Whether this definition is admitted at all is a separate qualification; an authored flag alone does not deploy it. Owning lane: SK.; basis: reviewed |
@@ -3361,10 +3364,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Death_Leave_Hulk_Behind | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Good_Against | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Good_Against | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Encyclopedia_Vulnerable_To | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Fires_Forward | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Encyclopedia_Vulnerable_To | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Fires_Forward | partial | loaded space object weapons (src/sim/tactical/combat_fire.cpp); resolved loaded space types (src/units/unit_tables_profiles.cpp); missing: unadmitted and metadata-only types; land and galactic consumers | OW-04, RFL-15, W-09; OW-01, OW-04 | 7652 | src/sim/tactical/combat_fire.cpp; src/units/unit_tables_profiles.cpp | Selected loaded space object weapons retain the resolved flag and use facing-only creation under OW-04, skipping target-point, lead, scatter and cone work. Inheritance alone does not deploy a template, transport or dummy object; land and galactic consumers remain separate.; basis: reviewed |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Decoration | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Generic_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -3908,7 +3911,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Is_Discardable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Impassable_Asteroid | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Ion_Storm | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Is_Nebula | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Is_Nebula | applied | whole class (src/scene/space_population.cpp) | none recorded | 6215 | src/scene/space_population.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Sort_Order_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| SpaceBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| SpaceBehavior | applied | whole class (apps/viewer/src/battle_source_local.cpp); whole class (apps/viewer/src/battle_source_replay.cpp); whole class (src/scene/idle_tags.cpp) | FW-24; FW-24; BP-31, R-ROT-01, RO-1 | 6215 | apps/viewer/src/battle_source_local.cpp; apps/viewer/src/battle_source_replay.cpp; src/scene/idle_tags.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |

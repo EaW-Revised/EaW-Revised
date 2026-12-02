@@ -2,6 +2,7 @@
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/json_text.hpp"
+#include "eawr/sim/galactic/types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,49 @@ public:
         rows_.push_back({stage, ok, detail});
     }
     void fact(const std::string& key, const std::string& value) { facts_.emplace_back(key, value); }
+
+    void victory(const std::string& stage, const std::uint64_t tick,
+        const std::optional<eawr::sim::galactic::VictoryState>& state) {
+        using Kind = eawr::sim::galactic::VictoryKind;
+        const auto kind_name = [](Kind kind) {
+            switch (kind) {
+            case Kind::all_planets: return "all_planets";
+            case Kind::no_enemy_planets: return "no_enemy_planets";
+            case Kind::credits: return "credits";
+            case Kind::control_fraction: return "control_fraction";
+            case Kind::homeworld_and_leader: return "homeworld_and_leader";
+            case Kind::kill_leader: return "kill_leader";
+            case Kind::named_planets: return "named_planets";
+            case Kind::cycles: return "cycles";
+            case Kind::destroy_superweapon: return "destroy_superweapon";
+            case Kind::superweapon_last_planet: return "superweapon_last_planet";
+            case Kind::superweapon_kill_leader: return "superweapon_kill_leader";
+            case Kind::story_forced: return "story_forced";
+            }
+            return "unknown";
+        };
+        std::ostringstream json, detail;
+        json << "{\"tick\":" << tick << ",\"installed\":" << (state ? "true" : "false")
+             << ",\"pending\":" << (state && state->pending ? "true" : "false");
+        detail << "tick " << tick << ": ";
+        if (state && state->pending) {
+            const auto& condition = *state->pending;
+            std::string faction;
+            for (const auto& row : state->context.players)
+                if (row.player == condition.player) faction = row.faction;
+            const bool mature = !state->waits && state->remaining <= 0;
+            json << ",\"kind\":" << eawr::core::json_quote(kind_name(condition.kind))
+                 << ",\"winner\":" << condition.player << ",\"faction\":" << eawr::core::json_quote(faction)
+                 << ",\"remaining\":" << state->remaining << ",\"waits\":" << state->waits
+                 << ",\"mature\":" << (mature ? "true" : "false");
+            detail << kind_name(condition.kind) << ", winner " << condition.player << " (" << faction
+                   << "), remaining " << state->remaining << ", waits " << state->waits
+                   << (mature ? ", result available" : ", result held");
+        } else detail << (state ? "no pending victory" : "no victory monitor");
+        json << '}';
+        fact(stage, json.str());
+        note(stage, true, detail.str());
+    }
 
     void live_failure(const std::optional<eawr::core::Diagnostic>& failure, const bool reached,
         const bool timed_out, const std::uint64_t requested, const std::uint64_t completed, const std::string& awaiting = {}) {

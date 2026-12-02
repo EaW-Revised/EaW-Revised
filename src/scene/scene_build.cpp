@@ -65,6 +65,28 @@ struct DeclaredValue final {
     return false;
 }
 
+// #8526: whether one of the object's HardPoints hangs a Model_To_Attach on an Attachment_Bone. The list
+// resolves through the catalog's hardpoint category, as the space population's hardpoint tags do.
+[[nodiscard]] bool hangs_attached_models(const data::EffectiveObject& object, const data::Catalog& catalog) {
+    const data::EffectiveValue* list = object.value("HardPoints");
+    if (list == nullptr) return false;
+    const std::string_view text = list->value.raw_text;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const std::size_t end = std::min(text.find_first_of(", \t\r\n", start), text.size());
+        if (end > start) {
+            const auto hardpoint = catalog.resolve(text.substr(start, end - start), data::Category::hardpoint);
+            if (hardpoint) {
+                const auto model = declared(hardpoint.value(), "Model_To_Attach");
+                const auto bone = declared(hardpoint.value(), "Attachment_Bone");
+                if (model && bone && !trimmed(model->text).empty() && !trimmed(bone->text).empty()) return true;
+            }
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
 // One faction as a player index names it, with its team colour.
 struct FactionColour final {
     std::string id;
@@ -307,7 +329,12 @@ void resolve_object(Placement& placement, const assets::Placement& source,
                                                    : Cause::model_failed_to_load, path);
         return;
     }
-    if (facts.surfaces.empty()) add_issue(placement, Cause::model_has_no_surface, path);
+    // #8526: a skeleton-only model (no mesh) is the attachment owner of the art its hardpoints hang on its bones
+    // (Model_To_Attach at Attachment_Bone): the object keeps its transform and draws through those hardpoints.
+    if (facts.surfaces.empty()) {
+        if (hangs_attached_models(object, catalog)) placement.attachment_owner = true;
+        else add_issue(placement, Cause::model_has_no_surface, path);
+    }
     placement.surfaces = facts.surfaces;
     placement.effects = facts.effects;
     for (const Surface& surface : facts.surfaces) {

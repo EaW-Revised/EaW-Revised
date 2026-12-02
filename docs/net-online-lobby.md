@@ -254,10 +254,10 @@ host's chosen capacity, up to nine, compatibility and password status.
 never an invented online population. Keep the chat window visible for the
 selected source; I supplies bounded online lobby chat and C supplies room chat.
 
-Replace implicit address parsing at the join boundary with a typed join target:
-LAN endpoint versus online service/session/code. `LobbyGame::address` currently
-holds an endpoint string; do not stuff credentials or a code into it and let
-`TcpTransport` parse it. The discovery/source identity travels with selection.
+The join boundary takes a typed join target, `LobbyJoinTarget`
+(`include/eawr/presentation/ui/lan_lobby.hpp`): a LAN address, a LAN discovery row or an
+online service and code. `presentation::ui::LobbyGame::address` holds only a LAN endpoint
+string; do not stuff credentials or a code into it and let `TcpTransport` parse it. The discovery/source identity travels with selection.
 Sources cannot leak chat or stale selections across a LAN/Online switch; switching
 sources while staging requires the ordinary leave/cancel path first. Preserve
 unknown ping as `?` until `link_stats` provides an established path measurement;

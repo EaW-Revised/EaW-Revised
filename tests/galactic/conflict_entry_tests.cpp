@@ -86,6 +86,10 @@ skirmish::Fixture fixture_for(const skirmish::StartInputs& inputs) {
 void native_content_selection() {
     auto raw = synthetic_tables(); raw.campaign_scene = true; raw.campaign_multiplayer = true;
     raw.units[0].id = "Renamed_Carrier";
+    // #9052: diagnostic provenance for the battle's load notes (outside identity).
+    raw.units[0].source = {"data/xml/mod_carrier.xml", "mod-layer", 12};
+    raw.constants_file = {"data/xml/gameconstants.xml", "mod-layer", 0};
+    raw.constant_sources = {{"MaxRotationsSpace", {"data/xml/gameconstants.xml", "mod-layer", 40}}};
     raw.units[2].id = "Renamed_Squadron"; raw.units[2].members[0].craft = "Renamed_Craft";
     raw.units[2].members[1].craft = "Renamed_Craft";
     for (auto& member : raw.units[2].members) { member.craft_index = 3; }
@@ -103,6 +107,9 @@ void native_content_selection() {
     if (!narrowed) return;
     expect(narrowed.value().constants == raw.constants && narrowed.value().campaign_multiplayer,
         "native narrowing retains original global constants and multiplayer campaign mode");
+    expect(narrowed.value().constants_file == raw.constants_file && narrowed.value().constant_sources == raw.constant_sources
+        && narrowed.value().find("Renamed_Carrier") && narrowed.value().find("Renamed_Carrier")->source == raw.units[0].source,
+        "#9052: GC battle tables keep the GameConstants and type provenance for their motion notes");
     const auto exact = campaign::native_scene_selection(original, narrowed.value());
     expect(exact.source_types == original.types && exact.source_obstacles == original.obstacles,
         "native header keeps original loader inputs independently of the reachable battle subset");
@@ -254,7 +261,7 @@ void queued_pending_alerts() {
         }, [](const auto&) {
             return core::Result<tactical::TacticalContent>::success({});
         }, {}, eawr::campaign::ScriptRequirement::none);
-        game.set_auto_resolver([](const auto& conflict, const auto&, const auto&) {
+        game.set_auto_resolver([](const auto& conflict, const auto&, const auto&, const auto&) {
             campaign::AutoResolveOutcomeApplication outcome;
             outcome.planet = conflict.planet;
             outcome.planet_type = "FixturePlanet";
@@ -761,7 +768,7 @@ void handoff_corpus(bool fiscal_enabled = false) {
         auto game = campaign::GameSession::create(galaxy).value();
         game.set_conflict_service([&](const auto& snapshot, const auto& event, sim::EntityId next) {
             auto selected = service(snapshot, event, next);
-            if (selected && selected.value()) selected.value()->arbitration = {campaign::ConflictRoute::instant_auto, true, false};
+            if (selected && selected.value()) selected.value()->arbitration = {campaign::ConflictRoute::instant_auto, true};
             return selected;
         }, content, {}, eawr::campaign::ScriptRequirement::none);
         expect(bool(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}}})), "automatic movement accepted");
@@ -789,7 +796,7 @@ void handoff_corpus(bool fiscal_enabled = false) {
         auto game = campaign::GameSession::create(versus).value();
         game.set_conflict_service([&](const auto& snapshot, const auto& event, sim::EntityId next) {
             auto selected = service(snapshot, event, next);
-            if (selected && selected.value()) selected.value()->arbitration = {campaign::ConflictRoute::pending_tactical, true, false};
+            if (selected && selected.value()) selected.value()->arbitration = {campaign::ConflictRoute::pending_tactical, true};
             return selected;
         }, content, {}, eawr::campaign::ScriptRequirement::none);
         game.set_vote_progress([](const auto&, const auto&) {

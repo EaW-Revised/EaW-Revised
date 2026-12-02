@@ -195,9 +195,14 @@ private:
         if (mine) join_waiting_ = true;
         if (join->resolved && join_resolved_ != join->conflict) {
             join_resolved_ = join->conflict;
-            // A seat still pending when the deadline passed was resolved by the default (the player team).
-            if (join_waiting_ && frame.session_tick >= join->deadline_tick)
-                lines.push_back(join_default(frame, seat, local, join->conflict, join->first_player, stamp));
+            // A seat still pending when the deadline passed was resolved by the default (battle_join_deadline_default); the
+            // line names the battle player the seat ended up with (0: it stays on the galaxy).
+            if (join_waiting_ && frame.session_tick >= join->deadline_tick) {
+                const auto bound = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
+                    [&](const auto& row) { return row.seat == seat; });
+                lines.push_back(join_default(frame, seat, local, join->conflict,
+                    bound == frame.conflict->seats.end() ? sim::galactic::PlayerId{} : bound->player, stamp));
+            }
             join_waiting_ = false;
             std::vector<BattleSeatJoin> rows;
             for (const auto& row : frame.conflict->seats) rows.push_back({row.seat, row.player});

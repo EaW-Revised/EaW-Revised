@@ -98,22 +98,15 @@ markers and tactical defaults; the original executable's opening target/yaw
 rule has not been recovered. A fixed `--eawr-space-camera` still takes priority.
 
 The interactive space map camera configs open further out than that. Project
-deviation (owner camera tilt and zoom decision): `coruscant-space-map-camera.xml` and
-`coruscant-live-session-camera.xml` both start at distance 1200 (zoom 0.611111 of
-100..1900) instead of FoC's `Distance_Default` 1000 (zoom 0.470588), and their
-middle-click reset returns there. See
+deviation (owner, not retail) (legacy EAWR-348): the Coruscant space map and live-session configs
+(`zoom="owner-opening"`) and the generated skirmish and campaign cameras start at the
+authored `Space_Mode` `Distance_Default` x 1.2, clamped to the authored
+`Distance_Min`..`Distance_Max` (stock: 1200 instead of 1000; a mod's values move it), and
+their middle-click reset returns there. The space overview likewise takes half the
+authored `Tactical_Overview_Clicks` (owner, not retail: stock 10 -> 5) (legacy EAWR-413). See
 [tactical camera input](behaviour/tactical-camera-input.md#project-deviation-owner-337348).
 
-Project deviation (owner camera zoom decision): both configs also zoom in to distance 100 instead of FoC's
-`Space_Mode` `Distance_Min` 200, through a `constant_overrides` block that sets
-`Distance_Min` 100 and `Tactical_Min_Scroll_Speed` 823.529412. The second value keeps FoC's pan
-speed line (1000 at 200, 4000 at 1900) and extends it to 823.5 at 100; without it every distance
-would pan faster. The same block sets `Pitch_Min` -60 instead of FoC's -10 (owner camera zoom decision: "Allow
-about -60°"), so a Ctrl + middle drag can look up at the battle from well under the plane;
-`Pitch_Max` stays 85. Their opening zoom is 0.611111 (1200 of 100..1900). The maximum distance,
-the default pitch (Space_Mode has no zoom-linked pitch), `Pitch_Max`, the field of view and
-`Near_Clip` 10 are FoC's. See
-[close zoom](behaviour/tactical-camera-input.md#project-deviation-owner-390-close-zoom).
+Space distance, pitch and scroll-speed limits come from effective TacticalCameras and GameConstants data, including mod layers. The owner directed use of the authored camera on 2026-11-30; a wider range could be an opt-in Tweaks option if requested later. See [authored space camera](behaviour/tactical-camera-input.md#authored-space-camera).
 
 ## Binding format and activation
 

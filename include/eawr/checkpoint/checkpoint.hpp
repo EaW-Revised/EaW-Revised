@@ -58,6 +58,7 @@ enum class SectionId : std::uint16_t {
     tactical_host = 20, // coordinator-reserved: a standalone battle's script host (skirmish saves)
     offer_pool = 21, // coordinator-reserved (galaxy save 56): the one copy of every production offer table
     battle_debug = 22, // DC-4 #8372: a battle used debug commands (marker for the Load list); absent in a clean save
+    debug_console = 23, // DC-3 #8377: the GC debug-used latch; present only after a debug command was applied
     presentation_hints = 0x8000,
     // 0x8001: the live transport's queued input (platform-owned).
     campaign_identity = 0x8002, // #3035: authored campaign/faction a player save belongs to

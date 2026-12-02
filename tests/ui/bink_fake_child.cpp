@@ -27,11 +27,23 @@ int wmain(int argc, wchar_t** argv) {
     e->width = 2; e->height = 3; e->frames = 1; e->rate_numerator = 30; e->rate_denominator = 1;
     e->output_size = 24; e->status = 1;
     if (mode == 4) e->width = 3;
+    // #9022 audio modes (the parent sized the slot from the one-track fixture's header).
+    const bool audio = mode >= 8 && mode <= 12 && e->audio_slot != 0;
+    if (audio) {
+        e->audio_rate = 48000; e->audio_bits = 16; e->audio_channels = 2; e->audio_max = 16;
+        if (mode == 10) e->audio_channels = 1;            // disagrees with the header: video only
+        if (mode == 12) e->audio_max = e->audio_slot + 4; // bound outside the slot: video only
+    }
     SetEvent(response);
     while (WaitForSingleObject(request, INFINITE) == WAIT_OBJECT_0) {
         if (mode == 3) { Sleep(60000); break; } // simulated frame hang
         if (mode == 7) break; // truncated response: child exits without signalling
         std::memset(source + e->source_size, 42, 24);
+        if (audio) {
+            const std::int16_t pcm[4]{-32768, 100, 7, 32767};
+            std::memcpy(reinterpret_cast<std::uint8_t*>(e) + bink_audio_offset(e->source_size, 24), pcm, sizeof(pcm));
+            e->audio_size = mode == 9 ? 6 : mode == 11 ? 20 : 8;
+        }
         e->status = mode == 6 ? 2 : 1;
         if (mode == 5) e->output_size = 23;
         SetEvent(response);

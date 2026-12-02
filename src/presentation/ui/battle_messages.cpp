@@ -106,7 +106,43 @@ BattleMessageLooks battle_message_looks(const data::XmlNode& root) {
         if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !(value >= 0.0 && value <= 1.0)) fallback(tag, "is not a screen share");
         else *target = value;
     }
+    // #9082 (HCB-78): the command bar's default font.
+    if (const data::XmlNode* node = last_child(root, "Command_Bar_Default_Font_Name")) {
+        if (!trim(node->raw_text).empty()) looks.command_bar_font = std::string(trim(node->raw_text));
+        else fallback("Command_Bar_Default_Font_Name", "is absent");
+    } else {
+        fallback("Command_Bar_Default_Font_Name", "is absent");
+    }
+    if (const data::XmlNode* node = last_child(root, "Command_Bar_Default_Font_Size")) {
+        if (const auto size = integer(node->raw_text); size && *size > 0 && *size <= 200) looks.command_bar_font_size = *size;
+        else fallback("Command_Bar_Default_Font_Size", "is not a point size");
+    } else {
+        fallback("Command_Bar_Default_Font_Size", "is absent");
+    }
+    if (const data::XmlNode* node = last_child(root, "Text_Button_Default_Font_Name")) {
+        if (!trim(node->raw_text).empty()) looks.text_button_font = std::string(trim(node->raw_text));
+        else fallback("Text_Button_Default_Font_Name", "is absent");
+    } else {
+        fallback("Text_Button_Default_Font_Name", "is absent");
+    }
+    if (const data::XmlNode* node = last_child(root, "Text_Button_Default_Font_Size")) {
+        if (const auto size = integer(node->raw_text); size && *size > 0 && *size <= 200) looks.text_button_font_size = *size;
+        else fallback("Text_Button_Default_Font_Size", "is not a point size");
+    } else {
+        fallback("Text_Button_Default_Font_Size", "is absent");
+    }
     return looks;
+}
+
+ComponentFont command_component_font(const data::ui::CommandBarComponent* component, const BattleMessageLooks& looks) {
+    if (component == nullptr) return {looks.command_bar_font, looks.command_bar_font_size};
+    // Font_Name is a text field (one face), not a list.
+    const std::string_view face = component->text(data::ui::Field::font_name);
+    if (face.empty()) {
+        if (component->type == data::ui::ComponentType::text_button) return {looks.text_button_font, looks.text_button_font_size};
+        return {looks.command_bar_font, looks.command_bar_font_size};
+    }
+    return {std::string(face), component->integer(data::ui::Field::font_point_size).value_or(looks.command_bar_font_size)};
 }
 
 std::optional<data::ui::Rgba8> parse_countdown_colour(const std::string_view text) noexcept { return colour(text); }

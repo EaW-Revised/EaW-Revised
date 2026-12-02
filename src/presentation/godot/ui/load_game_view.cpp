@@ -138,23 +138,25 @@ std::string EawrLoadGameScreen::load_tooltip() const {
 // A reserved slot shows its localized label; a key the text database lacks falls back to the stored
 // description, which the entry already carries.
 std::string EawrLoadGameScreen::resolved_row(const model::LoadGameEntry& entry) const {
-    if (entry.label_key.empty() || context_.boxes.text == nullptr) return entry.text;
-    const std::string label = data::ui::to_utf8(context_.boxes.text->text(entry.label_key));
-    return label.empty() || label == entry.label_key ? entry.text : label;
+    std::string row = entry.text;
+    if (!entry.label_key.empty() && context_.boxes.text != nullptr) {
+        const std::string label = data::ui::to_utf8(context_.boxes.text->text(entry.label_key));
+        if (!label.empty() && label != entry.label_key) row = label;
+    }
+    // DC-4 #8372 / DC-3 #8377: a save that used debug commands (battle or galaxy) is marked, so it is never taken for a
+    // clean one; a clean save shows nothing. The list and row_text both go through here.
+    if (entry.cheated) {
+        std::string marker = context_.boxes.text != nullptr ? data::ui::to_utf8(context_.boxes.text->text("TEXT_EAWR_CHEATS_MARKER")) : std::string{};
+        if (marker.empty() || marker == "TEXT_EAWR_CHEATS_MARKER") marker = "CHEATS";
+        row += "  [" + marker + "]";
+    }
+    return row;
 }
 
 std::string EawrLoadGameScreen::row_text(const std::size_t index) const {
     const auto& rows = model_.visible();
     if (index >= rows.size()) return {};
-    if (rows[index].kind != model::EntryKind::saved_game) return rows[index].text;
-    auto text = resolved_row(rows[index]);
-    // DC-4 #8372: a save whose battle used debug commands is marked, so it is never taken for a clean one.
-    if (rows[index].cheated) {
-        std::string marker = context_.boxes.text != nullptr ? data::ui::to_utf8(context_.boxes.text->text("TEXT_EAWR_CHEATS_MARKER")) : std::string{};
-        if (marker.empty() || marker == "TEXT_EAWR_CHEATS_MARKER") marker = "CHEATS";
-        text += "  [" + marker + "]";
-    }
-    return text;
+    return rows[index].kind == model::EntryKind::saved_game ? resolved_row(rows[index]) : rows[index].text;
 }
 
 std::string EawrLoadGameScreen::row_date(const std::size_t index) const {

@@ -1,4 +1,5 @@
 #include "galactic_lan_hud.hpp"
+#include "galactic_lan_roster.hpp"
 #include "eawr/platform/live_game_lockstep.hpp"
 #include "eawr/net/galactic_clock_policy.hpp"
 #include "fake_transport.hpp"
@@ -394,8 +395,97 @@ void battle_speed_notice() {
     expect(hud::battle_speed_notice(7, since, 6, read, players, line) == 7 && line == "Player 9 set the battle speed to 1x",
         "an unknown seat falls back to its number");
 }
+// #8803: the players list of a multiplayer galaxy map: who is on it, in which order, in which state; never a fogged fact.
+void players_list() {
+    namespace lan = eawr::presentation::godot_backend;
+    namespace gv = eawr::viewer::galactic;
+    using eawr::sim::SeatId;
+    using eawr::sim::SeatKind;
+    using eawr::sim::galactic::Seat;
+    const auto seat = [](std::uint32_t id, std::uint32_t player, SeatKind kind, std::uint32_t slot, bool active = true) {
+        Seat row; row.seat_id = SeatId{id}; row.player = player; row.kind = kind; row.lobby_slot = slot; row.active = active;
+        return row;
+    };
+    // Seats in a scrambled order: two AI factions, a co-op pair on faction 3, hosts and guests, a neutral seat and a script seat.
+    const std::vector<Seat> seats{seat(9, 5, SeatKind::ai, 0), seat(2, 3, SeatKind::human, 1), seat(1, 2, SeatKind::human, 0),
+        seat(3, 3, SeatKind::human, 2), seat(7, 4, SeatKind::ai, 0), seat(8, 0, SeatKind::human, 0), seat(10, 6, SeatKind::script, 0)};
+    const std::vector<gv::LanPlayer> players{{0, SeatId{1}, "Host", "Empire", ""}, {1, SeatId{2}, "Guest B", "Rebel", ""},
+        {2, SeatId{3}, "Guest C", "Rebel", ""}};
+    const auto faction_of = [](eawr::sim::galactic::PlayerId player) -> std::optional<gv::LanRosterFaction> {
+        if (player == 5) return std::nullopt; // a faction the map cannot name
+        return gv::LanRosterFaction{player == 2 ? "Empire" : player == 3 ? "Rebel" : "Underworld",
+            {static_cast<std::uint8_t>(player * 10), 20, 30}};
+    };
+    // The words come from the text table (spelled here as the built-in table has them): a changed table changes the list.
+    gv::LanRosterWords words;
+    words.you = "You"; words.host = "Host"; words.waiting = "Waiting"; words.left_quit = "Left the game"; words.left_lost = "Lost connection";
+    words.left = "Left"; words.ai = "AI"; words.computer = "Computer"; words.player = "Player";
+    expect(gv::lan_roster_word_keys.size() == 11 && gv::lan_roster_words([](std::string_view) { return std::string(); }).you == "TEXT_EAWR_ROSTER_YOU",
+        "a word the table lacks shows as its key");
+    lan::GalacticLanView view;
+    view.phase = lan::GalacticLanPhase::running;
+    auto rows = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words);
+    expect(rows.size() == 5, "five rows: three humans and two AI factions; neutral and script seats are not listed");
+    expect(rows[0].name == "Host" && rows[1].name == "Guest B" && rows[2].name == "Guest C", "humans first, in lobby order");
+    expect(rows[3].state == gv::LanRosterState::ai && rows[4].state == gv::LanRosterState::ai && rows[3].seat == SeatId{7}
+        && rows[4].seat == SeatId{9}, "then the AI factions in seat order, each marked AI");
+    expect(rows[0].host && !rows[1].host && rows[1].you && !rows[0].you, "host is the first peer; you is the local seat");
+    expect(rows[0].faction == "Empire" && rows[0].colour == std::array<std::uint8_t, 3>{20, 20, 30}, "faction name and map colour");
+    expect(rows[4].faction == "Player 5" && rows[4].colour == std::array<std::uint8_t, 3>{255, 255, 255}, "an unnameable faction is named by its number, in white");
+    expect(gv::lan_roster_status_text(rows[0], words) == "Host" && gv::lan_roster_status_text(rows[1], words) == "You"
+        && gv::lan_roster_status_text(rows[2], words).empty() && gv::lan_roster_status_text(rows[3], words) == "AI", "status words");
+    // The clock waits for a peer; a seat leaves on purpose; another loses its connection.
+    view.phase = lan::GalacticLanPhase::waiting_for_peer; view.waiting_for = {1};
+    view.departed = {SeatId{3}}; view.departed_quit = {SeatId{3}};
+    rows = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words);
+    expect(rows[1].state == gv::LanRosterState::waiting && gv::lan_roster_status_text(rows[1], words) == "You, Waiting", "waiting is named");
+    expect(rows[2].state == gv::LanRosterState::left_quit && gv::lan_roster_status_text(rows[2], words) == "Left the game", "a deliberate leave");
+    view.departed_quit.clear(); view.departed_lost = {SeatId{3}};
+    rows = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words);
+    expect(rows[2].state == gv::LanRosterState::left_lost && gv::lan_roster_status_text(rows[2], words) == "Lost connection", "a lost connection");
+    view.departed_lost.clear();
+    rows = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words);
+    expect(rows[2].state == gv::LanRosterState::left, "a departure the match did not record is plainly 'Left'");
+    // A seat that is inactive in the saved roster is gone even before any departure is agreed.
+    auto inactive = seats;
+    inactive[3] = seat(3, 3, SeatKind::human, 2, false);
+    view.departed.clear();
+    rows = gv::lan_roster_rows(inactive, players, view, SeatId{2}, faction_of, words);
+    expect(rows[2].state == gv::LanRosterState::left, "an inactive seat is listed as left");
+    // A human with no lobby identity is "Player N"; no roster at all is no rows.
+    rows = gv::lan_roster_rows(seats, std::span<const gv::LanPlayer>{}, view, SeatId{2}, faction_of, words);
+    expect(rows[1].name == "Player 2" && !rows[0].host, "a seat the lobby did not name gets a numbered name");
+    expect(gv::lan_roster_rows(std::span<const Seat>{}, players, view, SeatId{2}, faction_of, words).empty(), "no seats, no rows");
+    // Another language: the states and the AI name follow the table.
+    gv::LanRosterWords french = words;
+    french.you = "Vous"; french.left_quit = "A quittÃ©"; french.computer = "Ordinateur"; french.player = "Joueur";
+    rows = gv::lan_roster_rows(seats, std::span<const gv::LanPlayer>{}, view, SeatId{2}, faction_of, french);
+    expect(rows[1].name == "Joueur 2" && gv::lan_roster_status_text(rows[1], french) == "Vous" && rows[3].name == "Ordinateur"
+        && rows[4].faction == "Joueur 5", "the words come from the table");
+    // The fingerprint: equal for an equal roster, different for any change the list shows, so the viewer builds rows only then.
+    const auto local = SeatId{2};
+    view = lan::GalacticLanView{}; view.phase = lan::GalacticLanPhase::running;
+    const auto base = gv::lan_roster_signature(seats, view, local);
+    expect(base == gv::lan_roster_signature(seats, view, local), "an unchanged roster has an unchanged fingerprint");
+    auto changed = view; changed.waiting_for = {1};
+    expect(gv::lan_roster_signature(seats, changed, local) != base, "a wait changes it");
+    changed = view; changed.departed = {SeatId{3}};
+    expect(gv::lan_roster_signature(seats, changed, local) != base, "a departure changes it");
+    changed.departed_quit = {SeatId{3}};
+    expect(gv::lan_roster_signature(seats, changed, local) != gv::lan_roster_signature(seats, view, local), "the reason of a departure changes it");
+    auto fewer = seats; fewer[3] = seat(3, 3, SeatKind::human, 2, false);
+    expect(gv::lan_roster_signature(fewer, view, local) != base, "a seat going inactive changes it");
+    expect(gv::lan_roster_signature(seats, view, SeatId{1}) != base, "the local seat changes it");
+    // Long names are cut at a code point, never in the middle of one.
+    expect(gv::lan_roster_clip("short", 22) == "short", "a name that fits is kept");
+    expect(gv::lan_roster_clip("abcdefghijklmnopqrstuvwx", 10) == "abcdefg...", "a long name ends in three dots within the limit");
+    const std::string accents = "\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251"; // eight two-byte characters
+    expect(gv::lan_roster_clip(accents, 6) == "\303\251\303\251\303\251...", "a multi-byte name is cut between characters");
+    expect(gv::lan_roster_clip(accents, 8) == accents, "exactly the limit is kept");
+}
+
 int main() {
-    try { notices(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); }
+    try { notices(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

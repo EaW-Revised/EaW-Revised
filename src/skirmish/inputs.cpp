@@ -755,6 +755,7 @@ core::Result<Fixture> fixture_from_options(
         fixture.victory_condition = options.victory_condition;
     }
     fixture.match = options.match;
+    fixture.cheats_permitted = options.cheats_permitted;
     if (auto valid = validate_fixture_lobby(fixture.map, fixture.slots, catalog); !valid)
         return Result::failure(valid.error());
     auto record = filesystem.stat(fixture.map);

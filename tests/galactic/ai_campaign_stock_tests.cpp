@@ -97,7 +97,7 @@ void unattended_human_contracts() {
         }, [](const auto&) {
             return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({});
         }, {}, cp::ScriptRequirement::none);
-        game.set_auto_resolver([](const auto& entry, const auto&, const auto&) {
+        game.set_auto_resolver([](const auto& entry, const auto&, const auto&, const auto&) {
             cp::AutoResolveOutcomeApplication out;
             out.planet = entry.planet; out.invader = entry.invader; out.defender = entry.defender;
             out.planet_type = "Fixture"; out.result.conflict = entry.id; out.result.winner = entry.defender;
@@ -110,7 +110,7 @@ void unattended_human_contracts() {
         auto game = must(cp::GameSession::create(initial)); must(configure(game));
         must(game.submit({{game.completed_tick(), {1}, 41}, galactic::SetSpeed{false, eawr::sim::math::Fixed::from_raw(eawr::sim::math::Fixed::scale)}}));
         eawr::platform::ThreadWorkerAdapter first_executor(1); (void)must(game.step(first_executor));
-        must(game.queue_conflict(conflict, {cp::ConflictRoute::pending_tactical, false, false}));
+        must(game.queue_conflict(conflict, {cp::ConflictRoute::pending_tactical, false}));
         eawr::platform::ThreadWorkerAdapter executor(1);
         expect(!gate::unattended_human_input(game), "announcement is not answered before readiness");
         for (unsigned step = 0; step < 4 && (!game.pending_conflict_view() || !game.pending_conflict_view()->choice_ready); ++step)
@@ -191,7 +191,7 @@ void blocked_invasion_overlap_contract() {
         expect(!game.has_pending_conflict_for_admission() && !gate::invasion_blocked_by_conflict(game),
             "a pending invasion alone is not blocked");
         const auto request = invasion ? invasion->request : 0;
-        must(game.queue_conflict(conflict, {cp::ConflictRoute::pending_tactical, false, false}));
+        must(game.queue_conflict(conflict, {cp::ConflictRoute::pending_tactical, false}));
         for (unsigned step = 0; step < 4 && !game.has_pending_conflict_for_admission(); ++step) (void)must(game.step(executor));
         expect(game.pending_conflict() && game.pending_conflict()->id == conflict.id, "the ordinary conflict is the pending admission");
         const auto* retained = game.galaxy().pending_native_invasion();

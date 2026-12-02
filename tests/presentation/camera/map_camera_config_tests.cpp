@@ -1,5 +1,6 @@
 #include "map_camera_test_support.hpp"
 
+#include <cmath>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -123,17 +124,18 @@ void test_config_override_parsing_rejects() {
                "<override tag=\"Tactical_Overview_Clicks\" value=\""
             + std::string(value) + "\"/></constant_overrides>";
     };
-    const auto overview = space_config(with_overrides(space_xml, overview_block("5")));
-    expect(overview && overview->overview_clicks == 5U && overview->constant_overrides.empty(),
+    const auto overview = space_config(with_overrides(space_xml, overview_block("half")));
+    expect(overview && overview->halve_overview_clicks && overview->constant_overrides.empty(),
            "space overview-only override parses independently of tactical constants");
-    for (const std::string_view value : {"0", "2.5", "1000001", "bad"}) {
+    // Owner #413 is relative to the authored count: a fixed count is refused.
+    for (const std::string_view value : {"5", "0", "2.5", "1000001", "bad", "Half"}) {
         expect(!space_config(with_overrides(space_xml, overview_block(value))),
-               "invalid space overview click count is refused");
+               "fixed or invalid space overview click value is refused");
     }
-    expect(!land_config(with_overrides(land_xml, overview_block("5"))),
+    expect(!land_config(with_overrides(land_xml, overview_block("half"))),
            "land overview count cannot be overridden by the space policy");
-    const std::string duplicate = replaced(overview_block("5"), "</constant_overrides>",
-        "<override tag=\"Tactical_Overview_Clicks\" value=\"5\"/></constant_overrides>");
+    const std::string duplicate = replaced(overview_block("half"), "</constant_overrides>",
+        "<override tag=\"Tactical_Overview_Clicks\" value=\"half\"/></constant_overrides>");
     expect(!space_config(with_overrides(space_xml, duplicate)), "duplicate overview count is refused");
 }
 
@@ -383,9 +385,9 @@ void test_committed_m1_configs_parse() {
     const auto coruscant = eawr::viewer::parse_map_camera_config(read("coruscant-space-map-camera.xml"),
         "data/art/maps/_mp_space_coruscant.ted",
         "91a1fd50ae8ac521e43773f60a3743d64eceb3a00736d80f0ae2234d95108286", camera::Mode::space);
-    // #390: the close-zoom override block (checked in test_space_close_zoom_and_depth_floor).
-    expect(coruscant.has_value() && coruscant.value().constant_overrides.size() == 3
-           && coruscant.value().overview_clicks == 5U
+    // The overview policy remains while camera limits come from data.
+    expect(coruscant.has_value() && coruscant.value().constant_overrides.empty()
+           && coruscant.value().halve_overview_clicks && coruscant.value().owner_opening
            && coruscant.value().bindings_path == "space-map-camera-bindings.json",
            "Coruscant space camera config parses");
     if (coruscant) {
@@ -398,10 +400,100 @@ void test_committed_m1_configs_parse() {
         close(coruscant.value().target_x, 4118.37F, "Coruscant local spawn X", 0.01F);
         close(coruscant.value().target_y, -4976.0F, "Coruscant local spawn Y");
         close(coruscant.value().yaw_degrees, 0.0F, "Coruscant Space_Mode yaw default");
-        // Project deviations (owner): distance 1200 (#337/#348), a bit further out than FoC's
-        // Distance_Default 1000, of the project range 100..1900 (#390; FoC's is 200..1900).
-        close(coruscant.value().zoom, 1100.0F / 1800.0F, "Coruscant opens at distance 1200", 1e-6F);
     }
+}
+
+// Owner deviations #348 (open further out) and #413 (half the overview clicks), not retail:
+// both follow the authored data, so stock gives today's 1200 and 5 and a mod's values move them.
+void test_owner_deviations_follow_the_data() {
+    using eawr::viewer::owner_opening_zoom;
+    using eawr::viewer::owner_overview_clicks;
+    camera::Constants stock{};
+    stock.distance_min = 200.0F;
+    stock.distance_max = 1900.0F;
+    stock.distance_default = 1000.0F;
+    // Stock Space_Mode: exactly the fraction the configs pinned before (1000 / 1700, distance 1200).
+    expect(owner_opening_zoom(stock) == 1000.0F / 1700.0F, "stock opens at exactly 1200 of 200..1900");
+    expect(eawr::viewer::owner_opening_distance_ratio == 1.2F, "one named #348 ratio");
+
+    auto mod = stock;
+    mod.distance_min = 300.0F;
+    mod.distance_max = 3000.0F;
+    mod.distance_default = 1500.0F;
+    close(owner_opening_zoom(mod), (1800.0F - 300.0F) / 2700.0F, "mod default and range move the opening");
+    mod.distance_max = 1000.0F;
+    mod.distance_default = 900.0F;
+    expect(owner_opening_zoom(mod) == 1.0F, "default x ratio past Distance_Max clamps to the maximum");
+    mod.distance_default = 2000.0F;
+    expect(owner_opening_zoom(mod) == 1.0F, "default above the range clamps to the maximum");
+    mod.distance_default = 100.0F;
+    expect(owner_opening_zoom(mod) == 0.0F, "default below the range clamps to the minimum");
+    expect(eawr::viewer::resolve_owner_opening(stock).diagnostic.empty(), "stock opening needs no diagnostic");
+
+    // Use_Splines on Space_Mode: the opening inverts the camera's own spline distance.
+    auto spline = stock;
+    spline.use_splines = true;
+    spline.near_clip = 1.0F;  // camera::solve validates the whole set; the rest of `stock` is already valid
+    spline.far_clip = 100000.0F;
+    spline.distance_spline = {{0.0F, 200.0F}, {0.25F, 1100.0F}, {0.6F, 1300.0F}, {1.0F, 1900.0F}};
+    spline.pitch_spline = {{0.0F, 30.0F}, {1.0F, 50.0F}};
+    const auto curved = eawr::viewer::resolve_owner_opening(spline);
+    expect(curved.diagnostic.empty(), "a monotonic spline reaches the target without a diagnostic");
+    const auto curved_state = camera::solve(spline, curved.zoom);
+    expect(curved_state.has_value(), "the spline opening solves");
+    if (curved_state) close(curved_state.value().distance, 1200.0F, "the spline opening is at 1000 x 1.2", 0.01F);
+    expect(std::abs(curved.zoom - 0.425F) < 1.0e-4F, "the spline opening is the spline's fraction, not the linear one");
+    expect(std::abs(curved.zoom - 1000.0F / 1700.0F) > 0.1F, "the linear fraction would give the wrong opening");
+
+    auto falling = spline;
+    falling.distance_spline = {{0.0F, 1900.0F}, {0.5F, 1500.0F}, {1.0F, 200.0F}};
+    const auto reversed = eawr::viewer::resolve_owner_opening(falling);
+    const auto reversed_state = camera::solve(falling, reversed.zoom);
+    expect(reversed.diagnostic.empty() && reversed_state.has_value(), "a falling spline is monotonic too");
+    if (reversed_state) close(reversed_state.value().distance, 1200.0F, "a falling spline opens at 1200", 0.01F);
+
+    auto bent = spline;
+    bent.distance_spline = {{0.0F, 200.0F}, {0.3F, 1600.0F}, {0.7F, 400.0F}, {1.0F, 1900.0F}};
+    const auto refused = eawr::viewer::resolve_owner_opening(bent);
+    expect(!refused.diagnostic.empty() && refused.diagnostic.find("not monotonic") != std::string::npos
+           && refused.diagnostic.find("Distance_Default 1000") != std::string::npos,
+           "a non-monotonic spline logs one diagnostic naming the mod value");
+    expect(refused.zoom == 0.0F || refused.zoom == 1.0F, "a non-monotonic spline clamps to an end");
+    expect(refused.zoom == 1.0F, "the nearest end to 1200 is zoom 1 (1900) rather than zoom 0 (200)");
+
+    auto short_reach = spline;
+    short_reach.distance_spline = {{0.0F, 200.0F}, {1.0F, 900.0F}};
+    const auto unreachable = eawr::viewer::resolve_owner_opening(short_reach);
+    expect(unreachable.zoom == 1.0F && unreachable.diagnostic.find("does not reach") != std::string::npos,
+           "a spline that stops short of the target clamps to its far end and says so");
+
+    MapCameraConfig fixed;
+    fixed.zoom = 0.25F;
+    expect(eawr::viewer::map_opening_zoom(fixed, stock) == 0.25F, "a numeric zoom stays as authored");
+    fixed.owner_opening = true;
+    expect(eawr::viewer::map_opening_zoom(fixed, stock) == 1000.0F / 1700.0F, "owner-opening resolves from data");
+
+    expect(owner_overview_clicks(10) == 5U, "stock 10 overview clicks become 5");
+    expect(owner_overview_clicks(1) == 1U, "one click stays one");
+    expect(owner_overview_clicks(2) == 1U, "two clicks become one");
+    expect(owner_overview_clicks(3) == 2U, "odd counts round half up");
+    expect(owner_overview_clicks(7) == 4U, "a mod's 7 becomes 4");
+    expect(owner_overview_clicks(16) == 8U, "a mod's 16 becomes 8");
+
+    // The keyword parses only for space; land keeps a numeric zoom.
+    const std::string space_xml = read("space-map-camera.xml");
+    const auto keyword = space_config(replaced(space_xml, "zoom=\"0.5\"", "zoom=\"owner-opening\""));
+    expect(keyword && keyword->owner_opening, "space owner-opening parses");
+    const std::string land_xml = read("map-camera.xml");
+    const auto land_zoom = land_xml.find(" zoom=\"");
+    expect(land_zoom != std::string::npos, "land config names a zoom");
+    if (land_zoom != std::string::npos) {
+        std::string land_keyword = land_xml;
+        const auto value_end = land_keyword.find('"', land_zoom + 7);
+        land_keyword.replace(land_zoom + 7, value_end - (land_zoom + 7), "owner-opening");
+        expect(!land_config(land_keyword), "land refuses owner-opening");
+    }
+    expect(!space_config(replaced(space_xml, "zoom=\"0.5\"", "zoom=\"owner\"")), "unknown zoom keyword refuses");
 }
 
 } // namespace eawr_map_camera_test

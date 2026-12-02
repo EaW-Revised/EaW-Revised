@@ -227,6 +227,17 @@ void direct(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& 
         "completion clears transition before reward consumers");
     expect(game.galaxy().snapshot()->player_economy()->players[0].credits == f(1025), "current first benefiting faction receives one-time reward rather than acting owner");
     expect(done->planet_entitlements[0].build_unlocks == std::vector<gc::TypeId>{unlock}, "full64 build unlock is planet local");
+    {
+        // #9101: shadow admission on the async AI lane shell reads the planet build unlocks (corruption_local_unlocks), which a
+        // corruption completes after the start: a refreshed shell must hold the live entitlements, not the tick-0 (empty) ones.
+        auto shell = take(gc::GalacticSession::create_lane_shell(game.galaxy()));
+        expect(shell.ability_state() && shell.ability_state()->planet_entitlements != done->planet_entitlements,
+            "a new lane shell does not hold the unlock yet (it is built from the setup)");
+        take(shell.refresh_lane(game.galaxy()));
+        const auto* after = shell.ability_state();
+        expect(after && after->planet_entitlements == done->planet_entitlements,
+            "a refreshed lane shell holds the build unlocks a corruption completed after the start");
+    }
     expect(game.return_state().upgrades.size() == 3, "both players automatic and beneficiary tactical upgrade reach shared planet-held return ledger");
     const auto cash = game.galaxy().snapshot()->player_economy()->players[0].credits;
     for (int i = 0; i < 5; ++i) (void)take(game.step(pool));

@@ -536,13 +536,10 @@ void build_battle_overlay(HudState& state, const vfs::Vfs& filesystem, const dat
         return text(data::ui::to_utf8(entry->value));
     };
     // TM-09: the pause text and its button take the pause shell's text components' faces
-    // (text_attack, attack_button: EmpireAtWar-Medium 7 in FoC).
+    // (text_attack, attack_button: EmpireAtWar-Medium 7 in FoC); #9082 HCB-78: without one, the command bar default.
     const auto component_font = [&](const std::string_view name) -> std::pair<std::string, std::int32_t> {
-        const data::ui::CommandBarComponent* component = catalog.find(name);
-        if (component == nullptr) return {"EmpireAtWar-Medium", 7};
-        const auto faces = component->list(data::ui::Field::font_name);
-        return {faces.empty() ? std::string("EmpireAtWar-Medium") : faces.front(),
-                component->integer(data::ui::Field::font_point_size).value_or(7)};
+        auto font = model::command_component_font(catalog.find(name), state.message_looks);
+        return {std::move(font.face), font.point_size};
     };
     for (std::size_t index = 0; index < state.world_group_fonts.size(); ++index) {
         const auto [face, points] = component_font(index == 0 ? "st_grab_bar" : "st_control_group");

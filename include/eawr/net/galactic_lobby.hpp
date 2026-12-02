@@ -32,17 +32,16 @@ inline constexpr std::string_view galactic_lobby_options_tag = "gc";
 [[nodiscard]] std::string galactic_prepare_wait_text(bool host_waits, std::uint64_t elapsed_seconds);
 // Added once, to the host's first preparation line in chat: the room refuses changes until preparation ends.
 inline constexpr std::string_view galactic_prepare_locked_note = "Room locked while preparing.";
-inline constexpr unsigned galactic_lobby_options_version = 2;
+inline constexpr unsigned galactic_lobby_options_version = 3; // DC-7 #8374: gc3 adds the host's cheats flag
 // Stock MP_Default_Allow_Auto_Resolve (WAR-01): 0 always, 1 never, 2 ask, 3 overwhelming odds.
 inline constexpr std::uint32_t galactic_lobby_default_auto_resolve = 2;
 inline constexpr std::uint32_t galactic_lobby_max_auto_resolve = 3;
 // Battle-vote timeout, a host setting (#6156, owner D9): seconds a battle vote waits between different human sides. A room's
-// default is 30 whatever pending-battle timeout constant the data authors (owner decision D11, 2026-11-23, a deliberate
-// deviation from retail's constant 15). The host may choose 5 to 120. Players on one side never vote against a clock
+// default is the campaign data's vote-timeout GameConstants tag (a mod overrides it; see the vote walk, WAR-74). Owner decision
+// 2026-11-30 retired D11's fixed project default. The host's range is below. Players on one side never vote against a clock
 // (GameSession::untimed_votes).
 inline constexpr std::uint32_t galactic_lobby_min_vote_timeout = 5;
 inline constexpr std::uint32_t galactic_lobby_max_vote_timeout = 120;
-inline constexpr std::uint32_t galactic_lobby_default_vote_timeout = 30;
 [[nodiscard]] constexpr std::uint32_t galactic_lobby_clamp_vote_timeout(const std::int64_t seconds) noexcept {
     return seconds < galactic_lobby_min_vote_timeout ? galactic_lobby_min_vote_timeout
         : seconds > galactic_lobby_max_vote_timeout ? galactic_lobby_max_vote_timeout : static_cast<std::uint32_t>(seconds);
@@ -115,14 +114,18 @@ struct GalacticLobbyOptions {
     // applied by the arbitration slice (GCMP-06).
     std::uint32_t auto_resolve{galactic_lobby_default_auto_resolve};
     // Seconds a battle vote waits between different human sides (#6156). The host sets it, every peer arms the same tick
-    // count from it. A new room starts at the campaign's own constant when it states one (clamped to the host range), else
-    // the retail 15. A resumed save shows the value it recorded, which can lie outside the host range.
-    std::uint32_t vote_timeout{galactic_lobby_default_vote_timeout};
+    // count from it. A new room starts at the campaign data's vote-dialog tag AutoResolveVoteDefaultTimeOut (owner decision
+    // 2026-11-30; bounded by the roster maximum, not by the host range). A resumed save shows the value it recorded, which can lie outside the host range.
+    std::uint32_t vote_timeout{}; // set from the campaign data by default_galactic_lobby_options
+    // DC-7 #8374: the lobby host's "cheats permitted" setting, the ONE input for a multiplayer campaign's debug-command
+    // permission (GalacticSetup::debug_commands, which GC battles also take as their tactical permission). Off by
+    // default; carried in the roster and the setup offer, fixed at Start, and a resumed save shows the value it recorded.
+    bool cheats_permitted{};
     std::vector<GalacticLobbyRow> rows;
     friend bool operator==(const GalacticLobbyOptions&, const GalacticLobbyOptions&) = default;
 };
 
-// Canonical text, same style as the skirmish v1 codec: `gc2 <delay> <seed> <auto resolve> <vote timeout> <custom> <credits>
+// Canonical text, same style as the skirmish v1 codec: `gc3 <delay> <seed> <auto resolve> <vote timeout> <cheats> <custom> <credits>
 // <start tech> <max tech> <heroes> "<difficulty>" <row count>` then per row `<player> <faction id> <flags>
 // "<faction>" <human> <dropout>`. Decode accepts only bytes that re-encode to themselves; an unknown version is
 // refused by name.

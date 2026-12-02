@@ -43,7 +43,7 @@ struct SavedGameFile final {
     std::uint64_t completed_tick{}, galactic_frame{}, bytes{};
     bool child{};            // saved during a tactical battle
     bool skirmish{};         // #3989: a skirmish battle save
-    bool cheated{};          // DC-4 #8372: the battle used debug commands
+    bool cheated{};          // DC-4 #8372 / DC-3 #8377: the save used debug commands (battle or galaxy)
     std::string problem;     // why the file cannot be read; empty when it parses
 };
 

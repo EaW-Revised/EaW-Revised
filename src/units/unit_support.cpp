@@ -221,6 +221,7 @@ constexpr std::string_view combat_scalars[] = {
     "Allow_Reinforcement_Percentage_Normalized", // #530 PU-21
     "FormationMinimumSideError",          // #599
     "FormationMaximumSideError",          // #599
+    "SpaceIdleMovementSpeed",             // WSQ-05 (#8117)
 };
 
 // LMF-02..LMF-05: the game constants a land group move reads (docs/behaviour/walks/land-pathing.md). Land tables only, and
@@ -514,6 +515,14 @@ void Object::note_duplicates(Report& report) const {
                         " times in one layer; the last non-placeholder occurrence is used");
         }
     }
+}
+
+AuthoredSource authored_source(const data::SourceLocation& source) {
+    return {source.logical_path, source.layer_id, source.line};
+}
+
+AuthoredSource authored_source(const Object& object) {
+    return object.layers.empty() ? AuthoredSource{} : authored_source(object.layers.front()->root.source);
 }
 
 std::optional<Object> resolve(const data::Catalog& catalog, const std::string_view id,
@@ -852,6 +861,8 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
     record(report, document.value());
     const auto& root = document.value().root;
     data::tag_trace::document(root);
+    const auto& constants_document = document.value().source; // the document names the file (no line)
+    tables.constants_file = {constants_document.logical_path, constants_document.layer_id, 0};
     if (const auto* node = last_child(root, "ShouldDisplayPredictionPaths")) {
         const auto text = lower(trim(node->raw_text));
         tables.constants.prediction_paths = text == "yes" || text == "true" || text == "1";
@@ -861,6 +872,8 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             && (tables.domain != sim::tactical::BattleDomain::space
                 || std::none_of(tables.units.begin(), tables.units.end(), [](const auto& unit) { return unit.under_construction; })))
             continue; // WCC-41: no affected recipient in this content selection; preserve its identity.
+        // WSQ-05: only the space craft idle reads it; land content keeps its identity.
+        if (space_tag == "SpaceIdleMovementSpeed" && tables.domain != sim::tactical::BattleDomain::space) continue;
         const auto tag = domain_variant(tables.domain, space_tag); // BF-2: land reads its own multipliers
         NamedConstant constant{std::string(tag), std::nullopt, {}};
         const auto* node = last_child(root, tag);
@@ -888,7 +901,8 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             continue;
         }
         if (node == nullptr && (tag == "MP_Default_Start_Tech_Level" || tag == "MP_Default_Max_Tech_Level"
-            || tag == "Credit_Cap_Per_Planet" || tag == "Space_Station_Destruction_Forces_Retreat")) continue;
+            || tag == "Credit_Cap_Per_Planet" || tag == "Space_Station_Destruction_Forces_Retreat"
+            || tag == "SpaceIdleMovementSpeed")) continue; // WSQ-05: optional; the debug build's initializer is 1
         if (node == nullptr) {
             report.missing("GameConstants", constant.tag, {}, "required constant is absent");
         } else {
@@ -959,6 +973,10 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             tables.constants.scalars.push_back(std::move(constant));
         }
     }
+    // #9052: each read scalar's authored node, for the motion notes (diagnostic provenance only).
+    for (const auto& constant : tables.constants.scalars)
+        if (const auto* node = last_child(root, constant.tag))
+            tables.constant_sources.push_back({constant.tag, authored_source(node->source)});
     std::set<std::pair<std::string, std::string>> present;
     for (const auto& child : root.children) {
         // WGCH-65: preserve category mappings separately for each tactical mode.

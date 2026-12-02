@@ -2,18 +2,21 @@
 
 [All areas and legend](README.md)
 
-| Status | Space skirmish | Everything |
-|---|---:|---:|
-| applied | 1119 | 1119 |
-| partial | 731 | 731 |
-| todo | 4583 | 4583 |
-| presentation-later | 0 | 430 |
-| foc-ignores | 165 | 165 |
-| deferred | 33 | 33 |
-| by-design | 8 | 8 |
-| land-or-galactic | 0 | 58 |
-| multiplayer | 0 | 0 |
-| **Total** | **6639** | **7127** |
+| Status | Pairs |
+|---|---:|
+| applied | 1249 |
+| &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 118 |
+| partial | 730 |
+| todo | 4456 |
+| &nbsp;&nbsp;todo: checked and missing | 1073 |
+| &nbsp;&nbsp;todo: not checked yet | 3383 |
+| presentation-later | 428 |
+| foc-ignores | 165 |
+| deferred | 33 |
+| by-design | 8 |
+| land-or-galactic | 58 |
+| multiplayer | 0 |
+| **Total** | **7127** |
 
 Tables group the exact object class families listed together in the registry. Object kinds
 are station, ship, squadron or craft when specified; an empty kind list means the whole
@@ -79,10 +82,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Death_SFXEvent_Start_Die | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Dense_FOW_Reveal_Range_Multiplier | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | GUI_Bracket_Height | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| GUI_Bracket_Size | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| GUI_Bracket_Size | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | none recorded | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | GUI_Bracket_Width | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp); whole class (src/presentation/ui/minimap.cpp) | MM-06; MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_Damage_SFX | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_FOW_Reveal_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -95,29 +98,29 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Occlusion_Silhouette_Enabled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Assist_Attack | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Assist_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Attack | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Started | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Build_Cancelled | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-61 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Complete | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Started | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Engine_Idle_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Engine_Moving_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Fire | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Fire | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-07, BA-14 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Fleet_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Guard | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Select | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Tactical_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Tactical_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Tactical_Build_Started | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Move | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Select | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-21 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Tactical_Build_Cancelled | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-61 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Tactical_Build_Complete | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-60 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Tactical_Build_Started | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-60 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Unit_Lost | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Specific_Death_Anim_Index | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SurfaceFX_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Weather_Category | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## AssistanceCompany
@@ -235,7 +238,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## CaptureableShip, Generic_Structure, HeroUnit, Mission_Object, SecondaryStructure, SpaceBuildable, SpecialStructure, Template, TransportUnit, UnderConstructionShip, Yoden_SpaceProp
 
@@ -778,7 +781,6 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Guard | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Health_Critical_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Health_Low_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Hero_Respawned | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Unit_Lost | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Show_Hero_Head | partial | loaded space battle tray identities (apps/viewer/src/battle_input_cards.cpp); first admitted carried space hero head, visible standalone space heroes (apps/viewer/src/world_ui_groups.cpp); missing: land and stacked carried hero heads, objects outside the loaded space unit closure and land trays | WHE-80; WHE-45, WHE-47, WU-47, WU-48 | 6215 | apps/viewer/src/battle_input_cards.cpp; apps/viewer/src/world_ui_groups.cpp | Existing world identity admits visible standalone heroes and the first eligible carried head; named identity or an authored head also admits the space tray portrait. Team members retain the exclusive team identity (WU-47/48, WHE-80, HUD-MOD-02).; basis: reviewed |
 | Show_Name | deferred | application not recorded | — | 7651 | — | debug perception overlay only (WGUI-97 context); no player-visible tactical consumer. Prerequisite: the debug overlay.; WGUI-97: debug build object-name initialization and successful shown-perception producer; ordinary tactical labels are not this channel.; basis: reviewed |
@@ -859,6 +861,12 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | — | apps/viewer/src/battle_audio_prepare.cpp | basis: reviewed |
+
+## Container, HeroUnit, SpaceUnit, Squadron, Template, TransportUnit, UniqueUnit
+
+| Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
+|---|---|---|---|---|---|---|
+| SFXEvent_Hero_Respawned | applied | galactic due hero placements (apps/viewer/src/galactic/galactic_audio.cpp) | WGM-136 | — | apps/viewer/src/galactic/galactic_audio.cpp | Galactic only: a due hero placement for the local owner requests the scheduled type's own cue, unattached (WGM-136). Never a space-skirmish trigger; a paid replacement or a normal arrival does not request it.; basis: reviewed |
 
 ## Container, HeroUnit, UniqueUnit
 
@@ -946,10 +954,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Land_Model_Anim_Override_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Specific_Death_Anim_Index | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Specific_Death_Anim_Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Specific_Death_Anim_Type | applied | whole class (apps/viewer/src/live_session_death.cpp) | UA-08 | 6215 | apps/viewer/src/live_session_death.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | xxxSpace_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## Death_Clone
@@ -1184,8 +1192,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Scale_Factor | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | AV-05, R-ROT-01 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Faction
 
@@ -1383,9 +1391,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Ambient_Moving_Min_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Attack | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Attack_Hardpoint | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-25 | 6215 | apps/viewer/src/battle_audio_events.cpp | The acknowledgement reads the speaker's effective type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
-| SFXEvent_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Started | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Build_Cancelled | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-61 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Complete | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Started | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Engine_Cinematic_Focus_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Engine_Idle_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Engine_Moving_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -1401,8 +1409,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Select | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-21 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Unit_Lost | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-65 | 6215 | apps/viewer/src/battle_audio_events.cpp | The loss cue reads the dying unit's effective type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | Show_Hero_Head | partial | loaded space battle tray identities (apps/viewer/src/battle_input_cards.cpp); first admitted carried space hero head, visible standalone space heroes (apps/viewer/src/world_ui_groups.cpp); missing: land and stacked carried hero heads, objects outside the loaded space unit closure and land trays | WHE-80; WHE-45, WHE-47, WU-47, WU-48 | 6215 | apps/viewer/src/battle_input_cards.cpp; apps/viewer/src/world_ui_groups.cpp | Existing world identity admits visible standalone heroes and the first eligible carried head; named identity or an authored head also admits the space tray portrait. Team members retain the exclusive team identity (WU-47/48, WHE-80, HUD-MOD-02).; basis: reviewed |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## GameConstants
 
@@ -1432,8 +1440,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | CB_Flash_Duration | todo | application not recorded | — | 653 | — | sk-tagrev B1 10-25: confirmed gap &#91;vfx-models&#93;: no reader under src/apps/include.; basis: reviewed |
 | CB_Movie_Color | partial | campaign space briefing movies (src/presentation/godot/ui/movie_player.cpp); missing: galactic corruption and story movie producers | SND-69 | 1669 | src/presentation/godot/ui/movie_player.cpp | basis: reviewed |
 | CB_Movie_Offset | partial | campaign space briefing movies (src/presentation/godot/ui/movie_player.cpp); missing: galactic corruption and story movie producers | SND-69 | 1669 | src/presentation/godot/ui/movie_player.cpp | basis: reviewed |
-| Command_Bar_Default_Font_Name | todo | application not recorded | — | 653 | — | sk-tagrev B1 10-25: confirmed gap &#91;hud-radar&#93;: no reader under src/apps/include.; basis: reviewed |
-| Command_Bar_Default_Font_Size | presentation-later | application not recorded | — | 828 | — | debug build: read only by the default font size of UI text components |
+| Command_Bar_Default_Font_Name | applied | whole class (src/presentation/ui/battle_messages.cpp) | HCB-78 | 9082 | src/presentation/ui/battle_messages.cpp | debug build: text components without a Font_Name make the command bar default font from it (&#35;9082); basis: reviewed |
+| Command_Bar_Default_Font_Size | applied | whole class (src/presentation/ui/battle_messages.cpp) | HCB-78 | 9082 | src/presentation/ui/battle_messages.cpp | debug build: read only by the default font size of UI text components (&#35;9082); basis: reviewed |
 | Corruption_Line_Grow_Seconds | applied | observer-admitted galactic corruption (apps/viewer/src/galactic/corruption_particles.cpp); whole class (apps/viewer/src/galactic/scene_content.cpp) | WGP-20, WGP-21, WGP-49; WGP-20, WGP-21, WGP-49 | — | apps/viewer/src/galactic/corruption_particles.cpp; apps/viewer/src/galactic/scene_content.cpp | basis: reviewed |
 | Corruption_Line_Radius | applied | observer-admitted galactic corruption (apps/viewer/src/galactic/corruption_particles.cpp); whole class (apps/viewer/src/galactic/scene_content.cpp) | WGP-20, WGP-21, WGP-49; WGP-20, WGP-21, WGP-49 | — | apps/viewer/src/galactic/corruption_particles.cpp; apps/viewer/src/galactic/scene_content.cpp | basis: reviewed |
 | Corruption_Line_Start_End_Offset | applied | observer-admitted galactic corruption (apps/viewer/src/galactic/corruption_particles.cpp); whole class (apps/viewer/src/galactic/scene_content.cpp) | WGP-20, WGP-21, WGP-49; WGP-20, WGP-21, WGP-49 | — | apps/viewer/src/galactic/corruption_particles.cpp; apps/viewer/src/galactic/scene_content.cpp | basis: reviewed |
@@ -1636,7 +1644,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SpaceFOWColor | applied | whole class (src/presentation/space/fog_field.cpp) | FW-01, FW-11 | — | src/presentation/space/fog_field.cpp | basis: auto |
 | SpaceFOWHeight | applied | whole class (src/presentation/camera/controller.cpp) | FW-01, FW-02, FW-03 | — | src/presentation/camera/controller.cpp | basis: auto |
 | SpaceFOWRegrowTime | applied | whole class (src/presentation/space/fog_field.cpp) | FW-05, RO-1, V-15 | — | src/presentation/space/fog_field.cpp | basis: auto |
-| SpaceIdleMovementSpeed | partial | ordinary space engine audio (apps/viewer/src/battle_audio_events.cpp); missing: locomotor movement implementation | BA-82 | 4532 | apps/viewer/src/battle_audio_events.cpp | Engine sound state compares published walk speed with the authored threshold; movement service is separate.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice.; basis: reviewed |
+| SpaceIdleMovementSpeed | partial | ordinary space engine audio (apps/viewer/src/battle_audio_events.cpp); teamless fighter-locomotor craft idle (src/sim/tactical/fighters_motion.cpp); missing: space formation idle movement and path speeds | BA-82; WSQ-05 | 4532 | apps/viewer/src/battle_audio_events.cpp; src/sim/tactical/fighters_motion.cpp | Engine sound state compares published walk speed with the authored threshold. &#35;8117: the teamless fighter-locomotor idle reads the loaded value unscaled (debug build; absent: the initializer 1). The other consumers (formation idle path, end-of-move and prediction speeds) remain; owning lane: SK.; basis: reviewed |
 | SpaceReinforceFeedbackOnlyWhileDragging | applied | whole class (apps/viewer/src/live_fog_view.cpp) | FW-23, WR-17 | — | apps/viewer/src/live_fog_view.cpp | — |
 | SpaceReinforceFOWColor | applied | whole class (src/presentation/space/fog_field.cpp) | FW-08, FW-11, FW-12, FW-22 | — | src/presentation/space/fog_field.cpp | basis: auto |
 | Speech_Text_Color | todo | application not recorded | — | 653 | — | Code review: confirmed gap; family=hud-radar. No named reader of Speech_Text_Color in src/, apps/ or include/; wire the authored value into the matching UI, path overlay or text presentation.; basis: reviewed |
@@ -1654,14 +1662,14 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Telekinesis_Transition_Time | todo | application not recorded | — | 653 | — | Code review: confirmed gap; family=vfx-models. No named reader of Telekinesis_Transition_Time in src/, apps/ or include/; wire the authored value into the class-specific model, animation or effect presentation.; basis: reviewed |
 | Telekinesis_Wobble_Cycle_Time | todo | application not recorded | — | 653 | — | Code review: confirmed gap; family=vfx-models. No named reader of Telekinesis_Wobble_Cycle_Time in src/, apps/ or include/; wire the authored value into the class-specific model, animation or effect presentation.; basis: reviewed |
 | Telekinesis_Wobble_Fade_Time | todo | application not recorded | — | 653 | — | Code review: confirmed gap; family=vfx-models. No named reader of Telekinesis_Wobble_Fade_Time in src/, apps/ or include/; wire the authored value into the class-specific model, animation or effect presentation.; basis: reviewed |
-| Text_Button_Default_Font_Name | todo | application not recorded | — | 653 | — | Code review: confirmed gap; family=hud-radar. No named reader of Text_Button_Default_Font_Name in src/, apps/ or include/; wire the authored value into the matching UI, path overlay or text presentation.; basis: reviewed |
-| Text_Button_Default_Font_Size | presentation-later | application not recorded | — | 828 | — | debug build: read only by the default font size of UI text-button components |
+| Text_Button_Default_Font_Name | applied | whole class (src/presentation/ui/battle_messages.cpp) | HCB-78 | 9082 | src/presentation/ui/battle_messages.cpp | debug build: first text button default font (&#35;9082); basis: reviewed |
+| Text_Button_Default_Font_Size | applied | whole class (src/presentation/ui/battle_messages.cpp) | HCB-78 | 9082 | src/presentation/ui/battle_messages.cpp | debug build: first text button default font (&#35;9082); basis: reviewed |
 | Text_Reveal_Rate | partial | story SCREEN_TEXT overlay reveal (apps/viewer/src/galactic/story_text_widget.cpp); missing: other listbox teletype consumers | GFC-40, WGP-129, WGP-197 | 653 | apps/viewer/src/galactic/story_text_widget.cpp | Authored rate drives wall-time wrapped-line reveal in the story overlay; zero and nonteletype remain distinct. The overlay still uses placeholder chrome; subtitle, type formatting, sound, category colour and expiry-clock qualification remain separate boundaries in WGP-197.; basis: reviewed |
 | Tool_Tip_Font_Name | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-52 | — | apps/viewer/src/world_ui_prepare.cpp | — |
 | Tool_Tip_Font_Size | applied | whole class (apps/viewer/src/world_ui_bars.cpp) | WU-52 | — | apps/viewer/src/world_ui_bars.cpp | — |
 | Tool_Tip_Small_Font_Name | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-52 | — | apps/viewer/src/world_ui_prepare.cpp | — |
 | Tool_Tip_Small_Font_Size | applied | whole class (apps/viewer/src/world_ui_bars.cpp) | WU-52 | — | apps/viewer/src/world_ui_bars.cpp | — |
-| Tooltip_Delay | partial | galactic construction tooltip (apps/viewer/src/galactic/galactic_hud.cpp); missing: other plain pointer tooltips | WGUI-40 | 653 | apps/viewer/src/galactic/galactic_hud.cpp | Applied to the construction hammer hover; other pointer tooltip consumers remain open. |
+| Tooltip_Delay | applied | galactic construction tooltip (apps/viewer/src/galactic/galactic_hud.cpp); menu, options and tactical HUD pointer tooltips (apps/viewer/src/skirmish_setup_mode.cpp); GameConstants reader (include/eawr/presentation/ui/tooltip_delay.hpp) | WGUI-40; WGUI-40; WGUI-40 | 9082 | apps/viewer/src/galactic/galactic_hud.cpp; apps/viewer/src/skirmish_setup_mode.cpp; include/eawr/presentation/ui/tooltip_delay.hpp | One shared reader (absent or malformed keeps the 500 ms debug-build constants reset, GHUD-S89); the menu mount sets gui/timers/tooltip_delay_sec, the galactic HUD gates its own hovers. The root window follows the setting once the engine reads it per tooltip timer (fork branch eawr/tooltip-delay-live, &#35;9082).; basis: reviewed |
 | Tractor_Beam_Color | applied | GameConstants (apps/viewer/src/battle_effects_projectiles.cpp) | TBF-01 | — | apps/viewer/src/battle_effects_projectiles.cpp | Simple tractor line: authored full width, byte RGB, complete fixed texture and serviced reverse highlights; TBF-01..03.; basis: reviewed |
 | Tractor_Beam_Frames | applied | GameConstants (apps/viewer/src/battle_effects_projectiles.cpp) | TBF-02, TBF-03 | — | apps/viewer/src/battle_effects_projectiles.cpp | Simple tractor line: authored full width, byte RGB, complete fixed texture and serviced reverse highlights; TBF-01..03.; basis: reviewed |
 | Tractor_Beam_Texture | applied | GameConstants (apps/viewer/src/battle_effects_projectiles.cpp) | TBF-01 | — | apps/viewer/src/battle_effects_projectiles.cpp | Simple tractor line: authored full width, byte RGB, complete fixed texture and serviced reverse highlights; TBF-01..03.; basis: reviewed |
@@ -1779,7 +1787,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Death_Explosions_End | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Encyclopedia_Good_Against | partial | land battle objects (src/presentation/ui/hud_shell.cpp); missing: land battle consumers (see note) | none recorded | 3776 | src/presentation/ui/hud_shell.cpp | land HUD (sync_cards in map_mode_land_live.cpp) shares the encyclopedia hover card via BattleInput::encyclopedia_unit; unverified that every carrier type is hoverable on land; basis: reviewed |
 | Encyclopedia_Vulnerable_To | partial | land battle objects (src/presentation/ui/hud_shell.cpp); missing: land battle consumers (see note) | none recorded | 3776 | src/presentation/ui/hud_shell.cpp | land HUD (sync_cards in map_mode_land_live.cpp) shares the encyclopedia hover card via BattleInput::encyclopedia_unit; unverified that every carrier type is hoverable on land; basis: reviewed |
-| GUI_Bounds_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| GUI_Bounds_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp); whole class (apps/viewer/src/world_ui_prepare.cpp) | WSU-36, WSU-54, WU-18; WU-11 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | GUI_Bracket_Height | foc-ignores | application not recorded | — | — | — | debug build HUD-E03: exact tag-table and defined-name lookups find no object-definition parser entry; shared parser is independent of element label (HUD-MOD-04, SG-CLS-01).; basis: reviewed |
 | GUI_Bracket_Size | partial | loaded space tactical brackets (apps/viewer/src/world_ui_prepare.cpp); missing: objects without an admitted space bracket and other modes | HUD-MOD-02, WU-11 | 6215 | apps/viewer/src/world_ui_prepare.cpp | Existing generic effective-type reader selects WU-11 bracket artwork for the loaded space closure; class labels do not require separate readers. This does not admit every authored object to presentation.; basis: reviewed |
 | GUI_Bracket_Width | foc-ignores | application not recorded | — | — | — | debug build HUD-E03: exact tag-table and defined-name lookups find no object-definition parser entry; shared parser is independent of element label (HUD-MOD-04, SG-CLS-01).; basis: reviewed |
@@ -1787,7 +1795,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Holster_Drawn_Bone_Translation | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Holster_Holstered_Bone_Translation | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Idle_Chase_Range | todo | application not recorded | — | 3776 | — | Read into the land unit tables by shoot PR 1 (load_land_body, src/units/unit_tables_land.cpp) and bound into the land start content; the land step applies it in shoot PR 3 (docs/behaviour/walks/land-combat.md LC-26..36). |
-| Is_Visible_On_Enemy_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Is_Visible_On_Enemy_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_Damage_SFX | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_Model_Anim_Override_Name | applied | whole class (src/scene/scene_build.cpp) | UA-01 | — | src/scene/scene_build.cpp | basis: auto |
 | Land_Terrain_Model_Mapping | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -1834,7 +1842,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SurfaceFX_Name | todo | application not recorded | — | 3228 | — | LC-16: missing surface-state component (G3); no code reads the tag; basis: reviewed |
 | Unit_Abilities_Data/Unit_Ability/GUI_Activated_Ability_Name | todo | application not recorded | — | 3776 | — | Parsed on main but no land sim reader found (land sim files have no ability use); todo until a land apply PR; basis: reviewed |
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated/@Editor_Ignore | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_Special_Ability_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Walk_Animation_Speed | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | Weather_Category | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -2761,7 +2769,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Dynamic_Transform_Start_Color | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Dynamic_Transform_Start_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_FOW_Reveal_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Mouse_Collide_Override_Sphere_Radius | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -2770,12 +2778,12 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Occlusion_Silhouette_Enabled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Moving | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Moving_Max_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Moving_Min_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Weather_Category | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Wind_Disturbance_Radius | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Wind_Disturbance_Sphere_Alpha | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -2795,16 +2803,16 @@ and are plain numbers. Code locations are repository paths without identifier an
 | GUI_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | GUI_Offset | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | GUI_Velocity | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | No_Colorization_Color | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Play_SFXEvent_On_Sighting | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Radar_Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Radar_Icon_Scale_Land | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Radar_Icon_Scale_Space | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Radar_Icon_Scale_Space | applied | whole class (src/presentation/ui/minimap.cpp) | MM-17 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Radar_Icon_Size | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Selt_Destruct_SFXEvent_Start_Die | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Loop | todo | application not recorded | — | 6215 | — | Reviewed 11-18: parser entry present; the type getter is called only from the object database parse (load time) and a headless search finds no runtime space attachment caller (SND-U05 stays open). Owning lane: SK.; basis: reviewed |
@@ -2820,16 +2828,16 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Engine_Cinematic_Focus_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Engine_Idle_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Engine_Moving_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Fire | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Group_Attack | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Group_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Fire | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-07, BA-14 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Group_Attack | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Group_Move | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Guard | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Hardpoint_Destroyed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Health_Critical_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Health_Low_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Move_Into_Asteroid_Field | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Move_Into_Nebula | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Select | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Select | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-21 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Stop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Tactical_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Tactical_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -2838,7 +2846,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Surface_Bombardment_Capable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated/@Editor_Ignore | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_Special_Ability_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Visible_On_Radar_When_Fogged | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
@@ -3071,7 +3079,6 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Engine_Cinematic_Focus_Loop | todo | application not recorded | — | 3776 | — | no land SFX dispatch on main; basis: reviewed |
 | SFXEvent_Guard | todo | application not recorded | — | 653 | — | Mixed ground/space, space carriers on HeroUnit: Boba_Fett, Boba_Fett_NoStealth, Bossk, Captain_Piet, Chewbacca, Commander_Akbar, Darth_Vader, Darth_Vader_Bounty_Hunter_Immune (+15 more). Mixed ground/space, space carriers on HeroUnit: Captain_Piet, Commander_Akbar, Luke_Skywalker. Code review: confirmed gap; family=audio. BattleAudio::respond plays deployed-unit guard responses; HeroUnit is carried metadata in Loader::load_unit, so its own guard cue has no deployed tactical speaker.; basis: reviewed |
 | SFXEvent_Hardpoint_Destroyed | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-64 | 6215 | apps/viewer/src/battle_audio_events.cpp | The local-owner hardpoint-loss cue reads the destroyed hardpoint's parent type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
-| SFXEvent_Hero_Respawned | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Holster_Weapon | todo | application not recorded | — | 3776 | — | Only listed in engine-tags.json; no land-path reader or walk rule applies it.; basis: reviewed |
 | SFXEvent_Move_Into_Asteroid_Field | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Move_Into_Nebula | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -3181,7 +3188,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Dense_FOW_Reveal_Range_Multiplier | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_FOW_Reveal_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Land_Model_Anim_Override_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -3191,7 +3198,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Occlusion_Silhouette_Enabled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | SFXEvent_Ambient_Moving | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | SFXEvent_Ambient_Moving_Max_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -3565,20 +3572,20 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Scale_Factor | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | AV-05, R-ROT-01 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Ambient_Loop | todo | application not recorded | — | 6215 | — | Reviewed 11-18: parser entry present; the type getter is called only from the object database parse (load time) and a headless search finds no runtime space attachment caller (SND-U05 stays open). Owning lane: SK.; basis: reviewed |
 | SFXEvent_Debug_Test_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## MarkerMode
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Scale_Factor | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | AV-05, R-ROT-01 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## MarkerReinforcement
@@ -3589,15 +3596,15 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Control_Point_Domination_Condition_Relevant | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | End_Control_Transition_Radar_Event | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Initial_State_Visible_Under_FOW | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_FOW_Reveal_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Last_State_Visible_Under_FOW | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Radar_Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Radar_Icon_Size | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Radar_Icon_Name | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Radar_Icon_Size | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06, MM-08 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Radar_Range_Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Radar_Show_Facing | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Radar_Show_Facing | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Scale_Factor | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | AV-05, R-ROT-01 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Tooltip_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
@@ -3607,18 +3614,18 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Begin_Control_Transition_Radar_Event | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | End_Control_Transition_Radar_Event | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Radar_Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Radar_Icon_Size | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Radar_Icon_Name | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Radar_Icon_Size | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06, MM-08 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Scale_Factor | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | AV-05, R-ROT-01 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## MarkerToRemove
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Scale_Factor | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | AV-05, R-ROT-01 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## Material
@@ -5464,7 +5471,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Reflection_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## Props_Space, Props_Space_Asteroids, Props_Space_Moon, Props_Space_Nebula, Props_Space_Planets, Props_Space_Structure, SpaceBuildable, SpaceProp_LowOrbit, SpaceProp_Obstacle, SpaceProp_Planet, SpaceProp_PlanetScape, SpecialStructure, Template, Yoden_SpaceProp
@@ -5485,7 +5492,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Space_Low_Orbit
 
@@ -5496,7 +5503,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | In_Background | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Space_Moon
 
@@ -5505,7 +5512,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | In_Background | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Space_Nebula
 
@@ -5513,7 +5520,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Space_Planets
 
@@ -5522,7 +5529,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | In_Background | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Space_Stations
 
@@ -5534,7 +5541,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Hardpoint_Destroyed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Space_Structure
 
@@ -5544,7 +5551,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Reflection_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Props_Stargate
 
@@ -6270,8 +6277,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Is_Visible_On_Enemy_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Radar_Icon_Scale_Land | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Barrage | foc-ignores | application not recorded | — | — | — | Exact root spelling has no object-definition parser entry; no alias or inferred sound trigger (BA-88).; BA-88; basis: reviewed |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Visible_To_Enemies_When_Empty | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## SecondaryStructure, SpaceBuildable
@@ -6360,9 +6367,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Assist_Move | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-29, SND-22 | 6215 | apps/viewer/src/battle_audio_events.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Attack | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Attack_Hardpoint | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-25 | 6215 | apps/viewer/src/battle_audio_events.cpp | The acknowledgement reads the speaker's effective type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
-| SFXEvent_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Started | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Build_Cancelled | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-61 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Complete | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Started | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Damaged_By_Asteroid | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Fleet_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Guard | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-26 | 6215 | apps/viewer/src/battle_audio_events.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
@@ -6372,9 +6379,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Move_Into_Nebula | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Select | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-21 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | Space_FOW_Reveal_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## SkirmishSquadron
 
@@ -6402,15 +6409,15 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Death_Explosions | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Death_SFXEvent_Start_Die | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| GUI_Bounds_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| GUI_Bounds_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-11 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Is_Visible_On_Radar | applied | whole class (src/presentation/ui/minimap.cpp) | MM-06 | 6215 | src/presentation/ui/minimap.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Land_Damage_SFX | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | No_Reflection_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Radar_Icon_Size | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Reveal_During_Setup_Phase | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | SFXEvent_Attack | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | SFXEvent_Engine_Cinematic_Focus_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -6427,7 +6434,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## SpaceBuildable
 
@@ -6480,8 +6487,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Show_Hero_Head | partial | loaded space battle tray identities (apps/viewer/src/battle_input_cards.cpp); first admitted carried space hero head, visible standalone space heroes (apps/viewer/src/world_ui_groups.cpp); missing: land and stacked carried hero heads, objects outside the loaded space unit closure and land trays | WHE-80; WHE-45, WHE-47, WU-47, WU-48 | 6215 | apps/viewer/src/battle_input_cards.cpp; apps/viewer/src/world_ui_groups.cpp | Existing world identity admits visible standalone heroes and the first eligible carried head; named identity or an authored head also admits the space tray portrait. Team members retain the exclusive team identity (WU-47/48, WHE-80, HUD-MOD-02).; basis: reviewed |
 | Turret_Bone_Name | partial | space objects declaring TURRET (src/units/unit_combat.cpp); missing: non-TURRET objects and manual hardpoint interfaces not covered by the ordinary object path | UA-05, WWP-17 | 4532 | src/units/unit_combat.cpp | UA-05: ordinary space objects declaring TURRET load mechanical aim, gate firing on readiness and pose turret/barrel bones; manual cannon behavior remains separate.; Remaining class/mode consumers are listed explicitly in the follow-up, beyond the completed implementation slice.; basis: reviewed |
 | Unit_Abilities_Data/Unit_Ability/GUI_Activated_Ability_Name | partial | reviewed stock beam handlers (src/sim/tactical/session_abilities.cpp); missing: other ability handlers and unreviewed mod definitions | WAB-36 | 6215 | src/sim/tactical/session_abilities.cpp | The named handler selects the live tractor, leech or super-laser beam profile for the listed stock objects and ability kinds. Other handlers, ground uses and mod definitions remain unverified; parsing alone is not application.; Ability sweep exact class/parameter joins cross-checked against the current named beam handler consumer (WAB-36).; basis: reviewed |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Visible_To_Enemies_When_Empty | applied | whole class (apps/viewer/src/live_session_economy.cpp) | WBP-35 | — | apps/viewer/src/live_session_economy.cpp | basis: reviewed |
 
 ## SpaceBuildable, SpaceUnit, Squadron, UniqueUnit
@@ -6521,7 +6528,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Mouse_Collide_Override_Sphere_Radius | applied | space body types (apps/viewer/src/battle_input.cpp); space body types (src/units/unit_tables_profiles.cpp) | WSU-10, WSU-11, WSU-12; WSU-12 | — | apps/viewer/src/battle_input.cpp; src/units/unit_tables_profiles.cpp | The space body loader reads the pick sphere into the shared type for every element name (SG-CLS-01 settles non-FoC names to a class); the battle pick shape takes it for every kept type.; basis: reviewed |
 | Movie_Object | partial | space battle camera (apps/viewer/src/map_mode_hud.cpp); missing: other cinematic modes | BCAM-06 | 3005 | apps/viewer/src/map_mode_hud.cpp | Space battlecam filters authored eligibility; other cinematic modes remain open.; basis: reviewed |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Moving | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Moving_Max_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -6540,12 +6547,12 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Show_Hero_Head | partial | loaded space battle tray identities (apps/viewer/src/battle_input_cards.cpp); first admitted carried space hero head, visible standalone space heroes (apps/viewer/src/world_ui_groups.cpp); missing: land and stacked carried hero heads, objects outside the loaded space unit closure and land trays | WHE-80; WHE-45, WHE-47, WU-47, WU-48 | 6215 | apps/viewer/src/battle_input_cards.cpp; apps/viewer/src/world_ui_groups.cpp | Existing world identity admits visible standalone heroes and the first eligible carried head; named identity or an authored head also admits the space tray portrait. Team members retain the exclusive team identity (WU-47/48, WHE-80, HUD-MOD-02).; basis: reviewed |
 | Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## SpacePrimarySkydome
 
@@ -6640,7 +6647,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | In_Background | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## SpaceProp_Obstacle
@@ -6664,7 +6671,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | In_Background | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## SpaceProp_PlanetScape
@@ -6676,7 +6683,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | In_Background | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## SpaceProp_Ship
@@ -6690,7 +6697,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## SpaceProps_Ships
@@ -6723,7 +6730,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Barrel_Bone_Name | applied | prepared ordinary space object turret/barrel bones (apps/viewer/src/space_populate_animation.cpp); admitted space objects declaring TURRET (src/sim/tactical/combat_aim.cpp) | UA-05; UA-05, WWP-17 | — | apps/viewer/src/space_populate_animation.cpp; src/sim/tactical/combat_aim.cpp | Effective object-level TURRET geometry resolves the optional barrel binding independently of the XML element label, including inherited Template values. The committed pitch reaches the prepared barrel bone under UA-05; XY-only and missing-barrel fallback retain that rule. Deployment admission and land articulation remain separately qualified.; basis: reviewed |
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## SpaceUnit
@@ -6772,7 +6779,6 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Group_Move | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_GUI_Unit_Ability_Activated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Hardpoint_All_Weapons_Destroyed | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-64 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The all-weapons-lost cue reads the parent's effective type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
-| SFXEvent_Hero_Respawned | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Move_Into_Asteroids | foc-ignores | application not recorded | — | — | — | Exact root spelling has no object-definition parser entry; no alias or inferred sound trigger (BA-88).; BA-88; basis: reviewed |
 | SFXEvent_Move_Opposite | todo | application not recorded | — | 653 | — | Code review: confirmed gap; family=audio. No named reader of SFXEvent_Move_Opposite in src/, apps/ or include/; wire the authored value into the matching event trigger and playback route.; basis: reviewed |
 | SFXEvent_Patrol | foc-ignores | application not recorded | — | — | — | Exact root spelling has no object-definition parser entry; no alias or inferred sound trigger (BA-88).; BA-88; basis: reviewed |
@@ -6784,7 +6790,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Show_Hero_Head | partial | loaded space battle tray identities (apps/viewer/src/battle_input_cards.cpp); first admitted carried space hero head, visible standalone space heroes (apps/viewer/src/world_ui_groups.cpp); missing: land and stacked carried hero heads, objects outside the loaded space unit closure and land trays | WHE-80; WHE-45, WHE-47, WU-47, WU-48 | 6215 | apps/viewer/src/battle_input_cards.cpp; apps/viewer/src/world_ui_groups.cpp | Existing world identity admits visible standalone heroes and the first eligible carried head; named identity or an authored head also admits the space tray portrait. Team members retain the exclusive team identity (WU-47/48, WHE-80, HUD-MOD-02).; basis: reviewed |
 | Space_Model_Anim_Override_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Specific_Death_Anim_Index | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Specific_Death_Anim_Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Specific_Death_Anim_Type | applied | whole class (apps/viewer/src/live_session_death.cpp) | UA-08 | 6215 | apps/viewer/src/live_session_death.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID/Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | TSW_Attack_Anim_Duration_Seconds | applied | TACTICAL_SUPER_WEAPON objects (src/sim/tactical/session_step_tsw.cpp) | TSW-08, TSW-10 | — | src/sim/tactical/session_step_tsw.cpp | Read into the unit table (TSW-02) as whole frames (seconds x 30, truncated). The attack start loads the S7 countdown of this many frames; the destruction follows it (TSW-08, TSW-10). The attack clip itself is a presentation event (tsw_attack_started).; basis: reviewed |
 | TSW_Explosion_Debris_Creation_Frame_Delay | applied | TACTICAL_SUPER_WEAPON objects (src/sim/tactical/session_step_tsw.cpp) | TSW-10 | — | src/sim/tactical/session_step_tsw.cpp | Read into the unit table (TSW-02) as frames. The target's destruction loads the S9 countdown of this many frames; the debris event follows it (TSW-10). The replacement props themselves are a presentation consumer of tsw_debris_created.; basis: reviewed |
@@ -6921,8 +6927,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Death_SFXEvent_End_Die | todo | application not recorded | — | 6215 | — | Reviewed 11-18: the original's object-definition parser has an entry for this tag, but a headless symbol search finds no type getter for it and no cue-playback caller; the consumer stays unresolved, so no trigger is implemented. Owning lane: SK.; basis: reviewed |
 | Death_SFXEvent_Start_Die | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Dense_FOW_Reveal_Range_Multiplier | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| GUI_Bounds_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| GUI_Bracket_Size | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| GUI_Bounds_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WSU-36, WSU-54, WU-18 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| GUI_Bracket_Size | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | none recorded | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Affected_By_Gravity_Control_Field | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_Damage_SFX | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -6933,7 +6939,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Occlusion_Silhouette_Enabled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Loop | todo | application not recorded | — | 6215 | — | Reviewed 11-18: parser entry present; the type getter is called only from the object database parse (load time) and a headless search finds no runtime space attachment caller (SND-U05 stays open). Owning lane: SK.; basis: reviewed |
 | SFXEvent_Assist_Attack | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-29, SND-22 | 6215 | apps/viewer/src/battle_audio_events.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
@@ -6946,15 +6952,15 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Guard | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-26 | 6215 | apps/viewer/src/battle_audio_events.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Move | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Select | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-21 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
-| SFXEvent_Tactical_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Tactical_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Tactical_Build_Started | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Tactical_Build_Cancelled | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-61 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Tactical_Build_Complete | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-60 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Tactical_Build_Started | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-60 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Turret_Rotating_Loop | partial | loaded space bodies with an object turret (apps/viewer/src/battle_audio_events.cpp); missing: deployment of map-only, abstract or carried definitions into the live space view, land tactical audio | BA-89 | 6215 | apps/viewer/src/battle_audio_events.cpp | Attached loop while the object turret's desired and current angles differ; read from the instance's turret state, not the XML element label (SG-CLS-01/02).; basis: reviewed |
 | SFXEvent_Unit_Lost | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-65 | 6215 | apps/viewer/src/battle_audio_events.cpp | The loss cue reads the dying unit's effective type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | Specific_Death_Anim_Index | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Specific_Death_Anim_Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Specific_Death_Anim_Type | applied | whole class (apps/viewer/src/live_session_death.cpp) | UA-08 | 6215 | apps/viewer/src/live_session_death.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SurfaceFX_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Tread_Scroll_Rate | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_Target_Ability | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Weather_Category | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -7156,12 +7162,6 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Unit_Abilities_Data/Unit_Ability/Effective_Radius | todo | application not recorded | — | 760 | — | Mixed ground/space, space carriers on HeroUnit: Boba_Fett, Darth_Vader, Darth_Vader_Bounty_Hunter_Immune, Darth_Vader_Expansion, IG-88, Urai_Fen, Urai_Fen_Prologue. sk-tagrev B1 10-25: confirmed gap &#91;vfx-models&#93;: no reader under src/apps/include.; basis: reviewed |
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_Special_Ability_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Unit_Abilities_Data/Unit_Ability/SFXEvent_Target_Ability | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-
-## Squadron, UniqueUnit
-
-| Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
-|---|---|---|---|---|---|---|
-| SFXEvent_Hero_Respawned | todo | application not recorded | — | 1116 | — | The hero respawn cue is not played for a campaign hero respawn.; basis: reviewed |
 
 ## StarBase
 
@@ -7498,7 +7498,6 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Hardpoint_Destroyed | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-64 | 6215 | apps/viewer/src/battle_audio_events.cpp | The local-owner hardpoint-loss cue reads the destroyed hardpoint's parent type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Health_Critical_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Health_Low_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Hero_Respawned | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Holster_Weapon | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Move | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Move_Into_Asteroid_Field | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -7748,9 +7747,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Barrage | foc-ignores | application not recorded | — | — | — | Exact root spelling has no object-definition parser entry; no alias or inferred sound trigger (BA-88).; BA-88; basis: reviewed |
 | SFXEvent_Bombard_Incoming | land-or-galactic | application not recorded | — | — | — | SCOPE-LAND: the only reader of this cue is the command bar's planetary bombardment mode (HUD switch is land-only, HCB table pb_switch); debug build, type getter has exactly that one caller; no space-skirmish path requests it |
 | SFXEvent_Bombard_Select_Target | land-or-galactic | application not recorded | — | — | — | SCOPE-LAND: the only reader of this cue is the command bar's planetary bombardment mode (HUD switch is land-only, HCB table pb_switch); debug build, type getter has exactly that one caller; no space-skirmish path requests it |
-| SFXEvent_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Started | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Build_Cancelled | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-61 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Complete | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Started | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Damaged_By_Asteroid | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Deploy | todo | application not recorded | — | 6215 | — | Reviewed 11-18: the original's object-definition parser has an entry for this tag, but a headless symbol search finds no type getter for it and no cue-playback caller; the consumer stays unresolved, so no trigger is implemented. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Enemy_Damaged_Health_Critical_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -7761,18 +7760,17 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Hardpoint_Destroyed | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-64 | 6215 | apps/viewer/src/battle_audio_events.cpp | The local-owner hardpoint-loss cue reads the destroyed hardpoint's parent type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Health_Critical_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Health_Low_Warning | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Hero_Respawned | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Move_Into_Asteroid_Field | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Move_Into_Nebula | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Stop | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-26 | 6215 | apps/viewer/src/battle_audio_events.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Unit_Lost | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-65 | 6215 | apps/viewer/src/battle_audio_events.cpp | The loss cue reads the dying unit's effective type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | Show_Hero_Head | partial | loaded space battle tray identities (apps/viewer/src/battle_input_cards.cpp); first admitted carried space hero head, visible standalone space heroes (apps/viewer/src/world_ui_groups.cpp); missing: land and stacked carried hero heads, objects outside the loaded space unit closure and land trays | WHE-80; WHE-45, WHE-47, WU-47, WU-48 | 6215 | apps/viewer/src/battle_input_cards.cpp; apps/viewer/src/world_ui_groups.cpp | Existing world identity admits visible standalone heroes and the first eligible carried head; named identity or an authored head also admits the space tray portrait. Team members retain the exclusive team identity (WU-47/48, WHE-80, HUD-MOD-02).; basis: reviewed |
 | Space_FOW_Reveal_Range | todo | application not recorded | — | 650 | — | WHE-07/49: the M2 company resolver touches carried hero or unselected transport metadata without deploying its body; the generic loader consumer for other classes is not applied to these scene objects. Code review: confirmed gap; family=hud-radar. Loader::load_company resolves unselected transport metadata without loading its body; sensor_table has no sensor for that metadata-only type.; basis: reviewed |
-| Spin_Away_On_Death_Explosion | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Spin_Away_On_Death_Explosion | applied | whole class (apps/viewer/src/battle_effects_prepare.cpp) | SP-03 | 6215 | apps/viewer/src/battle_effects_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Spin_Away_On_Death_SFXEvent_Start_Die | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Surface_Bombardment_Capable | foc-ignores | application not recorded | — | — | — | SG-CLS-04: no original object-definition handler or game tag consumer exists for this authored legacy name; fresh table/string/symbol checks are negative. This is not an alias for a similarly named supported behavior or field.; DCL-LEGACY; basis: reviewed |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Activated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Unit_Abilities_Data/Unit_Ability/SFXEvent_GUI_Unit_Ability_Deactivated | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-20, BA-23, BA-24 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## UGC_CE_Object
 
@@ -7818,9 +7816,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Barrage | foc-ignores | application not recorded | — | — | — | Exact root spelling has no object-definition parser entry; no alias or inferred sound trigger (BA-88).; BA-88; basis: reviewed |
 | SFXEvent_Bombard_Incoming | land-or-galactic | application not recorded | — | — | — | SCOPE-LAND: the only reader of this cue is the command bar's planetary bombardment mode (HUD switch is land-only, HCB table pb_switch); debug build, type getter has exactly that one caller; no space-skirmish path requests it |
 | SFXEvent_Bombard_Select_Target | land-or-galactic | application not recorded | — | — | — | SCOPE-LAND: the only reader of this cue is the command bar's planetary bombardment mode (HUD switch is land-only, HCB table pb_switch); debug build, type getter has exactly that one caller; no space-skirmish path requests it |
-| SFXEvent_Build_Cancelled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Complete | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Build_Started | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Build_Cancelled | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-61 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Complete | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Build_Started | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | WBP-20 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | SFXEvent_Damaged_By_Asteroid | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Engine_Cinematic_Focus_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Engine_Idle_Loop | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -7837,9 +7835,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Select | partial | loaded space bodies (apps/viewer/src/battle_audio_prepare.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-21 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | SFXEvent_Stop | partial | loaded space bodies (apps/viewer/src/battle_audio_events.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried, land tactical audio | BA-26 | 6215 | apps/viewer/src/battle_audio_events.cpp | The cue is read from the unit's effective type for every loaded unit-table type, so the XML element label does not restrict it (SG-CLS-01/02). A body of this label that is already admitted to the live space view is covered; admission is a separate qualification and land scope stays unreviewed. Owning lane: SK.; basis: reviewed |
 | Space_FOW_Reveal_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Surface_Bombardment_Capable | foc-ignores | application not recorded | — | — | — | SG-CLS-04: no original object-definition handler or game tag consumer exists for this authored legacy name; fresh table/string/symbol checks are negative. This is not an alias for a similarly named supported behavior or field.; DCL-LEGACY; basis: reviewed |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Underworld
 
@@ -8197,10 +8195,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Occlusion_Silhouette_Enabled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SurfaceFX_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Yoden_Model_Infantry
 
@@ -8219,7 +8217,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Occlusion_Silhouette_Enabled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | SurfaceFX_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -8248,12 +8246,12 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Movie_Object | partial | space battle camera (apps/viewer/src/map_mode_hud.cpp); missing: other cinematic modes | BCAM-06 | 3005 | apps/viewer/src/map_mode_hud.cpp | Space battlecam filters authored eligibility; other cinematic modes remain open.; basis: reviewed |
 | No_Colorization_Color | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Attack | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| SFXEvent_Select | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| SFXEvent_Move | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-22 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| SFXEvent_Select | applied | whole class (apps/viewer/src/battle_audio_prepare.cpp) | BA-21 | 6215 | apps/viewer/src/battle_audio_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
+| Text_ID | applied | whole class (src/presentation/ui/hud_shell.cpp) | none recorded | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Yoden_Moving_Infantry
 
@@ -8270,7 +8268,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Movie_Object | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | No_Colorization_Color | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | SFXEvent_Attack | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | SFXEvent_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -8287,7 +8285,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Blob_Shadow_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Death_Fade_Time | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Exclude_From_Distance_Fade | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| GUI_Bracket_Size | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| GUI_Bracket_Size | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-11 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Icon_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Affected_By_Gravity_Control_Field | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Visible_On_Radar | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -8299,7 +8297,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | No_Refraction_Below_Detail_Level | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Occlusion_Silhouette_Enabled | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Select_Box_Scale | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Select_Box_Scale | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | WU-02 | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Select_Box_Z_Adjust | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Moving | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | SFXEvent_Ambient_Moving_Max_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -8481,5 +8479,5 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Initial_State_Visible_Under_FOW | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Land_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Scale_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Space_Model_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Space_Model_Name | applied | whole class (apps/viewer/src/live_session_view.cpp) | BP-01, BP-40, BP-60 | 6215 | apps/viewer/src/live_session_view.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Text_ID | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |

@@ -20,7 +20,9 @@ namespace eawr::sim::galactic::session_detail {
     std::set<EntityId> visited;
     std::vector<EntityId> pending;
     for (const auto& member : members) {
-        types.push_back(member.type);
+        // WST-117: a member counts as the type it represents (a transport the company it carries), as its contents do.
+        const auto record = records.find(member.id);
+        types.push_back(record != records.end() && record->second.original_type ? record->second.original_type : member.type);
         if (visited.insert(member.id).second) pending.push_back(member.id); else cyclic = true;
     }
     while (!pending.empty()) {

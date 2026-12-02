@@ -58,7 +58,9 @@ public:
         }
         if (dll.empty() || !helper.is_absolute() || !std::filesystem::is_regular_file(helper, ec)) return false;
         const auto output = static_cast<std::uint64_t>(metadata.width) * metadata.height * 4;
-        const auto length = sizeof(BinkExchange) + static_cast<std::uint64_t>(source.size()) + output;
+        const std::uint32_t audio_slot = bink_audio_slot(metadata);
+        const std::uint64_t length = audio_slot != 0 ? bink_audio_offset(source.size(), output) + audio_slot
+                                                      : sizeof(BinkExchange) + static_cast<std::uint64_t>(source.size()) + output;
         if (length > bink_memory_budget + sizeof(BinkExchange) || length > std::numeric_limits<DWORD>::max()) return false;
         SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         mapping_.value = CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE, 0, static_cast<DWORD>(length), nullptr);
@@ -68,6 +70,7 @@ public:
         exchange_ = static_cast<BinkExchange*>(MapViewOfFile(mapping_.value, FILE_MAP_ALL_ACCESS, 0, 0, 0));
         if (!exchange_) return false;
         *exchange_ = {}; exchange_->source_size = static_cast<std::uint32_t>(source.size());
+        exchange_->audio_slot = audio_slot;
         std::memcpy(exchange_ + 1, source.data(), source.size());
         job_.value = CreateJobObjectW(nullptr, nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -99,6 +102,14 @@ public:
             || exchange_->frames != metadata.frames || exchange_->rate_numerator != metadata.rate_numerator
             || exchange_->rate_denominator != metadata.rate_denominator || exchange_->output_size != output) return false;
         metadata_ = metadata; source_size_ = source.size();
+        // #9022: audio only when the child opened track 0 with the header's own format and a bound
+        // inside our slot; anything else plays the picture silently.
+        audio_ = exchange_->audio_channels != 0;
+        if (audio_ && (exchange_->audio_rate != metadata.audio_rate || exchange_->audio_bits != 16
+                || exchange_->audio_channels != metadata.audio_channels || exchange_->audio_max == 0
+                || exchange_->audio_max > audio_slot)) audio_ = false;
+        audio_note_ = metadata.audio_tracks != 0 && !audio_;
+        audio_max_ = audio_ ? exchange_->audio_max : 0;
         return true;
     }
     bool next(BinkFrame& frame) override {
@@ -110,13 +121,24 @@ public:
             || exchange_->rate_denominator != metadata_.rate_denominator) return false;
         frame.width = metadata_.width; frame.height = metadata_.height;
         frame.rate_numerator = metadata_.rate_numerator; frame.rate_denominator = metadata_.rate_denominator;
+        frame.total_frames = metadata_.frames;
         if (trace_) {
-            frame.selected_frame = exchange_->selected_frame; frame.total_frames = metadata_.frames;
+            frame.selected_frame = exchange_->selected_frame;
             for (std::size_t i = 0; i < 3; ++i) frame.trace_first[i] = exchange_->trace_first[i];
             frame.trace_last = exchange_->trace_last;
         }
         const auto* begin = reinterpret_cast<const std::uint8_t*>(exchange_ + 1) + source_size_;
         frame.rgba.assign(begin, begin + exchange_->output_size);
+        frame.pcm.clear();
+        if (audio_) {
+            const std::uint32_t bytes = exchange_->audio_size;
+            if (bytes > audio_max_ || bytes % (metadata_.audio_channels * 2U) != 0) return false;
+            frame.audio_rate = metadata_.audio_rate; frame.audio_channels = metadata_.audio_channels;
+            frame.pcm.resize(bytes / 2U);
+            const auto* slot = reinterpret_cast<const std::uint8_t*>(exchange_) + bink_audio_offset(source_size_, exchange_->output_size);
+            if (bytes != 0) std::memcpy(frame.pcm.data(), slot, bytes);
+        }
+        frame.audio_unavailable = audio_note_;
         return true;
     }
 private:
@@ -134,7 +156,8 @@ private:
     BinkExchange* exchange_{};
     BinkMetadata metadata_{};
     std::size_t source_size_{};
-    bool trace_{};
+    std::uint32_t audio_max_{};
+    bool trace_{}, audio_{}, audio_note_{};
     std::shared_ptr<std::atomic_bool> cancelled_;
 };
 }

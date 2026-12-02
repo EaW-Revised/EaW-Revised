@@ -72,6 +72,23 @@ class FieldCompletenessTests(unittest.TestCase):
                 errors, _ = generate_fields.check({path: source})
                 self.assertTrue(any("missing=['future_cursor']" in error for error in errors), errors)
 
+    def test_hand_written_resolver_owner_codec_is_complete(self):
+        # #9120: the auto-resolve owner (ResolveState) is saved by hand, not by a Fields list. Dropping the pending-delay
+        # tail from the writer or the reader, or adding an unsaved member, fails the gate.
+        path = "src/campaign/auto_resolve_live.cpp"
+        source = source_text(path)
+        self.assertEqual(generate_fields.hand_codec_errors({}), [])
+        writer = "if (runtime->delay) out(runtime->delay->first, runtime->delay->second);"
+        reader = "restored.delay = delay;"
+        for old, label in ((writer, "writer"), (reader, "reader")):
+            with self.subTest(label=label):
+                self.assertIn(old, source)
+                errors, _ = generate_fields.check({path: source.replace(old, "")})
+                self.assertIn("ResolveState: " + label + " missing=['delay']", errors)
+        added = source.replace("struct ResolveState {", "struct ResolveState {\n    std::uint64_t future_due{};")
+        errors, _ = generate_fields.check({path: added})
+        self.assertIn("ResolveState: writer missing=['future_due']", errors)
+
     def test_plain_duplicate_fails_but_indexed_slots_do_not(self):
         path = "src/sim/tactical/checkpoint_fields_internal.hpp"
         wire = source_text(path)

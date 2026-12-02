@@ -34,6 +34,7 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [FoC tactical space AI](foc-tactical-ai.md): architecture, the selected XML and Lua, and the tactical AI host function subset
 - [Space tactical super weapon: debug-build walk answers](space-tactical-superweapon-walks.md): the Death Star planet default, facing, target-prop destruction, battle-end cues and the switch button
 - [Debug-build audit](debug-build-audit.md): per-claim verdicts of the simulation, Lua, AI, registry, camera and river notes against the FoC debug build (debug-build behaviour audit)
+- [Retail console commands](retail-console-commands.md): RCC-001 to RCC-159, every command of the FoC debug build's console (arguments, mode, observable behaviour) and its status in our console; RCC-M01 to RCC-M08, how the console matches and runs a line
 - [Loader numeric strictness, galactic tags](loader-strictness-galactic.md): retail parse rules per parser type and where our GC loaders reject values retail accepts (legacy EAWR-4994)
 - [Loader numeric strictness, land tags](loader-strictness-land.md): how the land loader and content adapter read and apply every value retail accepts (legacy EAWR-4994)
 - [TED environments](p1-effective-environment.md) and [terrain-water selection](terrainwater-technique-selection.md)
@@ -50,6 +51,7 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [Weapons and projectiles](walks/weapons.md): a weapon hardpoint, a unit's own weapon and their projectiles per frame, in FoC's evaluation order, with the gaps against the remake (walk 3)
 - [Fighter dogfight and time to kill](walks/dogfight.md): the fighter-versus-fighter loop end to end (acquisition, cells and chases, the targeting state that permits fire, the shot, hit and damage), measured against the S-97/S-98 recordings, with the ranked divergences behind the fighter time-to-kill gap
 - [Ship movement](walks/movement.md): a ship's locomotor, its order's formation and its turn toward a target per frame, in FoC's evaluation order, with the gaps against the remake (walk 4)
+- [GameConstants absent-tag values](walks/game-constants-defaults.md): what retail uses when a mod omits a space-motion GameConstants tag (initial value kept, no refusal), per tag against the remake's stock fallbacks (finding F1 of the 2026-11-30 hardcode sweep)
 - [Skirmish production](walks/production.md): credits and income, the build queues, the population cap, reinforcements and the station's upgrades and level-up in a space skirmish, in FoC's evaluation order, with the gaps against the remake (walk 5)
 - [Tactical AI](walks/tactical-ai.md): the computer player's tactical decisions in a space battle (goals, plans, TaskForces, the unit-level AI service, damage tracking and the flee response, difficulty), in FoC's evaluation order, with the gaps against the remake (walk 6)
 - [Skirmish AI economy](skirmish-ai-economy.md): live goal inputs, production selection, reinforcement commands, station level-up and scripted cash drops

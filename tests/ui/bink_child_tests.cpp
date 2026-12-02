@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <cstdint>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -16,6 +17,18 @@ std::vector<std::byte> fixture(unsigned mode) {
     };
     put(4, 48); put(8, 1); put(12, 4); put(16, 1); put(20, 2); put(24, 3);
     put(28, 30); put(32, 1); put(44, 53); put(48, 56); movie.back() = static_cast<std::byte>(mode);
+    return movie;
+}
+// #9022: the same one-frame movie with one 48 kHz 16-bit stereo audio track.
+std::vector<std::byte> audio_fixture(unsigned mode) {
+    std::vector<std::byte> movie(68);
+    movie[0] = std::byte{'B'}; movie[1] = std::byte{'I'}; movie[2] = std::byte{'K'}; movie[3] = std::byte{'i'};
+    const auto put = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t i = 0; i < 4; ++i) movie[offset + i] = static_cast<std::byte>((value >> (8U * i)) & 0xffU);
+    };
+    put(4, 60); put(8, 1); put(12, 4); put(16, 1); put(20, 2); put(24, 3); put(28, 30); put(32, 1);
+    put(40, 1); put(44, 145920); put(48, 48000U | (0x7000U << 16U)); put(52, 0); put(56, 64); put(60, 68);
+    movie.back() = static_cast<std::byte>(mode);
     return movie;
 }
 }
@@ -32,6 +45,30 @@ int wmain(int argc, wchar_t** argv) {
         auto child = open_bink_child(helper, root, fixture(0), std::make_shared<std::atomic_bool>(false));
         BinkFrame frame;
         ok = child && child->next(frame) && frame.rgba.size() == 24 && frame.rgba[0] == 42;
+    }
+    {
+        // Audio travels with its frame; a video-only movie carries none.
+        auto child = open_bink_child(helper, root, audio_fixture(8), std::make_shared<std::atomic_bool>(false));
+        BinkFrame frame;
+        ok = ok && child && child->next(frame) && frame.rgba.size() == 24 && frame.audio_rate == 48000
+            && frame.audio_channels == 2 && frame.pcm == std::vector<std::int16_t>{-32768, 100, 7, 32767}
+            && !frame.audio_unavailable;
+        auto silent = open_bink_child(helper, root, fixture(0), std::make_shared<std::atomic_bool>(false));
+        BinkFrame plain;
+        ok = ok && silent && silent->next(plain) && plain.pcm.empty() && plain.audio_rate == 0 && !plain.audio_unavailable;
+    }
+    for (const unsigned mode : {10U, 12U}) {
+        // A track the child reports in another format, or with a bound outside the slot: picture only.
+        auto child = open_bink_child(helper, root, audio_fixture(mode), std::make_shared<std::atomic_bool>(false));
+        BinkFrame frame;
+        ok = ok && child && child->next(frame) && frame.rgba.size() == 24 && frame.pcm.empty()
+            && frame.audio_rate == 0 && frame.audio_unavailable;
+    }
+    for (const unsigned mode : {9U, 11U}) {
+        // A frame's audio size that is not whole sample frames, or above the bound, fails the movie.
+        auto child = open_bink_child(helper, root, audio_fixture(mode), std::make_shared<std::atomic_bool>(false));
+        BinkFrame frame;
+        ok = ok && child && !child->next(frame);
     }
     for (const unsigned mode : {1U, 2U, 3U, 4U, 5U, 6U, 7U}) {
         const auto started = std::chrono::steady_clock::now();

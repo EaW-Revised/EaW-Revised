@@ -383,6 +383,27 @@ void victory_authoring_contracts() {
     if (complete) expect(complete.value().galaxy().victory->installed[10].kind == gc::VictoryKind::superweapon_kill_leader,
         "WGS-83 authored order reaches the last event condition before defaults");
 }
+// WGS-08/WGS-20, WBF-35: in single player only a faction with an AI_Player_Control row has a controller. A non-human
+// playable faction without one (an allied side the campaign never assigns) is neither human nor AI-controlled, so the
+// opponent-controls-no-planets rule must not give it the AI-owner exemption.
+void victory_ai_control_follows_campaign_assignment() {
+    auto d = data();
+    dg::FactionName assigned; assigned.faction = "empire"; assigned.name = "BasicEmpire";
+    d.campaigns[0].ai_player_control = {assigned};
+    auto opts = options(1); // REBEL human, EMPIRE assigned an AI, UNDERWORLD an AI seat with no assignment
+    auto p = cp::plan_campaign_setup(d, types(), "Ordinary", opts).value();
+    const auto& players = p.galaxy().victory->context.players;
+    const auto find = [&](gc::PlayerId id) { return std::find_if(players.begin(), players.end(), [&](const auto& row) { return row.player == id; }); };
+    expect(find(1) != players.end() && !find(1)->ai && find(1)->human, "the human seat is not AI-controlled");
+    expect(find(2) != players.end() && find(2)->ai, "a faction with an AI_Player_Control row is AI-controlled (single player)");
+    expect(find(3) != players.end() && !find(3)->ai && !find(3)->human,
+        "a single-player AI seat without an AI_Player_Control row has no controller");
+    opts.mode = cp::CampaignSetupMode::multiplayer;
+    p = cp::plan_campaign_setup(d, types(), "Ordinary", opts).value();
+    const auto& mp = p.galaxy().victory->context.players;
+    const auto mp3 = std::find_if(mp.begin(), mp.end(), [](const auto& row) { return row.player == 3; });
+    expect(mp3 != mp.end() && mp3->ai, "multiplayer keeps the seat kind (its AI comes from Basic_AI, GCMP-AI-01)");
+}
 // WGS-15/16: every authored Human_/AI_Victory_* parameter tag reaches the installed conditions of its own side: the human list's
 // parameters from the Human_* tags, the AI list's from the AI_* tags; an unauthored galactic control defaults to the whole galaxy.
 void victory_parameter_tags() {
@@ -1112,6 +1133,6 @@ void installed() {
 }
 } // namespace
 int case_galactic_campaign_setup_tests(int argc, const char* const[]) {
-    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); }
+    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); }
     return galactic_test::failures == 0 ? 0 : 1;
 }

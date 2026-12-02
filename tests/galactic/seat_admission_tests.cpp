@@ -156,6 +156,18 @@ void leave_rejoin_and_determinism() {
         command(1, 1, galactic::SeatLeave{}); step();
         expect(controller(game, 1).kind == galactic::FactionControl::human && !seat_of(game, ai_seat_of(1))->active
             && game.galaxy().seat_control()->control.teams.front().lead.value == 2, "a shared faction continues when one human leaves");
+        // #9101: the async AI lane shell reads the seat table for native admission (admit_native_fleet checks the active seat), so a
+        // refreshed shell must hold the live seats, not the tick-0 setup's: seat 1 left after the game started.
+        {
+            auto shell = take(galactic::GalacticSession::create_lane_shell(game.galaxy()));
+            take(shell.refresh_lane(game.galaxy()));
+            const auto live_seats = game.galaxy().seats();
+            const auto shell_seats = shell.seats();
+            expect(std::equal(live_seats.begin(), live_seats.end(), shell_seats.begin(), shell_seats.end()),
+                "a refreshed lane shell holds the live seat table (a seat that left after the start is inactive there too)");
+            const auto left = std::find_if(shell_seats.begin(), shell_seats.end(), [](const auto& row) { return row.seat_id.value == 1; });
+            expect(left != shell_seats.end() && !left->active, "the shell sees the seat that left");
+        }
         command(2, 1, galactic::SeatLeave{}); command(13, 1, galactic::SeatLeave{}); step();
         expect(controller(game, 1).kind == galactic::FactionControl::ai && seat_of(game, ai_seat_of(1))->active
             && game.galaxy().seat_control()->control.teams.front().lead.value == 0, "the AI takes the faction over when its last human leaves");

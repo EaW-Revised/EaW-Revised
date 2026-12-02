@@ -188,8 +188,9 @@ Rgb health_bar_colour(const int level) noexcept {
 BarVisibility bar_visibility(const BarUnit& unit) noexcept {
     if (!unit.admitted || unit.neutral) return {}; // WSU-50; WSU-63 owner policy
     // A selected craft of a squadron counts as not selected, and only an unselected unit is shown
-    // by the pointer or critical health (below 10 %). #502: hovering the squadron's icon shows
-    // only the icon's own bar (WU-22), never its craft's.
+    // by the pointer or critical health (above 0 and below 10 %: a retail code constant, not
+    // Health_Critical_Percent_Threshold, which retail reads only for damage warnings; #9082, WU-16).
+    // #502: hovering the squadron's icon shows only the icon's own bar (WU-22), never its craft's.
     const bool selected = unit.selected && !unit.squadron_member;
     const bool shown = !unit.selected && (unit.hovered || (unit.health > 0.0F && unit.health < 0.1F));
     if (unit.fogged || (!selected && !shown)) return {};

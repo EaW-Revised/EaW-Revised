@@ -1,7 +1,9 @@
 # The release signing host
 
 Releases are built and packaged unsigned by the build pool. Their Windows executables are then signed by Azure
-Artifact Signing, on one small dedicated host, by the `Sign release` workflow. This folder is the setup for that host.
+Artifact Signing, on one small dedicated host, by the `Sign release` workflow (`sign-release.yml`, kept in the public
+overlay `tools/oss/public/.github/workflows/` and copied into the public repository by the export). This folder is the
+setup for that host.
 The flow and the verification are in [docs/releasing.md](../../../docs/releasing.md#code-signing).
 
 ## What the host is, and is not

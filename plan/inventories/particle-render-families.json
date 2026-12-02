@@ -5,7 +5,7 @@
   "provenance": "quad layout and renderer selection from MIT alo-viewer 9bb0053919cc5df8377610d4f91b11d956d6c2f4; blend, depth-write and phase policy from the render state of the public Engine/Prim* effects the legacy selector names",
   "ledger": {
     "path": "plan/inventories/particle-plugins.json",
-    "sha256_lf": "c12c9f4775e18c405cfc0b2b4f023a139cbfa033386d11b6cbfaa019e0608cee",
+    "sha256_lf": "8b6645f86a49ab9ff58428091f49b1e19ac49b0a32e1ecf85ae0a910d72a7af5",
     "particle_v1_emitters": 8695,
     "particle_v1_occurrences": 1666
   },
@@ -31,8 +31,8 @@
       "name": "XYAligned",
       "disposition": "implemented",
       "adapter": "eawr-particle-xy-aligned-v1",
-      "corpus_emitters": 366,
-      "selector_eligible_emitters": 359,
+      "corpus_emitters": 346,
+      "selector_eligible_emitters": 339,
       "listed_by_selector": {
         "4": 7
       },
@@ -44,8 +44,8 @@
       "name": "Kites",
       "disposition": "implemented",
       "adapter": "eawr-particle-kite-v1",
-      "corpus_emitters": 834,
-      "selector_eligible_emitters": 643,
+      "corpus_emitters": 854,
+      "selector_eligible_emitters": 663,
       "listed_by_selector": {
         "4": 191
       },
@@ -345,7 +345,7 @@
     {
       "renderer_id": 28,
       "blend_selector": 1,
-      "corpus_emitters": 326
+      "corpus_emitters": 306
     },
     {
       "renderer_id": 28,
@@ -370,7 +370,7 @@
     {
       "renderer_id": 52,
       "blend_selector": 1,
-      "corpus_emitters": 640
+      "corpus_emitters": 660
     },
     {
       "renderer_id": 52,

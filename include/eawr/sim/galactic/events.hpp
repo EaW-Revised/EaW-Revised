@@ -19,7 +19,8 @@ struct GalacticFeedbackNotice {
         corruption_failure_voiced, // WGM-81: a corruption mission failed; `slot` is the 0-based choice
         corruption_commencing_voiced, // a corruption mission was accepted and begins; `slot` is the 0-based choice
         slice_success, slice_failure, // WGP-204: the slicer ability's result (a Black Market purchase counts as a success)
-        hack_success, sabotage_success }; // WGP-204: a super weapon hack / a special-structure sabotage was carried out
+        hack_success, sabotage_success, // WGP-204: a super weapon hack / a special-structure sabotage was carried out
+        hero_respawned }; // WGM-136: a due hero was placed; `source_type` is the scheduled type
     Kind kind{};
     PlayerId player{};
     PlanetId planet{};

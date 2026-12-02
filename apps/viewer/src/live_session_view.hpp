@@ -1186,6 +1186,7 @@ private:
     // #453.
     std::optional<BattleEnd> battle_end_;
     bool quit_{};
+    bool conflict_gone_logged_{}; // #8449: the feed answered an empty frame (its conflict is no longer current)
     // leave() is waiting for the departure to end the battle; the result screen is skipped.
     bool leave_on_end_{};
     Phase phase_{Phase::loading};

@@ -740,9 +740,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         const auto* kind = action->string_member("action");
         if (!kind) return kExitOk;
         if (!manager && child.seconds >= kEarlyExitSeconds) rapid_restarts = 0;
-        if (*kind == "open-manager") {
-            manager = true;
-        } else if (*kind == "launch-profile") {
+        if (*kind == "launch-profile") {
             if (!select_profile(*action)) return kExitOk;
             manager = false;
         } else {

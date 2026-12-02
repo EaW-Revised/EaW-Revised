@@ -7,6 +7,7 @@
 #include "../../../src/presentation/godot/ui/bink_movie.hpp"
 #include "../../../src/presentation/godot/ui/bink_protocol.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -22,6 +23,12 @@ using Decode = std::uint32_t (*)(void*);
 using Copy = std::uint32_t (*)(void*, void*, std::int32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
 using Next = void (*)(void*);
 using Close = void (*)(void*);
+// #9022 track API (verified on the game's bink2w64.dll by the 12-01 probe: the track handle starts
+// with u32 frequency, bits, channels, max size; GetTrackData returns the current frame's bytes).
+using OpenTrack = void* (*)(void*, std::uint32_t);
+using TrackData = std::uint32_t (*)(void*, void*);
+using TrackMax = std::uint32_t (*)(void*, std::uint32_t);
+using CloseTrack = void (*)(void*);
 // Verified seven-word handle prefix: word 3 is the one-based selected frame.
 constexpr std::size_t selected_frame_offset = 3 * sizeof(std::uint32_t);
 template<class T> T lookup(HMODULE module, const char* name) {
@@ -42,7 +49,7 @@ int wmain(int argc, wchar_t** argv) {
     // The parent creates the mapping, but treat every field as untrusted anyway.
     MEMORY_BASIC_INFORMATION region{};
     if (!VirtualQuery(exchange, &region, sizeof(region)) || region.RegionSize < sizeof(BinkExchange)
-        || exchange->version != 1 || exchange->source_size > bink_memory_budget
+        || exchange->version != bink_exchange_version || exchange->source_size > bink_memory_budget
         || static_cast<std::uint64_t>(sizeof(BinkExchange)) + exchange->source_size > region.RegionSize) {
         UnmapViewOfFile(exchange); return 4;
     }
@@ -52,8 +59,11 @@ int wmain(int argc, wchar_t** argv) {
         exchange->status = 2; SetEvent(response); UnmapViewOfFile(exchange); return 5;
     }
     const std::uint64_t output_size = static_cast<std::uint64_t>(metadata.width) * metadata.height * 4;
+    const std::uint32_t audio_slot = exchange->audio_slot;
+    const std::uint64_t audio_offset = bink_audio_offset(exchange->source_size, output_size);
     if (sizeof(BinkExchange) + static_cast<std::uint64_t>(exchange->source_size) + output_size > region.RegionSize
-        || output_size > std::numeric_limits<std::uint32_t>::max()) {
+        || (audio_slot != 0 && audio_offset + audio_slot > region.RegionSize)
+        || output_size > std::numeric_limits<std::uint32_t>::max() || audio_slot != bink_audio_slot(metadata)) {
         exchange->status = 2; SetEvent(response); UnmapViewOfFile(exchange); return 6;
     }
     HMODULE module = LoadLibraryExW(argv[4], nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -79,6 +89,30 @@ int wmain(int argc, wchar_t** argv) {
     exchange->rate_numerator = metadata.rate_numerator; exchange->rate_denominator = metadata.rate_denominator;
     exchange->output_size = static_cast<std::uint32_t>(output_size);
     auto* output = source + exchange->source_size;
+    auto* audio = reinterpret_cast<std::byte*>(exchange) + audio_offset;
+    // #9022: track 0 when the parent made room for it. No sound system is set, so the library
+    // plays nothing itself; a track that does not match the header stays closed (video only).
+    const auto open_track = lookup<OpenTrack>(module, "BinkOpenTrack");
+    const auto track_data = lookup<TrackData>(module, "BinkGetTrackData");
+    const auto track_max = lookup<TrackMax>(module, "BinkGetTrackMaxSize");
+    const auto close_track = lookup<CloseTrack>(module, "BinkCloseTrack");
+    void* track = nullptr;
+    exchange->audio_rate = exchange->audio_channels = exchange->audio_bits = exchange->audio_max = 0;
+    if (audio_slot != 0 && open_track && track_data && track_max && close_track) {
+        track = open_track(movie, 0);
+        if (track) {
+            std::uint32_t format[4]{};
+            std::memcpy(format, track, sizeof(format));
+            const std::uint32_t bound = std::max(format[3], track_max(movie, 0));
+            if (format[0] != metadata.audio_rate || format[1] != metadata.audio_bits
+                || format[2] != metadata.audio_channels || bound == 0 || bound > audio_slot) {
+                close_track(track); track = nullptr;
+            } else {
+                exchange->audio_rate = format[0]; exchange->audio_bits = format[1];
+                exchange->audio_channels = format[2]; exchange->audio_max = bound;
+            }
+        }
+    }
     wchar_t trace_value[2]{};
     const bool trace = GetEnvironmentVariableW(L"EAWR_BINK_TRACE", trace_value, 2) == 1 && trace_value[0] == L'1';
     bool first = true;
@@ -96,6 +130,13 @@ int wmain(int argc, wchar_t** argv) {
             || copy(movie, output, static_cast<std::int32_t>(metadata.width * 4U), metadata.height, 0, 0, 4) != 0) {
             exchange->status = 2; SetEvent(response); break;
         }
+        exchange->audio_size = 0;
+        if (track) {
+            const std::uint32_t bytes = track_data(track, audio);
+            const std::uint32_t sample_frame = exchange->audio_channels * 2U;
+            if (bytes > exchange->audio_max || bytes % sample_frame != 0) { exchange->status = 2; SetEvent(response); break; }
+            exchange->audio_size = bytes;
+        }
         if (trace) {
             exchange->selected_frame = selected;
             if (selected <= 3) exchange->trace_first[selected - 1] = selected;
@@ -103,6 +144,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         exchange->status = 1; SetEvent(response);
     }
+    if (track) close_track(track);
     close(movie); FreeLibrary(module); UnmapViewOfFile(exchange);
     return 0;
 }

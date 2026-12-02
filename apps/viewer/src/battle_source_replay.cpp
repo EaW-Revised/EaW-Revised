@@ -16,7 +16,8 @@ namespace eawr::presentation::godot_backend {
 namespace tactical = sim::tactical;
 using namespace live_session_detail;
 
-bool BattleSourceState::prepare_native(const live_session::PreparedBattle& battle, std::string& failure) {
+bool BattleSourceState::prepare_native(const live_session::PreparedBattle& battle, const data::Catalog& catalog,
+                                      std::string& failure) {
     auto& placed_ships_ = draw_bindings_->placed_ships;
     const auto& setup = battle.replay.setup;
     if (units::content_identity(battle.tables) != setup.content_identity) {
@@ -52,11 +53,31 @@ bool BattleSourceState::prepare_native(const live_session::PreparedBattle& battl
             const auto owner = std::find_if(battle.start->players.begin(), battle.start->players.end(),
                 [&](const auto& player) { return player.player.player_id == unit.owner; });
             if (owner != battle.start->players.end() && owner->colour) ship.team_colour = owner->colour->rgb;
+            // A map record the session's own unit stands for is drawn from the snapshot only. Leaving the map's static
+            // art admitted draws a second, tinted, motionless model where the unit was placed (#8103: a corruption
+            // mission's map places whole fleets, and every one of them got such a twin once it moved off its spot).
+            const auto authored = std::find_if(battle.start->units.begin(), battle.start->units.end(),
+                [&](const battle::StartUnit& entry) { return entry.state.entity_id == unit.entity_id; });
+            if (authored != battle.start->units.end() && authored->map_record
+                && (authored->role == battle::UnitRole::placed || authored->role == battle::UnitRole::map_object)) {
+                session_records_.push_back(authored->record);
+                ship.colour_record = authored->record;
+                if (authored->role == battle::UnitRole::map_object) {
+                    // FW-24: a map placement without either fog behavior draws independently of sensor contact.
+                    auto object = catalog.resolve(authored->type, data::Category::game_object);
+                    if (!object) { failure = core::format_diagnostic(object.error()); return false; }
+                    if (!live::map_prop_fog_bound(tag_text(object.value(), "Behavior"),
+                                                   tag_text(object.value(), "SpaceBehavior"))) {
+                        unfogged_map_props_.push_back(unit.entity_id);
+                    }
+                }
+            }
         }
         ship_of_entity_.emplace(unit.entity_id, placed_ships_.size());
         owner_of_entity_.emplace(unit.entity_id, unit.owner);
         placed_ships_.push_back(std::move(ship));
     }
+    std::sort(unfogged_map_props_.begin(), unfogged_map_props_.end());
     for (const auto& player : setup.players) team_of_player_[player.player_id] = player.team_id;
     player_ = local;
     setup_ = setup;
@@ -81,7 +102,7 @@ bool BattleSourceState::bind_replay(const vfs::Vfs& filesystem, const data::Cata
             std::move(native.value().victory), std::move(native.value().economy),
             std::move(native.value().tables), std::move(native.value().start)};
         colorization_enabled_ = false;
-        return prepare_native(battle, failure);
+        return prepare_native(battle, catalog, failure);
     }
     if (!tables) tables = load_start_tables(filesystem, catalog, failure, {}, true);
     if (!tables) return false;

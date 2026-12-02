@@ -219,6 +219,11 @@ core::Result<void> parse_commands(
             if (!reader.read_u32(excluded) || !reader.read_u32(excluded_reserved) || excluded > 1 || excluded_reserved != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-prevent-ai payload" + at, logical_path);
             command.payload = ScriptPreventAiPayload{excluded != 0};
+        } else if (opcode == detail::opcode_script_garrison_spawn) {
+            std::uint32_t enabled{}, enabled_reserved{};
+            if (!reader.read_u32(enabled) || !reader.read_u32(enabled_reserved) || enabled > 1 || enabled_reserved != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-garrison-spawn payload" + at, logical_path);
+            command.payload = ScriptGarrisonSpawnPayload{enabled != 0};
         } else if (opcode == detail::opcode_script_cancel_hyperspace) {
             std::uint32_t first{}, second{};
             if (!reader.read_u32(first) || !reader.read_u32(second) || first != 0 || second != 0)

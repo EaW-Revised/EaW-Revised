@@ -56,7 +56,9 @@ TACTICAL_CLASSES = frozenset({"spaceunit", "uniqueunit", "transportunit", "conta
 AUTO_RESOLVE_CODE = re.compile(r"^(?:src|include/eawr)/campaign/auto_resolve[^/]*$")
 RULE_IN_TEXT = re.compile(r"(?<![A-Za-z0-9-])[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+[a-z]?(?![A-Za-z0-9-])")
 AREAS = ("movement", "combat", "fighters", "ai", "presentation", "economy", "data")
-BASES = ("auto", "reviewed")
+# consumer-auto: moved from todo by tools/inventory/tag_consumer_pass.py because the same tag path is applied elsewhere;
+# the consumer is copied and was not read for this row's class.
+BASES = ("auto", "consumer-auto", "reviewed")
 ROW_FIELDS = {"applied", "area", "basis", "classes", "evidence", "missing_types", "note", "status", "tag", "ticket",
               "trace", "engine_default", "inventory_profile", "no_targets", "scene"}
 NO_TARGET_FIELDS = {"types", "status", "evidence"}
@@ -721,6 +723,11 @@ def render(registry: dict[str, Any], universe: dict[tuple[str, str], UniverseRow
     if unreviewed:
         lines += ["", f"{unreviewed} applied or partial pairs are `auto`: seeded from a scan of the loaders and the "
                   "uses of the field they fill, not yet reviewed by hand."]
+    matched = sum(1 for _c, _t, row in expand(registry)
+                  if row["status"] in ("applied", "partial") and row.get("basis") == "consumer-auto")
+    if matched:
+        lines += ["", f"{matched} applied pairs are `consumer-auto`: the same tag path has a consumer for another class "
+                  "(tools/inventory/tag_consumer_pass.py); the consumer was copied, not read for this class."]
     partial = [row for row in registry["rows"] if row["status"] == "partial"]
     lines += ["", "## Partial: applied for some types, not others", ""]
     if partial:

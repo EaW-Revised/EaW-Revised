@@ -391,6 +391,21 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
         const platform::LiveFrame frame = session_->frame();
         previous = frame.previous;
         latest = frame.latest;
+        // #8449: a campaign child battle's feed answers an empty frame once its conflict is no longer the current one (the
+        // host finished it while this peer was still loading, or the session moved on). That battle is over: leave the
+        // battle view for the galaxy at once, never draw a stale or empty battle and never read a tick of a null snapshot.
+        if (!latest) {
+            if (!conflict_gone_logged_) {
+                conflict_gone_logged_ = true;
+                godot::UtilityFunctions::print("EAWR live session battle-gone phase=", static_cast<int>(phase_),
+                    " reason=conflict-not-current ready_tick=", static_cast<std::int64_t>(ready_tick_.value_or(0U)));
+            }
+            phase_ = Phase::returning;
+            quit_ = true;
+            BattleScene::Update gone;
+            gone.quit = true;
+            return UpdateResult::success(std::move(gone));
+        }
         const auto newest = static_cast<double>(latest->completed_tick());
         const double rate = (phase_ == Phase::running || phase_ == Phase::quitting) && time_.running()
             ? 1000.0 / static_cast<double>(1000U / time_.target_rate()) : 0.0;

@@ -17,8 +17,9 @@
 namespace eawr::viewer::galactic {
 
 enum class BattleDialogPhase { hidden, choice, progress, summary };
-// join_first / join_second: the local seat joins the player team (the default side) or the other side (D11).
-enum class BattleChoice { fight, auto_resolve, retreat, continue_galaxy, invade, join_first, join_second };
+// join_first / join_second: the local seat joins the player team (the default side) or the other side (D11). stay_out: the
+// local seat takes no side and stays on the galaxy (no battle player).
+enum class BattleChoice { fight, auto_resolve, retreat, continue_galaxy, invade, join_first, join_second, stay_out };
 // #8802: why a press on the Begin / Auto-Resolve prompt would do nothing. `none` means the press is accepted for dispatch.
 // The prompt shows the reason in its own text (battle_refusal_text_key) and the vote trace logs it (battle_refusal_name).
 enum class BattleClickRefusal : std::uint8_t {
@@ -208,6 +209,10 @@ inline std::string battle_tactical_report_json(const BattleDialogView& view,
 inline std::string battle_join_caption(const BattleDialogView& view, std::size_t side,
     const std::function<std::string(std::string_view)>& text) {
     return text("TEXT_EAWR_BATTLE_JOIN") + " " + view.join_sides[side < 2 ? side : 0].name;
+}
+// The caption of the third join button.
+inline std::string battle_stay_out_caption(const std::function<std::string(std::string_view)>& text) {
+    return text("TEXT_EAWR_BATTLE_STAY_OUT");
 }
 // D11: a join button is live while the seat's join is open and nothing was sent yet.
 inline bool battle_join_enabled(const BattleDialogView& view, bool submitted) {

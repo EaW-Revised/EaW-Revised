@@ -126,6 +126,17 @@ bool GalacticMode::State::build_battle_dialog() {
         if (audio && !cue.empty()) audio->ui_sound(cue);
     };
     battle_dialog_builder = style.dialog;
+    // #8803: the same kit theme for the players list, which no retail dialog authors.
+    kit_theme_builder = [this, catalog, atlas, textures](Vector2 size) {
+        model::ThemeSources sources;
+        sources.catalog = catalog.get(); sources.atlas = &atlas->directory;
+        sources.standalone = model::vfs_standalone_textures(*filesystem);
+        sources.fonts = &hud_fonts->cache(); sources.language = "english";
+        const auto& families = hud_fonts->system_families();
+        sources.system = [&families](std::string_view face) { return model::match_system_face(face, families).has_value(); };
+        const auto space = model::reference_space({static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y)});
+        return build_theme(model::build_theme_model(sources, space), *textures, *hud_fonts);
+    };
     battle_dialog = std::make_unique<BattleDialog>(*hud, std::move(style),
         [this](std::uint64_t id, galactic_view::BattleChoice choice) {
             if (options.hud_provider) {

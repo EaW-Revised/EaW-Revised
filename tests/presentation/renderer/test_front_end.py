@@ -129,7 +129,8 @@ class CrispTextContract(unittest.TestCase):
                            ("apps/viewer/src/map_mode_hud.cpp", "lan_overlay")):
             source = (ROOT / path).read_text(encoding="utf-8")
             self.assertIn(root + "->" + enabled, source, path)
-            self.assertIn("fit_letterbox_canvas(*", source, path)
+            # #9087: the two menu roots fit through the resize-settle wrapper (same fit, text level held in a drag).
+            self.assertTrue("fit_letterbox_canvas(*" in source or "fit_letterbox_canvas_during_resize(*" in source, path)
         helper = (ROOT / "src/presentation/godot/ui/kit.cpp").read_text(encoding="utf-8")
         self.assertIn("canvas.set_scale(Vector2(scale, scale));", helper)
         self.assertIn("refresh_text_oversampling(canvas);", helper)

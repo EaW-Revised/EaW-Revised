@@ -1,6 +1,11 @@
 # Co-op Galactic Conquest on single-player campaign maps
 
-Status: research and proposed design, 2026-10-29. Nothing below is built. It answers the owner's question:
+Status: research and design, 2026-10-29. Built since: the campaign rules flavour (B1,
+`CampaignRulesFlavour` in `include/eawr/campaign/setup_plan.hpp`), single-player entries in the lobby catalog and
+agreement under decisions D2/D3 (B2, `src/campaign/mp_lobby_catalog.cpp`, `src/campaign/mp_agreement.cpp`), the shared
+co-op local player (B4, `shared_story_local_player` in `src/campaign/galactic_ai_runtime.cpp`) and the lobby's co-op
+tab (B7, `apps/viewer/src/coop_campaign_tab.hpp`). B3, B5, B6, B8 and B9 remain design here; check the code before
+relying on them. It answers the owner's question:
 the multiplayer GC lobby loads only the multiplayer GC modes; could co-op also load the single-player GC maps,
 and what blocks it?
 
@@ -121,8 +126,9 @@ What changes with an SP map, assumption by assumption:
   - local profile auto-resolve and "local involved" in SP arbitration: `inputs.local_involved` is derived from
     `solo_reference_human` (`auto_resolve_live.cpp:727`), which is unset in MP (`setup.cpp:845`);
   - the dialog wall clock and `PAUSE`;
-  - `STORY_SPEECH_DONE`, which waits for audio playback. It is not evaluated today (`story_engine.cpp:83-88`).
-    A future binding must stay tick-based in networked sessions.
+  - `STORY_SPEECH_DONE`, which waits for audio playback. It is tick-based: a seat's presentation reports the finished line
+    with the `StorySpeechDone` session command and every peer takes it off the story's queue at that command's tick
+    (WST-108..110). In co-op every human seat plays the lines and the first report wins; later reports change nothing.
 
 Stock SP maps hit none of these once the arbitration keeps the D10 vote path.
 

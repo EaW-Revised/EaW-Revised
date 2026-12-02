@@ -5,6 +5,7 @@
 #include "camera_input.hpp"
 #include "edge_pointer.hpp"
 #include "galactic/galaxy_view.hpp"
+#include "key_map_input.hpp"
 #include "viewer_path.hpp"
 
 #include "ui/input_routing.hpp"
@@ -155,6 +156,8 @@ struct InputRoutingMode::State {
     Counts dropped_before;
     std::uint64_t stop_presses{};
     std::uint64_t move_presses{};
+    // #9031: the world's stop key comes from this key map (the defaults until a step rebinds it).
+    ui::PlayerSettings keys;
     std::vector<std::string> order_failures;
     std::vector<Step> steps;
     std::vector<StepResult> results;
@@ -578,6 +581,31 @@ void InputRoutingMode::State::script() {
             }
             return {};
         }});
+    // #9031: the stop hotkey is the key map's STOP: a rebound key stops, the old one does not, an unbound STOP has no
+    // key. Injected keys arrive a frame after act(), so each binding gets its own step.
+    steps.push_back({"a rebound stop key stops and the old one does not", "UI-C1",
+        [this] {
+            keys.keys["STOP"] = "J";
+            tap(KEY_J, U'j');
+            tap(KEY_S, U's');
+        },
+        [this]() -> std::string {
+            if (!order_failures.empty()) return "an order failed: " + order_failures.front();
+            if (commands.size() != 5) return std::to_string(commands.size()) + " commands, expected 5 (J only)";
+            if (commands[4].origin != ui::CommandOrigin::hotkey || !(commands[4].command.payload == commands[2].command.payload))
+                return std::string("the rebound key did not give the stop hotkey's command");
+            return {};
+        }});
+    steps.push_back({"an unbound stop key stops on neither key", "UI-C1",
+        [this] {
+            keys.keys["STOP"] = std::string(ui::unbound_key_text);
+            tap(KEY_S, U's');
+            tap(KEY_J, U'j');
+        },
+        [this]() -> std::string {
+            if (!order_failures.empty()) return "an order failed: " + order_failures.front();
+            return commands.size() == 5 ? std::string{} : std::to_string(commands.size()) + " commands, expected 5";
+        }});
     // Put a stopping HUD surface at each viewport edge. The pointer exits after
     // the last event, then the frame sample must recover without another event.
     struct EdgeCase { const char* name; Vector2 point; int x; int y; bool button; };
@@ -777,7 +805,7 @@ bool InputRoutingMode::world_input(const Ref<InputEvent>& event) {
     }
     if (*input == ui::InputClass::key) {
         const auto* key = Object::cast_to<InputEventKey>(event.ptr());
-        if (key->is_pressed() && !key->is_echo() && key->get_keycode() == KEY_S) {
+        if (key->is_pressed() && !key->is_echo() && ui::effective_key(state.keys, "STOP") == key_map_chord(*key)) {
             if (auto stopped = state.orders.stop(ui::CommandOrigin::hotkey); !stopped) {
                 state.order_failures.push_back(core::format_diagnostic(stopped.error()));
             }

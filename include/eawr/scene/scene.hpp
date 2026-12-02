@@ -308,9 +308,14 @@ struct Placement final {
     std::vector<Issue> issues;  // sorted by cause then detail, unique
     // BP-70: the root model is a particle system the object runs as its own effect (no mesh, no skeleton).
     bool particle_root{};
+    // #8526: the model loads but has no mesh (a bare skeleton), and the object's hardpoints hang Model_To_Attach
+    // art on its bones. It has no surface of its own and draws through those attachments.
+    bool attachment_owner{};
 
     [[nodiscard]] bool resolved() const noexcept { return issues.empty(); }
     [[nodiscard]] bool drawable() const noexcept;
+    // drawable(), or a resolved, placed attachment owner whose hardpoint art carries its whole look (#8526).
+    [[nodiscard]] bool composable() const noexcept;
 };
 
 struct SceneAsset final {

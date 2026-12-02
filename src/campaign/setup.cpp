@@ -54,7 +54,7 @@ core::Result<gc::EconomicPlanet> prepare_economic_planet(const units::GalacticEc
 }
 core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconomicType& input,
     gc::TypeId id, std::string_view faction, const units::GalacticTypeTable& types,
-    std::span<const EconomicTypeBinding> bindings) {
+    std::span<const EconomicTypeBinding> bindings, std::optional<gc::PlayerId> source_owner) {
     const auto fail = [&](std::string_view reason = {}) {
         core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup);
         d.message = "economic profile " + input.name + " requires authored values and resolved target types";
@@ -162,10 +162,10 @@ core::Result<gc::EconomicType> prepare_economic_type(const units::GalacticEconom
             if (ability.price && (!type->build_cost_credits || type->build_cost_credits->raw() <= 0)) continue;
             const auto at = std::find_if(bindings.begin(), bindings.end(), [&](const auto& binding) { return same(binding.name, type->name); });
             if (at == bindings.end() || !at->type) return fail("missing identity for target " + type->name);
-            result.reductions.push_back({at->type, static_cast<std::uint32_t>(*ability.category), *ability.reduction, ability.price, *ability.galaxy_wide});
+            result.reductions.push_back({at->type, static_cast<std::uint32_t>(*ability.category), *ability.reduction, ability.price, *ability.galaxy_wide, source_owner});
         }
     }
-    const auto key = [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide}; };
+    const auto key = [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide, row.source_owner}; };
     std::sort(result.reductions.begin(), result.reductions.end(), [&](const auto& a, const auto& b) { return key(a) < key(b); });
     std::vector<gc::EconomicReduction> reductions;
     for (const auto& row : result.reductions) {
@@ -719,6 +719,12 @@ core::Result<void> plan_victory_setup(const data::galactic::GalacticData& data, 
         p.neutral = faction->is_neutral.value_or(false); p.playable = faction->is_playable.value_or(false);
         p.human = std::any_of(options.seats.begin(), options.seats.end(), [&](const auto& seat) { return seat.player == p.player && seat.kind == gc::SeatKind::human; });
         p.ai = std::any_of(options.seats.begin(), options.seats.end(), [&](const auto& seat) { return seat.player == p.player && seat.kind == gc::SeatKind::ai; });
+        // WGS-08/WGS-20, WBF-35: single-player AI control comes from the campaign's AI_Player_Control rows. A playable faction
+        // with no row has no controller, so it is neither human nor AI-controlled and gains no AI-owner exemption in
+        // opponent-controls-no-planets. Multiplayer selects its AI from Basic_AI instead (GCMP-AI-01), so it keeps the seat kind.
+        if (p.ai && !context.multiplayer)
+            p.ai = std::any_of(campaign->ai_player_control.begin(), campaign->ai_player_control.end(),
+                [&](const auto& row) { return key(row.faction) == key(faction->name); });
         if (key(binding.faction) == key(campaign->starting_active_player)) starting = p.player;
         for (const auto& other : options.players) if (key(other.faction) == key(faction->primary_enemy)) p.primary_enemy = other.player.player_id;
         p.planet_leader_unit = faction->faction_leader;
@@ -865,6 +871,7 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     plan.galaxy_.seed = options.forced_seed.value_or(options.seed);
     plan.galaxy_.seats = options.seats;
     plan.galaxy_.seat_control = options.seat_control;
+    plan.galaxy_.debug_commands = options.debug_commands; // DC-7 #8374
     std::map<std::string, const CampaignPlayerBinding*> players;
     std::set<gc::FactionId> faction_ids;
     gc::PlayerId neutral{};

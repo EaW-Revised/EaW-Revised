@@ -140,7 +140,8 @@ encoded original fixture and a byte/offset audit consistent with this table. A s
 Python oracle specifies small-state transitions and SHA-256 values; production output
 cannot be blessed as expected data. Test malformed lengths/IDs/order, all command types,
 churn, rational rounding, seed changes, overflow atomicity and storage scrambling.
-CI must compare all five targets and all three worker counts, rejecting missing or
+CI must compare all four targets (`DEFAULT_TARGETS` in `tools/compare_replay_hashes.py`;
+ARM64 only when a run enables it) and all three worker counts (1, 2, 4), rejecting missing or
 divergent rows and reporting the first mismatch. SHA-256 itself needs standard known
 vectors. No original gameplay fidelity is implied by equal hashes.
 
@@ -388,10 +389,11 @@ reserved (zero) and unit_count uint64 entity IDs, nonzero and strictly increasin
 | 49 | Script suspend locomotor (Lua Suspend_Locomotor; OrderKind 43) | uint32 enabled (0 or 1), uint32 reserved (zero); one or more listed units; script host only | 40 + 8n |
 | 50 | Script prevent AI usage (Lua Prevent_AI_Usage; OrderKind 39) | uint32 excluded (0 or 1), uint32 reserved (zero); one or more listed units, a squadron also covering its members; the tactical AI's unit selection skips an excluded unit; script host only | 40 + 8n |
 | 51 | Script cannot be killed (Lua Set_Cannot_Be_Killed; OrderKind 44) | uint32 enabled (0 or 1), uint32 reserved (zero); one or more listed units, a squadron also covering its members; a hit that would destroy a flagged unit leaves its hull at what it was before the hit (at least 1); script host only | 40 + 8n |
+| 52 | Script max speed override (Lua Override_Max_Speed; OrderKind 45) | uint32 set (0 clears, 1 sets), uint32 reserved (zero), int64 speed in fixed-point units (zero when clearing); one or more listed units, no squadron fan-out; the override replaces the type's Max_Speed before every other speed factor when the unit next plans a move; script host only | 48 + 8n |
 | 53 | Script capture disable (Lua Disable_Capture; OrderKind 46) | uint32 disable (1 adds one to the point's disable counter, 0 takes one off, never below zero), uint32 reserved (zero); one or more listed units, no squadron fan-out; a point with a counter above zero runs no capture service; script host only | 40 + 8n |
 | 54 | Script targeting set (Lua Set_Targeting_Priorities; OrderKind 47) | uint32 set (an index in the combat table's priority sets), uint32 reserved (zero); one or more listed units, a squadron also covering its members; each takes the set as a runtime override of its type's Targeting_Priority_Set in every later target choice and best-hardpoint rank; an index the table lacks is skipped; script host only | 40 + 8n |
-| 52 | Script max speed override (Lua Override_Max_Speed; OrderKind 45) | uint32 set (0 clears, 1 sets), uint32 reserved (zero), int64 speed in fixed-point units (zero when clearing); one or more listed units, no squadron fan-out; the override replaces the type's Max_Speed before every other speed factor when the unit next plans a move; script host only | 48 + 8n |
 | 55 | Debug (OrderKind 55) | the common header's flags byte carries the inner opcode, one of 4, 14, 21, 34, 39, 40, 41, 43, 44, followed by that inner opcode's own payload and unit list unchanged; any other inner opcode is refused; applied through the inner payload's own path only when the battle permits debug commands (header tag 21), refused otherwise | inner size |
+| 56 | Script garrison spawn (Lua Set_Garrison_Spawn; OrderKind 48) | uint32 enabled (0 or 1), uint32 reserved (zero); one or more listed units; sets each listed object's garrison-spawn flag (FL-13, the GSPN state); script host only | 40 + 8n |
 
 The explicit-facing reinforcement command is an EAWR extension. Its facing drives both the arrival-lane placement sweep and the spawned unit's rotation and flight direction. Each drop carries the local player's chosen value; absence of a wheel choice retains opcodes 11/19 and the player's authored FoC facing, including their existing bytes. A present zero yaw is an explicit choice. Negative yaw and yaw at or above 360 degrees are rejected during command validation.
 
@@ -1653,7 +1655,7 @@ The checkpoint mod-description section changes checkpoint bytes and the capture
 commitment input, but does not change the galactic replay wire schema or version.
 
 For an intentional GC format upgrade, build the opt-in target once with
-`cmake --build --preset windows-msvc-ninja --target galactic_corpus_upgrade`.
+`cmake --build --preset windows-clang-ninja --target galactic_corpus_upgrade`.
 It runs the existing synthetic C++ generators into a fresh directory, publishes the
 complete GC fixture inventory and generated hash CSVs, and updates only their binary
 allowlist digests in `tools/publish_scan/config.json`. It also writes

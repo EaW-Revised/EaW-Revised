@@ -690,7 +690,7 @@ void admitted_station_cycle(const bool persistent) {
         }
         std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         return core::Result<std::optional<campaign::RecordedAdmission>>::success(campaign::RecordedAdmission{
-            snapshot.completed_tick(), std::move(record), {campaign::ConflictRoute::pending_tactical, false, true}});
+            snapshot.completed_tick(), std::move(record), {campaign::ConflictRoute::pending_tactical, false, campaign::OverrunLoser::defender}});
     };
     std::vector<std::string> reference;
     std::vector<std::uint8_t> reference_replay;
@@ -1481,11 +1481,11 @@ void orbital_owner_admission() {
     campaign::GameSession::ConflictService unused=[](const auto&,const auto&,sim::EntityId){return core::Result<std::optional<campaign::RecordedAdmission>>::success(std::nullopt);};
     campaign::GameSession::ContentResolver resolver=[&](const auto& conflict){return campaign::space_entry_content(conflict.tactical,input.map);};
     auto game=take(campaign::GameSession::create(galaxy)); game.set_conflict_service(unused,resolver, {}, eawr::campaign::ScriptRequirement::none);
-    check(game.queue_conflict(entry.conflict,{campaign::ConflictRoute::pending_tactical,false,true}));
+    check(game.queue_conflict(entry.conflict,{campaign::ConflictRoute::pending_tactical,false,campaign::OverrunLoser::defender}));
     auto staged=take(campaign::GameSession::create(galaxy)); check(staged.stage_battle(entry.conflict,entry.content, eawr::campaign::ScriptRequirement::none));
     auto unknown=entry.conflict; for(auto& force:unknown.forces) if(force.role==campaign::ForceRole::orbital) force.owner=4;
     auto refused=take(campaign::GameSession::create(galaxy)); refused.set_conflict_service(unused,resolver, {}, eawr::campaign::ScriptRequirement::none);
-    expect(!refused.queue_conflict(unknown,{campaign::ConflictRoute::pending_tactical,false,true}),"unknown nonparticipant orbital owner is refused");
+    expect(!refused.queue_conflict(unknown,{campaign::ConflictRoute::pending_tactical,false,campaign::OverrunLoser::defender}),"unknown nonparticipant orbital owner is refused");
 }
 
 void formation_contracts() {

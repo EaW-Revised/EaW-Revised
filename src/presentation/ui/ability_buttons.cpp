@@ -1,5 +1,6 @@
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,33 +44,6 @@ constexpr std::array<std::string_view, 30> targeted_abilities{
     "CABLE_ATTACK", "MAXIMUM_FIREPOWER", "BERSERKER", "SABER_THROW", "LEECH_SHIELDS", "PLACE_REMOTE_BOMB",
     "INFECTION", "JET_PACK", "DISTRACT", "FOW_REVEAL_PING", "WEAKEN_ENEMY", "BUZZ_DROIDS", "CORRUPT_SYSTEMS",
     "TARGETED_INVULNERABILITY", "TARGETED_REPAIR", "TACTICAL_BRIBE", "FIRE_LOBBING_SUPERWEAPON"};
-
-// AB-10: FoC's default key map for the ability commands (0 none, 1 Shift, 2 Ctrl, 3 Alt).
-struct Hotkey {
-    std::string_view ability;
-    char key{};
-    std::uint8_t modifier{};
-};
-constexpr Hotkey hotkeys[] = {
-    {"DEPLOY", 'D', 2}, {"SPREAD_OUT", 'Z', 2}, {"JET_PACK", 'J', 2}, {"STICKY_BOMB", 'K', 0},
-    {"UNTARGETED_STICKY_BOMB", 'K', 2}, {"ROCKET_ATTACK", 'G', 2}, {"CABLE_ATTACK", 'F', 2},
-    {"FOW_REVEAL_PING", 'O', 2}, {"POWER_TO_WEAPONS", 'B', 2}, {"SELF_DESTRUCT", 'X', 2}, {"DEPLOY_TROOPERS", 'H', 2},
-    {"MAXIMUM_FIREPOWER", 'M', 2}, {"SPRINT", 'N', 2}, {"LURE", 'C', 2}, {"PLACE_REMOTE_BOMB", 'E', 2},
-    {"DETONATE_REMOTE_BOMB", 'R', 2}, {"LASER_DEFENSE", 'L', 2}, {"STIM_PACK", 'S', 2}, {"SWAP_WEAPONS", 'I', 2},
-    {"DRAIN_LIFE", 'T', 2}, {"PROXIMITY_MINES", 'P', 2}, {"DEFEND", 'O', 1}, {"TRACTOR_BEAM", 'T', 1},
-    {"INTERDICT", 'G', 1}, {"BARRAGE", 'B', 1}, {"HUNT", 'H', 1}, {"TURBO", 'E', 1}, {"LURE", 'L', 1},
-    {"MISSILE_SHIELD", 'M', 1}, {"SPOILER_LOCK", 'W', 1}, {"ION_CANNON_SHOT", 'I', 1}, {"SENSOR_JAMMING", 'J', 1},
-    {"STEALTH", 'C', 1}, {"LEECH_SHIELDS", 'N', 1}, {"BUZZ_DROIDS", 'Z', 1}, {"SUPER_LASER", 'A', 1},
-    {"CLUSTER_BOMB", 'K', 1}, {"LASER_DEFENSE", 'P', 1}, {"SELF_DESTRUCT", 'S', 1}, {"FULL_SALVO", 'F', 1},
-    {"DEPLOY_SQUAD", 'Q', 1}, {"LUCKY_SHOT", 'K', 3}, {"REPLENISH_WINGMEN", 'W', 3}, {"FORCE_TELEKINESIS", 'H', 3},
-    {"FORCE_WHIRLWIND", 'P', 3}, {"FORCE_LIGHTNING", 'L', 3}, {"AREA_EFFECT_CONVERT", 'O', 3},
-    {"CAPTURE_VEHICLE", 'V', 3}, {"EJECT_VEHICLE_THIEF", 'Y', 3}, {"ENERGY_WEAPON", 'X', 3}, {"HARMONIC_BOMB", 'M', 3},
-    {"WEAKEN_ENEMY", '[', 3}, {"INVULNERABILITY", ']', 3}, {"AREA_EFFECT_STUN", '/', 3}, {"TARGETED_HACK", ',', 3},
-    {"TARGETED_REPAIR", '.', 3}, {"FLAME_THROWER", 'J', 3}, {"CONCENTRATE_FIRE", ';', 3}, {"SABER_THROW", 'T', 3},
-    {"FORCE_CLOAK", 'C', 3}, {"FORCE_CONFUSE", 'U', 3}, {"FORCE_SIGHT", 'S', 3}, {"BERSERKER", 'E', 3},
-    {"INFECTION", 'I', 3}, {"DRAIN_LIFE", 'D', 3}, {"SUMMON", 'R', 3}, {"BLAST", 'G', 3}, {"SHIELD_FLARE", 'F', 3},
-    {"STUN", 'N', 3}, {"TACTICAL_BRIBE", 'B', 3}, {"FULL_SALVO", 'A', 3}, {"SENSOR_JAMMING", 'Q', 3},
-};
 
 struct Group {
     std::uint32_t ability{};
@@ -278,15 +252,14 @@ std::optional<AbilityRequest> ability_click(const AbilityButton& button, const b
     return request;
 }
 
-std::optional<std::uint32_t> ability_hotkey(const char key, const Modifiers modifiers) noexcept {
-    const int held = (modifiers.shift ? 1 : 0) + (modifiers.ctrl ? 1 : 0) + (modifiers.alt ? 1 : 0);
-    if (held > 1) return std::nullopt;
-    const std::uint8_t modifier = modifiers.shift ? 1 : modifiers.ctrl ? 2 : modifiers.alt ? 3 : 0;
-    for (const Hotkey& hotkey : hotkeys) {
-        if (hotkey.key == key && hotkey.modifier == modifier) {
-            const std::uint32_t ability = ability_index(hotkey.ability);
-            if (ability != ability_none) return ability;
-        }
+std::optional<std::uint32_t> ability_hotkey(const PlayerSettings& settings, const KeyChord& chord) noexcept {
+    if (chord.key.empty()) return std::nullopt;
+    // #9031: the key map's AB-10 rows, in index order (KM-S5: the lowest index wins when two share a chord).
+    for (const KeyMapCommand& row : key_map_commands()) {
+        if (row.ab10.empty() || !row.has_consumer()) continue;
+        if (effective_key(settings, row) != chord) continue;
+        const std::uint32_t ability = ability_index(row.ab10);
+        if (ability != ability_none) return ability;
     }
     return std::nullopt;
 }

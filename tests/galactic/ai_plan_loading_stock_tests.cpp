@@ -17,6 +17,8 @@
 #endif
 
 #include "galactic_ai_plans.hpp"
+#include "../../src/platform/galactic/ai_plan_load_notes.hpp"
+#include "eawr/core/degradation_ledger.hpp"
 #include "galactic_ai.hpp"
 #include "ai_goal_state_stock.hpp"
 #include "eawr/core/sha256.hpp"
@@ -123,6 +125,13 @@ void admission_contracts(const std::string& script) {
             && mentions(kept.item_diagnostics, "wrong-typed MinimumCost override") && mentions(kept.item_diagnostics, "wrong-typed AllowEngagedUnits override"),
             "each wrong-typed override gets one diagnostic");
         expect(must(g::load_plan_catalog({}, {{path, script}})).item_diagnostics.empty(), "a clean plan reports no item diagnostics");
+        {   // a clean catalog reports the count and no skipped line
+            const auto clean = must(g::load_plan_catalog({}, {{path, script}}));
+            const auto clean_notes = eawr::platform::ai_plan_load_notes(clean.plans.size(), clean.skipped_plans);
+            expect(clean_notes.size() == 1 && clean_notes[0].code == "EAWR-GC-AI-PLANS"
+                && clean_notes[0].message == "Galactic AI plans: loaded 1, skipped 0", "a clean plan catalog reports its count and no skipped plan");
+            expect(eawr::core::degradation::record_load_notes(clean_notes) == 0, "a clean plan catalog records no degradation");
+        }
     }
     // Gates 5-7: a non-table task force entry is skipped beside a valid one; a non-text required category is skipped.
     {
@@ -147,6 +156,11 @@ void admission_contracts(const std::string& script) {
         const auto kept = must(g::load_plan_catalog({}, two));
         expect(kept.plans.size() == 1 && kept.plans.front().name == "EXAMPLE" && kept.skipped_plans.size() == 1
             && kept.skipped_plans.front().find("hollow.lua") != std::string::npos, "a plan left with no task force is refused alone");
+        const auto notes = eawr::platform::ai_plan_load_notes(kept.plans.size(), kept.skipped_plans);
+        expect(notes.size() == 2 && notes[0].code == "EAWR-GC-AI-PLANS"
+            && notes[0].message == "Galactic AI plans: loaded 1, skipped 1"
+            && notes[1].code == "EAWR-GC-AI-PLAN-SKIPPED" && notes[1].message == kept.skipped_plans.front(),
+            "plan load notes report the count and retain the skipped file and reason once");
     }
     // Gate 4: no goal type refuses the file only.
     {

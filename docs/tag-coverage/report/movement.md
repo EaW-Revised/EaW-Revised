@@ -2,18 +2,20 @@
 
 [All areas and legend](README.md)
 
-| Status | Space skirmish | Everything |
-|---|---:|---:|
-| applied | 133 | 133 |
-| partial | 215 | 215 |
-| todo | 1321 | 1321 |
-| presentation-later | 0 | 0 |
-| foc-ignores | 32 | 32 |
-| deferred | 18 | 18 |
-| by-design | 2 | 2 |
-| land-or-galactic | 0 | 31 |
-| multiplayer | 0 | 0 |
-| **Total** | **1721** | **1752** |
+| Status | Pairs |
+|---|---:|
+| applied | 135 |
+| partial | 216 |
+| todo | 1318 |
+| &nbsp;&nbsp;todo: checked and missing | 126 |
+| &nbsp;&nbsp;todo: not checked yet | 1192 |
+| presentation-later | 0 |
+| foc-ignores | 32 |
+| deferred | 18 |
+| by-design | 2 |
+| land-or-galactic | 31 |
+| multiplayer | 0 |
+| **Total** | **1752** |
 
 Tables group the exact object class families listed together in the registry. Object kinds
 are station, ship, squadron or craft when specified; an empty kind list means the whole
@@ -120,8 +122,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Layer_Z_Adjust | partial | Galactic_Fleet container marker (apps/viewer/src/galactic/galactic_scene.cpp); missing: Other container presentation paths remain outside the galactic fleet marker. | WGP-16 | 650 | apps/viewer/src/galactic/galactic_scene.cpp | The Galactic_Fleet marker adds the authored Layer_Z_Adjust to the model position; other container paths are not claimed.; basis: reviewed |
 | Max_Lift | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Max_Rate_Of_Turn | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
-| Max_Speed | partial | land company members (include/eawr/skirmish/land_content.hpp); craft (src/units/unit_motion.cpp); missing: ship | LC-06, MV-01; WMV-44 | 649 | include/eawr/skirmish/land_content.hpp; src/units/unit_motion.cpp | WMV-44: resolved Create_Team_Type maximum supplies the member formation deceleration ratio; ordinary team-container maximum velocity and land consumers remain open under &#35;649. Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
-| Min_Speed | todo | application not recorded | — | 649 | — | the loader reads it for other classes; the M2 scene's objects of this class never have it read |
+| Max_Speed | partial | land company members (include/eawr/skirmish/land_content.hpp); squadron (src/sim/tactical/session_cmd_lanes.cpp); squadron (src/units/unit_motion.cpp); missing: land consumers outside adapted companies, squadron live maximum speed and escort formation caps | LC-06, MV-01; WMV-49; WMV-44 | 649 | include/eawr/skirmish/land_content.hpp; src/sim/tactical/session_cmd_lanes.cpp; src/units/unit_motion.cpp | WMV-44: resolved container maximum supplies the formation deceleration ratio. WMV-49: its raw maximum now controls no-layer merge compatibility independently of child craft maximum and live modifiers, including explicit zero. The live formation/escort maximum and unadapted land consumers remain separate gaps.; basis: reviewed |
+| Min_Speed | partial | squadron (src/sim/tactical/session_cmd_lanes.cpp); squadron (src/sim/tactical/session_step_movement.cpp); missing: land formation and path-corner consumers, squadron escort formation upkeep; ship: foc-ignores | WMV-41, WMV-48; WMV-48 | 649 | src/sim/tactical/session_cmd_lanes.cpp; src/sim/tactical/session_step_movement.cpp | WMV-48: the resolved runtime container supplies group merge minimum and formation row-correction floor, independent of child flight minimum; absent is zero, inherited/overridden values are retained. Ordinary layered ship paths have no minimum-speed floor (WMV-41); full escort formation upkeep and land consumers remain separate.; WMV-48; ship: debug build: ordinary layered ship path flight has no Min_Speed floor; the coordinator fetches it but uses minimum-speed ratios only in its no-layer formation merge branch (docs/behaviour/walks/movement.md WMV-41).; basis: reviewed |
 | Movement_Animation_Speed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | MovementPredictionInterval | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | OccupationStyle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
@@ -403,8 +405,8 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SpacePathingTries | applied | whole class (src/units/unit_motion.cpp) | AV-14 | — | src/units/unit_motion.cpp | &#35;853 reassessment: the 9000-tick M2 check changes structural tables but observes no battle change; the cited application remains, and this scenario does not prove its effect.; CHECK-842; basis: reviewed |
 | SpaceStaticObstacleAvoidanceBonusDistance | deferred | application not recorded | — | 626 | — | — |
 | Spread_Out_Spacing_Coefficient | applied | land SPREAD_OUT row spacing (src/sim/tactical/session_land_abilities.cpp) | WLAB-13 | — | src/sim/tactical/session_land_abilities.cpp | basis: reviewed |
-| Strategic_Max_Scroll_Speed | todo | application not recorded | — | 1157 | — | Galactic map camera scroll tuning is not read; the map camera uses its own speeds.; basis: reviewed |
-| Strategic_Min_Scroll_Speed | todo | application not recorded | — | 1157 | — | Galactic map camera scroll tuning is not read; the map camera uses its own speeds.; basis: reviewed |
+| Strategic_Max_Scroll_Speed | applied | whole class (apps/viewer/src/galactic/galactic_scene.cpp) | WGUI-140, WGUI-141 | — | apps/viewer/src/galactic/galactic_scene.cpp | The galaxy map pan reads the four Strategic scroll constants through include/eawr/presentation/camera/strategic_scroll.hpp: penetration-weighted speed, fullscreen mid speed, profile scroll scale, per-invocation acceleration and deceleration; a mod that drops one of the four keeps the project pan.; basis: reviewed |
+| Strategic_Min_Scroll_Speed | applied | whole class (apps/viewer/src/galactic/galactic_scene.cpp) | WGUI-140, WGUI-141 | — | apps/viewer/src/galactic/galactic_scene.cpp | The galaxy map pan reads the four Strategic scroll constants through include/eawr/presentation/camera/strategic_scroll.hpp: penetration-weighted speed, fullscreen mid speed, profile scroll scale, per-invocation acceleration and deceleration; a mod that drops one of the four keeps the project pan.; basis: reviewed |
 | Tactical_Max_Scroll_Speed | applied | whole class (src/presentation/camera/camera.cpp) | none recorded | — | src/presentation/camera/camera.cpp | matched by the field's name; the loader is table-driven; basis: auto |
 | Tactical_Min_Scroll_Speed | applied | whole class (src/presentation/camera/camera.cpp) | none recorded | — | src/presentation/camera/camera.cpp | matched by the field's name; the loader is table-driven; basis: auto |
 | TacticalMaxScrollSpeed | foc-ignores | application not recorded | — | — | — | DB-NOTAG |
@@ -1861,7 +1863,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Min_Speed_Fraction_For_Turn | partial | land company members (include/eawr/skirmish/land_content.hpp); land company members (src/sim/tactical/land_movement.cpp); missing: land corner merge/shift, land objects outside adapted companies; craft, ship, squadron, station: foc-ignores | none recorded; none recorded | 649 | include/eawr/skirmish/land_content.hpp; src/sim/tactical/land_movement.cpp | WLPA-90: adapted land companies use the authored fraction; land corner merge/shift remains missing. WMV-47: the debug-build corner annotator returns immediately outside land mode, so space bodies are not a missing consumer.; craft, ship, squadron, station: debug build: Min_Speed_Fraction_For_Turn has only land path-corner annotation callers, behind an active-land-mode check (docs/behaviour/walks/movement.md WMV-47).; basis: reviewed |
 | OverrideAcceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); ship (src/units/unit_motion.cpp); missing: SpaceUnit objects outside adapted land companies, UniqueUnit objects outside adapted land companies; craft: foc-ignores | MV-01; MV-01, WMV-42 | 1450 | include/eawr/skirmish/land_content.hpp; src/units/unit_motion.cpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; craft: debug build: craft flight uses Max_Thrust rather than OverrideAcceleration or OverrideDeceleration; ordinary ship flight consumes the overrides (docs/behaviour/walks/movement.md WMV-42). OverrideDeceleration also bounds no-layer formation correction using member-type data; its formation default is zero with no ordinary-flight fallback.; basis: reviewed |
 | OverrideDeceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); craft (src/sim/tactical/fighters_formation.cpp); ship (src/units/unit_motion.cpp); missing: SpaceUnit objects outside adapted land companies, UniqueUnit objects outside adapted land companies | MV-01; WMV-42, WMV-44; MV-01, WMV-42 | 1450 | include/eawr/skirmish/land_content.hpp; src/sim/tactical/fighters_formation.cpp; src/units/unit_motion.cpp | WMV-42/44: ordinary craft flight still uses Max_Thrust; no-layer formation upkeep applies the member type deceleration through its own squadron profile, including standalone Millennium_Falcon. Squadron containers never inherit a child craft override here. Absent or zero values cap positive correction at formation speed. Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
-| Space_Full_Stop_Command | todo | application not recorded | — | 649 | — | family: movement; no loader or consumer in the space motion code.; basis: reviewed |
+| Space_Full_Stop_Command | todo | application not recorded | — | 649 | — | WMV-50: admission for the alternate inertial controller full-stop action, distinct from ordinary Stop; that controller remains unimplemented (WMV-45). No ordinary ship/craft Stop gate is missing.; WMV-50; basis: reviewed |
 
 ## Special_Tags
 

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Galactic session command opcodes. Allocation is coordinator-owned; include/eawr/sim/galactic/commands.hpp is the wire contract. Opcode 18 is WGCH-121: report an actual information or actor corruption-dialog opening to the issuing player\u2019s story plots.",
+  "about": "Galactic session command opcodes. Allocation is coordinator-owned; include/eawr/sim/galactic/commands.hpp is the wire contract. Opcode 18 is WGCH-121: report an actual information or actor corruption-dialog opening to the issuing player\u2019s story plots. Opcode 64 is WST-109: the presentation reports that the front story speech line finished (GC allocation 2026-12-01; 20 is debug_console).",
   "commands": [
     {
       "opcode": 1,
@@ -79,16 +79,24 @@
       "constant": "seat_admit"
     },
     {
+      "opcode": 20,
+      "constant": "debug_console"
+    },
+    {
       "opcode": 62,
       "constant": "debug_set_planet_owner"
     },
     {
       "opcode": 63,
       "constant": "debug_set_fleet_orbit"
+    },
+    {
+      "opcode": 64,
+      "constant": "story_speech_done"
     }
   ],
   "reserved": {
-    "first": 20,
+    "first": 21,
     "last": 61
   }
 }

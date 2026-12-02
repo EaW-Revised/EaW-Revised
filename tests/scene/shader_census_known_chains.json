@@ -1,0 +1,66 @@
+{
+  "copied_from": "launcher project/data/known-chains.json at 8d97b8ce8; refresh from launcher and strip profile identifiers and evidence",
+  "format": "eawr-known-chains",
+  "version": 1,
+  "chains": [
+    {
+      "id": "3229239424",
+      "name": "French Fried Taters EAW Remake + CW Holdouts SubMod (WIP)",
+      "parents": [
+        "2794270450",
+        "1770851727"
+      ],
+      "source": "owner-profile"
+    },
+    {
+      "id": "2794270450",
+      "name": "Empire at War Remake: Clone Wars Holdout Factions Submod",
+      "parents": [
+        "1770851727"
+      ],
+      "source": "owner-profile"
+    },
+    {
+      "id": "1770851727",
+      "name": "Empire at War: Remake 4.0 – [OFFICIAL]",
+      "parents": [],
+      "source": "owner-profile"
+    },
+    {
+      "id": "1125571106",
+      "name": "EaWX: Thrawn's Revenge 3.5.1 (Updated Feb 6th 2026)",
+      "parents": [],
+      "source": "owner-profile"
+    },
+    {
+      "id": "3689306867",
+      "name": "Empire at War: Remake 5.0 – [OFFICIAL]",
+      "parents": [],
+      "source": "owner-profile"
+    },
+    {
+      "id": "2191440256",
+      "name": "Alliance at War",
+      "parents": [],
+      "source": "owner-profile"
+    },
+    {
+      "id": "1145741406",
+      "name": "Stargate - Empire at War: Pegasus Chronicles [Open Beta]",
+      "parents": [],
+      "source": "owner-profile"
+    },
+    {
+      "id": "1129810972",
+      "name": "Republic at War",
+      "parents": [],
+      "source": "owner-profile"
+    },
+    {
+      "id": "1976399102",
+      "name": "Empire at War Expanded: Fall of the Republic 1.5 (Updated July 26th)",
+      "parents": [],
+      "source": "owner-profile"
+    }
+  ]
+}

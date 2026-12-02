@@ -14,6 +14,7 @@ set(EAWR_SIM_GALACTIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/corruption_views.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/commands.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/control.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/debug_console.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/encoding.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/fleets.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/fleet_intelligence.cpp"

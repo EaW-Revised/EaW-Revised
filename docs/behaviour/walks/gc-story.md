@@ -289,6 +289,79 @@ instance: any per-sub-plot owner object a script might expect; no source says on
 | WST-62 | The flag table (WST-27) is written by each story's save and read back into the one shared table on load. | debug build EST-25 |
 | WST-63 | A random-story generator exists (GameConstants `Random_Story_*`: trigger types, maximum **3** triggers, construction/destroy types and rewards). It runs only from the `RANDOM_STORY` reward and a debug console command; no stock FoC plot authors that reward, so it is unreachable in stock FoC. | debug build EST-26; XML data |
 
+## Story speech
+
+This section sources the speech side of WST-48/59/72/74. Source: **retail build** (the 64-bit executable, static read,
+2026-11-28, SPK-E01..E04). Stock data: every name a stock FoC or base-game `STORY_SPEECH_DONE` event waits for is
+queued by a `SPEECH` or `MULTIMEDIA` reward of the stock plots and is in the speech table, with two exceptions: one
+tactical mission of the base-game Rebel campaign waits for a line that no reward queues, and one Underworld campaign
+event (`Corruption_Tutorial_Dialog_09a`) authors `6` as its speech name, so it never fires from a finished speech.
+
+| ID | Rule and conditions | Source |
+|---|---|---|
+| WST-108 | **Queueing a story line.** `SPEECH` takes its speech event from parameter 1, `MULTIMEDIA` from parameter 8 (WST-74); a `SPEECH` reward without one does nothing at all. With a name, the kill of WST-74 runs first (each killed line completes, WST-109); then the name is looked up case-insensitively in the speech table (`SpeechEvents.xml`, where a repeated name keeps its first entry). An unknown name logs a warning and queues nothing, so it never completes and no `STORY_SPEECH_DONE` event waiting for it fires. A known name joins the end of the one speech queue that every speech shares (SND-44). `MULTIMEDIA`'s screen text is the `SCREEN_TEXT` reward itself, over the same parameters 1..7. | retail build SPK-E01 |
+| WST-109 | **Completion reaches the story.** Every speech event that leaves the queue by finishing, by failing to start (SND-44) or by a kill with callbacks (WST-72) sends `STORY_SPEECH_DONE` with that event's name, as the speech table writes it, to every active sub-plot of the active mode's story, whoever queued it (build and corruption announcements included); then the `TEXT_SPEECH_<name>` screen text is removed. A kill sends one completion per killed entry, in queue order, each with its rewards run before the next and before the reward that killed them queues its own line. The queue is serviced on the application's real-time loop: only while the window has focus, and not while the game is paused by its pause control or the options dialog is open, so a story line never finishes during a pause. | retail build SPK-E02 |
+| WST-110 | **Saves.** A save keeps the queued speech events in order, by upper-cased name. Loading empties the queue without story callbacks and appends the saved entries unplayed: a line that was playing starts again from its beginning and still completes. | retail build SPK-E03 |
+| WST-111 | `STORY_GENERIC`, `STORY_BUY_BLACK_MARKET` and `STORY_GALACTIC_SABOTAGE` share the string evaluator of `STORY_SPEECH_DONE` and `STORY_CLICK_GUI`: `Event_Param1` is the name list, and an upper-cased notice name that equals a listed name triggers the event (WST-23, WST-37, WST-84). | retail build SPK-E04 |
+
+Remake (`docs/gc-story-engine.md`, "Story speech"): the story engine keeps the lines that story rewards queue, with their
+ids, as saved and digested story state; the presentation plays them and reports each one that finishes or cannot start
+with the `StorySpeechDone` session command, so every peer takes the line off the queue at the same tick. A report for a
+line that is no longer at the front (killed meanwhile, or reported by another seat first) changes nothing.
+
+Cases: SPK-C1, an unknown name queues nothing; a known one keeps the table's spelling; only the front line finishes; a kill
+takes every line and is counted; a save brings the lines back (`speech_queue`). SPK-C2, `MULTIMEDIA` shows its text and
+speaks parameter 8; a finished line fires its event and drops its `TEXT_SPEECH_` text; a kill runs the killed line's reward
+(another `SPEECH`) before the new line is queued; stale reports change nothing; the game checkpoint keeps the lines;
+1 and 4 workers agree (`speech_in_the_session`).
+
+Open deviations: announcements (build and corruption speech) are not story lines in the remake, so their completion does
+not reach the story; no stock plot waits for one. A galactic line still queued when a battle opens waits for the galaxy
+view, where the original would deliver its completion to the battle's story. The battle-end dialogs' pending-event flush
+(WST-59/72) and the command-bar movie of `MULTIMEDIA` (parameter 9) are not implemented.
+
+## Corruption, black-market and sabotage notices
+
+Source: **retail build** (the 64-bit executable, static read, 2026-11-28, GNO-E01..E03).
+
+| ID | Rule and conditions | Source |
+|---|---|---|
+| WST-112 | **`STORY_CORRUPTION_CHANGED`** (and the corruption missions' `STORY_CORRUPTION_TACTICAL_COMPLETE` and `STORY_CORRUPTION_TACTICAL_FAILED`, which share its evaluator): `Event_Param1` is the planet list and `Event_Param2` a corruption keyword read through the shared name table exactly as spelled (WST-08): `CORRUPTION_NONE`, `INTIMIDATION`, `PIRACY`, `KIDNAPPING`, `RACKETEERING`, `CORRUPT_MILITIA`, `BRIBERY`, `BLACK_MARKET`, `BONDED_CITIZENS`, `CORRUPTION_ANY`; absent means `CORRUPTION_ANY`, and a spelling outside the table reads as the table's fallback, which is `INTIMIDATION`. A planet's corruption taking hold sends the notice with its kind, and a corruption ending sends it with `CORRUPTION_NONE`, to every active sub-plot. The event fires when the notice's kind equals its keyword, or its keyword is `CORRUPTION_ANY` and the notice's kind is not `CORRUPTION_NONE`, and the planet is in its list; an empty list never fires. | retail build GNO-E01 |
+| WST-113 | **Black-market and sabotage notices**, each to every active sub-plot: `STORY_GENERIC` `open_black_market_menu` when the black-market panel opens for the local player, and `open_galactic_sabotage_menu` when the sabotage panel does; `STORY_BUY_BLACK_MARKET` with the item's name when that player picks an item (sent with the purchase order); `STORY_GALACTIC_SABOTAGE` with the structure's type name when a sabotage destroys it, by any player, after the removal and before the saboteur pays. The panels exist only on the acting player's machine, so an AI's purchases and menus send nothing. | retail build GNO-E02 |
+| WST-114 | **`battle_end_closed`.** Closing the battle-end screen runs the pending-event flush of WST-72 and then sends `STORY_GENERIC` `battle_end_closed`. When a battle queued meanwhile takes the screen's place, the screen never opens: the flush runs at once and the notice is sent at the next story service. (This narrows WST-59: the flush on the way in belongs to that skipped screen, not to every opening.) | retail build GNO-E03 |
+
+Remake: the corruption notices come from the corruption owner (taking hold and ending, and the missions' results); the
+black-market and sabotage notices come from a world hook at a successful preparation, purchase or sabotage, installed only
+when a plot holds one of those event types. A purchase is told when it executes at its tick rather than at the click; a
+purchase that execution refuses therefore tells nothing. WST-114 belongs to the battle-end screen of story missions and is
+not implemented yet.
+
+Cases: GNO-C1, the string events and every corruption keyword path, including the fallback spelling and an empty planet
+list (`text_and_corruption_events`). GNO-C2, a human saboteur's menu and a sabotaged structure in a game session
+(`story_moments` in the sabotage tests).
+
+## Story missions
+
+Source: **retail build** (the 64-bit executable, static read, 2026-11-28, MIS-E01..E02).
+
+| ID | Rule and conditions | Source |
+|---|---|---|
+| WST-115 | **`STORY_VICTORY`** (`Event_Param1` a faction, looked up when the plot loads; an unknown faction never fires) fires when that faction's player wins the battle or game of the story's mode. The mode tells its story the winner's faction when the outcome is decided; for a story mission whose winner is not the local player, the galactic parent's story then receives `STORY_MISSION_LOST` with the mission's plot name (WST-51). | retail build MIS-E01 |
+| WST-116 | **Remake deviation: land missions are played as won.** Until land battles exist, a `LINK_TACTICAL` whose layer is not `SPACE`, and a human's land corruption mission on the timed route (WGCH-198), is played as won instead of fought, by **the story owner's side** of the mission (owner decision 2026-12-01): the defender (`LINK_TACTICAL` parameter 5) when the plot owner's faction is the defender's and not the attacker's, otherwise the attacker (parameter 3); a corruption mission's side is its human attacker. The side matters because a mission can have its player defend: in the Empire campaign's Carida mission the Rebels attack and the Empire defends, and the campaign waits for the win flag that only the Empire's `STORY_VICTORY` sets, so an attacker win would stall the campaign. The mission's plot (WST-44: `LINK_TACTICAL` parameter 7, or the corruption choice's tactical plot) is loaded for the local player and runs only the winner's path: each of its events whose reward is `VICTORY` for the winning faction triggers as `TRIGGER_EVENT` makes it (WST-46), then `STORY_VICTORY` for that faction is sent (WST-115). The flags it sets go back to the one flag table (WST-62); its other rewards are dropped. Then `STORY_GENERIC` `battle_end_closed` is sent, as when a battle-end screen closes (WST-114). No battle runs, so no planet changes owner and no force is lost: the stock campaigns hand over the planets their story needs with their own `PLANET_FACTION` rewards after the mission's win flag (the Underworld campaign's Saleucami and Hypori) and no stock `STORY_CONQUER` names a land-mission planet. Whether a won linked land battle also conquers its planet in the original is open (WST-U13, WGP-CL-U03). | project deviation DEV-39 (`docs/behaviour/deviations.md`; owner decisions 2026-11-29 and 2026-12-01); retail build MIS-E02 for the `VICTORY` reward's winner; stock campaign XML |
+| WST-117 | The required types of `STORY_ENTER`, `STORY_FLEET_BOUNCED`, `STORY_INVASION_BOUNCED` and `STORY_LAND_ON` (parameter 3, WST-31) are matched against the type each object in the fleet represents, the fleet's own members included: a transport the company it carries, a team its team type, any other object its own type. A fleet whose transport carries a hero company therefore holds the company's type (the Underworld campaign's Yavin mission waits for Tyber Zann's company). | retail build MIS-E03 |
+| WST-118 | **Landings.** A landing order asks the active plots once per landing transport, in order, before anything lands. A transport is taken over when an armed (WST-14) event whose reward is `LINK_TACTICAL` and whose planet list names the planet is a `STORY_DEPLOY` whose hero list names the type the transport represents (WST-117) or the type of an object it carries, or a `STORY_LAND_ON`, asked only when the transport does not represent a named hero. Either way the transport is then reported as landed: `STORY_LAND_ON` with its fleet, and `STORY_DEPLOY` for the named hero it represents and for each named or generic hero it carries. When no transport was taken over, the planet alone is asked (any armed `LINK_TACTICAL` deploy or land-on event naming it): a match refuses the invasion and raises `STORY_INVASION_BOUNCED`. A taken-over or refused landing lands nothing and starts no invasion; the transports stay in orbit, and the event the landing fired starts the story mission. An empty planet list never takes a landing over. | retail build MIS-E04 |
+| WST-119 | An object `REMOVE_UNIT` removes takes everything it carries with it, and the transport or team that carried it, once it holds nothing more, removes itself as well (a hero removed from his company's transport takes the transport along). | retail build MIS-E05 |
+
+Retail's `VICTORY` reward (MIS-E02) names the winning faction in parameter 1 (required; an unknown faction or one without a
+player does nothing) and ends the mode's battle for that faction's player after the 7-second countdown, or after 1 second
+without the announcement when parameter 2 is a non-zero number. The battle-side runtime that runs a mission's plot during
+its battle is the next step; until then a space `LINK_TACTICAL` is refused with its reason.
+
+Cases: MIS-C1, `STORY_VICTORY` for the winner only, a forced trigger with its dependants, the flag setter
+(`victory_and_forced_triggers`). MIS-C2, the FoC story campaign opens: its first (land) mission is played as won, the
+mission's own win flag is set, the starting credits are paid and the corruption tutorial's speech chain runs
+(`story_campaign_opening` in the stock tests).
+
 ## Story summary pause
 
 | ID | Rule and conditions | Source |

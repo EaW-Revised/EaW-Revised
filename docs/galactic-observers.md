@@ -95,7 +95,8 @@ retained galactic clock. Player load restores ordered sources and observer
 state, then performs ordinary refresh before mode fix-up; exact resync keeps
 the restored state unchanged.
 
-The `linked_child_load_clock` producer seam remains for player loads that restore
+The `observer_load_clock` producer seam (an optional argument of `apply_session_controls` in
+`include/eawr/sim/galactic/session.hpp`; no caller supplies it yet) remains for player loads that restore
 an active tactical child: the campaign clock owner must supply the active mode's
 fix-up frame/FPS instead of the retained galaxy clock. WGUI-102 and
 active-mode load-clock integration (legacy EAWR-2242) track
@@ -112,9 +113,10 @@ can remove a source after its destruction.
 
 The observer setup is replay extension 12, payload schema 2, and runtime state section 13.
 Checkpoint planet payloads retain that state, and sparse section IDs leave
-other services' reserved IDs available. Galactic rules version 2, state encoding 4
-and checkpoint galaxy version 36 reject older project data. The multiplayer rules
-identity uses the `eawr-gc-rules-v2` domain. Source lists, timers and apparent-control
+other services' reserved IDs available. Galactic rules version 7 (`galactic_rules_version`), state
+encoding 25 (`eawr-galactic-state-v14`) and checkpoint galaxy section version 61
+(`galaxy_section_version`) reject older project data. The multiplayer rules identity uses the
+`eawr-gc-rules-v5` domain (`src/campaign/mp_agreement.cpp`). Source lists, timers and apparent-control
 history remain canonical for every player; view context is never part of those bytes.
 
 WGUI-12/103 ownership-bit acceptance requires both base stealth flags false.

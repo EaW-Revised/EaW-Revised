@@ -20,7 +20,8 @@ also works through `python -m gc_quality.runner` from `tools/`).
 ## The two arms
 
 * `reference`: today's schedule, every AI service inside the frame loop (K = 1, D = 0 inline).
-* `async`: K = 15, D = 30. **Until the async lane exists this arm is a stub**: `async_arm_available` in
+* `async`: K = 15, D = 30. The production galactic AI already uses this schedule (`standard_async_schedule`,
+  `src/campaign/galactic_ai_runtime.cpp`), but **in this harness the arm is still a stub**: `async_arm_available` in
   `ai_quality_run.hpp` is `false`, the driver runs the reference schedule and writes `"stub": true` into the log. The
   whole pipeline is therefore testable as reference against reference; `compare.py` then expects identical decisions and
   zero tick shift, and prints a warning that the thresholds were not exercised. The slice that lands the batch driver

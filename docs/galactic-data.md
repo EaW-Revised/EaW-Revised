@@ -3,10 +3,13 @@
 The galactic loaders (`include/eawr/data/galactic/galactic_data.hpp`, `src/data/galactic/`) read
 the data a galactic conquest campaign starts from into immutable tables: campaigns, planets, trade
 routes, factions and the galactic GameConstants. As the M3 architecture decides for galactic data,
-loading is tolerant, every problem is an issue row and nothing vanilla is hard-coded. No
-simulation reads the tables yet; the consumers are the galaxy model, session setup, economy,
-victory, AI and viewer tickets named in the [tag registry](tag-coverage/statuses.json) rows
-(`todo` with that ticket).
+loading is tolerant, every problem is an issue row and nothing vanilla is hard-coded. The
+campaign layer reads the tables (galaxy model, campaign setup, story plots and rewards, the
+multiplayer lobby and agreement, `include/eawr/campaign/`), as do the galactic type table
+(`include/eawr/units/galactic_types.hpp`), the viewer's galactic mode and `xml_scan`. The
+deterministic galactic simulation (`src/sim/galactic/`) never reads them directly: it receives
+the values through the campaign's setup. Tags still waiting for a consumer are the `todo` rows
+of the [tag registry](tag-coverage/statuses.json).
 
 ## Sources
 

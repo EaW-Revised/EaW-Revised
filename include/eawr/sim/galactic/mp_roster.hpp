@@ -47,6 +47,14 @@ struct MpRoster {
     // Seconds a battle vote waits between different human sides (#6156). 0: the campaign's own constant applies
     // (rosters that did not come from a lobby); a lobby always agrees an explicit value.
     std::uint32_t vote_timeout_seconds{};
+    // DC-7 #8374: the host's agreed "cheats permitted" flag; becomes GalacticSetup::debug_commands on every peer.
+    bool cheats_permitted{};
+    // #8956: the room lets its players give fleet orders while the galaxy is paused (the #2038 policy, admit_all), also with more than one
+    // human side. A new lobby room always sets it. A saved game's roster reads it back from the saved setup (a saved co-op game or a versus
+    // game made before this field shows what it was played with), so every saved game resumes with the rule it was played with: false is
+    // the retail refusal and, for a one-team room, the campaign builder's own default. It only changes the setup of a room with more than
+    // one human side; for the other rooms the builder's default already says the same.
+    bool pause_orders{};
     std::vector<MpRosterPlayer> players; // strictly ascending player ID
     std::vector<Seat> seats;             // strictly ascending seat ID; humans first by convention, AI/script seats after
     std::vector<TeamLead> teams;         // strictly ascending human side ID

@@ -328,6 +328,36 @@ int case_galactic_planet_hud_tests() {
         assert(!facts(42).displayed_tech); // absent metadata is unavailable
     }
     {
+        // HCB-61 (#6301): the campaign tactical label is the highest displayed tech among the local player and its allies;
+        // each player's own faction adjustment is included, raw tech is untouched, an enemy never counts.
+        namespace gc = eawr::sim::galactic;
+        gc::PlayerEconomySetup accounts;
+        accounts.players = {{1, {}, {}, 0, 4}, {2, {}, {}, 3, 5}, {3, {}, {}, 2, 5}, {4, {}, {}, 4, 5}};
+        gc::EconomyCorruptionState factions;
+        for (gc::PlayerId id : {1, 2, 3, 4}) { gc::CorruptionEconomyPlayer row; row.player = id; factions.players.push_back(row); }
+        factions.players[0].displayed_tech_adjustment = 1;  // the local Rebels: 0 + 1
+        factions.players[1].displayed_tech_adjustment = 0;  // an ally: 3
+        factions.players[2].displayed_tech_adjustment = 1;  // an enemy: 3, ignored either way
+        factions.players[3].displayed_tech_adjustment = 5;  // an enemy: 9, never counted
+        std::vector<gc::ControlRelation> relations{{1, 2, true}, {2, 1, true}, {1, 3, false}, {1, 4, false}};
+        assert(allied_displayed_tech(accounts, factions, relations, 1) == 3); // ally 2's 3 beats the local 0 + 1
+        accounts.players[0].current_tech = 4;
+        assert(allied_displayed_tech(accounts, factions, relations, 1) == 5); // the local displayed 4 + 1
+        factions.players[1].displayed_tech_adjustment = 4;
+        assert(allied_displayed_tech(accounts, factions, relations, 1) == 7); // an ally's own adjustment counts
+        assert(allied_displayed_tech(accounts, factions, {}, 1) == 5);       // no alliance: the local player alone
+        assert(allied_displayed_tech(accounts, factions, relations, 99) == std::nullopt);
+        assert(accounts.players[0].current_tech == 4 && accounts.players[1].current_tech == 3); // raw values untouched
+        // A LAN/co-op campaign is multiplayer: its space battles hide the label (HCB-61), so the host hands no value.
+        gc::PoliticalControlSetup control;
+        control.relations = relations; // the snapshot's alliances, as the host reads them
+        gc::GalacticSnapshot snapshot(0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, accounts,
+            {}, control, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, factions);
+        assert(campaign_battle_displayed_tech(&snapshot, 1, false) == 7);
+        assert(campaign_battle_displayed_tech(&snapshot, 1, true) == std::nullopt);
+        assert(campaign_battle_displayed_tech(nullptr, 1, false) == std::nullopt);
+    }
+    {
         const std::vector<std::string> pads{"ground.tga", "space.tga"};
         assert(build_card_pad(pads, false) == "ground.tga" && build_card_pad(pads, true) == "space.tga");
         const std::vector<std::string> one{"only.tga"};

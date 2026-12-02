@@ -64,6 +64,9 @@ struct ProductionAdmissionInputs {
 };
 [[nodiscard]] ProductionAdmission production_admission(const ProductionAdmissionInputs&,
     const ProductionOffer*, ProductionDomain, bool eligibility_only = false);
+// WGEP-27/28: native ledger payment keeps the actual AI builder identity and all purchase gates.
+[[nodiscard]] ProductionAdmission native_production_admission(const ProductionAdmissionInputs&,
+    const ProductionOffer*, ProductionDomain);
 // WGEP-50 / GHUD-S57: the population gate on its own, independent of the admission order (credits fail first there).
 [[nodiscard]] bool production_population_fits(const ProductionAdmissionInputs&, const ProductionOffer&);
 // WGEP-29..31: the same location adjustment and rounding used for a purchase.

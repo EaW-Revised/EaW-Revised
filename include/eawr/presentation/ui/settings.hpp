@@ -164,9 +164,12 @@ struct GameplaySettings final {
     bool reinforcement_areas_only_while_placing{true}; // PD-01: presentation only.
     bool animated_loading_background{true};
     bool fit_radar_to_galaxy{true}; // WGUI-177 / DEV-9: galactic radar expansion, on by default (the original's fixed frame is the opt-out).
+    bool planet_name_backing{false}; // Optional, non-retail background behind galactic planet names.
     bool space_pauses_galactic{true}; // DEV-13: off restores Space as the cinematic tour.
     int gc_battle_colours{0}; // 0: faction-coloured units, 1: participant-coloured units.
-    int battle_audio_voices{0}; // #8667: 0 Auto, 1 the original's 32 3D voices, 2 64, 3 128, 4 256, 5 128 and 6 256 with scaled per-sound limits (deviations above 32).
+    int unit_icon_colours{0}; // #9033 WU-21a: 0 the unit icon image multiplied by the owner colour (retail), 1 frame colour only.
+    int battle_audio_voices{0}; // #8667: 0 default, 1 the original's 32 3D voices, 2 64, 3 128, 4 256.
+    int developer_console_height_permille{250}; // Window-height fraction, in thousandths.
     bool developer_console{true}; // DC-2 (owner decision D1): the debug console is on until 1.0; Options > Tweaks switches it off.
     int galactic_build_tray{-1}; // GBT-13: -1 follows the layer's default (untouched), 0 off, 1 on (a player's choice).
     int hover_owner_names{1}; // -1 retains the saved mode-dependent choice (MP on, solo off), 0 off, 1 on.
@@ -355,17 +358,24 @@ struct SettingsLoad final {
 
 // What a battle takes from the settings: the four bus gains (0..1) and the tactical speed step.
 // The viewer's audio buses and live session read these, so the mapping has one definition.
-// #8667: the 3D voice pool a battle opens with for a `gameplay.battle_audio_voices` choice (0 Auto, 1 32, 2 64, 3 128, 4 256).
-// The original has 32 on every sound path (the debug build); larger pools are a project deviation.
-// Choices 5 and 6 are 128 and 256 voices with the per-sound instance limits of 3D sounds scaled by the pool over 32: a
-// project deviation on top of the larger pool, off in every other choice.
-inline constexpr int battle_audio_voice_choices = 7;
-inline constexpr std::size_t battle_audio_auto_voices = 128;
-[[nodiscard]] constexpr std::size_t battle_audio_voice_pool(const int choice) noexcept {
-    constexpr std::size_t sizes[battle_audio_voice_choices] = {battle_audio_auto_voices, 32, 64, 128, 256, 128, 256};
-    return sizes[choice < 0 || choice >= battle_audio_voice_choices ? 0 : choice];
+// #8667: the 3D voice pool chosen for the next battle; stored 0 means the default.
+// Legacy choices 5 and 6 retain their channel counts without scaling per-sound limits.
+inline constexpr int battle_audio_voice_choices = 4;
+inline constexpr std::size_t battle_audio_default_voices = 128;
+[[nodiscard]] constexpr int battle_audio_normalize_choice(const int choice) noexcept {
+    return choice == 5 ? 3 : choice == 6 ? 4 : choice;
 }
-[[nodiscard]] constexpr bool battle_audio_scaled_limits(const int choice) noexcept { return choice >= 5 && choice < battle_audio_voice_choices; }
+[[nodiscard]] constexpr std::size_t battle_audio_voice_pool(const int choice) noexcept {
+    constexpr std::size_t sizes[] = {battle_audio_default_voices, 32, 64, 128, 256};
+    const int normalized = battle_audio_normalize_choice(choice);
+    return sizes[normalized < 0 || normalized > 4 ? 0 : normalized];
+}
+[[nodiscard]] constexpr int battle_audio_choice_index(const int choice) noexcept {
+    const int normalized = battle_audio_normalize_choice(choice);
+    return normalized >= 1 && normalized <= 4 ? normalized - 1
+        : battle_audio_default_voices == 32 ? 0 : battle_audio_default_voices == 64 ? 1 : battle_audio_default_voices == 256 ? 3 : 2;
+}
+[[nodiscard]] constexpr int battle_audio_choice_value(const int index) noexcept { return index + 1; }
 
 struct SessionValues final {
     double master_gain{};

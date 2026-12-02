@@ -238,7 +238,7 @@ template <> struct Fields<::eawr::sim::galactic::EconomicPlanet> {
 
 template <> struct Fields<::eawr::sim::galactic::EconomicReduction> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.type, v.category, v.reduction, v.price, v.galaxy_wide);
+        a(v.type, v.category, v.reduction, v.price, v.galaxy_wide, v.source_owner);
     }
 };
 
@@ -802,6 +802,18 @@ template <> struct Fields<::eawr::sim::galactic::story::EventCounter> {
     }
 };
 
+template <> struct Fields<::eawr::sim::galactic::story::SpeechLine> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.line, v.owner, v.name);
+    }
+};
+
+template <> struct Fields<::eawr::sim::galactic::story::SpeechQueue> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.issued, v.kills, v.lines);
+    }
+};
+
 template <> struct Fields<::eawr::sim::galactic::story::SubPlotState> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.name, v.owner, v.active, v.events);
@@ -810,7 +822,8 @@ template <> struct Fields<::eawr::sim::galactic::story::SubPlotState> {
 
 template <> struct Fields<::eawr::sim::galactic::story::State> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.started, v.now, v.sequence, v.subplots, v.flags);
+        // Campaign owner format 8: the Lua edits, TRIGGER_AI flags, event counters and speech queue are ordinary fields.
+        a(v.started, v.now, v.sequence, v.subplots, v.flags, v.edits, v.ai_flags, v.counters, v.speech);
     }
 };
 

@@ -395,10 +395,14 @@ void ThreatGrid::service(const WorldView& view, const Host& host, std::int64_t f
         setup_scanned_ = true;
         setup_limit_ = host.ai_world ? host.ai_world->next_entity_id() : sim::EntityId{};
     }
+    // PG-03: in a skirmish a station created with the battle never joins the grid; its upgrades do.
+    // In a campaign battle the setup station joins like every other UnitAI object, so its power
+    // and category answer the force queries (PG-03, #9006).
+    const bool exclude_setup_stations = !host.setup.perception.campaign_game;
     const auto admitted = [&](const ViewUnit& unit) {
         const AiType* type = host.type(unit.type);
-        // PG-03: a station created with the battle never joins the grid; its upgrades do.
-        return !unit.planetary_weapon && type != nullptr && type->unit_ai && !(type->star_base && unit.id < setup_limit_);
+        return !unit.planetary_weapon && type != nullptr && type->unit_ai
+            && !(exclude_setup_stations && type->star_base && unit.id < setup_limit_);
     };
     for (auto iterator = tracked_.begin(); iterator != tracked_.end();) {
         const ViewUnit* current = view.find(iterator->first);

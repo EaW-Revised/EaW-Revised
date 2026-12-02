@@ -258,6 +258,14 @@ void encode(Encoder& out, const UnitType& unit) {
         out.fixed(unit.team_dense_fow_multiplier);
     }
     out.text(unit.team_type);
+    if (unit.team_movement.min_speed) {
+        out.text("team-formation-min-speed-v1");
+        out.fixed(unit.team_movement.min_speed);
+    }
+    if (unit.team_movement.max_speed) {
+        out.text("team-formation-merge-maximum-v1");
+        out.fixed(unit.team_movement.max_speed);
+    }
     if (unit.team_movement.deceleration && unit.team_movement.deceleration->raw() != 0) {
         out.text("team-formation-deceleration-v1");
         out.fixed(unit.team_movement.deceleration);

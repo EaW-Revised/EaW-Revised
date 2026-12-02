@@ -1,6 +1,7 @@
 #include "eawr/core/perf_diag/feed_writer.hpp"
 #include "../frame_diag.hpp"
 #include "../camera_input.hpp"
+#include "../root_resize_settle.hpp"
 #include "../edge_pointer.hpp"
 #include "../polled_pointer.hpp"
 #include "../viewer_load_notes.hpp"
@@ -403,6 +404,7 @@ bool GalacticMode::State::start_game(platform::LiveGameSession::Options live_opt
     campaign_root.reset();
     owner_lifetime = game->lifetime();
     add_story_controls(nullptr); // #5857: controls the loaded plots listen to, known only now that the session exists
+    apply_saved_galactic_speed();
     if (options.all_ai_capture || ai_activity) {
         const auto initial = game->frame(sim::SeatId{galaxy->local.seat});
         if (initial.latest) capture_metrics.observe(initial, {});
@@ -479,6 +481,39 @@ bool GalacticMode::State::fast_forward_shown_pressed(const sim::galactic::Galact
     if (!fast_forward_factor) return false;
     if (const auto pending = speed_guard.target()) return *pending == fast_forward_factor->raw();
     return clock.strategic_speed == *fast_forward_factor;
+}
+
+void GalacticMode::State::apply_saved_galactic_speed() {
+    // SP: the local setting. MP: the host's setting only, through the same agreed SetSpeed order (every peer applies it at the
+    // same tick; a guest never sends its own, so there is one order and no clock-limiter spend on the others).
+    const auto* saved = ActiveSettings::get();
+    if (!saved || !game) return;
+    platform::GalacticStartSpeedInput input;
+    input.interactive = interactive;
+    input.restored_save = options.restore_save.has_value();
+    input.start_tick = game->completed_tick(); // nonzero for a saved room resumed over LAN/online
+    input.multiplayer = options.lan_start != nullptr;
+    if (options.lan_start) {
+        const auto& launch = *options.lan_start;
+        input.host = std::any_of(launch.roster.seats.begin(), launch.roster.seats.end(), [&](const net::LobbySeat& row) {
+            return row.peer == launch.roster.host && row.seat.value == launch.seat; });
+    }
+    input.saved_step = saved->gameplay.strategic_speed;
+    const auto step = platform::galactic_start_speed_step(input);
+    if (!step) return;
+    game->set_galactic_speed_step(sim::SeatId{galaxy->local.seat}, *step);
+    ++submitted_orders;
+}
+
+void GalacticMode::State::apply_options_galactic_speed(const int before, const int after) {
+    // The same SetSpeed order set_galactic_speed_step sends (galactic_speed_step_factor), through the clock bar's submit: in a
+    // multiplayer game it is one agreed order under the clock bar's guard, the same rule as a clock-bar press. A step outside
+    // 0..4 leaves the speed unchanged, as retail does (WGM-119); an unchanged step sends nothing (galactic_options_speed_step,
+    // unit-tested headless).
+    if (!game || !galaxy) return;
+    const auto step = platform::galactic_options_speed_step(before, after);
+    if (!step) return;
+    submit_strategic_speed(platform::galactic_speed_step_factor(*step));
 }
 
 void GalacticMode::State::submit_strategic_speed(const sim::math::Fixed factor) {
@@ -610,6 +645,28 @@ void GalacticMode::State::submit_gui_click(const std::string& component) {
     if (!game || component.empty() || component.size() > sim::galactic::max_gui_component_name) return;
     game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::GuiClick{component}, {}});
     ++submitted_orders;
+}
+
+// WST-108..110: the story's speech lines play in the speech queue, and each one that finishes or cannot start goes back to the
+// session as an order, so every peer takes it off the queue at the same tick. Without audio every line ends at once, as a
+// stream that cannot start does.
+void GalacticMode::State::service_story_speech() {
+    if (!game) return;
+    const auto speech = game->story_speech();
+    const sim::SeatId seat{galaxy->local.seat};
+    const auto report = [&](const std::uint64_t line) {
+        game->submit(platform::LiveGameOrder{seat, sim::galactic::StorySpeechDone{line}, {}});
+        ++submitted_orders;
+    };
+    if (!audio) {
+        if (!speech || paused) return; // a story line never finishes during a pause (WST-109)
+        for (const auto& line : speech->lines)
+            if (line.line > story_speech_reported) { story_speech_reported = line.line; report(line.line); }
+        return;
+    }
+    if (speech && speech != story_speech_seen) audio->story_speech(*speech);
+    story_speech_seen = speech;
+    for (const auto line : audio->take_finished_story_lines()) report(line);
 }
 
 void GalacticMode::State::raise_story_click(const std::string& component) {
@@ -864,7 +921,8 @@ const galactic_view::PlanetView* GalacticMode::State::picked_planet(const float 
 
 void GalacticMode::State::apply_camera() {
     const auto measured = measure_frame(FramePhase::camera);
-    if (interactive) {
+    // #9053: during a window drag the camera and the layer SubViewports keep their size; they take the settled one.
+    if (interactive && !root_resize_settling()) {
         const Vector2 size = host->get_viewport()->get_visible_rect().size;
         if (size.x >= 1.0F && size.y >= 1.0F) {
             camera.width = static_cast<std::uint32_t>(size.x);
@@ -1354,15 +1412,20 @@ bool GalacticMode::ready(Node3D& host) {
             if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
             return order.has_value();
         }
-        if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second) {
-            // D11: the local seat joins a side of a battle its faction is not in; the session command is the authority.
+        if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second
+            || choice == galactic_view::BattleChoice::stay_out) {
+            // D11: the local seat joins a side of a battle its faction is not in, or stays on the galaxy (no battle player);
+            // the session command is the authority.
             const auto join_frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
             const bool first = choice == galactic_view::BattleChoice::join_first;
-            const auto order = platform::battle_join_order(join_frame, sim::SeatId{owner->galaxy->local.seat}, conflict, first);
+            const bool stay_out = choice == galactic_view::BattleChoice::stay_out;
+            const auto order = platform::battle_join_order(join_frame, sim::SeatId{owner->galaxy->local.seat}, conflict,
+                stay_out ? sim::galactic::BattleJoinSide::stay_out
+                    : first ? sim::galactic::BattleJoinSide::first : sim::galactic::BattleJoinSide::second);
             if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
             // #8802: the join click and the side it chose (the player team or the other side) are traced too.
             UtilityFunctions::print(String(galactic_view::VoteTrace::join_click(join_frame, sim::SeatId{owner->galaxy->local.seat},
-                owner->galaxy->local.player, conflict, !join_frame.battle_join ? 0
+                owner->galaxy->local.player, conflict, !join_frame.battle_join || stay_out ? 0
                     : first ? join_frame.battle_join->first_player : join_frame.battle_join->second_player,
                 order.has_value(), galactic_view::vote_trace_utc()).c_str()));
             return order.has_value();
@@ -1381,10 +1444,11 @@ bool GalacticMode::ready(Node3D& host) {
     state.battle_refused_sink = [owner = &state](const std::uint64_t conflict, const galactic_view::BattleChoice choice, const bool already_sent) {
         if (!owner->game || !owner->galaxy) return;
         const auto frame = owner->game->frame(sim::SeatId{owner->galaxy->local.seat});
-        if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second) {
+        if (choice == galactic_view::BattleChoice::join_first || choice == galactic_view::BattleChoice::join_second
+            || choice == galactic_view::BattleChoice::stay_out) {
             const bool first = choice == galactic_view::BattleChoice::join_first;
             UtilityFunctions::print(String(galactic_view::VoteTrace::join_click(frame, sim::SeatId{owner->galaxy->local.seat},
-                owner->galaxy->local.player, conflict, !frame.battle_join ? 0
+                owner->galaxy->local.player, conflict, !frame.battle_join || choice == galactic_view::BattleChoice::stay_out ? 0
                     : first ? frame.battle_join->first_player : frame.battle_join->second_player,
                 false, galactic_view::vote_trace_utc(), already_sent ? galactic_view::BattleClickRefusal::already_sent
                                                                      : galactic_view::BattleClickRefusal::unavailable).c_str()));
@@ -1679,6 +1743,7 @@ std::optional<int> GalacticMode::process(const double delta) {
         return std::nullopt;
     }
     if (state.audio) state.audio->service(delta, state.camera, state.paused);
+    state.service_story_speech();
     if (state.game && (state.audio || state.approach_label)) {
         const auto events = state.game->galactic_events_after(state.audio_event_cursor, sim::SeatId{state.galaxy->local.seat});
         // WGP-187: notifications can be newer than the frame already drawn.
@@ -1734,6 +1799,11 @@ std::optional<int> GalacticMode::process(const double delta) {
                     if (const auto cue = audio::galactic_corruption_commencing_sound(*published.feedback, state.galaxy->local.player, voice))
                         state.audio->sound(*cue);
                 }
+            // WGM-136: the local owner's due hero placement requests the scheduled type's own respawn cue.
+            if (state.audio && published.feedback)
+                if (const auto type = audio::galactic_hero_respawn_type(*published.feedback, state.galaxy->local.player))
+                    if (const auto name = state.production_names.find(*type); name != state.production_names.end())
+                        state.audio->hero_respawned(name->second);
             if (state.audio) state.audio->consume(published, state.galaxy->local.player);
             using Kind = sim::galactic::GalacticEventKind;
             const auto& event = published.event;
@@ -1871,19 +1941,51 @@ std::optional<int> GalacticMode::process(const double delta) {
             state.scroll_hold.note_warp();
         }
         // A stale hold (a drag flag cleared by a path that did not end it) must not switch edge scroll off.
+        // WGUI-140/141: with the Strategic_* constants present the pointer feeds the shared strategic calculator below;
+        // without them (a mod that drops one) the project's digital edge step and key pan stay.
+        const bool strategic = state.strategic_scroll_constants.has_value();
+        float pointer_x = 0.0F, pointer_y = 0.0F;
+        bool pointer_scroll = false;
         if (feed_allowed && state.edge_scroll_constants && !drag_held) {
             const auto point = polled_pointer(*state.host);
-            const auto edge = presentation::camera::edge_scroll(*state.edge_scroll_constants, point.x, point.y,
-                static_cast<float>(state.camera.width), static_cast<float>(state.camera.height));
-            if (edge) {
-                if (right == 0.0F) right = static_cast<float>(edge.value().axis_x);
-                if (forward == 0.0F) forward = -static_cast<float>(edge.value().axis_y);
+            if (strategic) {
+                pointer_x = static_cast<float>(point.x);
+                pointer_y = static_cast<float>(point.y);
+                pointer_scroll = true;
+            } else {
+                const auto edge = presentation::camera::edge_scroll(*state.edge_scroll_constants, point.x, point.y,
+                    static_cast<float>(state.camera.width), static_cast<float>(state.camera.height));
+                if (edge) {
+                    if (right == 0.0F) right = static_cast<float>(edge.value().axis_x);
+                    if (forward == 0.0F) forward = -static_cast<float>(edge.value().axis_y);
+                }
             }
         }
-        if (state.story_hud.scroll_locked()) right = forward = 0.0F; // SCROLL_LOCK (WST-75): the story locks the map pan
+        const bool pan_locked = state.story_hud.scroll_locked(); // SCROLL_LOCK (WST-75): the story locks the map pan
+        if (pan_locked) right = forward = 0.0F;
         state.advance_tour(delta); // #6291: the tour's clock; a tour owns the camera, so the pan keys do nothing meanwhile
         if (state.tour) right = forward = 0.0F;
-        if (right != 0.0F || forward != 0.0F) {
+        if (strategic) {
+            if (pan_locked || state.tour) {
+                state.strategic_scroll_state = {};
+            } else {
+                presentation::camera::StrategicScrollInput input;
+                input.cursor_x = pointer_x;
+                input.cursor_y = pointer_y;
+                input.width = static_cast<float>(state.camera.width);
+                input.height = static_cast<float>(state.camera.height);
+                input.pointer_scroll = pointer_scroll;
+                input.fullscreen = saved && !saved->video.windowed;
+                input.key_right = right > 0.0F ? 1 : (right < 0.0F ? -1 : 0);
+                input.key_forward = forward > 0.0F ? 1 : (forward < 0.0F ? -1 : 0);
+                input.profile_scale = saved ? saved->gameplay.scroll_speed() : 1.0;
+                input.delta_seconds = delta;
+                const auto step = presentation::camera::strategic_scroll_step(*state.strategic_scroll_constants, input,
+                    state.strategic_scroll_state);
+                if (step.right != 0.0 || step.forward != 0.0)
+                    state.seat_flight().pan(*state.galaxy, static_cast<float>(step.right), -static_cast<float>(step.forward));
+            }
+        } else if (right != 0.0F || forward != 0.0F) {
             // GMC_InitialPullbackDistance supplies the scale for the project keyboard-pan binding.
             const float step = state.camera_constants.initial_pullback * keyboard_pan_fraction
                 * static_cast<float>(std::clamp(delta, 0.0, keyboard_pan_max_delta));
@@ -2049,6 +2151,15 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
     // PS-05: the search owns text/navigation through the kit controls. The
     // window remains usable while paused, but never opens over a prompt/tour.
     if (state.planet_search && state.planet_search->pointer_inside()) return;
+    // #8803: Ctrl+P opens and closes the players list of a multiplayer galaxy map (the list's button does the same).
+    if (const auto* key = Object::cast_to<InputEventKey>(event.ptr());
+        key && key->is_pressed() && !key->is_echo() && key->is_ctrl_pressed()
+        && !key->is_shift_pressed() && !key->is_alt_pressed() && !key->is_meta_pressed()
+        && key->get_keycode() == KEY_P && state.lan_roster.root && !state.lan_roster.ended && !state.tour && !state.camera_modal_open()) {
+        cancel_input();
+        state.toggle_lan_roster();
+        return;
+    }
     if (const auto* key = Object::cast_to<InputEventKey>(event.ptr());
         key && key->is_pressed() && !key->is_echo() && key->is_ctrl_pressed()
         && !key->is_shift_pressed() && !key->is_alt_pressed() && !key->is_meta_pressed()
@@ -2352,6 +2463,81 @@ bool GalacticMode::radar_click(const galactic_view::PointerPoint point, const fl
 }
 
 bool GalacticMode::leave_requested() const { return state_->leave_requested; }
+
+namespace {
+
+// DC-5 (#8378): the galaxy's console link. Names come from what the local player sees: the planets of the view, the visible
+// fleets (own fleets, and others' fleets in orbit of a planet the local observer currently sees), the campaign's types.
+struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
+    explicit GalaxyConsoleLink(GalacticMode::State& state) : state_(state) {}
+
+    bool facts(presentation::console::GalaxyFacts& out) override {
+        const auto& state = state_;
+        if (!state.game || !state.galaxy || !state.published_snapshot || state.tactical != nullptr) return false;
+        const auto& snapshot = *state.published_snapshot;
+        out.me = state.galaxy->local.player;
+        out.permitted = state.game->debug_permitted();
+        out.reveal = state.options.galactic_reveal;
+        out.victory_pending = snapshot.victory() && snapshot.victory()->pending.has_value();
+        std::map<sim::galactic::PlayerId, std::string> factions;
+        if (!state.galaxy->local.faction.empty()) factions[out.me] = state.galaxy->local.faction;
+        for (const auto& planet : state.galaxy->planets) if (planet.owner && !planet.owner_faction.empty()) factions.emplace(*planet.owner, planet.owner_faction);
+        for (const auto& marker : state.galaxy->fleets) if (!marker.faction.empty()) factions.emplace(marker.owner, marker.faction);
+        std::map<sim::galactic::PlayerId, std::int64_t> tech;
+        if (const auto& economy = snapshot.player_economy()) for (const auto& row : economy->players) tech[row.player] = row.current_tech;
+        for (const auto& player : snapshot.players()) {
+            const auto name = factions.find(player.player_id);
+            const auto level = tech.find(player.player_id);
+            out.players.push_back({player.player_id, name == factions.end() ? std::string{} : name->second,
+                level == tech.end() ? 0 : level->second});
+        }
+        for (const auto& planet : state.galaxy->planets) out.planets.push_back({planet.id, planet.name});
+        for (const auto& [type, name] : state.production_names) out.types.push_back({type, name});
+        std::set<sim::galactic::PlanetId> seen;
+        for (const auto& row : snapshot.observations()) if (row.player == snapshot.view_player()) seen.insert(row.planet);
+        for (const auto& fleet : snapshot.fleets()) {
+            const bool own = fleet.owner == out.me;
+            if (!own && (fleet.motion.transit || !seen.contains(fleet.orbit))) continue; // fog: never an unseen fleet
+            const auto name = factions.find(fleet.owner);
+            out.objects.push_back({fleet.id, name == factions.end() ? "p" + std::to_string(fleet.owner) : name->second});
+        }
+        if (state.selected_fleet != 0) out.selection.push_back(state.selected_fleet);
+        if (state.selected_planet != 0) out.here = state.selected_planet;
+        return true;
+    }
+    bool submit(std::vector<sim::galactic::CommandPayload> commands) override {
+        if (!state_.game || !state_.galaxy) return false;
+        for (auto& payload : commands)
+            state_.game->submit(platform::LiveGameOrder{sim::SeatId{state_.galaxy->local.seat}, std::move(payload), {}});
+        return true;
+    }
+    bool set_speed(const sim::math::Fixed factor) override {
+        if (!state_.game || !state_.galaxy) return false;
+        state_.submit_strategic_speed(factor);
+        return true;
+    }
+    bool set_reveal(const bool shown) override {
+        if (!state_.published_snapshot) return false;
+        const auto seats = state_.published_snapshot->seats();
+        const auto humans = static_cast<std::size_t>(std::count_if(seats.begin(), seats.end(),
+            [](const auto& seat) { return seat.active && seat.kind == sim::SeatKind::human; }));
+        // The draw-only reveal is single-player only (#3931): one seat must not see what the other humans hide.
+        if (galactic_view::reveal_refusal(shown, humans, false, static_cast<bool>(state_.options.lan_match)) != nullptr) return false;
+        state_.options.galactic_reveal = shown;
+        return true;
+    }
+    bool cheats_used() const override { return state_.game && state_.game->debug_used(); }
+
+private:
+    GalacticMode::State& state_;
+};
+
+} // namespace
+
+presentation::console::GalaxyLink& GalacticMode::console_galaxy() {
+    if (!state_->console_link) state_->console_link = std::make_unique<GalaxyConsoleLink>(*state_);
+    return *state_->console_link;
+}
 
 GalacticMode::ConsoleFacts GalacticMode::console_facts() const {
     const State& state = *state_;

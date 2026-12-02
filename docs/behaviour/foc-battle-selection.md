@@ -224,11 +224,11 @@ orders, as next-tick commands.
   that still moved the camera restarts the count, and clicks within 26 frames of it do not count.
   CAM-1/CAM-2 show a fixed frame-count threshold in the debug build, rather than an XML scalar;
   the conversion of that counter to seconds remains unverified (see below).
-- V-1a (owner, overview wheel-step adjustment). The project space map and live battle use five outward clicks within the
+- V-1a (owner, overview wheel-step adjustment, not retail) (legacy EAWR-413). The project space map and live battle use half the
+  authored `Tactical_Overview_Clicks` (rounded half up, at least 1; stock 10 -> 5) within the
   same 1.8 s window for each overview stage. Owner: "you have to scroll a bit too much out to get
-  into the X1 and X2 zoom out stages. maybe half it's requirement." Both space camera configs
-  override `Tactical_Overview_Clicks`; FoC's ten-click XML value and land's four-click value remain
-  the baselines.
+  into the X1 and X2 zoom out stages. maybe half it's requirement." The space camera configs say
+  `value="half"`, so a mod's own count still counts; land's value is unchanged.
 - V-2 (CAM-3). The overview draws the camera at `Tactical_Overview_Distance`, pitched at
   `Tactical_Overview_Pitch` with `Tactical_Overview_FOV`, around the same target and yaw. FoC
   space: 2200 and FOV 60; `Space_Mode` sets no pitch, so FoC's default 62 degrees applies (CAM-6).
@@ -323,7 +323,7 @@ behaviour, with FoC's values:
 | Tag | FoC value | Role here |
 |---|---|---|
 | `TacticalCamera` `Space_Mode` `Distance_Max` | 1900 | Outward clicks count toward x1 only at it (V-1) |
-| `Tactical_Overview_Clicks` | 10 (project space configs: 5, V-1a) | Clicks that enter x1, and x2 from x1 |
+| `Tactical_Overview_Clicks` | 10 (project space configs: half, so 5, V-1a) | Clicks that enter x1, and x2 from x1 |
 | `Tactical_Overview_Click_Time` | 1.8 | Window for those clicks |
 | `Tactical_Overview_Distance`, `Tactical_Overview_FOV` | 2200, 60 | x1 camera (V-2) |
 | `Tactical_Overview_Pitch` | absent in `Space_Mode` (default 62) | x1 camera (V-2) |

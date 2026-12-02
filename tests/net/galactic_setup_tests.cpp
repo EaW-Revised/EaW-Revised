@@ -554,13 +554,37 @@ void payload_codec() {
         timed.roster.vote_timeout_seconds = gc::mp_roster_max_vote_timeout_seconds + 1U;
         expect(!net::encode_galactic_setup(timed), "a timeout beyond the campaign's lifetime is refused");
     }
+    {   // DC-7 #8374: the host's cheats flag rides the agreed roster (payload v5); off by default.
+        expect(!payload.roster.cheats_permitted, "a new campaign offer carries cheats off");
+        auto cheats = payload; cheats.roster.cheats_permitted = true;
+        const auto bytes = require(net::encode_galactic_setup(cheats));
+        expect(bytes != proposal.setup && require(net::decode_galactic_setup(bytes)).roster.cheats_permitted,
+            "the cheats flag round trips through the setup payload and changes the agreed bytes");
+        expect(proposal.setup[4] == 6 && bytes[4] == 6, "the payload with the cheats flag is version 6");
+        // A v4 payload (no cheats byte) still decodes, as cheats off. The byte follows magic/version, the two
+        // length-prefixed texts, custom, three i64 options, heroes and the u32 vote timeout.
+        const auto cheats_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U;
+        expect(bytes.at(cheats_offset) == 1U && proposal.setup.at(cheats_offset) == 0U, "the cheats byte sits after the vote timeout");
+        auto v4 = bytes; v4[4] = 4; v4.erase(v4.begin() + static_cast<std::ptrdiff_t>(cheats_offset), v4.begin() + static_cast<std::ptrdiff_t>(cheats_offset + 2)); // cheats + pause-orders bytes
+        const auto old = net::decode_galactic_setup(v4);
+        expect(old && !old.value().roster.cheats_permitted && old.value() == payload, "a v4 payload decodes as cheats off");
+        auto v5 = bytes; v5[4] = 5; v5.erase(v5.begin() + static_cast<std::ptrdiff_t>(cheats_offset + 1)); // the pause-orders byte
+        const auto v5_decoded = net::decode_galactic_setup(v5);
+        expect(v5_decoded && v5_decoded.value().roster.cheats_permitted && !v5_decoded.value().roster.pause_orders, "a v5 payload decodes with orders while paused off");
+    }
+    {   // #8956: the room's rule for orders while paused rides the agreed roster (payload v6)
+        auto paused = payload; paused.roster.pause_orders = true;
+        const auto bytes = require(net::encode_galactic_setup(paused));
+        expect(bytes != proposal.setup && require(net::decode_galactic_setup(bytes)).roster.pause_orders && !payload.roster.pause_orders,
+            "the pause-orders flag round trips through the setup payload and changes the agreed bytes");
+    }
     for (std::size_t size = 0; size < proposal.setup.size(); ++size)
         expect(!net::decode_galactic_setup(std::span(proposal.setup).first(size)), "every truncated payload is refused");
     auto trailing = proposal.setup; trailing.push_back(0);
     expect(!net::decode_galactic_setup(trailing), "trailing byte refused");
     auto wrong_magic = proposal.setup; wrong_magic[0] ^= 1;
     expect(!net::decode_galactic_setup(wrong_magic), "wrong magic refused");
-    auto wrong_version = proposal.setup; wrong_version[4] = 5;
+    auto wrong_version = proposal.setup; wrong_version[4] = 7; // v7 is not defined yet
     expect(!net::decode_galactic_setup(wrong_version), "unknown payload version refused");
     for (std::size_t index = 8; index < proposal.setup.size(); ++index) {
         auto flipped = proposal.setup; flipped[index] ^= 0x80;

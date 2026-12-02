@@ -1,0 +1,17 @@
+{"input":"money 10000","key":"TEXT_EAWR_CONSOLE_GC_MONEY","text":"money 10000 FACTION_A","speed":null,"reveal":null,"envelopes":["ca0001010000001027000000000000"]}
+{"input":"money -500 p2","key":"TEXT_EAWR_CONSOLE_GC_MONEY","text":"money -500 FACTION_B","speed":null,"reveal":null,"envelopes":["ca0001020000000cfeffffffffffff"]}
+{"input":"money 0","key":"TEXT_EAWR_CONSOLE_ERROR_ARGUMENT","text":"","speed":null,"reveal":null,"envelopes":[]}
+{"input":"spawn TYPE_A 3","key":"TEXT_EAWR_CONSOLE_GC_SPAWN","text":"spawn 3 TYPE_A FACTION_A PLANET_A","speed":null,"reveal":null,"envelopes":["cb0001010000006500000000000000e80300000000000003"]}
+{"input":"spawn TYPE_A 51","key":"TEXT_EAWR_CONSOLE_ERROR_ARGUMENT","text":"","speed":null,"reveal":null,"envelopes":[]}
+{"input":"spawn TYPE_A 1 FACTION_B PLANET_B","key":"TEXT_EAWR_CONSOLE_GC_SPAWN","text":"spawn 1 TYPE_A FACTION_B PLANET_B","speed":null,"reveal":null,"envelopes":["cb0001020000006600000000000000e80300000000000001"]}
+{"input":"kill sel","key":"TEXT_EAWR_CONSOLE_GC_KILL","text":"kill 201","speed":null,"reveal":null,"envelopes":["cc0001c900000000000000"]}
+{"input":"kill 202","key":"TEXT_EAWR_CONSOLE_GC_KILL","text":"kill 202","speed":null,"reveal":null,"envelopes":["cc0001ca00000000000000"]}
+{"input":"kill 999","key":"TEXT_EAWR_CONSOLE_ERROR_ARGUMENT","text":"","speed":null,"reveal":null,"envelopes":[]}
+{"input":"conquer PLANET_B","key":"TEXT_EAWR_CONSOLE_GC_OWNER","text":"owner PLANET_B FACTION_A","speed":null,"reveal":null,"envelopes":["c80001660000000000000001000000"]}
+{"input":"owner here p2","key":"TEXT_EAWR_CONSOLE_GC_OWNER","text":"owner PLANET_A FACTION_B","speed":null,"reveal":null,"envelopes":["c80001650000000000000002000000"]}
+{"input":"tech","key":"TEXT_EAWR_CONSOLE_GC_TECH","text":"tech 3 FACTION_A","speed":null,"reveal":null,"envelopes":["cd0001010000000300000000000000"]}
+{"input":"tech 5 FACTION_B","key":"TEXT_EAWR_CONSOLE_GC_TECH","text":"tech 5 FACTION_B","speed":null,"reveal":null,"envelopes":["cd0001020000000500000000000000"]}
+{"input":"speed 8","key":"TEXT_EAWR_CONSOLE_GC_SPEED","text":"","speed":134217728,"reveal":null,"envelopes":[]}
+{"input":"reveal","key":"TEXT_EAWR_CONSOLE_GC_REVEAL","text":"","speed":null,"reveal":true,"envelopes":[]}
+{"input":"reveal off","key":"TEXT_EAWR_CONSOLE_GC_REVEAL","text":"","speed":null,"reveal":false,"envelopes":[]}
+{"input":"unknown","key":"TEXT_EAWR_CONSOLE_ERROR_UNKNOWN","text":"","speed":null,"reveal":null,"envelopes":[]}

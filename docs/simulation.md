@@ -429,7 +429,8 @@ receives every call's counts and, if it gives a clock, the time of the search, i
 queries and its open and closed sets. Without a probe the simulation reads no clock.
 
 - `tactical_path_cost_tests <fixtures>` pins every search's work counts in both modes
-  (`fixtures/path-cost.work.csv`, `--update` re-pins) and the bounded search's bounds against
+  (`tests/replay/fixtures/path-cost.work.csv`, `--update` re-pins; source
+  `tests/replay/path_cost_tests.cpp`) and the bounded search's bounds against
   FoC's ([PC-06](behaviour/space-movement.md#against-focs-search-520)); `--report` prints
   each search and `--profile` the time split.
 - `path_bench` (needs the game data) loads the M2 start with the FoC AI, stages the owner's

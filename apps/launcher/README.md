@@ -106,8 +106,8 @@ For manager-selected profiles, render-thread precedence is explicit CLI mode > p
 With a bundled manager, `EAWR.exe --mods` starts EAWR Mods and passes
 `--eawr-launch-loop <user-data>/launcher/next-action.json`. The launcher never tells the game where to open:
 the game and the manager each keep only their own window place. A successful child exit
-may request `{"action":"launch-profile","profile":"<id>"}` or
-`{"action":"open-manager"}`. The launcher consumes the request before starting
+may request `{"action":"launch-profile","profile":"<id>"}`. The game never asks for the manager: mods are
+managed only in the manager, never from inside the game. The launcher consumes the request before starting
 the next process and clears stale requests before every start. Missing or invalid
 requests end the launcher normally; nonzero child exits retain their exit code.
 If an old request cannot be deleted, startup stops with a readable error, including

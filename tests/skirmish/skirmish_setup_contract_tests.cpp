@@ -519,6 +519,15 @@ void setup_contract(const std::filesystem::path& fixtures) {
                 const auto fixture = skirmish::fixture_from_options(network_options, network_fs.value(), catalog.value().catalog);
                 expect(capacity == 9 ? fixture && fixture.value().slots.size() == 9 : !fixture,
                     "network fixture handoff accepts nine owners only within authored capacity");
+                if (capacity == 9 && fixture) {
+                    // DC-7 #8374: fixture_from_options carries the host's cheats flag from the agreed options into the
+                    // Fixture (the battle's debug permission, replay header tag 21); off unless the host turned it on.
+                    expect(!fixture.value().cheats_permitted, "a network fixture starts with cheats off");
+                    auto cheats = network_options; cheats.cheats_permitted = true;
+                    const auto cheat_fixture = skirmish::fixture_from_options(cheats, network_fs.value(), catalog.value().catalog);
+                    expect(cheat_fixture && cheat_fixture.value().cheats_permitted,
+                        "fixture_from_options copies the host's cheats flag into the fixture");
+                }
                 network_options.slots->push_back({10, "Rebel", 1, true, {}, 0});
                 expect(!skirmish::fixture_from_options(network_options, network_fs.value(), catalog.value().catalog),
                     "network fixture handoff refuses a tenth owner");

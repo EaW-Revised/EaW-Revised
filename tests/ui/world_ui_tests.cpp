@@ -406,6 +406,12 @@ void bars() {
     ship.hovered = false;
     ship.health = 0.05F;
     expect(ui::bar_visibility(ship).health, "a ship below 10 % health shows them");
+    // #9082 WU-16: FoC's code constant, strict on both ends (debug build): exactly 10 % and a dead 0 % show none.
+    ship.health = 0.1F;
+    expect(!ui::bar_visibility(ship).health, "a ship at exactly 10 % health shows no bars");
+    ship.health = 0.0F;
+    expect(!ui::bar_visibility(ship).health, "a ship at 0 % health shows no bars");
+    ship.health = 0.05F;
     ship.fogged = true;
     expect(!ui::bar_visibility(ship).health, "a fogged ship shows none");
 
@@ -858,6 +864,26 @@ int main() {
                && arrival_anchor.position == formation,
            "WU-49: subsequent movement belongs to ordinary smoothing");
     expect(ui::hero_world_identity(true, false), "WU-47: a named space hero needs no explicit head tag");
+    {
+        // WU-21a (#9033): which surfaces multiply the unit icon image by the owner colour.
+        const ui::Rgb owner{40, 90, 220};
+        const ui::Rgb white{255, 255, 255};
+        const int retail = ui::GameplaySettings{}.unit_icon_colours;
+        expect(retail == 0, "WU-21a: the default is the retail look (icon tinted)");
+        expect(ui::unit_icon_modulate(ui::UnitIconSurface::battle_world, retail, owner) == owner,
+               "WU-21a: the battle world icon (ships, squadrons, space heroes) is multiplied by the owner colour");
+        expect(ui::unit_icon_modulate(ui::UnitIconSurface::hero_tray, retail, owner) == white,
+               "WU-21a: the hero tray icon keeps its own colours");
+        expect(ui::unit_icon_modulate(ui::UnitIconSurface::land_tray, retail, owner) == white,
+               "WU-21a: the land tray icon keeps its own colours");
+        for (const auto surface : {ui::UnitIconSurface::battle_world, ui::UnitIconSurface::hero_tray,
+                                   ui::UnitIconSurface::land_tray}) {
+            expect(ui::unit_icon_modulate(surface, 1, owner) == white,
+                   "WU-21a: frame colour only leaves every icon image unmodulated");
+        }
+        expect(ui::unit_icon_frame_modulate(false, owner) == owner && ui::unit_icon_frame_modulate(true, owner) == white,
+               "WU-21: the frame keeps the owner colour (either option); the select frame is untinted");
+    }
     expect(ui::hero_world_identity(false, true), "WU-47: an explicit head admits an unnamed hero");
     expect(!ui::hero_world_identity(false, false), "WU-47: ordinary ships and generic identity alone get no head");
     owner_names();

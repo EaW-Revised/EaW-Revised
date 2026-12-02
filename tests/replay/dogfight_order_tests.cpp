@@ -271,6 +271,39 @@ void test_group_move() {
             && split.value()[3].lane->ahead == Fixed{} && split.value()[3].lane->aside == Fixed{},
         "FO-07: a squadron far from the others flies alone to the point");
 
+    // WMV-49: only the container's raw type maximum changes merge compatibility.
+    for (const auto maximum : {0, 3, 4}) {
+        Session fixture;
+        fixture.setup.seed = seed;
+        fixture.setup.players = players();
+        fixture.motion = motion();
+        auto& team = fixture.motion.squadrons.squadrons.front();
+        team.formation_min_speed = units(3);
+        team.formation_merge_max_speed = units(maximum);
+        fixture.durability = durability(1000000);
+        for (const auto id : {10U, 20U}) {
+            const auto y = id == 10 ? 0 : 60;
+            fixture.setup.units.push_back(unit(id, trio_type, empire, at(-600, y)));
+            fixture.setup.units.push_back(unit(id + 1, craft_type, empire, at(-600, y)));
+            fixture.setup.units.push_back(unit(id + 2, craft_type, empire, at(-620, y + 20)));
+            fixture.setup.units.push_back(unit(id + 3, craft_type, empire, at(-620, y - 20)));
+            fixture.setup.squadrons.push_back({id, {id + 1, id + 2, id + 3}});
+        }
+        fixture.orders = {{empire, 10, tactical::MovePayload{at(600, 0)}, {20}}};
+        std::set<EntityId> formations;
+        const auto hashes = run(fixture, 1, 2, [&](const auto& session, const auto& tick) {
+            if (tick.completed_tick != 2) return;
+            for (const auto id : {10U, 20U}) {
+                const auto state = session.squadron_state(id);
+                expect(state && state->lane, "WMV-49: both teams retain a movement lane");
+                if (state && state->lane) formations.insert(state->lane->formation);
+            }
+        });
+        expect(formations.size() == (maximum == 4 ? 1U : 2U),
+            "WMV-49: authored maximum, including zero, controls merge admission independently of child speed");
+        expect_workers(fixture, 2, hashes, "WMV-49 container maximum " + std::to_string(maximum));
+    }
+
     // WMV-48: vary only the container's minimum. Merge refusal and row correction
     // must react while every child's own flight profile remains identical.
     std::vector<math::Vec3> zero_positions;

@@ -131,7 +131,7 @@ The following cases come directly from the pinned resolver and original tests:
   `Music_Event_List_Battle`, and `Presence_Induced_Animations`) replace validation
   handlers only. The LSP's `EawSchemaReplaceOverrideScopeTest` proves this scope; it is
   not a variant merge instruction and therefore cannot silently change effective data.
-- `VariantMode.Ignored` is implemented as in the permitted resolver: a root/base value
+- The schema's `VariantMode.Ignored` is implemented as `MergeMode::ignored` (`src/data/xml_merge.cpp`), as in the permitted resolver: a root/base value
   may be inherited, but a derived layer cannot add or replace it. The pinned schema has
   no currently observed ignored tag, so this is synthetic coverage rather than an
   invented corpus classification.

@@ -99,7 +99,7 @@ def main() -> int:
             return 1
         write_target(root, "beta", hashes)
         fixtures = pathlib.Path(__file__).parent / "fixtures"
-        state = "d19650c6d25b8b712c751a640545cc1353de7725721b804bde3c715d5c061273"
+        state = "ed3841897fbb0e50c5cf4001be9922cca1b406c2210bce7d6c56f3429f001c83"
         snapshot = "d" * 64
         census = json.dumps({"tick_zero": {"state_sha256": state, "snapshot_sha256": snapshot}}) + "\n"
         for target in targets:

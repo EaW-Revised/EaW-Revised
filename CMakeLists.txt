@@ -125,6 +125,20 @@ if(BUILD_TESTING)
     # fast, slow, gpu and ci-tools CTest labels (#307).
     include(EawrTestTiers)
     include(EawrPythonContracts)
+    # Test executables build at a lower optimisation level than the code they test: most of a test file's compile time
+    # goes into optimising the templates it instantiates. The libraries and tools the tests link keep the build type's
+    # level. Empty keeps the build type's level for the tests too. GCC and clang only; MSVC builds are unchanged.
+    set(EAWR_TEST_OPTIMIZATION "-O1" CACHE STRING
+        "Optimisation flag for test executables in optimised GCC and clang builds; empty keeps the build type's")
+    if(EAWR_TEST_OPTIMIZATION AND NOT MSVC)
+        add_compile_options("$<$<NOT:$<CONFIG:Debug>>:${EAWR_TEST_OPTIMIZATION}>")
+        # Less optimised, GCC 14's flow warnings report false positives in the standard library code a test inlines:
+        # copies of an empty std::optional, and the allocation-counting tests' own operator new and delete. The
+        # libraries keep these warnings.
+        foreach(flag IN ITEMS -Wno-maybe-uninitialized -Wno-mismatched-new-delete -Wno-free-nonheap-object)
+            add_compile_options("$<$<AND:$<COMPILE_LANG_AND_ID:CXX,GNU>,$<NOT:$<CONFIG:Debug>>>:${flag}>")
+        endforeach()
+    endif()
     add_subdirectory(tests/core)
     add_subdirectory(tests/net)
     if(EAWR_ENABLE_RELAY AND EAWR_ENABLE_GNS)

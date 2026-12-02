@@ -19,11 +19,11 @@ stronger foundation for larger battles, modern hardware and the modding communit
 - **Modern rendering** of the original environments, ships, units and effects.
 - **Better performance:** a multithreaded, deterministic simulation for demanding battles
   and ambitious mods.
-- **Cross-platform:** Windows x64, Linux x64 and Linux ARM64, with a deterministic
-  simulation as the foundation for multiplayer.
+- **Cross-platform:** Windows x64 and Linux x64 today (Linux ARM64 builds the core; its viewer
+  is planned), with a deterministic simulation as the foundation for multiplayer.
 
-The project is in early development and is **not yet a playable replacement** for the
-original game.
+The project is in early development: the releases are a playable preview, **not yet a
+replacement** for the original game.
 
 Have an idea or a question? Head to the
 [Discussions tab](https://github.com/EaW-Revised/EaW-Revised/discussions): suggest features
@@ -41,7 +41,8 @@ If you enjoy the project and want to support its development, you can do so on
 
 ## Status
 
-Release v0.3.2 is an early, playable preview. Local space skirmish is playable against the AI: choose a
+The latest release, v0.3.11, is an early, playable preview for Windows x64 and Linux x64; the next version,
+0.3.12, is in development. Local space skirmish is playable against the AI: choose a
 map, factions, teams and match options, then fight with the installed starting forces. Team games and
 free-for-all games are available where the map supports them. LAN multiplayer works for up to nine
 seats, and Galactic Conquest is a partly working preview. The project targets Forces of Corruption only
@@ -54,11 +55,11 @@ What works today:
   battle audio, victory and defeat.
 - Capturing space build pads, constructing mining facilities and defense satellites,
   earning mining income, and purchasing units from captured mercenary stations.
-- Space-map hazards, including asteroid fields, nebulae and ion storms, with their
-  effects on ships and visibility.
+- Space-map hazards in part: asteroid fields, nebulae and ion storms are on the maps, but some of
+  their effects on ships and visibility are still missing.
 - A front end with single-player and multiplayer menus, profiles, settings, saved games and replays.
 - LAN lobbies and lockstep multiplayer, with desync detection and in-match reconnection, and online rooms
-  through an online service you enter in Network Options (Windows downloads; an early preview).
+  through an online service you enter in Network Options (an early preview).
 - A galactic campaign preview: the campaign map, fleets, production, and space and land battle entry, with an
   early galactic AI that is on by default (`--eawr-galactic-ai off` switches it off).
 - Reading a FoC installation: MEG archives and loose files through a virtual file system,
@@ -67,8 +68,8 @@ What works today:
   replays recorded commands with identical state hashes on every platform.
 - A Lua 5.0.2 script host and a sandboxed, deterministic Lua VM for gameplay scripts.
 
-Limits: FoC only. Galactic Conquest is partial and its AI is early; mod support is unfinished; online
-play is an early preview and the Linux downloads have no online play. Combat balance, some abilities and visual effects
+Limits: FoC only. Galactic Conquest is partial and its AI is early; land combat is early; mod support is
+unfinished; online play is an early preview; the Linux download has no launcher or mod manager yet. Combat balance, some abilities and visual effects
 still need comparison with the original game, and frame-time spikes can occur in larger battles on older
 graphics cards; please use the reporting steps below when they do.
 The [roadmap](plan/backlog.md) and [phase plans](plan/) say what comes next.

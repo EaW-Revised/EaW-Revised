@@ -19,6 +19,47 @@ class ConsoleRegistryTests(unittest.TestCase):
         path = pathlib.Path(__file__).resolve().parents[2] / "docs/registries/console-verbs.json"
         self.check_registry(json.loads(path.read_text(encoding="utf-8")))
 
+    def test_galactic_verbs_match_the_sim_and_campaign_tables(self):
+        # DC-3/DC-5: the registry's galactic block, the sim verb constants and the campaign executor table name the same ids.
+        import re
+        root = pathlib.Path(__file__).resolve().parents[2]
+        registry = json.loads((root / "docs/registries/console-verbs.json").read_text(encoding="utf-8"))
+        listed = sorted(verb["id"] for verb in registry["verbs"] if verb["block"] == "galactic")
+        header = (root / "include/eawr/sim/galactic/debug_console.hpp").read_text(encoding="utf-8")
+        block = header[header.index("namespace debug_verbs {"):header.index("} // namespace debug_verbs")]
+        constants = dict((name, int(value)) for name, value in re.findall(r"std::uint16_t (\w+) = (\d+);", block))
+        self.assertEqual(sorted(constants.values()), listed)
+        sim_table = (root / "src/sim/galactic/debug_console.cpp").read_text(encoding="utf-8")
+        executors = (root / "src/campaign/debug_console_verbs.cpp").read_text(encoding="utf-8")
+        for name in constants:
+            self.assertIn("{debug_verbs::%s," % name, sim_table)
+            self.assertIn("{verbs::%s," % name, executors)
+
+    def test_retail_alias_table_matches_registry(self):
+        # RCC aliases live in core; their context masks match registry scope rows.
+        import re
+        root = pathlib.Path(__file__).resolve().parents[2]
+        registry = json.loads((root / "docs/registries/console-verbs.json").read_text(encoding="utf-8"))
+        source = (root / "src/presentation/console/core.cpp").read_text(encoding="utf-8")
+        rows = re.findall(r'\{"([^" ]+)", "([^" ]+)", "[^"]*", (\d+)\}', source)
+        table = {(alias, name, int(mask)) for alias, name, mask in rows}
+        expected = set()
+        for alias, name in [("?", "help"), ("$", "money"), ("TechLevel", "tech"), ("RevealAll", "reveal"), ("viewall", "reveal")]:
+            mask = 0
+            for command in registry["commands"]:
+                if command["name"] == name and alias in command["aliases"]:
+                    mask |= {"core": 15, "galactic": 4, "battle": 10}[command["scope"]]
+            expected.add((alias, name, mask))
+        self.assertEqual(table, expected)
+
+    def test_player_guide_matches_the_registry(self):
+        # The player guide's command tables are generated from the registry (tools/docs/console_guide.py --check).
+        import subprocess, sys
+        root = pathlib.Path(__file__).resolve().parents[2]
+        result = subprocess.run([sys.executable, str(root / "tools/docs/console_guide.py"), "--root", str(root), "--check"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_guard_rejects_duplicate_and_out_of_block_ids(self):
         blocks = {"core": [1, 99], "battle": [100, 199],
                   "galactic": [200, 299], "multiplayer": [300, 399]}

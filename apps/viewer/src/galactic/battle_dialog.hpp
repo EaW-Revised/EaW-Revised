@@ -40,6 +40,7 @@ public:
     void set_refused_press(std::function<void(std::uint64_t, viewer::galactic::BattleChoice, bool)> refused) { refused_ = std::move(refused); }
 private:
     void show_notice();
+    void add_stay_out_button();
     void rebuild();
     std::vector<BuiltGadget>& gadgets();
     const std::vector<BuiltGadget>& gadgets() const;

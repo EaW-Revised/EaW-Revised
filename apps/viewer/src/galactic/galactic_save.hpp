@@ -42,6 +42,7 @@ private:
     void message(std::string text);
     [[nodiscard]] std::string selected() const;
     bool accept_loaded(std::unique_ptr<platform::PreparedLiveRestore>, bool at_start = false);
+    void finish_load();
     bool refuse_load(std::string text, bool at_start);
     enum class Screen { escape, save, load };
     enum class Modal { none, overwrite, erase, progress_save, progress_load, acknowledgement, quit, mod_confirmation, checking_mods };

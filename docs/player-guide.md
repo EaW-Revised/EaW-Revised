@@ -16,7 +16,11 @@ included in this download.
 4. The first start takes a few seconds longer: EAWR reads the four EmpireAtWar interface fonts out of
    your own `corruption\StarWarsG.exe` and keeps them for later starts. They are never copied into
    this folder or shared.
-5. Pick a map and factions in the skirmish setup, then play.
+5. Before the main menu, the startup movies your game (or the mod you play) lists play once, with their sound. Escape or
+   Space skips the current movie, unless the game marks that movie as not skippable; other keys and clicks do not skip.
+   A missing or unreadable movie is skipped and never blocks the menu. The movie sound follows none of the volume
+   sliders, as in the original game.
+6. Pick a map and factions in the skirmish setup, then play.
 
 The graphics card must support Vulkan or Direct3D 12 (any card from the last several years; update its driver if
 EAWR reports it cannot start the renderer).
@@ -56,12 +60,19 @@ The red no-drop grid appears during placement and disappears when placement ends
 Turn it off to follow the retail/mod panel-or-drag rule. Accept saves the choice; Cancel discards edits; Defaults enables it.
 This changes presentation only and takes effect without restarting.
 
-**Battle sound channels** (**Options > Tweaks**) sets how many sounds can play at once in a battle. The original games had 32; in a big battle that cuts many sounds short. Auto uses 128, and you can pick 32 (the original), 64, 128 or 256. The two choices marked scaled sound limits also let each kind of sound play more than once at a time (not in the original). The choice applies when the next battle starts.
+The space battle camera uses the zoom and tilt limits the game (or your mod) sets: the closest zoom and the lowest tilt
+are the original game's, not the wider limits earlier EAWR versions allowed.
+
+**Unit icons in battle** (**Options > Tweaks**) sets how the icons above your units in battle show whose unit it is. **Retail (icon tinted)**, the default, colours the icon with the owner's player colour, as in the original game. **Frame colour only** keeps the icon's own colours and shows the player colour only on the frame around it (useful when a mod's frame art is clearly coloured).
+
+**Battle sound channels** (**Options > Audio**) sets how many sounds can play at once in a battle. The original games had 32; in a big battle that cuts many sounds short. The default is 128; you can pick 32 (the original), 64, 128 or 256. The choice applies when the next battle starts.
 
 ### Render thread update
 
 Separate rendering is the only mode. The Safe render thread and its Options entry are removed (owner decision 11-28).
-An older launcher that still passes the Safe request is tolerated for one release: the request is ignored and logged.
+An older launcher, or starting `EAWR.exe` with `--render-thread safe` or `--safe-render-thread`, can still ask for it
+for one release. EAWR then writes one note to the log, and the engine draws on the main thread for that run (slower);
+start without those options to get separate rendering back.
 
 ## When something goes wrong
 

@@ -1,7 +1,10 @@
 # Galactic build tray
 
-Status: **specified, not implemented** (legacy EAWR-7830). Every rule below is settled; the
-build order is in [the implementation plan](galactic-build-tray-plan.md). The owner decided
+Status: **implemented in the game** (legacy EAWR-7830): the tray in `apps/viewer/src/galactic/galactic_build_tray.cpp`,
+its model, geometry and files in `src/presentation/ui/build_tray_*.cpp`, the default files in
+`tools/revised_build_tray/`, the Options switch `gameplay.galactic_build_tray` and the Tab binding. The offline
+export and checker tool and the mod compat patches (slices 8 and 9 of
+[the implementation plan](galactic-build-tray-plan.md)) do not exist yet. Every rule below is settled. The owner decided
 the direction, the planet view overlay, the row budget, the open and close rules, Tab, the
 Tweaks switch and the compat patch model. The technical details (element names, the category
 priority list, the building categories list) follow from the data checks recorded in GBT-04

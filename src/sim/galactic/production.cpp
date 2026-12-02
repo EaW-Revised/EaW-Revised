@@ -476,10 +476,10 @@ bool production_population_fits(const ProductionAdmissionInputs& inputs, const P
 }
 
 namespace {
-enum class ProductionQuery { purchase, eligibility, menu };
+enum class ProductionQuery { purchase, native_purchase, eligibility, menu };
 ProductionAdmission queried_admission(const ProductionAdmissionInputs& inputs,
     const ProductionOffer* type, ProductionDomain domain, ProductionQuery query) {
-    const bool eligibility_only = query != ProductionQuery::purchase;
+    const bool eligibility_only = query == ProductionQuery::eligibility || query == ProductionQuery::menu;
     const auto& state = inputs.production;
     const auto& planet = inputs.planet;
     const auto& player = inputs.player;
@@ -500,7 +500,7 @@ ProductionAdmission queried_admission(const ProductionAdmissionInputs& inputs,
         : type->affiliated;
     if (!affiliated || type->cinematic
         || !type->direct_build_allowed || type->price < one || type->seconds.raw() < 0) return (ProductionAdmission::unavailable);
-    if (!eligibility_only && !player.human) return (ProductionAdmission::unsupported_payment);
+    if (query == ProductionQuery::purchase && !player.human) return (ProductionAdmission::unsupported_payment);
     if (!eligibility_only && !player.pay_as_you_go && type->price.trunc_to_integer() > account.credits.trunc_to_integer()) return (ProductionAdmission::credits);
     if (type->kind == ProductionKind::technology && (account.current_tech != type->tech || type->target_tech > account.maximum_tech)) return (ProductionAdmission::tech);
     if (std::binary_search(player.locked.begin(), player.locked.end(), type->type)
@@ -537,7 +537,8 @@ ProductionAdmission queried_admission(const ProductionAdmissionInputs& inputs,
     if (type->current_limit >= 0 && owned + queued_count >= static_cast<std::uint64_t>(type->current_limit)) return (ProductionAdmission::current_limit);
     if ((type->domain == ProductionDomain::ground && !planet.surface_accessible && !type->surface_exception)
         || (type->requires_initial_placement && !type->initially_placed)) return (ProductionAdmission::prerequisites);
-    if (!eligibility_only && queue.size() >= state.maximum_human_queue) return (ProductionAdmission::queue_full);
+    // WGEP-27: only human builders use the configured queue-length limit.
+    if (!eligibility_only && player.human && queue.size() >= state.maximum_human_queue) return (ProductionAdmission::queue_full);
     // WGUI-170: capability skips queue/population admission and the project's host resource bounds.
     if (query != ProductionQuery::menu) {
         if (!population_fits(inputs, *type, reservations)) return (ProductionAdmission::population);
@@ -551,6 +552,11 @@ ProductionAdmission production_admission(const ProductionAdmissionInputs& inputs
     const ProductionOffer* type, ProductionDomain domain, bool eligibility_only) {
     return queried_admission(inputs, type, domain,
         eligibility_only ? ProductionQuery::eligibility : ProductionQuery::purchase);
+}
+
+ProductionAdmission native_production_admission(const ProductionAdmissionInputs& inputs,
+    const ProductionOffer* type, ProductionDomain domain) {
+    return queried_admission(inputs, type, domain, ProductionQuery::native_purchase);
 }
 
 core::Result<void> validate_production(const GalacticSetup& setup) {
@@ -1698,6 +1704,26 @@ core::Result<void> GalacticSession::finish_native_production_task(EntityId build
     if (impl.native_production_outcome_handler)
         impl.native_production_outcome_handler({prepared.entry.builder, prepared.entry.build_id, 0, false});
     impl.snapshot = impl.publish_native_snapshot(std::move(events));
+    return core::Result<void>::success();
+}
+
+// RCC-101: make only each owned planet's current fronts due for normal service.
+core::Result<void> GalacticSession::debug_complete_production(PlayerId player) {
+    auto& impl = *impl_;
+    if (impl.failed || !impl.production) return invalid("debug complete requires production");
+    const auto planets = impl.sorted_planets();
+    for (auto& producer : impl.production->planets) {
+        const auto owner = std::lower_bound(planets.begin(), planets.end(), producer.planet,
+            [](const auto& row, auto id) { return row.id < id; });
+        if (owner == planets.end() || owner->id != producer.planet || owner->owner != player) continue;
+        for (auto& queue : producer.queues) if (!queue.empty()) {
+            queue.front().start_frame = impl.clock.galactic_frame;
+            queue.front().duration_frames = 0;
+            queue.front().last_remaining = Fixed{};
+        }
+    }
+    impl.dirty[8] = true;
+    impl.refresh_snapshot();
     return core::Result<void>::success();
 }
 

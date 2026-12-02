@@ -146,7 +146,8 @@ struct EmitterDefinition final {
     bool legacy_slot_order{}; // V1 unsorted primitives retain emitter-local slot order.
     // PS-31: serialized V1 primitive selector, preserved for fail-closed planning.
     std::uint32_t primitive_mode{1}; // 0 triangle, 1 quad
-    bool world_oriented{};
+    bool world_oriented{}; // V1 0x2e: ordinary quads lie in the world XY plane (PS-54).
+    bool kite_sprite{};    // V1 0x41: kite geometry, also under the heat renderer (PS-54).
     float tail_size{50.0F};
     bool legacy_kite_motion{}; // MD-07: V1 motion-based kite geometry.
     bool inherit_emitter_motion{};

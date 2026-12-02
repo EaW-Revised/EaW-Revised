@@ -1,4 +1,5 @@
 #include "eawr/platform/live_game_session.hpp"
+#include "ai_plan_load_notes.hpp"
 #include "eawr/campaign/joiner_retreat.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/platform/degradation_summary.hpp"
@@ -6,6 +7,8 @@
 #include "eawr/diagnostics/gc_memory_watch.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/platform/live_game_lockstep.hpp"
+#include "eawr/presentation/ui/settings.hpp"
+#include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/net/galactic_clock_policy.hpp"
 #include "eawr/platform/agreed_campaign.hpp"
 #include "eawr/platform/tactical_feed.hpp"
@@ -23,6 +26,7 @@
 
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/sim/galactic/victory.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/campaign/setup.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/starting_forces.hpp"
@@ -199,14 +203,19 @@ std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame& frame,
 
 std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame& frame, galactic::SeatId seat,
     sim::EntityId conflict, bool first) {
+    return battle_join_order(frame, seat, conflict, first ? galactic::BattleJoinSide::first : galactic::BattleJoinSide::second);
+}
+
+std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame& frame, galactic::SeatId seat,
+    sim::EntityId conflict, galactic::BattleJoinSide side) {
+    if (side == galactic::BattleJoinSide::pending) return std::nullopt;
     const auto& join = frame.battle_join;
     if (!frame.latest || !join || join->resolved || join->conflict != conflict
         || std::find(join->pending.begin(), join->pending.end(), seat) == join->pending.end()) return std::nullopt;
     const auto seats = frame.latest->seats();
     const auto issuer = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat; });
     if (issuer == seats.end() || !issuer->active || issuer->kind != galactic::SeatKind::human) return std::nullopt;
-    return LiveGameOrder{seat, galactic::JoinBattleSide{conflict,
-        first ? galactic::BattleJoinSide::first : galactic::BattleJoinSide::second}, {}};
+    return LiveGameOrder{seat, galactic::JoinBattleSide{conflict, side}, {}};
 }
 
 bool battle_join_open(const LiveGameFrame& frame) noexcept {
@@ -684,6 +693,10 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
     step.reset();
     auto impl = std::make_unique<Impl>(std::move(root).value(), std::move(configuration));
     impl->space_load_notes = provider.value()->load_notes();
+    if (installed_runtime) {
+        auto notes = ai_plan_load_notes(installed_runtime->plans.plans.size(), installed_runtime->plans.skipped_plans);
+        impl->space_load_notes.insert(impl->space_load_notes.end(), std::make_move_iterator(notes.begin()), std::make_move_iterator(notes.end()));
+    }
     impl->space_load_notes.insert(impl->space_load_notes.end(), restore_notes.begin(), restore_notes.end());
     impl->files = scoring_files;
     impl->native_ai_players = std::move(native_ai_players);
@@ -785,6 +798,8 @@ public:
     }
     void initialize(bool recovering = false) {
         script_faults_ = ScriptFaultLedger(options_.fault_files);
+        debug_used_.store(session_->debug_used().used(), std::memory_order_relaxed);
+        debug_permitted_.store(galactic::debug_console_permitted(session_->galaxy().setup()), std::memory_order_relaxed);
         // Root startup already published its initial notes on this caller.
         if (std::holds_alternative<campaign::CampaignRoot>(owner_))
             published_load_note_count_ = session_->galaxy().load_note_count();
@@ -798,6 +813,7 @@ public:
         // A recovery may follow reverted Lua edits, which do not bump the engine's listener revision: rebuild from scratch.
         click_listeners_.reset();
         refresh_click_listeners();
+        refresh_story_speech();
         const auto snapshot = session_->galaxy().snapshot();
         frame_ = {snapshot, snapshot, Clock::now(), session_->completed_tick(), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}};
         frame_.summary_hold = session_->battle_summary_hold();
@@ -1058,6 +1074,7 @@ public:
                 CampaignEndView view;
                 view.condition = result->condition; view.local_player = player;
                 view.local_won = view.condition.player == player;
+                view.cheated = session_->debug_used().used();
                 if (winner != monitor->context.players.end()) view.winner_faction = winner->faction;
                 view.route = snapshot->multiplayer() ? CampaignEndRoute::multiplayer_quit : CampaignEndRoute::score;
                 view.ending_mode = snapshot->multiplayer() ? CampaignEndingMode::other_multiplayer : CampaignEndingMode::solo;
@@ -1203,9 +1220,18 @@ public:
         click_revision_ = revision;
         click_listeners_ = std::make_shared<const std::vector<std::string>>(engine ? engine->click_listeners() : std::vector<std::string>{});
     }
+    // WST-108..110: the story's speech lines for the presentation, which plays them and reports each one finished
+    // (StorySpeechDone). Caller holds mutex_.
+    void refresh_story_speech() {
+        const auto* engine = session_ ? session_->story_engine() : nullptr;
+        if (!engine) { story_speech_.reset(); return; }
+        if (!story_speech_ || *story_speech_ != engine->speech())
+            story_speech_ = std::make_shared<const sim::galactic::story::SpeechQueue>(engine->speech());
+    }
 
     void publish_story_notices(core::Result<campaign::GameTick>& stepped, const galactic::PlayerId observer) {
         refresh_click_listeners();
+        refresh_story_speech();
         // WST-58: unhashed holocron goal requests; the feed also keeps each owner's objective state for a reader that falls behind.
         story_feed_.publish(stepped.value().story_presentation, [this](sim::galactic::story::Player owner) {
             return session_ ? session_->story_goals(owner) : nullptr;
@@ -1390,6 +1416,7 @@ public:
             }
             published_load_note_count_ = note_count;
         }
+        if (session_->debug_used().used()) debug_used_.store(true, std::memory_order_relaxed);
         capture_saves(stepped.value(), orders, commands);
         hashes_.push_back(std::move(stepped.value().state_hash));
         const auto previous_result = frame_.result;
@@ -2208,6 +2235,8 @@ public:
         if (!notes.empty() && options_.load_note_sink) options_.load_note_sink(notes);
     }
     std::size_t published_load_note_count_{};
+    std::atomic<bool> debug_used_{false};
+    std::atomic<bool> debug_permitted_{false}; // DC-5 #8378: the agreed setup's gate, read by the console // DC-3 #8377: mirrors the session latch after each committed step
     std::set<std::pair<std::string, std::string>> staged_load_note_keys_;
     std::vector<core::LoadNote> pending_load_notes_;
     std::variant<std::monostate, campaign::GameSession, campaign::CampaignRoot, std::shared_ptr<campaign::GameSession>> owner_;
@@ -2254,6 +2283,8 @@ public:
     LiveStoryFeed story_feed_;
     std::uint64_t click_revision_{};
     std::shared_ptr<const std::vector<std::string>> click_listeners_; // upper-cased, sorted; guarded by mutex_
+    // WST-108..110: the story's speech lines as of the last step, replaced only when they change; guarded by mutex_.
+    std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech_;
     std::vector<galactic::GalacticFeedbackNotice> pending_feedback_; // simulation thread only
     GalacticApproachThrottle approach_throttle_;
     std::map<galactic::PlanetId, galactic::PlayerId> published_owners_;
@@ -2354,8 +2385,25 @@ public:
         if (observer) owner_->battle_execution_observers_[seat_] = std::move(observer);
         else owner_->battle_execution_observers_.erase(seat_);
     }
-    void submit(LiveOrder order) override {
+    void submit(LiveOrder order) override { (void)try_submit(std::move(order)); }
+    // #8864 (D11): while an uninvolved human is still choosing a side the child sits at tick zero and no seat has a battle
+    // view, so the agreed step would refuse the order anyway. Refuse it here with a plain notice instead of sending it.
+    core::Result<void> try_submit(LiveOrder order) override {
         const std::lock_guard lock(owner_->mutex_);
+        if (running() && player_ != 0 && join_open()) {
+            join_notice_ = diagnostic("EAWR-PLATFORM-0600",
+                "Order refused: the battle has not started, a player is still choosing a side. Try again in a moment.");
+            return core::Result<void>::failure(*join_notice_);
+        }
+        join_notice_.reset();
+        submit_locked(std::move(order));
+        return core::Result<void>::success();
+    }
+    std::optional<core::Diagnostic> submission_notice() const override {
+        const std::lock_guard lock(owner_->mutex_);
+        return join_notice_ && running() && join_open() ? join_notice_ : std::nullopt;
+    }
+    void submit_locked(LiveOrder order) {
         if (!running() || player_ == 0 || order.issuer != player_) return;
         const auto tick = owner_->battle_frame_.latest->completed_tick();
         if (order.tick && *order.tick < tick) {
@@ -2514,6 +2562,11 @@ private:
     std::shared_ptr<const campaign::ConflictRecord> conflict_;
     galactic::SeatId seat_{};
     sim::tactical::PlayerId player_{}, view_player_{};
+    mutable std::optional<core::Diagnostic> join_notice_; // guarded by owner_->mutex_
+    bool join_open() const {
+        const auto& join = owner_->frame_.battle_join;
+        return join && !join->resolved && join->conflict == conflict_->id;
+    }
 };
 
 std::shared_ptr<TacticalFeed> LiveGameSession::battle_feed(sim::EntityId conflict, galactic::SeatId seat) {
@@ -2861,6 +2914,27 @@ void LiveGameSession::submit_batch(std::vector<LiveGameOrder> orders) {
       std::move(orders.begin(), orders.end(), std::back_inserter(impl_->order_inbox_)); }
     impl_->wake_.notify_all();
 }
+sim::math::Fixed galactic_speed_step_factor(const std::uint32_t step) {
+    namespace ui = presentation::ui;
+    const auto index = std::min<std::size_t>(step, ui::speed_step_rates.size() - 1);
+    return sim::math::Fixed::from_ratio(ui::speed_step_rates[index], ui::nominal_rate).value();
+}
+std::optional<std::uint32_t> galactic_start_speed_step(const GalacticStartSpeedInput& input) noexcept {
+    if (!input.interactive || input.restored_save || input.start_tick != 0) return std::nullopt;
+    if (input.multiplayer && !input.host) return std::nullopt;
+    if (input.saved_step < 0 || input.saved_step >= static_cast<std::int64_t>(presentation::ui::speed_step_rates.size())) return std::nullopt;
+    if (input.saved_step == presentation::ui::speed_step_default) return std::nullopt;
+    return static_cast<std::uint32_t>(input.saved_step);
+}
+std::optional<std::uint32_t> galactic_options_speed_step(const std::int64_t before, const std::int64_t after) noexcept {
+    if (after == before) return std::nullopt;
+    if (after < 0 || after >= static_cast<std::int64_t>(presentation::ui::speed_step_rates.size())) return std::nullopt;
+    return static_cast<std::uint32_t>(after);
+}
+void LiveGameSession::set_galactic_speed_step(const galactic::SeatId seat, const std::uint32_t step) {
+    if (step >= presentation::ui::speed_step_rates.size()) return;
+    submit(LiveGameOrder{seat, galactic::SetSpeed{false, galactic_speed_step_factor(step)}, {}});
+}
 void LiveGameSession::submit(galactic::GameCommand command) {
     { const std::lock_guard lock(impl_->mutex_); if (impl_->stopping_ || impl_->ended_) return; impl_->command_inbox_.push_back(std::move(command)); }
     impl_->wake_.notify_all();
@@ -3019,7 +3093,13 @@ bool LiveGameSession::story_listens_for_click(const std::string_view component) 
     if (!impl_->click_listeners_) return false;
     return std::binary_search(impl_->click_listeners_->begin(), impl_->click_listeners_->end(), wanted);
 }
+std::shared_ptr<const sim::galactic::story::SpeechQueue> LiveGameSession::story_speech() const {
+    const std::lock_guard lock(impl_->mutex_);
+    return impl_->story_speech_;
+}
 std::uint64_t LiveGameSession::completed_tick() const { return frame().session_tick; }
+bool LiveGameSession::debug_used() const noexcept { return impl_->debug_used_.load(std::memory_order_relaxed); }
+bool LiveGameSession::debug_permitted() const noexcept { return impl_->debug_permitted_.load(std::memory_order_relaxed); }
 
 core::perf_diag::SimFeed& LiveGameSession::perf_feed() noexcept { return impl_->feed_; }
 std::vector<LiveTickCost> LiveGameSession::tick_costs_after(const std::uint64_t after) const {

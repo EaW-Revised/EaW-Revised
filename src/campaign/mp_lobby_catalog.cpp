@@ -109,6 +109,7 @@ sim::galactic::MpLobbyCampaign make_row(const data::galactic::GalacticData& data
         row.planet_points.emplace_back(planet->galactic_position->x, planet->galactic_position->y);
     }
     row.single_player_rules = !multiplayer;
+    if (const auto* vote = data.constant("AutoResolveVoteDefaultTimeOut")) row.vote_timeout_seconds = data::retail::integer_constant(vote->text);
     row.supports_custom_settings = campaign.supports_custom_settings.value_or(false);
     row.minimum_custom_tech = campaign.minimum_custom_tech;
     row.maximum_custom_tech = campaign.maximum_custom_tech;

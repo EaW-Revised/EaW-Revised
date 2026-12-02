@@ -2,8 +2,10 @@
 
 # UI layer: retail sources, architecture and plan
 
-Status: design, 2026-09-25. There is no production code yet. The tickets are filed after review;
-the owner decisions (section 5) are tracked in the owner-question list.
+Status: design note, 2026-09-25, kept as the plan of record. The layers in section 3.1 are now
+built: UI data in `src/data/ui/`, the UI model in `src/presentation/ui/` and the Godot UI in
+`src/presentation/godot/ui/`. Statements below that say something is not built yet describe
+2026-09-25. The owner decisions (section 5) are tracked in the owner-question list.
 
 The facts below come from the effective FoC VFS profile (`corruption` over `GameData`,
 `Patch2.meg` winning) and from observing the retail game. The symbolised debug build was used
@@ -238,7 +240,7 @@ Open observations (fidelity list until observed):
 | Layer | Location | Owns | Engine-free |
 |---|---|---|---|
 | Sim | `src/sim` | Authoritative state and the command queue | yes |
-| UI data | `src/assets/text_database.*`, `src/data/ui/` | Loaders into an immutable `UiCatalog`: text DB, `.rc`/`.h`, `GUIDialogs.xml`, command bar, shell anchors (existing ALO reader), cursors, SFX names | yes |
+| UI data | `src/data/ui/` (text database in `src/data/ui/text_database.cpp`) | Loaders into an immutable `UiCatalog`: text DB, `.rc`/`.h`, `GUIDialogs.xml`, command bar, shell anchors (existing ALO reader), cursors, SFX names | yes |
 | UI model | `src/presentation/ui/` | Layout and scaling (UI-L*, UI-F*); HUD view-model built from the sim snapshot plus local selection; `UiAction` → `sim::Command` mapping | yes |
 | Godot UI | `src/presentation/godot/ui/` | Control tree, theme, atlas textures, fonts, cursor, input routing | no |
 | Viewer | `apps/viewer` | Mode and flags, hosting and captures | no |
@@ -379,6 +381,18 @@ viewport every frame. The project sets no stretch mode, so an interactive viewpo
 window. The capture pin keeps the aspect (letterbox). A resize republishes the camera frame with
 its vertical FOV and pose unchanged. `tests/presentation/renderer/test_viewport_aspect.py` and the
 controller's `test_viewport_aspect` pin this.
+
+**Window drag.** Dragging the window edge resizes the window on every frame. The root viewport follows
+the window as always (its render targets and the swapchain are Godot's), but the work this code adds on top of
+each new size waits: from the third size change in a row (each within 200 ms of the one before) until the
+window has kept one size for 200 ms, the VRAM budget probe and render-profile apply, the galaxy's layer
+SubViewport sizes, the battle's viewport forward and the loading and options rebuilds are skipped. When the drag
+settles the root viewport re-emits `size_changed` once, so each of them runs once at the final size: at most
+three times per drag, not on every frame of it. A single resize, or a resize and back, applies at once.
+Switching the root Window to a scaled `viewport` content mode during the drag was tried and lost the Vulkan
+device on NVIDIA (RTX 4060 with vsync on, GTX 970), so the root viewport is never frozen.
+`apps/viewer/src/resize_settle.hpp` decides, `root_resize_settle.hpp` applies it; `render_profile_contracts`
+pins the decision.
 
 ### 3.5 Text and localisation
 

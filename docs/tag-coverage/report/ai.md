@@ -2,18 +2,21 @@
 
 [All areas and legend](README.md)
 
-| Status | Space skirmish | Everything |
-|---|---:|---:|
-| applied | 69 | 69 |
-| partial | 82 | 82 |
-| todo | 277 | 277 |
-| presentation-later | 0 | 2 |
-| foc-ignores | 23 | 23 |
-| deferred | 7 | 7 |
-| by-design | 0 | 0 |
-| land-or-galactic | 0 | 0 |
-| multiplayer | 0 | 0 |
-| **Total** | **458** | **460** |
+| Status | Pairs |
+|---|---:|
+| applied | 71 |
+| &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 2 |
+| partial | 82 |
+| todo | 275 |
+| &nbsp;&nbsp;todo: checked and missing | 9 |
+| &nbsp;&nbsp;todo: not checked yet | 266 |
+| presentation-later | 2 |
+| foc-ignores | 23 |
+| deferred | 7 |
+| by-design | 0 |
+| land-or-galactic | 0 |
+| multiplayer | 0 |
+| **Total** | **460** |
 
 Tables group the exact object class families listed together in the registry. Object kinds
 are station, ship, squadron or craft when specified; an empty kind list means the whole
@@ -820,7 +823,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Tactical_Build_Attachment_Bone_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Tactical_Build_Cost_Campaign | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Tactical_Build_Cost_Campaign | applied | whole class (src/units/unit_tables_profiles.cpp) | WGT-26 | 6215 | src/units/unit_tables_profiles.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Tactical_Build_Prerequisites | partial | purchase card eligibility and visibility (include/eawr/presentation/ui/production.hpp); non-pad tactical purchase eligibility (include/eawr/sim/tactical/economy.hpp); eligible non-pad space tactical purchase menu entries (src/skirmish/economy.cpp); resolved space production entry data (src/units/unit_tables_profiles.cpp); missing: land and galactic consumers outside this audit, objects outside an eligible loaded space tactical purchase menu | WPR-61, WPR-62, WPR-63; WPR-33; WPR-33, WPR-85; WPR-33, WPR-85 | 4532 | include/eawr/presentation/ui/production.hpp; include/eawr/sim/tactical/economy.hpp; src/skirmish/economy.cpp; src/units/unit_tables_profiles.cpp | WPR-85 source audit: the existing shared production decoder and non-pad space menu adapter consume this field without an XML element-label gate (SG-CLS-01). Mod labels do not establish eligibility or load map-only objects; those boundaries remain explicit.; basis: reviewed |
 | Tactical_Production_Queue | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Tactical_Sell_Percentage | applied | tactical pad sale refund (src/sim/tactical/session_economy.cpp); loaded TACTICAL_SELL objects (src/units/unit_tables_decode.cpp) | WBP-31; WBP-31 | — | src/sim/tactical/session_economy.cpp; src/units/unit_tables_decode.cpp | WBP-31: the sale percentage of a loaded TACTICAL_SELL object reaches the pad sale table and the sale refund; the synthetic class fixture covers inherited and overridden values.; basis: reviewed |
@@ -961,7 +964,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Tactical_Buildable_Objects_Campaign | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Tactical_Buildable_Objects_Campaign | applied | whole class (src/units/unit_tables_profiles.cpp) | WGT-26 | 6215 | src/units/unit_tables_profiles.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Tactical_Buildable_Objects_Multiplayer | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Turret_Targets_Air_Vehicles | todo | application not recorded | — | 3776 | — | no land-path reader: load_land_body does not decode this tag (space decoders/viewer presentation are not land anchors); basis: reviewed |
 

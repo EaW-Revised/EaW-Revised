@@ -176,7 +176,8 @@ void WorldUiView::write_report(std::ostream& output) const {
         rect("frame", geometry.frame);
         rect("inner", geometry.inner);
         output << ", \"tint\": [" << int{geometry.tint[0]} << ", " << int{geometry.tint[1]} << ", "
-               << int{geometry.tint[2]} << "], \"owner\": " << geometry.owner << "}";
+               << int{geometry.tint[2]} << "], \"owner\": " << geometry.owner << ", \"icon_tint\": ["
+               << int{geometry.icon_tint[0]} << ", " << int{geometry.icon_tint[1]} << ", " << int{geometry.icon_tint[2]} << "]}";
     }
     output << "]";
     output << ", \"gripper_points\": [";

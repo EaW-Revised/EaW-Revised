@@ -353,6 +353,22 @@ public:
     };
     using FleetStoryHandler = std::function<core::Result<void>(const FleetStoryNotice&)>;
     void set_fleet_story_handler(FleetStoryHandler);
+    // WST-118: a landing order (LandFleet, and the units LandUnits names) asks the story before anything lands. `transports`
+    // are the landing transports in fleet order, each with the type it represents (a transport the company it carries,
+    // WST-117) and the original types of what it carries; `fleet_types` and `direct_members` describe the landing fleet as an
+    // arrival does. The handler reports the landing to the plots and answers whether a plot took the landing over (its story
+    // mission) or refused it; then nothing lands and the transports stay in orbit.
+    struct LandingStoryNotice {
+        struct Transport { EntityId id{}; TypeId represented{}; std::vector<TypeId> carried; };
+        PlayerId owner{};
+        FleetId fleet{};
+        PlanetId planet{};
+        std::vector<Transport> transports;
+        std::vector<TypeId> fleet_types;
+        std::size_t direct_members{};
+    };
+    using LandingStoryHandler = std::function<core::Result<bool>(const LandingStoryNotice&)>;
+    void set_landing_story_handler(LandingStoryHandler);
     // WST-33 / WGEP-41: a completed production entry other than a technology: `built` for the object, and `base_level`
     // beside it for a starbase (level = its base level). Collected during the production service's ordered commit and
     // delivered after it, sorted by (planet, build, kind), so the order never depends on the worker count.
@@ -378,6 +394,21 @@ public:
     };
     using LossStoryHandler = std::function<core::Result<void>(const LossStoryNotice&)>;
     void set_loss_story_handler(LossStoryHandler);
+    // WST-113: the story moments of the black market and sabotage, in command order: a human player's black-market or
+    // sabotage menu opened (a successful preparation), a human player's purchase (`subject` = the item's 1-based registration
+    // ordinal), and a structure sabotaged by any player (`subject` = its type), told after the removal and before the payment.
+    // WST-116: a human's land corruption mission (`plot` its mission plot) that takes the timed route is played as won.
+    struct AbilityStoryNotice {
+        enum class Kind : std::uint8_t { black_market_opened, black_market_bought, sabotage_opened, structure_sabotaged,
+            land_mission_skipped };
+        Kind kind{};
+        PlayerId player{};
+        PlanetId planet{};
+        std::uint64_t subject{};
+        std::string plot;
+    };
+    using AbilityStoryHandler = std::function<core::Result<void>(const AbilityStoryNotice&)>;
+    void set_ability_story_handler(AbilityStoryHandler);
     // Reconstruction applies recorded effects without invoking AI decisions.
     // Typed owners retain validation and consume world-service notices in place.
     [[nodiscard]] core::Result<void> append_native_effect(NativeEffectKind, std::vector<std::uint8_t>,
@@ -418,6 +449,8 @@ public:
     void set_technology_notice_handler(TechnologyNoticeHandler);
     using FeedbackNoticeHandler = std::function<void(const GalacticFeedbackNotice&)>;
     void set_feedback_notice_handler(FeedbackNoticeHandler);
+    // WGM-136: runtime-only notice for a due hero placed at `planet`; delivered to a human observer owner only.
+    void note_hero_respawned(PlayerId owner, PlanetId planet, TypeId scheduled_type);
     // WST-41: how a story write moves the account's maximum. `raise_to_target` is SET_TECH_LEVEL (the maximum
     // rises first when the target is above it); `set_only` is SET_MAX_TECH_LEVEL (the maximum alone, target = the
     // new maximum, never below the current level). Journaled only when not `keep`.
@@ -550,6 +583,8 @@ public:
     // native AI restoration. Pure publication: no births or pool operations.
     [[nodiscard]] core::Result<void> restore_actor_representations(std::span<const std::uint8_t> census_section);
     [[nodiscard]] core::Result<NativeProductionReceipt> admit_native_production(const NativeProductionRequest&, const PartitionExecutor&);
+    [[nodiscard]] core::Result<void> debug_complete_production(PlayerId);
+    [[nodiscard]] core::Result<bool> debug_story_victory(PlayerId, const PartitionExecutor&);
     [[nodiscard]] core::Result<void> finish_native_production_task(EntityId build, bool salvage, math::Fixed positive_multiplier);
     struct NativeForcePlacement {
         EntityId next_id{};
@@ -927,12 +962,13 @@ public:
     // Trusted conflict-service boundary, not a player action (owner rules D11-D13, legacy #8082). Opens the join choice
     // of the conflict for every active human seat whose faction is neither fighter (no record when there is none).
     // Each seat joins a side with a JoinBattleSide command; `deadline_tick` is the agreed session tick at which every
-    // seat that has not chosen joins the player team (first_player, see BattleRoleChoice).
+    // seat that has not chosen takes the deadline default (see battle_join_deadline_default).
     [[nodiscard]] core::Result<void> begin_battle_roles(EntityId conflict, PlayerId invader, PlayerId defender,
         std::uint64_t started_tick, std::uint64_t deadline_tick);
     // Decides the open join when every active seat has chosen or the deadline has been reached at `tick`: the seats
-    // still pending join the player team. Returns whether the join was resolved by this call.
-    bool resolve_battle_roles(std::uint64_t tick);
+    // still pending take `deadline_side` (default: battle_join_deadline_default, owner decision O1: stay out; `first` / `second`
+    // put them on a side). Returns whether the join was resolved by this call.
+    bool resolve_battle_roles(std::uint64_t tick, BattleJoinSide deadline_side = battle_join_deadline_default);
     void end_battle_roles();
     [[nodiscard]] const PlanetGraph* graph() const noexcept;
     [[nodiscard]] std::size_t pending_command_count() const noexcept;
@@ -989,6 +1025,9 @@ public:
     // WGA-256: trusted deterministic effects only; external story dispatch is WST-42's seam.
     [[nodiscard]] core::Result<bool> set_planet_access(PlanetId, bool restricted,
         std::optional<bool> local_revealed);
+    // WGUI-130/WST-42 REVEAL_PLANET: sets or clears the solo reference human's discovery of the planet (a reveal refreshes
+    // that record) and records the same value as the story reveal override (WGA-127). False when nothing changed.
+    [[nodiscard]] core::Result<bool> reveal_planet(PlanetId, bool revealed);
     [[nodiscard]] core::Result<void> restore_planet_access(std::span<const std::uint8_t>);
 
     // Test seam: changes only private ECS storage order. Authoritative ordering is unchanged.

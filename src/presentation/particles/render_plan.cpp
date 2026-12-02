@@ -128,7 +128,12 @@ EmitterRenderPlan plan_emitter(const EmitterDefinition& emitter, const std::size
             + " has no adapter; the CPU runtime produces no data for it");
     }
     }
-    if (plan.triangles && plan.family == RenderFamily::kites)
+    // PS-54: heat is a phase, not a geometry; kite and XY-plane flags keep their geometry under it.
+    plan.kite_geometry = plan.family == RenderFamily::kites
+        || (plan.family == RenderFamily::heat_saturation && emitter.kite_sprite);
+    plan.world_plane = plan.family == RenderFamily::xy_aligned
+        || (plan.family != RenderFamily::billboard && emitter.world_oriented);
+    if (plan.triangles && plan.kite_geometry)
         return fail("triangle kite geometry has no verified adapter");
 
     if (emitter.blend_mode >= selectors.size()) {

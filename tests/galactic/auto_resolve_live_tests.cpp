@@ -136,7 +136,7 @@ void journal_selection() {
         game.set_conflict_service([](const auto&, const auto&, auto) { return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({}); }, unused_tactical_content(), {}, eawr::campaign::ScriptRequirement::none);
         std::size_t calls{}, applications{}, legacy_calls{};
         game.set_result_applier([&](auto&, const auto&) { ++legacy_calls; return eawr::core::Result<void>::success(); });
-        game.set_auto_resolver([&](const auto& record, const auto&, const auto&) {
+        game.set_auto_resolver([&](const auto& record, const auto&, const auto&, const auto&) {
             ++calls; cp::AutoResolveOutcomeApplication a; a.planet = record.planet; a.planet_type = "FixturePlanet"; a.invader = 1; a.defender = 2;
             a.result.conflict = record.id; a.result.winner = 1;
             for (const auto& force : record.forces) { a.result.forces.push_back({force.id, force.owner == 2 ? cp::ForceDisposition::destroyed : cp::ForceDisposition::survived}); if (force.owner == 2) a.destroyed.push_back(force.id); }
@@ -329,6 +329,130 @@ void damage_handler_qualification() {
     expect(cp::has_unqualified_damage_handler(abilities({handler("Redirect_Blaster_Ability", "Take_Damage"),
         handler("Unsupported_Damage_Ability", "Take_Damage")})),
         "WAR-U04 a gated kind does not qualify an ungated sibling");
+}
+// #9083 A1-4/A1-5 on the real stock data with mod-authored constants: Overrun_Auto_Resolve_Multiple (WAR-04/05/50/69) and the
+// Space_/Land_Auto_Resolve_Delay_Seconds dialog timer (WAR-06/51, GFC-24).
+void overrun_and_delay(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalog& catalog, const dg::GalacticData& data,
+    const eawr::units::GalacticTypeTable& types, const cp::CampaignSetupPlan& plan) {
+    const auto modded = [&](std::optional<Fixed> multiple, std::optional<Fixed> space, std::optional<Fixed> land) {
+        auto out = data;
+        for (auto& row : out.constants) {
+            if (row.tag == "Overrun_Auto_Resolve_Multiple" && multiple) row.number = *multiple;
+            if (row.tag == "Space_Auto_Resolve_Delay_Seconds" && space) row.number = *space;
+            if (row.tag == "Land_Auto_Resolve_Delay_Seconds" && land) row.number = *land;
+        }
+        return out;
+    };
+    const auto constant = [&](std::string_view tag) -> std::optional<Fixed> {
+        const auto* row = data.constant(tag); return row ? row->number : std::nullopt;
+    };
+    expect(constant("Overrun_Auto_Resolve_Multiple") == Fixed{}, "stock comments the overrun multiple out: EAR-61's zero is loaded");
+    expect(constant("Space_Auto_Resolve_Delay_Seconds") && constant("Land_Auto_Resolve_Delay_Seconds"),
+        "stock authors both dialog delays");
+    const auto type_id = [&](std::string_view name) {
+        const auto at = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(), [&](const auto& row) { return row.original_type == name; });
+        if (at == plan.type_bindings().end()) throw std::runtime_error("missing overrun fixture type");
+        return at->id;
+    };
+    auto fixture = battle_fixture(plan, types, false);
+    const auto cruiser = type_id("Calamari_Cruiser");
+    for (const eawr::sim::EntityId entity : {300U, 400U, 500U, 600U}) {
+        fixture.setup.fleets[0].members.push_back({entity, cruiser});
+        fixture.conflict.forces.push_back({entity, cruiser, 1, 10});
+    }
+    // A1-4 admission: the data's multiple decides; zero (stock) never overruns, a mod's tiny multiple always does
+    // (stronger > weaker x multiple), and the weaker side is the loser.
+    {
+        const auto galaxy = take(gc::GalacticSession::create(fixture.setup));
+        gc::GalacticEvent request; request.kind = gc::GalacticEventKind::movement_conflict;
+        request.subject = 10; request.value = fixture.conflict.planet;
+        const auto admit = [&](const dg::GalacticData& table) {
+            auto adapters = take(cp::make_stock_auto_resolver(filesystem, catalog, table, types, plan, fixture.originals));
+            auto admitted = take(adapters.admission(*galaxy.snapshot(), request, 900));
+            if (!admitted) throw std::runtime_error("overrun fixture was not admitted");
+            return admitted->arbitration;
+        };
+        const auto stock = admit(data);
+        expect(stock.overrun == cp::OverrunLoser::none, "stock data (no multiple) never overruns");
+        const auto tiny = admit(modded(Fixed::from_raw(1), {}, {}));
+        expect(tiny.overrun != cp::OverrunLoser::none && tiny.route == cp::ConflictRoute::instant_auto,
+            "a mod's authored multiple enables the overrun and resolves it instantly (WAR-02/04)");
+        const auto huge = admit(modded(Fixed::from_integer(1000000).value(), {}, {}));
+        const bool zero_side = huge.overrun != cp::OverrunLoser::none;
+        expect(!zero_side || huge.overrun == tiny.overrun, "a large multiple overruns only a side whose power is zero, the same loser");
+    }
+    // A1-4 application and A1-5 timer through the live session on 1/2/4/8 workers. `interactive` makes seat 1 (player 1, the
+    // invader) the solo observer so WAR-69's result-screen hold can show; `save_at` saves at that galactic tick, loads into a
+    // fresh session with the same adapters, and finishes the battle there.
+    const auto identities = eawr::checkpoint::game_identities(fixture.setup);
+    const auto run = [&](const dg::GalacticData& table, cp::Arbitration arbitration, std::size_t workers, std::uint64_t& initiated_at,
+                         std::optional<cp::BattleResult>& result, eawr::sim::EntityId& summary, bool interactive = false,
+                         std::optional<std::uint64_t> save_at = {}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto configure = [&](cp::GameSession& target) {
+            return cp::install_live_conflict_adapters(target, filesystem, catalog, table, types, plan, unused_tactical_content());
+        };
+        auto game = take(cp::GameSession::create(fixture.setup));
+        if (interactive) check(game.set_interactive_seat(gc::SeatId{1}));
+        check(configure(game));
+        check(game.queue_conflict(fixture.conflict, arbitration));
+        std::optional<eawr::checkpoint::GameRestore> resumed;
+        cp::GameSession* live = &game;
+        initiated_at = 0;
+        for (unsigned i = 0; i < 200 && !result; ++i) {
+            if (save_at && !resumed && live->completed_tick() == *save_at) {
+                const auto saved = take(eawr::checkpoint::save_game_checkpoint(*live, identities));
+                eawr::checkpoint::GameLoadOptions load; load.script_requirement = cp::ScriptRequirement::none;
+                load.content = unused_tactical_content(); load.configure_session = configure;
+                resumed.emplace(take(eawr::checkpoint::load_game_checkpoint(saved, identities, load, executor)));
+                expect(resumed->session.state_sha256() == live->state_sha256(), "the reload inside a delay window keeps the state hash");
+                expect(take(eawr::checkpoint::save_game_checkpoint(resumed->session, identities)) == saved,
+                    "a save with a pending dialog delay reloads to the same canonical bytes");
+                live = &resumed->session;
+            }
+            auto tick = take(live->step(executor));
+            const auto progress = live->auto_resolve_progress();
+            if (!initiated_at && progress && progress->initiated) initiated_at = live->completed_tick();
+            if (tick.result) { result = tick.result; summary = live->battle_summary_hold(); }
+        }
+        expect(!save_at || resumed, "the save tick was reached before the battle finished");
+        return live->state_sha256();
+    };
+    const auto dialog = cp::Arbitration{cp::ConflictRoute::dialog_auto};
+    // 0.5 s x 30 = 15 frames; 0.01 s truncates to none. The land delay (0.2 s = 6 frames) is the per-round re-arm.
+    const auto delayed = modded({}, Fixed::from_ratio(1, 2).value(), Fixed::from_ratio(1, 5).value());
+    std::optional<std::string> hash;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        std::uint64_t stock_start{}, delayed_start{}; std::optional<cp::BattleResult> stock_result, delayed_result; eawr::sim::EntityId held{};
+        (void)run(data, dialog, workers, stock_start, stock_result, held);
+        const auto delayed_hash = run(delayed, dialog, workers, delayed_start, delayed_result, held);
+        expect(stock_start != 0 && delayed_start == stock_start + 15,
+            "WAR-06/GFC-24: a 0.5 s space delay holds the dialog solver 15 galactic frames longer than stock's 0.01 s (zero frames)");
+        expect(stock_result && delayed_result, "both dialog battles finish");
+        if (hash) expect(*hash == delayed_hash, "the delayed dialog solve is equal on 1/2/4/8 workers"); else hash = delayed_hash;
+        // The pending-delay solver tail round-trips: a save inside the initial 15-frame window and one inside the first
+        // 6-frame re-arm window both finish on the uninterrupted run's initiation tick and final hash.
+        for (const std::uint64_t save_at : {stock_start + 7, delayed_start + 3}) {
+            std::uint64_t resumed_start{}; std::optional<cp::BattleResult> resumed_result;
+            const auto resumed_hash = run(delayed, dialog, workers, resumed_start, resumed_result, held, false, save_at);
+            expect(resumed_result && resumed_start == delayed_start && resumed_hash == delayed_hash,
+                "a save/load inside a dialog delay window finishes like the uninterrupted run (initiation tick and hash)");
+        }
+        // WAR-69 needs an involved solo observer: a non-overrun battle holds its result screen, an overrun battle does not.
+        std::uint64_t instant_start{}; std::optional<cp::BattleResult> instant_result; eawr::sim::EntityId instant_summary{};
+        (void)run(delayed, cp::Arbitration{cp::ConflictRoute::instant_auto}, workers, instant_start, instant_result, instant_summary, true);
+        expect(instant_start == stock_start, "an instant battle arms no dialog delay (WAR-06)");
+        expect(instant_result && instant_summary == fixture.conflict.id, "WAR-69 control: a non-overrun battle holds the involved observer's result screen");
+        for (const auto loser : {cp::OverrunLoser::defender, cp::OverrunLoser::invader}) {
+            std::uint64_t start{}; std::optional<cp::BattleResult> overrun; eawr::sim::EntityId summary{1};
+            (void)run(data, cp::Arbitration{cp::ConflictRoute::instant_auto, false, loser}, workers, start, overrun, summary, true);
+            const auto player = loser == cp::OverrunLoser::defender ? fixture.conflict.defender : fixture.conflict.invader;
+            const auto other = loser == cp::OverrunLoser::defender ? fixture.conflict.invader : fixture.conflict.defender;
+            expect(overrun && overrun->winner == other && (!overrun->retreat_player || *overrun->retreat_player == player),
+                "WAR-50: the overrun loser retreats (cleared only when nothing of it survives) and the other side wins");
+            expect(summary == 0, "WAR-69: an overrun battle skips the result screen");
+        }
+    }
 }
 void installed() {
     const auto root = game_root(); if (!root) { eawr::testing::skip_installed("SKIPPED: stock adapters need EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
@@ -935,6 +1059,7 @@ void installed() {
             std::cout << (land ? "land" : "space") << " workers=" << count << " winner=" << outcome->result.winner << " losses=" << outcome->destroyed.size() << '\n';
         }
     }
+    overrun_and_delay(filesystem, catalog.catalog, data, types, plan);
 }
 void withdrawal_command() {
     const gc::CommandPayload payload = gc::AutoResolveWithdraw{100};
@@ -956,7 +1081,7 @@ void withdrawal_command() {
         cp::AutoResolveProgress progress; progress.conflict = 100;
         persist_progress(game, progress);
         game.set_auto_resolve_progress_reader([&] { return std::optional(progress); });
-        game.set_auto_resolver([&](const auto&, const auto&, const auto&) {
+        game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
             progress.initiated = progress.withdraw_admitted = true;
             return eawr::core::Result<std::optional<cp::AutoResolveOutcomeApplication>>::success({});
         });
@@ -986,7 +1111,7 @@ void withdrawal_command() {
         load.configure_session = [&](cp::GameSession& session) {
             persist_progress(session, restored_progress);
             session.set_auto_resolve_progress_reader([&] { return std::optional(restored_progress); });
-            session.set_auto_resolver([&](const auto&, const auto&, const auto&) {
+            session.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
                 restored_progress.initiated = restored_progress.withdraw_admitted = true;
                 return eawr::core::Result<std::optional<cp::AutoResolveOutcomeApplication>>::success({});
             });

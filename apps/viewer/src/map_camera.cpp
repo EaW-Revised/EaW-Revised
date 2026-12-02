@@ -10,9 +10,11 @@
 #include <cstdint>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace eawr::viewer {
 namespace {
@@ -175,9 +177,14 @@ core::Result<MapCameraConfig> parse_map_camera_config(
         || !scalar(initial, "target_x", config.target_x)
         || !scalar(initial, "target_y", config.target_y)
         || !scalar(initial, "target_height", config.target_height)
-        || !scalar(initial, "zoom", config.zoom)
-        || !scalar(initial, "yaw_degrees", config.yaw_degrees)
-        || config.zoom < 0.0F || config.zoom > 1.0F) {
+        || !scalar(initial, "yaw_degrees", config.yaw_degrees)) {
+        return Result::failure(invalid("map camera bounds or initial pose is invalid"));
+    }
+    // A space config may open relative to the authored data (owner #348)
+    // instead of naming a fixed zoom fraction.
+    if (space && std::string_view(initial.attribute("zoom").value()) == "owner-opening") {
+        config.owner_opening = true;
+    } else if (!scalar(initial, "zoom", config.zoom) || config.zoom < 0.0F || config.zoom > 1.0F) {
         return Result::failure(invalid("map camera bounds or initial pose is invalid"));
     }
     if (const auto overrides = bindings.next_sibling(); overrides) {
@@ -198,14 +205,13 @@ core::Result<MapCameraConfig> parse_map_camera_config(
             const std::string_view tag = child.attribute("tag").value();
             const std::string_view value = child.attribute("value").value();
             if (tag == "Tactical_Overview_Clicks") {
-                std::uint32_t clicks{};
-                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), clicks);
-                if (mode != presentation::camera::Mode::space || config.overview_clicks
-                    || error != std::errc{} || end != value.data() + value.size()
-                    || clicks < 1 || clicks > 1000000) {
-                    return Result::failure(invalid("space Tactical_Overview_Clicks override must be a unique whole number from 1 to 1000000"));
+                // Only the relative owner policy (#413); no fixed count, so a
+                // mod's own Tactical_Overview_Clicks still counts.
+                if (mode != presentation::camera::Mode::space || config.halve_overview_clicks
+                    || value != "half") {
+                    return Result::failure(invalid("space Tactical_Overview_Clicks override must be a unique value=\"half\""));
                 }
-                config.overview_clicks = clicks;
+                config.halve_overview_clicks = true;
             } else {
                 config.constant_overrides.push_back(presentation::camera::ConstantOverride{
                     std::string(tag), std::string(value)});
@@ -214,7 +220,7 @@ core::Result<MapCameraConfig> parse_map_camera_config(
         // Scalar camera tags are checked by camera::apply_map_overrides;
         // the space overview count is validated above. A present block must
         // change at least one of the two constant sets.
-        if (config.constant_overrides.empty() && !config.overview_clicks) {
+        if (config.constant_overrides.empty() && !config.halve_overview_clicks) {
             return Result::failure(invalid("map camera constant_overrides names no field"));
         }
         // With no tactical scalar to apply, resolve_map_constants has no
@@ -292,8 +298,8 @@ core::Result<MapCameraConfig> skirmish_camera_config(
     config.target_y = std::clamp(static_cast<float>(y / static_cast<double>(count)), -half_y, half_y);
     config.overrides_source_id = "space-camera-owner-deviations";
     config.overrides_authority = "project-authored";
-    config.constant_overrides = {{"Distance_Min", "100"}, {"Tactical_Min_Scroll_Speed", "823.529412"}, {"Pitch_Min", "-60"}};
-    config.overview_clicks = 5;
+    config.owner_opening = true;
+    config.halve_overview_clicks = true;
     return Result::success(std::move(config));
 }
 
@@ -326,9 +332,114 @@ core::Result<MapCameraConfig> campaign_camera_config(
     config.target_y = std::clamp(static_cast<float>(y / static_cast<double>(count)), -half_y, half_y);
     config.overrides_source_id = "space-camera-owner-deviations";
     config.overrides_authority = "project-authored";
-    config.constant_overrides = {{"Distance_Min", "100"}, {"Tactical_Min_Scroll_Speed", "823.529412"}, {"Pitch_Min", "-60"}};
-    config.overview_clicks = 5;
+    config.owner_opening = true;
+    config.halve_overview_clicks = true;
     return Result::success(std::move(config));
+}
+
+OwnerOpening resolve_owner_opening(const presentation::camera::Constants& constants) {
+    namespace camera = presentation::camera;
+    OwnerOpening result;
+    const float target = std::clamp(constants.distance_default * owner_opening_distance_ratio,
+        constants.distance_min, constants.distance_max);
+    std::ostringstream text;
+    text << "owner opening (legacy #348): Space_Mode Distance_Default " << constants.distance_default
+         << " x " << owner_opening_distance_ratio << " = target distance " << target;
+    if (!(constants.distance_max > constants.distance_min)) {
+        // The controller refuses this range; say so instead of dividing 0/0.
+        text << "; the distance range is empty, so the opening is the minimum (zoom 0)";
+        result.diagnostic = text.str();
+        return result;
+    }
+    if (!constants.use_splines) {
+        // The camera lerps Distance_Min..Distance_Max; this is its exact inverse
+        // (stock: 1000 / 1700, distance 1200).
+        result.zoom = std::clamp((target - constants.distance_min)
+            / (constants.distance_max - constants.distance_min), 0.0F, 1.0F);
+        return result;
+    }
+    // Use_Splines: invert the camera's own distance function (camera::solve)
+    // by bisection over the zoom fraction.
+    auto distance_at = [&constants](const float t) -> std::optional<float> {
+        auto state = camera::solve(constants, t);
+        if (!state) return std::nullopt;
+        return state.value().distance;
+    };
+    const auto near_end = distance_at(0.0F);
+    const auto far_end = distance_at(1.0F);
+    if (!near_end || !far_end) {
+        text << "; the camera solver refuses these constants, so the opening is the minimum (zoom 0)";
+        result.diagnostic = text.str();
+        return result;
+    }
+    // The spline is piecewise linear, so the distance is monotonic exactly when
+    // it is monotonic across the control points inside [0, 1].
+    std::vector<float> samples{*near_end};
+    for (const auto& point : constants.distance_spline) {
+        if (point.fraction > 0.0F && point.fraction < 1.0F) {
+            if (auto value = distance_at(point.fraction)) samples.push_back(*value);
+        }
+    }
+    samples.push_back(*far_end);
+    bool rising = true;
+    bool falling = true;
+    for (std::size_t index = 1; index < samples.size(); ++index) {
+        if (samples[index] < samples[index - 1]) rising = false;
+        if (samples[index] > samples[index - 1]) falling = false;
+    }
+    const float low = std::min(*near_end, *far_end);
+    const float high = std::max(*near_end, *far_end);
+    const auto clamp_to_nearest_end = [&](const char* why) {
+        const bool far = std::abs(*far_end - target) < std::abs(*near_end - target);
+        result.zoom = far ? 1.0F : 0.0F;
+        text << "; Distance_Spline " << why << " (spline distance " << *near_end << " at zoom 0, "
+             << *far_end << " at zoom 1), so the opening clamps to the nearest end: distance "
+             << (far ? *far_end : *near_end) << " at zoom " << result.zoom;
+        result.diagnostic = text.str();
+    };
+    if (!rising && !falling) {
+        clamp_to_nearest_end("is not monotonic");
+        return result;
+    }
+    if (target < low || target > high) {
+        clamp_to_nearest_end("does not reach the target");
+        return result;
+    }
+    if (*near_end == target) return result;
+    if (*far_end == target) {
+        result.zoom = 1.0F;
+        return result;
+    }
+    // Invariant: the target lies between distance(lo) and distance(hi).
+    float lo = 0.0F;
+    float hi = 1.0F;
+    for (int step = 0; step < 64; ++step) {
+        const float mid = lo + (hi - lo) * 0.5F;
+        if (!(mid > lo && mid < hi)) break;
+        const float value = distance_at(mid).value_or(target);
+        if (value == target) {
+            lo = hi = mid;
+            break;
+        }
+        if ((value < target) == rising) lo = mid;
+        else hi = mid;
+    }
+    const float lo_error = std::abs(distance_at(lo).value_or(target) - target);
+    const float hi_error = std::abs(distance_at(hi).value_or(target) - target);
+    result.zoom = lo_error <= hi_error ? lo : hi;
+    return result;
+}
+
+float owner_opening_zoom(const presentation::camera::Constants& constants) {
+    return resolve_owner_opening(constants).zoom;
+}
+
+float map_opening_zoom(const MapCameraConfig& config, const presentation::camera::Constants& constants) {
+    return config.owner_opening ? owner_opening_zoom(constants) : config.zoom;
+}
+
+std::uint32_t owner_overview_clicks(const std::uint32_t authored) {
+    return std::max<std::uint32_t>(1U, authored / 2U + authored % 2U);
 }
 
 core::Result<presentation::camera::LoadedConstants> resolve_map_constants(
@@ -346,7 +457,7 @@ core::Result<presentation::camera::LoadedConstants> resolve_map_constants(
     auto probe = presentation::camera::BoundedTacticalController::create(
         layered.value().constants, config.bounds,
         {config.target_x, config.target_height, -config.target_y},
-        config.zoom, config.yaw_degrees, 1, 1);
+        map_opening_zoom(config, layered.value().constants), config.yaw_degrees, 1, 1);
     if (!probe) {
         core::Diagnostic refused;
         refused.code = std::string(presentation::camera::invalid_override);
@@ -375,12 +486,12 @@ std::string map_overview_source_members(const MapCameraSource& source) {
     if (!source.overview_base_clicks) return {};
     using camera_input::json_string_literal;
     const auto base = *source.overview_base_clicks;
-    const auto effective = source.config.overview_clicks.value_or(base);
+    const auto effective = source.config.halve_overview_clicks ? owner_overview_clicks(base) : base;
     std::ostringstream out;
     out << ", \"overview_clicks\": {\"value\": " << effective
         << ", \"replaced_value\": " << base
         << ", \"override\": ";
-    if (source.config.overview_clicks) {
+    if (source.config.halve_overview_clicks) {
         out << "{\"file\": " << json_string_literal(source.config_file)
             << ", \"source_sha256\": " << json_string_literal(source.config_sha256)
             << ", \"source_id\": " << json_string_literal(source.config.overrides_source_id)

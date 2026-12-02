@@ -281,6 +281,49 @@ void scene_contracts() {
         }
     }
     {
+        // #8526: a skeleton-only model (bones, no mesh) whose object hangs a Model_To_Attach on one of its bones is an
+        // attachment owner: no model_has_no_surface rejection, an authored pose, composable. Without such a hardpoint
+        // the same model keeps its rejection.
+        const std::vector<Record> grids{
+            {"EAWR_SCENE_SKELETON_GRID", std::array<float, 3>{7, 8, 9}},
+            {"EAWR_SCENE_SKELETON_BARE", std::array<float, 3>{7, 8, 9}},
+        };
+        const auto grid_bytes = ted(grids);
+        auto grid_source = source;
+        grid_source.stored_size = grid_bytes.size();
+        auto grid_map = eawr::assets::load_map(grid_bytes, grid_source, types);
+        expect(static_cast<bool>(grid_map), "#8526 skeleton-owner fixture map loads");
+        if (grid_map) {
+            grid_map.value().kind = eawr::assets::MapKind::space;
+            Assets skeleton_assets;
+            eawr::assets::Model skeleton;
+            for (const char* name : {"Root", "SAT_01"}) {
+                eawr::assets::Bone bone;
+                bone.name = name;
+                skeleton.bones.push_back(bone);
+            }
+            skeleton_assets.models.emplace("data/art/models/eawr_scene_skeleton.alo", std::move(skeleton));
+            skeleton_assets.files.insert("data/art/models/eawr_scene_skeleton.alo");
+            auto grid_input = input;
+            grid_input.map = &grid_map.value();
+            grid_input.access = skeleton_assets.access();
+            for (const bool live : {false, true}) {
+                grid_input.live_objects = live;
+                const auto grid_scene = eawr::scene::build(grid_input);
+                expect(grid_scene.placements.size() == 2, "#8526 skeleton-owner fixtures compose");
+                if (grid_scene.placements.size() != 2) continue;
+                const auto& grid = grid_scene.placements[0];
+                expect(grid.attachment_owner && grid.surfaces.empty() && !has(grid, Cause::model_has_no_surface)
+                           && grid.transform && grid.asset_id != 0 && grid.composable() && !grid.drawable(),
+                       "#8526: a skeleton-only model hanging a Model_To_Attach is a posed attachment owner");
+                const auto& bare = grid_scene.placements[1];
+                expect(!bare.attachment_owner && has(bare, Cause::model_has_no_surface) && !bare.transform
+                           && !bare.composable(),
+                       "#8526: a skeleton-only model without attached art keeps model_has_no_surface");
+            }
+        }
+    }
+    {
         // ML-24 (#3631): a blank or TBD variant LandBehavior inherits the parent's list, a real one replaces it.
         const std::vector<Record> lands{
             {"EAWR_SCENE_LAND_BASE", std::array<float, 3>{1, 2, 3}},

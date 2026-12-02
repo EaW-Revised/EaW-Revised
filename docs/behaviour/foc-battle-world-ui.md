@@ -73,8 +73,10 @@ Nothing here reaches the simulation.
   6 and 7, yellow-green 8 and 9, green 10. The shield bar is always cyan (0, 190, 255).
 - WU-16 (hovered squadron health bars). FoC considers only the unit under the pointer and the local player's selection; no
   other unit gets bars, whatever its health. Such a unit shows its bars while it is selected, or,
-  when it is not selected, while the pointer is over it or its health is below 10 %. A fogged unit
-  shows none. Hovered enemies show their bars too. Before the hovered squadron health bars work the remake also showed every craft
+  when it is not selected, while the pointer is over it or its displayed health is above 0 and below 10 % (both
+  strict; 0.1 is a constant in FoC's code, not `Health_Critical_Percent_Threshold`, which FoC reads only for the
+  health-critical warning sounds; debug build) (legacy EAWR-9082). A fogged unit shows none. Hovered enemies show
+  their bars too. Before the hovered squadron health bars work the remake also showed every craft
   of a squadron while the pointer was over its icon (an un-evidenced remake addition, never
   confirmed in the debug build); the owner reported it drew a bar over every member craft, each
   scaled as if the camera were close to it (WU-13, legitimately large for a small fighter under a
@@ -177,6 +179,14 @@ right-button compass/cancel classification (selection S-2/O-2).
   the flag texture and its native size for both squadron icons and unit brackets.
   These consumers establish coverage only for these components, not other
   command-bar contexts. Selection-material texture resolution remains a separate gap.
+- WU-21a (debug build walk) (legacy EAWR-9033). The icon image inside the frame is multiplied by the same owner
+  colour as the frame (WU-21): a plain multiply of the whole image, no team-colour mask or flag, icon
+  alpha kept. It stays tinted while the squadron is selected or hovered; only the select frame is
+  untinted. It covers every world icon above a unit (ships, squadrons, heroes and structures in space;
+  ground world icons get the same multiply, owner decision 2026-11-30, unverified by capture). The
+  command-bar hero tray and the land-battle tray icons are not tinted (they keep their slot's colour).
+  Project option: Options > Tweaks > Unit icons in battle, "Retail (icon tinted)" by default; "Frame
+  colour only" restores the earlier look (icon drawn in its own colours). Presentation only.
 
 - WU-22 (walk [WSU-32](walks/sensors-ui.md)). The icon's bar shows the squadron's health: the mean
   display health percent (WSU-52) of the squadron's current craft. A lost craft leaves the mean; it
@@ -486,7 +496,7 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
   pose, Rz(yaw) Ry(pitch) Rx(roll) (R-ROT-01), the same transform the model is drawn with. An
   animated attachment bone is not followed; fidelity list. Before the hardpoint reticle scaling work (legacy EAWR-515) the anchor took the yaw
   alone, so a banking ship's reticles drifted off the hull, most visibly under the steep camera
-  pitch of the owner's -60 degree `Pitch_Min` (the reticle pitch gap).
+  pitch of the then -60 degree `Pitch_Min` owner override, since removed (legacy EAWR-9089) (the reticle pitch gap).
 - WU-36. After a click that targets a hardpoint, its reticle flashes: it halves in width and
   height and back every 3 frames for the flash's loop count (debug build). Hardpoint targeting
   belongs to the specific-hardpoint attack-order implementation (WU-41, WU-42).

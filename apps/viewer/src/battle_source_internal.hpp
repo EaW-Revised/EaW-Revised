@@ -78,8 +78,8 @@ struct BattleSourceState final {
     void select_arrivals();
     [[nodiscard]] bool prepare_local(const vfs::Vfs&, const data::Catalog&, std::string&, LocalStartKind);
     [[nodiscard]] std::vector<std::function<bool(std::string&)>> local_stages(const vfs::Vfs&, const data::Catalog&, LocalStartKind);
-    [[nodiscard]] bool prepare_borrowed(std::string&);
-    [[nodiscard]] bool prepare_native(const live_session::PreparedBattle&, std::string&);
+    [[nodiscard]] bool prepare_borrowed(const data::Catalog&, std::string&);
+    [[nodiscard]] bool prepare_native(const live_session::PreparedBattle&, const data::Catalog&, std::string&);
     [[nodiscard]] std::optional<sim::tactical::TacticalReplay> read_replay(std::string&);
     [[nodiscard]] std::optional<sim::tactical::TacticalReplay> build_melee(const vfs::Vfs&, const data::Catalog&,
         std::optional<units::UnitTables>&, std::string&);

@@ -226,6 +226,13 @@ bool Placement::drawable() const noexcept {
                        [](const Surface& surface) { return surface.supported; });
 }
 
+bool Placement::composable() const noexcept {
+    if (drawable()) return true;
+    if (!attachment_owner || asset_id == 0 || !transform || !surfaces.empty()) return false;
+    return std::none_of(issues.begin(), issues.end(),
+                        [](const Issue& issue) { return blocks_drawing(issue.cause); });
+}
+
 std::uint64_t Scene::count(const Cause cause) const noexcept {
     std::uint64_t result{};
     for (const Placement& placement : placements) {

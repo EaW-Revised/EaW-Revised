@@ -76,12 +76,58 @@ class TagReportTests(unittest.TestCase):
             {"area": "ai", "classes": ["Goals"], "tag": "Goal", "status": "deferred", "ticket": 737},
         ]}
 
-    def test_counts_and_scope(self):
+    def test_counts_one_total_without_space_skirmish_column(self):
         pages = report.render(self.fixture())
-        self.assertIn("| partial | 2 | 2 |", pages["README.md"])
-        self.assertIn("| land-or-galactic | 0 | 1 |", pages["README.md"])
-        self.assertIn("| **Total** | **3** | **4** |", pages["README.md"])
-        self.assertIn("| [combat](combat.md) | 2 | 3 |", pages["README.md"])
+        self.assertIn("| partial | 2 |", pages["README.md"])
+        self.assertIn("| land-or-galactic | 1 |", pages["README.md"])
+        self.assertIn("| **Total** | **4** |", pages["README.md"])
+        self.assertIn("| [combat](combat.md) | 2 | 3 | 0 | 0 |", pages["README.md"])
+        for page in pages.values():
+            self.assertNotIn("Space skirmish", page)
+            self.assertNotIn("space skirmish", page)
+
+    def test_headline_counts_names_and_splits_unchecked_open_work(self):
+        registry = {"rows": [
+            # Same name on two paths and in two letter cases: one tag name, three pairs.
+            {"area": "combat", "classes": ["A", "B"], "tag": "Abilities/X/Max_Speed", "status": "todo", "basis": "auto"},
+            {"area": "combat", "classes": ["C"], "tag": "max_speed", "status": "applied", "basis": "reviewed",
+             "applied": [{"code": "src/a.cpp"}]},
+            {"area": "combat", "classes": ["D"], "tag": "Armor", "status": "todo", "basis": "reviewed"},
+            {"area": "combat", "classes": ["E"], "tag": "Armor", "status": "todo", "basis": "auto"},
+            {"area": "ai", "classes": ["F"], "tag": "Goal", "status": "todo"},
+            {"area": "ai", "classes": ["G"], "tag": "Unused", "status": "foc-ignores"},
+        ]}
+        self.assertEqual(report.tag_name("Abilities/X/Max_Speed"), "max_speed")
+        self.assertEqual(report.open_names(registry["rows"]), ({"armor", "goal"}, {"max_speed"}))
+        readme = report.render(registry)["README.md"]
+        self.assertIn("**4 different tag names**", readme)
+        self.assertIn("**7 tag-on-object pairs**", readme)
+        self.assertIn("| In the XML files | 4 | 7 |", readme)
+        self.assertIn("| Used by our game somewhere (fully or partly) | 1 | 1 |", readme)
+        # A row without a basis was written by hand, so it counts as checked.
+        self.assertIn("| Open, and checked: really missing | 2 | 2 |", readme)
+        self.assertIn("| Open, but nobody has checked yet | 1 | 3 |", readme)
+        self.assertIn("| todo | 5 |", readme)
+        self.assertIn("| &nbsp;&nbsp;todo: checked and missing | 2 |", readme)
+        self.assertIn("| &nbsp;&nbsp;todo: not checked yet | 3 |", readme)
+        self.assertIn("| [combat](combat.md) | 2 | 5 | 4 | 3 |", readme)
+
+    def test_consumer_auto_rows_are_counted_apart_from_reviewed(self):
+        target = [{"code": "src/a.cpp#something", "rules": [], "types": []}]
+        registry = {"rows": [
+            {"area": "combat", "classes": ["A"], "tag": "Scale_Factor", "status": "applied", "basis": "reviewed",
+             "applied": target},
+            {"area": "combat", "classes": ["B", "C"], "tag": "Scale_Factor", "status": "applied",
+             "basis": "consumer-auto", "applied": target},
+            {"area": "combat", "classes": ["D"], "tag": "Armor", "status": "todo", "basis": "auto"},
+        ]}
+        readme = report.render(registry)["README.md"]
+        self.assertIn("| applied | 3 |", readme)
+        self.assertIn("| &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 2 |", readme)
+        self.assertIn("| Of the used pairs: consumer found for the same tag elsewhere, not reviewed | 1 | 2 |", readme)
+        # Without such rows the extra lines do not appear.
+        plain = report.render({"rows": registry["rows"][:1] + registry["rows"][2:]})["README.md"]
+        self.assertNotIn("not reviewed", plain)
 
     def test_preserves_details_as_literal_public_text(self):
         text = report.render(self.fixture())["combat.md"]

@@ -208,13 +208,14 @@ core::Result<void> TacticalSession::Impl::launch(const LiveUnit& spawner, const 
         const auto context = "tick " + std::to_string(frame) + " spawner " + std::to_string(spawner.state.entity_id) + ": ";
         const auto transform = math::to_matrix(spawner.state.rotation, spawner.state.position);
         if (!transform) return Void::failure(transform.error());
-        const auto position = math::transform_point(transform.value(), bay.position);
-        auto direction = math::transform_vector(transform.value(), bay.spawn_vector);
+        // FL-05a: a bay with neither bone resolved stands at the world origin, not on its owner.
+        const auto position = bay.world_origin ? core::Result<math::Vec3>::success(math::Vec3{})
+                                               : math::transform_point(transform.value(), bay.position);
+        // FL-05a: a zero spawn vector (no attachment bone, or a zero flyout) stays zero. The launch end is the bay
+        // point itself (the ring centre, a station squadron's hold point) and the heading is zero (FM-27).
+        const auto direction = math::transform_vector(transform.value(), bay.spawn_vector);
         if (!position || !direction) {
             return Void::failure(detail::diagnostic(diagnostic_codes::worker_failure, context + "bay point overflows"));
-        }
-        if (direction.value() == math::Vec3{}) {
-            direction = math::transform_vector(transform.value(), {math::Fixed::from_raw(math::Fixed::scale), {}, {}});
         }
         const auto add = [&](const UnitState& state) -> Void {
             const auto placed = math::to_matrix(state.rotation, state.position);

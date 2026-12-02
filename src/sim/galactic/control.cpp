@@ -2,6 +2,7 @@
 
 #include "encoding.hpp"
 #include "session_impl.hpp"
+#include "fleet_contents.hpp"
 #include "native_control_admission.hpp"
 #include "observer_internal.hpp"
 #include "../replay_internal.hpp"
@@ -1014,6 +1015,39 @@ GalacticRejectReason GalacticSession::Impl::admit_selected_landing(PlayerId play
     result = std::move(selected);
     return GalacticRejectReason::none;
 }
+core::Result<bool> GalacticSession::Impl::story_landing(const PlayerId owner, const FleetId fleet, const PlanetId planet,
+    std::span<const FleetMember> members) {
+    if (!landing_story_handler) return core::Result<bool>::success(false);
+    LandingStoryNotice notice;
+    notice.owner = owner; notice.fleet = fleet; notice.planet = planet; notice.direct_members = members.size();
+    std::map<EntityId, std::vector<EntityId>> children;
+    for (const auto& [id, actor] : actor_records) if (actor.container != id) children[actor.container].push_back(id);
+    const auto original = [&](const EntityId id, const TypeId fallback) {
+        const auto row = actor_records.find(id);
+        return row != actor_records.end() && row->second.original_type ? row->second.original_type : fallback;
+    };
+    std::vector<FleetMember> to_visit(members.rbegin(), members.rend());
+    std::set<EntityId> seen;
+    while (!to_visit.empty()) {
+        const auto member = to_visit.back(); to_visit.pop_back();
+        if (!seen.insert(member.id).second) continue;
+        const auto* trait = setup.fleet_control ? find_row(setup.fleet_control->types, member.type, [](const auto& row) { return row.type; }) : nullptr;
+        if (trait && trait->transport) {
+            LandingStoryNotice::Transport transport{member.id, original(member.id, member.type), {}};
+            if (const auto found = children.find(member.id); found != children.end())
+                for (const auto child : found->second) transport.carried.push_back(original(child, 0));
+            std::erase(transport.carried, TypeId{});
+            notice.transports.push_back(std::move(transport));
+        } else if (movement_inputs) {
+            const auto* contents = find_row(movement_inputs->contents, member.id, [](const auto& row) { return row.container; });
+            if (contents) to_visit.insert(to_visit.end(), contents->children.rbegin(), contents->children.rend());
+        }
+    }
+    bool cyclic{};
+    notice.fleet_types = session_detail::contained_types(members, children, actor_records, fleet, cyclic);
+    if (notice.transports.empty()) return core::Result<bool>::success(false);
+    return landing_story_handler(notice);
+}
 void GalacticSession::Impl::execute_land_units(const GameCommand& command, const std::uint64_t tick,
     std::vector<GalacticEvent>& events, const bool pending_local_conflict) {
     const auto& order = std::get<LandUnits>(command.payload);
@@ -1050,6 +1084,14 @@ void GalacticSession::Impl::execute_land_units(const GameCommand& command, const
         }
         execute_landing({command.key, LandFleet{invading, order.planet}}, tick, events, pending_local_conflict);
         return;
+    }
+    {
+        // WST-118: the story hears the landing first and may take it over; then the units stay in orbit.
+        std::vector<FleetMember> landing;
+        for (const auto& row : selected) landing.push_back(row.member);
+        const auto taken = story_landing(issuer->player, selected.front().fleet, order.planet, landing);
+        if (!taken) { failed = true; return; }
+        if (taken.value()) { events.push_back(event); return; }
     }
     const auto* supplied = find_row(control->planets, order.planet, [](const auto& row) { return row.planet; });
     const auto index = static_cast<std::size_t>(supplied - control->planets.data());
@@ -1101,6 +1143,12 @@ void GalacticSession::Impl::execute_landing(const GameCommand& command, const st
     if (const auto reason = validate_landing(issuer->player, order.fleet, order.planet, pending_local_conflict); reason != GalacticRejectReason::none) return reject(reason);
     const auto found = fleets.find(order.fleet);
     auto& fleet = registry.get<session_detail::FleetData>(found->second);
+    {
+        // WST-118: the story hears the landing first and may take it over; then the fleet stays in orbit.
+        const auto taken = story_landing(fleet.owner, order.fleet, order.planet, fleet.members);
+        if (!taken) { failed = true; return; }
+        if (taken.value()) { events.push_back(event); return; }
+    }
     const auto* supplied = find_row(control->planets, order.planet, [](const auto& row) { return row.planet; });
     // WGM-39/42/53: only the sourced empty-surface uncontested branch is owned here.
     // Defended and special hero invasions need the conflict-admission service.

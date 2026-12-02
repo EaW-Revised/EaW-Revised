@@ -25,6 +25,26 @@ int main() {
           parse_number(".0000000894069671630859375") == 2, "fixed half ties to even");
     check(!parse_number("549755813888") && parse_number("-549755813888") == std::numeric_limits<std::int64_t>::min(), "fixed limits");
     check(parse_boolean("ON") == true && parse_boolean("0") == false && !parse_boolean("maybe"), "boolean");
+    // RCC-M03: shared aliases are case-insensitive exact names, and respect mode availability.
+    const std::vector<Command> aliases{
+        {"money", {}, {}, "help", 14, CommandKind::local, {}},
+        {"tech", {}, {}, "help", 4, CommandKind::local, {}},
+        {"reveal", {}, {}, "help", 4, CommandKind::local, {}}};
+    check(find_command(aliases, "$")->name == "money", "RCC alias money");
+    check(find_command(aliases, "techlevel")->name == "tech", "RCC alias tech");
+    check(find_command(aliases, "REVEALALL")->name == "reveal", "RCC alias reveal all");
+    check(find_command(aliases, "viewall")->name == "reveal", "RCC alias view all");
+    check(!find_command(aliases, "techleve") && !find_command(aliases, "unknown"), "RCC exact names");
+    check(find_command(core_commands(), "FPS")->name == "fps" && find_command(core_commands(), "?")->name == "help", "RCC core names");
+    const std::vector<Command> battle_aliases{
+        {"money", {}, {}, "help", 10, CommandKind::local, {}},
+        {"reveal", {}, {}, "help", 10, CommandKind::local, {}},
+        {"kill", {}, {}, "help", 10, CommandKind::local, {}}};
+    check(find_command(battle_aliases, "$")->name == "money", "RCC-014 battle alias");
+    check(find_command(battle_aliases, "viewall")->name == "reveal", "RCC-096 battle alias");
+    check(find_command(battle_aliases, "KILL")->name == "kill", "RCC battle kill");
+    check(find_command(battle_aliases, "RevealAll")->name == "reveal", "RCC-111 battle reveal alias");
+    check(!find_command(battle_aliases, "TechLevel"), "RCC galaxy-only tech alias");
     Index index;
     Registry registry;
     for (const auto& command : core_commands()) check(registry.add(command), "register core command");

@@ -56,6 +56,14 @@ PixelRect safe_area(const ReferenceSpace& space) noexcept {
                      static_cast<double>(space.viewport.height)};
 }
 
+PixelRect fit_content(const Viewport viewport, const Viewport content) noexcept {
+    if (!viewport.width || !viewport.height || !content.width || !content.height) return {};
+    const double scale = std::min(static_cast<double>(viewport.width) / content.width,
+                                  static_cast<double>(viewport.height) / content.height);
+    const double width = content.width * scale, height = content.height * scale;
+    return {(viewport.width - width) / 2.0, (viewport.height - height) / 2.0, width, height};
+}
+
 PixelRect fit_16x9(const Viewport viewport) noexcept {
     if (viewport.width == 0U || viewport.height == 0U) return {};
     const auto wide = static_cast<std::uint64_t>(viewport.width);

@@ -42,10 +42,13 @@ void test_order_without_attack_distance() {
 // The shooter (top speed 3, attack distance `attack`) and the bomber and gunship with motion; the
 // sensors reach 5000 so a far target stays visible (T-01 drops a fogged one, OR-08).
 [[nodiscard]] tactical::TacticalSession orders_session(
-    const tactical::TacticalSetup& value, const std::int64_t attack = 1000, const std::int64_t sensor_range = 5000) {
+    const tactical::TacticalSetup& value, const std::int64_t attack = 1000, const std::int64_t sensor_range = 5000,
+    const std::optional<std::int64_t> guard_range = std::nullopt) {
     auto combat = table();
     combat.profiles[0].max_attack_distance = units(attack);
-    auto created = tactical::TacticalSession::create(value, sensors(sensor_range), {}, turning_motion_all(), std::nullopt, combat);
+    auto motion = turning_motion_all();
+    if (guard_range) motion.rules.guard_range = units(*guard_range);
+    auto created = tactical::TacticalSession::create(value, sensors(sensor_range), {}, motion, std::nullopt, combat);
     expect(static_cast<bool>(created), "orders session is created");
     return std::move(created).value();
 }
@@ -538,15 +541,17 @@ void test_orders_attack_move() {
     }
 }
 
-void test_orders_guard() {
-    // C-04 (OR-14): a guard within 750 of the guarded unit holds; when the guarded unit moves 3000
-    // away the guard follows and stops 675 short of it (0.9 x min(1000, 750)).
+// C-04 (OR-14): a guard within the leash (min(attack distance 1000, guard range)) of the guarded
+// unit holds; when the guarded unit moves 3000 away the guard follows and stops 0.9 x the leash
+// short of it. No guard range: the hand-built table's retail absent-tag 1000 (WGC-01), so the
+// attack distance bounds the leash; 750 set explicitly: the guard range bounds it (orders.cpp min).
+void check_guard_leash(const std::optional<std::int64_t> guard_range, const double leash, const std::string& label) {
     auto escort = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, gunship_type, 1, at(500, 0)),
-        unit(3, bomber_type, 2, at(-4000, -4000), true)}));
+        unit(3, bomber_type, 2, at(-4000, -4000), true)}), 1000, 5000, guard_range);
     expect(static_cast<bool>(escort.submit({{0, 1, 0}, {1}, tactical::GuardPayload{at(0, 0), 2}})), "guard is queued");
     static_cast<void>(run(escort, 60));
     expect(escort.motion_state(1)->kind == tactical::MotionKind::none && state_of(escort, 1).position == at(0, 0),
-        "C-04: within the guard range the guard holds");
+        "C-04 " + label + ": within the guard range the guard holds");
     expect(static_cast<bool>(escort.submit({{60, 1, 1}, {2}, tactical::MovePayload{at(3500, 0)}})), "the guarded unit's move is queued");
     double widest = 0.0;
     const eawr::sim::InlineExecutor executor;
@@ -557,10 +562,15 @@ void test_orders_guard() {
         widest = std::max(widest, planar(state_of(escort, 1).position, state_of(escort, 2).position));
     }
     const auto gap = planar(state_of(escort, 1).position, state_of(escort, 2).position);
-    expect(gap <= 750.0 && gap >= 674.0 && escort.motion_state(1)->kind != tactical::MotionKind::path,
-        "C-04: the guard stops within the guard range, at least 675 short of the guarded unit");
-    expect(widest > 750.0, "C-04: the guarded unit outran the leash before the guard caught up");
+    expect(gap <= leash && gap >= 0.9 * leash - 1.0 && escort.motion_state(1)->kind != tactical::MotionKind::path,
+        "C-04 " + label + ": the guard stops within the leash, at least 0.9 x the leash short of the guarded unit");
+    expect(widest > leash, "C-04 " + label + ": the guarded unit outran the leash before the guard caught up");
     expect(!escort.combat_state(1)->direct, "OR-15: a guard gives no attack order");
+}
+
+void test_orders_guard() {
+    check_guard_leash(std::nullopt, 1000.0, "default guard range 1000");
+    check_guard_leash(750, 750.0, "guard range 750");
 
     // OR-16: a guard of a point is the move to it.
     auto point = orders_session(setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(2500, 2500), true)}));

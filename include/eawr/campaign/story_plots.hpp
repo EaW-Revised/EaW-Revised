@@ -6,6 +6,8 @@
 #include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
+#include <map>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +29,20 @@ core::Result<void> load_story_plot(const vfs::Vfs&, sim::galactic::story::Player
 // The unit types the plots create (SPAWN_HERO, UNIQUE_UNIT; reward parameter 1), in first-use order without repeats (#683).
 // Setup binds them into the creation inputs so a plot can place them whenever it fires (WST-40).
 [[nodiscard]] std::vector<std::string> story_unit_names(const StoryPlots&);
+
+// WST-108: the speech table (Data/XML/SpeechEvents.xml) for SPEECH and MULTIMEDIA rewards: every entry's Name, upper-cased ->
+// as written. A repeated name keeps its first entry. Fails only when the table cannot be read.
+[[nodiscard]] core::Result<std::map<std::string, std::string>> load_speech_event_names(const vfs::Vfs&);
+
+// WST-44: the story missions the plots link to (LINK_TACTICAL parameter 7, a plot file) and the other mission plots named in
+// `files` (the corruption missions' tactical plots), each loaded as a plot of its own (its sub-plots, owner left at zero for
+// the mission to set), by upper-cased file name. A file that loads no sub-plot is noted.
+struct StoryMissions {
+    std::map<std::string, std::vector<sim::galactic::story::SubPlotDef>> plots;
+    std::vector<std::string> notes;
+};
+[[nodiscard]] StoryMissions load_story_missions(const vfs::Vfs&, std::span<const sim::galactic::story::SubPlotDef> subplots,
+    std::span<const std::string> files = {});
 
 // WGS-07: for each active player, the campaign's `*_Story_Name` that matches the player's side
 // (GameConstants Good/Evil/Corrupt_Side_Name -> Rebel/Empire/Underworld plot), in that order.

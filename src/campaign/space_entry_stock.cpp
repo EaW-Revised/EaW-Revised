@@ -351,6 +351,7 @@ core::Result<units::UnitTables> reachable_tables(const units::UnitTables& raw,
     out.ai_credit_multiplier = raw.ai_credit_multiplier; out.pad_ai_build_multiplier = raw.pad_ai_build_multiplier;
     out.pad_neutral_factions = raw.pad_neutral_factions; out.priority_sets = raw.priority_sets;
     out.categories = raw.categories; out.properties = raw.properties; out.constants = raw.constants;
+    out.constants_file = raw.constants_file; out.constant_sources = raw.constant_sources; // #9052: note provenance
     out.inputs = raw.inputs;
     std::map<std::uint32_t, std::uint32_t> unit_remap, projectile_remap;
     // SSU-09: the ordinary closure keeps its order and indices; the lookup-only types follow it, as in a skirmish load.
@@ -1669,6 +1670,10 @@ core::Result<battle::BattleStart> space_entry_presentation_start(
     }
     auto names = skirmish::map_object_type_names(inputs.placements);
     for (const auto& type : inputs.tables->units) names.emplace(battle::type_id(type.id), type.id);
+    // #8103: a unit the map placed keeps the record it stands for, so a viewer shows the unit and skips the map's own
+    // static art for that record. The saved actors carry no record, so the pass pairs each unit that is not a force or
+    // the station with a map-object placement of its type at the same spot (the layer adjust only moves the height).
+    std::vector<bool> claimed(inputs.placements.size(), false);
     for (const auto& unit : record.tactical.units) {
         const auto name = names.find(unit.type_id);
         if (name == names.end()) return fail<battle::BattleStart>("unbound presentation actor type");
@@ -1676,23 +1681,39 @@ core::Result<battle::BattleStart> space_entry_presentation_start(
         visual.state = unit; visual.type = name->second;
         const auto force = std::find_if(record.forces.begin(), record.forces.end(),
             [&](const auto& row) { return row.id == unit.entity_id; });
-            visual.role = unit.entity_id == record.station ? battle::UnitRole::station
-                : force != record.forces.end() ? battle::UnitRole::fleet : battle::UnitRole::free_unit;
-            if (const auto* type = inputs.tables->find(visual.type)) {
-                if (type->kind == units::UnitKind::squadron && !type->members.empty()) {
-                    visual.craft = static_cast<std::uint32_t>(type->members.size());
-                    visual.craft_type = type->members.front().craft;
-                }
-                // Render-slot metadata only: the native child owns the actual launch schedule.
-                if (type->spawner && unit.garrison_enabled) for (const auto& entry : type->spawner->starting) {
-                    battle::Launch launch;
-                    launch.spawner = unit.entity_id; launch.spawner_type = visual.type; launch.owner = unit.owner;
-                    launch.squadron = entry.squadron; launch.count = entry.count;
-                    launch.delay_seconds = type->spawner->delay_seconds;
-                    start.launches.push_back(std::move(launch));
-                }
+        visual.role = unit.entity_id == record.station ? battle::UnitRole::station
+            : force != record.forces.end() ? battle::UnitRole::fleet : battle::UnitRole::free_unit;
+        if (visual.role == battle::UnitRole::free_unit) {
+            for (std::size_t at = 0; at < inputs.placements.size(); ++at) {
+                const auto& placement = inputs.placements[at];
+                // A placement without a position stands at the origin in the entry's own start (the Bespin and Mon Calamari missions place two such objects).
+                const auto spot_x = placement.position ? placement.position->x : decltype(unit.position.x){};
+                const auto spot_y = placement.position ? placement.position->y : decltype(unit.position.y){};
+                if (claimed[at] || !skirmish::is_map_object_placement(placement)
+                    || battle::type_id(placement.type) != unit.type_id
+                    || spot_x != unit.position.x || spot_y != unit.position.y) continue;
+                claimed[at] = true;
+                visual.record = placement.record;
+                // The entry's own start gives every placed unit of a known type the placed role, a station-kind one too.
+                visual.role = inputs.tables->find(visual.type) ? battle::UnitRole::placed : battle::UnitRole::map_object;
+                break;
             }
-            start.units.push_back(std::move(visual));
+        }
+        if (const auto* type = inputs.tables->find(visual.type)) {
+            if (type->kind == units::UnitKind::squadron && !type->members.empty()) {
+                visual.craft = static_cast<std::uint32_t>(type->members.size());
+                visual.craft_type = type->members.front().craft;
+            }
+            // Render-slot metadata only: the native child owns the actual launch schedule.
+            if (type->spawner && unit.garrison_enabled) for (const auto& entry : type->spawner->starting) {
+                battle::Launch launch;
+                launch.spawner = unit.entity_id; launch.spawner_type = visual.type; launch.owner = unit.owner;
+                launch.squadron = entry.squadron; launch.count = entry.count;
+                launch.delay_seconds = type->spawner->delay_seconds;
+                start.launches.push_back(std::move(launch));
+            }
+        }
+        start.units.push_back(std::move(visual));
     }
     start.arrivals = battle::plan_start_arrivals(start, *inputs.tables);
     return core::Result<battle::BattleStart>::success(std::move(start));

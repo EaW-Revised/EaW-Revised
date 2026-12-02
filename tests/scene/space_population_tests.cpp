@@ -753,7 +753,57 @@ void projectile_effect_contracts() {
     }
 }
 
+// #8526: an invented skeleton-only owner (no mesh) whose hardpoint hangs a Model_To_Attach on one of its bones is drawn
+// through that attachment: it keeps its hardpoints with no surface of its own. Shaped like a mod's station satellite grid.
+void attachment_owner_contracts() {
+    auto owner = placement(7, "Invented_Grid", {});
+    owner.attachment_owner = true;
+    eawr::scene::LiveUnitTags tags;
+    tags.type_name = "SpaceBuildable";
+    eawr::scene::HardpointAttachment satellite;
+    satellite.hardpoint = "HP_Invented_Satellite";
+    satellite.resolved = true;
+    satellite.model = "invented_satellite.alo";
+    satellite.bone = "SAT_BONE_01";
+    eawr::scene::HardpointAttachment gun;
+    gun.hardpoint = "HP_Invented_Gun";
+    gun.resolved = true;
+    tags.hardpoints = {satellite, gun};
+    expect(owner.composable() && !owner.drawable(), "#8526: an attachment owner composes without a surface of its own");
+    const auto drawn = eawr::scene::classify_live_unit(owner, tags);
+    expect(drawn.role == SpaceRole::drawn && drawn.drawn_surfaces.empty() && drawn.hardpoints.size() == 2
+               && drawn.hardpoints[0].model == "invented_satellite.alo" && drawn.missing.empty(),
+           "#8526: a skeleton-only owner is drawn through its Model_To_Attach hardpoints");
+    eawr::scene::Scene map;
+    map.placements.push_back(owner);
+    const auto mapped = eawr::scene::classify_space_placements(map, [&](std::string_view) {
+        return std::optional(eawr::scene::SpaceObjectTags{tags.type_name, false, false, false, tags.idle, tags.hardpoints});
+    }).front();
+    expect(mapped.role == SpaceRole::drawn && mapped.hardpoints.size() == 2,
+           "#8526: a map-placed attachment owner keeps its hardpoints as well");
+
+    auto bare = tags;
+    bare.hardpoints = {gun};
+    expect(eawr::scene::classify_live_unit(owner, bare).role == SpaceRole::not_drawable,
+           "#8526: an owner whose hardpoints attach no model has nothing to draw");
+    auto unmarked = owner;
+    unmarked.attachment_owner = false;
+    expect(!unmarked.composable() && eawr::scene::classify_live_unit(unmarked, tags).role == SpaceRole::not_drawable,
+           "#8526: a mesh-free model is not drawn unless the scene marked it an attachment owner");
+    auto unposed = owner;
+    unposed.transform.reset();
+    auto broken = owner;
+    broken.issues.push_back({Cause::model_failed_to_load, "invented_grid.alo"});
+    auto unloaded = owner;
+    unloaded.asset_id = 0;
+    for (const auto& bad : {unposed, broken, unloaded}) {
+        expect(!bad.composable() && eawr::scene::classify_live_unit(bad, tags).role == SpaceRole::not_drawable,
+               "#8526: an attachment owner still needs a loaded model, a pose and no blocking issue");
+    }
+}
+
 int main() {
+    attachment_owner_contracts();
     projectile_effect_contracts();
     synthetic_contracts();
     live_unit_contracts();

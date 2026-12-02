@@ -139,7 +139,14 @@ A row covers every class it lists:
 
 A tag we parse but do not apply is `todo` or `partial`, never covered. `area` is the subsystem. `types` are the unit kinds of
 `include/eawr/units/unit_tables.hpp` (`station`, `ship`, `squadron`, `craft`) where the sim splits by kind, otherwise
-empty (the whole class). `basis` is `reviewed` (someone read the code path) or `auto` (see the seed below).
+empty (the whole class). `basis` is `reviewed` (someone read the code path), `auto` (see the seed below) or
+`consumer-auto` (a `todo` row that `python tools/inventory/tag_consumer_pass.py` moved to `applied` because the same tag
+path is applied for another class by a whole-class consumer; the consumer is copied and nobody has read it for this class.
+The pass moves a row only when the cited function names the tag as a string literal and the consumer is cited for that
+class's object kind (breakoff-only and cost-conditional readers never count). It skips land tags and classes, parse-only (`src/data/`) and land-only consumers, and moved rows never serve as
+consumers; `--dry-run` prints the counts. The report counts these rows apart from reviewed ones, and
+`docs/tag-coverage/consumer-auto-sample.md` is a seeded random sample for spot checks. A bulk `tag_registry_build.py`
+regeneration drops these rows: run the pass again afterwards.)
 Older rows may omit `basis`; omission makes no claim of manual verification. A reviewed
 applied row names its rule IDs or a note saying no rule mentions the tag. `trace: unrecorded` marks a loader that reads under
 an unrecorded trace (see below).

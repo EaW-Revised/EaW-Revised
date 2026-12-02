@@ -98,11 +98,13 @@ LiveSaveSlot describe_unlocked(const std::string& directory, std::string_view na
     slot.completed_tick = parsed.value().header.completed_tick;
     slot.galactic_frame = parsed.value().header.galactic_frame;
     slot.child = (parsed.value().header.flags & checkpoint::flag_child) != 0;
+    // DC-3 #8377 / DC-4 #8372: either debug section marks the save (galaxy latch or battle-debug), written once.
+    slot.cheated = parsed.value().find(checkpoint::SectionId::debug_console) != nullptr
+        || parsed.value().find(checkpoint::SectionId::battle_debug) != nullptr;
     // A skirmish battle save records no campaign; it is listed as what it is, not as a broken campaign.
     if ((parsed.value().header.flags & checkpoint::flag_galaxy) == 0 && slot.child
         && parsed.value().find(checkpoint::SectionId::tactical_host) != nullptr) {
         slot.skirmish = true;
-        slot.cheated = parsed.value().find(checkpoint::SectionId::battle_debug) != nullptr;
         return slot;
     }
     auto campaign = decode_campaign(parsed.value());

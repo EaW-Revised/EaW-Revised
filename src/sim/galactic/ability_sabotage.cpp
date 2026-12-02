@@ -25,6 +25,8 @@ template<class Rows, class Value, class Key> void put(Rows& rows, Value value, K
 constexpr std::array<ProductionDomain, 2> layers{ProductionDomain::ground, ProductionDomain::space};
 }
 
+void GalacticSession::set_ability_story_handler(AbilityStoryHandler handler) { impl_->ability_story_handler = std::move(handler); }
+
 // WGCH-77/97: a corrupted planet, the authored routing, an enabled service and a non-allied target allegiance.
 bool GalacticSession::Impl::sabotage_admitted(const CensusObject& actor, const PlanetId planet) const {
     const auto* profile = find(setup.ability_host->profiles, actor.current_type, [](const auto& r) { return r.type; });
@@ -79,6 +81,9 @@ void GalacticSession::Impl::prepare_sabotage(const GameCommand& command, const C
     event.kind = GalacticEventKind::ability_prepared; event.value = prepared.id;
     put(ability_host->preparations, std::move(prepared), [](const auto& p) { return p.actor; });
     touch_abilities(); events.push_back(event);
+    // WST-113: the human player's own sabotage menu opened.
+    if (const auto* issuer = seat(command.key.seat); ability_story_handler && issuer && issuer->kind == SeatKind::human)
+        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::sabotage_opened, actor.owner, target, 0, {}}); !told) failed = true;
 }
 
 void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const CensusObject& actor,
@@ -120,6 +125,11 @@ void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const C
     invalidate_observer_projection();
     const std::array<EntityId, 1> gone{structure.id};
     detach_observer_sources(gone);
+    // WST-113: the sabotaged structure's type reaches the story after its removal and before the payment.
+    if (ability_story_handler)
+        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::structure_sabotaged, actor.owner, prepared.planet, structure.type, {}}); !told) {
+            failed = true; return;
+        }
     SabotageHistory updated{prepared.planet, (history ? history->count : 0U) + 1U};
     put(ability_host->sabotage_history, updated, [](const auto& r) { return r.planet; });
     if (credit_notification_handler) {

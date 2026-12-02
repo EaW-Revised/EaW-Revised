@@ -10,10 +10,12 @@
 #include "notice_text.hpp"
 #include "map_mode_types.hpp"
 #include "viewer_path.hpp"
+#include "settings_store.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/layout.hpp"
+#include "eawr/presentation/ui/tooltip_delay.hpp"
 #include "eawr/presentation/ui/tooltip_panel.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "ui/tactical_hud_internal.hpp"
@@ -148,6 +150,18 @@ bool GalacticMode::State::build_hud() {
     departure_hint->add_theme_color_override("font_outline_color", Color(0, 0, 0, 1));
     hud->add_child(departure_hint);
     departure_hint->hide();
+    cheats_marker = memnew(Label);
+    cheats_marker->set_name("GalacticCheatsMarker");
+    cheats_marker->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    cheats_marker->set_text("CHEATS");
+    cheats_marker->add_theme_font_override("font", hud_fonts->font(name_font));
+    cheats_marker->add_theme_font_size_override("font_size", 18);
+    cheats_marker->add_theme_color_override("font_color", Color(1, 0.35F, 0.25F, 1));
+    cheats_marker->add_theme_constant_override("outline_size", 4);
+    cheats_marker->add_theme_color_override("font_outline_color", Color(0, 0, 0, 1));
+    hud->add_child(cheats_marker);
+    cheats_marker->set_position(Vector2(24, 4));
+    cheats_marker->hide();
     const auto timed = [&detail](const char* name, auto&& step) {
         detail.emplace(name);
         return step();
@@ -193,6 +207,7 @@ void GalacticMode::State::update_hud() {
         departure_hint->set_position(Vector2(24, 24));
         departure_hint->set_visible(ready && !tactical && !loading);
     }
+    if (cheats_marker && game) cheats_marker->set_visible(game->debug_used() && !loading);
     service_production_tooltip();
     service_hero_tooltip();
     service_reference_pages(*this);
@@ -460,11 +475,13 @@ void GalacticMode::State::update_planet_labels() {
     if (!hud || !planet_name_style) return;
     // GFDH-03: a change of the held stack's reachable planets invalidates the labels it touches.
     refresh_fleet_reach();
+    const auto* settings = ActiveSettings::get();
+    const bool name_backing = settings && settings->gameplay.planet_name_backing;
     const auto& label_flight = seat_flight();
     const HudLabelKey label_key{displayed_snapshot, camera.eye, camera.target, camera.up,
         camera.vertical_fov_degrees, camera.near_plane, camera.far_plane, camera.width, camera.height,
         label_flight.state(), label_flight.alpha(), base_levels_visible, income_layer_visible, bonus_layer_visible,
-        map_input.gates.hud_enabled, map_input.gates.tutorial_locked};
+        map_input.gates.hud_enabled, map_input.gates.tutorial_locked, name_backing};
     // Hover timers, clock flashes, encyclopedia fade and radar camera tracking
     // have already been serviced. Stationary labels keep their native controls.
     if (hud_label_key == label_key) return;
@@ -472,7 +489,7 @@ void GalacticMode::State::update_planet_labels() {
     ++hud_label_updates;
     ++planet_label_pass;
     const PlanetLabelEnvironment environment{camera.width, camera.height, base_levels_visible, income_layer_visible, bonus_layer_visible,
-        map_input.gates.hud_enabled, map_input.gates.tutorial_locked};
+        map_input.gates.hud_enabled, map_input.gates.tutorial_locked, name_backing};
     if (planet_label_environment != environment) { planet_label_environment = environment; ++planet_label_generation; }
     // Keep an unchanged visible label alive: hiding it during every refresh
     // cancels native hover and the tooltip timer before it can expire.
@@ -530,8 +547,9 @@ void GalacticMode::State::update_planet_labels() {
         }
     }
     const auto& style = *planet_name_style;
-    const auto font = hud_fonts->font(name_font);
     const int font_height = presentation::ui::font_pixel_height(name_font.point_size, camera.height);
+    // GHUD-S66: text-button slots request bold; resolve the authored face before applying that raster rule.
+    const auto font = hud_fonts->command_font(name_font, std::max(1, font_height));
     const Vector3 eye(camera.eye[0], camera.eye[1], camera.eye[2]);
     const Vector3 target(camera.target[0], camera.target[1], camera.target[2]);
     const auto forward = (target - eye).normalized();
@@ -696,8 +714,8 @@ void GalacticMode::State::update_planet_labels() {
                         frame = *facts.structures < (*name_size_thresholds)[0] ? 0
                             : (*facts.structures < (*name_size_thresholds)[1] ? 1 : 2);
                     }
-                    if (frame < alternatives.size()) selected_font = hud_fonts->font(hud_fonts->resolve(
-                        {alternatives[frame], name_font.point_size}, "english"));
+                    if (frame < alternatives.size()) selected_font = hud_fonts->command_font(hud_fonts->resolve(
+                        {alternatives[frame], name_font.point_size}, "english"), std::max(1, font_height));
                 }
                 // Theme overrides invalidate native shaping/layout even when a
                 // clock-only publication supplies the same visible name style.
@@ -750,6 +768,14 @@ void GalacticMode::State::update_planet_labels() {
                 }
                 if (content_changed) ++hud_label_content_updates;
                 content_version = current_version;
+            }
+            // Optional readability aid: a translucent backing, off for the retail presentation.
+            if (name_backing && !label.has_theme_stylebox_override("normal")) {
+                Ref<StyleBoxFlat> backing; backing.instantiate();
+                backing->set_bg_color(Color(0, 0, 0, 0.7F));
+                label.add_theme_stylebox_override("normal", backing);
+            } else if (!name_backing && label.has_theme_stylebox_override("normal")) {
+                label.remove_theme_stylebox_override("normal");
             }
             label.set_modulate(Color(1, 1, 1, alpha));
             const auto measured = label.get_minimum_size();
@@ -1458,18 +1484,14 @@ bool GalacticMode::State::configure_command_bar_constants(const pugi::xml_docume
         if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size()) { ability_legend_rgb.clear(); break; }
         ability_legend_rgb.push_back(value);
     }
+    // GHUD-S72 / WGUI-40 / GHUD-S89: the shared Tooltip_Delay reader (milliseconds, independent of campaign pause; the
+    // 500 ms constants reset for an absent or malformed tag; nonpositive admits at once). The menus get the same value
+    // through the Godot tooltip project setting (skirmish_setup_mode.cpp).
     {
-        // GHUD-S72: pointer tooltip delay is milliseconds, independent of campaign pause.
-        // WGUI-40: the retail gate waits only for a positive signed delay.
-        std::istringstream tooltip_delay_stream(document.document_element().child("Tooltip_Delay").text().as_string());
-        // GHUD-S89: the debug build resets the constant to 500 ms before XML loading.
-        std::int32_t tooltip_delay_value{500};
-        const bool valid_delay = static_cast<bool>(tooltip_delay_stream >> tooltip_delay_value);
-        tooltip_delay_stream >> std::ws;
-        if (!valid_delay || !tooltip_delay_stream.eof()) {
-            tooltip_delay_value = 500;
-        }
-        production_tooltip_delay = static_cast<std::uint64_t>(std::max(0, tooltip_delay_value));
+        std::int32_t delay_ms = presentation::ui::tooltip_delay_reset_ms;
+        for (const auto node : document.document_element().children())
+            if (presentation::ui::is_tooltip_delay_tag(node.name())) { delay_ms = presentation::ui::tooltip_delay_ms(node.text().as_string()); break; }
+        production_tooltip_delay = presentation::ui::tooltip_delay_gate_ms(delay_ms);
     }
     {
         // GHUDL-15: per-type corruption icons, then the information icon.

@@ -5,6 +5,7 @@
 #include "encoding.hpp"
 #include "../replay_internal.hpp"
 #include "session_impl.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "emptied_transports.hpp"
 #include "session_diagnostic.hpp"
 #include "checkpoint_fields_internal.hpp"
@@ -278,6 +279,13 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         event.reason = reason;
         events.push_back(event);
     };
+    if (const auto* console = std::get_if<DebugConsoleCommand>(&command.payload)) {
+        // DC-3 #8377: the gate ran at submit and, with the latch, in the campaign layer. The envelope's world effect is the
+        // opcode-62/63 body it names; a verb with another executor (campaign layer) has no world effect here.
+        auto effect = debug_console_world_effect(*console);
+        if (!effect) return reject(GalacticRejectReason::unknown_value);
+        return execute(GameCommand{command.key, std::move(*effect)}, tick, events, pending_local_conflict);
+    }
     const auto* issuer = seat(command.key.seat);
     const auto session_dirty = [&] { dirty[static_cast<std::size_t>(StateSection::session)] = true; };
     if (const auto* admit = std::get_if<SeatAdmit>(&command.payload)) {
@@ -350,7 +358,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         // uninvolved at the start of the conflict; a decided row or a resolved conflict never changes.
         const auto row = std::find_if(battle.joins.begin(), battle.joins.end(), [&](const BattleJoin& value) { return value.seat == issuer->seat_id; });
         if (issuer->kind != SeatKind::human || row == battle.joins.end() || battle.resolved || row->side != BattleJoinSide::pending
-            || (join->side != BattleJoinSide::first && join->side != BattleJoinSide::second))
+            || (join->side != BattleJoinSide::first && join->side != BattleJoinSide::second && join->side != BattleJoinSide::stay_out))
             return reject(GalacticRejectReason::not_authorized);
         row->side = join->side; event.subject = battle.conflict; event.value = static_cast<std::uint64_t>(row->side);
         session_dirty(); events.push_back(event); return;
@@ -464,6 +472,15 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         events.push_back(event);
         auto& data = registry.get<PlanetData>(planet->second);
         if (data.owner == order->owner) return;
+        // #8378: with a political-control row the console's `owner` is a real change of control, the routine the story's
+        // SET_PLANET_FACTION uses (WST-42): the previous owner's special structures, starbase, ground units and orbit
+        // fleets leave, the control modifiers go, and the planet is given at full control (control state, production
+        // gate, visibility, victory tests, corruption, income). Only a galaxy without a control model keeps the field write.
+        if (control && std::any_of(control->planets.begin(), control->planets.end(), [&](const auto& row) { return row.planet == order->planet; })) {
+            record_planet_change(order->planet, data.owner, order->owner); // WGP-101, as a conquest records it
+            if (auto changed = story_planet_faction(order->planet, order->owner, tick, events); !changed) { failed = true; return; }
+            return;
+        }
         --owned_planet_counts[data.owner];
         ++owned_planet_counts[order->owner];
         record_planet_change(order->planet, data.owner, order->owner); // WGP-101
@@ -656,7 +673,7 @@ core::Result<void> GalacticSession::append_native_effect(NativeEffectKind kind, 
     auto& impl = *impl_;
     if (impl.native_applying) return core::Result<void>::success();
     if (auto* shadow = native_shadow()) return stage_native_effect(*shadow, kind, std::move(payload), phase);
-    if (impl.failed || impl.native_replaying || kind < NativeEffectKind::fleet || kind > NativeEffectKind::object_despawn
+    if (impl.failed || impl.native_replaying || kind < NativeEffectKind::fleet || kind > last_native_effect_kind
         || phase > NativeEffectPhase::world_service || payload.size() > galactic_replay_max_payload
         || impl.native_dropped + impl.native_effects.size() + impl.executed_dropped + impl.executed.size() + impl.pending.size() >= impl.journal_bound
         || impl.native_sequence == std::numeric_limits<std::uint64_t>::max()) {
@@ -779,6 +796,11 @@ core::Result<void> GalacticSession::submit(const GameCommand& command) {
         && (opcode == session_opcodes::debug_set_planet_owner || opcode == session_opcodes::debug_set_fleet_orbit);
     if (debug && !impl_->setup.debug_commands) {
         return fail<void>(diagnostic_codes::invalid_command, context + ": debug commands are off in this session");
+    }
+    if (const auto* console = std::get_if<DebugConsoleCommand>(&command.payload)) {
+        if (const auto problem = debug_console_admission_problem(impl_->setup, console->verb, console->version, console->args.size());
+            !problem.empty())
+            return fail<void>(diagnostic_codes::invalid_command, context + ": " + std::string(problem));
     }
     if (key.tick >= galactic_max_ticks) {
         return fail<void>(diagnostic_codes::resource_limit, context + ": tick exceeds the galactic tick limit");
@@ -1242,6 +1264,7 @@ core::Result<void> GalacticSession::apply_session_controls(const std::span<const
         if ((admission ? impl_->seat(command.key.seat) != nullptr : impl_->seat(command.key.seat) == nullptr)
             || layer_of(command.payload) != CommandLayer::session
             || opcode == session_opcodes::debug_set_planet_owner || opcode == session_opcodes::debug_set_fleet_orbit
+            || opcode == session_opcodes::debug_console
             || decode_payload(CommandLayer::session, opcode, encode_payload(command.payload)) != std::optional(command.payload)) {
             return fail<void>(diagnostic_codes::invalid_command, "battle service accepts only valid session controls");
         }
@@ -1538,6 +1561,13 @@ void GalacticSession::set_conflict_tail_handler(ConflictTailHandler handler, con
 core::Result<void> GalacticSession::notify_credit(const CreditNotification& notice) {
     return impl_->credit_notification_handler ? impl_->credit_notification_handler(notice) : core::Result<void>::success();
 }
+void GalacticSession::note_hero_respawned(const PlayerId owner, const PlanetId planet, const TypeId scheduled_type) {
+    auto& impl = *impl_;
+    if (!impl.feedback_notice_handler || !impl.observer
+        || !std::binary_search(impl.observer->human_observers.begin(), impl.observer->human_observers.end(), owner)) return;
+    impl.feedback_notice_handler({GalacticFeedbackNotice::Kind::hero_respawned, owner, planet,
+        impl.snapshot->events().size(), scheduled_type, impl.clock.galactic_frame});
+}
 void GalacticSession::set_credit_notification_handler(CreditNotificationHandler handler) {
     impl_->credit_notification_handler = std::move(handler);
 }
@@ -1712,7 +1742,7 @@ core::Result<void> GalacticSession::begin_battle_roles(const EntityId conflict, 
     impl_->snapshot = impl_->make_snapshot(std::move(events));
     return core::Result<void>::success();
 }
-bool GalacticSession::resolve_battle_roles(const std::uint64_t tick) {
+bool GalacticSession::resolve_battle_roles(const std::uint64_t tick, const BattleJoinSide deadline_side) {
     if (!impl_->seat_control || !impl_->seat_control->battle || impl_->seat_control->battle->resolved) return false;
     auto& battle = *impl_->seat_control->battle;
     // A seat that left (or never returned) has nothing to decide; the rest decide, or the deadline decides for them.
@@ -1722,7 +1752,9 @@ bool GalacticSession::resolve_battle_roles(const std::uint64_t tick) {
         return seat != impl_->seats.end() && seat->active;
     });
     if (undecided && tick < battle.deadline_tick) return false;
-    for (auto& join : battle.joins) if (join.side == BattleJoinSide::pending) join.side = BattleJoinSide::first;
+    // O1: the one agreed default for a seat that has not chosen (battle_join_deadline_default); pending is never a decision.
+    const auto decided = deadline_side == BattleJoinSide::pending ? battle_join_deadline_default : deadline_side;
+    for (auto& join : battle.joins) if (join.side == BattleJoinSide::pending) join.side = decided;
     battle.resolved = true;
     impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
     impl_->refresh_snapshot();

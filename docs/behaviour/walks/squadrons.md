@@ -67,11 +67,17 @@
   `Out_Of_Combat_Defense_Adjust` (space-damage DG-26). The same holds while moving (WSQ-10) and in
   a dead stop (WSQ-38); directed combat sets it to 0 (WSQ-13).
 - **WSQ-05** (debug build, EWSQ-03) A craft outside any squadron idles by itself: no turn, pitch
-  back to level, speed toward the GameConstants `Space_Idle_Movement_Speed` (the FoC data does not
-  set it; the debug build's initializer is 1), or 0 where its position is not a legal space position.
-  A type with the fighter locomotor that is no Squadron (a solo craft, e.g. a modded carrier hull) is
-  such a craft; it never circles a hold point (legacy EAWR-8117). The remake models the straight idle at speed 1;
-  the legal-position test is not modelled.
+  back to level, speed toward the GameConstants `SpaceIdleMovementSpeed` as loaded, not scaled by
+  `Object_Max_Speed_Multiplier_Space` (debug build, the teamless branch of the fighter idle service: the
+  constant's getter result goes straight to the speed adjust, with no multiplier on the way) (legacy EAWR-8117).
+  Stock FoC and BFC author 0.0, so the craft slows at its thrust and then stays still; without the tag
+  the debug build's initializer is 1 (debug build, the game-constants reset) (legacy EAWR-8117). It uses 0 where its position
+  is not a legal space position. In one game-mode type it uses the craft's current minimum speed
+  instead. A type with the fighter locomotor that is no Squadron (a solo craft, e.g. a modded carrier
+  hull, or an escort with `Number_per_Squadron` 1) is such a craft; the branch depends only on the
+  missing team, not on `Is_Escort` or `Number_per_Squadron`. It never circles a hold point
+  (legacy EAWR-8117). The remake reads the loaded value (an authored negative value is clamped to 0 with a load
+  note); the legal-position test and the game-mode minimum-speed case are not modelled.
 - **WSQ-06** (debug build, EWSQ-03; space-fighters FM-20) A squadron craft idles around the
   squadron's hold point, which is the leader's desired position (after WSQ-50, the centre of the
   squadron's idle cell). With `d_self` the craft's planar distance to the hold point and `d_lead`
@@ -542,7 +548,7 @@ worker owns that bug (dogfight craft dispersion, dogfight scatter and burst timi
 `Targeting_Priority_Set`, `Idle_Chase_Range` (data: 200 on most containers), `Guard_Chase_Range`
 (1000), `Attack_Move_Response_Range`, `Autonomous_Move_Extension_Vs_Attacker`,
 `Can_Fighter_Fire_When_Idle`, GameConstants `Object_Max_Speed_Multiplier_Space` (1.2) and
-`Space_Idle_Movement_Speed` (not in the FoC data). The spawner's tags are FL-01's.
+`SpaceIdleMovementSpeed` (0.0 in the FoC data, WSQ-05). The spawner's tags are FL-01's.
 
 The [fighter and AI coverage audit](../tag-coverage-fighters-ai.md) qualifies
 `Container/Squadron_Formation_Error_Tolerance` and `Container/Squadron_Offsets` as
@@ -569,7 +575,7 @@ Question IDs are retained; these boundaries no longer require a new source read.
 |---|---|---|
 | U-01 | Most recent service-registration first object traversal; each object runs periodic behaviours in attachment order, then its special/script/hardpoint services. Ordinary attachment follows general Behavior then SpaceBehavior XML lists. FS-18/19 now traces ordinary launch through that boundary: container before reverse-created members, independent of first-added-first roster notifications. This is per-object order, not global subsystem phases (WFO-12/15/17/24); UFS-14 retains exceptional registration/restore. | EUS-04; debug build EFS-32..35 |
 | U-04 | Formation override maximum speed is set during layer mapping and updated-path acceptance, and reset during replanning (WMV-19). This was already sourced by the movement walk. | EMV-13 |
-| U-05 | Settled by the debug build's constant initializer: `Space_Idle_Movement_Speed` defaults to 1 (WSQ-05). WMV-14's idle drift defaults to disabled. | Previously sourced in this walk |
+| U-05 | Settled by the debug build's constant initializer: `SpaceIdleMovementSpeed` defaults to 1 when the tag is absent; stock FoC and BFC author 0.0, which the idle reads unscaled (WSQ-05) (legacy EAWR-8117). WMV-14's idle drift defaults to disabled. | Previously sourced in this walk; debug build (legacy EAWR-8117) |
 
 ## Unverified, and what would settle it
 

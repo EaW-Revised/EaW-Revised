@@ -84,7 +84,7 @@ class SkirmishSetupGpu(unittest.TestCase):
             script = directory / "users.gd"
             script.write_text(USERS_SCRIPT, encoding="utf-8")
             pages = {
-                "performance": {"IDC_PARTICLE_THREADS", "IDC_SIMULATION_THREADS", "IDC_DEPTH_PREPASS", "IDC_RENDER_THREAD"},
+                "performance": {"IDC_PARTICLE_THREADS", "IDC_SIMULATION_THREADS", "IDC_DEPTH_PREPASS"},
                 "keyboard": {"IDC_CAMERA_KEYS"},
                 "tweaks": {"IDC_SELECTION_HOTKEYS"}, "video": {"IDC_FRAME_RATE_LIMIT"},
                 "skirmish": {"IDC_PLAYER_FACTION_0", "IDC_PLAYER_FACTION_8"},

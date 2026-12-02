@@ -6,7 +6,7 @@
 #include <string>
 
 // sim_headless --galactic <campaign name> --game-root <install> [--mod-root <leaf;parent;...>] [--ticks <n>]
-//     [--workers <n>] [--census-out <report.json>]
+//     [--seed <n>] [--workers <n>] [--census-out <report.json>]
 // Starts a stock or mod campaign from the installed data, one stage at a time (mount, catalog, galactic tables,
 // plan, services, placement, session, ticks). Each stage prints one line; the first failing stage ends the run
 // with its diagnostic. The JSON report carries the stages and the galactic loader's issue families with counts.
@@ -18,6 +18,7 @@ struct InstalledCampaignRequest {
     std::filesystem::path mod_root;
     std::uint64_t ticks{};
     std::uint64_t live_ticks{}; // run the viewer's live session with the native AI for this many ticks (0 = off)
+    std::uint64_t live_galactic_frames{}; // with live: stop once the galactic clock reaches this frame, live_ticks being the cap (0 = run live_ticks)
     bool live_ai{}; // install the native AI for the live run
     bool lobby_prepare{}; // measure the production two-seat lobby preparation, without starting gameplay
     std::string perception_trace; // --live-perception: root equation whose failed leaves are printed

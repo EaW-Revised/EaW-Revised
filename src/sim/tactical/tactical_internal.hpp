@@ -78,7 +78,8 @@ inline constexpr std::uint8_t opcode_script_max_speed_override = 52; // Lua Over
 inline constexpr std::uint8_t opcode_script_capture_disable = 53; // Lua Disable_Capture: flag and zero reserved word
 inline constexpr std::uint8_t opcode_script_targeting_set = 54; // Lua Set_Targeting_Priorities: set index and zero reserved word
 inline constexpr std::uint8_t opcode_debug = 55; // DC-4 #8372: allow-listed engine-only payload under the debug permission (51-54 are Lua batch A)
-inline constexpr std::uint8_t max_command_opcode = opcode_debug;
+inline constexpr std::uint8_t opcode_script_garrison_spawn = 56; // Lua Set_Garrison_Spawn: flag and zero reserved word (51-54 are Lua batch A)
+inline constexpr std::uint8_t max_command_opcode = opcode_script_garrison_spawn;
 
 [[nodiscard]] core::Diagnostic diagnostic(
     std::string_view code,

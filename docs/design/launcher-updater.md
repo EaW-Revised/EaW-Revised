@@ -1,6 +1,6 @@
 # Launcher updater and installer design
 
-Status: research and proposed design for the launcher updater. The four implementation steps below are backlog work; no updater or signed update feed is claimed to exist yet.
+Status: research and proposed design for the launcher updater. Today each release carries an unsigned schema-1 `update-manifest.json` (integrity is HTTPS plus its SHA-256 hashes; `tools/release/update_manifest.py` writes it and `tools/release/sign_release.py` rebuilds it after code signing). The signed feed (minisign) and the rest of the four delivery steps below are still proposals.
 
 ## Goal and boundaries
 
@@ -8,10 +8,10 @@ Let a player check for a release, read its notes, explicitly download and instal
 
 ## Evidence and current contracts
 
-- `docs/releasing.md` describes locally built, manually approved draft assets, fresh-user checks and checksums. Its release-status paragraph says 0.2.7, but the public release list shows 0.3.1; treat that paragraph as stale, not as feed truth.
+- `docs/releasing.md` describes locally built, manually approved draft assets, fresh-user checks and checksums. The release version lives in `config/release-version.json`; the public release list, not that file, is what the feed reads.
 - `tools/release/package_release.py` makes a single top-level player directory in the zip and writes folder `SHA256SUMS` as lowercase SHA-256, two spaces, relative slash path, newline. Archive `SHA256SUMS.txt` uses digest, two spaces, archive filename. Public 0.3.0 and 0.3.1 assets have separate Windows Debug sums; 0.3.1 also has Linux sums. Their filenames differ in whether the version includes `v`, so select the exact manifest asset name, not a synthesized name. These sums alone are not authenticated.
 - The player/Debug layer is `<player>/Revised/Data`; `tools/release/package_release.py` requires it unless explicitly allowed missing and `--public` refuses a configured layer. `tools/release/add_revised_layer.py` can add it locally, rebuild sums and replace the zip; sign only the final resulting bytes. `tools/release/pool_host/Package-OnHost.ps1` passes the layer, public and missing-layer options to the packager.
-- `config/launcher-pin.json` pins manager 0.1.11 by artifact digest and protocol floor at this base. The manager artifact is bundled as `launcher/` with its matching service; `apps/launcher/README.md` and the launcher repository's `README.md` describe the native `EAWR.exe`, `EAWR Mods.exe`, Godot `project/`, `project/src/manager/`, service client and tests. The launcher repository currently reports 0.1.13; that does not change the game package's pin.
+- `config/launcher-pin.json` pins the launcher (0.1.37 at the time of writing) by artifact digest and protocol floor. The manager artifact is bundled as `launcher/` with its matching service; `apps/launcher/README.md` and the launcher repository's `README.md` describe the native `EAWR.exe`, `EAWR Mods.exe`, Godot `project/`, `project/src/manager/`, service client and tests. A newer launcher-repository version does not change the game package's pin.
 - `package_release.py` verifies binary build identity against `--expect-identity`; `runtime.json` records schema, variant, Godot identity and component hashes, **not the game commit/build ID**. A signed manifest must add the exact game build identity from the verified build provenance; do not infer it from `godot_identity`. The service hello exposes `engine_build` (`docs/mods-service-protocol.md` and launcher `project/src/service/mods_service_client.gd`); its exact equality to the future release manifest identity must be verified in implementation.
 - `apps/launcher/README.md` defines stay-open requests, `game-running.json` with PID and optional process creation time, and `launch-result.json`. The manager can stay open while the game runs. Pending, running, malformed or indeterminate states must block activation and deletion; PID alone is insufficient because of reuse. This contract is evidence for coordination, not a guarantee that every separately started game process is tracked.
 

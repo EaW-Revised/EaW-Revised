@@ -10,6 +10,7 @@
     "maxSize": "10G",
     "_hostMaxSize": "Per-host override of the cache size PER SLOT (hosts not listed keep maxSize split into five equal shares). The key is the host's COMPUTERNAME. tools/offload/windows_cache_environment.ps1 trims a slot back to the share while the cache drive is low on disk (100 GB free for overrides of 40G or more, 45 GB below that, 60 GB for a relocated cache).",
     "hostMaxSize": {
+      "example-host-5": "8G",
       "example-host-1": "12G",
       "example-host-2": "12G",
       "example-host-3": "6G",
@@ -26,6 +27,18 @@
     "url": "https://github.com/ccache/ccache/releases/download/v4.14/ccache-4.14-linux-x86_64-musl-static.tar.gz",
     "sha256": "985f575acf84cf6d70e0f4fe86903418df9e7bce11f35faaf8d415e5ff5a9478",
     "member": "ccache-4.14-linux-x86_64-musl-static/ccache",
-    "maxSize": "10G"
+    "maxSize": "10G",
+    "_crossSlot": "Size of EACH Linux cross slot cache (ccache-v3/cross-slot-N while the floor holds, ccache-v2 at the quarter below it; tools/offload/linux_compiler_cache.sh) while the host has minFreeGb free below its work directory; below that, and for every other Linux cache, the quarter of maxSize. On the 4-slot cross host (over 600 GB free): 4 x 30G = 120 GB (2026-12-01). One full cross final fills about 2.7 GB, so the old 2.5G quarter could not hold a single build (23 % hits, 130k cleanups per slot). Per slot, not one shared directory: a slot's tree path never changes, so cached /showIncludes output always names its own headers (#2144).",
+    "crossSlot": {
+      "maxSize": "30G",
+      "minFreeGb": 200,
+      "_hostOverrides": "Per-host replacement of maxSize and minFreeGb (both required), keyed by the host name `hostname` prints (compared upper-case). EAWR-XBUILD-1 (Azure) has 6 cross slots on a 495 GB disk, so 30G slots would drop below the 200 GB floor after about 12 GB of growth. A malformed entry runs the quarter share and says so in the cache log.",
+      "hostOverrides": {
+        "EAWR-XBUILD-1": {
+          "maxSize": "20G",
+          "minFreeGb": 60
+        }
+      }
+    }
   }
 }

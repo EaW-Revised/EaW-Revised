@@ -58,6 +58,10 @@ bool BattleDialog::blocks_world(Vector2 point) const {
     if (view_.phase != viewer::galactic::BattleDialogPhase::choice) return true;
     if (!pending_) return false;
     const auto local = point - root_->get_global_position();
+    // The "Spectate" button hangs under the shell (no shell art), so it blocks the world on its own rectangle.
+    for (const auto& gadget : pending_->gadgets)
+        if (gadget.id == "stay_out" && gadget.control && gadget.control->is_visible()
+            && Rect2(gadget.control->get_position(), gadget.control->get_size()).has_point(local)) return true;
     return pending_->surface && pending_->surface->hit(local.x, local.y);
 }
 std::vector<BuiltGadget>& BattleDialog::gadgets() { return pending_ ? pending_->gadgets : dialog_->gadgets; }
@@ -141,7 +145,7 @@ void BattleDialog::caption(BuiltGadget& gadget, std::string_view value) {
 }
 void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_choice) {
     using namespace viewer::galactic;
-    const bool join_choice = choice == BattleChoice::join_first || choice == BattleChoice::join_second;
+    const bool join_choice = choice == BattleChoice::join_first || choice == BattleChoice::join_second || choice == BattleChoice::stay_out;
     // A passive prompt (#8353) is view only and never involved: it answers nothing.
     const bool allowed = (join_choice && battle_join_enabled(view_, submitted_)) || (view_.involved && !view_.passive && !join_choice && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
         ((choice == BattleChoice::fight && view_.fight_allowed && view_.tactical_available) ||
@@ -174,7 +178,8 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
     if (!dispatch_battle_choice(submitted_, id, choice, dispatch)) refresh();
     else if (pending_choice) {
         if (pointer_choice && style_.pending_click_sound)
-            style_.pending_click_sound(single_button, choice == BattleChoice::fight || choice == BattleChoice::join_first);
+            style_.pending_click_sound(single_button, choice == BattleChoice::fight || choice == BattleChoice::join_first
+                || choice == BattleChoice::stay_out);
         if (single_player && view_.conflict == id && view_.phase == BattleDialogPhase::choice) root_->hide();
     }
 }
@@ -183,8 +188,9 @@ void BattleDialog::disabled_press(Ref<InputEvent> event, int64_t choice) {
     Ref<InputEventMouseButton> mouse = event;
     if (mouse.is_null() || !mouse->is_pressed() || mouse->get_button_index() != MOUSE_BUTTON_LEFT) return;
     const auto first = static_cast<BattleChoice>(choice);
-    const auto wanted = view_.join ? (first == BattleChoice::fight ? BattleChoice::join_first : BattleChoice::join_second) : first;
-    const std::string_view id = first == BattleChoice::fight ? "fight" : "auto";
+    const auto wanted = first == BattleChoice::stay_out ? BattleChoice::stay_out
+        : view_.join ? (first == BattleChoice::fight ? BattleChoice::join_first : BattleChoice::join_second) : first;
+    const std::string_view id = first == BattleChoice::stay_out ? "stay_out" : first == BattleChoice::fight ? "fight" : "auto";
     for (auto& gadget : gadgets()) {
         if (gadget.id != id) continue;
         // An enabled button emits `pressed` itself and reaches activate() through its relay.
@@ -203,6 +209,33 @@ void BattleDialog::scroll(std::size_t side, double value) {
     scroll_[side] = next; summary_rows_dirty_ = true;
     refresh();
 }
+// Third button of the join prompt: "Spectate" (stays on the galaxy). The pending shell has art for two buttons only, so this one is the
+// plain push button of the UI kit (Button_* normal, mouse-over, pressed and disabled sets), centred under the two shell
+// buttons. It exists only while this seat's join is open; a seat that is waiting for the others has nothing to choose.
+void BattleDialog::add_stay_out_button() {
+    using namespace viewer::galactic;
+    if (!pending_ || !view_.join || view_.join_waiting) return;
+    const BuiltGadget* left = nullptr; const BuiltGadget* right = nullptr;
+    for (const auto& gadget : pending_->gadgets) {
+        if (gadget.id == "fight") left = &gadget;
+        else if (gadget.id == "auto") right = &gadget;
+    }
+    if (!left || !right) return;
+    const double bottom = std::max(left->rect.y + left->rect.height, right->rect.y + right->rect.height);
+    const double centre = (left->rect.x + left->rect.width / 2.0 + right->rect.x + right->rect.width / 2.0) / 2.0;
+    const double width = std::max(left->rect.width, right->rect.width), height = std::max(left->rect.height, right->rect.height);
+    auto* button = memnew(EawrUiButton);
+    button->set_name("stay_out");
+    button->set_fit_to_rect(true);
+    button->set_focus_mode(Control::FOCUS_NONE);
+    button->set_text(String::utf8(battle_stay_out_caption(style_.text).c_str()));
+    const presentation::ui::PixelRect rect{centre - width / 2.0, bottom + height * 0.15, width, height * 0.6};
+    button->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
+    button->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
+    button->set_meta("battle_caption", button->get_text());
+    pending_->frame->add_child(button);
+    pending_->gadgets.push_back({"stay_out", "stay_out", "", "button", "", "", button, rect});
+}
 void BattleDialog::rebuild() {
     summary_rows_dirty_ = true;
     graph_state_.clear(); // the graph controls are rebuilt
@@ -220,6 +253,7 @@ void BattleDialog::rebuild() {
         auto built = style_.pending ? style_.pending(size_, view_.single_button, view_.passive) : BuiltPendingBattleHud{};
         if (!built.frame) return;
         pending_ = std::move(built); root_->add_child(pending_->frame);
+        add_stay_out_button();
     } else {
         const auto resource = view_.phase == BattleDialogPhase::summary ? "IDD_BATTLE_END_DIALOG"
             : advanced_ ? "IDD_AUTO_RESOLVE_DIALOG" : "IDD_AUTO_RESOLVE_DIALOG_LITE";
@@ -299,6 +333,11 @@ void BattleDialog::rebuild() {
             gadget.control->connect("gui_input", callable_mp_static(&disabled_press_changed)
                 .bind(reinterpret_cast<int64_t>(this), static_cast<int64_t>(choice)));
         }
+        else if (gadget.id == "stay_out") {
+            action(gadget, [this] { activate(BattleChoice::stay_out, true); });
+            gadget.control->connect("gui_input", callable_mp_static(&disabled_press_changed)
+                .bind(reinterpret_cast<int64_t>(this), static_cast<int64_t>(BattleChoice::stay_out)));
+        }
         else if (gadget.id == "IDC_YOUR_SCROLLBAR" || gadget.id == "IDC_ENEMY_SCROLLBAR") {
             const std::size_t side = gadget.id == "IDC_YOUR_SCROLLBAR" ? 0 : 1;
             const auto position = gadget.control->get_position(); const auto size = gadget.control->get_size();
@@ -348,6 +387,11 @@ void BattleDialog::refresh() {
         }
         if (id == "IDC_LAND_INVADE_BUTTON") control->set_visible(!view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet);
         if (id == "IDC_WITHDRAW_BUTTON" || id == "retreat") control->set_visible(view_.involved);
+        if (id == "stay_out") {
+            control->set_visible(view_.join && !view_.join_waiting);
+            if (auto* button = Object::cast_to<BaseButton>(control)) button->set_disabled(!battle_join_enabled(view_, submitted_));
+            continue;
+        }
         if (id == "fight" || id == "fight_caption") control->show();
         if (id == "auto" || id == "auto_caption") control->set_visible(!view_.single_button);
         if (view_.join && (id == "fight" || id == "auto")) {

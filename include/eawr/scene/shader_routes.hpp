@@ -47,18 +47,26 @@ struct ShaderAuditEntry final {
     std::uint64_t models{};    // winning model files naming it on a visible mesh
 };
 
+struct ShaderAuditRouteEntry final {
+    ShaderAuditEntry use;
+    ShaderRoute route{ShaderRoute::unhandled};
+};
+
 struct ShaderAudit final {
     std::uint64_t models_scanned{};
     std::uint64_t models_unreadable{};
     std::uint64_t visible_meshes{};
     // Visible submesh count per route (every route, so a reader sees how much of the stack each one carries).
     std::map<ShaderRoute, std::uint64_t> by_route;
+    // Optional census, including handled entries; grouped by layer, name and route.
+    std::vector<ShaderAuditRouteEntry> routes;
     // The unhandled names, per layer, ordered by layer then descending mesh count then name.
     std::vector<ShaderAuditEntry> unhandled;
 };
 
 // Scans every winning model of data/art/models in the mounted view by its chunk headers only. `translated` may be empty.
-[[nodiscard]] ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(std::string_view) = nullptr);
+[[nodiscard]] ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(std::string_view) = nullptr,
+                                               bool collect_routes = false);
 
 // What a populate actually dropped. A surface of a drawn placement that has no material (its shader is unsupported) is not
 // drawn; this groups those surfaces by shader so a map's report says which layers of which models are missing. Stencil

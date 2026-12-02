@@ -170,18 +170,18 @@ no pinned fidelity target.
 
 Milestone M2: a vanilla space skirmish is playable against a scripted AI.
 
-Phase 2 is in progress; its current status and October 2 measured forecast are in the plan. Scope, rules, and tickets live in [the Phase 2 plan](phase-2/README.md)
+Phase 2 is in progress; the plan holds its 2026-10-02 status and measured forecast, now historical (the forecast dates
+have passed). Current release state: see the Status section of the [README](../README.md). Scope, rules, and tickets live in [the Phase 2 plan](phase-2/README.md)
 and the private planning board.
 
 ## Phase 3: Galactic conquest (6 booked weeks, due 2026-12-18; forecast 2026-10-12 to 2026-10-21)
 
 Milestone M3: a vanilla campaign is completable with AI, saves and story events.
 
-Phase 3 starts on **2026-10-12**, after forecast M2 sign-off on **2026-10-11**.
-The September 29 overlap proposal is withdrawn: galactic data loaders, galaxy state,
-tactical checkpoints, economy, story triggers, roster data and mod-HUD preparation
-all wait for the phase start. Prepared evidence is retained, but unused worker capacity
-does not advance that date. The sequence and remaining effort are in
+Galactic work started on 2026-10-07, in parallel with Phase 2, without waiting for M2 sign-off
+(see [the estimate](../docs/estimate.md)). Galactic data loaders, galaxy state, tactical
+checkpoints, economy, story triggers and the galactic viewer are in the tree, and releases
+ship a partly working Galactic Conquest preview. The sequence and remaining effort are in
 [the October 2 measured estimate](../docs/estimate.md#measured-recalibration-2026-10-02).
 These are working board forecasts, not changed milestone bookings.
 

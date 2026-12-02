@@ -581,6 +581,12 @@ void world_contracts(const galactic::GalacticData& data) {
     expect(!data.constant("MaximumFleetMovementDistance")
         && has_issue(data, IssueKind::missing_required, "GameConstants", "MaximumFleetMovementDistance"),
         "an absent constant is reported, not defaulted");
+    // WAR-74 / EAR-61: only the vote timeout has a recorded retail code default (10 s); the two booleans stay reported when omitted.
+    const auto* vote_timeout = data.constant("AutoResolveVoteDefaultTimeOut");
+    expect(vote_timeout && vote_timeout->text == "10" && vote_timeout->number == Fixed::from_integer(10).value()
+        && !data.constant("AutoResolveVoteDefaultToTactical") && !data.constant("AlwaysBypassAutoResolve")
+        && has_issue(data, IssueKind::missing_required, "GameConstants", "AlwaysBypassAutoResolve"),
+        "an omitted vote timeout takes the EAR-61 default; the vote booleans are not invented");
     expect(!data.inputs.empty() && std::is_sorted(data.inputs.begin(), data.inputs.end(),
         [](const galactic::InputFile& left, const galactic::InputFile& right) { return left.logical_path < right.logical_path; }),
         "input receipts are sorted");

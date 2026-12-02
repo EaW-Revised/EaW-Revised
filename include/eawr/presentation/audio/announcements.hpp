@@ -69,10 +69,11 @@ template<class Event, std::size_t Capacity = 256>
 class SpeechQueue final {
 public:
     static_assert(Capacity > 0);
-    struct Entry { const Event* event{}; std::string_view reason; };
-    [[nodiscard]] bool push(const Event* event, std::string_view reason) noexcept {
+    // `story_line` is the story's id for a line a story reward queued (WST-108), zero for every other speech.
+    struct Entry { const Event* event{}; std::string_view reason; std::uint64_t story_line{}; };
+    [[nodiscard]] bool push(const Event* event, std::string_view reason, std::uint64_t story_line = 0) noexcept {
         if (event == nullptr || size_ == Capacity) return false;
-        entries_[(begin_ + size_) % Capacity] = {event, reason};
+        entries_[(begin_ + size_) % Capacity] = {event, reason, story_line};
         ++size_;
         return true;
     }
@@ -82,6 +83,7 @@ public:
         begin_ = (begin_ + 1) % Capacity;
         --size_;
     }
+    void clear() noexcept { begin_ = 0; size_ = 0; }
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     template<class Predicate>
     [[nodiscard]] bool contains(const Predicate& predicate) const {

@@ -465,5 +465,10 @@ target_link_libraries(net_gns_stun_list_tests PRIVATE eawr::net)
 eawr_target_project_warnings(net_gns_stun_list_tests)
 add_test(NAME net_gns_stun_list_contracts COMMAND net_gns_stun_list_tests)
 
+# Match chat service (owner GO 12-02): host-ordered out-of-sim chat, history gap recovery, limits, determinism with chat traffic.
+add_executable(net_match_chat_tests match_chat_tests.cpp)
+target_link_libraries(net_match_chat_tests PRIVATE eawr::net)
+eawr_target_project_warnings(net_match_chat_tests)
+add_test(NAME net_match_chat_contracts COMMAND net_match_chat_tests)
 eawr_label_tests()
 eawr_verify_script_hash_reuse_tests()

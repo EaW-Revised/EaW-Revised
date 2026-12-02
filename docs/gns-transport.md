@@ -1,7 +1,7 @@
 # GameNetworkingSockets integration
 
-ADR-022 option A was accepted by the owner on 2026-10-13. The project will run
-the introduction and relay service; peers use the BSD-3-Clause standalone
+ADR-022 option A was accepted by the owner on 2026-10-13. The project runs
+the introduction and relay service ([net-relay-server.md](net-relay-server.md)); peers use the BSD-3-Clause standalone
 [GameNetworkingSockets](https://github.com/ValveSoftware/GameNetworkingSockets)
 library, without a Steam account or SDK. Service deployment and the viewer join
 code flow belong to slice 2. Slice 1 supplies the optional two-peer adapter and

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/net/galactic_checkpoint_transfer.hpp"
+#include "eawr/net/galactic_lobby.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/mods/save_description.hpp"
 #include "eawr/sim/galactic/mp_roster.hpp"
@@ -239,6 +240,13 @@ inline std::vector<sim::galactic::Seat> checkpoint_humans(const sim::galactic::M
         if (seat.kind == sim::SeatKind::human && seat.active) result.push_back(seat);
     return result;
 }
+// #8890: the active saved human seats no binding names: nobody in the room plays them, so the AI takes them over at the load.
+inline std::vector<sim::galactic::Seat> checkpoint_vacant_seats(const sim::galactic::MpRoster& roster, const std::vector<net::SetupSeat>& bindings) {
+    std::vector<sim::galactic::Seat> result;
+    for (const auto& seat : checkpoint_humans(roster))
+        if (std::none_of(bindings.begin(), bindings.end(), [&](const auto& binding) { return binding.seat == seat.seat_id; })) result.push_back(seat);
+    return result;
+}
 // #7876: the departed human seats of the save (a player dropped before it was saved). They are not required, but a joining player may
 // take one back: it is re-seated when the game loads.
 inline std::vector<sim::galactic::Seat> checkpoint_departed(const sim::galactic::MpRoster& roster) {
@@ -246,6 +254,30 @@ inline std::vector<sim::galactic::Seat> checkpoint_departed(const sim::galactic:
     for (const auto& seat : roster.seats)
         if (seat.kind == sim::SeatKind::human && !seat.active) result.push_back(seat);
     return result;
+}
+// The room options that applying a saved game sets (the lobby screen's Apply Saved Seats and the GC acceptance mode's reload both
+// call this, so the two cannot drift): the save's own campaign settings (`roster`, the original roster) over the room's current ones,
+// and one faction row per saved player. `humans` are the active saved human seats (checkpoint_humans of the roster with the save's
+// current seat table). A row is human when a player holds an active saved human seat of that faction (`assigned` names the saved seats the room's
+// players were given), or a player takes back a departed saved seat of it or joins it (`joined`); a saved human seat nobody holds is
+// no human row, so the computer plays its faction from the load (#8890).
+inline net::GalacticLobbyOptions checkpoint_room_options(net::GalacticLobbyOptions options, const sim::galactic::MpRoster& roster,
+    const std::vector<sim::galactic::Seat>& humans, const std::uint64_t seed, const std::set<sim::SeatId>& assigned,
+    const std::set<sim::galactic::PlayerId>& joined) {
+    options.campaign = roster.campaign; options.difficulty = roster.difficulty; options.seed = seed;
+    options.custom = roster.custom; options.credits = roster.credits; options.starting_tech = roster.starting_tech;
+    options.maximum_tech = roster.maximum_tech; options.allow_heroes = roster.allow_heroes; options.rows.clear();
+    // #6156: the save's own battle-vote timeout (zero: a save that recorded none keeps the room's value).
+    if (roster.vote_timeout_seconds) options.vote_timeout = roster.vote_timeout_seconds;
+    options.cheats_permitted = roster.cheats_permitted; // DC-7 #8374: a resumed room shows the save's cheats flag
+    for (const auto& player : roster.players) {
+        net::GalacticLobbyRow row{}; row.player = player.player; row.faction_id = player.faction_id;
+        row.flags = player.flags; row.faction = player.faction; row.dropout = player.dropout;
+        row.human = std::any_of(humans.begin(), humans.end(), [&](const auto& seat) { return seat.player == player.player && assigned.contains(seat.seat_id); })
+            || joined.contains(player.player);
+        options.rows.push_back(std::move(row));
+    }
+    return options;
 }
 // #7869: a faction a human can join in a loaded save, instead of holding a saved seat. `shared` is a faction that has humans in
 // the save (the newcomer plays beside them, as in a new campaign); the others are AI factions a human takes over. `playable` is the
@@ -415,7 +447,20 @@ inline CheckpointLobbyModel checkpoint_lobby_model(bool host, bool staging,
     result.rows.push_back("Date: " + (date.empty() ? std::string("unavailable") : date));
     result.rows.push_back("Campaign: " + roster.campaign);
     result.rows.push_back("Saved tick: " + std::to_string(tick));
-    result.rows.push_back("Required humans: " + std::to_string(checkpoint_humans(roster).size()));
+    // #8890: fewer players than saved humans is allowed: each saved human seat nobody holds is played by the computer from the load.
+    const auto vacant = checkpoint_vacant_seats(roster, bindings);
+    const auto saved_humans = checkpoint_humans(roster).size();
+    if (vacant.empty()) result.rows.push_back("Required humans: " + std::to_string(saved_humans));
+    else {
+        // The faction the computer plays, the way the seat list below names it (not the raw saved seat id).
+        // One short row for the count and one per vacant seat, so the list does not cut the faction off.
+        result.rows.push_back("Humans present: " + std::to_string(saved_humans - vacant.size()) + " of " + std::to_string(saved_humans));
+        for (const auto& seat : vacant) {
+            const auto row = std::find_if(roster.players.begin(), roster.players.end(), [&](const auto& value) { return value.player == seat.player; });
+            result.rows.push_back("AI plays " + (row == roster.players.end() ? std::string("unknown faction") : faction_name(row->faction))
+                + " (seat " + std::to_string(seat.seat_id.value) + ")");
+        }
+    }
     for (const auto& seat : roster.seats) {
         const auto player = std::find_if(roster.players.begin(), roster.players.end(),
             [&](const auto& row) { return row.player == seat.player; });

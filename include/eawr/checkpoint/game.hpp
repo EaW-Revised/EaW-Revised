@@ -25,6 +25,9 @@ namespace eawr::checkpoint {
 // sha256(previous digest || replay window bytes), never a digest of the window alone.
 // v48 (#2044): the owner tail ends with the holocron story goals and objectives per plot owner, after the plot state.
 // Campaign owner format 7 (legacy #236): objectives store a Boolean suggestion and the goals state ends with the objective numbering counter.
+// Campaign owner format 8 (story intake, 2026-12-01): the story state saves its Lua edits, TRIGGER_AI flags, event counters and
+// speech queue as ordinary fields (no optional tails), and the owner scalars end with the pending story battle, the skipped
+// battle-end flag and the pending land mission (WST-50/114/123).
 // v49: agreed resume metadata, producer continuation and complete policy site archives.
 // v53: authored corruption-removal profiles, planet costs and live enabled/cancelled service state.
 // v54: ordered market-item ability identities.
@@ -33,7 +36,8 @@ namespace eawr::checkpoint {
 // v57: optional galactic object-script scheduler.
 // v60: authored credit-siphon profiles and their live enabled/cancelled service state.
 // v61: the credit-siphon profile stores its authored respawn-time endpoints.
-inline constexpr std::uint16_t galaxy_section_version = 61;
+// v62: each production reduction row stores the optional owner of the source it qualifies (WGEP-73/74).
+inline constexpr std::uint16_t galaxy_section_version = 62;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first

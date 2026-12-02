@@ -4,6 +4,8 @@
 // test_live_session.py.
 
 #include "eawr/presentation/ui/battle_messages.hpp"
+#include "eawr/data/ui/command_bar.hpp"
+#include "eawr/vfs/vfs_fwd.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "ui_test_support.hpp"
@@ -13,7 +15,10 @@
 #include <iostream>
 #include <new>
 #include <optional>
+#include <cstddef>
+#include <span>
 #include <string>
+#include <vector>
 
 // #5355 (review of #6272): count every allocation of this binary, so the shared speed notice can prove that an
 // unchanged refresh allocates nothing. The array forms default to these.
@@ -132,7 +137,9 @@ void test_battle_messages() {
                      tag("Win_Lose_Message_Font_Size", " 24 "), tag("Battle_Pending_Message_Color", "255, 32, 32, 240"),
                      tag("GUI_Tactical_Countdown_Timers_Screen_X", " 0.005 "), tag("GUI_Tactical_Countdown_Timers_Screen_Y", "0.25"),
                      tag("GUI_Strategic_Countdown_Timers_Screen_X", "0.01"), tag("GUI_Strategic_Countdown_Timers_Screen_Y", " 0.03 "),
-                     tag("GUI_Strategic_Countdown_Timers_Screen_Spacing", "0.06")};
+                     tag("GUI_Strategic_Countdown_Timers_Screen_Spacing", "0.06"),
+                     tag("Command_Bar_Default_Font_Name", "EmpireAtWar-Medium"), tag("Command_Bar_Default_Font_Size", "7"),
+                     tag("Text_Button_Default_Font_Name", "EmpireAtWar-Medium"), tag("Text_Button_Default_Font_Size", "7")};
     const ui::BattleMessageLooks looks = ui::battle_message_looks(root);
     expect(looks.diagnostics.empty(), "the FoC constants parse without warnings");
     expect(looks.point_size == 24, "the last Win_Lose_Message_Font_Size wins");
@@ -150,7 +157,7 @@ void test_battle_messages() {
     data::XmlNode broken;
     broken.children = {tag("Win_Message_Color", "223, 243, 255"), tag("Win_Lose_Message_Font_Size", "big")};
     const ui::BattleMessageLooks fallback = ui::battle_message_looks(broken);
-    expect(fallback.win == data::ui::Rgba8{223, 243, 255, 255} && fallback.point_size == 24 && fallback.diagnostics.size() == 10,
+    expect(fallback.win == data::ui::Rgba8{223, 243, 255, 255} && fallback.point_size == 24 && fallback.diagnostics.size() == 14,
            "missing or malformed constants keep the FoC values, one warning each");
     expect(ui::battle_message_key(ui::BattleResult::victory) == "TEXT_WIN_TACTICAL"
                && ui::battle_message_key(ui::BattleResult::defeat) == "TEXT_LOSE_TACTICAL",
@@ -160,6 +167,51 @@ void test_battle_messages() {
            "BEP-03 panel titles");
     const ui::MessagePlacement at = ui::battle_message_placement(1280.0, 720.0, 400.0);
     expect(at.x == 440.0 && at.y == 288.0, "BE-03: centred, top at 0.4 of the height");
+}
+
+// #9082 HCB-78: a command-bar text component without a face takes Command_Bar_Default_Font_Name / _Size.
+void test_command_component_font() {
+    data::XmlNode root;
+    root.name = "GameConstants";
+    root.children = {tag("Command_Bar_Default_Font_Name", " EmpireAtWar-Medium "), tag("Command_Bar_Default_Font_Size", "7")};
+    const ui::BattleMessageLooks stock = ui::battle_message_looks(root);
+    expect(stock.command_bar_font == "EmpireAtWar-Medium" && stock.command_bar_font_size == 7, "stock command bar default font");
+    data::XmlNode modded;
+    modded.children = {tag("Command_Bar_Default_Font_Name", "Arial Bold"), tag("Command_Bar_Default_Font_Size", "9")};
+    const ui::BattleMessageLooks mod = ui::battle_message_looks(modded);
+    expect(mod.command_bar_font == "Arial Bold" && mod.command_bar_font_size == 9, "a mod's command bar default font is read");
+
+    const std::string xml = R"(<?xml version="1.0"?><CommandBarComponents>
+<CommandBarComponent Name="faced"><Type>TextButton</Type><Font_Name>EmpireAtWar-Bold</Font_Name><Font_Point_Size>12</Font_Point_Size></CommandBarComponent>
+<CommandBarComponent Name="face_only"><Type>TextButton</Type><Font_Name>EmpireAtWar-Light</Font_Name></CommandBarComponent>
+<CommandBarComponent Name="faceless"><Type>Button</Type><Font_Point_Size>12</Font_Point_Size></CommandBarComponent>
+<CommandBarComponent Name="attack_button"><Type>TextButton</Type></CommandBarComponent>
+</CommandBarComponents>)";
+    data::ui::CommandBarCatalog catalog;
+    std::vector<core::Diagnostic> diagnostics;
+    vfs::AssetRecord record;
+    record.canonical_path = "data/xml/commandbarcomponents.xml";
+    expect(data::ui::parse_command_bar_components(std::as_bytes(std::span(xml.data(), xml.size())), record, catalog, diagnostics)
+               .has_value(),
+           "synthetic command bar parses");
+    const auto check = [&](const ui::BattleMessageLooks& looks, const char* name, const std::string& face, const std::int32_t size,
+                           const char* what) {
+        const ui::ComponentFont font = ui::command_component_font(name ? catalog.find(name) : nullptr, looks);
+        expect(font.face == face && font.point_size == size, what);
+    };
+    check(stock, "faced", "EmpireAtWar-Bold", 12, "a component's own face and size win");
+    check(mod, "faced", "EmpireAtWar-Bold", 12, "a component's own face and size win over a mod default");
+    check(stock, "faceless", "EmpireAtWar-Medium", 7, "no face: the stock command bar default face and size");
+    check(mod, "faceless", "Arial Bold", 9, "no face: a mod's command bar default face and size");
+    data::XmlNode button_mod = root;
+    button_mod.children.push_back(tag("Text_Button_Default_Font_Name", "Mod Button Face"));
+    const ui::BattleMessageLooks button_looks = ui::battle_message_looks(button_mod);
+    check(stock, "attack_button", "EmpireAtWar-Medium", 7, "stock text button default");
+    check(button_looks, "attack_button", "Mod Button Face", 7, "attack button follows only the modded text button face");
+    button_mod.children.push_back(tag("Text_Button_Default_Font_Size", "11"));
+    check(ui::battle_message_looks(button_mod), "attack_button", "Mod Button Face", 11, "text button size follows its tag");
+    check(mod, nullptr, "Arial Bold", 9, "a missing component: the command bar default");
+    check(mod, "face_only", "EmpireAtWar-Light", 9, "a face without a size: the default size");
 }
 
 // #5355 (TP-MP06): the LAN GC battle child's shared 2x toggle and its one-request-in-flight guard.
@@ -277,6 +329,7 @@ void test_shared_speed_notice() {
 
 int main() {
     test_battle_messages();
+    test_command_component_font();
     test_speed_steps();
     test_fast_forward();
     test_cinematic_pacing();

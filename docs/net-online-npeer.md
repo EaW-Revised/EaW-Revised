@@ -747,6 +747,10 @@ cross-network test kit (legacy EAWR-3659) is the vehicle; its runbook gains a ni
 
 ## 6. Slices
 
+Status 2026-12-01: the table is the 2026-10-14 plan, kept as a record. The files it marks
+as new are on main (for example `include/eawr/net/gns_room.hpp`, `src/net/mesh_policy.cpp`,
+`src/net/relay_room.cpp`, `src/net/gns_transport_mesh.cpp`).
+
 Calibration as in the [lobby plan](net-online-lobby.md#calibration): UTC PR creation to
 merge, nearest-rank p80 (sorted element `ceil(0.8 n)`), read 2026-10-14. The sample
 window is 2026-10-01 to 2026-10-14, one day longer than the lobby plan's, because it adds

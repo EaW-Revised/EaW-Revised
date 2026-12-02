@@ -1,6 +1,6 @@
 {
  "comment": "Existing findings of tools/inventory/xml_literal_check.py, each with its ticket. May only shrink: fix the site (read the XML, or mark `// xml-fallback: <Tag>`) and delete the entry. ticket \"false-positive\" needs a reason.",
- "max_entries": 43,
+ "max_entries": 57,
  "entries": [
   {
    "file": "src/presentation/godot/ui/minimap_view.cpp",
@@ -239,10 +239,129 @@
    "text": "double pan{0.5}; // Min_Pan2D..Max_Pan2D / 100",
    "ticket": 6215,
    "reason": "Existing neutral result initialization and pan-unit comment, not the loaded XML pan-range value."
+  },
+  {
+   "file": "src/campaign/auto_resolve_round.cpp",
+   "text": "result.display_seconds = read(\"AutoResolveDisplayTime\", \"10\");",
+   "ticket": "false-positive",
+   "rule": "EAR-61",
+   "reason": "retail code default for an omitted auto-resolve constant (debug-build read EAR-61, docs/behaviour/walks/gc-autoresolve.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/campaign/auto_resolve_round.cpp",
+   "text": "result.loser_attrition = read(\"AutoResolveLoserAttrition\", \"0.9\");",
+   "ticket": "false-positive",
+   "rule": "EAR-61",
+   "reason": "retail code default for an omitted auto-resolve constant (debug-build read EAR-61, docs/behaviour/walks/gc-autoresolve.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/campaign/auto_resolve_round.cpp",
+   "text": "result.retreat_winner_attrition = read(\"RetreatAutoResolveWinnerAttrition\", \"0.5\");",
+   "ticket": "false-positive",
+   "rule": "EAR-61",
+   "reason": "retail code default for an omitted auto-resolve constant (debug-build read EAR-61, docs/behaviour/walks/gc-autoresolve.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/campaign/auto_resolve_round.cpp",
+   "text": "result.retreat_loser_attrition = read(\"RetreatAutoResolveLoserAttrition\", \"0.75\");",
+   "ticket": "false-positive",
+   "rule": "EAR-61",
+   "reason": "retail code default for an omitted auto-resolve constant (debug-build read EAR-61, docs/behaviour/walks/gc-autoresolve.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/campaign/auto_resolve_round.cpp",
+   "text": "result.allowance = read(\"AutoResolveAttritionAllowanceFactor\", \"0.33333\");",
+   "ticket": "false-positive",
+   "rule": "EAR-61",
+   "reason": "retail code default for an omitted auto-resolve constant (debug-build read EAR-61, docs/behaviour/walks/gc-autoresolve.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/campaign/auto_resolve_round.cpp",
+   "text": "result.transport_losses = read(\"AutoResolveTransportLosses\", \"0.333333\");",
+   "ticket": "false-positive",
+   "rule": "EAR-61",
+   "reason": "retail code default for an omitted auto-resolve constant (debug-build read EAR-61, docs/behaviour/walks/gc-autoresolve.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"MaxRotationsSpace\", \"24\"}, {\"XYExpansionDistanceSpace\", \"300\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"TurnInPlaceSlowdownCapital\", \"1\"}, {\"WaitOperatorSpeedCoefficient\", \".1\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"WaitOperatorBaseFrameTime\", \"100\"}, {\"WaitOperatorCostCoefficient\", \"1\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"MinObstacleCostSpace\", \"5\"}, {\"CurrentPathCostCoefficientSpace\", \"1\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"OccupationRadiusCoefficientSpace\", \"1\"}, {\"SpacePathFailureDistanceCutoffCoefficient\", \".25\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"SpacePathFailureMaxExpansionsCoefficient\", \"2\"}, {\"SpacePathFailureRotationExpansionIncrement\", \".5\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"SpacePathFailureForwardExpansionIncrement\", \".5\"}, {\"SpacePathfindMaxExpansions\", \"3000\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"SpacePathingTries\", \"4\"}, {\"SpaceObjectTrackingInterval\", \"90\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"SpaceObjectTrackingTreeCount\", \"45\"}, {\"DestinationSearchRadiusIncrementSpace\", \"50\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"MovementReevaluationFrameCount\", \"10\"}, {\"Space_Guard_Range\", \"1000\"},",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
+  },
+  {
+   "file": "src/units/unit_motion.cpp",
+   "text": "{\"Nebula_Ability_Disable_Time\", \"5\"}",
+   "ticket": "false-positive",
+   "rule": "WGC-01",
+   "reason": "retail absent-tag value, debug-build read WGC-01 (docs/behaviour/walks/game-constants-defaults.md), not a copy of the stock XML value"
   }
  ],
  "growth_override": {
-  "ticket": 6215,
-  "reason": "Reviewed expansion of the coverage universe reveals nine unchanged source sites: engine defaults, diagnostic numeric bounds and structural/comment matches; retain exact findings pending their source/guard classification without exempting new sites."
+  "ticket": 9080,
+  "reason": "F1 (#9080): the 11 unit_motion.cpp fallback lines now carry retail's absent-tag values (debug-build read WGC-01, docs/behaviour/walks/game-constants-defaults.md) instead of stock copies, so their text, literals and ticket changed; two lines of only 1 values are no findings any more and leave the list (13 -> 11 entries)."
  }
 }

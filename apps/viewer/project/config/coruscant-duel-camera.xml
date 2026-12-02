@@ -12,9 +12,6 @@
   <bindings path="space-live-camera-bindings.json"/>
   <constant_overrides schema="eawr-map-camera-overrides" version="1"
     source_id="space-camera-owner-deviations" authority="project-authored">
-    <override tag="Distance_Min" value="100"/>
-    <override tag="Tactical_Min_Scroll_Speed" value="823.529412"/>
-    <override tag="Pitch_Min" value="-60"/>
-    <override tag="Tactical_Overview_Clicks" value="5"/>
+    <override tag="Tactical_Overview_Clicks" value="half"/>
   </constant_overrides>
 </map_camera>

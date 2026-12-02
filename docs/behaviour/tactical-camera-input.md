@@ -512,7 +512,7 @@ project features, not fidelity gaps.
 | Behaviour | FoC | Project |
 |---|---|---|
 | Ctrl + vertical middle drag on land | No tilt: `Land_Mode` `Pitch_Per_Mouse_Unit` is 0 and its `Pitch_Min`..`Pitch_Max` is pinned at 50 | Tilts as in space: -1.5 degrees per mouse unit (FoC `Space_Mode`'s rate), clamped to 5..85 |
-| Coruscant map and live battle opening distance | `Space_Mode` `Distance_Default` 1000 of 200..1900 (zoom 0.470588) | 1200 (zoom 0.611111 of 100..1900) |
+| Coruscant map and live battle opening distance (not retail) (legacy EAWR-348) | `Space_Mode` `Distance_Default` (stock 1000 of 200..1900, zoom 0.470588) | Authored `Distance_Default` x 1.2, clamped to the authored `Distance_Min`..`Distance_Max` (stock 1200, zoom 0.588235294) |
 
 - **Land tilt.** Owner: "I want the tilt on land battles as well, even though it's not in the
   basegame." When the loaded `Land_Mode` rate is 0, the land bridge tilts at
@@ -525,64 +525,28 @@ project features, not fidelity gaps.
   target, never looks up from under the terrain, and near-horizontal is as low as it goes.
   This is the land range the earlier project controls (land camera speed and free orbit) already used. The terrain
   clearance still raises the pitch when the eye would go below `Min_Height_Above_Terrain`.
-- **Opening distance.** Owner: "I might put the standard zoom a bit further out." Both
-  `coruscant-space-map-camera.xml` and `coruscant-live-session-camera.xml` open at 1200, 20%
-  further than FoC's 1000 and 22% of the way to `Distance_Max`, so the two space cameras
-  start and middle-click reset alike (the live camera was 600 before). The Empire live config also opens at 1200. The duel config uses zoom 0.411765 (about 841 with the overridden range), an authored framing for both ships and their shots. The XML constants are unchanged.
-  Views without a map camera config (fixed captures, FoC comparisons) keep FoC's
-  `Distance_Default`.
+- **Opening distance (not retail) (legacy EAWR-348).** Owner: "I might put the standard zoom a bit further out."
+  `coruscant-space-map-camera.xml`, `coruscant-live-session-camera.xml` and
+  `coruscant-empire-live-session-camera.xml` say `<initial zoom="owner-opening">`, and the
+  generated skirmish and campaign cameras do the same. The viewer resolves it from the effective
+  `Space_Mode` constants: `Distance_Default` x `owner_opening_distance_ratio` (1.2,
+  `apps/viewer/src/map_camera.hpp`), clamped to `Distance_Min`..`Distance_Max`. The opening is the
+  zoom whose effective distance (the camera's own: `Distance_Spline` when `Use_Splines` is set,
+  the linear range otherwise) equals that target, so a spline mod opens at the same distance; a
+  spline that is not monotonic or cannot reach the target clamps to the nearest end and the
+  viewer logs one line naming the mod's values. Stock data gives 1000 x 1.2 = 1200 (zoom 0.588235294, the same float the configs
+  pinned before); a mod's own `Distance_Default` and range move it (default 1500 opens at 1800, a
+  default past the range opens at the nearest limit). Start and middle-click reset share it (the
+  live camera was 600 before this deviation (legacy EAWR-348)). The interim chief decision of 2026-12-01 keeps this deviation
+  relative to the data; the owner may still drop it. The duel, hero and synthetic configs keep their
+  own numeric framing zooms. `--eawr-camera-zoom` replaces the opening as before. Views without a
+  map camera config (fixed captures, FoC comparisons) keep FoC's `Distance_Default`.
 
 <a id="project-deviation-owner-390-close-zoom"></a>
 
-## Project deviation (owner, closer space-camera zoom): close zoom
+## Authored space camera
 
-Owner: "for space battles the max zoom in level should be increased so i can get better detail
-on ships". The Coruscant and synthetic space configs carry a `constant_overrides` block (source
-`space-camera-owner-deviations`) that lowers `Distance_Min` from FoC's 200 to 100 and, by a second owner
-decision, `Pitch_Min` from -10 to -60 (see [depth floor](#depth-floor-owner-390--60)).
-
-| Behaviour | FoC | Project |
-|---|---|---|
-| Space map and live battle closest distance | `Space_Mode` `Distance_Min` 200 | 100 |
-| Pan speed at the closest distance | 1000 (`Tactical_Min_Scroll_Speed`) at 200 | 823.5 at 100; FoC's line through 200..1900 |
-| Space Ctrl + middle drag lowest tilt | `Space_Mode` `Pitch_Min` -10 | -60 (`Pitch_Max` stays 85) |
-
-- **Why 100.** The M2 roster's world sizes (model bounding box times `Scale_Factor`): the
-  corvette is about 84 long (bounding radius 47), the Tartan 126 (70), the Nebulon-B 220 (131),
-  the Acclamator 395 (218). With FoC's 55-degree vertical field of view the frame is about
-  1.04 x distance tall, so at 100 the corvette, the smallest capital ship, spans about 80% of
-  the frame height, and the Tartan and Nebulon-B overfill it. At 200 FoC shows the corvette at
-  40%. Centred on a corvette or Tartan the eye stays 30 to 50 units outside its bounding
-  sphere, well beyond `Near_Clip` 10; larger ships can be clipped by the near plane at close
-  range, as the Acclamator already is at FoC's 200.
-- **Pan speed.** FoC lerps pan speed between the scroll speeds over the distance range. A lower
-  `Distance_Min` alone would raise the speed at every distance; overriding
-  `Tactical_Min_Scroll_Speed` to 823.529412 (1000 - 3000/17) keeps FoC's exact line from 200 to
-  1900 and extends it below.
-- **What stays FoC's.** `Distance_Max` 1900, the 1200 opening (land tilt and space zoom defaults, now zoom 0.611111),
-  `Distance_Per_Mouse_Unit` 500 (the 100..200 band is one wheel detent), the pitch
-  (`Space_Mode` has no zoom-linked pitch: `Pitch_Per_Zoom_Unit` 0 and
-  `Pitch_Zoom_Begin_Fraction` -1, so it stays 50 at any distance), `Pitch_Max`, the field of
-  view and `Near_Clip`. The ship models in the M2 battle have no LOD meshes, and the map
-  renderer has no distance LOD. Shots, particles, fog and picking are world-space and need no
-  change. Views without a config keep FoC's range.
-
-<a id="depth-floor-owner-390--60"></a>
-
-### Depth floor (owner, closer space-camera zoom): -60
-
-Owner, reporting "a floor level i can't go under" with the middle button, then deciding: "Allow
-about -60°". FoC's floor is `Space_Mode` `Pitch_Min` -10: the FoC debug build clamps the tilt
-to `Pitch_Min`..`Pitch_Max` in both the tilt handler and every per-frame state clamp, and its
-translate moves the camera location in the ground plane only, so a FoC eye sits at most
-distance x sin 10 degrees under the battle plane (208 at 1200). Middle-button camera controls had adopted that range;
-before it the project allowed -89. Both Coruscant space configs now override `Pitch_Min` to -60,
-so a Ctrl + middle drag goes down to 60 degrees under the horizon: the eye sits at most distance
-x sin 60 under the plane (87 at 100, 1039 at 1200, 1645 at 1900). `Pitch_Max` stays 85 and a
-plain middle drag still translates only in the plane. The middle click and `Home` reset the
-tilt to `Pitch_Default` 50 as before. The land range (5..85) is unchanged. Views from below were
-checked at 100, 1200 and 1900 on the space map and in the live battle (hull faces, the sky and
-nebula, the planet, the live fog; eye check under closer space-camera zoom).
+The owner directed on 2026-11-30 23:50 that the authored camera be used. Space zoom, pitch and scroll speed come from effective TacticalCameras and GameConstants data, including mod overrides. Stock FoC sets the minimum distance to 200, minimum pitch to -10 and minimum scroll speed to 1000. The earlier wider range would be an opt-in Tweaks option if requested later.
 
 <a id="map-constant-overrides-and-precedence-p1-30-work-item-1"></a>
 
@@ -598,7 +562,7 @@ A land or space map camera config may end with one optional block after `<bindin
 ```
 
 The block is self-versioned, so the root `version` of either config schema keeps its meaning.
-A config without the block parses and resolves exactly as before. The committed space map, live-session, Empire live-session, duel, hero-beams, hero-targets and synthetic space configs carry overrides. Each sets `Distance_Min` 100, `Tactical_Min_Scroll_Speed` 823.529412, `Pitch_Min` -60 and `Tactical_Overview_Clicks` 5. The config parser handles the overview count separately from `camera::apply_map_overrides`. Land and free configs carry no block.
+A config without the block parses and resolves exactly as before. The committed space map, live-session, Empire live-session, duel, hero-beams, hero-targets and synthetic space configs carry overrides. Each sets `<override tag="Tactical_Overview_Clicks" value="half"/>` (owner deviation, not retail) (legacy EAWR-413): each overview stage takes half of `Space_Mode`'s own `Tactical_Overview_Clicks`, rounded half up and at least 1 (`owner_overview_clicks`; stock 10 -> 5, a mod's 7 -> 4, 1 stays 1). A fixed count is refused, so a mod's count always counts. The generated skirmish and campaign cameras apply the same rule. Camera constants remain data-authored. The config parser handles the overview policy separately from `camera::apply_map_overrides`. Land and free configs carry no block.
 
 **Precedence, lowest to highest.** This is project policy. TED map loading has not established any
 retail per-map camera override format, so nothing here claims to be original precedence.

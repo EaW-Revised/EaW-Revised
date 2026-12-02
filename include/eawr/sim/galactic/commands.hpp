@@ -45,10 +45,12 @@ inline constexpr std::uint16_t invasion_accept = 16; // coordinator-reserved, GC
 inline constexpr std::uint16_t gui_click = 17; // WST-37: a clicked HUD component raised as a story event (provisional number, coordinator to confirm)
 inline constexpr std::uint16_t corruption_dialog_opened = 18; // WGCH-121
 inline constexpr std::uint16_t seat_admit = 19; // #7869: a human seat joins a loaded save (load prologue only; GC lane 2026-11-18)
-inline constexpr std::uint16_t first_reserved = 20;
+inline constexpr std::uint16_t debug_console = 20; // DC-3 #8377: one typed debug envelope {verb, version, args}; replaces one-opcode-per-cheat
+inline constexpr std::uint16_t first_reserved = 21;
 inline constexpr std::uint16_t last_reserved = 61;
 inline constexpr std::uint16_t debug_set_planet_owner = 62;
 inline constexpr std::uint16_t debug_set_fleet_orbit = 63;
+inline constexpr std::uint16_t story_speech_done = 64; // WST-109: a story speech line finished (GC allocation 12-01; 20 is debug_console)
 } // namespace session_opcodes
 
 // Galactic-layer opcodes, coordinator-reserved as one block: additions below, remaining IDs kept for the
@@ -321,9 +323,25 @@ struct CorruptionDialogOpened {
     PlanetId planet{};
     friend bool operator==(const CorruptionDialogOpened&, const CorruptionDialogOpened&) = default;
 };
+// DC-3 #8377: the one typed debug envelope. Parsing and name resolution happen on the issuing machine; the wire carries
+// the verb id, its version and fixed-size typed args (at most 256 bytes). Applied only where the agreed setup permits
+// (debug_console.hpp); the verbs are a numbered registry (docs/registries/console-verbs.json).
+struct DebugConsoleCommand {
+    std::uint16_t verb{};
+    std::uint8_t version{1};
+    std::vector<std::uint8_t> args;
+    friend bool operator==(const DebugConsoleCommand&, const DebugConsoleCommand&) = default;
+};
 struct GuiClick {
     std::string component;
     friend bool operator==(const GuiClick&, const GuiClick&) = default;
+};
+// WST-109: the presentation's report that a story speech line (story::SpeechLine::line) finished playing or could not start.
+// Every peer decides it at the agreed tick: the line leaves the queue only while it is still the front one, so a report for a
+// line that was killed meanwhile, or that another seat reported first, changes nothing.
+struct StorySpeechDone {
+    std::uint64_t line{};
+    friend bool operator==(const StorySpeechDone&, const StorySpeechDone&) = default;
 };
 
 struct PrepareBlackMarket {
@@ -390,7 +408,8 @@ using CommandPayload =
         SaveRequest, PostLoadFixup, SeatAdmit, CreateFleet, AddFleetMembers, RemoveFleetMembers, MergeFleets, SetFleetOrbitSlot,
         ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
-        LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened>;
+        LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
+        StorySpeechDone>;
 
 struct CommandOrderKey {
     std::uint64_t tick{};

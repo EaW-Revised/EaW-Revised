@@ -172,12 +172,13 @@ def infer_v1_plugins(data: bytes, begin: int, end: int) -> tuple[Counter[int], i
         result[26 if integer(0x08) else 27] += 1
         ground = integer(0x2F)
         result[21 if ground == 1 else 19] += 1
+        # PS-54: heat, then kite, then XY plane (as alo_particles.cpp picks the family).
         if integer(0x3B):
             result[38] += 1
-        elif integer(0x2E):
-            result[28] += 1
         elif integer(0x41):
             result[52] += 1
+        elif integer(0x2E):
+            result[28] += 1
         else:
             result[22] += 1
         conversion_only["KeyedChannelColor"] += 1

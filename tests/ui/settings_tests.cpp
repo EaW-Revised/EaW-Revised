@@ -21,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -332,10 +333,13 @@ void test_selection_hotkeys() {
             const auto chord = ui::selection_chord_for(letter, ctrl);
             expect(chord == (ctrl ? "Ctrl+" : "") + std::string(1, letter), "chord text of a physical letter");
             // Every chord the ability map holds is refused.
-            if (ui::ability_hotkey(letter, {false, ctrl, false})) expect(!ui::selection_chord_usable(chord), "ability chords reserved");
+            const ui::KeyChord held{ctrl, false, false, std::string_view(&letter, 1)};
+            if (ui::ability_hotkey(ui::PlayerSettings{}, held)) expect(!ui::selection_chord_usable(chord), "ability chords reserved");
             if (!ui::selection_chord_usable(chord)) continue;
-            expect(!ui::ability_hotkey(letter, {false, ctrl, false}), "usable chords do not shadow abilities");
-            expect(ctrl || std::string_view("FGMERTBKCIPWASDUXVH").find(letter) == std::string_view::npos,
+            expect(!ui::ability_hotkey(ui::PlayerSettings{}, held), "usable chords do not shadow abilities");
+            // #9031: bare letters of rows with a consumer and the camera preset stay reserved; rows without a
+            // consumer (NEXT_UNIT F, RETREAT E, ...) reserve nothing (KM-B3).
+            expect(ctrl || std::string_view("GMTKWASDUXVH").find(letter) == std::string_view::npos,
                 "usable bare chords do not shadow commands or the camera preset");
         }
     }
@@ -349,8 +353,14 @@ void test_selection_hotkeys() {
         && ui::selection_chord_status(settings, 0, "Q") == ui::SelectionChordStatus::duplicate
         && ui::selection_chord_status(settings, 0, "Shift+Q") == ui::SelectionChordStatus::malformed
         && ui::selection_chord_status(settings, 0, "Ctrl+W") == ui::SelectionChordStatus::ok, "capture status");
-    expect(!ui::set_selection_key(settings, 0, "E") && !ui::set_selection_key(settings, 0, "Ctrl+E")
+    expect(!ui::set_selection_key(settings, 0, "G") && !ui::set_selection_key(settings, 0, "Ctrl+E")
         && !ui::set_selection_key(settings, 0, "Shift+Q"), "reserved chords rejected");
+    {
+        // #9031 KM-B3: E (RETREAT) has no consumer in this build, so it reserves nothing.
+        auto freed = settings;
+        expect(ui::selection_chord_usable("E") && ui::selection_chord_usable("F") && ui::selection_chord_usable("B")
+            && ui::set_selection_key(freed, 0, "E"), "rows without a consumer reserve nothing");
+    }
     expect(!ui::set_selection_key(settings, 0, "Q"), "duplicate binding rejected");
     expect(ui::selection_key(settings, 0) == "Ctrl+Q", "failed edit preserves binding");
     expect(ui::set_selection_key(settings, 0, "Ctrl+Y"), "all binding editable");
@@ -904,6 +914,7 @@ void test_round_trip() {
     changed.gameplay.abilities_autofire = false;
     changed.gameplay.delay_tooltips = true;
     changed.gameplay.gc_battle_colours = 1;
+    changed.gameplay.unit_icon_colours = 1;
     changed.gameplay.battle_audio_voices = 3;
     changed.network.port = 4000;
     changed.network.allow_upnp = false;
@@ -917,13 +928,22 @@ void test_round_trip() {
     expect(ui::serialize_settings(loaded.settings) == ui::serialize_settings(changed),
            "the text form is stable across a load");
     expect(ui::battle_audio_voice_pool(1) == 32 && ui::battle_audio_voice_pool(2) == 64 && ui::battle_audio_voice_pool(3) == 128
-               && ui::battle_audio_voice_pool(4) == 256 && ui::battle_audio_voice_pool(0) == ui::battle_audio_auto_voices
-               && ui::battle_audio_voice_pool(-1) == ui::battle_audio_auto_voices && ui::battle_audio_voice_pool(9) == ui::battle_audio_auto_voices,
-           "the battle sound channel choices map to 32/64/128/256 and Auto");
-    expect(ui::battle_audio_voice_pool(5) == 128 && ui::battle_audio_voice_pool(6) == 256 && ui::battle_audio_scaled_limits(5)
-               && ui::battle_audio_scaled_limits(6) && !ui::battle_audio_scaled_limits(0) && !ui::battle_audio_scaled_limits(4),
-           "only the two scaled choices scale the per-sound limits");
-    expect(ui::PlayerSettings{}.gameplay.battle_audio_voices == 0, "the sound channels default to Auto");
+               && ui::battle_audio_voice_pool(4) == 256 && ui::battle_audio_voice_pool(0) == ui::battle_audio_default_voices
+               && ui::battle_audio_voice_pool(-1) == ui::battle_audio_default_voices && ui::battle_audio_voice_pool(9) == ui::battle_audio_default_voices,
+           "the battle sound channel choices map to 32/64/128/256 and the default");
+    for (const auto [old_value, expected] : {std::pair{5, 3}, std::pair{6, 4}}) {
+        const auto loaded_old = ui::parse_settings("eawr-settings 1\ngameplay.battle_audio_voices=" + std::to_string(old_value) + "\n");
+        expect(loaded_old.settings.gameplay.battle_audio_voices == expected
+                   && ui::battle_audio_voice_pool(old_value) == ui::battle_audio_voice_pool(expected),
+               "legacy scaled sound settings migrate to the same plain channel count");
+        expect(ui::parse_settings(ui::serialize_settings(loaded_old.settings)).settings.gameplay.battle_audio_voices == expected,
+               "the migrated channel count survives saving and reloading");
+    }
+    expect(ui::battle_audio_choice_index(0) == 2 && ui::battle_audio_choice_index(5) == 2
+               && ui::battle_audio_choice_index(6) == 3 && ui::battle_audio_choice_value(2) == 3,
+           "the four visible sound choices represent the stored counts");
+    expect(ui::PlayerSettings{}.gameplay.battle_audio_voices == 0, "the sound channels default to 128");
+    expect(ui::PlayerSettings{}.gameplay.unit_icon_colours == 0, "#9033: unit icons in battle default to the retail tint");
     expect(ui::parse_settings(ui::serialize_settings(ui::PlayerSettings{})).settings == ui::PlayerSettings{},
            "the defaults round-trip");
 }
@@ -1047,8 +1067,10 @@ void test_clamping() {
            "sizes are held to the display bounds");
     expect(wild.video.detail_level == 3 && wild.video.detail[0] == -1, "detail values are held");
     expect(wild.video.texture_mip_drop == 4, "GM-04: mip detail is held to the supported drop range");
-    expect(wild.gameplay.tactical_speed == 4 && wild.gameplay.strategic_speed == 0 && wild.gameplay.scroll_stop == 9,
-           "ST-G1: speeds and scroll stops are held to their steps");
+    expect(wild.gameplay.tactical_speed == 4 && wild.gameplay.scroll_stop == 9,
+           "ST-G1: the tactical speed and scroll stops are held to their steps");
+    expect(wild.gameplay.strategic_speed == ui::speed_step_default,
+           "#9031: an out-of-range galactic speed step goes back to the default (retail leaves the speed unchanged, WGM-119)");
     expect(wild.network.port == 65535 && wild.network.quickmatch_default == 2 && wild.network.lobby_locale == -1,
            "network values are held");
     expect(wild.keys.size() == 1 && wild.keys.count("ok") == 1, "invalid key bindings are dropped");
@@ -1080,6 +1102,27 @@ void test_option_status() {
     expect(ui::project_key_for("IDC_EDIT_SELECT_ALL") == "Ctrl+A" && ui::project_key_for("IDC_EDIT_GROUP_7_SELECT") == "7"
                && ui::project_key_for("IDC_EDIT_STOP") == "S" && ui::project_key_for("IDC_EDIT_SPRINT").empty(),
            "ST-K2: the keyboard page shows the project's keys, blank where there is none");
+}
+
+void test_galactic_speed_setting() {
+    // #9031: the galactic speed slider is honoured; its five steps and 1x default are the tactical slider's (TM-01).
+    const ui::OptionStatus* status = ui::find_option_status("IDC_STRATEGIC_GAME_SPEED_SLIDER");
+    expect(status != nullptr && status->honoured && status->reason.empty(), "#9031: the galactic speed slider is honoured");
+    expect(ui::GameplaySettings{}.strategic_speed == ui::speed_step_default && ui::speed_step_count == 5,
+           "#9031: five galactic steps, the default the middle one");
+    for (int step = 0; step < ui::speed_step_count; ++step) {
+        ui::PlayerSettings changed;
+        changed.gameplay.strategic_speed = step;
+        const ui::SettingsLoad loaded = ui::parse_settings(ui::serialize_settings(changed));
+        expect(loaded.settings.gameplay.strategic_speed == step, "#9031: every galactic step round-trips: " + std::to_string(step));
+    }
+    for (const char* stored : {"9", "5", "-1"}) {
+        const ui::SettingsLoad loaded =
+            ui::parse_settings(std::string("eawr-settings 1\ngameplay.strategic_speed=") + stored + "\naudio.speech=60\n");
+        expect(loaded.settings.gameplay.strategic_speed == ui::speed_step_default && loaded.settings.audio.speech_percent == 60,
+               std::string("#9031: an out-of-range galactic step loads as the default: ") + stored);
+        expect(has_note(loaded, "gameplay.strategic_speed"), std::string("#9031: the ignored step is noted: ") + stored);
+    }
 }
 
 void test_particle_detail_setting() {
@@ -1329,6 +1372,9 @@ void test_build_tray_key() {
 // console's own input line types and what the game and the build tray already use.
 void test_developer_console_settings() {
     ui::PlayerSettings settings;
+    expect(settings.gameplay.developer_console_height_permille == 250, "console height defaults to one quarter");
+    settings.gameplay.developer_console_height_permille = 625;
+    expect(ui::parse_settings(ui::serialize_settings(settings)).settings.gameplay.developer_console_height_permille == 625, "console height round trips");
     expect(settings.gameplay.developer_console, "the console is on by default (owner decision D1)");
     expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.developer_console, "an absent setting keeps the console on");
     for (const bool enabled : {false, true}) {
@@ -1414,6 +1460,7 @@ int main() {
     test_garbage();
     test_clamping();
     test_option_status();
+    test_galactic_speed_setting();
     test_particle_detail_setting();
     test_resolution_choices();
     test_window_placement();

@@ -751,16 +751,16 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
     }
     const auto count = std::min(candidates.size(), static_cast<std::size_t>(choice.unit_count));
     if (count && candidates.front().consume && !candidates.front().named) {
+        // WGCH-212: a 15-bit draw (the weight is four times it over 32767); equal weights consume the larger identity first.
         for (auto& candidate : candidates) {
             auto draw = economy_draw(*economy_corruption, setup.seed);
             if (!draw) { failed = true; return; }
-            candidate.weight = static_cast<std::uint32_t>(draw.value().raw() * 5 / Fixed::scale);
+            candidate.weight = static_cast<std::uint32_t>(draw.value().raw() * 32768 / Fixed::scale);
         }
         dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
-        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.weight > b.weight; });
-        // U-03: unresolved selected or boundary tie never invents an ID ordering.
-        for (std::size_t i = 1; i < candidates.size() && i <= count; ++i)
-            if (candidates[i - 1].weight == candidates[i].weight) return reject();
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            return a.weight != b.weight ? a.weight > b.weight : a.removal > b.removal;
+        });
     }
     if (count && candidates.front().consume && candidates.front().named && candidates.size() != 1) return reject(); // named-instance ambiguity seam
     for (std::size_t i = 0; i < count; ++i) {
@@ -808,6 +808,13 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
         if (!started) { failed = true; return; }
         if (!started.value()) { touch_abilities(); return reject(); }
         ++usage->uses[static_cast<std::size_t>(choice.type)];
+        // WST-116: a human's land mission on the timed route (WGCH-198) is played as won for its story.
+        const auto* buyer = economy_corruption ? find(economy_corruption->players, actor.owner, [](const auto& r) { return r.player; }) : nullptr;
+        if (ability_story_handler && choice.mode == 1 && !choice.map.empty() && !choice.script.empty() && buyer && buyer->human
+            && !setup.ability_host->multiplayer && !setup.ability_host->fast_corruption) {
+            AbilityStoryNotice skipped{AbilityStoryNotice::Kind::land_mission_skipped, actor.owner, prepared.planet, 0, choice.script};
+            if (auto told = ability_story_handler(skipped); !told) { failed = true; return; }
+        }
     }
     if (auto consumed = ability_consumption_handler(*defeat); !consumed) { failed = true; return; }
     auto* retained = find(ability_host->preparations, actor.id, [](const auto& r) { return r.actor; }); retained->open = false;

@@ -30,12 +30,28 @@ struct BattleMessageLooks {
     double strategic_countdown_x{0.005};            // xml-fallback: GUI_Strategic_Countdown_Timers_Screen_X, a share of the width; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
     double strategic_countdown_y{0.02};             // xml-fallback: GUI_Strategic_Countdown_Timers_Screen_Y, a share of the height; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
     double strategic_countdown_spacing{0.05};       // xml-fallback: GUI_Strategic_Countdown_Timers_Screen_Spacing, a share of the height; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
+    // #9082: the command bar's default face and size. FoC's text components without a Font_Name draw in this face
+    // (debug build, docs/behaviour/hud-command-bar.md HCB-78).
+    std::string command_bar_font{"EmpireAtWar-Medium"}; // xml-fallback: Command_Bar_Default_Font_Name; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
+    std::int32_t command_bar_font_size{7};              // xml-fallback: Command_Bar_Default_Font_Size; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
+    std::string text_button_font{"EmpireAtWar-Medium"}; // xml-fallback: Text_Button_Default_Font_Name; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
+    std::int32_t text_button_font_size{7}; // xml-fallback: Text_Button_Default_Font_Size; load: src/presentation/ui/battle_messages.cpp#battle_message_looks
     std::vector<core::Diagnostic> diagnostics;
 };
 
 [[nodiscard]] BattleMessageLooks battle_message_looks(const data::XmlNode& constants_root);
 // Reads data/xml/gameconstants.xml.
 [[nodiscard]] BattleMessageLooks battle_message_looks(const vfs::Vfs& filesystem);
+
+// #9082 (HCB-78): the face and point size a command-bar text component draws in. Its first Font_Name and its
+// Font_Point_Size; without a Font_Name the type-specific default face and size; a missing component uses the command bar default. A component
+// with a face but no point size takes the default size (unverified: FoC keeps the component's own unset size).
+struct ComponentFont {
+    std::string face;
+    std::int32_t point_size{};
+};
+[[nodiscard]] ComponentFont command_component_font(const data::ui::CommandBarComponent* component,
+                                                   const BattleMessageLooks& looks);
 
 // WGEP-173: one line of the strategic map's production countdown: the type's countdown label, a space, then the front's
 // remaining seconds as MM:SS (minutes and seconds each two digits, whole seconds truncated; a negative value reads 00:00).

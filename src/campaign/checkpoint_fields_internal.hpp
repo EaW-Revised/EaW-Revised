@@ -5,6 +5,14 @@
 
 namespace eawr::sim::galactic::checkpoint_detail {
 
+template <> struct Fields<::eawr::campaign::GameSession::StoryBattleRequest> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.planet, v.invader, v.defender, v.map, v.plot, v.options); }
+};
+
+template <> struct Fields<::eawr::campaign::PendingLandMission> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.request, v.planet, v.invader, v.defender, v.attacker, v.plot); }
+};
+
 template <> struct Fields<::eawr::campaign::Arbitration> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.route, v.forced_tactical, v.overrun);

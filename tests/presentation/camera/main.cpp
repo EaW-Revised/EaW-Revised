@@ -16,6 +16,7 @@
 #include "../../support/check.hpp"
 #include "eawr/presentation/camera/camera.hpp"
 #include "eawr/presentation/camera/input.hpp"
+#include "eawr/presentation/camera/strategic_scroll.hpp"
 
 #include <array>
 #include <cmath>
@@ -632,6 +633,156 @@ void test_mode_names_match_the_xml_definitions() {
     expect(camera::to_string(camera::Mode::space) == "space", "space mode string");
 }
 
+// WGUI-140 / WGUI-141: the galaxy map's strategic scroll. Stock constants 80, 400, 2, 50 and factors 0.08, 1.5.
+camera::StrategicScrollConstants strategic_stock() { return {80.0F, 400.0F, 2.0F, 50.0F, 0.08F, 1.5F}; }
+
+camera::StrategicScrollInput strategic_input(const double delta, const int key_right = 0, const int key_forward = 0) {
+    camera::StrategicScrollInput input;
+    input.cursor_x = 640.0F;
+    input.cursor_y = 360.0F;
+    input.width = 1280.0F;
+    input.height = 720.0F;
+    input.key_right = key_right;
+    input.key_forward = key_forward;
+    input.delta_seconds = delta;
+    return input;
+}
+
+// World units panned to the right while `frames` frames of the input pass.
+double strategic_travel(const camera::StrategicScrollConstants& constants, camera::StrategicScrollState& state,
+                        const int frames, const camera::StrategicScrollInput& input) {
+    double total = 0.0;
+    for (int frame = 0; frame < frames; ++frame) total += camera::strategic_scroll_step(constants, input, state).right;
+    return total;
+}
+
+void test_strategic_scroll_speed_formula() {
+    const auto constants = strategic_stock();
+    const auto speed_of = [&](const double penetration, const bool fullscreen) {
+        return static_cast<float>(camera::strategic_direction_speed(constants, penetration, fullscreen));
+    };
+    expect(close(speed_of(0.0, false), 0.0F), "no penetration scrolls nowhere");
+    expect(close(speed_of(50.0, false), 400.0F), "full off-screen penetration is the maximum");
+    expect(close(speed_of(25.0, false), 240.0F), "half penetration is the middle speed");
+    expect(close(speed_of(500.0, false), 400.0F), "penetration is clamped to the off-screen region");
+    expect(close(speed_of(2.0, false), 92.8F), "the pixel at the edge is a small penetration");
+    expect(close(speed_of(1.0, true), 240.0F), "fullscreen uses min+(max-min)/2 for any penetration");
+    expect(close(speed_of(0.0, true), 0.0F), "fullscreen still needs a nonzero direction");
+
+    auto input = strategic_input(0.0, 1, 0);
+    auto speed = camera::strategic_requested_speed(constants, input);
+    expect(close(static_cast<float>(speed.right), 400.0F) && close(static_cast<float>(speed.forward), 0.0F),
+           "a held key is full penetration");
+    speed = camera::strategic_requested_speed(constants, strategic_input(0.0, 0, 1));
+    expect(close(static_cast<float>(speed.forward), 480.0F), "source Y is multiplied by 1.2");
+    input = strategic_input(0.0);
+    input.cursor_x = 0.0F;
+    speed = camera::strategic_requested_speed(constants, input);
+    expect(close(static_cast<float>(speed.right), -92.8F), "the left edge scrolls left by the edge penetration");
+    input.cursor_x = 1279.0F;
+    speed = camera::strategic_requested_speed(constants, input);
+    expect(close(static_cast<float>(speed.right), 92.8F), "the right edge scrolls right");
+    input.cursor_x = 0.0F;
+    input.key_right = 1;
+    speed = camera::strategic_requested_speed(constants, input);
+    expect(close(static_cast<float>(speed.right), 400.0F - 92.8F), "opposing directions subtract");
+    input = strategic_input(0.0);
+    input.cursor_x = 0.0F;
+    input.pointer_scroll = false;
+    speed = camera::strategic_requested_speed(constants, input);
+    expect(close(static_cast<float>(speed.right), 0.0F), "a pointer that does not feed the map scrolls nothing");
+}
+
+void test_strategic_pointer_far_outside_feeds_nothing() {
+    const auto constants = strategic_stock(); // off-screen region 50
+    const auto speed_at = [&](const double x, const double y) {
+        auto input = strategic_input(0.0);
+        input.cursor_x = static_cast<float>(x);
+        input.cursor_y = static_cast<float>(y);
+        return camera::strategic_requested_speed(constants, input);
+    };
+    expect(speed_at(640.0, 360.0).right == 0.0 && speed_at(640.0, 360.0).forward == 0.0, "the middle of the window scrolls nothing");
+    expect(speed_at(0.0, 360.0).right < 0.0 && speed_at(1279.0, 360.0).right > 0.0, "inside the window the edges scroll");
+    expect(speed_at(-50.0, 360.0).right < 0.0 && speed_at(1330.0, 360.0).right > 0.0, "up to the off-screen region outside still scrolls");
+    expect(speed_at(-51.0, 360.0).right == 0.0 && speed_at(1331.0, 360.0).right == 0.0 && speed_at(-5000.0, 360.0).right == 0.0,
+        "beyond the off-screen region the pointer feeds nothing (a cursor on another monitor does not pan the map)");
+    expect(speed_at(640.0, -51.0).forward == 0.0 && speed_at(640.0, 771.0).forward == 0.0, "the same on the vertical axis");
+    // Per axis, as the tactical edge scroll: a pointer inside the left band but far above the window still scrolls left only.
+    const auto mixed = speed_at(-10.0, -200.0);
+    expect(mixed.right < 0.0 && mixed.forward == 0.0, "the off-screen rule is per axis");
+    expect(speed_at(std::nan(""), 360.0).right == 0.0, "a non-finite pointer feeds nothing");
+}
+
+// The data factors apply once per call (per rendered frame, WGUI-141), so the ramp and the coast last as many frames as the stock
+// factors give (Scroll_Acceleration_Factor 0.08: 13 frames to full speed; Scroll_Deceleration_Factor 1.5 and the 0.1 stop) and shorten
+// in seconds as the frame rate rises. The retail galaxy pan measured at about 300 frames per second: full speed and standstill
+// each within about a twentieth of a second.
+void test_strategic_smoothing_is_per_frame() {
+    const auto constants = strategic_stock();
+    for (const int fps : {60, 144, 300}) {
+        const double delta = 1.0 / fps;
+        auto input = strategic_input(delta, 1, 0);
+        camera::StrategicScrollState state;
+        int to_full = 0;
+        const double wanted = 400.0 * delta; // the stock maximum for one call
+        while (to_full < 100 && camera::strategic_scroll_step(constants, input, state).right < wanted - 1e-9) ++to_full;
+        expect(to_full == 12, "the stock 0.08 factor reaches full speed on the 13th call at any frame rate (frame " + std::to_string(fps) + ")");
+        const auto idle = strategic_input(delta);
+        int to_stop = 0;
+        while (to_stop < 100 && camera::strategic_scroll_step(constants, idle, state).right != 0.0) ++to_stop;
+        // from `wanted` the retained vector falls by 1.5 per call until it is under 0.1 (the stop), so the coast is a few calls
+        expect(to_stop >= 1 && to_stop < 30, "the release clears the retained vector after a bounded number of calls");
+        expect(to_stop * delta < 0.4, "the coast is short in seconds");
+    }
+    // At the retail frame rate (about 300 per second) the ramp is 13 frames and the stop under 10: about 0.04 and 0.03 s.
+    camera::StrategicScrollState state;
+    const auto retail_rate = strategic_input(1.0 / 300.0, 1, 0);
+    int frames = 0;
+    while (frames < 100 && camera::strategic_scroll_step(constants, retail_rate, state).right < 400.0 / 300.0 - 1e-9) ++frames;
+    expect(static_cast<double>(frames + 1) / 300.0 < 0.05, "at 300 frames per second a held key reaches full speed in under 0.05 s");
+}
+
+void test_strategic_scroll_travel_and_smoothing() {
+    const auto constants = strategic_stock();
+    const double unit = 1.0; // WGUI-58: the requested vector is added to the camera as it is
+    camera::StrategicScrollState state;
+    // Steady speed: the 400 stock maximum, over a full second after the ramp.
+    auto input = strategic_input(1.0 / 60.0, 1, 0);
+    static_cast<void>(strategic_travel(constants, state, 60, input));
+    const double steady = strategic_travel(constants, state, 60, input);
+    expect(std::abs(steady - 400.0 * unit) < 1.0, "a held key pans the stock maximum per second");
+    camera::StrategicScrollState fresh;
+    expect(strategic_travel(constants, fresh, 6, input) < 0.5 * 0.1 * 400.0 * unit, "the first tenth of a second is still ramping up");
+
+    camera::StrategicScrollState full;
+    input.fullscreen = true;
+    static_cast<void>(strategic_travel(constants, full, 60, input));
+    expect(std::abs(strategic_travel(constants, full, 60, input) - 240.0 * unit) < 1.0, "fullscreen key pan is min+(max-min)/2");
+    input.fullscreen = false;
+
+    camera::StrategicScrollState doubled;
+    input.profile_scale = 2.0;
+    static_cast<void>(strategic_travel(constants, doubled, 60, input));
+    expect(std::abs(strategic_travel(constants, doubled, 60, input) - 2.0 * steady) < 2.0, "the profile scroll scale multiplies the pan");
+    camera::StrategicScrollState floored;
+    input.profile_scale = 0.0;
+    static_cast<void>(strategic_travel(constants, floored, 60, input));
+    expect(std::abs(strategic_travel(constants, floored, 60, input) - 0.1 * steady) < 0.5, "the profile scale floor is 0.1");
+
+    camera::StrategicScrollState capped, reference;
+    expect(std::abs(strategic_travel(constants, capped, 1, strategic_input(30.0, 1, 0))
+                    - strategic_travel(constants, reference, 1, strategic_input(1.0, 1, 0))) < 1e-9,
+           "elapsed time is capped at one second");
+
+    // Release: the retained vector decays and clears; the coast is short but not instant.
+    camera::StrategicScrollState coast = state;
+    const auto idle = strategic_input(1.0 / 60.0);
+    const double coasted = strategic_travel(constants, coast, 120, idle);
+    expect(coasted > 0.0 && coasted < 0.1 * steady, "release coasts a little: under a tenth of the full-speed second");
+    const auto after = camera::strategic_scroll_step(constants, idle, coast);
+    expect(after.right == 0.0 && after.forward == 0.0, "the retained vector clears once both axes are below the stop");
+}
+
 } // namespace
 
 int main() {
@@ -655,6 +806,10 @@ int main() {
     test_eye_position_geometry();
     test_field_of_view_is_foc_horizontal_on_4_3();
     test_mode_names_match_the_xml_definitions();
+    test_strategic_scroll_speed_formula();
+    test_strategic_pointer_far_outside_feeds_nothing();
+    test_strategic_smoothing_is_per_frame();
+    test_strategic_scroll_travel_and_smoothing();
     if (failures != 0) {
         std::cerr << failures << " camera contract failure(s)\n";
         return EXIT_FAILURE;

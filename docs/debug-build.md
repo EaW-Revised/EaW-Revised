@@ -18,7 +18,7 @@ can name the exact function; use the normal player zip to play.
   the scanners and benchmarks), also in the Debug configuration, each with its `.pdb`.
 
 The folder is laid out like the player zip: double-click `EAWR.exe`, which starts the bundled Godot with the
-debug viewer extension in `project\bin`. Everything in [the player guide](README.md) applies, including where
+debug viewer extension in `project\bin`. Everything in [the player guide](player-guide.md) applies, including where
 settings and logs are written and that the download is not code-signed.
 
 ## Reporting a crash

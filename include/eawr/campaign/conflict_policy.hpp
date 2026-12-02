@@ -85,6 +85,8 @@ using RaidRules = sim::galactic::RaidRules;
 [[nodiscard]] bool raid_capable(std::span<const AdmissionForce> flattened, const RaidRules& rules);
 
 enum class ConflictRoute : std::uint8_t { instant_auto, dialog_auto, vote, pending_tactical, tactical };
+// WAR-04: the side an overrun marks as the loser (the weaker side). Saved and hashed as one byte: none stays 0.
+enum class OverrunLoser : std::uint8_t { none, defender, invader };
 struct ArbitrationInputs {
     BattleLayer layer{BattleLayer::space};
     bool multiplayer{}, invader_human{}, defender_human{}, local_involved{}, profile_auto{};
@@ -95,7 +97,8 @@ struct ArbitrationInputs {
 };
 struct Arbitration {
     ConflictRoute route{ConflictRoute::tactical};
-    bool forced_tactical{}, overrun{};
+    bool forced_tactical{};
+    OverrunLoser overrun{OverrunLoser::none};
     friend bool operator==(const Arbitration&, const Arbitration&) = default;
 };
 // WGM-173..177/185: qualified owner inputs, not inferred from arbitration.

@@ -539,7 +539,7 @@ only `SetupOffer::domain` and `SetupOffer::setup` differ, so the skirmish offer 
 (`tests/net/galactic_setup_tests.cpp` rebuilds them independently of the encoder). The payload (`include/eawr/net/galactic_setup.hpp`)
 is a roster, never a galaxy: campaign and difficulty names, custom options, every faction (data-driven name, any
 number of AI factions, dropout policy and the agreed AI controller configuration), every seat with its human side,
-the lead of each side, the batch quotas and the host's claim of the tick-zero digest. The offer's seed, delay, final tick,
+the lead of each side, the host's cheats flag (DC-7, payload v5; a v4 payload decodes as cheats off) and the room's rule for fleet orders while paused (legacy EAWR-8956), carried in payload v6 (an older payload decodes as off), the batch quotas and the host's claim of the tick-zero digest. The offer's seed, delay, final tick,
 recovery policy and seat-to-peer mapping stay in the envelope.
 
 Each peer derives the rest independently from its own content (`campaign::derive_mp_agreement`): it plans the campaign
@@ -572,18 +572,37 @@ and per-seat local presentation state (observer reveal, camera), which never ent
 GC AI on every peer (owner decision D2, recommended option); a passive controller would be another configuration value
 in the same field, not a format change.
 
+### Host "cheats permitted" flag, DC-7 (legacy EAWR-8374)
+
+One host setting, off by default in multiplayer, decides whether debug (console) commands are admitted in a match. It is
+part of the agreed setup, so every peer sees it before Ready and nobody can change it after Start (a guest never edits the
+room's options; the room refuses every edit once Start is pressed). One input, two consumers, no second flag:
+
+- **Skirmish:** `skirmish::FixtureOptions::cheats_permitted` (`include/eawr/skirmish/start.hpp`), carried as the third word of
+  the skirmish staging text v4 (`<version> <delay> <cheats> <seed given> ...`, `encode_lan_lobby_game`). `fixture_from_options`
+  copies it to `Fixture::cheats_permitted`, and `lan_recording_setup` makes it the battle's debug permission, replay header
+  tag 21 (absent = off, so a match without cheats keeps its setup bytes). The setup offer carries those bytes.
+- **Galactic Conquest:** `net::GalacticLobbyOptions::cheats_permitted`, the `<cheats>` word of `gc3`, carried as
+  `MpRoster::cheats_permitted` in the setup payload v5 (one byte after the vote timeout; a v4 payload has no such byte and decodes as off); `MpRoster::pause_orders` (legacy EAWR-8956) is the next byte in payload v6 (a v4/v5 payload decodes as off). Each peer's derivation sets
+  `GalacticSetup::debug_commands` from it (replay header flags bit 0, saved in the checkpoint), which the galactic adapter's
+  admission reads and GC battles inherit as their tactical permission. A resumed save shows the flag it recorded; a resume
+  offer that differs from the save is refused (`saved_cheats_flag_mismatch`).
+
+Single player is unchanged: a single-player skirmish permits debug commands from the start (DC-4) and a single-human
+campaign derives its permission locally (DC-3). Using a command is what marks a game as cheated (the DC-3/DC-4 markers).
+
 ### Lobby game mode: Galactic Conquest (legacy EAWR-4363)
 
 The lobby core stays mode-agnostic (`LobbyGame` is a map string and opaque option bytes); the mode is the first bytes of
-those options, so every peer reads the same mode from the same room revision. A skirmish room's options are the text v1 that
-starts with a digit and are unchanged (`tests/net/galactic_lobby_tests.cpp` pins them). A Galactic Conquest room's options
-start with `gc2` (`include/eawr/net/galactic_lobby.hpp`): `gc2 <delay> <seed> <auto resolve> <vote timeout> <custom> <credits> <start tech>
+those options, so every peer reads the same mode from the same room revision. A skirmish room's options are a text that
+starts with its version digit (v4 since DC-7; `tests/net/galactic_lobby_tests.cpp` pins them). A Galactic Conquest room's options
+start with `gc3` (`include/eawr/net/galactic_lobby.hpp`): `gc3 <delay> <seed> <auto resolve> <vote timeout> <cheats> <custom> <credits> <start tech>
 <max tech> <heroes> "<difficulty>" <rows>` and per faction row `<player> <faction id> <flags> "<faction>" <human> <dropout>`;
 `LobbyGame::map` names the campaign. Decode accepts only bytes that re-encode to themselves and refuses an unknown version by
 name. `<vote timeout>` is the battle-vote timeout in seconds (legacy EAWR-6156): the host picks 5 to 120, default 30 whatever the data authors (owner decision, a deliberate deviation from the authored constant); it rides the agreed
 roster and the setup payload, so every peer arms the same tick count. The decoder accepts anything below the tick horizon, not only
 5 to 120, because a resumed save keeps the value it recorded (a mod's constant can lie outside the host range) and the restore refuses
-a different one. The host owns the mode for the room's lifetime: it is chosen with the retail "Campaign" game type of the host options
+a different one. `<cheats>` is the host's "cheats permitted" flag (DC-7, see below). The host owns the mode for the room's lifetime: it is chosen with the retail "Campaign" game type of the host options
 dialog before the room opens.
 
 - **Campaign list.** `campaign::list_mp_lobby_campaigns` applies the campaign menu's filter (WGP-65: `Is_Listed`, absent =

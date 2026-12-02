@@ -98,6 +98,7 @@ public:
     void release_menu_images();
     // The host's input and window focus, for the attract's idle clock (MAT-06).
     void input(const godot::Ref<godot::InputEvent>& event);
+    [[nodiscard]] bool startup_playing() const;
     void window_activated();
 
 private:

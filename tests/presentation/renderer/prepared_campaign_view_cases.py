@@ -110,8 +110,8 @@ struct LiveSessionView {
  unsigned player_=0; std::optional<tactical::TacticalSetup> setup_;
  std::optional<tactical::TacticalReplay> replay_; std::optional<units::UnitTables> tables_;
  int content_=0,victory_=0,economy_=0; std::optional<skirmish::SkirmishStart> start_;
- bool prepare_borrowed(std::string& failure);
- bool prepare_native(const PreparedBattle& battle, std::string& failure);
+ bool prepare_borrowed(const data::Catalog& catalog, std::string& failure);
+ bool prepare_native(const PreparedBattle& battle, const data::Catalog& catalog, std::string& failure);
  void select_arrivals() {} // The selection itself is covered by test_live_launch_slot_roster.
  bool prepare_replay(std::string& failure) {
  __DISPATCH__
@@ -202,7 +202,7 @@ class PreparedCampaignViewContracts(unittest.TestCase):
         harness = harness.replace('struct StartUnit { tactical::UnitState state; std::string type; };',
                                   'enum class UnitRole { station, placed, map_object };\n'
                                   'struct StartUnit { tactical::UnitState state; std::string type; '
-                                  'UnitRole role=UnitRole::station; unsigned record=0; int yaw_degrees=0; };')
+                                  'UnitRole role=UnitRole::station; unsigned record=0; int yaw_degrees=0; bool map_record=true; };')
         harness = harness.replace('namespace battle {',
                                   'namespace battle { using StartUnit=skirmish::StartUnit; '
                                   'using StartPlayer=skirmish::StartPlayer; using BattleStart=skirmish::SkirmishStart; '
@@ -234,7 +234,7 @@ int instance_yaw_degrees''')
  std::vector<bool> live_death_clone_;
  bool classify_arrival(ComposeContext&,std::size_t);
     using PlacedUnit''')
-        harness = harness.replace('bool prepare_borrowed(std::string& failure);', r'''
+        harness = harness.replace('bool prepare_borrowed(const data::Catalog& catalog, std::string& failure);', r'''
  bool colorization_enabled_=true;
  std::vector<unsigned> session_records_,unfogged_map_props_;
  __START_ACCESSOR__
@@ -256,7 +256,7 @@ int instance_yaw_degrees''')
   return true;
  }
  bool prepare_native_replay(std::optional<tactical::TacticalReplay>,const vfs::Vfs&,const data::Catalog&,std::string&);
- bool prepare_borrowed(std::string& failure);''')
+ bool prepare_borrowed(const data::Catalog& catalog, std::string& failure);''')
         harness = harness.replace('__VALIDATE__', '')
         # This unrelated wrapper only exists in the reused fixture scaffold.
         begin = harness.index(' bool prepare_replay(std::string& failure) {')
@@ -300,7 +300,7 @@ int main() {
  campaign::prepared=*prepared;
  for(int route=0;route<4;++route) {
   LiveSessionView view; view.options_={prepared,4}; std::string failure;
-  bool ok=false;
+  bool ok=false; data::Catalog catalog;
   if(route==0) {
    ok=view.bind_local(start,failure);
    SpacePopulation::Options::PlacedShip spawned; spawned.live_entity=102;
@@ -308,14 +308,31 @@ int main() {
   }
   if(route==1) ok=view.bind_ordinary_replay(prepared->replay.setup,start,failure);
   if(route==2) ok=view.prepare_native_replay(prepared->replay,{}, {},failure);
-  if(route==3) ok=view.prepare_borrowed(failure);
+  if(route==3) ok=view.prepare_borrowed(catalog,failure);
   if(!ok) { std::cerr<<"binder failed route "<<route<<": "<<failure; return 1; }
   std::vector<unsigned> identities;
   for(const auto& ship:view.placed_ships_) identities.push_back(ship.live_entity);
   std::sort(identities.begin(),identities.end());
   if(identities!=std::vector<unsigned>{100,101,102,103,104,105}) return 3;
+  // #8103: every source hands the map records its live units stand for to the session, so the map's static art for them
+  // is not drawn a second time (a corruption mission's map places whole fleets; the native/borrowed battle claimed none).
+  std::vector<unsigned> claimed_records=view.session_records_;
+  std::sort(claimed_records.begin(),claimed_records.end());
+  if(claimed_records!=std::vector<unsigned>{0,3,7,7}) {
+   std::cerr<<"session records failed route "<<route<<":";
+   for(const auto record:claimed_records) std::cerr<<' '<<record;
+   return 4;
+  }
+  // FW-24: a map object with neither fog behaviour draws independently of sensor contact, whichever source binds it.
+  std::vector<unsigned> unfogged=view.unfogged_map_props_;
+  std::sort(unfogged.begin(),unfogged.end());
+  if(unfogged!=std::vector<unsigned>{100,101,105}) {
+   std::cerr<<"unfogged map props failed route "<<route<<":";
+   for(const auto entity:unfogged) std::cerr<<' '<<entity;
+   return 5;
+  }
   struct { LiveSessionView* live_session; } state{&view};
-  SpacePopulation population; data::Catalog catalog; population.options_.catalog=&catalog;
+  SpacePopulation population; population.options_.catalog=&catalog;
   __START_OPTIONS__
   population.options_.placed_ships=view.placed_ships_;
   population.live_death_clone_.resize(view.placed_ships_.size());
@@ -355,6 +372,26 @@ int main() {
             ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
             self.assertIn('route 2', ran.stderr)
+            # #8103: the native/borrowed battle must claim the map records its live units stand for. Without the claim
+            # the map's static art is drawn again beside each unit (a corruption mission's map places whole fleets).
+            claim = ('session_records_.push_back(authored->record);\n'
+                     '                ship.colour_record = authored->record;')
+            self.assertEqual(native.count(claim), 1)
+            self.assertEqual(harness.count(methods), 1)
+            cpp.write_text(harness.replace(methods, methods.replace(claim, '')), encoding='utf-8')
+            compile_fixture(toolchain, cpp, exe)
+            ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 4, ran.stdout + ran.stderr)
+            self.assertIn('session records failed route 2', ran.stderr)
+            # FW-24: the same binder registers the fog-unbound map props; without that push the native and borrowed
+            # routes fog-gate props the skirmish and ordinary replay binders draw independently of sensor contact.
+            unfog = 'unfogged_map_props_.push_back(unit.entity_id);'
+            self.assertEqual(native.count(unfog), 1)
+            cpp.write_text(harness.replace(methods, methods.replace(unfog, '')), encoding='utf-8')
+            compile_fixture(toolchain, cpp, exe)
+            ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 5, ran.stdout + ran.stderr)
+            self.assertIn('unfogged map props failed route 2', ran.stderr)
 
     def test_missing_preview_colours_keep_visible_models_and_report_a_note(self):
         toolchain = select_toolchain()
@@ -433,7 +470,28 @@ int main() {
             directory = Path(temp)
             cpp = directory / 'contract.cpp'
             exe = directory / ('contract.exe' if os.name == 'nt' else 'contract')
-            cpp.write_text(seats + '\nnamespace sim { using eawr::sim::max_match_seats; }\n' + HARNESS.replace('__METHOD__', method).replace('__VALIDATE__', validator).replace('__DISPATCH__', dispatch), encoding='utf-8')
+            # #8103: the native binder claims the map records its units stand for, so the fixture gives it the start
+            # unit's role and record, the placed ship's colour record and the session's record list.
+            harness = HARNESS.replace('struct StartUnit { tactical::UnitState state; std::string type; };',
+                'enum class UnitRole { station, placed, map_object };\n'
+                'struct StartUnit { tactical::UnitState state; std::string type; UnitRole role=UnitRole::station; unsigned record=0; bool map_record=true; };').replace(
+                'namespace battle {', 'namespace battle { using StartUnit=skirmish::StartUnit; using UnitRole=skirmish::UnitRole;').replace(
+                'std::optional<std::array<std::uint8_t,3>> team_colour;',
+                'std::optional<std::array<std::uint8_t,3>> team_colour; std::optional<unsigned> colour_record;').replace(
+                'bool prepare_borrowed(const data::Catalog& catalog, std::string& failure);',
+                'std::vector<unsigned> session_records_, unfogged_map_props_; bool prepare_borrowed(const data::Catalog& catalog, std::string& failure);')
+            # The native binder resolves a map object's fog behaviour through the catalog; the fixture has none.
+            harness = harness.replace('namespace live { int instance_yaw_degrees', r'''
+namespace data { enum class Category { game_object }; struct Catalog {
+ struct Resolved { explicit operator bool() const { return true; } int value() const { return 0; } int error() const { return 0; } };
+ Resolved resolve(const std::string&, Category) const { return {}; }
+}; }
+std::string tag_text(int, const char*) { return {}; }
+namespace core { std::string format_diagnostic(int) { return {}; } }
+namespace live { bool map_prop_fog_bound(const std::string&,const std::string&) { return false; }
+int instance_yaw_degrees''')
+            dispatch = 'data::Catalog catalog; ' + dispatch
+            cpp.write_text(seats + '\nnamespace sim { using eawr::sim::max_match_seats; }\n' + harness.replace('__METHOD__', method).replace('__VALIDATE__', validator).replace('__DISPATCH__', dispatch), encoding='utf-8')
             compile_fixture(toolchain, cpp, exe)
             ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)

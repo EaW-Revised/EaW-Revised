@@ -1,0 +1,17 @@
+money 10000
+money -500 p2
+money 0
+spawn TYPE_A 3
+spawn TYPE_A 51
+spawn TYPE_A 1 FACTION_B PLANET_B
+kill sel
+kill 202
+kill 999
+conquer PLANET_B
+owner here p2
+tech
+tech 5 FACTION_B
+speed 8
+reveal
+reveal off
+unknown

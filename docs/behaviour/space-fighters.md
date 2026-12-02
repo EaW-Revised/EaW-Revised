@@ -86,6 +86,17 @@
   craft starts at the bay's attachment bone, facing along the bay's spawn vector (the bone's X
   axis times `Fighter_Bay_Flyout_Distance`, default 1) and flying along it at its maximum speed.
   The craft are created in `Squadron_Units` order, then their team container.
+- **FL-05a** (debug build: spawner setup, hardpoint world position, fighter-bay spawn vector, single-ship
+  and squadron space launch) The hangar keeps every `HARD_POINT_FIGHTER_BAY` hardpoint as a bay,
+  whether or not its `Attachment_Bone` resolves. Without a resolved attachment bone the bay point is
+  the hardpoint's `Fire_Bone_A`, and the spawn vector is zero, because it is read from the attachment
+  bone's transform (the debug build asserts; the release build goes on). With neither bone the bay
+  point is the world origin (the debug build prints an error). With a zero spawn vector the launch
+  end equals the bay point: a single ship's WSL-16 free-spot ring is centred on the bay point, a
+  station squadron holds the bay point, and the heading from two coincident points is zero (FM-27).
+  The craft's initial velocity there is the retail normalization of a zero vector times its speed,
+  which is **unverified**; the remake launches it at full speed along heading zero. Halo's
+  `UNSC_Supply_Depot_HP` (fire bones on ROOT, no attachment bone) is such a bay.
 - **FL-07** (research E75-08) A squadron from a mobile spawner (a ship) escorts it; one from a
   station holds the end of the spawn vector.
 - **FL-08** (research E75-09; debug build E6234-02) When a launched squadron leaves the session (its last craft died),

@@ -4,6 +4,7 @@
 
 #include "eawr/presentation/camera/overview.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
@@ -415,6 +416,60 @@ void select_all() {
         "S-5a: repeating select-all preserves membership and control groups");
     expect(selection.all(std::array{station, decoration, unselectable, neutral}) && selection.empty(),
         "S-5a: no eligible units clears the previous selection");
+}
+
+// #9031: battle keys come from the key map (docs/ui/keyboard-map.md). A rebound command answers on its new
+// chord and not on the old one; an unbound one answers to nothing (KM-B2).
+std::optional<ui::BattleKey> battle_key(const ui::PlayerSettings& settings, const std::string_view chord) {
+    const auto parsed = ui::parse_key_chord(chord);
+    return parsed ? ui::battle_key(settings, *parsed) : std::nullopt;
+}
+
+bool battle_key_is(const ui::PlayerSettings& settings, const std::string_view chord, const ui::BattleKeyAction action,
+                   const std::size_t group = 0) {
+    const auto found = battle_key(settings, chord);
+    return found && found->action == action && found->group == group;
+}
+
+void key_map_battle_keys() {
+    using Action = ui::BattleKeyAction;
+    const ui::PlayerSettings defaults;
+    expect(battle_key_is(defaults, "Ctrl+A", Action::select_all), "Ctrl+A selects all");
+    expect(battle_key_is(defaults, "3", Action::group_select, 3) && battle_key_is(defaults, "0", Action::group_select, 0)
+        && battle_key_is(defaults, "Ctrl+3", Action::group_assign, 3)
+        && battle_key_is(defaults, "Shift+3", Action::group_add_to_selection, 3)
+        && battle_key_is(defaults, "Alt+3", Action::group_add_selection, 3), "G-1 default group chords");
+    expect(battle_key_is(defaults, "S", Action::stop) && battle_key_is(defaults, "A", Action::attack)
+        && battle_key_is(defaults, "M", Action::move) && battle_key_is(defaults, "T", Action::attack_move)
+        && battle_key_is(defaults, "G", Action::guard) && battle_key_is(defaults, "W", Action::waypoint)
+        && battle_key_is(defaults, "Insert", Action::overview), "OR-01 orders and the overview on their defaults");
+    expect(!battle_key(defaults, "Ctrl+Shift+3") && !battle_key(defaults, "Shift+A") && !battle_key(defaults, "F"),
+        "modifiers are exact; rows without a consumer press nothing");
+    expect(!battle_key(defaults, "Up") && !battle_key(defaults, "Shift+O"),
+        "camera scroll and ability rows are not battle keys");
+
+    ui::PlayerSettings preset;
+    preset.camera_wasd = true;
+    expect(battle_key_is(preset, "X", Action::attack) && battle_key_is(preset, "U", Action::waypoint)
+        && battle_key_is(preset, "V", Action::stop) && !battle_key(preset, "A") && !battle_key(preset, "W"),
+        "ST-K3: the camera preset moves attack, waypoint and stop off W/A/S");
+
+    ui::PlayerSettings rebound;
+    rebound.keys["ATTACK"] = "J";
+    rebound.keys["GROUP_2_SELECT"] = "F3";
+    rebound.keys["TACTICAL_OVERVIEW"] = "Ctrl+O";
+    rebound.keys["SELECT_ALL"] = "Alt+A";
+    expect(battle_key_is(rebound, "J", Action::attack) && !battle_key(rebound, "A"), "rebound attack: J yes, A no");
+    expect(battle_key_is(rebound, "F3", Action::group_select, 2) && !battle_key(rebound, "2")
+        && battle_key_is(rebound, "Ctrl+2", Action::group_assign, 2), "rebound group 2 select; its assign keeps Ctrl+2");
+    expect(battle_key_is(rebound, "Ctrl+O", Action::overview) && !battle_key(rebound, "Insert"), "rebound overview");
+    expect(battle_key_is(rebound, "Alt+A", Action::select_all) && !battle_key(rebound, "Ctrl+A"), "rebound select all");
+
+    ui::PlayerSettings cleared;
+    cleared.keys["STOP"] = std::string(ui::unbound_key_text);
+    cleared.keys["GROUP_1_SELECT"] = std::string(ui::unbound_key_text);
+    expect(!battle_key(cleared, "S") && !battle_key(cleared, "1"), "KM-B2: unbound stop and group 1 press nothing");
+    expect(battle_key_is(cleared, "Ctrl+1", Action::group_assign, 1), "the other group 1 rows keep their keys");
 }
 
 void control_groups() {
@@ -1790,6 +1845,7 @@ int main() {
     script_unselectable_deselects();
     select_all();
     control_groups();
+    key_map_battle_keys();
     overview();
     overview_yaw();
     overview_pan_follows_the_screen();

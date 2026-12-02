@@ -164,9 +164,9 @@ demand.
 
 ### Nightly
 
-`nightly_soak.py install-cron --tag-check docs/tag-coverage/statuses.json` writes the enable
+`tools/soak/nightly_soak.py install-cron --tag-check docs/tag-coverage/statuses.json` writes the enable
 option into the managed cron command; pass it again when reinstalling. For an on-demand run,
-`nightly_soak.py run --tag-check docs/tag-coverage/statuses.json` (or the process environment
+`tools/soak/nightly_soak.py run --tag-check docs/tag-coverage/statuses.json` (or the process environment
 `EAWR_SOAK_TAG_REGISTRY`) runs the check after the soak on the same host and build, at nice 19 with
 `--tag-jobs` (6) rows at a time and a one-hour budget; the report is
 `~/eawr-soak/reports/tag-check-latest.md`, and the findings are filed as above (or drafted

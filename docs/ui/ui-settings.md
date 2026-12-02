@@ -82,7 +82,7 @@ table of controls and reasons lives next to the record (`find_option_status`) an
 | ST-O1 | Scroll speed, absolute scroll, right-button scroll, rotate with both buttons, alternate mouse | Disabled: the camera takes its controls from the project's bindings. |
 | ST-O1 | Delayed tooltips, faction colours, ability autofire | Disabled: not selectable yet. |
 | ST-N2 | Network page | The main Options hub adds a clearly labeled Network entry immediately before Back, with a column spaced from the live skin sizes and bounded by the viewport. Retail has no main-hub Network button: this is the owner-approved online-service addition (legacy EAWR-3675). Loaded mod entries and button styles remain in use. The page configures the online service host, port, certificate trust and relay-only preference. An empty host leaves Online unconfigured. Accept validates and saves; Cancel discards changes. All authored retail Network controls retain their positions and existing behavior; the service fields occupy an added column beside them. |
-| ST-K1, ST-K2 | Keyboard pages 1 to 5 | Read-only. The edit boxes show the key the project's battle input binds to the command (guard, attack, move, stop, attack-move, select all, groups 0 to 9, tactical overview) and are blank otherwise. Rebinding is a follow-up: the battle input's keys are code, not a table. |
+| ST-K1, ST-K2 | Keyboard pages 1 to 5 | Read-only. The edit boxes show the key the project's battle input binds to the command (guard, attack, move, stop, attack-move, select all, groups 0 to 9, tactical overview) and are blank otherwise. Rebinding is a follow-up: the battle input's keys are code, not a table. The retail key map (153 entries, index to command and default), the binding, Accept/Back/Restore and import rules are in [keyboard map](keyboard-map.md) (KM-*); the rebinding work follows them. Restore resets retail-command keys only: the project keys (SH-01 selection keys, build tray, console) and the camera preset keep their own reset (KM-M2). |
 
 The retail difficulty radios appear only in a campaign game (debug build); this build has no
 campaign, so they are hidden.
@@ -174,7 +174,7 @@ centred, with the network page); the pages are centred dialogs. It is a modal la
   retail captures); `TextLookup` carries the same two defaults. The hub shows the Mods button with
   that caption, disabled until the mods page (legacy EAWR-2945) exists, and hides it only when a mod removes
   `IDD_SELECT_MOD_DIALOG`.
-- The keyboard pages' Apply stays disabled until the camera preset changes; arbitrary key rebinding remains a follow-up (ST-K1).
+- The keyboard pages' Apply stays disabled until the camera preset changes; arbitrary key rebinding remains a follow-up (ST-K1) under the [keyboard map](keyboard-map.md) rules (all rows confirmed against the debug build, 2026-12-01).
 - The in-game menu (legacy EAWR-3925) is a page of this screen: `Page::game_menu` (`--eawr-options-page game` with
   `--eawr-options-context game`) is `IDD_GAME_OPTIONS_DIALOG`. Its Options button opens the in-game hub, whose
   Back returns to it; Resume (and Esc) closes the screen; Quit Game asks `TEXT_QUIT_SURE` first and closes
@@ -321,6 +321,9 @@ switch applies at once; the tray itself arrives with the later build tray slices
 `gameplay.developer_console`; Options > Controls binds its key (`key.CONSOLE_TOGGLE`, default `QuoteLeft`, the
 physical key below Esc). Apply/Accept saves, Cancel discards, Defaults restores. The key and the switch apply at the
 next key press without a restart. See [the console](../debug-console.md).
+The console's bottom edge can be dragged between 25% and 80% of the window height. These limits are our presentation
+choices, not retail values; 25% was the original height. The fraction is saved as
+`gameplay.developer_console_height_permille` (default 250).
 
 ### Tweaks defaults (owner decision 2026-11-17)
 

@@ -181,5 +181,6 @@ void test_report_members();
 void test_resolve_dry_runs_the_controller();
 void test_override_effect_markers();
 void test_committed_m1_configs_parse();
+void test_owner_deviations_follow_the_data();
 
 } // namespace eawr_map_camera_test

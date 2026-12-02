@@ -4,11 +4,14 @@
 // (tests/presentation/renderer/test_tactical_hud.py and test_battle_input.py).
 
 #include "eawr/presentation/ui/ability_buttons.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 #include "ui_test_support.hpp"
 
 #include <algorithm>
 #include <iostream>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -233,16 +236,44 @@ void test_clicks() {
     expect(!ui::ability_click(*find(staged, turbo), false, state), "nothing ready: no request");
 }
 
-// AB-10.
+// AB-10, #9031: the ability keys come from the key map.
+std::optional<std::uint32_t> hotkey(const ui::PlayerSettings& settings, const std::string_view chord) {
+    const auto parsed = ui::parse_key_chord(chord);
+    return parsed ? ui::ability_hotkey(settings, *parsed) : std::nullopt;
+}
+
 void test_hotkeys() {
-    expect(ui::ability_hotkey('O', {true, false, false}) == defend, "Shift+O: DEFEND");
-    expect(ui::ability_hotkey('E', {true, false, false}) == turbo, "Shift+E: TURBO");
-    expect(ui::ability_hotkey('W', {true, false, false}) == spoiler_lock, "Shift+W: SPOILER_LOCK");
-    expect(ui::ability_hotkey('I', {true, false, false}) == ion_cannon_shot, "Shift+I: ION_CANNON_SHOT");
-    expect(ui::ability_hotkey('B', {false, true, false}) == power_to_weapons, "Ctrl+B: POWER_TO_WEAPONS");
-    expect(ui::ability_hotkey(']', {false, false, true}) == ui::ability_index("INVULNERABILITY"), "Alt+]: INVULNERABILITY");
-    expect(!ui::ability_hotkey('O', {}) && !ui::ability_hotkey('O', {true, true, false}), "modifiers are exact");
-    expect(!ui::ability_hotkey('S', {}), "plain S stays the stop key");
+    const ui::PlayerSettings defaults;
+    expect(hotkey(defaults, "Shift+O") == defend, "Shift+O: DEFEND");
+    expect(hotkey(defaults, "Shift+E") == turbo, "Shift+E: TURBO");
+    expect(hotkey(defaults, "Shift+W") == spoiler_lock, "Shift+W: SPOILER_LOCK");
+    expect(hotkey(defaults, "Shift+I") == ion_cannon_shot, "Shift+I: ION_CANNON_SHOT");
+    expect(hotkey(defaults, "Ctrl+B") == power_to_weapons, "Ctrl+B: POWER_TO_WEAPONS");
+    expect(hotkey(defaults, "Alt+]") == ui::ability_index("INVULNERABILITY"), "Alt+]: INVULNERABILITY");
+    expect(!hotkey(defaults, "O") && !ui::ability_hotkey(defaults, {true, true, false, "O"}), "modifiers are exact");
+    expect(!hotkey(defaults, "S"), "plain S stays the stop key");
+    expect(!hotkey(defaults, "Alt+Z") && !hotkey(defaults, "Ctrl+U"), "KM-T5: rows without an AB-10 ability press nothing");
+
+    // A rebound ability answers on the new chord and not on the old one.
+    ui::PlayerSettings rebound;
+    rebound.keys["DEFEND"] = "Ctrl+Y";
+    expect(hotkey(rebound, "Ctrl+Y") == defend, "rebound DEFEND answers on Ctrl+Y");
+    expect(!hotkey(rebound, "Shift+O"), "rebound DEFEND no longer answers on Shift+O");
+    expect(hotkey(rebound, "Shift+E") == turbo, "other abilities keep their defaults");
+    rebound.keys["TRACTOR_BEAM"] = "F7";
+    expect(hotkey(rebound, "F7") == ui::ability_index("TRACTOR_BEAM") && !hotkey(rebound, "Shift+T"), "a named key works too");
+
+    // KM-B2: an unbound ability answers to nothing, not to its default.
+    ui::PlayerSettings cleared;
+    cleared.keys["DEFEND"] = std::string(ui::unbound_key_text);
+    expect(!hotkey(cleared, "Shift+O"), "unbound DEFEND does nothing");
+    for (const auto& row : ui::key_map_commands())
+        if (row.ab10 == "DEFEND") expect(!ui::effective_key(cleared, row), "unbound DEFEND has no key");
+
+    // An override that is not a usable key chord falls back to the default (key_map.hpp effective_key).
+    ui::PlayerSettings damaged;
+    damaged.keys["DEFEND"] = "Ctrl+Shift+";
+    expect(hotkey(damaged, "Shift+O") == defend, "a damaged override keeps the default");
 }
 
 // #7186, CU-09, WHE-14: the pointer asks the aimed ability's authored filter, per ability family.

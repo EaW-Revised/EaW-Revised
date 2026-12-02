@@ -124,6 +124,20 @@ struct SubPlotState {
     bool active{};
     std::vector<EventState> events;
 };
+// WST-108..110: one story line in the speech queue that every speech shares. Only the lines a story reward queues are kept
+// here, in queue order; the presentation plays them (the front one first) and reports each one finished by its id.
+struct SpeechLine {
+    std::uint64_t line{}; // 1, 2, ... in the order the lines were queued
+    Player owner{};       // the plot owner whose reward queued it
+    std::string name;     // as the speech table writes it
+    friend bool operator==(const SpeechLine&, const SpeechLine&) = default;
+};
+struct SpeechQueue {
+    std::uint64_t issued{}; // the id of the last line queued
+    std::uint64_t kills{};  // kills so far: a change tells the presentation to stop every speech it is playing (WST-74)
+    std::vector<SpeechLine> lines;
+    friend bool operator==(const SpeechQueue&, const SpeechQueue&) = default;
+};
 // WST-56: what a Lua event object (Get_Story_Plot(file).Get_Event(name)) changed in one event. Indices are
 // 0-based (Event_Param1 = 0). The definitions stay as loaded; these rows are applied over them and travel in
 // the checkpoint tail only when present (an unedited game has the old bytes).
@@ -143,12 +157,14 @@ struct State {
     std::uint64_t sequence{}; // Triggered sequence, strictly increasing
     std::vector<SubPlotState> subplots;
     std::map<std::string, std::int64_t> flags; // upper-cased flag name -> value (WST-27)
-    // WST-56 Lua edits, in order of first edit. Not part of the positional fields: saved as an optional tail.
+    // WST-56 Lua edits, in order of first edit (saved with the state, campaign owner format 8).
     std::vector<EventEdit> edits;
-    // TRIGGER_AI flags, sorted. Saved after the edits as an optional tail, only when present (an unflagged game keeps its bytes).
+    // TRIGGER_AI flags, sorted (saved with the state).
     std::vector<AiFlag> ai_flags;
-    // Counting events in progress (WST-32/34/35), sorted; saved after the AI flags only when present.
+    // Counting events in progress (WST-32/34/35), sorted (saved with the state).
     std::vector<EventCounter> counters;
+    // The story's speech lines (WST-108..110), saved with the state.
+    SpeechQueue speech;
 };
 
 // One Lua request on a plot, as plain ordered data (ids are names, never pointers). `subplot` is the file name as
@@ -201,6 +217,9 @@ struct Config {
     // The players never change side in stock data, so this is read once at install.
     enum class Relation : std::uint8_t { friendly, enemy };
     std::map<std::pair<Player, Player>, Relation> relations;
+    // WST-108: the speech table (SpeechEvents.xml), upper-cased name -> the name as the table writes it. A name the table does
+    // not hold is never queued.
+    std::map<std::string, std::string> speech;
 };
 
 class Engine final {
@@ -213,8 +232,8 @@ public:
 
     // WST-13/14: deliver one game notification. `player` names the dispatch target (only that
     // player's sub-plots), absence broadcasts. Evaluated: the elapsed notice (same as service), tech level (WST-33),
-    // click and AI notifications (WST-37), battles won or lost (WST-35), conquest and its count (WST-32), losses
-    // (WST-34). Other kinds have no evaluator yet and are ignored.
+    // click and AI notifications (WST-37), finished speech (WST-109), battles won or lost (WST-35), conquest and its count
+    // (WST-32), losses (WST-34). Other kinds have no evaluator yet and are ignored.
     [[nodiscard]] core::Result<void> notify(std::optional<Player> player, const Payload& payload);
     // WST-11: one story service. Sends the elapsed notice with the mode time, then polls the flag
     // events of every active sub-plot in table order.
@@ -224,6 +243,14 @@ public:
     // The revision changes when a Lua edit of Event_Param1 can have changed the list.
     [[nodiscard]] std::vector<std::string> click_listeners() const;
     [[nodiscard]] std::uint64_t click_listener_revision() const noexcept;
+    // WST-108..110: the story speech queue. `kill_speech` empties it and returns the killed lines in queue order; the caller
+    // sends each one's STORY_SPEECH_DONE (a TextNotice of kind speech_done) before it queues anything new. `queue_speech`
+    // appends a line when the speech table holds the name (case-insensitive) and returns it; an unknown name queues nothing.
+    // `finish_speech` removes the front line when it has this id and returns it; any other id changes nothing.
+    [[nodiscard]] std::vector<SpeechLine> kill_speech();
+    [[nodiscard]] std::optional<SpeechLine> queue_speech(Player owner, std::string_view name);
+    [[nodiscard]] std::optional<SpeechLine> finish_speech(std::uint64_t line);
+    [[nodiscard]] const SpeechQueue& speech() const noexcept;
     // The triggers since the last call, in order.
     [[nodiscard]] std::vector<Triggered> take_triggered();
     // The Lua callbacks the triggers since the last call asked for, in trigger order (WST-20 (3)).
@@ -232,11 +259,19 @@ public:
     // WST-56/26: Lua Activate / Suspend / Reset on a sub-plot and the event edits. A sub-plot or event that is not
     // loaded, or an index outside the parameter slots, is refused without changing anything.
     [[nodiscard]] core::Result<void> apply(const PlotCommand& command);
+    // WST-46: triggers one event as TRIGGER_EVENT does (a disabled event refuses: false). An unknown event is an error.
+    [[nodiscard]] core::Result<bool> force_trigger(std::string_view subplot, std::string_view event);
+    // WST-27/62: writes one entry of the flag table (the name is upper-cased), as SET_FLAG does without its events.
+    void set_flag(std::string_view name, std::int64_t value);
     [[nodiscard]] bool has_subplot(std::string_view name) const;
     [[nodiscard]] bool has_event(std::string_view subplot, std::string_view event) const;
     // True when any loaded sub-plot, in any state, holds an event of this exact type name (definition-wide: a plot that
     // switches on later is still heard). The type of an event never changes after load.
     [[nodiscard]] bool has_event_type(std::string_view type) const;
+    // WST-118: whether an armed STORY_DEPLOY (and, with `land_on`, STORY_LAND_ON) event whose reward is LINK_TACTICAL turns a
+    // landing on `planet` into its story mission. `object` is the type a landing transport represents or the type of an object
+    // it carries; nullopt asks for the planet alone. Every active plot is asked.
+    [[nodiscard]] bool landing_blocked(std::string_view planet, std::optional<std::string_view> object, bool land_on) const;
 
     [[nodiscard]] const State& state() const noexcept;
     [[nodiscard]] core::Result<void> restore(State state);

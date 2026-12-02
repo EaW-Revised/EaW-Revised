@@ -197,7 +197,7 @@ void child_persistence() {
         };
         configure(game, calls);
         const auto record = conflict(setup, layer);
-        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false, false}));
+        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false}));
         for (unsigned i = 0; i < 4 && !game.battle(); ++i) take(game.step(executor));
         expect(game.battle() != nullptr, "synthetic future land provider enters with persistence records");
         const auto identities = checkpoint::game_identities(setup);
@@ -229,7 +229,7 @@ void layer_hooks() {
         std::array<Calls, 2> calls{}, restored_calls{};
         install(game, calls, reverse);
         const auto record = conflict(setup, layer);
-        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false, false}));
+        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false}));
         for (unsigned i = 0; i < 4 && !game.battle(); ++i) take(game.step(executor));
         expect(game.battle() != nullptr, "registered synthetic provider enters a child");
         if (!game.battle()) return;
@@ -292,12 +292,12 @@ void land_fallback() {
         check(game.install_conflict_layer(Layer::land, std::move(land)));
         const auto record = conflict(setup, Layer::land);
         unsigned resolved{};
-        game.set_auto_resolver([&](const auto& context, const auto&, const auto&) {
+        game.set_auto_resolver([&](const auto& context, const auto&, const auto&, const auto&) {
             expect(context.layer == Layer::land, "ordinary land request reaches the shared auto-resolver");
             ++resolved;
             return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
         });
-        check(game.queue_conflict(record, {vote ? campaign::ConflictRoute::pending_tactical : campaign::ConflictRoute::tactical, forced, false}));
+        check(game.queue_conflict(record, {vote ? campaign::ConflictRoute::pending_tactical : campaign::ConflictRoute::tactical, forced}));
         take(game.step(executor));
         // Guards must not abort matches: a refused land fight settles through the shared auto-resolver, forced or not.
         // The stub resolver returns no outcome, so the conflict stays admitted and is offered again: count 'reached it'.
@@ -331,7 +331,7 @@ void land_admission_refusal() {
             return core::Result<std::optional<campaign::RecordedAdmission>>::success({});
         }, [](const auto& value) { return core::Result<tt::TacticalContent>::success(content(value)); }, {},
             campaign::ScriptRequirement::none);
-        auto queued = game.queue_conflict(record, {campaign::ConflictRoute::tactical, false, false});
+        auto queued = game.queue_conflict(record, {campaign::ConflictRoute::tactical, false});
         expect(!queued && queued.error().code == campaign::unavailable_conflict_tactical,
             "a land request without a land provider or auto-resolver is refused by name, not left pending");
         expect(!game.battle() && !game.has_pending_conflict_for_admission(), "the refused land request leaves nothing pending");
@@ -340,17 +340,17 @@ void land_admission_refusal() {
         auto game = take(Game::create(setup));
         Calls space_calls;
         check(game.install_conflict_layer(Layer::space, provider(Layer::space, space_calls)));
-        game.set_auto_resolver([](const auto&, const auto&, const auto&) {
+        game.set_auto_resolver([](const auto&, const auto&, const auto&, const auto&) {
             return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
         });
-        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false, false}));
+        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false}));
     }
     {
         auto game = take(Game::create(setup));
         Calls space_calls, land_calls;
         check(game.install_conflict_layer(Layer::space, provider(Layer::space, space_calls)));
         check(game.install_conflict_layer(Layer::land, provider(Layer::land, land_calls)));
-        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false, false}));
+        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false}));
     }
 }
 // #4546 item 1: a recorded land child is rebuilt through the land layer's own dispatcher services.
@@ -361,7 +361,7 @@ void land_recording() {
     std::array<Calls, 2> calls{};
     install(game, calls, false);
     const auto record = conflict(setup, Layer::land);
-    check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false, false}));
+    check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false}));
     for (unsigned i = 0; i < 4 && !game.battle(); ++i) take(game.step(executor));
     expect(game.battle() != nullptr, "land child enters through the dispatcher");
     if (!game.battle()) return;
@@ -401,12 +401,12 @@ void land_vote_route() {
         else land.tactical_refusal = "land tactical provider is unavailable";
         check(game.install_conflict_layer(Layer::land, std::move(land)));
         unsigned resolved{};
-        game.set_auto_resolver([&](const auto&, const auto&, const auto&) {
+        game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
             ++resolved; return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
         });
         // WAR-01: multiplayer non-human combat resolves even when a tactical gate is set.
         // An unavailable land provider also cannot terminate a networked match.
-        check(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical, !provider_installed, false}));
+        check(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical, !provider_installed}));
         for (unsigned i = 0; i < 4; ++i) take(game.step(executor));
         // The stub resolver returns no outcome, so the pending conflict stays admitted and every later step offers it again:
         // count 'reached the resolver', not exactly one call.
@@ -448,12 +448,12 @@ void entry_failure_falls_back() {
                 return core::Result<campaign::ResolvedConflictEntry>::failure(refusal("EAWR-TEST-0002", "missing MP tactical AI difficulty"));
             };
             check(game.install_conflict_layer(Layer::space, std::move(layer)));
-            game.set_auto_resolver([&, peer](const auto&, const auto&, const auto&) {
+            game.set_auto_resolver([&, peer](const auto&, const auto&, const auto&, const auto&) {
                 ++resolved[peer];
                 return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
             });
             check(game.queue_conflict(conflict(setup, Layer::space),
-                {multiplayer ? campaign::ConflictRoute::pending_tactical : campaign::ConflictRoute::tactical, false, false}));
+                {multiplayer ? campaign::ConflictRoute::pending_tactical : campaign::ConflictRoute::tactical, false}));
             bool failed = false;
             for (unsigned i = 0; i < 70; ++i) {
                 auto stepped = game.step(executor);
@@ -505,7 +505,7 @@ void entry_failure_checkpoint(const bool churn) {
             return core::Result<campaign::ResolvedConflictEntry>::failure(refusal("EAWR-TEST-0002", "missing MP tactical AI difficulty"));
         };
         check(game.install_conflict_layer(Layer::space, std::move(layer)));
-        game.set_auto_resolver([&peer](const auto&, const auto&, const auto&) {
+        game.set_auto_resolver([&peer](const auto&, const auto&, const auto&, const auto&) {
             ++peer.solves;
             return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
         });
@@ -534,7 +534,7 @@ void entry_failure_checkpoint(const bool churn) {
         seat_command(game, 2, gc::SeatLeave{});
         take(game.step(executor));
     }
-    check(game.queue_conflict(conflict(setup, Layer::space), {campaign::ConflictRoute::pending_tactical, false, false}));
+    check(game.queue_conflict(conflict(setup, Layer::space), {campaign::ConflictRoute::pending_tactical, false}));
     for (unsigned i = 0; i < 80 && straight.solves < (churn ? 1U : 3U); ++i) take(game.step(executor));
     if (churn) { // the present side leaves, then the absent side comes back, while the solve runs
         seat_command(game, 1, gc::SeatLeave{});
@@ -565,6 +565,36 @@ void entry_failure_checkpoint(const bool churn) {
     expect(resumed.solves == straight.solves && resumed.calls.entry == 0 && straight.calls.entry == 1,
         "the resumed solve runs on, and neither game re-enters the refused battle");
 }
+// Owner decision 2026-11-30 (#9083): a vote that times out chooses AutoResolveVoteDefaultToTactical (stock False: Auto-Resolve),
+// and AlwaysBypassAutoResolve shows the single-button alert and makes the timed-out vote choose Begin.
+void vote_tag_defaults() {
+    const sim::InlineExecutor executor;
+    struct Case { bool default_to_tactical, bypass; };
+    for (const auto [default_to_tactical, bypass] : {Case{false, false}, Case{true, false}, Case{false, true}, Case{true, true}}) {
+        auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+        setup.networked_transport = true;
+        setup.seats[1].kind = gc::SeatKind::human; setup.seats[1].human_side_id = 2;
+        auto game = take(Game::create(setup));
+        check(game.configure_multiplayer_votes(30));
+        game.set_auto_resolve_tags(default_to_tactical, bypass);
+        Calls calls;
+        check(game.install_conflict_layer(Layer::space, provider(Layer::space, calls)));
+        unsigned resolved{};
+        game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
+            ++resolved; return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
+        });
+        check(game.queue_conflict(conflict(setup, Layer::space), {campaign::ConflictRoute::pending_tactical, false}));
+        for (unsigned i = 0; i < 3; ++i) take(game.step(executor));
+        const auto early = game.pending_conflict_view(gc::SeatId{1});
+        expect(early && early->alert && early->alert->single_button == bypass && early->alert->resolve_admitted == !bypass,
+            "AlwaysBypassAutoResolve decides whether the alert offers the auto-resolve button");
+        expect(!resolved, "no side is resolved before the vote deadline");
+        for (unsigned i = 0; i < 70; ++i) take(game.step(executor));
+        const bool begins = default_to_tactical || bypass;
+        expect(begins ? resolved == 0 : resolved >= 1,
+            "the timed-out vote chooses AutoResolveVoteDefaultToTactical (a bypassed room has no auto-resolve)");
+    }
+}
 // A networked SP-rules campaign must override solo instant-auto admission for a human side.
 void coop_vote_route() {
     const sim::InlineExecutor executor;
@@ -576,10 +606,10 @@ void coop_vote_route() {
     Calls calls;
     check(game.install_conflict_layer(Layer::land, provider(Layer::land, calls)));
     unsigned resolved{};
-    game.set_auto_resolver([&](const auto&, const auto&, const auto&) {
+    game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
         ++resolved; return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
     });
-    check(game.queue_conflict(record, {campaign::ConflictRoute::instant_auto, false, false}));
+    check(game.queue_conflict(record, {campaign::ConflictRoute::instant_auto, false}));
     for (unsigned i = 0; i < 4; ++i) take(game.step(executor));
     expect(resolved == 0 && !game.battle(), "networked human versus AI waits for a vote even when solo admission says auto");
 }
@@ -601,10 +631,10 @@ void uninvolved_human_never_blocks_vote() {
         Calls calls;
         check(game.install_conflict_layer(Layer::space, provider(Layer::space, calls)));
         unsigned resolved{};
-        game.set_auto_resolver([&](const auto&, const auto&, const auto&) {
+        game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
             ++resolved; return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
         });
-        check(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical, false, false}));
+        check(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical, false}));
         for (unsigned i = 0; i < 6; ++i) {
             const auto view = game.pending_conflict_view(gc::SeatId{1});
             if (view && view->choice_ready) break;
@@ -655,10 +685,10 @@ void third_human_sees_passive_alert_and_cannot_vote() {
             Calls calls;
             check(game.install_conflict_layer(Layer::space, provider(Layer::space, calls)));
             unsigned resolved{};
-            game.set_auto_resolver([&](const auto&, const auto&, const auto&) {
+            game.set_auto_resolver([&](const auto&, const auto&, const auto&, const auto&) {
                 ++resolved; return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
             });
-            check(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical, false, false}));
+            check(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical, false}));
             for (unsigned i = 0; i < 6; ++i) {
                 const auto view = game.pending_conflict_view(gc::SeatId{1});
                 if (view && view->choice_ready) break;
@@ -701,7 +731,7 @@ void third_human_sees_passive_alert_and_cannot_vote() {
 }
 }
 int case_galactic_conflict_dispatch_tests() {
-    try { layer_hooks(); land_fallback(); land_admission_refusal(); land_recording(); land_vote_route(); coop_vote_route(); uninvolved_human_never_blocks_vote(); third_human_sees_passive_alert_and_cannot_vote(); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence(); }
+    try { layer_hooks(); land_fallback(); land_admission_refusal(); land_recording(); land_vote_route(); vote_tag_defaults(); coop_vote_route(); uninvolved_human_never_blocks_vote(); third_human_sees_passive_alert_and_cannot_vote(); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

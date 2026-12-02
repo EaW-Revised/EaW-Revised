@@ -23,14 +23,16 @@ STATUSES = {
     "applied": "The value reaches our simulation or presentation; parsing alone does not count.",
     "partial": "Applied for the listed kinds, with missing kinds still to implement.",
     "todo": "A behaviour remains to implement; the ticket tracks the work.",
-    "presentation-later": "Presentation work outside the current space battle scope.",
+    "presentation-later": "Presentation work planned for later.",
     "foc-ignores": "The registry records evidence that FoC ignores this value.",
     "deferred": "Explicitly postponed; see the note or tracking ticket.",
     "by-design": "Our implementation intentionally replaces this mechanism; the evidence cites the rule that says so.",
-    "land-or-galactic": "Land battle or galactic campaign work outside space skirmish.",
-    "multiplayer": "Multiplayer work outside the current scope.",
+    "land-or-galactic": "Land battle or galactic campaign work planned for later.",
+    "multiplayer": "Multiplayer work planned for later.",
 }
-EXCLUDED = {"land-or-galactic", "multiplayer", "presentation-later"}
+DONE = ("applied", "partial")
+NOT_NEEDED = ("foc-ignores", "by-design")
+LATER = ("presentation-later", "deferred", "land-or-galactic", "multiplayer")
 
 
 def cell(value: object) -> str:
@@ -52,12 +54,69 @@ def counts(rows: list[dict]) -> Counter:
     return result
 
 
+def tag_name(tag: str) -> str:
+    """The name a modder types: the last part of the tag path, letter case ignored."""
+    return tag.rsplit("/", 1)[-1].casefold()
+
+
+def unreviewed(row: dict) -> bool:
+    """Filled in automatically from the XML files; nobody has checked this row yet."""
+    return row.get("basis") == "auto"
+
+
+def open_names(rows: list[dict]) -> tuple[set, set]:
+    """Tag names with open work: (checked and missing somewhere, only not checked yet)."""
+    missing, waiting = set(), set()
+    for row in rows:
+        if row["status"] == "todo":
+            (waiting if unreviewed(row) else missing).add(tag_name(row["tag"]))
+    return missing, waiting - missing
+
+
 def totals(rows: list[dict]) -> list[str]:
-    all_counts = counts(rows)
-    space = counts([row for row in rows if row["status"] not in EXCLUDED])
-    return ["| Status | Space skirmish | Everything |", "|---|---:|---:|"] + [
-        f"| {status} | {space[status]} | {all_counts[status]} |" for status in STATUSES
-    ] + [f"| **Total** | **{sum(space.values())}** | **{sum(all_counts.values())}** |"]
+    status = counts(rows)
+    waiting = sum(counts([row for row in rows if row["status"] == "todo" and unreviewed(row)]).values())
+    lines = ["| Status | Pairs |", "|---|---:|"]
+    matched = counts([row for row in rows if row["status"] == "applied" and row.get("basis") == "consumer-auto"])
+    for name in STATUSES:
+        lines.append(f"| {name} | {status[name]} |")
+        if name == "applied" and matched:
+            lines.append(f"| &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | "
+                         f"{sum(matched.values())} |")
+        if name == "todo":
+            lines += [f"| &nbsp;&nbsp;todo: checked and missing | {status['todo'] - waiting} |",
+                      f"| &nbsp;&nbsp;todo: not checked yet | {waiting} |"]
+    return lines + [f"| **Total** | **{sum(status.values())}** |"]
+
+
+def headline(rows: list[dict]) -> list[str]:
+    """The owner-facing summary: tag names first, pairs second, open work split by whether anyone checked it."""
+    names = {tag_name(row["tag"]) for row in rows}
+    missing, waiting = open_names(rows)
+    used = {tag_name(row["tag"]) for row in rows if row["status"] in DONE}
+    status = counts(rows)
+    pairs = sum(status.values())
+    todo_waiting = sum(counts([row for row in rows if row["status"] == "todo" and unreviewed(row)]).values())
+    moved = [row for row in rows if row["status"] == "applied" and row.get("basis") == "consumer-auto"]
+    matched, matched_names = counts(moved), {tag_name(row["tag"]) for row in moved}
+    return ["## Where we stand", "",
+            f"The game's XML files use **{len(names):,} different tag names**. A tag name such as `Max_Speed` "
+            "appears on many kinds of object (ships, heroes, abilities, buildings), so the registry tracks "
+            f"each combination separately: **{pairs:,} tag-on-object pairs**. The table gives both.", "",
+            "| | Tag names | Pairs |", "|---|---:|---:|",
+            f"| In the XML files | {len(names):,} | {pairs:,} |",
+            f"| Used by our game somewhere (fully or partly) | {len(used):,} | "
+            f"{status['applied'] + status['partial']:,} |",
+            f"| Open, and checked: really missing | {len(missing):,} | {status['todo'] - todo_waiting:,} |",
+            f"| Open, but nobody has checked yet | {len(waiting):,} | {todo_waiting:,} |",
+            *([f"| Of the used pairs: consumer found for the same tag elsewhere, not reviewed | "
+               f"{len(matched_names):,} | {sum(matched.values()):,} |"] if matched else []),
+            "", "Most open pairs have not been checked by anyone yet: the registry filled them in automatically "
+            "from the XML files, so \"open\" mostly means \"not checked\", not \"not working\". A tag name counts "
+            "as used when at least one of its pairs is used, and as open when at least one is open, so one name "
+            "can be in several rows and the name column does not add up. The name is the last part of the tag "
+            "path with letter case ignored (`Abilities/Absorb_Blaster_Ability/Absorb_Chance` is `Absorb_Chance`).",
+            ""]
 
 
 def usage_summary(rows: list[dict]) -> list[str]:
@@ -66,19 +125,18 @@ def usage_summary(rows: list[dict]) -> list[str]:
     lines = ["## What is used and what is not", "",
              f"The registry covers {sum(status.values()):,} class/tag pairs. "
              f"It records {status['applied']:,} as applied and {status['partial']:,} as partly applied; "
-             f"{status['todo']:,} still need implementation. Parsing a value alone does not count as using it.", "",
-             "The remaining pairs are " + ", ".join(
-                 f"{status[name]:,} {name}" for name in STATUSES
-                 if name not in {"applied", "partial", "todo"}) + ". "
-             "Scope labels describe postponed work, not proof that the game ignores those values.", "",
-             "By area (all scopes):", ""]
+             f"{status['todo']:,} are open. Parsing a value alone does not count as using it.", "",
+             f"Not needed: {', '.join(f'{status[name]:,} {name}' for name in NOT_NEEDED)}. "
+             f"Planned for later: {', '.join(f'{status[name]:,} {name}' for name in LATER)}. "
+             "Later labels describe postponed work, not proof that the game ignores those values.", "",
+             "By area:", ""]
     for area in ordered(row['area'] for row in rows):
         selected = counts([row for row in rows if row['area'] == area])
         lines.append(f"- **{cell(area)}**: {sum(selected.values()):,} pairs; "
                      f"{selected['applied']:,} applied, {selected['partial']:,} partial, "
-                     f"{selected['todo']:,} todo, "
+                     f"{selected['todo']:,} open, "
                      f"{sum(n for s, n in selected.items() if s not in {'applied', 'partial', 'todo'}):,} "
-                     "ignored, replaced, deferred or outside space skirmish.")
+                     "not needed or planned for later.")
     groups = defaultdict(list)
     for row in rows:
         if row['status'] in ('todo', 'partial'):
@@ -102,22 +160,22 @@ def render(registry: dict) -> dict[str, str]:
         raise ValueError("area must be a filename-safe name")
     intro = ["# XML tag coverage", "", "Generated from [statuses.json](../statuses.json). For how coverage is assessed, see the",
              "[registry guide](../../tag-coverage.md). These are registry claims, not a runtime test of every tag.", "",
-             "Counts are **(object class, tag) pairs**, not unique tag names or JSON rows. A row shared by",
-             "three classes contributes three pairs. Space skirmish excludes `land-or-galactic`,",
-             "`multiplayer` and `presentation-later` rows; it includes `deferred` rows so postponed battle",
-             "work remains visible. Mixed classes retain the registry's classification. This is a scope",
-             "view, not a census of tags used in a particular battle.", ""]
+             "Below the summary, counts are **(object class, tag) pairs**, not unique tag names or JSON rows.",
+             "A row shared by three classes contributes three pairs. All scopes are counted together.", ""]
+    intro += headline(rows)
     intro += usage_summary(rows)
     intro += ["## Status legend", "", "| Status | Meaning |", "|---|---|"]
     intro += [f"| {status} | {meaning} |" for status, meaning in STATUSES.items()]
     intro += ["", "## Totals by status", ""] + totals(rows)
-    intro += ["", "## Totals by area", "", "| Area | Space skirmish | Everything |", "|---|---:|---:|"]
+    intro += ["", "## Totals by area", "", "| Area | Tag names | Pairs | Open pairs | Open, not checked yet |",
+              "|---|---:|---:|---:|---:|"]
     result = {}
     for area in areas:
         selected = [row for row in rows if row["area"] == area]
-        everything = sum(counts(selected).values())
-        space = sum(counts([row for row in selected if row["status"] not in EXCLUDED]).values())
-        intro.append(f"| [{cell(area)}]({area}.md) | {space} | {everything} |")
+        status = counts(selected)
+        waiting = sum(counts([row for row in selected if row["status"] == "todo" and unreviewed(row)]).values())
+        intro.append(f"| [{cell(area)}]({area}.md) | {len({tag_name(row['tag']) for row in selected})} | "
+                     f"{sum(status.values())} | {status['todo']} | {waiting} |")
         lines = [f"# {cell(area)} tag coverage", "", "[All areas and legend](README.md)", ""] + totals(selected)
         lines += ["", "Tables group the exact object class families listed together in the registry. Object kinds",
                   "are station, ship, squadron or craft when specified; an empty kind list means the whole",

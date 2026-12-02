@@ -1,4 +1,5 @@
 #include "galactic_mode_internal.hpp"
+#include "../root_resize_settle.hpp"
 #include "battle_seat_view.hpp"
 #include "bink_load_notes.hpp"
 #include "eawr/battle/start.hpp"
@@ -102,6 +103,7 @@ void GalacticMode::State::release_battle_presentation() {
 
 void GalacticMode::State::sync_battle_viewport() {
     if (!host || (!loading && !tactical)) { battle_viewport = {}; return; }
+    if (root_resize_settling()) return; // #9053: forwarded once, when a window drag settles
     // Polled: the window's size_changed has no listener on the campaign path, and a load that blocks
     // the main loop queues the resize until a frame after it.
     const godot::Vector2 size = host->get_viewport()->get_visible_rect().size;
@@ -650,6 +652,8 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         tactical_host = memnew(Node3D); host->add_child(tactical_host);
         tactical_instance = tactical_host->get_instance_id();
         if (mouse_cursor) mouse_cursor->suspend(); // Release before the child installs its own cursor.
+        // HCB-61: the campaign tactical technology label (allied maximum, faction adjustment included).
+        map.campaign_displayed_tech = galactic_view::campaign_battle_displayed_tech(displayed_snapshot.get(), galaxy->local.player, options.lan_match != nullptr);
         tactical = std::make_shared<MapMode>(std::move(map));
         scene_lifetime = tactical;
         // The battle's options button opens the campaign's menu, the one Escape opens.
@@ -969,6 +973,8 @@ bool GalacticMode::State::process_handoff(double delta) {
         tactical_host->set_name("CampaignSpaceBattleReady");
         tactical_instance = tactical_host->get_instance_id();
         if (mouse_cursor) mouse_cursor->suspend();
+        // HCB-61: the campaign tactical technology label (allied maximum, faction adjustment included).
+        map.campaign_displayed_tech = galactic_view::campaign_battle_displayed_tech(displayed_snapshot.get(), galaxy->local.player, options.lan_match != nullptr);
         tactical = std::make_shared<MapMode>(std::move(map));
         scene_lifetime = tactical;
         tactical->set_menu_handler([this] { if (save_controls) save_controls->open_menu(); });

@@ -11,6 +11,7 @@
 #include <thread>
 #include <chrono>
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/platform/live_game_session.hpp"
 #include "../../src/script/foc/galactic_ai_battle_listener.hpp"
 
 #include <algorithm>
@@ -334,6 +335,22 @@ void classification_and_codec() {
     const net::GalacticSessionAdapter plain_adapter(plain_game, executor);
     const auto debug = plain_adapter.validate({stamp(1), require(net::encode_galactic_input(stamp(1), galactic::DebugSetPlanetOwner{planet, 1}))});
     expect(!debug && debug.error().code == net::session_errors::admission, "debug commands need the agreed setup flag");
+
+    // DC-3 #8377: the typed debug-console envelope follows the same agreed flag, and a forged shape is refused by name.
+    galactic::DebugConsoleCommand console;
+    console.verb = galactic::debug_verbs::set_planet_owner;
+    for (int i = 0; i < 8; ++i) console.args.push_back(static_cast<std::uint8_t>(planet >> (8 * i)));
+    console.args.insert(console.args.end(), {1, 0, 0, 0});
+    expect(static_cast<bool>(accepted(1, console)), "the agreed setup flag admits the debug-console envelope");
+    const auto refused_console = plain_adapter.validate({stamp(1), require(net::encode_galactic_input(stamp(1), console))});
+    expect(!refused_console && refused_console.error().code == net::session_errors::admission
+        && refused_console.error().message.find("off in this session") != std::string::npos,
+        "a two-human session without the agreed flag refuses the debug-console envelope");
+    auto forged = console; forged.verb = 4242;
+    const auto unknown_verb = accepted(1, forged);
+    expect(!unknown_verb && unknown_verb.error().message.find("unknown debug verb") != std::string::npos, "an unknown verb is refused by name");
+    auto short_args = console; short_args.args.pop_back();
+    expect(!accepted(1, short_args), "wrong argument length is refused");
 
     // Strict codec: noncanonical bytes are refused.
     auto bytes = require(net::encode_galactic_input(stamp(1), galactic::DebugSetPlanetOwner{planet, 1}));
@@ -1500,8 +1517,23 @@ void long_campaign_session_and_save() {
     }
 }
 
+// #9031: every Options speed step is a strategic SetSpeed that survives the agreed input codec unchanged, so SP and MP send
+// the same order and every peer decodes the same factor; none is above the multiplayer maximum.
+void galactic_speed_step_orders_on_the_wire() {
+    for (std::uint32_t step = 0; step < 5; ++step) {
+        const auto factor = eawr::platform::galactic_speed_step_factor(step);
+        const eawr::sim::SeatCommandKey key{12, {1}, step + 1};
+        const auto bytes = require(net::encode_galactic_input(key, galactic::SetSpeed{false, factor}));
+        const auto decoded = require(net::decode_galactic_input({key, bytes}));
+        const auto* speed = std::get_if<galactic::SetSpeed>(&decoded.payload);
+        expect(speed && !speed->tactical && speed->factor == factor, "a speed step survives the agreed input codec");
+        expect(factor.raw() > 0 && factor.raw() <= galactic::multiplayer_speed_max_raw, "every speed step is allowed with several humans");
+    }
+}
+
 int main() {
     try {
+        galactic_speed_step_orders_on_the_wire();
         long_campaign_session_and_save();
         legacy_clock_continuation();
         exchange_encode_equals_serial();

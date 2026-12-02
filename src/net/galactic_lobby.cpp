@@ -117,7 +117,7 @@ core::Result<LobbyGame> encode_galactic_lobby_game(const GalacticLobbyOptions& o
         return refuse<LobbyGame>("Incomplete Galactic Conquest staging options.");
     std::ostringstream out; out.imbue(std::locale::classic());
     out << galactic_lobby_options_tag << galactic_lobby_options_version << ' ' << options.input_delay << ' ' << options.seed
-        << ' ' << options.auto_resolve << ' ' << options.vote_timeout << ' ' << options.custom << ' ' << options.credits << ' ' << options.starting_tech
+        << ' ' << options.auto_resolve << ' ' << options.vote_timeout << ' ' << options.cheats_permitted << ' ' << options.custom << ' ' << options.credits << ' ' << options.starting_tech
         << ' ' << options.maximum_tech << ' ' << options.allow_heroes << ' ' << std::quoted(options.difficulty)
         << ' ' << options.rows.size();
     for (const auto& row : options.rows)
@@ -145,7 +145,7 @@ core::Result<GalacticLobbyOptions> decode_galactic_lobby_game(const LobbyGame& g
     GalacticLobbyOptions result;
     result.campaign = game.map;
     std::size_t count{};
-    if (!(in >> result.input_delay >> result.seed >> result.auto_resolve >> result.vote_timeout >> result.custom >> result.credits >> result.starting_tech
+    if (!(in >> result.input_delay >> result.seed >> result.auto_resolve >> result.vote_timeout >> result.cheats_permitted >> result.custom >> result.credits >> result.starting_tech
         >> result.maximum_tech >> result.allow_heroes >> std::quoted(result.difficulty) >> count)
         || count < 2 || count > gc::galactic_max_players) return bad();
     if (result.seed > std::numeric_limits<std::uint32_t>::max()) return refuse<GalacticLobbyOptions>(std::string(galactic_seed_too_wide));
@@ -210,8 +210,10 @@ core::Result<GalacticLobbyOptions> default_galactic_lobby_options(const gc::MpLo
     options.campaign = campaign.name;
     options.difficulty = gc::lobby_difficulty_offered(campaign, difficulty) ? std::string(difficulty) : gc::lobby_default_difficulty(campaign, difficulty);
     options.seed = seed; options.input_delay = input_delay;
-    // The vote timeout starts at the project default (owner decision D11), whatever pending-battle timeout the data authors;
-    // the host sets it within the host range.
+    // The vote timeout starts at the data's AutoResolveVoteDefaultTimeOut (owner decision 2026-11-30, no project override);
+    // the host sets it within the host range. A negative authored value is already elapsed (LSA-40).
+    options.vote_timeout = static_cast<std::uint32_t>(std::clamp<std::int64_t>(campaign.vote_timeout_seconds, 0,
+        gc::mp_roster_max_vote_timeout_seconds));
     // D8: the host's own row is planned; the other playable rows start as AI factions a player takes. A co-op campaign is one side.
     const std::size_t wanted = campaign.single_player_rules ? 1U : std::clamp<std::size_t>(planned_humans, 1U, galactic_lobby_max_human_sides);
 
@@ -478,6 +480,8 @@ core::Result<gc::MpRoster> galactic_roster_draft(const LobbySnapshot& snapshot, 
     roster.campaign = value.campaign; roster.difficulty = value.difficulty; roster.custom = value.custom;
     roster.credits = value.credits; roster.starting_tech = value.starting_tech; roster.maximum_tech = value.maximum_tech;
     roster.allow_heroes = value.allow_heroes; roster.vote_timeout_seconds = value.vote_timeout;
+    roster.cheats_permitted = value.cheats_permitted; // DC-7 #8374
+    roster.pause_orders = true; // #8956: a new room's players give fleet orders while it is paused, as in single player and co-op
     for (const auto& row : value.rows) {
         gc::MpRosterPlayer player;
         player.player = row.player; player.faction_id = row.faction_id; player.flags = row.flags; player.faction = row.faction;

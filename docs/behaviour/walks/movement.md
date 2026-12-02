@@ -63,7 +63,7 @@
 - **WMV-05** (debug build, EMV-01; BP-45) The engines' glow brightness is 0.2 + 0.8 x speed /
   `Max_Speed` (clamped 0..1) while the engines are online, flickering while they come back online
   (presentation). The engine sound switches from its idle loop to its moving loop once the speed
-  reaches 1.1 times `Space_Idle_Movement_Speed` (audio; the FoC data does not set that constant).
+  reaches 1.1 times `SpaceIdleMovementSpeed` (audio; the FoC data sets that constant to 0.0).
 - **WMV-06** (LZ-01 to LZ-04, the per-unit flight heights worker's read) Heights: a ship is created at its placed
   height plus its type's `Layer_Z_Adjust`, and nothing in space changes its height afterwards
   (MV-11). Move targets and follow points are taken at the mover's own height.
@@ -100,9 +100,9 @@
   attack target; otherwise the formation re-plans toward the point. So a ship that loses sight of
   its target flies to where it last saw it and gives up there. (This settles space-orders OR-U3.)
 - **WMV-14** (debug build, EMV-07; U-04 of space-movement) *Done*, otherwise: with FoC's
-  `Should_Use_Space_Idle_Movement` (code default **false**, not overridden in the FoC data) a
-  lone ship with a layer and no target takes an idle drift of `Idle_Movement_Frames` (default
-  **5**) plus a synchronized random of up to half that. A position base is replaced by the
+  `ShouldUseSpaceIdleMovement` (code default **false**; the FoC data also authors false) a
+  lone ship with a layer and no target takes an idle drift of `IdleMovementFrames` (code default
+  **5**; the FoC data authors 30) plus a synchronized random of up to half that. A position base is replaced by the
   advanced idle destination; an object base retains an idle override. Otherwise WMV-15.
 - **WMV-15** (debug build, EMV-08) *The done check*, once a second (every trunc(30 + 0.5)
   frames): when not every member is in range of the destination, a formation that may re-plan
@@ -337,6 +337,31 @@ flight described by WMV-01..WMV-03 and FM-01..FM-08.
   speed and neighbour selection keep FO-11's stated approximations; escort-specific
   half-speed caps remain WMV-12's separate consumer.
 
+- **WMV-49** (debug build, E7647-05..07) No-layer formation merge compatibility
+  calls `Max_Speed` on each formation member's type without a live object. In
+  that call the getter returns the raw authored type maximum, default 0.25:
+  it does not apply the space multiplier, roster limits, ability/upgrade changes
+  or engine disable. A squadron uses its resolved `Create_Team_Type` container,
+  independently of its children's maximum. WMV-48's minimum getter still applies
+  space scaling in the same comparison. The existing merge predicate compares
+  each minimum against 0.9 of the other's maximum and refuses a nonpositive
+  maximum. The remake now binds the raw maximum as a separate merge input and
+  includes authored container maximum in content identity even without an
+  authored deceleration override. Direct simulation callers may omit a bound
+  container maximum and retain their supplied craft maximum.
+  **Separate live-speed gap:** a maximum read with a live team first limits the
+  type maximum by the smallest surviving member's base maximum, then applies
+  that object's live speed modifiers. Formation maximum reads the locomotor's
+  live speed; ordinary group flight still uses FO-11's documented approximation.
+  Fixing merge admission does not close live movement or escort speed caps.
+- **WMV-50** (debug build, E7647-08) `Space_Full_Stop_Command` admits a
+  separate selected-unit flying action in space. Its base locomotor action
+  does nothing; the alternate inertial controller's action enters its flying
+  stopping state. It is distinct from the ordinary coordinated Stop order
+  documented by EAB-14. The remake has no alternate inertial stopping controller,
+  so this tag stays an implementation gap alongside that controller's other inputs rather than changing
+  ordinary Stop admission or claiming that every space ship consumes it.
+
 - **WMV-51** (debug build, E7647-09) `SpaceLocomotorFacingLookaheadAcc`
   advances the facing lookahead toward the type's `MaxFacingLookAheadFrames`
   limit during bomber flight over land. The getter's only consumers are in that
@@ -381,6 +406,7 @@ They establish consumer boundaries, not an original-game runtime measurement.
 | `Mass`, `Begin_Turn_Towards_Distance` | ignored | ignored | alternate inertial controller, WMV-45; not implemented |
 | `Stopped_Rate_Of_Turn` | ignored | ignored | walking and turn animation, WMV-46 |
 | `Min_Speed_Fraction_For_Turn` | ignored | ignored | land path corners, WMV-47 |
+| `Space_Full_Stop_Command` | no ordinary Stop gate | no ordinary Stop gate | alternate inertial full-stop action, WMV-50; not implemented |
 
 ### XML tags this subsystem reads
 
@@ -394,8 +420,8 @@ Ships: `Max_Speed`, `OverrideAcceleration`, `OverrideDeceleration`, `Max_Rate_Of
 `SpacePathfindMaxExpansions`, `SpacePathingTries`, `Wait*`, `OccupationRadiusCoefficientSpace`,
 `MinObstacleCostSpace`, `CurrentPathCostCoefficientSpace`, `DestinationSearchRadiusIncrementSpace`,
 `SpacePathfindFrameDelayDelta`, `MovementReevaluationFrameCount`, `Space_Guard_Range`,
-`FormationMinimumSideError`, `FormationMaximumSideError`, `Space_Idle_Movement_Speed`,
-`Idle_Movement_Frames`, `Should_Use_Space_Idle_Movement`, `Auto_Rotate_For_Space_Targeting`.
+`FormationMinimumSideError`, `FormationMaximumSideError`, `SpaceIdleMovementSpeed`,
+`IdleMovementFrames`, `ShouldUseSpaceIdleMovement`, `Auto_Rotate_For_Space_Targeting`.
 
 Marked `todo` in `docs/tag-coverage/statuses.json`: `Container`/`SpaceUnit`/`Squadron`
 `Attack_Move_Response_Range`, `Autonomous_Move_Extension_Vs_Attacker`, `Guard_Chase_Range`,

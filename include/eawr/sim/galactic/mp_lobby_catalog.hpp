@@ -40,6 +40,8 @@ struct MpLobbyCampaign {
     // The galactic map position of each of the campaign's planets: the staging preview's blips (#4553).
     std::vector<std::pair<math::Fixed, math::Fixed>> planet_points;
     bool supports_custom_settings{};
+    // GameConstants AutoResolveVoteDefaultTimeOut in seconds (stock 15): the room's default battle-vote timeout.
+    std::int64_t vote_timeout_seconds{};
     // Campaign limits for the custom starting and maximum tech (WGP-69); absent means the data states none.
     std::optional<std::int64_t> minimum_custom_tech, maximum_custom_tech;
     std::vector<MpLobbyFaction> factions; // ascending player ID

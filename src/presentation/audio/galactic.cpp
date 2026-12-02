@@ -68,6 +68,13 @@ std::optional<GalacticSound> galactic_corruption_commencing_sound(const sim::gal
     return GalacticSound::corruption_commencing;
 }
 
+std::optional<sim::galactic::TypeId> galactic_hero_respawn_type(const sim::galactic::GalacticFeedbackNotice& notice,
+    const std::uint32_t local_player) noexcept {
+    if (!local_player || notice.player != local_player || notice.kind != sim::galactic::GalacticFeedbackNotice::Kind::hero_respawned)
+        return std::nullopt;
+    return notice.source_type;
+}
+
 std::string_view battle_outcome_hud_tag(const bool won, const bool land, const bool corruption_mission) noexcept {
     if (corruption_mission) return won ? "SFXEvent_HUD_Won_Tactical_Corruption_Mission" : "SFXEvent_HUD_Lost_Tactical_Corruption_Mission";
     if (land) return won ? "SFXEvent_HUD_Won_Land_Battle" : "SFXEvent_HUD_Lost_Land_Battle";
@@ -101,6 +108,7 @@ std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticE
         case Kind::corruption_failure_voiced:
         case Kind::corruption_commencing_voiced: return std::nullopt; // speech/hologram, not a sound cue
         case Kind::planet_destroyed: return std::nullopt; // WGP-193: the source ability supplies its authored target cue.
+        case Kind::hero_respawned: return std::nullopt; // WGM-136: the scheduled type supplies its own cue.
         }
         return std::nullopt;
     }

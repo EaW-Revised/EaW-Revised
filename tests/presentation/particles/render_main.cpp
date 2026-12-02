@@ -8,6 +8,7 @@ int main() {
     test_parser_retains_renderer_fields();
     test_death_burst_ignores_parent_velocity();
     test_legacy_moving_kite();
+    test_v1_kite_wins_over_xy_plane();
     test_parent_link_rejection();
     test_plan_policy();
     test_quad_geometry();

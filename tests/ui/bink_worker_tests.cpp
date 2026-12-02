@@ -1,4 +1,5 @@
 #include "../../src/presentation/godot/ui/bink_movie.hpp"
+#include "../../src/presentation/godot/ui/bink_protocol.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -34,7 +35,7 @@ public:
             state_->changed.notify_one();
             state_->changed.wait(lock, [&] { return state_->release_second; });
         }
-        frame = {1, 1, 30, 1, {static_cast<std::uint8_t>(n), 2, 3, 4}, {}, 0, 0, {}, 0};
+        frame = {1, 1, 30, 1, {static_cast<std::uint8_t>(n), 2, 3, 4}, {}, 0, 0, {}, 0, {}, 0, 0, false};
         return true;
     }
 private:
@@ -65,6 +66,63 @@ int main() {
     put(44, 53); put(40, 1);
     if (admit_bink(movie, 1024, metadata)) return EXIT_FAILURE;
     put(40, 0);
+    // One audio-track descriptor moves the frame table; the video-only helper still admits it.
+    movie.resize(68); put(4, 60); put(40, 1); put(56, 65); put(60, 68);
+    if (!admit_bink(movie, 1024, metadata)) return EXIT_FAILURE;
+    // #9022: track 0's header description (Bink 1: bound, then u16 rate and u16 flags, then id).
+    if (metadata.audio_tracks != 1 || bink_audio_playable(metadata) || bink_audio_slot(metadata) != 0) return EXIT_FAILURE;
+    put(44, 145920); put(48, 48000U | (0x7000U << 16U)); put(52, 0);
+    if (!admit_bink(movie, 1024, metadata) || metadata.audio_max != 145920 || metadata.audio_rate != 48000
+        || metadata.audio_channels != 2 || metadata.audio_bits != 16 || !bink_audio_playable(metadata)) return EXIT_FAILURE;
+    // The larger of the bound and one second (192000 bytes at 48 kHz stereo), plus 64 KiB of slack.
+    if (bink_audio_slot(metadata) != 192000U + 65536U) return EXIT_FAILURE;
+    put(48, 44100U | (0x5000U << 16U)); // 16-bit mono
+    if (!admit_bink(movie, 1024, metadata) || metadata.audio_channels != 1 || metadata.audio_bits != 16
+        || bink_audio_slot(metadata) != ((145920U + 65536U + 15U) & ~15U)) return EXIT_FAILURE;
+    put(48, 44100U | (0x3000U << 16U)); // 8-bit stereo: the picture still plays, silently
+    if (!admit_bink(movie, 1024, metadata) || metadata.audio_bits != 8 || bink_audio_playable(metadata)) return EXIT_FAILURE;
+    put(48, 0U | (0x7000U << 16U)); // no rate
+    if (!admit_bink(movie, 1024, metadata) || bink_audio_playable(metadata)) return EXIT_FAILURE;
+    put(48, 4000U | (0x7000U << 16U));
+    if (!admit_bink(movie, 1024, metadata) || bink_audio_playable(metadata)) return EXIT_FAILURE;
+    put(44, 53); put(48, 56);
+    // The audio slot starts 64-byte aligned after the header, source and frame (the DLL's
+    // decoder faults on a destination that is not 16-byte aligned).
+    for (const auto& [source, output] : std::vector<std::pair<std::uint64_t, std::uint64_t>>{
+             {1593988, 1920000}, {3653152, 1920000}, {0, 0}, {1, 24}, {64, 64}}) {
+        const auto offset = bink_audio_offset(source, output);
+        if (offset % 64 != 0 || offset < sizeof(BinkExchange) + source + output
+            || offset >= sizeof(BinkExchange) + source + output + 64) return EXIT_FAILURE;
+    }
+    {
+        namespace ma = movie_audio;
+        std::vector<float> out;
+        const std::vector<std::int16_t> stereo{-32768, 16384, 0, 32767};
+        if (ma::append_stereo(stereo, 2, out) != 2 || out.size() != 4 || out[0] != -1.0F || out[1] != 0.5F
+            || out[2] != 0.0F || out[3] != 32767.0F / 32768.0F) return EXIT_FAILURE;
+        const std::vector<std::int16_t> mono{8192, -8192, 5};
+        if (ma::append_stereo(mono, 1, out) != 3 || out.size() != 10 || out[4] != 0.25F || out[5] != 0.25F
+            || out[6] != -0.25F || out[7] != -0.25F) return EXIT_FAILURE;
+        if (ma::append_stereo(stereo, 3, out) != 0 || out.size() != 10) return EXIT_FAILURE;
+        if (ma::append_stereo(std::vector<std::int16_t>{1, 2, 3}, 2, out) != 1) return EXIT_FAILURE; // odd tail dropped
+        if (ma::peak(stereo) != 32768 || ma::peak(mono) != 8192 || ma::peak({}) != 0) return EXIT_FAILURE;
+        // Heard = pushed - still queued, minus the output latency, never negative.
+        if (ma::audio_seconds(44100, 0, 44100, 0.0) != 1.0 || ma::audio_seconds(88200, 44100, 44100, 0.5) != 0.5
+            || ma::audio_seconds(100, 200, 44100, 0.0) != 0.0 || ma::audio_seconds(441, 0, 44100, 0.5) != 0.0
+            || ma::audio_seconds(1, 0, 0, 0.0) != 0.0) return EXIT_FAILURE;
+        // Audio leads; a late audio clock lags the wall by at most the grace; no audio = wall.
+        if (ma::clock(true, 2.0, 1.0) != 2.0 || ma::clock(true, 0.0, 1.0) != 1.0 - ma::wall_grace
+            || ma::clock(true, 0.9, 1.0) != 0.9 || ma::clock(false, 5.0, 1.0) != 1.0) return EXIT_FAILURE;
+        // 29.97 (30000/1001): frame k starts at k * 1001 / 30000 s.
+        if (ma::due_frames(0.0, 30000, 1001, 273) != 1 || ma::due_frames(1001.0 / 30000.0 - 1e-6, 30000, 1001, 273) != 1
+            || ma::due_frames(1001.0 / 30000.0, 30000, 1001, 273) != 2 || ma::due_frames(1.0, 30000, 1001, 273) != 30
+            || ma::due_frames(100.0, 30000, 1001, 273) != 273 || ma::due_frames(-1.0, 30000, 1001, 273) != 1
+            || ma::due_frames(0.5, 30, 1, 10) != 10) return EXIT_FAILURE;
+        // LucasArts: 225 frames at 10000000/333667 = 7.5075 s.
+        if (ma::finished(7.5, 10000000, 333667, 225) || !ma::finished(225.0 * 333667.0 / 10000000.0, 10000000, 333667, 225)
+            || !ma::finished(0.0, 0, 1, 5)) return EXIT_FAILURE;
+    }
+    movie.resize(56); put(4, 48); put(40, 0); put(44, 53); put(48, 56);
     if (admit_bink(movie, 57, metadata)) return EXIT_FAILURE;
     const auto bad_word = [&](std::size_t offset, std::uint32_t value) {
         const auto original = movie;

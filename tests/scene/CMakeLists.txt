@@ -51,11 +51,14 @@ add_test(NAME shader_routes_contracts COMMAND shader_routes_tests)
 
 # The standing shader-route gate for installed mods: the unhandled (mod, shader) pairs equal the baseline (skips off a mod host).
 add_executable(shader_route_corpus_tests shader_route_corpus_tests.cpp)
-target_link_libraries(shader_route_corpus_tests PRIVATE eawr::scene)
+target_link_libraries(shader_route_corpus_tests PRIVATE eawr::scene eawr::mods)
 target_compile_features(shader_route_corpus_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(shader_route_corpus_tests)
 eawr_add_game_data_test(NAME shader_route_corpus_game_data
     COMMAND shader_route_corpus_tests "${CMAKE_CURRENT_SOURCE_DIR}/shader_route_baseline.txt")
+# Opt-in per-mod route census (#3824 step 1): prints per-use counts; fails on mount errors or an explicitly requested drift check.
+eawr_add_game_data_test(NAME shader_route_census_game_data
+    COMMAND shader_route_corpus_tests "${CMAKE_CURRENT_SOURCE_DIR}/shader_route_baseline.txt" --census)
 
 add_executable(idle_tags_tests idle_tags_tests.cpp)
 target_link_libraries(idle_tags_tests PRIVATE eawr::scene)

@@ -317,7 +317,7 @@ New directories, no contention with the M2 tail:
 | B galactic data | retail parse semantics (legacy EAWR-273), then GC data loaders (legacy EAWR-679), FT-18 | `src/data/galactic/` (own `sources.cmake`), `src/units/galactic_types.cpp` |
 | C checkpoint | FT-07 on tactical sessions (child-log form), then tactical full state (legacy EAWR-681) | `src/checkpoint/` (new library), `tests/galactic/` |
 | D lockstep gate | FT-06 on the tactical corpus first | `tests/galactic/lockstep*`, a harness header |
-| E viewer | FT-12 against FT-01's synthetic snapshot | `apps/viewer/src/galactic/` (own `sources.cmake`), one include line in the viewer CMake, one entry in `viewer_mode_sources.py` |
+| E viewer | FT-12 against FT-01's synthetic snapshot | `apps/viewer/src/galactic/` (own `sources.cmake`), one include line in the viewer CMake, one entry in `tests/presentation/renderer/viewer_mode_sources.py` |
 | F registry | FT-17 | `tools/inventory/tag_registry.py`, the new shard |
 | G research | wave-4 unverified items (legacy EAWR-1963) | `out/research/`, walk docs |
 
@@ -328,9 +328,9 @@ Lanes A and B feed the spine and should get the first workers.
 
 | Shared file | Contention | Plan |
 |---|---|---|
-| Root `CMakeLists.txt`, `tests` CMake lists | one line per new library or test directory | FT-01 adds `src/sim/galactic` and `tests/galactic`; FT-04 adds `src/campaign`; FT-07 adds `src/checkpoint`; nothing else touches them |
+| Root `CMakeLists.txt`, `tests` CMake lists | one line per new library or test directory | `src/sim/galactic`, `tests/galactic`, `src/campaign` and `src/checkpoint` exist (FT-01, FT-04, FT-07); nothing else touches them |
 | `src/sim/sources.cmake` | M2 owns it | not touched by M3: the galaxy has `src/sim/galactic/sources.cmake` |
-| `src/data/sources.cmake`, `src/units/sources.cmake`, `src/platform/sources.cmake`, `src/script/sources.cmake` | one line each | the first M3 PR in each adds a galactic source list once (data, script and platform); give each list its own direct `include()` in viewer CMake, not a nested include, so `viewer_mode_sources.py` discovers it; later PRs edit only the galactic list |
+| `src/data/sources.cmake`, `src/units/sources.cmake`, `src/platform/sources.cmake`, `src/script/sources.cmake` | one line each | the galactic source lists exist (`src/data/galactic/`, `src/platform/galactic/`); give each list its own direct `include()` in viewer CMake, not a nested include, so `viewer_mode_sources.py` discovers it; later PRs edit only the galactic list |
 | `apps/viewer/CMakeLists.txt` | hand-listed viewer sources | FT-12 includes `apps/viewer/src/galactic/sources.cmake` once; galactic viewer PRs edit only that list; a viewer build is still required |
 | `tests/presentation/renderer/viewer_mode_sources.py` | one entry per mode | FT-12 adds the galactic mode once |
 | `docs/tag-coverage/statuses.json` | every applied tag | FT-17 moves GC classes (Campaign, Planet, TradeRoute and the galactic GameConstants and Faction rows) into a galactic shard; GC PRs edit the shard |

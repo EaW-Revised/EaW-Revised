@@ -38,10 +38,11 @@ struct MotionRules {
     math::Fixed expansion_distance{}; // XYExpansionDistanceSpace: the planner's cell scale
     // #452 (docs/behaviour/space-orders.md OR-06, OR-14): MovementReevaluationFrameCount, the
     // frames between approach checks, and Space_Guard_Range. The unit tables read both from
-    // gameconstants.xml (units::motion_table); these defaults are FoC's stock values, kept for
-    // tables built by hand.
+    // gameconstants.xml (units::motion_table); these defaults are retail's absent-tag values
+    // (debug-build read WGC-01, docs/behaviour/walks/game-constants-defaults.md), kept for tables
+    // built by hand.
     std::uint32_t reevaluation_frames{10};
-    math::Fixed guard_range{math::Fixed::from_raw(750 * math::Fixed::scale)};
+    math::Fixed guard_range{math::Fixed::from_raw(1000 * math::Fixed::scale)};
     std::uint32_t max_waypoints{}; // HCB-58: MaxWaypointsPerPath, any 32-bit value (-1 wraps to unlimited); unset synthetic tables cannot queue.
     friend constexpr bool operator==(const MotionRules&, const MotionRules&) noexcept = default;
 };

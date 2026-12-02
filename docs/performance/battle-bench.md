@@ -611,7 +611,7 @@ a PDB build, samples every 1 or 2 ms; waits left out). Percentages are of the bu
 ### The viewer
 
 The viewer on the laptop playing M, sampled from outside for 45 s from 5 s into the fight
-(`path_bench --profile-attach` through the rig driver `profile-attach.ps1`, every 2 ms, the
+(`path_bench --profile-attach` through the rig driver `tools/rig/drivers/profile-attach.ps1`, every 2 ms, the
 extension's PDB; Godot's own functions have no symbols). Percentages are of the busy samples of all
 the process's threads (a thread blocked on its message queue left out).
 

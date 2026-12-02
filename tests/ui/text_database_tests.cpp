@@ -231,6 +231,9 @@ void missing_key_contracts() {
     expect(lookup.diagnostics().size() == 1U, "one diagnostic per missing key");
     expect(lookup.text("TEXT_OTHER") == u"TEXT_OTHER", "second missing key renders");
     expect(lookup.diagnostics().size() == 2U, "second missing key adds one diagnostic");
+    expect(!lookup.contains(""), "an empty key is not a built-in text entry");
+    (void)lookup.text("");
+    expect(lookup.diagnostics().size() == 3U, "an empty missing key uses the missing-key path");
     for (const auto& diagnostic : lookup.diagnostics()) {
         expect(diagnostic.code == diagnostic_codes::text_missing_key &&
                    diagnostic.severity == eawr::core::Severity::warning,
@@ -242,6 +245,10 @@ void missing_key_contracts() {
     expect(lookup.text("TEXT_EAWR_GIFT_UNITS") == u"Gift", "project gift caption uses the localised lookup fallback");
     expect(lookup.text("TEXT_EAWR_GC_FACTION_UNITS") == u"Faction units, player icons", "GC faction colour option has a built-in caption");
     expect(lookup.text("TEXT_EAWR_GC_PLAYER_UNITS") == u"Player-coloured units", "GC player colour option has a built-in caption");
+    expect(lookup.text("TEXT_EAWR_UNIT_ICON_COLOURS") == u"Unit icons in battle"
+               && lookup.text("TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL") == u"Retail (icon tinted)"
+               && lookup.text("TEXT_EAWR_UNIT_ICON_COLOURS_FRAME") == u"Frame colour only",
+           "#9033: the unit icons in battle option has built-in captions");
     expect(lookup.text("TEXT_EAWR_GC_COLOURS_TOOLTIP") == u"This choice applies only to your view.", "GC colour option has a built-in tooltip");
     // #8157: the notices of a refused hero ability are project text: every key resolves to a sentence, never to itself.
     for (const std::string_view key : {
@@ -284,6 +291,15 @@ void missing_key_contracts() {
         expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a battle prompt refusal key resolves in the project text table");
     }
     expect(lookup.text("TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN") == u"Your side already chose Begin: the battle starts", "the first-choice sentence");
+    // #8803: the words of the players list of a multiplayer galaxy map are project text, each overridable by a language table.
+    for (const std::string_view key : {
+        "TEXT_EAWR_ROSTER_BUTTON", "TEXT_EAWR_ROSTER_BUTTON_OPEN", "TEXT_EAWR_ROSTER_YOU", "TEXT_EAWR_ROSTER_HOST",
+        "TEXT_EAWR_ROSTER_WAITING", "TEXT_EAWR_ROSTER_LEFT_QUIT", "TEXT_EAWR_ROSTER_LEFT_LOST", "TEXT_EAWR_ROSTER_LEFT",
+        "TEXT_EAWR_ROSTER_AI", "TEXT_EAWR_ROSTER_COMPUTER", "TEXT_EAWR_ROSTER_PLAYER"}) {
+        const auto text = lookup.text(key);
+        expect(!text.empty() && text != std::u16string(key.begin(), key.end()), "a players list word resolves in the project text table");
+    }
+    expect(lookup.text("TEXT_EAWR_ROSTER_LEFT_QUIT") == u"Left the game", "the list's leave wording");
     expect(lookup.text("TEXT_EAWR_HIDDEN_PLANET") == u"Hidden planet", "hidden finder marker uses the text lookup fallback");
     auto hidden_marker = load(encode(sorted({{"TEXT_EAWR_HIDDEN_PLANET", u"Planète cachée"}})));
     expect(hidden_marker && ui::TextLookup(hidden_marker.value()).text("TEXT_EAWR_HIDDEN_PLANET") == u"Planète cachée",
@@ -293,7 +309,7 @@ void missing_key_contracts() {
         "authored language/mod text overrides the project gift caption");
     expect(lookup.text("TEXT_MODS_OPTIONS") == u"Mods", "the mods button has its built-in caption");
     expect(lookup.text("TEXT_SELECT_MOD_TITLE") == u"Select Mod", "the mod dialog has its built-in title");
-    expect(lookup.diagnostics().size() == 2U, "a built-in default reports nothing");
+    expect(lookup.diagnostics().size() == 3U, "a built-in default reports nothing");
 }
 
 // UI-T4: the language path, resolved through the VFS so the FoC layer wins.

@@ -18,11 +18,6 @@ EXCLUDED = {
     "eawr::script::authoritative::Handle": {
         "aux": "a position wrapper's z; Fields<Value> in checkpoint_owner_internal.hpp refuses to save a handle whose third word is nonzero instead of dropping it",
     },
-    "eawr::sim::galactic::story::State": {
-        "edits": "serialized as the optional Lua-edit tail after the goals in game_session_lifecycle.cpp (WST-56); absent when nothing was edited",
-        "ai_flags": "serialized as the optional TRIGGER_AI flag tail after the Lua edits in game_session_lifecycle.cpp (WST-49); absent when no flag is set",
-        "counters": "serialized as the optional event-counter tail after the AI flags in game_session_lifecycle.cpp (WST-32/34/35); absent when no event is part-way through a count",
-    },
     "eawr::sim::tactical::QueueEntry": {
         "controller_seat": "serialized and identity-validated by the v4 co-op controller tail in session_state.cpp; disabled policy requires the default value",
     },
@@ -63,7 +58,7 @@ OWNER_EXCLUSIONS = {
     "eawr::sim::galactic::GalacticSession::Impl": {
         "immutable setup encoded by the recording codec": "setup",
         "registry objects encoded by the world object sections": "registry planets routes fleets",
-        "runtime callbacks rebound by the caller": "ability_consumption_handler construct_story_handler fleet_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler technology_notice_handler timeline_service",
+        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler technology_notice_handler timeline_service",
         "synchronous consumption guard, zero at every checkpoint barrier": "consuming_spy native_rewound_next native_rewound_invasion",
         "scoped native commit callback pointer; restored on exit and rebound from the runtime handler for each commit": "native_live_ability_actor_changes",
         "async lane shell input copied by refresh_lane from the live session; empty on every live session, never authoritative, hashed or checkpointed": "lane_base_credits",
@@ -87,8 +82,9 @@ OWNER_EXCLUSIONS = {
     },
     "eawr::campaign::GameSession::Impl": {
         "serialized separately by world, script, child and return owner codecs": "galaxy scripts child staged return_state live_hero_returns native_ai story_engine story_goals",
-        "runtime callbacks rebound by the caller": "auto_progress auto_resolver auto_state_reader auto_state_writer auto_withdraw child_tech conflict_gate control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_handler story_rewards ai_control_switch technology_handler vote_progress",
-        "immutable content lookup tables rebound on load": "story_factions story_heroes story_planets story_scripts story_types",
+        "runtime callbacks rebound by the caller": "auto_progress auto_resolver auto_state_reader auto_state_writer auto_withdraw child_tech conflict_gate control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_handler story_rewards debug_verbs ai_control_switch technology_handler vote_progress",
+        "immutable content lookup tables rebound on load": "story_config story_factions story_heroes story_market_items story_missions story_planets story_scripts story_types",
+        "WAR-74 / WAR-08 content constants (AutoResolveVoteDefaultToTactical, AlwaysBypassAutoResolve) reapplied from the mounted data by install_live_conflict_adapters on every start and restore, never saved (#9083)": "vote_default_tactical bypass_auto_resolve",
         "transient story-script failure set: filled by a tick's story service with the plots whose script had a thread fail, consumed and cleared by that tick's control-lock release, never saved": "failed_story_plots",
         "transient outcome and publication history": "latest_auto_outcome latest_context latest_result outcome_history outcome_record_index entry_notes entry_infos entry_fallback story_notes story_notices story_reported story_locks story_triggers story_presentation gui_click_tick gui_clicks_this_tick",
         "liveness token whose weak_ptr appliers hold so they fail cleanly once the session is gone; process-local, never saved": "story_plot_alive",
@@ -97,6 +93,7 @@ OWNER_EXCLUSIONS = {
         "history rebase scheduled by a save or load and applied at the next step; a recapture before it sees the saved window (#4058)": "scheduled_base",
         "unhealthy or reconstruction-only state cannot reach a save barrier": "failure reconstructing_native_notices restoring_child",
         "the running step's executor, set only inside a step (#683)": "executor",
+        "debug-used latch: rebuilt by executing the recorded debug-console commands and saved only as the optional debug-console section (id 23), absent while false; never in the owner codec": "debug_used",
         "battle notices queued for the AI side; the service step drains them, so the inbox is empty at every save barrier": "battle_inbox",
     },
     "eawr::campaign::GameSession::Impl::TimelinePublication": {
@@ -119,6 +116,13 @@ FIELD_SOURCES = {
 OWNERS = {
     "src/sim/galactic/session.cpp": ("checkpoint_owner", "eawr::sim::galactic::GalacticSession::Impl"),
     "src/campaign/game_session_lifecycle.cpp": ("checkpoint_game_owner", "eawr::campaign::GameSession::Impl"),
+}
+# Owner structs serialized by hand-written lambdas instead of a Fields list: (struct, writer object, writer start,
+# reader object, reader start). Every declared member must be read through the writer object in the writer lambda
+# and assigned through the reader object in the reader lambda (each lambda body ends at its first "\n        };").
+HAND_CODECS = {
+    "src/campaign/auto_resolve_live.cpp": ("ResolveState", "runtime->", "checkpoint->first = [",
+                                           "restored.", "checkpoint->second = ["),
 }
 # These Fields specializations delegate to independently checked replay codecs.
 CUSTOM_CODECS = {
@@ -321,6 +325,44 @@ def indexed_coverage(name, body):
     return errors
 
 
+def hand_codec_errors(overrides):
+    """Audit owner structs whose checkpoint bytes are written by hand (no Fields list)."""
+    errors = []
+    for path, (struct, writer_object, writer_start, reader_object, reader_start) in HAND_CODECS.items():
+        source = overrides.get(path, source_text(path))
+        source = re.sub(r"//[^\n]*", "", source)
+        declared = re.search(r"\bstruct " + struct + r" \{(.*?)\n\};", source, re.S)
+        if not declared:
+            errors.append(f"{path}: hand-written codec struct {struct} not found")
+            continue
+        members = []
+        for declaration in declared[1].split(";"):
+            declaration = re.split(r"[={]", declaration.strip())[0].strip()
+            member = re.search(r"(\w+)$", declaration)
+            if member:
+                members.append(member[1])
+        for label, start, object_prefix in (("writer", writer_start, writer_object), ("reader", reader_start, reader_object)):
+            at = source.find(start)
+            end = source.find("\n        };", at)
+            if at < 0 or end < 0:
+                errors.append(f"{path}: {struct} {label} lambda not found")
+                continue
+            body = source[at:end]
+            member = re.escape(object_prefix) + r"(\w+)"
+            if label == "writer":
+                used = set(re.findall(member, body))
+            else:
+                # A reader must restore the member: decode it with in(...), assign it, or emplace it. A validation read
+                # alone does not count.
+                used = set(re.findall(member + r"\s*(?:=(?!=)|\.emplace\()", body))
+                for call in re.findall(r"\bin\(([^;]*)\);", body):
+                    used |= set(re.findall(member, call))
+            missing = [member for member in members if member not in used]
+            if missing:
+                errors.append(f"{struct}: {label} missing={missing}")
+    return errors
+
+
 def check(overrides=None):
     overrides = overrides or {}
     root, types, aliases = inventory(overrides)
@@ -361,6 +403,7 @@ def check(overrides=None):
             registered[name].append("timelines")
             registered[name + "::TimelinePublication"] = re.findall(r"\bv\.timelines->(\w+)", match[1])
     errors = coverage_errors
+    errors.extend(hand_codec_errors(overrides))
     for name, fields in registered.items():
         if name not in types:
             errors.append(f"{name}: declaration not found")

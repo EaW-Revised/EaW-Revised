@@ -83,6 +83,8 @@ Native effect kind **22** (`story_ai_usage`) records a world actor ID (`u64`) an
 
 Native effect kind **23** (`object_despawn`) records one live actor ID (`u64`), optionally followed by one flag byte. Replay removes the actor through the scripted world-removal path without recording a battle death. Flag `0x01` (written by every current build) says the removal also took the emptied company transports above the actor (a company transport whose last content leaves is destroyed with it); an eight-byte entry replays without that rule, and any other flag value or trailing byte is refused.
 
+Native effect kind **24** (`debug_console`, DC-5) records what an admitted debug-console verb applied through the campaign's debug executor: an operation byte, then little-endian fields. Operation `1` (credits) is the player (`u32`) and the amount as raw fixed-point Q24 (`i64`); replay adds it at multiplier one. Operation `2` (spawn) is the player (`u32`), the planet (`u64`) and the type (`u64`), one entry per object, written only after the placement was staged without writing anything (an unknown player, a builder refusal or a placement without a primary object is refused with no entry); replay places the object through the direct placement path and, as live, accepts a placement that made no primary object. Any other operation or trailing byte is refused. The debug `kill` and `tech` verbs need no kind of their own: they journal through the script removal (kind 23) and the technology write (kind 12).
+
 Native effect kind **21** (`identity_reservation`, GFS-A22) reserves identity frontiers before
 a player's actual admissions. Its fixed 32-byte payload contains four uint64 values: entity
 expected/next, then invasion-request expected/next. An unused pair carries expected == next.
@@ -151,6 +153,12 @@ Session opcode 9 acknowledges a summary with one uint64 nonzero
 conflict ID; only its owning seat can release that conflict's hold. A stale close
 cannot release another summary or a player pause. Acquisition and release are
 part of deterministic session state, checkpoints and hashes.
+
+Session opcode 64 (`story_speech_done`, WST-109) carries one uint64 nonzero story
+speech line ID and nothing else. A human seat's presentation sends it when the front
+line of the story's speech queue finishes or cannot start; at its tick the line leaves
+the queue only if it is still the front line, so a late or duplicate report changes
+nothing (`docs/gc-story-engine.md`, "Story speech").
 
 ## Native effect journal (tag 16)
 
@@ -732,14 +740,21 @@ replay tag 10.
 
 ## Source income and production reduction extension (tag 13)
 
-Opt-in tag **13** encodes the validated `IncomeSetup`. Every count is uint32,
+Opt-in tag **13** encodes the validated `IncomeSetup`. Its first payload byte is the
+encoding version, now **3** (version 3 added each reduction's source owner). A payload
+of an earlier version is refused as `income setup version N was written by an older
+build (this build reads 3)`, not as a corrupt extension. Every count is uint32,
 entity/type/planet ID uint64, player/category ID uint32, fixed value signed int64
 Q24, and boolean uint8 exactly 0 or 1. Its tables, in order, are:
 
 - Original types: count, then type ID and mining-present flag; when present,
   percentage, absolute and colony multiplier; gambling-present flag and, when
   present, chance, minimum, maximum and uint32 interval frames; reduction count
-  and rows of target type, category, reduction, price flag and galaxy-wide flag;
+  and rows of target type, category, reduction, price flag, galaxy-wide flag and a
+  source-owner-present flag followed, when set, by the uint32 player ID of the source
+  owner the row qualifies (set for nonplanet sources, absent for planet sources and
+  explicit primitive profiles; the live source gather keeps a row only when it matches
+  the source's current owner, so a nonplanet source of a neutral owner matches none);
   then a credit-halt-present flag and, when present, the authored halt duration in
   seconds (int64 Q24, nonnegative, bounded by the production frame conversion).
 - Planets: count, then planet ID, mining-colony, destroyed and intimidation flags.
@@ -748,7 +763,7 @@ Q24, and boolean uint8 exactly 0 or 1. Its tables, in order, are:
 - Nominal offers: count, then planet, target type, unrounded price and seconds.
 
 Types and sources are strictly ID ordered; planets match the complete galaxy
-planet table; reductions follow `(type, price, category, galaxy_wide)` order;
+planet table; reductions follow `(type, price, category, galaxy_wide, source_owner)` order (an absent owner first);
 offers follow `(planet, type)` order. Nonplanet declarations must match their
 owning live identity. Counts obey the galaxy object bound and available bytes;
 intervals are at most 32767 frames. Missing fiscal inputs, malformed identities,

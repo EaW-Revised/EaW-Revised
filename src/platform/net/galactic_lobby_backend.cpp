@@ -374,7 +374,7 @@ core::Result<std::vector<sim::IdentityDomain>> GalacticLobbyBackend::preparation
     const auto& roster = draft.value();
     inputs.text(roster.campaign); inputs.text(roster.difficulty); inputs.word(roster.custom);
     inputs.word(static_cast<std::uint64_t>(roster.credits)); inputs.word(static_cast<std::uint64_t>(roster.starting_tech));
-    inputs.word(static_cast<std::uint64_t>(roster.maximum_tech)); inputs.word(roster.allow_heroes); inputs.word(roster.vote_timeout_seconds);
+    inputs.word(static_cast<std::uint64_t>(roster.maximum_tech)); inputs.word(roster.allow_heroes); inputs.word(roster.vote_timeout_seconds); inputs.word(roster.pause_orders);
     inputs.word(roster.players.size());
     for (const auto& player : roster.players) {
         inputs.word(player.player); inputs.word(player.faction_id); inputs.word(player.flags); inputs.text(player.faction);
@@ -756,6 +756,16 @@ ResumeDigest resume_terms(const net::SaveManifest& manifest, const net::LobbySna
     }
     return core::sha256(bytes);
 }
+// #8890: the active human seats of the save that no player of the room holds (no binding names the seat), in saved seat order.
+std::vector<sim::galactic::Seat> missing_human_seats(const checkpoint::GameResumeMetadata& metadata,
+    std::span<const net::SetupSeat> bindings) {
+    std::vector<sim::galactic::Seat> result;
+    for (const auto& row : metadata.seats)
+        if (row.kind == sim::SeatKind::human && row.active
+            && std::none_of(bindings.begin(), bindings.end(), [&](const auto& binding) { return binding.seat == row.seat_id; }))
+            result.push_back(row);
+    return result;
+}
 // The humans joining a loaded save (#7869) and the seat ids the saved table gives them, in peer order; a peer taking back a
 // departed saved seat (#7876) keeps the saved seat its binding names.
 std::vector<campaign::MpExtraSeat> extra_seat_plan(const checkpoint::GameResumeMetadata& metadata,
@@ -769,6 +779,10 @@ std::vector<campaign::MpExtraSeat> extra_seat_plan(const checkpoint::GameResumeM
         if (extra.rejoin) result.push_back({extra.player, extra.peer < bindings.size() ? bindings[extra.peer].seat : sim::SeatId{}, true});
         else result.push_back({extra.player, plan[next++].key.seat, false});
     }
+    // #8890: an active saved human seat that no binding names has no player in the room: it leaves at the load barrier and the AI
+    // takes the faction over. A pure function of the saved seat table and the agreed bindings, so every peer derives the same list
+    // (the bindings are bound into the terms digest); last, so the joiners' indices above are unchanged.
+    for (const auto& seat : missing_human_seats(metadata, bindings)) result.push_back({seat.player, seat.seat_id, false, true});
     return result;
 }
 core::Result<void> saved_bindings(const checkpoint::GameResumeMetadata& metadata, const net::SaveManifest& manifest,
@@ -776,9 +790,12 @@ core::Result<void> saved_bindings(const checkpoint::GameResumeMetadata& metadata
     const auto humans = static_cast<std::size_t>(std::count_if(metadata.seats.begin(), metadata.seats.end(),
         [](const auto& row) { return row.kind == sim::SeatKind::human && row.active; }));
     const auto total = humans + extras.size();
-    if (manifest.offer.seats.size() < total || snapshot.seats.size() < total) return resume_refusal<void>("missing_human_seat");
+    // #8890: fewer players than saved human seats is allowed (the AI takes the unclaimed seats); the host alone is the least. Every
+    // binding below must still name a distinct active saved seat, a join or a departed seat taken back.
     if (manifest.offer.seats.size() > total || snapshot.seats.size() > total) return resume_refusal<void>("extra_human_seat");
-    if (manifest.peers.size() != total) return resume_refusal<void>("peer_mapping_mismatch");
+    if (manifest.offer.seats.empty() || snapshot.seats.empty() || snapshot.seats.size() != manifest.offer.seats.size())
+        return resume_refusal<void>("missing_human_seat");
+    if (manifest.peers.size() != manifest.offer.seats.size()) return resume_refusal<void>("peer_mapping_mismatch");
     for (const auto& extra : extras)
         if (extra.peer >= manifest.offer.seats.size()) return resume_refusal<void>("peer_mapping_mismatch");
     const auto plan = extra_seat_plan(metadata, extras, manifest.offer.seats);
@@ -844,6 +861,9 @@ core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::in
     roster.campaign = source.value()->campaign; roster.difficulty = source.value()->difficulty;
     // #6156: the save's own vote timeout, shown in the lobby and armed again on resume (the restore refuses a different one).
     if (saved_timeout.value()) roster.vote_timeout_seconds = static_cast<std::uint32_t>(*saved_timeout.value() / sim::galactic::galactic_frames_per_second);
+    roster.cheats_permitted = setup.value().debug_commands; // DC-7 #8374: the save's own cheats flag, shown and kept on resume
+    // #8956: the save's own rule for orders while paused (a versus game made before the rule keeps the retail refusal).
+    roster.pause_orders = setup.value().fleet_control && setup.value().fleet_control->pause == sim::galactic::PausePolicy::admit_all();
     if (source.value()->custom) {
         const auto& custom = *source.value()->custom; roster.custom = true;
         roster.credits = custom.credits; roster.starting_tech = custom.starting_tech;
@@ -879,6 +899,9 @@ net::GalacticRecoveryWorker::Restore GalacticLobbyBackend::recovery_factory(cons
         if (extra.peer >= offer.seats.size()) return {};
         extras.push_back({extra.player, offer.seats[extra.peer].seat, extra.rejoin});
     }
+    // #8890: the saved human seats nobody holds leave again on the returner's base at the agreed checkpoint.
+    if (prepared->resume)
+        for (const auto& seat : missing_human_seats(*prepared->resume, offer.seats)) extras.push_back({seat.player, seat.seat_id, false, true});
     // Capture immutable plan/content closures, never the live agreement/session.
     return [restore = local_.restore_session, plan = prepared->plan, difficulty = payload.value().roster.difficulty,
         workers, clock_policy, extras = std::move(extras), initial_tick = payload.value().initial_tick](const net::GalacticRecoveryPackage& package) -> core::Result<std::unique_ptr<net::SessionAdapter>> {

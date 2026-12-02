@@ -640,6 +640,49 @@ void native_action_production_barrier() {
     std::vector<std::string> reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         eawr::platform::ThreadWorkerAdapter executor(workers);
+        {
+            // WGEP-27: the human queue maximum must not cap native AI ledger purchases.
+            auto ai_config = setup();
+            ai_config.production->maximum_human_queue = 2;
+            ai_config.production->players.front().human = false;
+            ai_config.production->players.front().pay_as_you_go = true;
+            ai_config.seats.front().kind = gc::SeatKind::ai;
+            ai_config.seats.front().human_side_id = 0;
+            auto direct = take(gc::GalacticSession::create(ai_config));
+            auto staged = take(gc::GalacticSession::create(ai_config));
+            const gc::GalacticSession::NativeProductionHandler notify = [](const auto& input) {
+                return eawr::core::Result<gc::GalacticSession::NativeProductionPayment>::success({true, input.player, {}});
+            };
+            direct.set_native_production_handler(notify);
+            staged.set_native_production_handler(notify);
+            auto shadow = take(staged.begin_native_actions(1, 8));
+            const auto planet = ai_config.production->planets.front().planet;
+            const auto count = ai_config.production->maximum_human_queue + 1;
+            for (std::size_t index = 0; index < count; ++index) {
+                const gc::GalacticSession::NativeProductionRequest request{1, planet, 1000, f(100)};
+                const auto live = take(direct.admit_native_production(request, executor));
+                const auto private_receipt = take(shadow.admit_production(request, executor, notify));
+                expect(live.admission == gc::ProductionAdmission::allowed && live.build
+                    && private_receipt.admission == gc::ProductionAdmission::allowed && private_receipt.build == live.build,
+                    "native AI direct and shadow purchases are admitted beyond the human queue maximum");
+            }
+            require(staged.commit_native_actions(shadow));
+            expect(direct.snapshot()->production()->planets.front().queues[0].size() == count
+                && staged.canonical_state_bytes() == direct.canonical_state_bytes(),
+                "native paid queue keeps every admitted entry and commits identical direct/shadow state");
+            auto human_config = setup();
+            human_config.production->maximum_human_queue = ai_config.production->maximum_human_queue;
+            human_config.player_economy->players.front().credits = f(2000);
+            auto human = take(gc::GalacticSession::create(human_config));
+            for (std::size_t index = 0; index < count; ++index) submit(human, buy(0, index + 1));
+            const auto tick = take(human.step(executor));
+            expect(human.snapshot()->production()->planets.front().queues[0].size() == human_config.production->maximum_human_queue,
+                "human command purchases still stop at the configured queue maximum");
+            expect(std::count_if(tick.snapshot->events().begin(), tick.snapshot->events().end(), [](const auto& event) {
+                return event.kind == gc::GalacticEventKind::command_rejected
+                    && event.value == static_cast<std::uint64_t>(gc::ProductionAdmission::queue_full);
+            }) == 1, "the excess human purchase is specifically refused as queue full");
+        }
         auto config = census_setup(); config.rules.fiscal_cycle_frames = 1000;
         config.production->players.front().human = false; config.production->players.front().pay_as_you_go = true;
         config.seats.front().kind = gc::SeatKind::ai;

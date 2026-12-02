@@ -213,6 +213,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         });
 
     Report report;
+    report.fact("seed", std::to_string(request.seed));
     const auto finish = [&](const int code) {
         if (!request.report_path.empty() && !report.write(request.report_path)) {
             std::cerr << "could not write " << request.report_path << '\n';
@@ -464,6 +465,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
                 + " sub-plots (" + std::to_string(scripted) + " with a Lua_Script), " + std::to_string(dropped) + " pair traversals ended early (WST-88)");
         }
         const auto before = prepared.value()->snapshot();
+        report.victory("live-start-victory", before->completed_tick(), before->victory());
         const auto goal_reader = prepared.value()->native_ai_goal_reader();
         eawr::platform::LiveGameSession::Options live_options;
         live_options.load_note_sink = [](std::span<const eawr::core::LoadNote> notes) {
@@ -540,7 +542,20 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         eawr::sim::EntityId answered_conflict{};
         std::optional<cp::CampaignSwitchRequest> campaign_switch; // WST-95: a LOAD_CAMPAIGN reward the plots reached
         std::optional<eawr::platform::LiveAwaitedInput> stalled;
-        std::size_t answered_conflicts = 0;
+        std::size_t answered_conflicts = 0, answered_speech = 0;
+        bool victory_reported = false;
+        // WST-109: nothing plays the story's speech here, so its lines end as streams that cannot start do. The front line is
+        // reported at each sample boundary, where the session stands still, so the report lands on the same tick every run.
+        const auto answer_speech = [&](const eawr::platform::LiveGameFrame& frame) {
+            const auto speech = live.value()->story_speech();
+            if (!speech || speech->lines.empty() || !frame.latest) return;
+            for (const auto& seat : frame.latest->seats()) {
+                if (seat.kind != gc::SeatKind::human || !seat.active) continue;
+                live.value()->submit(eawr::platform::LiveGameOrder{seat.seat_id, gc::StorySpeechDone{speech->lines.front().line}, {}});
+                ++answered_speech;
+                return;
+            }
+        };
         for (std::uint64_t target = next_sample(0); reached; target = next_sample(target)) {
             const auto advanced = eawr::platform::advance_unattended(*live.value(), target,
                 std::chrono::duration_cast<std::chrono::milliseconds>(timeout), answered_conflict);
@@ -551,18 +566,30 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
             if (!reached) break;
             memory_checkpoint(target);
             const auto sampled = live.value()->frame();
+            if (!victory_reported && sampled.latest && sampled.latest->victory() && sampled.latest->victory()->pending) {
+                report.victory("live-first-victory", sampled.latest->completed_tick(), sampled.latest->victory());
+                victory_reported = true;
+            }
             if (sampled.campaign_switch) { campaign_switch = *sampled.campaign_switch; break; } // the host's cue to start the target
             if (sampled.latest)
                 for (const auto& fleet : sampled.latest->fleets())
                     if (fleet.motion.transit && ever_travelling.insert(fleet.id).second) ++travelling_by_owner[fleet.owner];
             if (!eawr::diagnostics::GcMemory::enabled() && goal_reader && request.goals_every && (target % request.goals_every == 0 || target >= request.live_ticks))
                 for (const auto& line : goal_reader()) report.note("live-goals", true, "tick " + std::to_string(target) + " " + line);
+            // --live-galactic-frames: the galactic clock is the measure (tactical battles advance ticks, not galactic frames).
+            if (request.live_galactic_frames && sampled.latest && sampled.latest->clock().galactic_frame >= request.live_galactic_frames) break;
             if (target >= request.live_ticks) break;
+            answer_speech(sampled);
         }
         // Join before reading faults so every callback is finished on failure and timeout too.
         live.value()->stop();
         const auto frame = live.value()->frame();
         const auto failure = live.value()->failure();
+        if (frame.latest) {
+            report.victory("live-end-victory", frame.latest->completed_tick(), frame.latest->victory());
+            report.fact("live_clock", "{\"galactic_frame\":" + std::to_string(frame.latest->clock().galactic_frame)
+                + ",\"tactical_frame\":" + std::to_string(frame.latest->clock().tactical_frame) + '}');
+        }
         {
             const std::lock_guard lock(script_mutex);
             report.story_scripts(script_faults);
@@ -591,6 +618,9 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         if (answered_conflicts)
             report.note("live-conflicts", true, "answered " + std::to_string(answered_conflicts)
                 + " conflict choice(s) of the human seat by resolving (no presentation to ask)");
+        if (answered_speech)
+            report.note("live-speech", true, "ended " + std::to_string(answered_speech)
+                + " story speech line(s) at sample boundaries (no presentation plays them)");
         if (failure || !reached || !frame.latest) {
             report.live_failure(failure, reached, timed_out, request.live_ticks, live.value()->completed_tick(),
                 stalled ? stalled->describe() : std::string{});

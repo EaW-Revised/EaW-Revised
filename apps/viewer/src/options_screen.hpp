@@ -72,6 +72,10 @@ public:
         std::function<bool(const std::string& name, bool overwrite)> save_game;
         std::filesystem::path load_directory;
         std::function<std::string(const presentation::ui::SavedGameRequest&)> load_game;
+        // #9031: called after a page's Accept or Apply saved the settings, with the gameplay section before and after, so a
+        // running game can take a changed setting live (the galactic game's speed step). Unset: nothing runs.
+        std::function<void(const presentation::ui::GameplaySettings& before, const presentation::ui::GameplaySettings& after)>
+            gameplay_committed;
     };
 
     // One state a control showed, for the report and the GPU case.
@@ -142,6 +146,7 @@ public:
     [[nodiscard]] std::string settings_file() const;
 
     void _input(const godot::Ref<godot::InputEvent>& event) override;
+    void _process(double delta) override;
 
 protected:
     static void _bind_methods();
@@ -167,6 +172,8 @@ private:
     void on_toggled(bool pressed, godot::String id);
     void on_value_changed(double value, godot::String id);
     void on_item_selected(int64_t index, godot::String id);
+    void on_battle_audio_choice_focused(int64_t index);
+    void on_battle_audio_popup_closed();
     void on_focus_changed(godot::String id, bool focused);
     // #5856: the viewport changed size while the screen is up; re-centre by rebuilding the page.
     void on_viewport_resized();

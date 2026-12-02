@@ -223,7 +223,7 @@ error through `hosting_failure`), opens the signalling scope with `NetworkGnsRoo
 member capability) or the four-character alias (`LanMatch::join`) to `NetworkGnsRoom::attach` /
 `attach_alias`, then builds `GnsTransport::join_room`. The guest's room source keeps its directory
 connection until the attach returns. `bind_online_room_source` and `host_standalone_room`
-(`online_service_settings.hpp`) wire a source to the options for hosts without the lobby screen, such as
+(`src/platform/net/online_service_settings.hpp`) wire a source to the options for hosts without the lobby screen, such as
 `eawr_online_test`. A host that can only be joined by code sets `OnlineMatchOptions::require_short_code`: on a service
 with `room_aliases=0` it then fails at once with EAWR-NET-1787 instead of waiting for a code that never comes.
 Service health is observed without consuming opaque GNS signals.

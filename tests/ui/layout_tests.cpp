@@ -443,6 +443,15 @@ void aspect_correct_dialog_contracts() {
 }
 
 void fit_16x9_contracts() {
+    for (const auto viewport : {Viewport{1024, 768}, Viewport{1920, 1200}, Viewport{1920, 1080},
+                                Viewport{2560, 1080}, Viewport{3840, 1080}}) {
+        const auto fitted = layout::fit_content(viewport, {1920, 1080});
+        expect(near(fitted.width / fitted.height, 16.0 / 9.0, 0.00001), "movie retains aspect");
+        expect(near(fitted.centre_x(), viewport.width / 2.0, 0.00001), "movie centered horizontally");
+        expect(near(fitted.centre_y(), viewport.height / 2.0, 0.00001), "movie centered vertically");
+    }
+    expect(rect_near(layout::fit_content({1920, 1080}, {4, 3}), {240, 0, 1440, 1080}, 0.00001), "4:3 movie fit");
+    expect(rect_near(layout::fit_content({1920, 1080}, {1920, 1080}), {0, 0, 1920, 1080}, 0), "16:9 unchanged");
     struct Row {
         std::uint32_t width, height;
         double x, y, w, h;

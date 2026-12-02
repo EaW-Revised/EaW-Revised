@@ -286,6 +286,20 @@ target_compile_features(ui_settings_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_settings_tests)
 add_test(NAME ui_settings_contracts COMMAND ui_settings_tests)
 
+# #9031: the key map model (docs/ui/keyboard-map.md): the generated retail command table, the AB-10 cross-check,
+# chords, effective keys, derived reservations and Restore. The table must match docs/ui/keyboard-map-table.json.
+add_executable(ui_key_map_tests key_map_tests.cpp)
+target_link_libraries(ui_key_map_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_key_map_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_key_map_tests)
+add_test(NAME ui_key_map_contracts COMMAND ui_key_map_tests)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME ui_key_map_table_fresh
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/presentation/ui/generate_key_map_table.py" --check
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+endif()
+
 # #2935: the player profile record (defaults, round trip, damaged files, non-ASCII names and paths, write-back).
 add_executable(ui_player_profile_tests player_profile_tests.cpp)
 target_link_libraries(ui_player_profile_tests PRIVATE eawr::ui_model)
@@ -306,6 +320,13 @@ target_link_libraries(ui_toggle_layout_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_toggle_layout_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_toggle_layout_tests)
 add_test(NAME ui_toggle_layout_contracts COMMAND ui_toggle_layout_tests)
+
+# #9082/#9080: the shared GameConstants Tooltip_Delay reader.
+add_executable(ui_tooltip_delay_tests tooltip_delay_tests.cpp)
+target_link_libraries(ui_tooltip_delay_tests PRIVATE eawr::ui_model)
+target_compile_features(ui_tooltip_delay_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(ui_tooltip_delay_tests)
+add_test(NAME ui_tooltip_delay_contracts COMMAND ui_tooltip_delay_tests)
 
 eawr_label_tests()
 

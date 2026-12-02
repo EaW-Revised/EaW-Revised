@@ -2,18 +2,21 @@
 
 [All areas and legend](README.md)
 
-| Status | Space skirmish | Everything |
-|---|---:|---:|
-| applied | 18 | 18 |
-| partial | 118 | 118 |
-| todo | 528 | 528 |
-| presentation-later | 0 | 2 |
-| foc-ignores | 18 | 18 |
-| deferred | 4 | 4 |
-| by-design | 0 | 0 |
-| land-or-galactic | 0 | 13 |
-| multiplayer | 0 | 0 |
-| **Total** | **686** | **701** |
+| Status | Pairs |
+|---|---:|
+| applied | 19 |
+| &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 1 |
+| partial | 118 |
+| todo | 527 |
+| &nbsp;&nbsp;todo: checked and missing | 25 |
+| &nbsp;&nbsp;todo: not checked yet | 502 |
+| presentation-later | 2 |
+| foc-ignores | 18 |
+| deferred | 4 |
+| by-design | 0 |
+| land-or-galactic | 13 |
+| multiplayer | 0 |
+| **Total** | **701** |
 
 Tables group the exact object class families listed together in the registry. Object kinds
 are station, ship, squadron or craft when specified; an empty kind list means the whole
@@ -773,7 +776,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Squadron_Units | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Squadron_Units | applied | whole class (src/presentation/ui/hud_shell.cpp) | CARD-16 | 6215 | src/presentation/ui/hud_shell.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 
 ## Space_Unit
 

@@ -5,6 +5,15 @@ that unmeasured original-game behaviour has been established. The mounted game
 data selects scripts; no mod name, module name, object suffix, or content list
 is a runtime rule.
 
+Current state: the object-script host exists. `GalacticObjectScripts::load` and
+`load_world_object_scripts` (`src/campaign/galactic_story_scripts.cpp`) resolve the mounted
+GameObject modules and their type bindings; `make_galactic_object_engine`,
+`configure_world_object_scripts` and `install_world_object_scripts`
+(`include/eawr/campaign/galactic_story_scripts.hpp`) attach them to a campaign session, and
+the live session installs them (`src/platform/galactic/live_game_session.cpp`). The sections
+below remain the design that host follows. The `SpawnList` and `Count_Objects_On_Planet`
+library calls have no bindings yet.
+
 ## Ownership and lifecycle
 
 The campaign's retained scripted galactic session owns a separate object-script

@@ -8,6 +8,7 @@
 #include "eawr/sim/galactic/replay.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
 #include "eawr/sim/galactic/hero_return.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/sim/galactic/story_goals.hpp"
 #include "eawr/sim/state_hash.hpp"
 #include "eawr/campaign/campaign_switch.hpp"
@@ -109,7 +110,7 @@ struct LiveSaveSlot {
     bool child{};
     std::optional<LiveSaveCampaign> campaign; // absent: the save cannot start its own campaign
     bool skirmish{}; // #3989: a skirmish battle save (one battle and its script host, no galaxy)
-    bool cheated{}; // DC-4 #8372: the save carries the battle-debug section (the battle used debug commands)
+    bool cheated{}; // DC-4 #8372 / DC-3 #8377: the save carries the battle-debug or the GC debug-console section
     std::optional<core::Diagnostic> diagnostic;
 };
 // Session-free: one slot's repository facts and campaign identity, without a restore.
@@ -201,6 +202,30 @@ struct LiveGameOrder {
     // Future orders claim their seat's sequence only when due.
     std::optional<std::uint64_t> tick;
 };
+
+// #9031: an Options speed step (0..4, larger values clamp) as the galactic clock factor: the step's target frames a second
+// over the nominal 30, i.e. 1/3, 2/3, 1, 3/2, 2: retail's galactic mode reads the same five-entry lookup (10, 20, 30, 45, 60)
+// by its strategic index 0..4 (walk WGM-119). Larger steps clamp here; set_galactic_speed_step ignores them, as retail leaves an
+// out-of-range setting unchanged.
+[[nodiscard]] sim::math::Fixed galactic_speed_step_factor(std::uint32_t step);
+
+// #9031: the Options speed step a game applies when it starts, or nullopt for none. A game that is restored from a save or
+// resumed from a saved room (it starts past tick 0) keeps the speed its checkpoint holds. A new multiplayer game applies the
+// host's setting only (one agreed order; a guest never sends its own). The default step is what a game starts at, and a
+// setting outside 0..4 (also a negative one) leaves the speed unchanged, as retail does (WGM-119).
+struct GalacticStartSpeedInput {
+    bool interactive{};      // a window with a clock bar (not a capture or headless start)
+    bool restored_save{};    // started from a save file (--eawr-galactic-restore, Load Game)
+    std::uint64_t start_tick{}; // the session's tick when it started: nonzero for a resumed saved room
+    bool multiplayer{}, host{};
+    std::int64_t saved_step{}; // the setting, as stored
+};
+[[nodiscard]] std::optional<std::uint32_t> galactic_start_speed_step(const GalacticStartSpeedInput& input) noexcept;
+
+// #9031: the step a running galactic game moves to when Options commits the galactic speed (Accept or Apply), or nullopt for
+// no order: an unchanged step sends nothing (a second Accept with no change, or Accept after Apply), and a step outside 0..4
+// leaves the speed unchanged, as retail does (WGM-119). The viewer submits galactic_speed_step_factor(step) once.
+[[nodiscard]] std::optional<std::uint32_t> galactic_options_speed_step(std::int64_t before, std::int64_t after) noexcept;
 
 // GCMP-03 (#4359): the lockstep seam (include/eawr/platform/live_game_lockstep.hpp). It names engine-owned session types,
 // so presentation code never includes that header; here it is only an opaque handle (ADR-019, UI-07).
@@ -306,6 +331,9 @@ struct LiveGameFrame {
 // nullopt for any other seat or once the join is decided. The session command boundary stays the final authority.
 [[nodiscard]] std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame&, sim::galactic::SeatId,
     sim::EntityId conflict, bool first);
+// The same, for any choice: a side, or `stay_out` (the seat keeps the galaxy and has no battle player).
+[[nodiscard]] std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame&, sim::galactic::SeatId,
+    sim::EntityId conflict, sim::galactic::BattleJoinSide side);
 
 // #8821: whether the join choice of the active battle is still open. While it is, no seat (fighters included) enters or
 // loads the battle: everyone does so together on the agreed resolve tick. False when no battle is active, when no seat had
@@ -495,6 +523,12 @@ public:
     // Orders that must reach the simulation in the same command boundary and in this order (one lock, one inbox append).
     void submit_batch(std::vector<LiveGameOrder> orders);
     void submit(sim::galactic::GameCommand command);
+    // #9031: the shared galactic speed from an Options step (0..4, retail MNU-15; default 2 = 1x). The same SetSpeed order
+    // as the clock bar, so SP and MP use one path: in MP it is agreed and applied on every peer at the same tick by the
+    // human_wire policy (any active human seat, last order wins: retail has no host check, TP-MP06; the sim refuses more
+    // than 2x with several humans and the clock limiter budget applies).
+    // A step above 4 is ignored (retail leaves the setting unchanged, WGM-119).
+    void set_galactic_speed_step(sim::galactic::SeatId seat, std::uint32_t step);
     // Admission/capture runs on the simulation thread; file completion is separate.
     [[nodiscard]] std::uint64_t request_save(LiveSaveRequest);
     // #8807: give up a save that is still waiting for its barrier (a multiplayer peer is not answering). The outcome becomes
@@ -533,6 +567,10 @@ public:
     // #5857: true when a STORY_CLICK_GUI event of the loaded plots lists the component (case-insensitive). The HUD
     // raises a GuiClick only for such a component, so a campaign whose plots name no control sends no click command.
     [[nodiscard]] bool story_listens_for_click(std::string_view component) const;
+    // WST-108..110: the story's speech lines as of the last published step (null without plots). The presentation plays them in
+    // order and submits StorySpeechDone for each one that finishes or cannot start; a changed kill count means stop every speech
+    // playing. The same pointer comes back until the lines change.
+    [[nodiscard]] std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech() const;
     // Returns a conflict-scoped feed. Stale feeds cannot start or command a later child.
     // Readiness belongs to the live pacer; it never enters GameSession's state or replay.
     [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat);
@@ -544,6 +582,10 @@ public:
     [[nodiscard]] bool battle_paused(sim::EntityId conflict) const;
     [[nodiscard]] bool battle_is_ready(sim::EntityId conflict) const;
     [[nodiscard]] std::uint64_t completed_tick() const;
+    // DC-3 #8377: true once a debug command was applied in this game (the GC top bar shows CHEATS). Cheap and thread-safe.
+    [[nodiscard]] bool debug_used() const noexcept;
+    // DC-5 #8378: the agreed setup permits debug commands (the lobby flag, or a single local human). Fixed for the game.
+    [[nodiscard]] bool debug_permitted() const noexcept;
     // Wall-clock cost of each parent step after `after` (a session tick), oldest first:
     // `command-source` (the callback, which runs the GC AI) and `session-step`. Never part of a
     // snapshot, hash or replay.

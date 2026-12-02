@@ -19,6 +19,7 @@
 #include "lan_match.hpp"
 #include "lobby_retry.hpp"
 #include "galactic_lobby_backend.hpp"
+#include "checkpoint_lobby_model.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/sim/galactic/types.hpp"
 #include "profile_store.hpp"
@@ -30,6 +31,7 @@
 #include "ui/dialog_builder.hpp"
 #include "ui/font_provider.hpp"
 #include "ui/kit.hpp"
+#include "letterbox_resize.hpp"
 #include "ui/message_box_view.hpp"
 #include "ui/theme_builder.hpp"
 #include "ui/staging_preview.hpp"
@@ -42,6 +44,7 @@
 #include "eawr/presentation/ui/player_profile.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
 #include "eawr/presentation/ui/startup_splash.hpp"
+#include "eawr/presentation/ui/tooltip_delay.hpp"
 #include "eawr/presentation/godot/renderer.hpp"
 
 #include <godot_cpp/classes/canvas_layer.hpp>
@@ -159,6 +162,22 @@ struct SkirmishSetupMode::State final {
     std::optional<std::uint64_t> gc_acceptance_seed;  // explicit override; otherwise the host draws one
     std::optional<std::size_t> gc_acceptance_difficulty; // the host's AI difficulty level (0 easy, 1 normal, 2 hard); otherwise the room's default
     std::filesystem::path gc_acceptance_out;
+    // #9091: the host reloads this saved multiplayer campaign through the product Load Game path instead of starting a new one.
+    std::filesystem::path gc_acceptance_load;
+    std::shared_ptr<GalacticLobbyBackend> gc_acceptance_backend;
+    struct AcceptanceLoad {
+        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+        GalacticLobbyBackend::CheckpointCandidate candidate;
+        std::vector<net::SetupSeat> bindings;
+        net::GalacticLobbyOptions options;
+    };
+    std::optional<AcceptanceLoad> gc_acceptance_pending_load;
+    bool gc_acceptance_load_done{};
+    std::uint32_t gc_acceptance_load_tries{};
+    // Reads, inspects and seats the saved game for the players in the room, applies the room faction choices and restores the
+    // save: the steps of the lobby screen Apply Saved Seats, in order. Returns a refusal text, an empty text while still
+    // waiting, or nullopt once the restore is selected.
+    std::optional<std::string> acceptance_load_step(const net::LobbySnapshot& snapshot);
     std::optional<std::chrono::steady_clock::time_point> gc_acceptance_setup_started;
     std::chrono::steady_clock::time_point gc_acceptance_next_log{};
     LobbyRetry gc_acceptance_ready_retry, gc_acceptance_start_retry;
@@ -279,6 +298,7 @@ struct SkirmishSetupMode::State final {
     void process_options();
     void process_back(bool was_editing);
     bool mount();
+    void apply_tooltip_delay() const;
     void show_startup();
     void layout_startup();
     bool load();
@@ -382,7 +402,22 @@ bool SkirmishSetupMode::State::mount() {
     auto constants = model::startup_constants(*filesystem);
     if (constants) startup_constants.emplace(std::move(constants).value());
     else startup_constants_failure = constants.error().message;
+    apply_tooltip_delay();
     return true;
+}
+
+// #9082/#9080 (GHUD-S72, GHUD-S89): the effective GameConstants `Tooltip_Delay` becomes the Godot tooltip delay of every
+// viewer tooltip surface (menus, options, tactical HUD; the galactic HUD reads the same reader for its own hover gates).
+// An absent or unreadable GameConstants keeps the 500 ms constants reset, like an absent tag. Godot 4.7.2 reads the
+// setting once per Viewport at construction (viewport.cpp), and the root window exists before this mount: the root
+// window follows the value once the engine reads it when each tooltip timer starts (EAWR fork branch
+// eawr/tooltip-delay-live); Windows and SubViewports created after this point follow it already.
+void SkirmishSetupMode::State::apply_tooltip_delay() const {
+    const std::int32_t delay_ms = startup_constants ? model::tooltip_delay_ms(startup_constants->root) : model::tooltip_delay_reset_ms;
+    auto* settings = ProjectSettings::get_singleton();
+    settings->set_setting("gui/timers/tooltip_delay_sec", model::tooltip_delay_seconds(delay_ms));
+    const double applied = settings->get_setting("gui/timers/tooltip_delay_sec");
+    UtilityFunctions::print("EAWR tooltip delay: Tooltip_Delay ", delay_ms, " ms, gui/timers/tooltip_delay_sec ", applied);
 }
 
 void SkirmishSetupMode::State::show_startup() {
@@ -545,6 +580,7 @@ bool SkirmishSetupMode::State::load() {
         if (args[i] == "--eawr-lan-smoke") lan_smoke = true;
         if (args[i] == "--eawr-lan-acceptance") lan_smoke = lan_acceptance = true;
         if (args[i] == "--eawr-gc-lan-out" && i + 1 < args.size()) gc_acceptance_out = ViewerPath{utf8(args[++i])}.native();
+        if (args[i] == "--eawr-gc-lan-load" && i + 1 < args.size()) gc_acceptance_load = ViewerPath{utf8(args[++i])}.native();
         if (args[i] == "--eawr-gc-lan-acceptance" && i + 1 < args.size()) {
             gc_acceptance_campaign = utf8(args[++i]);
         }
@@ -619,6 +655,9 @@ bool SkirmishSetupMode::State::load() {
             benchmark_map = utf8(args[++i]);
             benchmark = true;
         }
+    }
+    if (!gc_acceptance_load.empty() && (!lan_acceptance || gc_acceptance_campaign.empty() || !lan_host_port)) {
+        failure = "--eawr-gc-lan-load needs the GC acceptance mode on the host (--eawr-lan-host)"; return false;
     }
     if ((!gc_acceptance_campaign.empty() || gc_acceptance_ticks || !gc_acceptance_out.empty() || gc_acceptance_difficulty)
         && (!lan_acceptance || gc_acceptance_campaign.empty() || !gc_acceptance_ticks || gc_acceptance_out.empty())) {
@@ -1265,6 +1304,60 @@ void SkirmishSetupMode::State::validate() {
     else status->set_text(text(options_result.error().message));
 }
 
+std::optional<std::string> SkirmishSetupMode::State::acceptance_load_step(const net::LobbySnapshot& snapshot) {
+    auto& backend = *gc_acceptance_backend;
+    if (!gc_acceptance_pending_load) {
+        std::ifstream input(gc_acceptance_load, std::ios::binary);
+        if (!input) return std::string("GC acceptance cannot open the saved game to load");
+        auto bytes = std::make_shared<const std::vector<std::uint8_t>>(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        auto candidate = backend.inspect_checkpoint(*bytes);
+        if (!candidate) return "GC acceptance saved game refused: " + candidate.error().message;
+        auto roster = candidate.value().original_roster;
+        roster.seats = candidate.value().saved.seats;
+        std::vector<net::PeerIndex> peers;
+        for (const auto& seat : snapshot.seats) peers.push_back(seat.peer);
+        auto bindings = viewer::reconcile_checkpoint_bindings(roster, {}, {}, peers);
+        std::set<sim::SeatId> assigned;
+        std::set<sim::galactic::PlayerId> joined;
+        const auto departed = viewer::checkpoint_departed(roster);
+        for (const auto& binding : bindings) {
+            if (binding.seat.value == 0) return std::string("GC acceptance reload takes no joining player (more players than saved humans are not scripted)");
+            assigned.insert(binding.seat);
+            // A departed saved seat a player takes back (#7876): its faction has a human again, as in the lobby screen's Apply.
+            if (std::any_of(departed.begin(), departed.end(), [&](const auto& seat) { return seat.seat_id == binding.seat && seat.player == binding.player; }))
+                joined.insert(binding.player);
+        }
+        auto decoded = net::decode_galactic_lobby_game(snapshot.game);
+        if (!decoded) return "GC acceptance room settings unreadable: " + decoded.error().message;
+        // The room options come from the helper the lobby screen's Apply Saved Seats uses too (the original roster, as there).
+        auto options = viewer::checkpoint_room_options(std::move(decoded).value(), candidate.value().original_roster,
+            viewer::checkpoint_humans(roster), candidate.value().seed, assigned, joined);
+        gc_acceptance_pending_load = AcceptanceLoad{std::move(bytes), std::move(candidate).value(), std::move(bindings), std::move(options)};
+    }
+    auto& load = *gc_acceptance_pending_load;
+    // The room refuses the choices until every guest has reviewed the host mods: try again on the next frame, and name the room's
+    // own reason when it still refuses after about a minute (otherwise the run would only end on the generic launch timeout).
+    if (!lan->lobby_galactic_checkpoint(load.options, load.bindings)) {
+        if (++gc_acceptance_load_tries < 1800) return std::string{};
+        const auto current = lan->lobby_state();
+        return "GC acceptance reload: the room refused the saved game's seats: "
+            + (current && current->notice ? current->notice->message : std::string("no reason given"));
+    }
+    const auto configured = lan->lobby_state();
+    if (!configured) return std::string{};
+    UtilityFunctions::print("EAWR GC acceptance reload: saved seats applied, restoring ", static_cast<int64_t>(load.bytes->size()), " bytes");
+    // The restore runs here on the setup frame (the lobby screen runs it on a worker): the room is not pumped meanwhile, so the guests
+    // start restoring from the early offer only when it ends, and the restore time counts toward the 300 s setup budget. Fine for a
+    // scripted rig run; the overlap of host and guest restores (#8912) is not exercised by this mode.
+    auto prepared = backend.prepare_checkpoint(configured->snapshot, load.candidate.original_roster, load.bindings, load.bytes,
+        backend.selection_epoch() + 1, nullptr, [&backend](GalacticLobbyBackend::EarlyOffer offer) { backend.stage_early_offer(std::move(offer)); });
+    if (!prepared) { backend.abandon_early_offer(); return "GC acceptance reload restore refused: " + prepared.error().code + " " + prepared.error().message; }
+    auto committed = backend.commit_checkpoint(std::move(prepared).value(), configured->snapshot);
+    if (!committed) { backend.abandon_early_offer(); return "GC acceptance reload commit refused: " + committed.error().message; }
+    UtilityFunctions::print("EAWR GC acceptance reload: restore selected, the transfer to the other players starts");
+    return std::nullopt;
+}
+
 void SkirmishSetupMode::State::process_lan() {
     if (lan_acceptance && !gc_acceptance_campaign.empty()) {
         const auto now = std::chrono::steady_clock::now();
@@ -1314,6 +1407,7 @@ void SkirmishSetupMode::State::process_lan() {
             }));
             backend->acceptance_final_tick(gc_acceptance_ticks);
             lan->configure_galactic(backend);
+            gc_acceptance_backend = backend;
             if (lan_host_port) {
                 lan->host(*lan_host_port);
                 const auto& campaigns = backend->campaigns();
@@ -1370,7 +1464,14 @@ void SkirmishSetupMode::State::process_lan() {
         }
         // Every scripted peer readies its own seat once all N have joined; the host starts when the room says Start is
         // enabled (all seats ready). A peer's id follows its connection order, so none is assumed here.
-        if (room && room->snapshot.seats.size() == gc_acceptance_peers) {
+        if (lan_host_port && !gc_acceptance_load.empty() && !gc_acceptance_load_done && room
+            && room->snapshot.seats.size() == gc_acceptance_peers && room->snapshot.phase == net::LobbyPhase::staging
+            && gc_acceptance_backend && gc_acceptance_backend->content_ready()) {
+            if (const auto outcome = acceptance_load_step(room->snapshot)) {
+                if (!outcome->empty()) { fail_setup(*outcome); return; }
+            } else gc_acceptance_load_done = true;
+        }
+        if (room && room->snapshot.seats.size() == gc_acceptance_peers && (gc_acceptance_load.empty() || gc_acceptance_load_done)) {
             if (!room->local_ready && room->ready_enabled
                 && gc_acceptance_ready_retry.attempt(room->snapshot.revision, now)) {
                 const bool accepted = lan->lobby_ready(true);
@@ -1718,7 +1819,7 @@ void SkirmishSetupMode::process() {
         return;
     }
     const auto size = state.host->get_viewport()->get_visible_rect().size;
-    static_cast<void>(fit_letterbox_canvas(*state.root, size, Vector2(1280, 720)));
+    static_cast<void>(fit_letterbox_canvas_during_resize(*state.root, size, Vector2(1280, 720)));
     state.process_map_kind();
     state.process_game_type();
     const auto selected = state.list->get_selected_items();

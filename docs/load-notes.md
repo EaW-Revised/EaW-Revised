@@ -33,6 +33,13 @@ game-specific limits. These helpers use arithmetic types; fixed-point consumers
 can pass their integer representation. Runtime callers append their note through
 `runtime` after applying their consumer's degradation.
 
+Unit-table notes (motion, hangar and the motion rules) take their `file`, `line` and layer from the
+type's own definition, or from the GameConstants node of a rule; a rule left at its default names the
+GameConstants file without a line. A value the type inherits (`Variant_Of_Existing_Type`) or takes from a
+hardpoint definition (EAWR-LOAD-0458) still names the type's own definition, not the node that authored
+the value. A note stamped once keeps its source. That provenance is diagnostic only and stays out of
+content identity.
+
 `bind_load_note_layers` resolves a source layer ID to its zero-based mounted mod
 position or stock. Supply mod IDs and stock layer IDs separately. A mod ID takes
 precedence if the same string occurs in both lists. The record's `file` is relative to the layer root, uses forward slashes, and
@@ -144,7 +151,7 @@ Ranges are centrally assigned; never derive a code from diagnostic text.
 | 0300–0349 | Visibility and fog |
 | 0350–0399 | Tactical economy |
 | 0400–0449 | Lobby and registry |
-| 0450–0499 | Placement and per-type skip; 0452 = TED position not representable in Q24; 0453 = TED orientation not representable in Q24; 0454 = duplicate footprint type CRC; 0455 = colliding TED placement type CRC uses the first catalog definition; 0456 = a non-station hangar authors a starting complement but has no fighter bay, or no squadron resolves in any mode (a resolving campaign tier still launches), so it launches nothing |
+| 0450–0499 | Placement and per-type skip; 0452 = TED position not representable in Q24; 0453 = TED orientation not representable in Q24; 0454 = duplicate footprint type CRC; 0455 = colliding TED placement type CRC uses the first catalog definition; 0456 = a non-station hangar authors a starting complement but has no fighter bay, or no squadron resolves in any mode (a resolving campaign tier still launches), so it launches nothing; 0458 = a fighter-bay hardpoint resolves neither `Attachment_Bone` nor `Fire_Bone_A`, so it launches from the world origin (FL-05a) |
 | 0500–0549 | Scoring |
 | 0550–0599 | Tactical AI |
 | 0600–0649 | Tactical runtime arithmetic |
