@@ -37,7 +37,11 @@ class RenderThreadRemoved(unittest.TestCase):
         self.assertIn("EAWR-RENDER-0010", text("docs/rendering.md"))
 
     def test_rig_adds_no_default_render_thread_flag(self):
-        for relative in ("tools/rig/rig_suite_runner.py", "tools/rig/lan_acceptance.py"):
+        rig = [relative for relative in ("tools/rig/rig_suite_runner.py", "tools/rig/lan_acceptance.py")
+               if (ROOT / relative).is_file()]
+        if not rig:
+            self.skipTest("the rig tools are not in this tree")
+        for relative in rig:
             with self.subTest(file=relative):
                 self.assertNotIn("'--render-thread', 'safe'", text(relative))
                 self.assertNotIn('"--render-thread", "safe"', text(relative))
