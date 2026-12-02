@@ -71,6 +71,10 @@ first one that compiles against the machine's C++ standard library; the Microsof
 rejects Clang releases older than the one it was built for. Set `EAWR_CLANGXX` to choose
 one explicitly.
 
+Optimised GCC and Clang builds compile the test executables at `-O1`; the libraries and
+tools they test keep the build type's level. Configure with `-DEAWR_TEST_OPTIMIZATION=`
+(empty) to build the tests at the build type's level too. MSVC builds are unchanged.
+
 ## Game fonts
 
 The UI draws with the four EmpireAtWar faces that FoC embeds in its executable
