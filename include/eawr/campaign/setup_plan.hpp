@@ -52,10 +52,14 @@ struct CampaignSetupOptions {
     // player and co-op admit them, a versus lobby keeps retail's refusal. The lobby host's choice (a later
     // wire field) arrives here.
     std::optional<sim::galactic::PausePolicy> pause_policy;
-    // #6156: the lobby host's battle-vote timeout in seconds, agreed in the roster. Absent: the campaign's own
-    // Battle_Pending_Timeout_Seconds applies (setups that did not come from a lobby). Not part of the campaign identity:
+    // #6156: the lobby host's battle-vote timeout in seconds, agreed in the roster; its room default is the data's vote-dialog
+    // tag (owner decision 2026-11-30). Absent: the campaign's own pending-battle timeout constant applies (setups that did
+    // not come from a lobby). Not part of the campaign identity:
     // the roster that carries it is already compared byte for byte between peers.
     std::optional<std::uint32_t> vote_timeout_seconds;
+    // DC-7 #8374: the lobby host's agreed "cheats permitted" flag, copied into GalacticSetup::debug_commands. Like the
+    // vote timeout it is not part of the campaign identity: the roster that carries it is compared byte for byte.
+    bool debug_commands{};
     [[nodiscard]] CampaignRulesFlavour resolved_rules_flavour() const noexcept {
         return rules_flavour.value_or(mode == CampaignSetupMode::multiplayer
             ? CampaignRulesFlavour::multiplayer : CampaignRulesFlavour::single_player);

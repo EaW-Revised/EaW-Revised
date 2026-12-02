@@ -2,12 +2,14 @@
 #include "galactic_support.hpp"
 #include "ability_fixture.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/campaign/debug_console_live.hpp"
 #include "eawr/core/work_counters.hpp"
 #include "eawr/platform/save_agreement_log.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_game_session.hpp"
 #include "eawr/sim/galactic/offer_pool.hpp"
+#include "eawr/sim/galactic/replay.hpp"
 #include "eawr/sim/galactic/victory.hpp"
 #include "eawr/sim/galactic/observer.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -695,7 +697,7 @@ void object_script_load_errors_are_published() {
         const auto attached = config.census->objects.size();
         if (broken) {
             expect(published.size() == 1 && published.front().find("protected binding") != std::string::npos
-                && published.front().find("(" + std::to_string(attached) + " instances)") != std::string::npos,
+                && published.front().find("(" + std::to_string(attached) + " instances, first object #") != std::string::npos,
                 "a script module that fails to load is published once with its instance count");
             expect(scheduler && scheduler->instances().empty(), "no instance runs from the module that failed to load");
         } else {
@@ -907,7 +909,7 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
     const auto no_content = [](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success({}); };
     // The solver reports its result once the galaxy has run to `resolve_tick`; before that the conflict stays pending.
     const auto solver = [resolve_tick](const campaign::ConflictRecord& record, const galactic::GalacticSnapshot& snapshot,
-                                        const eawr::sim::PartitionExecutor&) {
+                                        const eawr::sim::PartitionExecutor&, const campaign::Arbitration&) {
         using Outcome = std::optional<campaign::AutoResolveOutcomeApplication>;
         if (resolve_tick == 0 || snapshot.completed_tick() < resolve_tick) return eawr::core::Result<Outcome>::success({});
         campaign::AutoResolveOutcomeApplication outcome;
@@ -924,9 +926,9 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
         if (published_progress) {
             auto progress = std::make_shared<campaign::AutoResolveProgress>();
             progress->conflict = conflict.id;
-            session.set_auto_resolver([solver, progress](const auto& record, const auto& snapshot, const auto& executor) {
+            session.set_auto_resolver([solver, progress](const auto& record, const auto& snapshot, const auto& executor, const auto& arbitration) {
                 progress->initiated = true;
-                return solver(record, snapshot, executor);
+                return solver(record, snapshot, executor, arbitration);
             });
             session.set_auto_resolve_progress_reader([progress] { return std::optional(*progress); });
             session.set_auto_resolve_checkpoint_services([progress] {
@@ -1086,6 +1088,100 @@ void story_clock_refusals() {
             expect(take(running.step(pool)).state_hash.get() == take(reference.step(pool)).state_hash.get(),
                 "session continues unchanged after story clock refusal on all workers");
         }
+    }
+}
+// DC-3 #8377: the debug-console envelope, its gates, the latch and section 23.
+galactic::DebugConsoleCommand owner_verb(galactic::PlanetId planet, galactic::PlayerId owner) {
+    galactic::DebugConsoleCommand command; command.verb = galactic::debug_verbs::set_planet_owner;
+    for (int i = 0; i < 8; ++i) command.args.push_back(static_cast<std::uint8_t>(planet >> (8 * i)));
+    for (int i = 0; i < 4; ++i) command.args.push_back(static_cast<std::uint8_t>(owner >> (8 * i)));
+    return command;
+}
+void debug_console_backbone() {
+    // The session in the test is a single-human campaign: permission is derived, the lobby flag stays false.
+    auto config = setup(); config.debug_commands = false;
+    expect(galactic::debug_console_permitted(config), "a single-human local campaign permits debug commands without a stored flag");
+    const auto command = owner_verb(config.planets.front().id, 2);
+    const auto bytes = galactic::encode_payload(command);
+    expect(galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::debug_console, bytes)
+        == std::optional(galactic::CommandPayload{command}), "payload round trip");
+    auto longer = bytes; longer.insert(longer.end(), 250, 0);
+    expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::debug_console, longer),
+        "an envelope above 256 argument bytes is malformed");
+    expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::debug_console, {0, 0, 1}),
+        "verb 0 is malformed");
+    // Refusal diagnostics: unknown verb, wrong version, wrong length.
+    {
+        auto game = take(campaign::GameSession::create(config));
+        auto unknown = command; unknown.verb = 999;
+        auto version = command; version.version = 2;
+        auto length = command; length.args.pop_back();
+        for (const auto& bad : {unknown, version, length}) {
+            const auto refused = game.submit({{50, {1}, 1}, bad});
+            expect(!refused, "a malformed debug envelope is refused at submit");
+        }
+        expect(!game.debug_used().used(), "a refusal does not latch");
+    }
+    // A networked session without the agreed flag refuses everything; with it, the command is admitted.
+    {
+        auto networked = config; networked.networked_transport = true;
+        auto game = take(campaign::GameSession::create(networked));
+        expect(!game.submit({{50, {1}, 1}, command}), "permission off in a networked session without the agreed flag");
+        networked.debug_commands = true;
+        auto agreed = take(campaign::GameSession::create(networked));
+        expect(static_cast<bool>(agreed.submit({{50, {1}, 1}, command})), "the agreed flag admits the envelope");
+    }
+    // A local hot-seat (not networked, two human seats, no agreed flag) is refused: the second branch of the gate.
+    auto hot_seat = config;
+    for (auto& seat : hot_seat.seats) { seat.kind = galactic::SeatKind::human; seat.human_side_id = seat.seat_id.value; }
+    expect(!hot_seat.uses_network_transport() && galactic::debug_console_human_seats(hot_seat) == 2,
+        "the hot-seat setup is local with two human seats");
+    expect(!galactic::debug_console_permitted(hot_seat), "a two-human local campaign does not permit debug commands without the flag");
+    {
+        auto game = take(campaign::GameSession::create(hot_seat));
+        expect(!game.submit({{50, {1}, 1}, command}), "a hot-seat session without the agreed flag refuses the envelope at submit");
+        expect(!game.debug_used().used(), "the hot-seat refusal does not latch");
+    }
+    // validate_replay runs the same gate: an opcode-20 envelope in a recording whose setup does not permit it is refused;
+    // the identical recording with a permitting setup validates (so the refusal is the gate, not the shape).
+    {
+        galactic::GalacticReplay refused; refused.setup = hot_seat; refused.final_tick_count = 100;
+        refused.commands.push_back({{50, {1}, 1}, command});
+        const auto verdict = galactic::validate_replay(refused);
+        expect(!verdict && verdict.error().message.find("debug commands are off") != std::string::npos,
+            "validate_replay refuses a debug envelope in a setup without permission");
+        auto admitted = refused; admitted.setup = config;
+        expect(static_cast<bool>(galactic::validate_replay(admitted)), "the same recording validates when the setup permits it");
+    }
+    // Clean: no latch, no section 23. Cheated: latch, section 23, restore equality on every worker count, marker survives.
+    const eawr::sim::InlineExecutor serial;
+    const auto identities = cp::game_identities(config);
+    auto clean = take(campaign::GameSession::create(config));
+    for (int i = 0; i < 120; ++i) (void)take(clean.step(serial));
+    const auto clean_bytes = take(cp::save_game_checkpoint(clean, identities));
+    expect(!clean.debug_used().used(), "a clean game has no latch");
+    expect(!take(cp::parse_checkpoint(clean_bytes, {})).find(cp::SectionId::debug_console), "a clean save has no section 23");
+    auto cheated = take(campaign::GameSession::create(config));
+    check(cheated.submit({{50, {1}, 1}, command}));
+    for (int i = 0; i < 120; ++i) (void)take(cheated.step(serial));
+    expect(cheated.debug_used().used() && cheated.debug_used().count == 1
+        && cheated.debug_used().first_tick == 50 && cheated.debug_used().last_verb == galactic::debug_verbs::set_planet_owner,
+        "the applied envelope latched");
+    expect(cheated.state_sha256() != clean.state_sha256(), "a cheated game hashes differently from a clean one");
+    const auto saved = take(cp::save_game_checkpoint(cheated, identities));
+    const auto parsed = take(cp::parse_checkpoint(saved, {}));
+    const auto* section = parsed.find(cp::SectionId::debug_console);
+    expect(section && !section->required && section->version == 1, "a cheated save carries the optional section 23");
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, identities, {}, pool));
+        const RestoreExecutor restore_executor(pool);
+        auto direct = take(cp::load_game_checkpoint(saved, identities, {}, restore_executor));
+        expect(direct.session.state_sha256() == cheated.state_sha256() && replayed.session.state_sha256() == cheated.state_sha256(),
+            "live == replay == direct restore");
+        expect(direct.session.debug_used() == cheated.debug_used() && replayed.session.debug_used() == cheated.debug_used(),
+            "the latch survives a load (the Load-list marker reads it)");
+        expect(take(cp::save_game_checkpoint(direct.session, identities)) == saved, "cheated save recaptures byte for byte");
     }
 }
 void direct_restore_equality() {
@@ -1427,7 +1523,7 @@ void prebattle_autosave_admission() {
         std::uint64_t sequence = 10;
         const auto prompt = [&](campaign::GameSession& game) {
             check(configure(game));
-            check(game.queue_conflict(conflict, {campaign::ConflictRoute::pending_tactical, false, false}));
+            check(game.queue_conflict(conflict, {campaign::ConflictRoute::pending_tactical, false}));
             for (int i = 0; i < 8 && !(game.pending_conflict_view() && game.pending_conflict_view()->choice_ready); ++i)
                 (void)take(game.step(executor));
             expect(game.pending_conflict_view() && game.pending_conflict_view()->choice_ready, "fixture reaches the paused pending prompt");
@@ -1798,6 +1894,7 @@ void direct_child_refusals() {
             std::uint32_t{0}, eawr::sim::EntityId{0}, // interactive seat and summary hold
             std::uint64_t{0}, // story callback sequence
             std::map<eawr::sim::SeatId, std::uint64_t>{}, Bytes{}, // network producer and clock continuation
+            std::optional<campaign::GameSession::StoryBattleRequest>{}, false, std::optional<campaign::PendingLandMission>{}, // story intake: pending battle, battle end, land mission
             std::optional(row), std::optional<archive::ChildOwner>{}, std::optional<Bytes>{},
             std::optional<galactic::story::State>{}, std::vector<galactic::story::OwnerGoals>{}); // plot state, goals
         return out.bytes;
@@ -1840,21 +1937,21 @@ void direct_child_refusals() {
     (void)take(galaxy.step(executor));
     auto state = take(galaxy.save_checkpoint_state());
     archive::Reader in(state); Bytes world; std::uint32_t owner_version{};
-    in(owner_version, world); expect(owner_version == 7, "crafted refusal fixture reads the current owner format");
+    in(owner_version, world); expect(owner_version == 8, "crafted refusal fixture reads the current owner format");
     const auto offset = state.size() - in.remaining();
     state[offset] = 2; // parent tick now ahead of the galaxy clock without a child
     auto fresh = take(campaign::GameSession::create(config));
     const auto result = fresh.load_checkpoint_state(state);
     expect(!result && result.error().message == "inconsistent direct game barrier",
         "galaxy-only direct import refuses a lagging world clock");
-    // legacy #236: an owner blob in the previous format (6) is refused, and the message names the format found and expected.
+    // legacy #236, story intake: an owner blob in the previous format (7) is refused, and the message names the format found and expected.
     auto previous = take(galaxy.save_checkpoint_state());
-    expect(previous.size() > 4 && previous[0] == 7 && previous[1] == 0 && previous[2] == 0 && previous[3] == 0, "the owner blob starts with its format, little-endian");
-    previous[0] = 6;
+    expect(previous.size() > 4 && previous[0] == 8 && previous[1] == 0 && previous[2] == 0 && previous[3] == 0, "the owner blob starts with its format, little-endian");
+    previous[0] = 7;
     auto refusing = take(campaign::GameSession::create(config));
     const auto refused = refusing.load_checkpoint_state(previous);
-    expect(!refused && refused.error().message.find("unsupported campaign owner format 6") != std::string::npos
-        && refused.error().message.find("expected 7") != std::string::npos, "an owner blob in format 6 is refused with both formats named");
+    expect(!refused && refused.error().message.find("unsupported campaign owner format 7") != std::string::npos
+        && refused.error().message.find("expected 8") != std::string::npos, "an owner blob in format 7 is refused with both formats named");
 }
 
 auth::ScriptScheduler child_scheduler(const campaign::ConflictRecord& conflict) {
@@ -2180,6 +2277,136 @@ galactic::GalacticSetup tech_setup() {
     }
     return config;
 }
+// DC-5 #8378: the campaign-effect debug verbs (money 202, spawn 203, kill 204, tech 205). Each applies at its agreed tick
+// through the trusted writers and their journal; a replay takes the effects from that journal (the executor never runs
+// again), so live == replay == direct restore on every worker count. The test creation records its placements (the stock
+// placement is the story rewards' place_due_hero, covered by their tests).
+void debug_console_phase1() {
+    auto config = tech_setup();
+    for (auto& producer : config.production->planets) {
+        for (auto& offer : producer.offers.mutable_rows()) offer.seconds = f(100);
+        producer.offers[1].domain = galactic::ProductionDomain::space;
+    }
+    config.player_economy->players.front().credits = f(1000);
+    const auto identities = cp::game_identities(config);
+    const auto planet = config.planets.front().id;
+    auto placements = std::make_shared<unsigned>(0);
+    // Types: 1000 places; 1001 stages but its commit makes no object (the #9098 review repro: live journals it and reports a
+    // diagnostic, so the replay must accept it); 1002 stages to no object; 1003 is refused by the builder.
+    campaign::DebugCreation creation;
+    creation.stage = [](const galactic::GalacticSession&, const galactic::GalacticSession::NativeProductionRequest& request) {
+        if (request.type == 1003) {
+            eawr::core::Diagnostic refusal; refusal.code = "test"; refusal.message = "builder refused";
+            return eawr::core::Result<bool>::failure(std::move(refusal));
+        }
+        return eawr::core::Result<bool>::success(request.type == 1000 || request.type == 1001);
+    };
+    creation.place = [placements](galactic::GalacticSession&, const galactic::GalacticSession::NativeProductionRequest& request,
+        const eawr::sim::PartitionExecutor&) {
+        ++*placements;
+        return eawr::core::Result<bool>::success(request.type == 1000);
+    };
+    const auto bind = [creation](campaign::GameSession& game) { return campaign::bind_debug_console_verbs(game, creation); };
+    // The envelopes and their bytes (the registry layout): what the console sends.
+    const auto money = galactic::encode_debug_verb(galactic::DebugMoneyArgs{1, 500});
+    expect(money.verb == galactic::debug_verbs::money && money.args == std::vector<std::uint8_t>{1, 0, 0, 0, 0xf4, 1, 0, 0, 0, 0, 0, 0},
+        "money envelope bytes: player u32, amount i64, little-endian");
+    const auto spawn = galactic::encode_debug_verb(galactic::DebugSpawnArgs{1, planet, 1000, 2});
+    expect(spawn.args.size() == 21 && galactic::decode_debug_spawn(spawn) == galactic::DebugSpawnArgs{1, planet, 1000, 2}, "spawn round trip");
+    auto too_many = galactic::encode_debug_verb(galactic::DebugSpawnArgs{1, planet, 1000, 51});
+    expect(!galactic::decode_debug_spawn(too_many), "a spawn above the cap of 50 does not decode");
+    const auto tech = galactic::encode_debug_verb(galactic::DebugTechArgs{1, 3});
+    expect(galactic::decode_debug_tech(tech) == galactic::DebugTechArgs{1, 3}, "tech round trip");
+    expect(!galactic::decode_debug_tech(galactic::encode_debug_verb(galactic::DebugTechArgs{1, -1})), "a negative level does not decode");
+    const auto kill = galactic::encode_debug_verb(galactic::DebugKillArgs{config.fleets.front().id});
+    const auto refund = galactic::encode_debug_verb(galactic::DebugMoneyArgs{1, -100});
+    // Cheats off (a networked session without the agreed flag): every phase 1 verb is refused at submit.
+    {
+        auto networked = config; networked.networked_transport = true; networked.debug_commands = false;
+        auto game = take(campaign::GameSession::create(networked));
+        check(bind(game));
+        for (const auto& verb : {money, spawn, kill, tech})
+            expect(!game.submit({{20, {1}, 1}, verb}), "a phase 1 verb is refused without permission");
+        expect(!game.debug_used().used(), "nothing latched without permission");
+    }
+    const eawr::sim::InlineExecutor serial;
+    auto clean = take(campaign::GameSession::create(config));
+    check(bind(clean));
+    auto cheated = take(campaign::GameSession::create(config));
+    check(bind(cheated));
+    // RCC-101: a slow queued build becomes due only in the cheated session.
+    const galactic::ProductionCommand purchase{planet, 1000, galactic::ProductionAction::buy, galactic::ProductionDomain::ground, 0, {}};
+    const galactic::ProductionCommand orbital{planet, 1001, galactic::ProductionAction::buy, galactic::ProductionDomain::space, 0, {}};
+    const galactic::ProductionCommand other{config.planets[1].id, 1000, galactic::ProductionAction::buy, galactic::ProductionDomain::ground, 0, {}};
+    for (auto* game : {&clean, &cheated}) {
+        check(game->submit({{1, {1}, 1}, purchase}));
+        check(game->submit({{1, {1}, 2}, orbital}));
+        check(game->submit({{1, {1}, 3}, other}));
+    }
+    check(cheated.submit({{10, {1}, 4}, money}));
+    check(cheated.submit({{11, {1}, 5}, tech}));
+    check(cheated.submit({{12, {1}, 6}, spawn}));
+    check(cheated.submit({{13, {1}, 7}, kill})); // no census here: the removal is refused by name and nothing changes
+    check(cheated.submit({{14, {1}, 8}, refund}));
+    // Refused before anything is journaled: no such player, a staged no-object, a builder refusal. Then the repro.
+    check(cheated.submit({{15, {1}, 9}, galactic::encode_debug_verb(galactic::DebugSpawnArgs{9, planet, 1000, 1})}));
+    check(cheated.submit({{16, {1}, 10}, galactic::encode_debug_verb(galactic::DebugSpawnArgs{1, planet, 1002, 1})}));
+    check(cheated.submit({{17, {1}, 11}, galactic::encode_debug_verb(galactic::DebugSpawnArgs{1, planet, 1003, 1})}));
+    check(cheated.submit({{18, {1}, 12}, galactic::encode_debug_verb(galactic::DebugSpawnArgs{1, planet, 1001, 1})}));
+    check(cheated.submit({{19, {1}, 13}, galactic::encode_debug_verb(galactic::DebugCompleteArgs{1})}));
+    for (int i = 0; i < 60; ++i) { (void)take(clean.step(serial)); (void)take(cheated.step(serial)); }
+    const auto account = [](auto& game) -> galactic::GalacticPlayerEconomy {
+        return game.galaxy().snapshot()->player_economy()->players.front();
+    };
+    expect(account(cheated).credits.raw() - account(clean).credits.raw() == f(400).raw(), "money +500 then -100 moved the credits by 400");
+    const auto& forced = cheated.galaxy().snapshot()->production()->planets;
+    const auto& unforced = clean.galaxy().snapshot()->production()->planets;
+    expect(forced[0].queues[0].empty() && forced[0].queues[1].empty() && forced[1].queues[0].empty() &&
+        !unforced[0].queues[0].empty() && !unforced[0].queues[1].empty() && !unforced[1].queues[0].empty(),
+        "RCC-101 forces both domains on every owned planet");
+    expect(account(cheated).current_tech == 3 && account(clean).current_tech == 2, "tech set the level to 3");
+    expect(*placements == 3, "spawn placed its count, one journal entry each; the refused spawns placed nothing");
+    expect(cheated.debug_used().count == 10 && cheated.debug_used().last_verb == galactic::debug_verbs::complete, "every admitted verb latched");
+    const auto saved = take(cp::save_game_checkpoint(cheated, identities));
+    cp::GameLoadOptions options; options.configure_session = bind;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        const auto live_placements = *placements;
+        auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, identities, options, pool));
+        expect(*placements == live_placements + 3, "the replay placed from the journal (the no-object entry too), not from the executor");
+        const RestoreExecutor restore_executor(pool);
+        auto direct = take(cp::load_game_checkpoint(saved, identities, options, restore_executor));
+        expect(replayed.session.state_sha256() == cheated.state_sha256() && direct.session.state_sha256() == cheated.state_sha256(),
+            "phase 1 verbs: live == replay == direct restore");
+        expect(account(replayed.session) == account(cheated), "the replayed account equals the live one");
+        expect(take(cp::save_game_checkpoint(direct.session, identities)) == saved, "the restored game recaptures byte for byte");
+    }
+}
+
+// RCC-117: journalled galactic victory survives replay and direct save restore.
+void debug_victory_roundtrip() {
+    auto config = victory_setup(); config.debug_commands = true;
+    const auto identities = cp::game_identities(config);
+    const auto bind = [](campaign::GameSession& game) { return campaign::bind_debug_console_verbs(game, {}); };
+    auto game = take(campaign::GameSession::create(config)); check(bind(game));
+    const auto winner = config.players.front().player_id;
+    check(game.submit({{1, config.seats.front().seat_id, 1}, galactic::encode_debug_verb(galactic::DebugVictoryArgs{winner})}));
+    const eawr::sim::InlineExecutor serial;
+    for (int i = 0; i < 10; ++i) (void)take(game.step(serial));
+    const auto& victory = game.galaxy().snapshot()->victory();
+    expect(victory && victory->pending && victory->pending->player == winner && victory->waits == 0, "RCC-117 pending winner");
+    const auto saved = take(cp::save_game_checkpoint(game, identities));
+    cp::GameLoadOptions options; options.configure_session = bind;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto replayed = take(cp::replay_game_checkpoint_for_testing(saved, identities, options, pool));
+        const RestoreExecutor restore_executor(pool);
+        auto direct = take(cp::load_game_checkpoint(saved, identities, options, restore_executor));
+        expect(replayed.session.state_sha256() == game.state_sha256() && direct.session.state_sha256() == game.state_sha256(),
+            "RCC-117 live, replay and direct restore agree");
+    }
+}
+
 // The discovery guard degrades a mismatched observer table to a diagnostic: one note for the cause, not one per tick.
 void discovery_guard_notes_once() {
     auto config = setup();
@@ -3001,7 +3228,7 @@ void other_build_pending_record(const std::filesystem::path& fixtures) {
     conflict.tactical.content_identity = config.content_identity;
     conflict.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}}; conflict.seats = {{{1}, 1}, {{2}, 2}};
     auto game = take(campaign::GameSession::create(config)); check(configure(game));
-    check(game.queue_conflict(conflict, {campaign::ConflictRoute::pending_tactical, false, false}));
+    check(game.queue_conflict(conflict, {campaign::ConflictRoute::pending_tactical, false}));
     for (int i = 0; i < 8 && !(game.pending_conflict_view() && game.pending_conflict_view()->choice_ready); ++i)
         (void)take(game.step(executor));
     expect(game.pending_conflict_view() && game.pending_conflict_view()->choice_ready, "fixture reaches the paused pending prompt");
@@ -3057,7 +3284,7 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--other-build-battle-records") {
             other_build_battle_records(argv[2]); other_build_pending_record(argv[2]); return failures == 0 ? 0 : 1;
         }
-        pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
+        pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave();
         admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); observer_load_clock(); child_return_and_future_input();
         scripted_child_barriers(); child_casualty_return(); child_despawn_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");

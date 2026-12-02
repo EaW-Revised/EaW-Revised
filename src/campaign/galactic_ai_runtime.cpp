@@ -2772,10 +2772,10 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         for (const auto& name : out->content->null_references)
             out->load_diagnostics.push_back("selection type skipped as a null reference: " + name);
         phase.emplace("prep.ai_runtime.object_scripts");
-        std::vector<std::pair<sim::galactic::TypeId, std::string>> object_script_types;
+        std::vector<std::pair<sim::galactic::TypeId, std::string>> object_script_types, object_script_names;
         for (const auto& [id, type] : out->content->types)
-            if (!type.lua_script.empty()) object_script_types.emplace_back(id, type.lua_script);
-        out->object_scripts = require(GalacticObjectScripts::load(files, object_script_types));
+            if (!type.lua_script.empty()) { object_script_types.emplace_back(id, type.lua_script); object_script_names.emplace_back(id, type.name); }
+        out->object_scripts = require(GalacticObjectScripts::load(files, object_script_types, object_script_names));
         for (const auto& note : out->object_scripts->notes()) out->load_diagnostics.push_back("object script: " + note);
         out->lifecycle.players = std::move(selected);
         const auto read = [&](std::string_view path) {

@@ -428,8 +428,13 @@ public:
     [[nodiscard]] core::Result<void> replay_native_invasion(GalacticSession&, const NativeEffect&);
     NativeMovementListener native_movement_listener;
     FleetStoryHandler fleet_story_handler; // WST-31: announces jump arrivals and bounces, in a fixed order
+    LandingStoryHandler landing_story_handler; // WST-118: asked by every landing order before anything lands
+    // WST-118: the landing notice for `members` of `fleet` (the transports among them, containers flattened) and the
+    // handler's answer: true when the story took the landing over. Without a handler nothing is asked.
+    [[nodiscard]] core::Result<bool> story_landing(PlayerId owner, FleetId fleet, PlanetId planet, std::span<const FleetMember> members);
     ConstructStoryHandler construct_story_handler; // WST-33: completed builds, in a fixed order
     LossStoryHandler loss_story_handler;           // WST-34: battle losses, in ascending object id
+    AbilityStoryHandler ability_story_handler;     // WST-113: black-market and sabotage moments, in command order
     std::vector<NativeEffect> native_effects;
     std::vector<NativeEffect> native_replay;
     std::size_t native_replay_cursor{};

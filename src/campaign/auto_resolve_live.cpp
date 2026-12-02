@@ -11,6 +11,7 @@
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/story_plots.hpp"
 #include "eawr/campaign/story_rewards_live.hpp"
+#include "eawr/campaign/debug_console_live.hpp"
 #include "eawr/script/numeric/q24_boundary.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
@@ -72,7 +73,18 @@ struct ResolveState {
     AutoResolveRoster roster;
     std::optional<script::authoritative::RandomStream> random;
     std::optional<AutoResolveProgress> progress;
+    // WAR-06/51, GFC-24: a pending dialog delay (conflict, due galactic tick). Only a positive frame count is kept, so
+    // the stock delay (0.01 s truncates to zero frames) never sets it and never reaches the saved owner.
+    std::optional<std::pair<sim::EntityId, std::uint64_t>> delay;
 };
+// GFC-24: seconds x FPS truncated to whole galactic frames; zero or a negative delay is due at once.
+core::Result<std::uint64_t> delay_frames(const Fixed seconds) {
+    if (seconds <= Fixed{}) return core::Result<std::uint64_t>::success(0);
+    auto scaled = sim::math::multiply(seconds, Fixed::from_integer(gc::galactic_frames_per_second).value());
+    if (!scaled) return core::Result<std::uint64_t>::failure(scaled.error());
+    const auto frames = static_cast<std::uint64_t>(scaled.value().trunc_to_integer());
+    return core::Result<std::uint64_t>::success(std::min<std::uint64_t>(frames, gc::galactic_max_ticks - 1));
+}
 // Everything facts() reads from a bound type, derived once: the type data never changes while a campaign runs.
 struct TypeFact {
     bool bound{}, combatant{}, stays_in_transport{};
@@ -95,6 +107,8 @@ struct Prepared {
     std::map<std::string, Fixed> bounty; // WAR-U05: bounty value per bound type, keyed like `key`
     std::vector<StartingForceRelation> relations;
     std::unordered_map<gc::TypeId, TypeFact> type_facts; // first binding row per id, like bound()
+    // WAR-04 Overrun_Auto_Resolve_Multiple; WAR-06/51 Space_/Land_Auto_Resolve_Delay_Seconds (seconds).
+    Fixed overrun_multiple{}, space_delay{}, land_delay{};
     Prepared(const CampaignSetupPlan& p) : plan(p) {}
 };
 void derive_type_facts(Prepared& p) {
@@ -620,6 +634,14 @@ core::Result<std::shared_ptr<const AutoResolverInputs>> build_auto_resolver_inpu
     auto rules = auto_resolve_round_rules(data); if (!rules) return Result::failure(rules.error()); p->rules = rules.value();
     // WGM-44 / WAR-01: MP arbitration has no auto-resolve display countdown.
     if (plan.mode() == CampaignSetupMode::multiplayer) p->rules.display_seconds = Fixed{};
+    // The galactic loader supplies EAR-61's zero for an omitted tag; a hand-built table without the row reads the same.
+    for (const auto& [tag, target] : std::initializer_list<std::pair<std::string_view, Fixed*>>{{"Overrun_Auto_Resolve_Multiple", &p->overrun_multiple},
+             {"Space_Auto_Resolve_Delay_Seconds", &p->space_delay}, {"Land_Auto_Resolve_Delay_Seconds", &p->land_delay}}) {
+        const auto* authored = data.constant(tag);
+        if (!authored) continue;
+        if (!authored->number) return fail<std::shared_ptr<const AutoResolverInputs>>("malformed auto-resolve constant: " + std::string(tag));
+        *target = *authored->number;
+    }
     auto relations = prepare_initial_campaign_relations(data, plan.player_bindings());
     if (!relations) return Result::failure(relations.error());
     p->relations = std::move(relations).value().placement;
@@ -644,6 +666,108 @@ core::Result<std::shared_ptr<const AutoResolverInputs>> prepare_auto_resolver_in
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, std::shared_ptr<const SharedUnitTables> shared) {
     return build_auto_resolver_inputs(filesystem, catalog, data, types, plan, shared.get());
 }
+
+namespace {
+// WAR-05: each side's overrun power, the raw galactic AI_Combat_Power (WAR-19); WAR-04: whether a named hero of that side
+// would block an overrun in which it is the weaker side.
+struct OverrunFacts {
+    Fixed invader_power{}, defender_power{};
+    bool invader_hero{}, defender_hero{};
+};
+core::Result<OverrunFacts> overrun_facts(const Prepared& p, const ConflictRecord& conflict, const AutoResolveRoster& roster) {
+    std::map<sim::EntityId, const AutoResolveObject*> objects;
+    for (const auto& object : roster.objects) objects.emplace(object.id, &object);
+    const auto type_of = [&](const std::string& name) -> core::Result<const units::GalacticType*> {
+        const auto* type = p.types.find(name);
+        if (!type) return fail<const units::GalacticType*>("overrun power type is not in the type table: " + name);
+        return core::Result<const units::GalacticType*>::success(type);
+    };
+    const auto object_of = [&](sim::EntityId id) -> core::Result<const AutoResolveObject*> {
+        const auto found = objects.find(id);
+        if (found == objects.end()) return fail<const AutoResolveObject*>("overrun roster object is missing");
+        return core::Result<const AutoResolveObject*>::success(found->second);
+    };
+    OverrunFacts out;
+    const auto add = [&](gc::PlayerId owner, Fixed value) -> core::Result<void> {
+        if (owner != conflict.invader && owner != conflict.defender) return core::Result<void>::success();
+        auto& total = owner == conflict.invader ? out.invader_power : out.defender_power;
+        auto sum = sim::math::add(total, value); if (!sum) return core::Result<void>::failure(sum.error());
+        total = sum.value(); return core::Result<void>::success();
+    };
+    const auto power = [&](const std::string& name) -> core::Result<Fixed> {
+        auto type = type_of(name); if (!type) return core::Result<Fixed>::failure(type.error());
+        return core::Result<Fixed>::success(type.value()->ai_combat_power.value_or(Fixed{}));
+    };
+    // A named hero is the object itself or anything it carries (transport cargo, fleet members), at any depth.
+    // `land_only` keeps the heroes that can fight on land (WAR-04's invader orbit rule).
+    std::function<core::Result<bool>(const AutoResolveObject&, bool, unsigned)> hero;
+    hero = [&](const AutoResolveObject& object, bool land_only, unsigned depth) -> core::Result<bool> {
+        if (depth > 32) return fail<bool>("cyclic overrun roster contents");
+        auto type = type_of(object.current_type); if (!type) return core::Result<bool>::failure(type.error());
+        if (type.value()->named_hero.value_or(false) && (!land_only || object.land_capable)) return core::Result<bool>::success(true);
+        for (const auto* children : {&object.contents, &object.fleet_members}) for (const auto id : *children) {
+            auto child = object_of(id); if (!child) return core::Result<bool>::failure(child.error());
+            auto found = hero(*child.value(), land_only, depth + 1); if (!found) return found;
+            if (found.value()) return found;
+        }
+        return core::Result<bool>::success(false);
+    };
+    const auto mark_hero = [&](gc::PlayerId owner) { (owner == conflict.invader ? out.invader_hero : out.defender_hero) = true; };
+    const bool land = conflict.layer == BattleLayer::land;
+    // Space: every orbit fleet's members (a squadron by its own type, transports included). Land: only the invader's
+    // orbit fleets (its transports in orbit) count, and only an invader hero there that can fight on land blocks.
+    for (const auto& entry : roster.fleets) {
+        const auto owner = entry.fleet.owner;
+        if (land && owner != conflict.invader) continue;
+        for (const auto& member : entry.fleet.members) {
+            auto object = object_of(member.id); if (!object) return core::Result<OverrunFacts>::failure(object.error());
+            auto value = power(object.value()->current_type); if (!value) return core::Result<OverrunFacts>::failure(value.error());
+            if (auto added = add(owner, value.value()); !added) return core::Result<OverrunFacts>::failure(added.error());
+            auto found = hero(*object.value(), land, 0); if (!found) return core::Result<OverrunFacts>::failure(found.error());
+            if (found.value()) mark_hero(owner);
+        }
+    }
+    if (!land) {
+        // The defender adds its current starbase's base type when the starbase level is not 0.
+        if (conflict.station_level != 0 && !roster.planet.base_type.empty()) {
+            auto value = power(roster.planet.base_type); if (!value) return core::Result<OverrunFacts>::failure(value.error());
+            if (auto added = add(conflict.defender, value.value()); !added) return core::Result<OverrunFacts>::failure(added.error());
+        }
+        return core::Result<OverrunFacts>::success(out);
+    }
+    // Land: each side's landed transports (a transport carrying a company counts the company's power), and their heroes.
+    for (const auto id : roster.planet.landed) {
+        auto object = object_of(id); if (!object) return core::Result<OverrunFacts>::failure(object.error());
+        const auto& row = *object.value();
+        Fixed value{};
+        if (row.kind == AutoResolveObjectKind::transport && !row.contents.empty()) {
+            for (const auto child_id : row.contents) {
+                auto child = object_of(child_id); if (!child) return core::Result<OverrunFacts>::failure(child.error());
+                auto company = power(child.value()->current_type); if (!company) return core::Result<OverrunFacts>::failure(company.error());
+                auto sum = sim::math::add(value, company.value()); if (!sum) return core::Result<OverrunFacts>::failure(sum.error());
+                value = sum.value();
+            }
+        } else {
+            auto own = power(row.current_type); if (!own) return core::Result<OverrunFacts>::failure(own.error());
+            value = own.value();
+        }
+        if (auto added = add(row.owner, value); !added) return core::Result<OverrunFacts>::failure(added.error());
+        auto found = hero(row, false, 0); if (!found) return core::Result<OverrunFacts>::failure(found.error());
+        if (found.value()) mark_hero(row.owner);
+    }
+    // The defender adds each ground special structure and the planet's persistent built tactical structures.
+    for (const auto id : roster.planet.ground_specials) {
+        auto object = object_of(id); if (!object) return core::Result<OverrunFacts>::failure(object.error());
+        auto value = power(object.value()->current_type); if (!value) return core::Result<OverrunFacts>::failure(value.error());
+        if (auto added = add(conflict.defender, value.value()); !added) return core::Result<OverrunFacts>::failure(added.error());
+    }
+    for (const auto& name : roster.planet.built_structures) {
+        auto value = power(name); if (!value) return core::Result<OverrunFacts>::failure(value.error());
+        if (auto added = add(conflict.defender, value.value()); !added) return core::Result<OverrunFacts>::failure(added.error());
+    }
+    return core::Result<OverrunFacts>::success(out);
+}
+} // namespace
 
 core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
@@ -672,6 +796,8 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
                 std::optional<std::pair<std::uint64_t, std::uint64_t>> random;
                 if (runtime->random) random.emplace(*random_tick, runtime->random->draws());
                 out(runtime->conflict, runtime->round, runtime->strength, runtime->roster, runtime->progress, random);
+                // Appended only while a positive dialog delay is pending (never for stock data), so other saves keep their bytes.
+                if (runtime->delay) out(runtime->delay->first, runtime->delay->second);
                 return core::Result<std::vector<std::uint8_t>>::success(std::move(out.bytes));
             } catch (const gc::checkpoint_detail::Invalid& error) { return fail<std::vector<std::uint8_t>>(error.what()); }
         };
@@ -682,7 +808,9 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
                 std::optional<std::pair<std::uint64_t, std::uint64_t>> random;
                 gc::checkpoint_detail::Reader in(bytes);
                 in(restored.conflict, restored.round, restored.strength, restored.roster, restored.progress, random);
-                if (in.remaining() || (restored.conflict && restored.conflict != conflict.id)
+                if (in.remaining()) { std::pair<sim::EntityId, std::uint64_t> delay; in(delay.first, delay.second); restored.delay = delay; }
+                if (in.remaining() || (restored.delay && (restored.delay->first != conflict.id
+                        || restored.delay->second > snapshot.completed_tick() + gc::galactic_max_ticks)) || (restored.conflict && restored.conflict != conflict.id)
                     || restored.strength.has_value() != random.has_value()
                     || restored.progress.has_value() != random.has_value()
                     || (restored.conflict != 0) != random.has_value()
@@ -708,8 +836,26 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         runtime->progress->withdraw_admitted = false;
         return true;
     };
-    result.resolve = [p, originals_owned, runtime, time, random_tick](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot, const sim::PartitionExecutor& executor) -> core::Result<std::optional<AutoResolveOutcomeApplication>> {
+    result.resolve = [p, originals_owned, runtime, time, random_tick](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
+        const sim::PartitionExecutor& executor, const Arbitration& arbitration) -> core::Result<std::optional<AutoResolveOutcomeApplication>> {
         auto now = time(snapshot); if (!now) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(now.error());
+        // WAR-06 / GFC-24: a dialog auto-resolve (not instant) waits for the layer's delay, armed at the dialog start in whole
+        // galactic frames (seconds x FPS, truncated); it is due once the tick reaches start + count. Counted on the session's
+        // galactic ticks, which advance under the conflict pause (GFS-U07 leaves the retail clock under pause unqualified).
+        const bool dialog = arbitration.route == ConflictRoute::dialog_auto;
+        const auto tick = snapshot.completed_tick();
+        if (dialog && runtime->conflict != conflict.id && !(runtime->delay && runtime->delay->first == conflict.id)) {
+            auto count = delay_frames(conflict.layer == BattleLayer::land ? p->land_delay : p->space_delay);
+            if (!count) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(count.error());
+            if (count.value()) runtime->delay.emplace(conflict.id, tick + count.value());
+        }
+        if (runtime->delay && runtime->delay->first == conflict.id) {
+            if (tick < runtime->delay->second) return core::Result<std::optional<AutoResolveOutcomeApplication>>::success({});
+            runtime->delay.reset();
+        }
+        // WAR-04/50: the overrun loser asks to retreat on every round call.
+        const gc::PlayerId overrun_loser = arbitration.overrun == OverrunLoser::defender ? conflict.defender
+            : arbitration.overrun == OverrunLoser::invader ? conflict.invader : 0;
         const bool fresh = runtime->conflict != conflict.id;
         if (fresh) {
             auto roster = collect_live_auto_resolve_roster(conflict, snapshot, p->plan, p->types, *originals_owned); if (!roster) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(roster.error());
@@ -738,8 +884,8 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         const auto frame = Fixed::from_ratio(1, gc::galactic_frames_per_second).value();
         if (snapshot.clock().pause_depth && p->rules.display_seconds > frame)
             return fail<std::optional<AutoResolveOutcomeApplication>>("unqualified positive modded resolver countdown under pause (GFS-U07)");
-        auto step = fresh ? initiate_auto_resolve_round(now.value(), *runtime->strength, p->types, p->bits, p->rules, context, services, *runtime->random)
-            : step_auto_resolve_round_transaction(runtime->round, now.value(), false, *runtime->strength, p->types, p->bits, p->rules, context, services, *runtime->random);
+        auto step = fresh ? initiate_auto_resolve_round(now.value(), *runtime->strength, p->types, p->bits, p->rules, context, services, *runtime->random, overrun_loser)
+            : step_auto_resolve_round_transaction(runtime->round, now.value(), false, *runtime->strength, p->types, p->bits, p->rules, context, services, *runtime->random, overrun_loser);
         if (!step) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(step.error());
         runtime->round = step.value().state;
         runtime->progress->roster = live_auto_resolve_progress_roster(*runtime->strength, runtime->roster, runtime->round);
@@ -748,7 +894,17 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         runtime->progress->withdraw_admitted = !runtime->round.retreating_player;
         auto elapsed = sim::math::subtract(now.value(), runtime->round.start_seconds); if (!elapsed) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(elapsed.error());
         runtime->progress->elapsed_mode_seconds = elapsed.value();
-        if (step.value().progress == AutoResolveRoundProgress::not_done) return core::Result<std::optional<AutoResolveOutcomeApplication>>::success({});
+        if (step.value().progress == AutoResolveRoundProgress::not_done) {
+            // WAR-51: an unfinished dialog round re-arms with the land delay (both layers), a third of it during a retreat.
+            if (dialog) {
+                auto seconds = auto_resolve_service_delay(std::max(p->land_delay, Fixed{}), runtime->round.retreating_player != 0);
+                if (!seconds) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(seconds.error());
+                auto count = delay_frames(seconds.value());
+                if (!count) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(count.error());
+                if (count.value()) runtime->delay.emplace(conflict.id, tick + count.value());
+            }
+            return core::Result<std::optional<AutoResolveOutcomeApplication>>::success({});
+        }
         if (!p->planet_types.contains(conflict.planet)) return fail<std::optional<AutoResolveOutcomeApplication>>("missing original planet type");
         auto application = plan_auto_resolve_outcome(conflict, roster, *step.value().state.outcome, outcome_inputs(p, roster, conflict.planet));
         if (!application) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(application.error());
@@ -912,7 +1068,7 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         for (const auto& error : errors) if (error) return core::Result<std::vector<gc::MovementAccess>>::failure(*error);
         return core::Result<std::vector<gc::MovementAccess>>::success(std::move(rows));
     };
-    const auto admission = [p](const gc::GalacticSnapshot& snapshot, const gc::GalacticEvent& event, sim::EntityId first_free,
+    const auto admission = [p, originals_owned](const gc::GalacticSnapshot& snapshot, const gc::GalacticEvent& event, sim::EntityId first_free,
         const gc::GalacticSession::NativeInvasion* explicit_invasion) -> core::Result<std::optional<RecordedAdmission>> {
         const auto qualify = [&](gc::FleetMember member, gc::PlayerId owner, sim::EntityId parent) -> core::Result<AdmissionForce> {
             auto f = facts(*p, snapshot, member); if (!f) return core::Result<AdmissionForce>::failure(f.error());
@@ -965,6 +1121,16 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         const auto* campaign = p->data.campaign(p->plan.campaign_name()); if (!campaign) return fail<std::optional<RecordedAdmission>>("missing campaign admission rules");
         inputs.tutorial_disables_auto = campaign->tutorial.value_or(false);
         inputs.story_restricts_auto = campaign->is_autoresolve_allowed == false; // WAR-03/75: the location list only gates UI.
+        // WAR-04: overrun is weighed only in single player with a nonzero authored multiple; the powers are read only then.
+        inputs.overrun_multiple = p->overrun_multiple;
+        if (!inputs.multiplayer && p->overrun_multiple.raw() != 0) {
+            auto roster = collect_live_auto_resolve_roster(record, snapshot, p->plan, p->types, *originals_owned);
+            if (!roster) return core::Result<std::optional<RecordedAdmission>>::failure(roster.error());
+            auto facts = overrun_facts(*p, record, roster.value());
+            if (!facts) return core::Result<std::optional<RecordedAdmission>>::failure(facts.error());
+            inputs.invader_power = facts.value().invader_power; inputs.defender_power = facts.value().defender_power;
+            inputs.invader_named_hero = facts.value().invader_hero; inputs.defender_named_hero = facts.value().defender_hero;
+        }
         auto arbitration = arbitrate_conflict(inputs); if (!arbitration) return core::Result<std::optional<RecordedAdmission>>::failure(arbitration.error());
         return core::Result<std::optional<RecordedAdmission>>::success(RecordedAdmission{event.tick, std::move(record), arbitration.value()});
     };
@@ -982,6 +1148,11 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     const data::Catalog& catalog, const data::galactic::GalacticData& data,
     const units::GalacticTypeTable& types, const CampaignSetupPlan& plan, GameSession::ContentResolver content,
     AutoResolveTimeProvider time, std::shared_ptr<const StockSpaceEntry> space, std::shared_ptr<const AutoResolverInputs> prepared) {
+    const auto constant_on = [&](const char* tag) {
+        const auto* value = data.constant(tag);
+        return value && data::retail::boolean(value->text).value_or(false);
+    };
+    game.set_auto_resolve_tags(constant_on("AutoResolveVoteDefaultToTactical"), constant_on("AlwaysBypassAutoResolve"));
     if (plan.mode() == CampaignSetupMode::multiplayer) {
         // The lobby host's agreed seconds win (#6156): every peer carries the same value in the roster, and a resumed save
         // carries the value it recorded. Without one (a setup that did not come from a lobby) the campaign's own constant applies.
@@ -989,6 +1160,9 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         if (plan.vote_timeout_seconds()) {
             seconds = *plan.vote_timeout_seconds();
         } else {
+            // A setup that did not come from a lobby keeps the campaign's pending-battle timeout (WGM-47). The lobby's room
+            // default (what a lobby setup carries above) is the vote-dialog tag AutoResolveVoteDefaultTimeOut (owner
+            // decision 2026-11-30, WAR-74): the two retail timers stay separate.
             const auto* authored = data.constant("Battle_Pending_Timeout_Seconds");
             if (!authored) return fail<void>("missing multiplayer battle vote timeout");
             // LSA-40: signed atoi seconds; a negative timeout is already elapsed.
@@ -1036,12 +1210,29 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         for (const auto& row : story_relations.value().control)
             if (row.allied) story_config.relations[{row.player, row.other}] = sim::galactic::story::Config::Relation::friendly;
     }
+    // WST-108: the speech table that SPEECH and MULTIMEDIA rewards look their speech up in. Without it every speech is unknown.
+    if (!plots.value().subplots.empty()) {
+        if (auto speech = load_speech_event_names(filesystem)) story_config.speech = std::move(speech).value();
+        else plots.value().notes.push_back("Data/XML/SpeechEvents.xml: speech table not loaded (" + speech.error().message
+            + "); story speech never plays or completes (WST-108)");
+    }
+    // WST-44: the plots of the story missions these plots link to, loaded now so a mission can start (or be skipped, WST-116).
+    std::vector<std::string> corruption_plots; // the corruption missions' tactical plots (WST-116 plays a land one as won)
+    if (const auto& host = game.galaxy().setup().ability_host)
+        for (const auto& location : host->corruption_planets)
+            for (const auto& slot : location.slots) if (!slot.script.empty()) corruption_plots.push_back(slot.script);
+    auto missions = load_story_missions(filesystem, plots.value().subplots, corruption_plots);
+    plots.value().notes.insert(plots.value().notes.end(), missions.notes.begin(), missions.notes.end());
     if (auto installed = game.install_story(std::move(story_config), std::move(plots.value().plots),
         std::move(plots.value().subplots), std::move(plots.value().notes)); !installed) return installed;
+    game.set_story_missions(std::move(missions.plots));
     // #683 part 2: the galaxy-changing rewards of those plots (WST-40/41/64) and their journal replayer.
     auto market_names = load_black_market_item_names(filesystem);
     if (!market_names) return core::Result<void>::failure(market_names.error());
+    game.set_story_market_items(market_names.value()); // WST-113: STORY_BUY_BLACK_MARKET names the item
     if (auto bound = bind_story_rewards(game, plan, data, std::move(market_names).value()); !bound) return bound;
+    // DC-5 #8378: the campaign-effect debug verbs and their journal replayer, in every campaign (the gate decides permission).
+    if (auto bound = bind_stock_debug_console_verbs(game, plan); !bound) return bound;
     detail.emplace("prep.ai_usability.conflict_setup.auto_resolver");
     const auto& census = game.galaxy().setup().census;
     std::pair<GameSession::AutoResolveStateWriter, GameSession::AutoResolveStateReader> checkpoint;

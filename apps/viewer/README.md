@@ -172,7 +172,7 @@ unchanged defaults; `m2` remains the pinned fixture mode.
 
 Without `--eawr-map-camera-config`, a live start derives target bounds from the
 map's declared extents and frames the centre of the local fleet placed around
-its spawn (PL-01/PL-03), at distance 1200 and XML `Yaw_Default`, using the existing
+its spawn (PL-01/PL-03), at the authored `Distance_Default` x 1.2 (owner deviation, stock 1200) (legacy EAWR-348) and XML `Yaw_Default`, using the existing
 owner camera overrides. Empty fleets frame the spawn. Explicit camera XML,
 including `config/coruscant-live-session-camera.xml`, retains precedence; a
 fixed capture camera still overrides the frame. Missing extents/spawn markers

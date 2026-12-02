@@ -497,6 +497,9 @@ void GalacticSession::set_native_movement_listener(NativeMovementListener listen
 void GalacticSession::set_fleet_story_handler(FleetStoryHandler handler) {
     impl_->fleet_story_handler = std::move(handler);
 }
+void GalacticSession::set_landing_story_handler(LandingStoryHandler handler) {
+    impl_->landing_story_handler = std::move(handler);
+}
 void GalacticSession::Impl::link_movement_orbit(FleetId id, PlanetId destination,
     std::uint64_t tick, std::vector<GalacticEvent>& events) {
     const auto visit = [&](auto consume) {

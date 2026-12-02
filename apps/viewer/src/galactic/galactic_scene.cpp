@@ -506,12 +506,18 @@ bool GalacticMode::State::load_camera_constants() {
     const auto root = document.document_element();
     if (!ieq(root.name(), "GameConstants")) { failure = "galactic camera constants require GameConstants"; return false; }
     galactic_view::CameraConstants loaded;
+    presentation::camera::StrategicScrollConstants strategic;
+    int strategic_found = 0;
     std::set<std::string> seen;
     for (const auto node : root.children()) {
         const std::string_view tag = node.name();
         float* scalar = nullptr;
         galactic_view::Vec3* vector = nullptr;
-        if (ieq(tag, "Galactic_Scroll_Plane")) scalar = &loaded.scroll_plane;
+        if (ieq(tag, "Strategic_Min_Scroll_Speed")) { scalar = &strategic.min_speed; ++strategic_found; }
+        else if (ieq(tag, "Strategic_Max_Scroll_Speed")) { scalar = &strategic.max_speed; ++strategic_found; }
+        else if (ieq(tag, "Strategic_Edge_Scroll_Region")) { scalar = &strategic.edge_region; ++strategic_found; }
+        else if (ieq(tag, "Strategic_Offscreen_Scroll_Region")) { scalar = &strategic.offscreen_region; ++strategic_found; }
+        else if (ieq(tag, "Galactic_Scroll_Plane")) scalar = &loaded.scroll_plane;
         else if (ieq(tag, "Galactic_Right_Button_Scroll_Speed_Factor")) scalar = &loaded.right_scroll_factor;
         else if (ieq(tag, "GMC_InitialPitchAngleDegrees")) scalar = &loaded.initial_pitch;
         else if (ieq(tag, "GMC_ZoomedPitchAngleDegrees")) scalar = &loaded.focused_pitch;
@@ -558,6 +564,20 @@ bool GalacticMode::State::load_camera_constants() {
         {bytes.value(), "data/xml/gameconstants.xml", constants_hash}, presentation::camera::Mode::space);
     if (!edge_constants) { failure = core::format_diagnostic(edge_constants.error()); return false; }
     edge_scroll_constants = std::move(edge_constants.value().constants);
+    strategic_scroll_constants.reset();
+    if (strategic_found == 4) {
+        // The original uses these as authored (WGUI-140: min above max is a falling slope, a negative region is just a number):
+        // only what the arithmetic cannot take is left out, and then the project pan stays; a mod never fails the load here.
+        const bool usable = std::isfinite(strategic.min_speed) && std::isfinite(strategic.max_speed)
+            && std::isfinite(strategic.edge_region) && std::isfinite(strategic.offscreen_region) && strategic.offscreen_region > 0.0F;
+        if (usable) {
+            strategic.acceleration = edge_scroll_constants->scroll_acceleration_factor;
+            strategic.deceleration = edge_scroll_constants->scroll_deceleration_factor;
+            strategic_scroll_constants = strategic;
+        } else {
+            godot::UtilityFunctions::push_warning("EAWR galactic: the Strategic_* scroll constants are not usable (the off-screen region must be above zero); the project pan stays");
+        }
+    }
     camera_constants = loaded;
     constants_sha256 = constants_hash;
     return true;

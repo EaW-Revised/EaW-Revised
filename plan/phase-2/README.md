@@ -2,6 +2,9 @@
 
 **Milestone:** M2 Space skirmish, due 2026-10-13 (booking, re-booked 2026-09-25 from
 2026-11-13; unchanged).
+**Status today:** the space skirmish ships in the public releases (see the Status section of the
+[README](../../README.md)); no M2 sign-off is recorded here. The status and forecast below are the
+2026-10-02 record; their dates have passed.
 **Status as of 2026-10-02:** the playable battle is present; purchasing simulation and
 command-bar work have merged, along with station upgrades and pads; their remaining
 acceptance and integration follow-ups retain separate estimates.
@@ -143,7 +146,7 @@ owner whether FoC's own save files must load. It doesn't block the versioned tac
 The sections "Status on 2026-09-28", "Remaining work and estimates" and "Timeline" below are
 the 09-28 snapshot, kept as history.
 
-## Status on 2026-09-28
+## Status on 2026-09-28 (historical)
 
 Measured from the issues, the merged PRs and the open PRs at 00:30 on 2026-09-28. "Done"
 means the work is merged into the integration branch. Most tickets close only after the
@@ -484,14 +487,13 @@ Known differences and deferred work. None of these block M2.
 - Battle picking tests a box around each unit's drawn pieces, and box and type selection take a unit whose projected box centre is inside; FoC tests collision meshes (or `Mouse_Collide_Override_Sphere_Radius`) and asks the renderer for models in the rectangle (legacy EAWR-82).
 - Unverified against a recording (legacy EAWR-82): the 100-pixel `MinimumDragSelectDistance` at resolutions other than 1024 x 768, the 26-frame overview settle count read as logic frames, and whether FoC picks fogged or stealthed enemies.
 - The tactical overview switches levels at once; FoC fades over a few frames and hides the command bar and radar. The map overview fits the camera's target bounds, not the retail map box (legacy EAWR-82).
-- The live camera leaves WASD unbound (`space-live-camera-bindings.json`) so S and A give FoC's stop and attack mode; otherwise it is the space map table, the middle-button camera law included, and later changes there must be mirrored (the battle camera, selection and orders (legacy EAWR-82), a test compares the two).
+- The live camera leaves WASD unbound (`apps/viewer/project/config/space-live-camera-bindings.json`) so S and A give FoC's stop and attack mode; otherwise it is the space map table, the middle-button camera law included, and later changes there must be mirrored (the battle camera, selection and orders (legacy EAWR-82), a test compares the two).
 - The map overview draws at yaw 0 as the FoC debug build's controller sets it; the owner remembers vanilla keeping the orientation, so a rig recording (rotate with Ctrl + middle drag, then zoom out twice past `Distance_Max`) should settle it.
 - In the overview a middle-drag translate moves 1/100 of the tactical camera's distance per mouse unit; FoC scales by the overview's own distance (2200 or 2900 in space), so the remake's grab pan there is slower.
 - `MC30_Frigate`'s `HP_MC30_LASER_00` authors `Fire_Cone_Width` 364, above the combat table's 0 to 360 bound, so a table holding it is rejected; FoC compares half the width with the yaw, so the cone covers every yaw. No M2 unit is affected (the fixed-hardpoint fire-bone aiming review).
-- Deliberate owner deviations, not to be "fixed": Ctrl + vertical middle drag tilts the land map camera at FoC space's -1.5 degrees per mouse unit within 5..85 (FoC land never tilts), and both space cameras open at distance 1200 instead of FoC's `Distance_Default` 1000.
-- Deliberate owner deviation, not to be "fixed": both space cameras zoom in to distance 100 instead of FoC's `Space_Mode` `Distance_Min` 200 (a corvette fills about 80% of the frame height), with `Tactical_Min_Scroll_Speed` 823.53 so the pan speed keeps FoC's line through 200..1900. The wheel still moves 500 per detent, so the new range is one detent below 200.
-- Deliberate owner deviation, not to be "fixed": both space cameras tilt down to -60 degrees (`Pitch_Min` override) instead of FoC's `Space_Mode` `Pitch_Min` -10, which the debug build enforces on every tilt and state update; `Pitch_Max` stays 85 and a plain middle drag still translates only in the battle plane.
-- Deliberate owner deviation, not to be "fixed": "you have to scroll a bit too much out to get into the X1 and X2 zoom out stages. maybe half it's requirement." Both space cameras use a `Tactical_Overview_Clicks` config override of 5 instead of FoC Space_Mode's 10 for each overview stage; land stays at 4 and the 1.8 s space window is unchanged.
+- Deliberate owner deviations, not to be "fixed": Ctrl + vertical middle drag tilts the land map camera at FoC space's -1.5 degrees per mouse unit within 5..85 (FoC land never tilts), and the space cameras open at the authored `Distance_Default` x 1.2 clamped to the authored range (stock 1200 instead of 1000) (legacy EAWR-348).
+- Removed (owner 2026-11-30) (legacy EAWR-9089): the space close-zoom (`Distance_Min` 100, `Tactical_Min_Scroll_Speed` 823.53) and -60 degree `Pitch_Min` overrides. Space distance, pitch and scroll-speed limits come from the authored data (stock 200, -10, 1000); a wider range would be an opt-in Tweaks option.
+- Deliberate owner deviation, not to be "fixed": "you have to scroll a bit too much out to get into the X1 and X2 zoom out stages. maybe half it's requirement." The space cameras take half the authored `Tactical_Overview_Clicks` for each overview stage (legacy EAWR-413) (stock 10 -> 5, rounded half up, at least 1); land stays at its own value and the 1.8 s space window is unchanged.
 - Dogfight grid (the world UI and squadron selection, foc-battle-world-ui WU-25 to WU-27): the viewer runs the debug build's cell rule from the snapshot's squadron targets and FA-01 flag; the order across squadrons is ascending ID (FoC services per craft, order not traced), the grid has no map edges, and the icon rows' direction is unverified.
 - Squadron retaliation (legacy EAWR-435): in the debug build a squadron dogfighting in its target's cell makes the target attack it back (while the target's leader is not on a move and the target's own target is not a squadron); the remake's squadrons keep their own targets.
 - The camera draws FoC's 4:3 vertical field of view on every aspect (the hardpoint reticle sizing (legacy EAWR-515), tactical-camera-input "Field of view"); FoC widens the view once for any screen wider than 4:3, so on 16:10 and 21:9 it sees more or less vertically than the remake, and below 4:3 (5:4) it keeps the horizontal angle.

@@ -661,6 +661,11 @@ void GalacticMode::State::rebuild_ground_badges() {
         const auto icon = galactic_view::ground_drop_stack(*displayed_snapshot, galaxy->local.player,
             planet.id, stacks.size(), dragged_fleet, dragged_stack, surface_held, dragged_members);
         if (!icon || stacks.empty()) continue;
+        // GFDH-04 (#8553): while a ground stack is held, an allied empty surface is a receiver only where the stack's path reaches.
+        const galactic_view::EmptyReceiverInput receiver{surface_held && dragged_fleet == 0 && icon->count == 0 && icon->texture == 0,
+            icon->allied, std::binary_search(fleet_reach_planets.begin(), fleet_reach_planets.end(), planet.id)};
+        if (!galactic_view::ground_empty_receiver_shown(receiver)) continue;
+        const bool lit = galactic_view::ground_empty_receiver_lit(receiver);
         const auto key = std::pair{planet.id, std::uint8_t{3}};
         auto [entry, inserted] = fleet_badges.try_emplace(key);
         auto& badge = entry->second;
@@ -692,7 +697,8 @@ void GalacticMode::State::rebuild_ground_badges() {
         badge.ground_planet = planet.id; badge.owner = icon->owner; badge.shown = true; badge.hidden = false;
         badge.texture = icon->texture; badge.contents = icon->contents;
         const auto hover = style->list(data::ui::Field::mouse_over_texture_name);
-        badge.button->set_texture_hover(icon->contents_known && hover.size() > 1 ? command_texture(hover[1]) : Ref<Texture2D>{});
+        badge.ground_lit = lit;
+        badge.button->set_texture_hover((icon->contents_known || lit) && hover.size() > 1 ? command_texture(hover[1]) : Ref<Texture2D>{});
         // GGS-09: image permission is independent of tooltip contents. The
         // projection publishes candidates only, never a hidden payload identity.
         const auto display = std::find_if(displays.begin(), displays.end(),
@@ -706,10 +712,13 @@ void GalacticMode::State::rebuild_ground_badges() {
                 if (const auto art = production_art.find(name->second); art != production_art.end()) image = command_texture(art->second.icon);
             badge.ship->set_texture(image);
         }
-        if (badge.shown_owner.set(icon->owner)) {
+        const bool owner_changed = badge.shown_owner.set(icon->owner), lit_changed = badge.shown_lit.set(lit);
+        if (owner_changed || lit_changed) {
             Color tint(1, 1, 1, 1);
-            if (content) if (const auto owner = content->factions.find(icon->owner); owner != content->factions.end() && owner->second.present)
-                tint = Color(owner->second.primary.r, owner->second.primary.g, owner->second.primary.b, 1);
+            // Lit: the local player's faction colour at alpha 128/255 (the held-stack empty look), else the owner's.
+            const auto colour_owner = lit ? galaxy->local.player : icon->owner;
+            if (content) if (const auto owner = content->factions.find(colour_owner); owner != content->factions.end() && owner->second.present)
+                tint = Color(owner->second.primary.r, owner->second.primary.g, owner->second.primary.b, lit ? 128.0F / 255.0F : 1.0F);
             badge.button->set_self_modulate(tint);
         }
         visible_fleet_badges[planet.id].push_back(badge.button);
@@ -1550,6 +1559,16 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
                 << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y
                 << "], \"tint\": [" << tint.get_r8() << ", " << tint.get_g8() << ", " << tint.get_b8() << "]}";
         }
+    output << "], \"ground_slots\": [";
+    written = 0;
+    for (const auto& [key, badge] : fleet_badges) {
+        if (!badge.ground_planet || !badge.shown || !badge.ground_lit || !badge.button || !badge.button->is_visible_in_tree()) continue;
+        const auto rect = badge.button->get_global_rect();
+        const auto tint = badge.button->get_self_modulate();
+        output << (written++ ? ", " : "") << "{\"planet\": " << badge.ground_planet << ", \"rect\": [" << rect.position.x << ", "
+            << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "], \"tint\": [" << tint.get_r8() << ", "
+            << tint.get_g8() << ", " << tint.get_b8() << "], \"alpha\": " << tint.get_a8() << "}";
+    }
     output << "]}, \"drop_slots\": [";
     for (std::size_t slot = 0; slot < fleet_drop_rects.size(); ++slot) {
         const auto& rect = fleet_drop_rects[slot];

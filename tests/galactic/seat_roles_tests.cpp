@@ -213,8 +213,12 @@ void roster_and_dropout() {
     expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_join_side, wire),
         "pending is service-owned state and cannot be selected from the wire");
     wire.back() = 3;
+    expect(galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_join_side, wire)
+            == galactic::CommandPayload{galactic::JoinBattleSide{11, galactic::BattleJoinSide::stay_out}},
+        "side 3 is the stay-out choice (Spectate)");
+    wire.back() = 4;
     expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_join_side, wire),
-        "there is no third side to join (no spectate yet)");
+        "there is no fourth join value");
     for (const auto coop : {false, true}) {
         const auto config = setup(coop);
         expect(static_cast<bool>(galactic::validate_setup(config)), "8-seat coop and 4v4 admit two AI factions");
@@ -276,7 +280,13 @@ void campaign_accounts(campaign::ConflictRecord& record) {
 }
 
 // The battle player a join choice puts a seat on in a conflict of player 1 against player 3: the player team is player 1.
-tactical::PlayerId side_player(const galactic::BattleJoinSide side) { return side == galactic::BattleJoinSide::first ? 1U : 3U; }
+// A seat that stays out has no battle player (0).
+tactical::PlayerId side_player(const galactic::BattleJoinSide side) {
+    return side == galactic::BattleJoinSide::first ? 1U : side == galactic::BattleJoinSide::second ? 3U : 0U;
+}
+// Owner decision O1 (12-01): what a seat that has not chosen when the countdown ends becomes. One named constant; the tests
+// below follow it, and `deadline_default_both_values` runs both values explicitly.
+constexpr galactic::BattleJoinSide deadline_default = galactic::battle_join_deadline_default;
 
 // D11-D13 (legacy #8082): every uninvolved human seat joins a side before the battle starts: mixed choices, a join that is
 // only partly decided at a save, the AI keeping or losing its side, and the split of the units among the joiners.
@@ -393,10 +403,89 @@ void join_default_at_deadline() {
     }
     expect(game.galaxy().seat_control()->battle->resolved && game.completed_tick() == opened.deadline_tick + 1 && game.battle()->completed_tick() == 1,
         "the default applies at the deadline tick");
-    expect(game.galaxy().seat_control()->battle->joins.front().side == galactic::BattleJoinSide::first, "no choice joins the player team");
+    expect(game.galaxy().seat_control()->battle->joins.front().side == deadline_default, "no choice takes the named deadline default");
     const auto mapping = std::find_if(game.conflict()->seats.begin(), game.conflict()->seats.end(), [](const auto& row) { return row.seat.value == 3; });
-    expect(mapping != game.conflict()->seats.end() && mapping->player == 1, "the default joiner fights for the player team");
+    expect(mapping != game.conflict()->seats.end() && mapping->player == side_player(deadline_default),
+        "the default seat is bound as the named default says (owner O1: no battle player, it stays on the galaxy)");
     roundtrip(game, executor);
+}
+// Owner decision O1 (12-01): the deadline default is one named value, and the session applies whichever value it is given.
+// Run both explicitly so a one-line change of the constant needs no new test: first / second put the undecided seats on that
+// side, stay_out leaves them with no side; `pending` is never a decision (it falls back to the named default).
+void deadline_default_both_values() {
+    using Side = galactic::BattleJoinSide;
+    expect(deadline_default == Side::stay_out, "owner O1: a seat that has not chosen stays out");
+    const auto config = setup(false, 4); const auto record = conflict(config, 3, true);
+    for (const Side side : {Side::first, Side::second, Side::stay_out, Side::pending}) {
+        auto world = take(galactic::GalacticSession::create(config));
+        check(world.begin_battle_roles(record.id, record.invader, record.defender, 0, 100));
+        expect(!world.resolve_battle_roles(99, side), "before the deadline an undecided seat keeps the join open");
+        expect(world.resolve_battle_roles(100, side), "the deadline decides the undecided seats");
+        const auto& battle = *world.seat_control()->battle;
+        const Side expected = side == Side::pending ? deadline_default : side;
+        expect(battle.resolved && !battle.joins.empty() && std::all_of(battle.joins.begin(), battle.joins.end(),
+            [&](const auto& join) { return join.side == expected; }), "every undecided seat takes the agreed default");
+    }
+}
+// Step 1 of the bystander work: a seat that stays on the galaxy is a join decision like a side. Accepted once from an
+// uninvolved human seat while the join is open, refused from a participant, a stale conflict and after the join is
+// resolved; it binds the seat to no battle player (no view, no controller, no units) and survives a checkpoint; the bytes
+// are equal on 1/2/4/8 workers.
+void stay_out_choice() {
+    using Side = galactic::BattleJoinSide;
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::size_t index = 0;
+        for (const bool controllers : {false, true}) {
+            const auto config = setup(false, 4); auto record = conflict(config, 3, true);
+            if (controllers) campaign_accounts(record);
+            auto game = take(campaign::GameSession::create(config)); check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+            (void)take(game.step(executor));
+            check(game.submit({{game.completed_tick(), {1}, 1}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
+            (void)take(game.step(executor));
+            expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized,
+                "a seat of a fighting faction cannot stay out of its own battle");
+            check(game.submit({{game.completed_tick(), {5}, 1}, galactic::JoinBattleSide{record.id + 1, Side::stay_out}}));
+            (void)take(game.step(executor));
+            expect(game.galaxy().seat_control()->battle->joins.front().side == Side::pending, "a stale conflict id decides nothing");
+            check(game.submit({{game.completed_tick(), {5}, 2}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
+            (void)take(game.step(executor));
+            expect(game.galaxy().seat_control()->battle->joins.front() == galactic::BattleJoin{{5}, Side::stay_out}
+                && !game.galaxy().seat_control()->battle->resolved, "stay out is accepted from an uninvolved seat while the join is open");
+            roundtrip(game, executor);
+            check(game.submit({{game.completed_tick(), {5}, 3}, galactic::JoinBattleSide{record.id, Side::first}}));
+            (void)take(game.step(executor));
+            expect(game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out, "a decided stay-out never changes");
+            for (std::uint32_t seat = 6; seat <= 8; ++seat)
+                check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::JoinBattleSide{record.id, seat == 7 ? Side::second : Side::first}}));
+            (void)take(game.step(executor));
+            expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 1,
+                "the last choice starts the battle: a seat that stays out does not hold it");
+            const auto mapping = std::find_if(game.conflict()->seats.begin(), game.conflict()->seats.end(), [](const auto& row) { return row.seat.value == 5; });
+            expect(mapping != game.conflict()->seats.end() && mapping->player == 0, "a seat that stays out is bound to no battle player");
+            expect(!game.battle_view({5}), "a seat that stays out has no battle view");
+            expect(take(game.battle_view({6})).perspective == 1 && take(game.battle_view({7})).perspective == 3, "the seats that joined a side fight for it");
+            for (const auto& instance : game.battle()->snapshot()->instances())
+                expect(instance.controller_seat.value != 5, "no unit is commanded by the seat that stays out");
+            if (controllers) {
+                const auto& policy = *game.battle()->controller_policy();
+                const auto bound = std::find_if(policy.seats.begin(), policy.seats.end(), [](const auto& row) { return row.seat.value == 5; });
+                expect(bound == policy.seats.end() || !bound->active, "a seat that stays out is not a controller of the battle");
+            }
+            check(game.submit({{game.completed_tick(), {5}, 4}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
+            (void)take(game.step(executor));
+            expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized,
+                "a choice after the join is resolved is refused");
+            roundtrip(game, executor);
+            expect(!game.battle_view({5}) && game.galaxy().seat_control()->battle->joins.front().side == Side::stay_out,
+                "a checkpoint mid-battle restores the stay-out seat with no battle player");
+            const auto hash = game.state_sha256();
+            if (workers == 1) reference.push_back(hash);
+            else expect(hash == reference[index], "stay-out: the same bytes on 1/2/4/8 workers");
+            ++index;
+        }
+    }
 }
 // #8182 note: players of other factions count when the co-op split is enabled. Neither fighting faction has two humans
 // here, so the split exists only because seats 2 and 3 will join the AI side, which they then command alone.
@@ -501,13 +590,14 @@ void join_leave_and_return_with_policy() {
             check(game.submit({{game.completed_tick(), {4}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
             (void)take(game.step(executor));
             const auto& battle = *game.galaxy().seat_control()->battle;
-            expect(battle.resolved && game.battle()->completed_tick() == 1 && battle.joins.front() == galactic::BattleJoin{{3}, Side::first}
+            expect(battle.resolved && game.battle()->completed_tick() == 1 && battle.joins.front() == galactic::BattleJoin{{3}, deadline_default}
                 && battle.joins.back() == galactic::BattleJoin{{4}, Side::second},
                 "the seat that left takes the default side when the last present seat decides");
             roundtrip(game, executor);
             check(game.submit({{game.completed_tick(), {3}, 2}, galactic::SeatRejoin{}}));
             (void)take(game.step(executor));
-            expect(take(game.battle_view({3})).perspective == 1, "a seat that left in the countdown and returned finds the default side");
+            if (deadline_default == Side::stay_out) expect(!game.battle_view({3}), "a seat that left in the countdown and returned finds it stays out (no battle view)");
+            else expect(take(game.battle_view({3})).perspective == side_player(deadline_default), "a seat that left in the countdown and returned finds the default side");
             roundtrip(game, executor);
             const auto hash = game.state_sha256();
             if (workers == 1) reference[1] = hash; else expect(hash == reference[1], "leave before the start: the same bytes on 1/2/4/8 workers");
@@ -541,7 +631,7 @@ void join_three_peers_lockstep() {
         for (auto& peer : peers) {
             const auto& battle = peer.session.galaxy().seat_control()->battle;
             expect(battle && battle->resolved && battle->joins.front().side
-                == (chooses ? galactic::BattleJoinSide::second : galactic::BattleJoinSide::first),
+                == (chooses ? galactic::BattleJoinSide::second : deadline_default),
                 "every peer holds the same decided join");
             expect(peer.session.battle() && peer.session.battle()->controller_policy().has_value() == controllers,
                 "every peer runs the battle with the controller policy only when the setup has one");
@@ -574,9 +664,9 @@ void many_human_sides_lockstep() {
             std::vector<galactic::GameCommand> commands;
             for (std::uint32_t seat = 2; seat <= scenario.sides; ++seat) {
                 if (human_defender && seat == scenario.defender) continue;
-                const Side side = (seat == lazy || seat % 2 == 1) ? Side::first : Side::second;
+                const Side side = seat == lazy ? deadline_default : seat % 2 == 1 ? Side::first : Side::second;
                 expected[seat] = side;
-                (side == Side::first ? first_seats : second_seats).push_back(seat);
+                if (side == Side::first) first_seats.push_back(seat); else if (side == Side::second) second_seats.push_back(seat);
                 if (seat != lazy) commands.push_back({{2, {seat}, 1}, galactic::JoinBattleSide{record.id, side}});
             }
             auto split = lockstep::split_by_issuer<Adapter>(commands, scenario.sides);
@@ -599,7 +689,7 @@ void many_human_sides_lockstep() {
                 expect(battle->joins.size() == expected.size(), "every uninvolved human seat has a join row, and a seat of a fighting faction has none");
                 for (const auto& join : battle->joins) {
                     const auto found = expected.find(join.seat.value);
-                    expect(found != expected.end() && found->second == join.side, "each joiner ends on the side it chose, the lazy seat on the player team");
+                    expect(found != expected.end() && found->second == join.side, "each joiner ends on the side it chose, the lazy seat on the named default");
                 }
             }
             const auto& game = peers.front().session;
@@ -1325,6 +1415,8 @@ int case_galactic_seat_roles_tests() {
         running = "human_side_caps"; human_side_caps();
         running = "join_choice_and_checkpoint"; join_choice_and_checkpoint();
         running = "join_default_at_deadline"; join_default_at_deadline();
+        running = "deadline_default_both_values"; deadline_default_both_values();
+        running = "stay_out_choice"; stay_out_choice();
         running = "joiners_enable_the_split"; joiners_enable_the_split();
         running = "single_joiner_takes_the_ai_side"; single_joiner_takes_the_ai_side();
         running = "join_leave_and_return_with_policy"; join_leave_and_return_with_policy();

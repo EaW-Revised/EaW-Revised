@@ -29,7 +29,7 @@ Tokens tokenize(std::string_view line) {
 const std::vector<Command>& core_commands() {
     constexpr unsigned all = 15;
     static const std::vector<Command> commands{
-        {"help", {"?"}, {{"command", ArgumentType::text, true, ""}}, "TEXT_EAWR_CONSOLE_HELP", all, CommandKind::local, {}},
+        {"help", {}, {{"command", ArgumentType::text, true, ""}}, "TEXT_EAWR_CONSOLE_HELP", all, CommandKind::local, {}},
         {"list", {"ls"}, {{"kind", ArgumentType::text, false, ""}, {"prefix", ArgumentType::text, true, ""}}, "TEXT_EAWR_CONSOLE_LIST", all, CommandKind::local, {}},
         {"clear", {"cls"}, {}, "TEXT_EAWR_CONSOLE_CLEAR", all, CommandKind::local, {}},
         {"history", {}, {{"n", ArgumentType::integer, true, "20"}}, "TEXT_EAWR_CONSOLE_HISTORY", all, CommandKind::local, {}},
@@ -39,8 +39,26 @@ const std::vector<Command>& core_commands() {
     };
     return commands;
 }
-const Command* find_command(const std::vector<Command>& commands, std::string_view name) {
+// RCC-M03: aliases use the console's exact, case-insensitive matching.
+const std::vector<RetailAlias>& retail_aliases() {
+    static const std::vector<RetailAlias> aliases{
+        {"?", "help", "", 15}, {"$", "money", "", 14}, {"TechLevel", "tech", "", 4},
+        {"RevealAll", "reveal", "on", 14}, {"viewall", "reveal", "", 14},
+    };
+    return aliases;
+}
+const RetailAlias* find_retail_alias(std::string_view name, unsigned contexts) {
     const auto key = lower(name);
+    for (const auto& alias : retail_aliases())
+        if ((alias.contexts & contexts) != 0 && lower(alias.alias) == key) return &alias;
+    return nullptr;
+}
+const Command* find_command(const std::vector<Command>& commands, std::string_view name) {
+    auto key = lower(name);
+    for (const auto& command : commands) {
+        if (const auto* alias = find_retail_alias(name, command.contexts); alias && lower(alias->command) == lower(command.name))
+            return &command;
+    }
     for (const auto& command : commands) {
         if (lower(command.name) == key) return &command;
         for (const auto& alias : command.aliases) if (lower(alias) == key) return &command;

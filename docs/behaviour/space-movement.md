@@ -535,7 +535,11 @@ avoids other ships and static objects. Ships in other layers are invisible to it
   radius of the move's start (`OccupationRadiusCoefficientSpace`), and an end leg is always
   dropped; otherwise (a moving hit, or near the start) the step stays but costs 15 / 0.66 ≈
   22.7 times more (`MinObstacleCostSpace`, `CurrentPathCostCoefficientSpace`). An end leg's
-  query is split into its constant-speed and braking parts.
+  query is split into its constant-speed and braking parts. The debug build asserts the
+  coefficient is in (0, 1] when a search starts; the release build divides by the raw value,
+  so a mod's 0 coefficient with a 0 minimum cost gives 0/0 and no defined search order. The
+  remake keeps the clamp to the smallest positive step (EAWR-LOAD-0158), which gives a penalty
+  factor of 1 there.
 - **AV-14** (research E71-11, E71-22) A failed search is retried up to six times
   (`SpacePathingTries`) with looser settings: no wait steps and any step may finish; then
   coarser steps (+0.5 to the rotation and forward coefficients) and 1.7 times the expansions;

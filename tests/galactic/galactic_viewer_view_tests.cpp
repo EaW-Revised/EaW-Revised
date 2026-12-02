@@ -102,6 +102,16 @@ void invading_transports_leave_the_orbit_card_until_resolution() {
 
 void ggs_02_known_ground_counts_and_ggs_04_local_launches() {
     namespace gc = eawr::sim::galactic;
+    {   // GFDH-04 (#8553): which empty allied ground controls are receivers, and lit, while a ground stack is held.
+        EmptyReceiverInput held; held.ground_stack_held = true; held.allied = true; held.reachable = true;
+        assert(ground_empty_receiver_shown(held) && ground_empty_receiver_lit(held)); // a reachable allied surface is lit
+        auto no_path = held; no_path.reachable = false;
+        assert(!ground_empty_receiver_shown(no_path));               // an unreachable allied surface shows no receiver
+        auto neutral = held; neutral.allied = false; neutral.reachable = false;
+        assert(ground_empty_receiver_shown(neutral) && !ground_empty_receiver_lit(neutral)); // neutral empty: GGS-05 project rule, unlit
+        EmptyReceiverInput free_hand; free_hand.allied = true;       // no ground stack held (a fleet, or nothing)
+        assert(ground_empty_receiver_shown(free_hand) && !ground_empty_receiver_lit(free_hand)); // nothing changes for them
+    }
     for (const auto fixture : {"ground-contents", "ground-count", "ground-foreign", "ground-inaccessible"}) {
         auto setup = synthetic_live_setup();
         std::vector<gc::FleetDisplayType> traits;

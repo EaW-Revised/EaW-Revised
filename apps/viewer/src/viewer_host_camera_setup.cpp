@@ -1,4 +1,5 @@
 #include "viewer_host_internal.hpp"
+#include "root_resize_settle.hpp"
 
 #include "settings_store.hpp"
 
@@ -179,7 +180,8 @@ void ViewerHost::on_viewport_size_changed() {
 }
 
 void ViewerHost::on_map_viewport_size_changed() {
-    if (!map_mode_) return;
+    // #9053: a window drag forwards (and rebuilds an open loading screen) once, when it settles.
+    if (!map_mode_ || root_resize_settling()) return;
     const Vector2 size = get_viewport()->get_visible_rect().size;
     map_mode_->viewport_changed(size.x, size.y);
 }
@@ -189,6 +191,10 @@ void ViewerHost::on_skirmish_start() {
 }
 
 void ViewerHost::_input(const Ref<InputEvent>& event) {
+    if (front_end_ && !map_mode_ && front_end_->startup_playing()) {
+        front_end_->input(event);
+        return;
+    }
     // DC-2: an open console takes its keys in its own _input (it is the last child, so it runs first); this is only the
     // press that opens it. Closed, a key event costs one compare against the cached console key.
     if (console_toggle_pressed(event)) return;

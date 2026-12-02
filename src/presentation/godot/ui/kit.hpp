@@ -167,7 +167,7 @@ public:
     void _draw() override;
 
 protected:
-    static void _bind_methods() {}
+    static void _bind_methods();
 
 private:
     godot::String text_;

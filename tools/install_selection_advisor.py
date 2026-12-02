@@ -25,6 +25,9 @@ REPO_LAYER_FILES = {
     "Data/XML/RevisedBuildTrayGroups.xml": "revised_build_tray/RevisedBuildTrayGroups.xml",
     "Data/XML/RevisedTweaks.xml": "revised_tweaks/RevisedTweaks.xml",
     "Data/XML/RevisedIncomeBreakdown.xml": "revised_income_breakdown/RevisedIncomeBreakdown.xml",
+    # The Revised logo the launcher shows for the built-in Revised row (Revised/ is the first folder it looks in, an .ico
+    # first); the same file is the EAWR.exe and EAWR Mods.exe icon (apps/launcher). Owner art (12-01).
+    "revised.ico": "revised_icon/revised.ico",
 }
 # sha256 of every earlier shipped version of the layer configuration files. A
 # destination file equal to one of these (or to the current template) was never
@@ -36,6 +39,7 @@ KNOWN_TEMPLATES = {
     "RevisedBuildTrayGroups.xml": frozenset(),
     "RevisedTweaks.xml": frozenset(),
     "RevisedIncomeBreakdown.xml": frozenset(),
+    "revised.ico": frozenset(),
     "SelectionControls.xml": frozenset({
         "1fea04d62f745b14dd6b6687184f0322805c46246d4e481e8856d4129fa98c17",
         "ce653c486d245cc3168c5ce112b88b4c7632655377a63c6b1653335c92b2385d"}),
@@ -59,7 +63,7 @@ def install(source: Path, destination: Path, force: bool = False,
     events = ET.Element("SFXEvents")
     # Keep the recoverable configuration byte-identical on every platform.
     tools = Path(__file__).parent
-    config_bytes = {Path(name).name: (tools / template).read_bytes() for name, template in REPO_LAYER_FILES.items()}
+    config_bytes = {name: (tools / template).read_bytes() for name, template in REPO_LAYER_FILES.items()}
     copies = []
     counts = {}
     # Validate the complete selection before changing the destination.
@@ -97,17 +101,20 @@ def install(source: Path, destination: Path, force: bool = False,
         ET.ElementTree(root).write(temporary, encoding="utf-8", xml_declaration=True)
         temporary.replace(xml_root / filename)
     # Gift WAVs are optional and owner-managed: configuration only, no audio copies.
-    for filename, contents in config_bytes.items():
-        target = xml_root / filename
+    # Each at its own path in the layer (the XML under Data/XML, the logo at the layer root).
+    for name, contents in config_bytes.items():
+        filename = Path(name).name
+        target = destination / name
         if not force and target.exists():
             existing = hashlib.sha256(target.read_bytes()).hexdigest()
             if existing != hashlib.sha256(contents).hexdigest()                     and existing not in KNOWN_TEMPLATES[filename]:
                 if kept is not None:
                     kept.append(filename)
                 continue
-        temporary = xml_root / (filename + ".tmp")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(filename + ".tmp")
         temporary.write_bytes(contents)
-        temporary.replace(xml_root / filename)
+        temporary.replace(target)
     return counts
 
 

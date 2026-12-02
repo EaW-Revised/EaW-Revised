@@ -122,20 +122,15 @@ void consumption_and_missions() {
         {101, 1, 60, 200, 20, true, true, false, 4, 0}, {102, 1, 60, 201, 20, true, true, false, 1, 0}};
     auto result = ca::execute(world, p, {}).value();
     check(result.accepted() && !world.units[0].present && !world.units[1].present && world.units[2].present, "one container consumes one count");
-    world = fixture(); world.units = {{100, 1, 60, 0, 20, true, true, false, 4, 0},
-        {101, 1, 60, 0, 20, true, true, false, 4, 0}};
-    check(!ca::execute(world, p, {}), "unresolved equal-weight ordering is diagnostic");
-    check(world.units[0].present && world.units[1].present, "unresolved tie consumes nothing");
-    for (bool named_first : {false, true}) {
+    for (bool larger_first : {false, true}) {
         world = fixture();
-        const ca::Unit generic{101, 1, 60, 0, 20, true, true, false, 4, 0};
-        const ca::Unit named{100, 1, 60, 0, 20, true, true, true, 4, 0};
-        world.units = named_first ? std::vector<ca::Unit>{named, generic} : std::vector<ca::Unit>{generic, named};
-        const auto tied = ca::execute(world, p, {});
-        check(!tied && tied.error().message == "U-03 unresolved prerequisite tie order",
-            "named runner-up tie is diagnostic in both list orders");
-        check(world.units[0].present && world.units[1].present && world.actors[0].present,
-            "named runner-up tie consumes neither prerequisite nor actor");
+        const ca::Unit smaller{100, 1, 60, 0, 20, true, true, false, 4, 0};
+        const ca::Unit larger{101, 1, 60, 0, 20, true, true, false, 4, 0};
+        world.units = larger_first ? std::vector<ca::Unit>{larger, smaller} : std::vector<ca::Unit>{smaller, larger};
+        check(ca::execute(world, p, {}).value().accepted(), "WGCH-212: an equal-weight tie is consumed, not refused");
+        const auto& kept = larger_first ? world.units[1] : world.units[0];
+        const auto& used = larger_first ? world.units[0] : world.units[1];
+        check(kept.present && !used.present, "WGCH-212: equal weights consume the larger identity first, in either list order");
     }
     world = fixture(); world.units = {{100, 1, 60, 0, 20, true, true, false, 4, 1},
         {101, 1, 60, 0, 20, true, true, false, 4, 0}};

@@ -45,10 +45,45 @@ struct MapCameraConfig final {
     std::string overrides_source_id;
     std::string overrides_authority;
     std::vector<presentation::camera::ConstantOverride> constant_overrides;
-    // Project override for the space tactical overview only. FoC's XML value
-    // remains the baseline for other maps and for land.
-    std::optional<std::uint32_t> overview_clicks;
+    // Project deviation (owner, #348), space only: `<initial zoom="owner-opening">`
+    // opens at owner_opening_zoom of the effective constants instead of a
+    // fixed fraction; `zoom` holds 0 until the host resolves it.
+    bool owner_opening{};
+    // Project deviation (owner, #413), space only: `<override
+    // tag="Tactical_Overview_Clicks" value="half"/>` enters each overview stage
+    // after owner_overview_clicks of Space_Mode's own count. FoC's XML value
+    // stays in force for configs without it and for land.
+    bool halve_overview_clicks{};
 };
+
+// Project deviation (owner, #348, not retail): a project ratio, not a copied
+// XML value. The space battle opens this much further out than the authored
+// opening distance (stock 1000 -> 1200); owner_opening_zoom applies it.
+inline constexpr float owner_opening_distance_ratio = 1.2F;
+
+// The zoom fraction whose effective camera distance (camera::solve: the
+// distance spline under Use_Splines, the linear range otherwise) equals
+// Distance_Default x owner_opening_distance_ratio, clamped to the authored
+// Distance_Min..Distance_Max. Linear: the exact inverse of the solver's lerp.
+// Spline: bisection over [0, 1]. A non-monotonic spline, a target the spline
+// cannot reach or an empty range clamps to the nearest end and fills
+// `diagnostic` (one line naming the mod values); it is empty otherwise.
+struct OwnerOpening final {
+    float zoom{};
+    std::string diagnostic;
+};
+[[nodiscard]] OwnerOpening resolve_owner_opening(const presentation::camera::Constants& constants);
+// resolve_owner_opening(constants).zoom.
+[[nodiscard]] float owner_opening_zoom(const presentation::camera::Constants& constants);
+
+// The opening zoom the host uses: owner_opening_zoom for an owner_opening
+// config, otherwise the config's own `zoom`.
+[[nodiscard]] float map_opening_zoom(
+    const MapCameraConfig& config, const presentation::camera::Constants& constants);
+
+// Project deviation (owner, #413, not retail): half the authored
+// Tactical_Overview_Clicks (stock 10 -> 5), rounded half up, at least 1.
+[[nodiscard]] std::uint32_t owner_overview_clicks(std::uint32_t authored);
 
 // `mode` selects the schema: land accepts only `eawr-map-camera`, space only
 // `eawr-space-map-camera`. Unlocked has no map camera and is rejected.

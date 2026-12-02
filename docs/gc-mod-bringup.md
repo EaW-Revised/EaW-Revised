@@ -30,6 +30,7 @@ reported and left out, and what a mod authors under its own names is found where
   file, as the debug build does, would move the stock content identity and waits for the batch pin regeneration.
 - Difficulty: the level is one setting for all AI players; a player type that authors another adjustment name for it plays the
   chosen level.
+- Galactic idle interval (`--live n --live-galactic-frames g`): the live run stops once the galactic clock reaches frame `g`, with `n` ticks as the cap. Tactical battles advance ticks but not galactic frames, so an interval measured in galactic frames needs this rather than a tick count. The report's `live_clock` fact carries the galactic and tactical frames reached.
 - Goal lines (`--live n --live-ai on --live-goals k`): the live run samples fleets at most 60 ticks apart; at multiples of `k` and the end it notes, per AI
   player, the goals by goal function (count, active, planned, running plan, largest desire), the retained movement rows and the
   engine's refusal counters (goal unavailable, allocation blocked / desire / no plan / units / time / funds, unavailable budget

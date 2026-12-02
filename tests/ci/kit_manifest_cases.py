@@ -400,6 +400,7 @@ class FinishManifestTests(unittest.TestCase):
         table = finish_kit.repo_layer_table(ROOT / 'tools/install_selection_advisor.py')
         self.assertIn('Data/XML/RevisedBuildTray.xml', table)
         self.assertIn('Data/XML/RevisedBuildTrayGroups.xml', table)
+        self.assertEqual(table.get('revised.ico'), 'revised_icon/revised.ico')  # the Revised logo at the layer root
         for template in table.values():
             self.assertTrue((ROOT / 'tools' / template).is_file(), template)
 

@@ -1,6 +1,7 @@
 #include "world_ui_view.hpp"
 
 #include "ui/theme_builder.hpp"
+#include "settings_store.hpp"
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/diagnostic.hpp"
@@ -264,21 +265,26 @@ void WorldUiView::draw_identity(const Frame& frame, const RID canvas_item, const
     const auto aligned_inner = rectangle(inner_size);
     // WU-21: the gripper frame tinted by the owner's lobby colour (else its faction's `Color`, #3076),
     // or the yellow select frame while selected or under the pointer; the entity's icon inside it.
+    // WU-21a (#9033): the icon image is multiplied by the same owner colour, also while selected or
+    // hovered (only the select frame is untinted); Tweaks "frame colour only" keeps it unmodulated.
     const auto snapshot = frame.live->battle_frame().latest;
     const auto* instance = instance_of(snapshot.get(), entity);
     const ui::Rgb tint = instance
         ? frame.live->participant_colour(instance->controller_seat, owner).value_or(ui::Rgb{255, 255, 255})
         : frame.live->owner_ui_colour(owner).value_or(ui::Rgb{255, 255, 255});
-    identity_geometry_.push_back({entity, screen, aligned_frame, aligned_inner, tint, owner});
+    const auto* settings = ActiveSettings::get();
+    const ui::Rgb icon_tint = ui::unit_icon_modulate(ui::UnitIconSurface::battle_world,
+        settings ? settings->gameplay.unit_icon_colours : ui::GameplaySettings{}.unit_icon_colours, tint);
+    identity_geometry_.push_back({entity, screen, aligned_frame, aligned_inner, tint, owner, icon_tint});
     const Rect2 frame_rect(aligned_frame.x, aligned_frame.y, aligned_frame.width, aligned_frame.height);
     if (art_texture(frame_name).is_valid()) {
         rendering->canvas_item_add_texture_rect_region(canvas_item, frame_rect, art_texture(frame_name), *frame_region,
-                                                       selected || hovered ? Color(1, 1, 1, 1) : colour(tint));
+                                                       colour(ui::unit_icon_frame_modulate(selected || hovered, tint)));
         identity_quads_.push_back({"frame", frame_name, {frame_rect.position.x, frame_rect.position.y,
             frame_rect.size.x, frame_rect.size.y}});
         if (icon_region) rendering->canvas_item_add_texture_rect_region(canvas_item,
             Rect2(aligned_inner.x, aligned_inner.y, aligned_inner.width, aligned_inner.height),
-            art_texture(type.icon.empty() ? identity_fallback_icon_ : type.icon), *icon_region);
+            art_texture(type.icon.empty() ? identity_fallback_icon_ : type.icon), *icon_region, colour(icon_tint));
     }
     draw_identity_bar(canvas_item, {x, y}, fraction, ui_scale);
     icons_.push_back({entity, battle::type_id(type.name), owner == frame.live->local_player() && frame.live->can_control(entity), hostile,

@@ -476,10 +476,11 @@ core::Result<AutoResolveRoundStep> initiate_auto_resolve_round(
     const Fixed now_seconds, const AutoResolveStrength& strength, const units::GalacticTypeTable& types,
     const std::span<const units::EnumValue> bits, const AutoResolveRoundRules& rules,
     const AutoResolveRoundContext& context, const AutoResolveAttackServices& services,
-    script::authoritative::RandomStream& random) {
+    script::authoritative::RandomStream& random, const PlayerId overrun_loser) {
     AutoResolveRoundState initial; initial.start_seconds = now_seconds;
+    // WAR-50: the overrun loser's retreat is requested on the first round call as on every later one.
     auto result = step_auto_resolve_round_transaction(initial, now_seconds, false,
-        strength, types, bits, rules, context, services, random);
+        strength, types, bits, rules, context, services, random, overrun_loser);
     if (result && result.value().state.outcome && shortcut(strength))
         result.value().progress = result.value().state.retreating_player
             ? AutoResolveRoundProgress::done_with_retreat : AutoResolveRoundProgress::done;

@@ -153,7 +153,7 @@ public:
         return index < stamps.size() ? stamps[index] : 0;
     }
     [[nodiscard]] std::size_t watched_players() const noexcept { return fog_watch_.size(); }
-    // PG-03 state: the entity limit recorded at the first service (stations below it never join).
+    // PG-03 state: the entity limit recorded at the first service (skirmish stations below it never join).
     [[nodiscard]] sim::EntityId setup_limit() const noexcept { return setup_limit_; }
     [[nodiscard]] bool setup_scanned() const noexcept { return setup_scanned_; }
     // PE-25: the mean seconds since the fogged threat cells a rectangle touches were last seen.
@@ -211,8 +211,8 @@ private:
     // Per cell, the (object, entry index) pairs whose zone covers it, in insertion order.
     std::vector<std::vector<std::pair<sim::EntityId, std::size_t>>> cells_;
     std::map<sim::EntityId, Tracked> tracked_;
-    // PG-03: the first service records the entity IDs of the battle's setup; a station created
-    // with it (ID below the limit) is not admitted to the grid. 0 until then.
+    // PG-03: the first service records the entity IDs of the battle's setup; in a skirmish a station
+    // created with it (ID below the limit) is not admitted to the grid. 0 until then.
     sim::EntityId setup_limit_{};
     bool setup_scanned_{};
     // PE-25: per session player (fog index order), the previous sweep's fog rows and, per threat

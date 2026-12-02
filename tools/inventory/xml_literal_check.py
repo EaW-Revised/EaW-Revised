@@ -5,7 +5,9 @@ A hard-coded copy of an XML value (`double saturation_distance{300.0};  // Volum
 the moment a mod changes the XML and hides the value from the tag registry (docs/tag-coverage.md). This check scans
 src/, include/ and apps/ for lines that name a tag of the registry (docs/tag-coverage/statuses.json) and carry a numeric
 literal: the tag as a string or in a trailing comment on the same line, or in the comment block directly above a
-declaration. Such a literal is accepted only when it is
+declaration. A numeric STRING on a line that names a registry tag as a string (`{"MaxRotationsSpace", "24"}`,
+`read("AutoResolveLoserAttrition", "0.9")`) is the same finding (#9080); it is reported with its quotes. Either kind
+is accepted only when it is
 
   * a documented fallback: the line, or the comment line above it, carries `xml-fallback: <Tag>`, <Tag> is a registry tag,
     and within FALLBACK_WINDOW lines supported source patterns link its exact load key to a diagnostic
@@ -80,6 +82,24 @@ def literals(code: str) -> list[str]:
     text = re.sub(r"\b[A-Za-z_]\w*\b", " ", text)
     found = [m.group(0).rstrip("fFuUlL") for m in _NUMBER.finditer(text)]
     return [value for value in found if value not in _TRIVIAL]
+
+
+_STRING_CONTENT = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_NUMERIC_STRING = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[fF]?$")
+
+
+def string_literals(code: str, tags: set[str]) -> list[str]:
+    """Numeric strings of one code line that also names a registry tag as a string (#9080).
+
+    `{"MaxRotationsSpace", "24"}` and `read("AutoResolveLoserAttrition", "0.9")` copy an XML value as text; the
+    numeric-literal rule cannot see them because `literals()` blanks every string. Only the same-line pairing counts:
+    a numeric string next to no quoted tag (a version, a format) is not a finding.
+    """
+    strings = [match.group(1) for match in _STRING_CONTENT.finditer(code)]
+    if not any(text in tags for text in strings):
+        return []
+    found = [text.rstrip("fF") for text in strings if _NUMERIC_STRING.match(text)]
+    return ['"' + value + '"' for value in found if value not in _TRIVIAL]
 
 
 def split_comment(line: str) -> tuple[str, str]:
@@ -371,7 +391,7 @@ def scan_file(path: Path, rel: str, tags: set[str], repo: Path | None = None) ->
             pending = None
         if not named:
             continue
-        values = literals(without_component_counts(code, definitions))
+        values = literals(without_component_counts(code, definitions)) + string_literals(code, tags)
         if not values:
             continue
         if fallback and (marker_is_backed(lines, number - 1, fallback, tags)
@@ -425,7 +445,7 @@ def rename_key(entry: dict, tags: set[str]) -> tuple | None:
     if not named:
         return None
     code, _ = split_comment(entry["text"])
-    values = tuple(_NUMBER.findall(_STRING.sub('""', code)))
+    values = tuple(_NUMBER.findall(_STRING.sub('""', code))) + tuple(string_literals(code, tags))
     metadata = {key: value for key, value in entry.items() if key != "text"}
     return named, values, json.dumps(metadata, sort_keys=True)
 

@@ -85,6 +85,7 @@ struct SquadronProfile {
     math::Fixed formation_type_max_speed{}; // WMV-44: scaled own type maximum; zero bypasses the ratio
     std::uint32_t max_squad_size{10}; // FL-06: partition successful craft in input order
     math::Fixed formation_min_speed{}; // WMV-48: resolved member type, scaled once; not the child craft
+    std::optional<math::Fixed> formation_merge_max_speed{}; // WMV-49: unscaled member-type maximum
     friend bool operator==(const SquadronProfile&, const SquadronProfile&) = default;
 };
 
@@ -101,11 +102,14 @@ struct SpawnEntryProfile {
 };
 
 // A HARD_POINT_FIGHTER_BAY hardpoint (FL-05): its attachment bone in model space (scaled, with
-// FoC's model turn) and the bone's X axis times Fighter_Bay_Flyout_Distance.
+// FoC's model turn) and the bone's X axis times Fighter_Bay_Flyout_Distance. FL-05a: without a
+// resolved attachment bone the bay stands at Fire_Bone_A with a zero spawn vector, and with
+// neither bone at the world origin (world_origin; position is then unused).
 struct BayProfile {
     std::uint32_t hardpoint{}; // index in the spawner's HardPoints list
     math::Vec3 position{};
     math::Vec3 spawn_vector{};
+    bool world_origin{};
     friend constexpr bool operator==(const BayProfile&, const BayProfile&) noexcept = default;
 };
 
@@ -132,6 +136,9 @@ struct SquadronTable {
     // maximum of zero (a table without the constants) turns the lane steer off.
     math::Fixed side_error_min{};
     math::Fixed side_error_max{};
+    // WSQ-05 (#8117): gameconstants.xml SpaceIdleMovementSpeed, the speed a craft without a team idles toward,
+    // unscaled. Stock FoC sets 0.0; without the tag it stays at the debug build's initializer, 1.
+    math::Fixed space_idle_speed{math::Fixed::from_raw(math::Fixed::scale)};
     [[nodiscard]] const CraftProfile* find_craft(TypeId type_id) const noexcept;
     [[nodiscard]] const SquadronProfile* find_squadron(TypeId type_id) const noexcept;
     [[nodiscard]] const SpawnerProfile* find_spawner(TypeId type_id, PlayerId owner = 0) const noexcept;

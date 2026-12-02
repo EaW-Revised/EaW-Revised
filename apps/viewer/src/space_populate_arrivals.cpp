@@ -284,7 +284,7 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
         live_models_[ship_index] = !placed_scene.placements.front().model_path.empty();
     }
     if (placed_scene.placements.size() != 1
-        || (!placed_scene.placements.front().drawable()
+        || (!placed_scene.placements.front().composable()
             && !((ship.projectile_slot || ship.ability_proxy_owner || placed_scene.placements.front().particle_root)
                 && scene::drawable_projectile_effects(placed_scene.placements.front())))) {
         if (live) {
@@ -2045,7 +2045,7 @@ std::uint64_t SpacePopulation::arrival_ahead_begin(const vfs::Vfs& filesystem, c
                 scene::BuildInput input{&placed_map, sha, catalog, cache.access()};
                 input.live_objects = ship.live_entity != 0;
                 scene::Scene built = scene::build(input);
-                if (built.placements.size() != 1 || !built.placements.front().drawable()) continue;
+                if (built.placements.size() != 1 || !built.placements.front().composable()) continue;
                 scene::Placement placed_unit = std::move(built.placements.front());
                 if (ship.construction) placed_unit.surfaces = scene::construction_surfaces(cache.access(), placed_unit.model_path);
                 placed_unit.scene_ordinal = 0;

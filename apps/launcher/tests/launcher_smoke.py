@@ -237,7 +237,7 @@ class LauncherSmoke(unittest.TestCase):
         (p.viewer_data / "eawr-profile.cfg").write_text("eawr-profile 1\nplayer.name=Dee\n", encoding="utf-8")
         # Instance 1's request files must survive an instance 2 start untouched.
         (p.user_data / "launcher").mkdir(parents=True)
-        (p.user_data / "launcher" / "next-action.json").write_text('{"action":"open-manager"}', encoding="utf-8")
+        (p.user_data / "launcher" / "next-action.json").write_text('{"action":"launch-profile","profile":"one"}', encoding="utf-8")
         result = p.run("--game-root", str(p.game), "--instance", "2")
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         record = p.recorded()
@@ -256,7 +256,7 @@ class LauncherSmoke(unittest.TestCase):
         self.assertEqual(json.loads((inst / "launcher" / "launch-result.json").read_text(encoding="utf-8"))["status"], "finished")
         self.assertFalse((inst / ".claim").exists(), "the slot is released at exit")
         self.assertFalse((inst / "launcher" / "game-running.json").exists())
-        self.assertEqual((p.user_data / "launcher" / "next-action.json").read_text(encoding="utf-8"), '{"action":"open-manager"}')
+        self.assertEqual((p.user_data / "launcher" / "next-action.json").read_text(encoding="utf-8"), '{"action":"launch-profile","profile":"one"}')
         self.assertFalse((p.user_data / "launcher" / "game-running.json").exists())
         # The first instance is unchanged: no instance flags, the inherited APPDATA.
         self.assertEqual(p.run("--game-root", str(p.game), "--instance", "1").returncode, 0)

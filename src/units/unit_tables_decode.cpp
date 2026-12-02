@@ -222,6 +222,7 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         }
         record_layers(*object);
         unit.id = object->effective.object_id;
+        unit.source = authored_source(*object);
         unit.xml_type = object->effective.type_name;
         // WGCH-205: bribe inputs belong to ordinary ground units as well as production-capable types.
         unit.tactical_bribe_cost = object->fixed("Tactical_Bribe_Cost", report_, false);
@@ -473,6 +474,7 @@ void Loader::load_obstacle(const std::string& id) {
         if (const auto* definition = input_.catalog->find(id, data::Category::game_object))
             obstacle.table_order = (static_cast<std::uint64_t>(definition->registry_order) << 32) | definition->definition_order;
         obstacle.id = object->effective.object_id;
+        obstacle.source = authored_source(*object);
         obstacle.xml_type = object->effective.type_name;
         obstacle.space_layer = trim(object->text(domain_tag(input_.domain, DomainTag::layer)));
         obstacle.scale_factor = object->fixed("Scale_Factor", report_, false);

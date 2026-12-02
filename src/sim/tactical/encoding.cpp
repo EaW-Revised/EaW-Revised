@@ -22,6 +22,7 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_hyperspace_in: return "script_hyperspace_in";
     case OrderKind::script_selectable: return "script_selectable";
     case OrderKind::script_prevent_ai: return "script_prevent_ai";
+    case OrderKind::script_garrison_spawn: return "script_garrison_spawn";
     case OrderKind::script_suspend_locomotor: return "script_suspend_locomotor";
     case OrderKind::script_cannot_be_killed: return "script_cannot_be_killed";
     case OrderKind::script_max_speed_override: return "script_max_speed_override";
@@ -235,6 +236,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_script_hyperspace_in: // frames and zero reserved word
     case opcode_script_selectable: // flag and zero reserved word
     case opcode_script_prevent_ai: // flag and zero reserved word
+    case opcode_script_garrison_spawn: // flag and zero reserved word
     case opcode_script_suspend_locomotor: // flag and zero reserved word
     case opcode_script_cannot_be_killed: // flag and zero reserved word
     case opcode_script_capture_disable: // flag and zero reserved word
@@ -283,6 +285,7 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptHyperspaceInPayload>(command.payload)) return opcode_script_hyperspace_in;
     if (std::holds_alternative<ScriptSelectablePayload>(command.payload)) return opcode_script_selectable;
     if (std::holds_alternative<ScriptPreventAiPayload>(command.payload)) return opcode_script_prevent_ai;
+    if (std::holds_alternative<ScriptGarrisonSpawnPayload>(command.payload)) return opcode_script_garrison_spawn;
     if (std::holds_alternative<ScriptSuspendLocomotorPayload>(command.payload)) return opcode_script_suspend_locomotor;
     if (std::holds_alternative<ScriptCannotBeKilledPayload>(command.payload)) return opcode_script_cannot_be_killed;
     if (std::holds_alternative<ScriptMaxSpeedOverridePayload>(command.payload)) return opcode_script_max_speed_override;
@@ -469,6 +472,9 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_u32(bytes, 0);
     } else if (const auto* prevent = std::get_if<ScriptPreventAiPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, prevent->excluded ? 1U : 0U);
+        sim::detail::append_u32(bytes, 0);
+    } else if (const auto* garrison = std::get_if<ScriptGarrisonSpawnPayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, garrison->enabled ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
     } else if (std::holds_alternative<ScriptCancelHyperspacePayload>(command.payload)) {
         sim::detail::append_u32(bytes, 0);

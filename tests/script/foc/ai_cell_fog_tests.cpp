@@ -110,6 +110,8 @@ struct Rig {
             ? foc::AiBounds{ai::real(-480), ai::real(2400), ai::real(2400), ai::real(-480)}
             : foc::AiBounds{ai::real(-6500), ai::real(6500), ai::real(6500), ai::real(-6500)};
         if (land) host->setup.domain = tactical::BattleDomain::land;
+        // A skirmish, as src/skirmish/ai.cpp sets it up (PG-03: its setup station stays out of the grid).
+        host->setup.perception.campaign_game = false;
         foc::AiType station;
         station.type_id = station_type; station.name = "STATION"; station.unit_ai = true; station.star_base = true;
         foc::AiType ship;
@@ -293,6 +295,39 @@ std::vector<std::int64_t> run(const std::size_t workers) {
         "V-15: the cell ramps down in thirteen services after the unit dies");
     observed.push_back(fogged_at);
     return observed;
+}
+
+// #9006 (PG-03): the station created with the battle is a grid member in a campaign battle, so its owner's force queries
+// (a SpaceStructure filter, the unfiltered own force) count it; the same battle as a skirmish keeps it out.
+void campaign_setup_station(const std::size_t workers) {
+    constexpr std::uint64_t structure_bit = 0x100;
+    for (const bool campaign : {true, false}) {
+        auto made = tactical::TacticalSession::create(setup(), sensors(), durability(), {}, fog_rules());
+        expect(made.has_value(), "the station fixture starts");
+        if (!made) return;
+        auto session = std::make_unique<tactical::TacticalSession>(std::move(made).value());
+        Rig rig(*session, workers);
+        rig.host->setup.perception.campaign_game = campaign;
+        for (auto& type : rig.host->setup.content.types) {
+            if (type.type_id != station_type) continue;
+            type.category_bits = structure_bit;
+            type.combat_power = ai::real(2500);
+        }
+        rig.tick();
+        rig.tick();
+        const auto& grid = rig.engine->grid();
+        const Real structure = grid.total_force(*rig.host, *rig.view, structure_bit, empire, true, Real{});
+        const Real own = grid.total_force(*rig.host, *rig.view, ~std::uint64_t{}, empire, true, Real{});
+        if (campaign) {
+            expect(grid.objects() == (std::vector<eawr::sim::EntityId>{1, 2}),
+                "PG-03 #9006: a campaign battle's setup station is a grid member");
+            expect(structure == ai::real(2500) && own == ai::real(2500),
+                "PG-03 #9006: the campaign station answers its owner's SpaceStructure and own force");
+        } else {
+            expect(grid.objects() == std::vector<eawr::sim::EntityId>{1}, "PG-03: a skirmish's setup station stays out");
+            expect(structure == Real{} && own == Real{}, "PG-03: the skirmish station adds no force");
+        }
+    }
 }
 
 // The fog-only part: a grid that re-records the fog mid-game agrees with one that watched all along.
@@ -513,6 +548,7 @@ int main() {
         expect(!observed.empty() && observed == reference, "PE-25: the ages are equal on 1, 2, 4 and 8 workers");
     }
     restart_mid_game();
+    for (const std::size_t workers : {1U, 4U}) campaign_setup_station(workers);
     std::cout << "AI cell fog tests: " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }

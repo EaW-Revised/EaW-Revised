@@ -36,6 +36,18 @@ Instance& instance_of(lua_State* state) {
     return *instance;
 }
 
+// #9050: the Lua call site of a binding that fails: the first Lua frame above the binding (its chunk, the logical module path,
+// and the line). A resume error unwinds the coroutine, so the position has to be taken here, while the caller is still on the
+// stack. Deterministic text: no pointers, no clock. Empty when no Lua frame has a line.
+::std::string call_site(lua_State* state) {
+    lua_Debug frame{};
+    for (int level = 1; level < 64 && lua_getstack(state, level, &frame) != 0; ++level) {
+        if (lua_getinfo(state, "Sl", &frame) == 0 || frame.currentline <= 0 || frame.short_src[0] == 0) continue;
+        return " (at " + ::std::string(frame.short_src) + ":" + ::std::to_string(frame.currentline) + ")";
+    }
+    return {};
+}
+
 int finish(lua_State* state, Instance& instance, int result) {
     if (result == quota_raised) instance.sandbox->raise_fault(state, sf::SandboxFault::logical_quota);
     // A memory quota fault the body recorded without raising.
@@ -381,7 +393,7 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
             lua_type(state, position) != LUA_TNUMBER) continue;
         if (!read_value(instance, state, position, 0, arguments[position - 1], error)) {
             const ::std::string message = ::std::string(codes::invalid_request) + ": " + entry.name + " argument " +
-                ::std::to_string(position) + ": " + error;
+                ::std::to_string(position) + ": " + error + call_site(state);
             lua_pushlstring(state, message.data(), message.size());
             return error_raised;
         }
@@ -394,7 +406,7 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
     if (context.quota_exhausted) return quota_raised;
     if (results) instance.sandbox->charge_host_work(list_units(results.value()));
     if (!results) {
-        const ::std::string message = results.error().code + ": " + entry.name + ": " + results.error().message;
+        const ::std::string message = results.error().code + ": " + entry.name + ": " + results.error().message + call_site(state);
         lua_pushlstring(state, message.data(), message.size());
         return error_raised;
     }

@@ -449,9 +449,9 @@ core::Result<session_detail::NativeProductionAdmission> session_detail::prepare_
     const auto& offer = prepared.value();
     // The native request has its own ledger payment route. Reuse content,
     // ownership and population gates without pretending it is a human order.
-    auto admission_player = *player; admission_player.human = true; admission_player.pay_as_you_go = true;
     const auto owner = std::lower_bound(planets.begin(), planets.end(), request.planet, [](const auto& row, auto id) { return row.id < id; })->owner;
-    const auto admission = production_admission({state, *planet, admission_player, economy.players[index],
+    // WGEP-27/28: ledger payment is explicit; the AI never adopts human queue limits.
+    const auto admission = native_production_admission({state, *planet, *player, economy.players[index],
         fleets, owner, census ? &population[index] : nullptr,
         frontier, live_objects, nullptr, local_unlocks}, &offer, offer.domain);
     return Result::success({admission, static_cast<std::size_t>(planet - state.planets.begin()), index, offer, owner});
@@ -1212,7 +1212,7 @@ core::Result<std::vector<EntityId>> GalacticSession::stage_native_force(
 core::Result<void> GalacticSession::stage_native_effect(
     NativeActionShadow& shadow, NativeEffectKind kind, std::vector<std::uint8_t> payload, NativeEffectPhase phase) {
     auto* state = native_barrier();
-    if (!state || impl_->failed || impl_->native_replaying || kind < NativeEffectKind::fleet || kind > NativeEffectKind::object_despawn
+    if (!state || impl_->failed || impl_->native_replaying || kind < NativeEffectKind::fleet || kind > last_native_effect_kind
         || phase > NativeEffectPhase::world_service || payload.size() > galactic_replay_max_payload
         || impl_->native_dropped + impl_->native_effects.size() + state->journal_entries + impl_->executed_dropped + impl_->executed.size() + impl_->pending.size() >= galactic_max_commands
         || state->journal_entries >= std::numeric_limits<std::uint64_t>::max() - impl_->native_sequence) {
@@ -1384,6 +1384,12 @@ core::Result<void> GalacticSession::refresh_lane(const GalacticSession& live) {
         const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_production_players, src.production->players.size(), sizeof(src.production->players[0]));
         dst.production->players = src.production->players;
     }
+    // #9101: shadow admission reads the seat table (admit_native_fleet checks the issuer's active seat before the shadow branch) and the
+    // planet build entitlements an ability or corruption completion grants after the start (corruption_local_unlocks). The shell was
+    // built from the setup, so both would otherwise be the tick-0 values for the whole game. Only these two are copied: everything else
+    // shadow admission reads comes from the snapshot above or from the setup, which never changes.
+    dst.seats = src.seats;
+    if (src.ability_host && dst.ability_host) dst.ability_host->planet_entitlements = src.ability_host->planet_entitlements;
     dst.lane_base_credits.clear();
     if (src.setup.fiscal) {
         const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_base_credits, src.setup.planets.size(), sizeof(math::Fixed));
@@ -2069,7 +2075,7 @@ core::Result<void> GalacticSession::commit_native_actions(std::span<const Native
             return invalid<void>("script batch journal phase would rewind");
         for (const auto& step : data.script_steps) {
             if (step.kind == Step::Kind::journal) {
-                if (step.effect < NativeEffectKind::fleet || step.effect > NativeEffectKind::object_despawn
+                if (step.effect < NativeEffectKind::fleet || step.effect > last_native_effect_kind
                     || step.payload.size() > galactic_replay_max_payload)
                     return invalid<void>("script batch journal entry is out of range");
                 ++journal_steps;

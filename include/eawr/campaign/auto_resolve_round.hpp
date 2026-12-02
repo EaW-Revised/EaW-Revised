@@ -132,7 +132,8 @@ struct AutoResolveRoundStep {
     sim::math::Fixed now_seconds, const AutoResolveStrength& strength,
     const units::GalacticTypeTable& types, std::span<const units::EnumValue> bits,
     const AutoResolveRoundRules& rules, const AutoResolveRoundContext& context,
-    const AutoResolveAttackServices& services, script::authoritative::RandomStream& random);
+    const AutoResolveAttackServices& services, script::authoritative::RandomStream& random,
+    sim::galactic::PlayerId overrun_loser = 0);
 
 // WAR-51 uses the authored land delay in either layer, divided by three while
 // retreat is in progress. Automatic conflict-service scheduling remains its owner.

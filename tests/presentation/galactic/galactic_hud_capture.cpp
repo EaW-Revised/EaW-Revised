@@ -1124,7 +1124,7 @@ bool CaptureHudFixture::configure_score(GalacticMode::State& state, platform::Li
                     record.forces.push_back({member.id, member.type, fleet->owner, fleet->id});
                 std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
                 return Result::success(campaign::RecordedAdmission{snapshot.completed_tick(), std::move(record),
-                    {campaign::ConflictRoute::pending_tactical, false, false}});
+                    {campaign::ConflictRoute::pending_tactical, false}});
             };
             return owner.install_conflict_layer(campaign::BattleLayer::land, std::move(land));
         };

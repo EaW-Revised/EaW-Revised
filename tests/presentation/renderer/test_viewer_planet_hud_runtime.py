@@ -137,6 +137,29 @@ class PlanetHudRuntime(unittest.TestCase):
                     self.assertEqual(planet["faction"], "Rebel")
                     self.assertEqual(retail_facts[identity]["owner"], planet["owner"])
 
+    def test_optional_planet_name_backing_changes_the_name_pixels(self):
+        from tests.presentation.renderer.space_map_test_support import decode_png
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-name-backing-"))
+        settings = directory / "settings.cfg"
+        images = []
+        for enabled in (0, 1):
+            settings.write_text(f"eawr-settings 1\ngameplay.planet_name_backing={enabled}\n", encoding="utf-8")
+            data, capture = self.capture("Sandbox_Equal_Footing_Empire", "--eawr-settings-file", str(settings))
+            images.append((data, decode_png(capture.read_bytes())[2]))
+        plain, backed = images
+        labels = [row for row in plain[0]["hud"]["labels"] if row["visible"] and row["rect"][0] > 0
+                  and row["rect"][1] > 0 and row["rect"][0] + row["rect"][2] < 1280
+                  and row["rect"][1] + row["rect"][3] < 720]
+        self.assertTrue(labels)
+        changed = 0
+        for label in labels:
+            x, y, w, h = map(int, label["rect"])
+            for py in range(y, y + h):
+                for px in range(x, x + w):
+                    if sum(backed[1][py][px][:3]) + 15 < sum(plain[1][py][px][:3]):
+                        changed += 1
+        self.assertGreater(changed, 20, "the opt-in must visibly darken the name backdrop")
+
     def test_name_sits_right_of_the_planet_on_its_centre_row(self):
         # GHUDL-15 / WGUI-96: the name is left justified at one authored X
         # offset from the projected planet point and centred on that row.

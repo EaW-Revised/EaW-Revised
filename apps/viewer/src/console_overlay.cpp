@@ -2,11 +2,14 @@
 #include "console_layout.hpp"
 
 #include "viewer_path.hpp"
+#include "settings_store.hpp"
 
 #include "eawr/presentation/ui/text_file.hpp"
 
 #include <godot_cpp/classes/global_constants.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
+#include <godot_cpp/classes/input_event_mouse_button.hpp>
+#include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/panel_container.hpp>
 #include <godot_cpp/classes/style_box_flat.hpp>
 #include <godot_cpp/classes/v_box_container.hpp>
@@ -61,8 +64,6 @@ console::KeyPress console_key_press(const InputEventKey& event, const std::int64
 
 namespace {
 
-constexpr float console_height_fraction = 0.25F;
-
 String godot_text(const std::string& text) { return String::utf8(text.c_str(), static_cast<int64_t>(text.size())); }
 
 std::string std_text(const String& text) {
@@ -84,7 +85,9 @@ Color level_colour(const console::Level level) {
 
 } // namespace
 
-void EawrConsoleOverlay::setup(console::ConsoleHost& host, std::string history_file_utf8) {
+void EawrConsoleOverlay::setup(console::ConsoleHost& host, std::string history_file_utf8, std::string settings_file_utf8) {
+    settings_file_ = std::move(settings_file_utf8);
+    if (const auto* settings = ActiveSettings::get()) height_fraction_ = console_height_fraction(settings->gameplay.developer_console_height_permille / 1000.0F);
     host_ = &host;
     history_file_ = std::move(history_file_utf8);
     if (!history_file_.empty()) {
@@ -104,7 +107,7 @@ void EawrConsoleOverlay::setup(console::ConsoleHost& host, std::string history_f
     panel->set_anchor(SIDE_LEFT, 0.0F);
     panel->set_anchor(SIDE_TOP, 0.0F);
     panel->set_anchor(SIDE_RIGHT, 0.0F);
-    panel->set_anchor(SIDE_BOTTOM, console_height_fraction);
+    panel->set_anchor(SIDE_BOTTOM, height_fraction_, true);
     panel->set_offset(SIDE_LEFT, 0.0F);
     panel->set_offset(SIDE_TOP, 0.0F);
     panel->set_offset(SIDE_RIGHT, 0.0F);
@@ -120,6 +123,11 @@ void EawrConsoleOverlay::setup(console::ConsoleHost& host, std::string history_f
     root->add_child(panel);
     root_ = root;
     panel_ = panel;
+    grip_ = memnew(Control);
+    grip_->set_name("ConsoleHeightGrip");
+    grip_->set_mouse_filter(Control::MOUSE_FILTER_STOP);
+    grip_->set_default_cursor_shape(Control::CURSOR_VSIZE);
+    root->add_child(grip_);
     root->connect("resized", callable_mp(this, &EawrConsoleOverlay::update_panel_width));
     update_panel_width();
 
@@ -167,6 +175,10 @@ void EawrConsoleOverlay::setup(console::ConsoleHost& host, std::string history_f
 void EawrConsoleOverlay::update_panel_width() {
     const Vector2 size = root_->get_size();
     panel_->set_offset(SIDE_RIGHT, console_width(size.x, size.y));
+    height_fraction_ = console_height_fraction(height_fraction_);
+    panel_->set_anchor(SIDE_BOTTOM, height_fraction_, true);
+    grip_->set_position(Vector2(0, console_height(size.y, height_fraction_) - 5.0F));
+    grip_->set_size(Vector2(console_width(size.x, size.y), 10.0F));
 }
 
 void EawrConsoleOverlay::configure(const std::int64_t toggle_code, const bool enabled) {
@@ -192,6 +204,7 @@ void EawrConsoleOverlay::open() {
 void EawrConsoleOverlay::close(const bool by_escape) {
     if (!open_) return;
     open_ = false;
+    if (dragging_) { dragging_ = false; save_height(); }
     if (line_ != nullptr) line_->release_focus();
     set_process_input(false);
     set_visible(false);
@@ -200,6 +213,26 @@ void EawrConsoleOverlay::close(const bool by_escape) {
 
 void EawrConsoleOverlay::_input(const Ref<InputEvent>& event) {
     if (!open_ || event.is_null()) return;
+    if (const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr())) {
+        if (button->get_button_index() == MOUSE_BUTTON_LEFT) {
+            if (button->is_pressed() && grip_->get_rect().has_point(button->get_position())) dragging_ = true;
+            else if (!button->is_pressed() && dragging_) { dragging_ = false; save_height(); }
+            else return;
+            if (Viewport* viewport = get_viewport()) viewport->set_input_as_handled();
+            return;
+        }
+    }
+    if (const auto* motion = Object::cast_to<InputEventMouseMotion>(event.ptr()); motion != nullptr && dragging_) {
+        if ((static_cast<std::int64_t>(motion->get_button_mask()) & MOUSE_BUTTON_MASK_LEFT) == 0) {
+            dragging_ = false;
+            save_height();
+            return;
+        }
+        if (root_->get_size().y > 0.0F) height_fraction_ = console_height_fraction(motion->get_position().y / root_->get_size().y);
+        update_panel_width();
+        if (Viewport* viewport = get_viewport()) viewport->set_input_as_handled();
+        return;
+    }
     const auto* key = Object::cast_to<InputEventKey>(event.ptr());
     if (key == nullptr) return;
     const console::KeyPress press = console_key_press(*key, toggle_code_);
@@ -299,6 +332,15 @@ void EawrConsoleOverlay::refresh_strip() {
         if (found.word_start != 0 && !name.display.empty() && name.display != name.name) text += " (" + name.display + ")";
     }
     strip_->set_text(text.empty() ? String(" ") : godot_text(text));
+}
+
+void EawrConsoleOverlay::save_height() {
+    presentation::ui::PlayerSettings settings = ActiveSettings::get() != nullptr ? *ActiveSettings::get() : presentation::ui::PlayerSettings{};
+    settings.gameplay.developer_console_height_permille = static_cast<int>(height_fraction_ * 1000.0F + 0.5F);
+    std::string error;
+    if (!SettingsStore{ViewerPath(settings_file_).native()}.save(settings, error))
+        UtilityFunctions::push_warning(String("[console] the height was not saved: ") + godot_text(error));
+    ActiveSettings::set(std::move(settings));
 }
 
 void EawrConsoleOverlay::save_history() {

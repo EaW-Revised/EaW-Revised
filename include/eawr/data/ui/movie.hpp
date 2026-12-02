@@ -67,6 +67,27 @@ struct MovieDefinition {
     bool has_credits{};
 };
 [[nodiscard]] core::Result<MovieDefinition> resolve_movie_definition(const vfs::Vfs& filesystem, std::string_view name);
+// Startup alone treats an empty Movie_File as an intentional slot.
+[[nodiscard]] core::Result<MovieDefinition> resolve_startup_movie(const vfs::Vfs& filesystem, std::string_view name);
+
+// One launch owns one sequence; empty and failed slots advance just like completed clips.
+enum class StartupMovieInput { escape, space, other_key, mouse };
+class StartupMovieSequence {
+public:
+    [[nodiscard]] std::string_view current() const noexcept {
+        return index_ < slots_.size() ? slots_[index_] : std::string_view{};
+    }
+    void advance() noexcept { if (index_ < slots_.size()) ++index_; }
+    void set_cannot_skip(bool value) noexcept { cannot_skip_ = value; }
+    [[nodiscard]] bool skip(StartupMovieInput input) noexcept {
+        if (cannot_skip_ || current().empty() || (input != StartupMovieInput::escape && input != StartupMovieInput::space)) return false;
+        advance(); return true;
+    }
+private:
+    static constexpr std::array<std::string_view, 3> slots_{"Logo1", "Logo2", "Logo3"};
+    std::size_t index_{};
+    bool cannot_skip_{};
+};
 
 // Resolves `name` (ASCII case-insensitive; a later declaration of the same
 // name wins) and identifies its file. Errors: movie_catalog, movie_unknown,

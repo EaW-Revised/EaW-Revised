@@ -103,6 +103,9 @@ struct Fixture final {
     // Set for a demo map's start (MAT-08): `slots` is then empty and build_start keeps the placed
     // forces instead of running the lobby start.
     std::optional<PlacedForces> placed{};
+    // DC-7 #8374: the agreed setup's host "cheats permitted" flag, copied from FixtureOptions. A network match records it
+    // as the battle's debug permission (lan_recording_setup, replay header tag 21); single player permits them anyway.
+    bool cheats_permitted{};
 };
 
 // The M2 fixture: Coruscant, slot 1 Rebel human on team 0, slot 2 Empire AI on
@@ -122,6 +125,9 @@ struct FixtureOptions final {
     // #3776 L3: the battle domain the setup selected (a land map under the land skirmish build option).
     // Space is the default and the only domain fixture_from_options starts.
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space};
+    // DC-7 #8374: the lobby host's "cheats permitted" setting, the ONE input for a multiplayer skirmish's debug-command
+    // permission. Off by default; carried to every peer in the staging options (LAN staging v4) and fixed at Start.
+    bool cheats_permitted{};
 };
 
 // Reads and validates the selected space map and binds its actual SHA-256.

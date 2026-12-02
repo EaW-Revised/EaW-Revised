@@ -43,6 +43,8 @@ void encode_ability_state(std::vector<std::uint8_t>&, const GalacticAbilityState
 void encode_prepared_ability(std::vector<std::uint8_t>&, const PreparedAbility&);
 [[nodiscard]] std::optional<PreparedAbility> decode_prepared_ability(std::span<const std::uint8_t>);
 [[nodiscard]] std::optional<EconomyCorruptionState> decode_economy_corruption(std::span<const std::uint8_t>);
+// The income setup encoding version (the first payload byte): 3 added each production reduction's optional source owner.
+inline constexpr std::uint8_t income_encoding_version = 3;
 [[nodiscard]] std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t>);
 void encode_census(std::vector<std::uint8_t>&, const PopulationCensus&);
 // The same bytes with the object rows supplied separately, so a caller holding the rows elsewhere does not copy the census.

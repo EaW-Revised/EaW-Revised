@@ -23,8 +23,8 @@ namespace eawr::sim::galactic::session_detail {
 // `actor(id)` is the live row or null; `each_child(parent, visit)` calls `visit(row)` for every row the caller still
 // holds as contained by `parent` (the callers drop rows an earlier removal step already took). One policy for all
 // three callers lives here: a dead or delete-pending row no longer counts as contents (retail detaches a destroyed
-// object), and a row inside `family` is going too. A fleet or planet container is not a transport row, so the climb
-// stops there. Plain (non-company) transports are not galactic actors of their own: only the company's landing craft is.
+// object) and leaves with the emptied transport, and a row inside `family` is going too. A fleet or planet container is
+// not a transport row, so the climb stops there. Plain (non-company) transports are not galactic actors of their own: only the company's landing craft is.
 template <class ActorOf, class EachChild>
 void add_emptied_company_transports(std::set<EntityId>& family, const NestedCreationSetup* setup, ActorOf&& actor,
     EachChild&& each_child) {
@@ -38,11 +38,16 @@ void add_emptied_company_transports(std::set<EntityId>& family, const NestedCrea
         const CensusObject* above = actor(parent);
         if (!above || above->dead || above->delete_pending || !is_company_original(setup, above->original_type)) continue;
         bool other = false;
+        std::vector<EntityId> detached; // dead or delete-pending rows that still name the transport as their container
         each_child(parent, [&](const CensusObject& child) {
-            if (child.id != parent && !child.dead && !child.delete_pending && !family.contains(child.id)) other = true;
+            if (child.id == parent || family.contains(child.id)) return;
+            if (child.dead || child.delete_pending) detached.push_back(child.id);
+            else other = true;
         });
         if (other) continue;
         family.insert(parent);
+        // They leave with it, so no row keeps a container that names a removed actor.
+        family.insert(detached.begin(), detached.end());
         pending.push_back(parent);
     }
 }

@@ -1,0 +1,3725 @@
+{
+ "schema": "eawr-keyboard-map-table/1",
+ "doc": "docs/ui/keyboard-map.md",
+ "count": 153,
+ "modifiers": {
+  "0": "none",
+  "1": "Shift",
+  "2": "Ctrl",
+  "3": "Alt"
+ },
+ "evidence_tags": {
+  "registry": "Default (vk, modifier) stored in an untouched FoC profile at this index (KM-T1).",
+  "rc": "Keyboard page row of the effective RC in page order (KM-T2).",
+  "ab10": "The AB-10 ability key table (debug build) lists this ability at this position.",
+  "st-k": "Default already sourced in ST-K1/ST-K3 (debug-build default map).",
+  "g-1": "G-1 group keys (debug build).",
+  "dbg": "Debug-build confirm (2026-12-01): default, editor row and in-game action read from the debug build; debug_query names the query ids, retail states the behaviour."
+ },
+ "foc": [
+  {
+   "index": 0,
+   "command": "GROUP_1_SELECT",
+   "gadget": "IDC_EDIT_GROUP_1_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 49,
+    "modifier": 0,
+    "chord": "1"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 1,
+   "command": "GROUP_2_SELECT",
+   "gadget": "IDC_EDIT_GROUP_2_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 50,
+    "modifier": 0,
+    "chord": "2"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 2,
+   "command": "GROUP_3_SELECT",
+   "gadget": "IDC_EDIT_GROUP_3_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 51,
+    "modifier": 0,
+    "chord": "3"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 3,
+   "command": "GROUP_4_SELECT",
+   "gadget": "IDC_EDIT_GROUP_4_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 52,
+    "modifier": 0,
+    "chord": "4"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 4,
+   "command": "GROUP_5_SELECT",
+   "gadget": "IDC_EDIT_GROUP_5_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 53,
+    "modifier": 0,
+    "chord": "5"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 5,
+   "command": "GROUP_6_SELECT",
+   "gadget": "IDC_EDIT_GROUP_6_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 54,
+    "modifier": 0,
+    "chord": "6"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 6,
+   "command": "GROUP_7_SELECT",
+   "gadget": "IDC_EDIT_GROUP_7_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 55,
+    "modifier": 0,
+    "chord": "7"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 7,
+   "command": "GROUP_8_SELECT",
+   "gadget": "IDC_EDIT_GROUP_8_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 56,
+    "modifier": 0,
+    "chord": "8"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 8,
+   "command": "GROUP_9_SELECT",
+   "gadget": "IDC_EDIT_GROUP_9_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 57,
+    "modifier": 0,
+    "chord": "9"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 9,
+   "command": "GROUP_0_SELECT",
+   "gadget": "IDC_EDIT_GROUP_0_SELECT",
+   "page": 1,
+   "default": {
+    "vk": 48,
+    "modifier": 0,
+    "chord": "0"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "rc",
+    "g-1"
+   ]
+  },
+  {
+   "index": 10,
+   "command": "SELECT_ALL",
+   "gadget": "IDC_EDIT_SELECT_ALL",
+   "page": 1,
+   "default": {
+    "vk": 65,
+    "modifier": 2,
+    "chord": "Ctrl+A"
+   },
+   "ab10": null,
+   "consumer": "select all",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 11,
+   "command": "SELECT_LIKE",
+   "gadget": "IDC_EDIT_SELECT_LIKE",
+   "page": 1,
+   "default": {
+    "vk": 81,
+    "modifier": 2,
+    "chord": "Ctrl+Q"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical only: if the unit under the cursor is the player's own, selects every unit of that type on screen. Live."
+  },
+  {
+   "index": 12,
+   "command": "NEXT_UNIT",
+   "gadget": "IDC_EDIT_NEXT_UNIT",
+   "page": 1,
+   "default": {
+    "vk": 70,
+    "modifier": 0,
+    "chord": "F"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: selects the next own unit. Galactic: moves to the next planet (own planets when the current one is own, else the next other planet)."
+  },
+  {
+   "index": 13,
+   "command": "PREV_UNIT",
+   "gadget": "IDC_EDIT_PREV_UNIT",
+   "page": 1,
+   "default": {
+    "vk": 68,
+    "modifier": 0,
+    "chord": "D"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 14,
+   "command": "GUARD",
+   "gadget": "IDC_EDIT_GUARD",
+   "page": 1,
+   "default": {
+    "vk": 71,
+    "modifier": 0,
+    "chord": "G"
+   },
+   "ab10": null,
+   "consumer": "OR-01",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 15,
+   "command": "ATTACK",
+   "gadget": "IDC_EDIT_ATTACK",
+   "page": 1,
+   "default": {
+    "vk": 65,
+    "modifier": 0,
+    "chord": "A"
+   },
+   "ab10": null,
+   "consumer": "OR-01",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 16,
+   "command": "STOP",
+   "gadget": "IDC_EDIT_STOP",
+   "page": 1,
+   "default": {
+    "vk": 83,
+    "modifier": 0,
+    "chord": "S"
+   },
+   "ab10": null,
+   "consumer": "OR-01",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 17,
+   "command": "MOVE",
+   "gadget": "IDC_EDIT_MOVE",
+   "page": 1,
+   "default": {
+    "vk": 77,
+    "modifier": 0,
+    "chord": "M"
+   },
+   "ab10": null,
+   "consumer": "OR-01",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 18,
+   "command": "WAYPOINT",
+   "gadget": "IDC_EDIT_WAYPOINT",
+   "page": 1,
+   "default": {
+    "vk": 87,
+    "modifier": 0,
+    "chord": "W"
+   },
+   "ab10": null,
+   "consumer": "OR-01",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 19,
+   "command": "RETREAT",
+   "gadget": "IDC_EDIT_RETREAT",
+   "page": 1,
+   "default": {
+    "vk": 69,
+    "modifier": 0,
+    "chord": "E"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: toggles retreat for all units (space and land)."
+  },
+  {
+   "index": 20,
+   "command": "REINFORCE",
+   "gadget": "IDC_EDIT_REINFORCE",
+   "page": 1,
+   "default": {
+    "vk": 82,
+    "modifier": 0,
+    "chord": "R"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: calls in reinforcements (same as the reinforce button)."
+  },
+  {
+   "index": 21,
+   "command": "PLACE_BEACON",
+   "gadget": "IDC_EDIT_PLACE_BEACON",
+   "page": 1,
+   "default": {
+    "vk": 66,
+    "modifier": 0,
+    "chord": "B"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: places a radar beacon (same as the radar ping button)."
+  },
+  {
+   "index": 22,
+   "command": "SUPER_WEAPON",
+   "gadget": "IDC_EDIT_SUPER_WEAPON",
+   "page": 1,
+   "default": {
+    "vk": 87,
+    "modifier": 2,
+    "chord": "Ctrl+W"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: arms targeting of the first fully charged special weapon; otherwise, on land, the bombing run when available."
+  },
+  {
+   "index": 23,
+   "command": "ATTACK_MOVE",
+   "gadget": "IDC_EDIT_ATTACK_MOVE",
+   "page": 1,
+   "default": {
+    "vk": 84,
+    "modifier": 0,
+    "chord": "T"
+   },
+   "ab10": null,
+   "consumer": "OR-01",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 24,
+   "command": "DEPLOY",
+   "gadget": "IDC_EDIT_DEPLOY",
+   "page": 2,
+   "default": {
+    "vk": 68,
+    "modifier": 2,
+    "chord": "Ctrl+D"
+   },
+   "ab10": "DEPLOY",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 25,
+   "command": "SPREAD_OUT",
+   "gadget": "IDC_EDIT_SPREAD_OUT",
+   "page": 2,
+   "default": {
+    "vk": 90,
+    "modifier": 2,
+    "chord": "Ctrl+Z"
+   },
+   "ab10": "SPREAD_OUT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 26,
+   "command": "JET_PACK",
+   "gadget": "IDC_EDIT_JET_PACK",
+   "page": 2,
+   "default": {
+    "vk": 74,
+    "modifier": 2,
+    "chord": "Ctrl+J"
+   },
+   "ab10": "JET_PACK",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 27,
+   "command": "THERMAL_DETONATOR",
+   "gadget": "IDC_EDIT_THERMAL_DETONATOR",
+   "page": 2,
+   "default": {
+    "vk": 75,
+    "modifier": 0,
+    "chord": "K"
+   },
+   "ab10": "STICKY_BOMB",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 28,
+   "command": "THERMAL_DETONATOR_DROP",
+   "gadget": "IDC_EDIT_THERMAL_DETONATOR_DROP",
+   "page": 2,
+   "default": {
+    "vk": 75,
+    "modifier": 2,
+    "chord": "Ctrl+K"
+   },
+   "ab10": "UNTARGETED_STICKY_BOMB",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 29,
+   "command": "ROCKET_ATTACK",
+   "gadget": "IDC_EDIT_ROCKET_ATTACK",
+   "page": 2,
+   "default": {
+    "vk": 71,
+    "modifier": 2,
+    "chord": "Ctrl+G"
+   },
+   "ab10": "ROCKET_ATTACK",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 30,
+   "command": "CABLE_ATTACK",
+   "gadget": "IDC_EDIT_CABLE_ATTACK",
+   "page": 2,
+   "default": {
+    "vk": 70,
+    "modifier": 2,
+    "chord": "Ctrl+F"
+   },
+   "ab10": "CABLE_ATTACK",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 31,
+   "command": "SENSOR_PING",
+   "gadget": "IDC_EDIT_SENSOR_PING",
+   "page": 2,
+   "default": {
+    "vk": 79,
+    "modifier": 2,
+    "chord": "Ctrl+O"
+   },
+   "ab10": "FOW_REVEAL_PING",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 32,
+   "command": "BOOST_WEAPON_POWER",
+   "gadget": "IDC_EDIT_BOOST_WEAPON_POWER",
+   "page": 2,
+   "default": {
+    "vk": 66,
+    "modifier": 2,
+    "chord": "Ctrl+B"
+   },
+   "ab10": "POWER_TO_WEAPONS",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 33,
+   "command": "SELF_DESTRUCT",
+   "gadget": "IDC_EDIT_SELF_DESTRUCT",
+   "page": 2,
+   "default": {
+    "vk": 88,
+    "modifier": 2,
+    "chord": "Ctrl+X"
+   },
+   "ab10": "SELF_DESTRUCT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 34,
+   "command": "DEPLOY_STORMTROOPERS",
+   "gadget": "IDC_EDIT_DEPLOY_STORMTROOPERS",
+   "page": 2,
+   "default": {
+    "vk": 72,
+    "modifier": 2,
+    "chord": "Ctrl+H"
+   },
+   "ab10": "DEPLOY_TROOPERS",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 35,
+   "command": "MAXIMUM_FIREPOWER",
+   "gadget": "IDC_EDIT_MAXIMUM_FIREPOWER",
+   "page": 2,
+   "default": {
+    "vk": 77,
+    "modifier": 2,
+    "chord": "Ctrl+M"
+   },
+   "ab10": "MAXIMUM_FIREPOWER",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 36,
+   "command": "SPRINT",
+   "gadget": "IDC_EDIT_SPRINT",
+   "page": 2,
+   "default": {
+    "vk": 78,
+    "modifier": 2,
+    "chord": "Ctrl+N"
+   },
+   "ab10": "SPRINT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 37,
+   "command": "SYSTEM_CONTROL",
+   "gadget": "IDC_EDIT_SYSTEM_CONTROL",
+   "page": 2,
+   "default": {
+    "vk": 67,
+    "modifier": 2,
+    "chord": "Ctrl+C"
+   },
+   "ab10": "LURE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Presses the LURE ability button (the same ability as index 52)."
+  },
+  {
+   "index": 38,
+   "command": "REMOTE_EXPLOSIVE",
+   "gadget": "IDC_EDIT_REMOTE_EXPLOSIVE",
+   "page": 2,
+   "default": {
+    "vk": 69,
+    "modifier": 2,
+    "chord": "Ctrl+E"
+   },
+   "ab10": "PLACE_REMOTE_BOMB",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 39,
+   "command": "DETONATE_REMOTE",
+   "gadget": "IDC_EDIT_DETONATE_REMOTE",
+   "page": 2,
+   "default": {
+    "vk": 82,
+    "modifier": 2,
+    "chord": "Ctrl+R"
+   },
+   "ab10": "DETONATE_REMOTE_BOMB",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 40,
+   "command": "MAGNEPULSE_SHOT",
+   "gadget": "IDC_EDIT_MAGNEPULSE_SHOT",
+   "page": 2,
+   "default": {
+    "vk": 85,
+    "modifier": 2,
+    "chord": "Ctrl+U"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Presses the lobbed super-weapon ability button (no AB-10 row)."
+  },
+  {
+   "index": 41,
+   "command": "LASER_DEFENSE",
+   "gadget": "IDC_EDIT_LASER_DEFENSE",
+   "page": 2,
+   "default": {
+    "vk": 76,
+    "modifier": 2,
+    "chord": "Ctrl+L"
+   },
+   "ab10": "LASER_DEFENSE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 42,
+   "command": "STIM_PACK",
+   "gadget": "IDC_EDIT_STIM_PACK",
+   "page": 2,
+   "default": {
+    "vk": 83,
+    "modifier": 2,
+    "chord": "Ctrl+S"
+   },
+   "ab10": "STIM_PACK",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 43,
+   "command": "SWAP_WEAPONS",
+   "gadget": "IDC_EDIT_SWAP_WEAPONS",
+   "page": 2,
+   "default": {
+    "vk": 73,
+    "modifier": 2,
+    "chord": "Ctrl+I"
+   },
+   "ab10": "SWAP_WEAPONS",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 44,
+   "command": "MINOR_LIFE_DRAIN",
+   "gadget": "IDC_EDIT_MINOR_LIFE_DRAIN",
+   "page": 2,
+   "default": {
+    "vk": 84,
+    "modifier": 2,
+    "chord": "Ctrl+T"
+   },
+   "ab10": "DRAIN_LIFE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 45,
+   "command": "PROXIMITY_MINES",
+   "gadget": "IDC_EDIT_PROXIMITY_MINES",
+   "page": 2,
+   "default": {
+    "vk": 80,
+    "modifier": 2,
+    "chord": "Ctrl+P"
+   },
+   "ab10": "PROXIMITY_MINES",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 46,
+   "command": "DEFEND",
+   "gadget": "IDC_EDIT_DEFEND",
+   "page": 3,
+   "default": {
+    "vk": 79,
+    "modifier": 1,
+    "chord": "Shift+O"
+   },
+   "ab10": "DEFEND",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 47,
+   "command": "TRACTOR_BEAM",
+   "gadget": "IDC_EDIT_TRACTOR_BEAM",
+   "page": 3,
+   "default": {
+    "vk": 84,
+    "modifier": 1,
+    "chord": "Shift+T"
+   },
+   "ab10": "TRACTOR_BEAM",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 48,
+   "command": "GRAVITY_WELL",
+   "gadget": "IDC_EDIT_GRAVITY_WELL",
+   "page": 3,
+   "default": {
+    "vk": 71,
+    "modifier": 1,
+    "chord": "Shift+G"
+   },
+   "ab10": "INTERDICT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 49,
+   "command": "BARRAGE_AREA",
+   "gadget": "IDC_EDIT_BARRAGE_AREA",
+   "page": 3,
+   "default": {
+    "vk": 66,
+    "modifier": 1,
+    "chord": "Shift+B"
+   },
+   "ab10": "BARRAGE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 50,
+   "command": "HUNT_ENEMIES",
+   "gadget": "IDC_EDIT_HUNT_ENEMIES",
+   "page": 3,
+   "default": {
+    "vk": 72,
+    "modifier": 1,
+    "chord": "Shift+H"
+   },
+   "ab10": "HUNT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 51,
+   "command": "BOOST_ENGINE_POWER",
+   "gadget": "IDC_EDIT_BOOST_ENGINE_POWER",
+   "page": 3,
+   "default": {
+    "vk": 69,
+    "modifier": 1,
+    "chord": "Shift+E"
+   },
+   "ab10": "TURBO",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 52,
+   "command": "LURE_FIGHTERS",
+   "gadget": "IDC_EDIT_LURE_FIGHTERS",
+   "page": 3,
+   "default": {
+    "vk": 76,
+    "modifier": 1,
+    "chord": "Shift+L"
+   },
+   "ab10": "LURE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 53,
+   "command": "MISSILE_JAMMING_FIELD",
+   "gadget": "IDC_EDIT_MISSILE_JAMMING_FIELD",
+   "page": 3,
+   "default": {
+    "vk": 77,
+    "modifier": 1,
+    "chord": "Shift+M"
+   },
+   "ab10": "MISSILE_SHIELD",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 54,
+   "command": "LOCK_WINGS",
+   "gadget": "IDC_EDIT_LOCK_WINGS",
+   "page": 3,
+   "default": {
+    "vk": 87,
+    "modifier": 1,
+    "chord": "Shift+W"
+   },
+   "ab10": "SPOILER_LOCK",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 55,
+   "command": "ION_CANON_SHOT",
+   "gadget": "IDC_EDIT_ION_CANON_SHOT",
+   "page": 3,
+   "default": {
+    "vk": 73,
+    "modifier": 1,
+    "chord": "Shift+I"
+   },
+   "ab10": "ION_CANNON_SHOT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 56,
+   "command": "DESTROY_PLANET",
+   "gadget": "IDC_EDIT_DESTROY_PLANET",
+   "page": 3,
+   "default": {
+    "vk": 68,
+    "modifier": 1,
+    "chord": "Shift+D"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Fires the Death Star; not an ability button."
+  },
+  {
+   "index": 57,
+   "command": "SENSOR_JAMMING",
+   "gadget": "IDC_EDIT_SENSOR_JAMMING",
+   "page": 3,
+   "default": {
+    "vk": 74,
+    "modifier": 1,
+    "chord": "Shift+J"
+   },
+   "ab10": "SENSOR_JAMMING",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 58,
+   "command": "STEALTH",
+   "gadget": "IDC_EDIT_STEALTH",
+   "page": 3,
+   "default": {
+    "vk": 67,
+    "modifier": 1,
+    "chord": "Shift+C"
+   },
+   "ab10": "STEALTH",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 59,
+   "command": "LEECH_SHIELDS",
+   "gadget": "IDC_EDIT_LEECH_SHIELDS",
+   "page": 3,
+   "default": {
+    "vk": 78,
+    "modifier": 1,
+    "chord": "Shift+N"
+   },
+   "ab10": "LEECH_SHIELDS",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 60,
+   "command": "BUZZ_DROIDS",
+   "gadget": "IDC_EDIT_BUZZ_DROIDS",
+   "page": 3,
+   "default": {
+    "vk": 90,
+    "modifier": 1,
+    "chord": "Shift+Z"
+   },
+   "ab10": "BUZZ_DROIDS",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 61,
+   "command": "SUPER_LASER",
+   "gadget": "IDC_EDIT_SUPER_LASER",
+   "page": 3,
+   "default": {
+    "vk": 65,
+    "modifier": 1,
+    "chord": "Shift+A"
+   },
+   "ab10": "SUPER_LASER",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 62,
+   "command": "CLUSTER_BOMB",
+   "gadget": "IDC_EDIT_CLUSTER_BOMB",
+   "page": 3,
+   "default": {
+    "vk": 75,
+    "modifier": 1,
+    "chord": "Shift+K"
+   },
+   "ab10": "CLUSTER_BOMB",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 63,
+   "command": "SPACE_LASER_DEFENSE",
+   "gadget": "IDC_EDIT_SPACE_LASER_DEFENSE",
+   "page": 3,
+   "default": {
+    "vk": 80,
+    "modifier": 1,
+    "chord": "Shift+P"
+   },
+   "ab10": "LASER_DEFENSE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 64,
+   "command": "SPACE_SELF_DESTRUCT",
+   "gadget": "IDC_EDIT_SPACE_SELF_DESTRUCT",
+   "page": 3,
+   "default": {
+    "vk": 83,
+    "modifier": 1,
+    "chord": "Shift+S"
+   },
+   "ab10": "SELF_DESTRUCT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 65,
+   "command": "FULL_SALVO",
+   "gadget": "IDC_EDIT_FULL_SALVO",
+   "page": 3,
+   "default": {
+    "vk": 70,
+    "modifier": 1,
+    "chord": "Shift+F"
+   },
+   "ab10": "FULL_SALVO",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 66,
+   "command": "DEPLOY_SQUADRON",
+   "gadget": "IDC_EDIT_DEPLOY_SQUADRON",
+   "page": 3,
+   "default": {
+    "vk": 81,
+    "modifier": 1,
+    "chord": "Shift+Q"
+   },
+   "ab10": "DEPLOY_SQUAD",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 67,
+   "command": "DROID_ADVISOR",
+   "gadget": "IDC_EDIT_DROID_ADVISOR",
+   "page": 4,
+   "default": {
+    "vk": 109,
+    "modifier": 0,
+    "chord": "NumMinus"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Closes an open droid log, data chart, production summary or tech tree dialog; otherwise opens the droid log at its last entry."
+  },
+  {
+   "index": 68,
+   "command": "INITIATE_CHAT",
+   "gadget": "IDC_EDIT_INITIATE_CHAT",
+   "page": 4,
+   "default": {
+    "vk": 13,
+    "modifier": 0,
+    "chord": "Enter"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Multiplayer only: opens in-game chat."
+  },
+  {
+   "index": 69,
+   "command": "SCROLL_UP",
+   "gadget": "IDC_EDIT_SCROLL_UP",
+   "page": 4,
+   "default": {
+    "vk": 38,
+    "modifier": 0,
+    "chord": "Up"
+   },
+   "ab10": null,
+   "consumer": "ST-K3 camera",
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Held: the camera scrolls up until the key is released."
+  },
+  {
+   "index": 70,
+   "command": "SCROLL_DOWN",
+   "gadget": "IDC_EDIT_SCROLL_DOWN",
+   "page": 4,
+   "default": {
+    "vk": 40,
+    "modifier": 0,
+    "chord": "Down"
+   },
+   "ab10": null,
+   "consumer": "ST-K3 camera",
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Held: the camera scrolls down until the key is released."
+  },
+  {
+   "index": 71,
+   "command": "SCROLL_LEFT",
+   "gadget": "IDC_EDIT_SCROLL_LEFT",
+   "page": 4,
+   "default": {
+    "vk": 37,
+    "modifier": 0,
+    "chord": "Left"
+   },
+   "ab10": null,
+   "consumer": "ST-K3 camera",
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Held: the camera scrolls left until the key is released."
+  },
+  {
+   "index": 72,
+   "command": "SCROLL_RIGHT",
+   "gadget": "IDC_EDIT_SCROLL_RIGHT",
+   "page": 4,
+   "default": {
+    "vk": 39,
+    "modifier": 0,
+    "chord": "Right"
+   },
+   "ab10": null,
+   "consumer": "ST-K3 camera",
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Held: the camera scrolls right until the key is released."
+  },
+  {
+   "index": 73,
+   "command": "CAMERA_RESET",
+   "gadget": "IDC_EDIT_CAMERA_RESET",
+   "page": 4,
+   "default": {
+    "vk": 35,
+    "modifier": 0,
+    "chord": "End"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: resets the camera."
+  },
+  {
+   "index": 74,
+   "command": "CAMERA_CENTER",
+   "gadget": "IDC_EDIT_CAMERA_CENTER",
+   "page": 4,
+   "default": {
+    "vk": 33,
+    "modifier": 0,
+    "chord": "PageUp"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: centres the camera."
+  },
+  {
+   "index": 75,
+   "command": "CAMERA_HOME",
+   "gadget": "IDC_EDIT_CAMERA_HOME",
+   "page": 4,
+   "default": {
+    "vk": 36,
+    "modifier": 0,
+    "chord": "Home"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Galactic: jumps to the home planet. Tactical: returns the camera to its home view."
+  },
+  {
+   "index": 76,
+   "command": "TACTICAL_OVERVIEW",
+   "gadget": "IDC_EDIT_TACTICAL_OVERVIEW",
+   "page": 4,
+   "default": {
+    "vk": 45,
+    "modifier": 0,
+    "chord": "Insert"
+   },
+   "ab10": null,
+   "consumer": "tactical overview",
+   "evidence": [
+    "registry",
+    "rc",
+    "st-k"
+   ]
+  },
+  {
+   "index": 77,
+   "command": "TETHER_CAMERA",
+   "gadget": "IDC_EDIT_TETHER_CAMERA",
+   "page": 4,
+   "default": {
+    "vk": 145,
+    "modifier": 0,
+    "chord": "ScrollLock"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: tethers the camera to the selection (it follows the unit); pressed again it releases."
+  },
+  {
+   "index": 78,
+   "command": "BATTLE_CAM",
+   "gadget": "IDC_EDIT_BATTLE_CAM",
+   "page": 4,
+   "default": {
+    "vk": 32,
+    "modifier": 0,
+    "chord": "Space"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Release toggles the battle cinematic camera where the tutorial allows it; held during that camera it holds the current shot."
+  },
+  {
+   "index": 79,
+   "command": "CINEMATIC_PREVIEW",
+   "gadget": "IDC_EDIT_CINEMATIC_PREVIEW",
+   "page": 4,
+   "default": {
+    "vk": 67,
+    "modifier": 0,
+    "chord": "C"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Toggles the cinematic unit preview."
+  },
+  {
+   "index": 80,
+   "command": "SCREEN_SHOT",
+   "gadget": "IDC_EDIT_SCREEN_SHOT",
+   "page": 4,
+   "default": {
+    "vk": 123,
+    "modifier": 0,
+    "chord": "F12"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Takes a screenshot."
+  },
+  {
+   "index": 81,
+   "command": "QUICK_SAVE",
+   "gadget": "IDC_EDIT_QUICK_SAVE",
+   "page": 4,
+   "default": {
+    "vk": 117,
+    "modifier": 0,
+    "chord": "F6"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Quick save."
+  },
+  {
+   "index": 82,
+   "command": "QUICK_LOAD",
+   "gadget": "IDC_EDIT_QUICK_LOAD",
+   "page": 4,
+   "default": {
+    "vk": 116,
+    "modifier": 0,
+    "chord": "F5"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Quick load."
+  },
+  {
+   "index": 83,
+   "command": "MISSION_HOLOCRON",
+   "gadget": "IDC_EDIT_MISSION_HOLOCRON",
+   "page": 4,
+   "default": {
+    "vk": 9,
+    "modifier": 0,
+    "chord": "Tab"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: toggles the objectives display. Galactic: opens the mission summary."
+  },
+  {
+   "index": 84,
+   "command": "TAUNT_ONE",
+   "gadget": "IDC_EDIT_TAUNT_ONE",
+   "page": 4,
+   "default": {
+    "vk": 97,
+    "modifier": 0,
+    "chord": "Num1"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Multiplayer: plays taunt 1 to all players."
+  },
+  {
+   "index": 85,
+   "command": "TAUNT_TWO",
+   "gadget": "IDC_EDIT_TAUNT_TWO",
+   "page": 4,
+   "default": {
+    "vk": 98,
+    "modifier": 0,
+    "chord": "Num2"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Multiplayer: plays taunt 2 to all players."
+  },
+  {
+   "index": 86,
+   "command": "TAUNT_THREE",
+   "gadget": "IDC_EDIT_TAUNT_THREE",
+   "page": 4,
+   "default": {
+    "vk": 99,
+    "modifier": 0,
+    "chord": "Num3"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Multiplayer: plays taunt 3 to all players."
+  },
+  {
+   "index": 87,
+   "command": "GIVE_CREDITS",
+   "gadget": "IDC_EDIT_GIVE_CREDITS",
+   "page": 4,
+   "default": {
+    "vk": 89,
+    "modifier": 1,
+    "chord": "Shift+Y"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Multiplayer: gives credits to teammates (network order) with its sound."
+  },
+  {
+   "index": 88,
+   "command": "TOGGLE_INTERFACE",
+   "gadget": "IDC_EDIT_TOGGLE_INTERFACE",
+   "page": 4,
+   "default": {
+    "vk": 73,
+    "modifier": 0,
+    "chord": "I"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Tactical: toggles the command bar and the radar map together."
+  },
+  {
+   "index": 89,
+   "command": "TOGGLE_PLAYER_LIST",
+   "gadget": "IDC_EDIT_TOGGLE_PLAYER_LIST",
+   "page": 4,
+   "default": {
+    "vk": 80,
+    "modifier": 0,
+    "chord": "P"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Shows the player list (the console players command)."
+  },
+  {
+   "index": 90,
+   "command": "LUCKY_SHOT",
+   "gadget": "IDC_EDIT_LUCKY_SHOT",
+   "page": 5,
+   "default": {
+    "vk": 75,
+    "modifier": 3,
+    "chord": "Alt+K"
+   },
+   "ab10": "LUCKY_SHOT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 91,
+   "command": "CALL_WINGMEN",
+   "gadget": "IDC_EDIT_CALL_WINGMEN",
+   "page": 5,
+   "default": {
+    "vk": 87,
+    "modifier": 3,
+    "chord": "Alt+W"
+   },
+   "ab10": "REPLENISH_WINGMEN",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 92,
+   "command": "FORCE_CRUSH",
+   "gadget": "IDC_EDIT_FORCE_CRUSH",
+   "page": 5,
+   "default": {
+    "vk": 72,
+    "modifier": 3,
+    "chord": "Alt+H"
+   },
+   "ab10": "FORCE_TELEKINESIS",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 93,
+   "command": "FORCE_PUSH",
+   "gadget": "IDC_EDIT_FORCE_PUSH",
+   "page": 5,
+   "default": {
+    "vk": 80,
+    "modifier": 3,
+    "chord": "Alt+P"
+   },
+   "ab10": "FORCE_WHIRLWIND",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 94,
+   "command": "FORCE_LIGHTNING",
+   "gadget": "IDC_EDIT_FORCE_LIGHTNING",
+   "page": 5,
+   "default": {
+    "vk": 76,
+    "modifier": 3,
+    "chord": "Alt+L"
+   },
+   "ab10": "FORCE_LIGHTNING",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 95,
+   "command": "FORCE_CORRUPT",
+   "gadget": "IDC_EDIT_FORCE_CORRUPT",
+   "page": 5,
+   "default": {
+    "vk": 79,
+    "modifier": 3,
+    "chord": "Alt+O"
+   },
+   "ab10": "AREA_EFFECT_CONVERT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 96,
+   "command": "FORCE_PROTECT",
+   "gadget": "IDC_EDIT_FORCE_PROTECT",
+   "page": 5,
+   "default": {
+    "vk": 90,
+    "modifier": 3,
+    "chord": "Alt+Z"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Presses the targeted invulnerability ability button (no AB-10 row)."
+  },
+  {
+   "index": 97,
+   "command": "CAPTURE_VEHICLE",
+   "gadget": "IDC_EDIT_CAPTURE_VEHICLE",
+   "page": 5,
+   "default": {
+    "vk": 86,
+    "modifier": 3,
+    "chord": "Alt+V"
+   },
+   "ab10": "CAPTURE_VEHICLE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 98,
+   "command": "EJECT_VEHICLE_THIEF",
+   "gadget": "IDC_EDIT_EJECT_VEHICLE_THIEF",
+   "page": 5,
+   "default": {
+    "vk": 89,
+    "modifier": 3,
+    "chord": "Alt+Y"
+   },
+   "ab10": "EJECT_VEHICLE_THIEF",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 99,
+   "command": "PROTON_BEAM",
+   "gadget": "IDC_EDIT_PROTON_BEAM",
+   "page": 5,
+   "default": {
+    "vk": 88,
+    "modifier": 3,
+    "chord": "Alt+X"
+   },
+   "ab10": "ENERGY_WEAPON",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 100,
+   "command": "SEISMIC_CHARGE",
+   "gadget": "IDC_EDIT_SEISMIC_CHARGE",
+   "page": 5,
+   "default": {
+    "vk": 77,
+    "modifier": 3,
+    "chord": "Alt+M"
+   },
+   "ab10": "HARMONIC_BOMB",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 101,
+   "command": "WEAKEN",
+   "gadget": "IDC_EDIT_WEAKEN",
+   "page": 5,
+   "default": {
+    "vk": 219,
+    "modifier": 3,
+    "chord": "Alt+["
+   },
+   "ab10": "WEAKEN_ENEMY",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 102,
+   "command": "INVULNERABILITY",
+   "gadget": "IDC_EDIT_INVULNERABILITY",
+   "page": 5,
+   "default": {
+    "vk": 221,
+    "modifier": 3,
+    "chord": "Alt+]"
+   },
+   "ab10": "INVULNERABILITY",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 103,
+   "command": "AOE_STUN",
+   "gadget": "IDC_EDIT_AOE_STUN",
+   "page": 5,
+   "default": {
+    "vk": 191,
+    "modifier": 3,
+    "chord": "Alt+/"
+   },
+   "ab10": "AREA_EFFECT_STUN",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 104,
+   "command": "COMMAND_TURRET",
+   "gadget": "IDC_EDIT_COMMAND_TURRET",
+   "page": 5,
+   "default": {
+    "vk": 188,
+    "modifier": 3,
+    "chord": "Alt+,"
+   },
+   "ab10": "TARGETED_HACK",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 105,
+   "command": "REPAIR_VEHICLE",
+   "gadget": "IDC_EDIT_REPAIR_VEHICLE",
+   "page": 5,
+   "default": {
+    "vk": 190,
+    "modifier": 3,
+    "chord": "Alt+."
+   },
+   "ab10": "TARGETED_REPAIR",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 106,
+   "command": "FLAME_THROWER",
+   "gadget": "IDC_EDIT_FLAME_THROWER",
+   "page": 5,
+   "default": {
+    "vk": 74,
+    "modifier": 3,
+    "chord": "Alt+J"
+   },
+   "ab10": "FLAME_THROWER",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 107,
+   "command": "REDIRECT_FIREPOWER",
+   "gadget": "IDC_EDIT_REDIRECT_FIREPOWER",
+   "page": 5,
+   "default": {
+    "vk": 186,
+    "modifier": 3,
+    "chord": "Alt+;"
+   },
+   "ab10": "CONCENTRATE_FIRE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 108,
+   "command": "LIGHTSABER_THROW",
+   "gadget": "IDC_EDIT_LIGHTSABER_THROW",
+   "page": 5,
+   "default": {
+    "vk": 84,
+    "modifier": 3,
+    "chord": "Alt+T"
+   },
+   "ab10": "SABER_THROW",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 109,
+   "command": "HERO_CLOAK",
+   "gadget": "IDC_EDIT_HERO_CLOAK",
+   "page": 5,
+   "default": {
+    "vk": 67,
+    "modifier": 3,
+    "chord": "Alt+C"
+   },
+   "ab10": "FORCE_CLOAK",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 110,
+   "command": "FORCE_CONFUSE",
+   "gadget": "IDC_EDIT_FORCE_CONFUSE",
+   "page": 5,
+   "default": {
+    "vk": 85,
+    "modifier": 3,
+    "chord": "Alt+U"
+   },
+   "ab10": "FORCE_CONFUSE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 111,
+   "command": "FORCE_SIGHT",
+   "gadget": "IDC_EDIT_FORCE_SIGHT",
+   "page": 5,
+   "default": {
+    "vk": 83,
+    "modifier": 3,
+    "chord": "Alt+S"
+   },
+   "ab10": "FORCE_SIGHT",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 112,
+   "command": "BERSERKER",
+   "gadget": "IDC_EDIT_BERSERKER",
+   "page": 5,
+   "default": {
+    "vk": 69,
+    "modifier": 3,
+    "chord": "Alt+E"
+   },
+   "ab10": "BERSERKER",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 113,
+   "command": "CONTAMINATE",
+   "gadget": "IDC_EDIT_CONTAMINATE",
+   "page": 5,
+   "default": {
+    "vk": 189,
+    "modifier": 3,
+    "chord": "Alt+-"
+   },
+   "ab10": null,
+   "consumer": null,
+   "evidence": [
+    "registry",
+    "rc",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B",
+    "GQ-9031-C"
+   ],
+   "retail": "Presses the radioactive contaminate ability button (no AB-10 row)."
+  },
+  {
+   "index": 114,
+   "command": "INFECTION",
+   "gadget": "IDC_EDIT_INFECTION",
+   "page": 5,
+   "default": {
+    "vk": 73,
+    "modifier": 3,
+    "chord": "Alt+I"
+   },
+   "ab10": "INFECTION",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 115,
+   "command": "DRAIN_LIFE",
+   "gadget": "IDC_EDIT_DRAIN_LIFE",
+   "page": 5,
+   "default": {
+    "vk": 68,
+    "modifier": 3,
+    "chord": "Alt+D"
+   },
+   "ab10": "DRAIN_LIFE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 116,
+   "command": "SUMMON_RANCOR",
+   "gadget": "IDC_EDIT_SUMMON_RANCOR",
+   "page": 5,
+   "default": {
+    "vk": 82,
+    "modifier": 3,
+    "chord": "Alt+R"
+   },
+   "ab10": "SUMMON",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 117,
+   "command": "BLAST",
+   "gadget": "IDC_EDIT_BLAST",
+   "page": 5,
+   "default": {
+    "vk": 71,
+    "modifier": 3,
+    "chord": "Alt+G"
+   },
+   "ab10": "BLAST",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 118,
+   "command": "SHIELD_FLARE",
+   "gadget": "IDC_EDIT_SHIELD_FLARE",
+   "page": 5,
+   "default": {
+    "vk": 70,
+    "modifier": 3,
+    "chord": "Alt+F"
+   },
+   "ab10": "SHIELD_FLARE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 119,
+   "command": "SONIC_STUN",
+   "gadget": "IDC_EDIT_SONIC_STUN",
+   "page": 5,
+   "default": {
+    "vk": 78,
+    "modifier": 3,
+    "chord": "Alt+N"
+   },
+   "ab10": "STUN",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 120,
+   "command": "BRIBE",
+   "gadget": "IDC_EDIT_BRIBE",
+   "page": 5,
+   "default": {
+    "vk": 66,
+    "modifier": 3,
+    "chord": "Alt+B"
+   },
+   "ab10": "TACTICAL_BRIBE",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 121,
+   "command": "ASSAULT",
+   "gadget": "IDC_EDIT_ASSAULT",
+   "page": 5,
+   "default": {
+    "vk": 65,
+    "modifier": 3,
+    "chord": "Alt+A"
+   },
+   "ab10": "FULL_SALVO",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 122,
+   "command": "SENSOR_JAM",
+   "gadget": "IDC_EDIT_SENSOR_JAM",
+   "page": 5,
+   "default": {
+    "vk": 81,
+    "modifier": 3,
+    "chord": "Alt+Q"
+   },
+   "ab10": "SENSOR_JAMMING",
+   "consumer": "AB-10",
+   "evidence": [
+    "registry",
+    "rc",
+    "ab10"
+   ]
+  },
+  {
+   "index": 123,
+   "command": "GROUP_1_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 49,
+    "modifier": 2,
+    "chord": "Ctrl+1"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 1."
+  },
+  {
+   "index": 124,
+   "command": "GROUP_2_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 50,
+    "modifier": 2,
+    "chord": "Ctrl+2"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 2."
+  },
+  {
+   "index": 125,
+   "command": "GROUP_3_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 51,
+    "modifier": 2,
+    "chord": "Ctrl+3"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 3."
+  },
+  {
+   "index": 126,
+   "command": "GROUP_4_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 52,
+    "modifier": 2,
+    "chord": "Ctrl+4"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 4."
+  },
+  {
+   "index": 127,
+   "command": "GROUP_5_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 53,
+    "modifier": 2,
+    "chord": "Ctrl+5"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 5."
+  },
+  {
+   "index": 128,
+   "command": "GROUP_6_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 54,
+    "modifier": 2,
+    "chord": "Ctrl+6"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 6."
+  },
+  {
+   "index": 129,
+   "command": "GROUP_7_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 55,
+    "modifier": 2,
+    "chord": "Ctrl+7"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 7."
+  },
+  {
+   "index": 130,
+   "command": "GROUP_8_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 56,
+    "modifier": 2,
+    "chord": "Ctrl+8"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 8."
+  },
+  {
+   "index": 131,
+   "command": "GROUP_9_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 57,
+    "modifier": 2,
+    "chord": "Ctrl+9"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 9."
+  },
+  {
+   "index": 132,
+   "command": "GROUP_0_ASSIGN",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 48,
+    "modifier": 2,
+    "chord": "Ctrl+0"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Assigns the selection to group 0."
+  },
+  {
+   "index": 133,
+   "command": "GROUP_1_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 49,
+    "modifier": 1,
+    "chord": "Shift+1"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 1 to the selection."
+  },
+  {
+   "index": 134,
+   "command": "GROUP_2_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 50,
+    "modifier": 1,
+    "chord": "Shift+2"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 2 to the selection."
+  },
+  {
+   "index": 135,
+   "command": "GROUP_3_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 51,
+    "modifier": 1,
+    "chord": "Shift+3"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 3 to the selection."
+  },
+  {
+   "index": 136,
+   "command": "GROUP_4_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 52,
+    "modifier": 1,
+    "chord": "Shift+4"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 4 to the selection."
+  },
+  {
+   "index": 137,
+   "command": "GROUP_5_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 53,
+    "modifier": 1,
+    "chord": "Shift+5"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 5 to the selection."
+  },
+  {
+   "index": 138,
+   "command": "GROUP_6_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 54,
+    "modifier": 1,
+    "chord": "Shift+6"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 6 to the selection."
+  },
+  {
+   "index": 139,
+   "command": "GROUP_7_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 55,
+    "modifier": 1,
+    "chord": "Shift+7"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 7 to the selection."
+  },
+  {
+   "index": 140,
+   "command": "GROUP_8_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 56,
+    "modifier": 1,
+    "chord": "Shift+8"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 8 to the selection."
+  },
+  {
+   "index": 141,
+   "command": "GROUP_9_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 57,
+    "modifier": 1,
+    "chord": "Shift+9"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 9 to the selection."
+  },
+  {
+   "index": 142,
+   "command": "GROUP_0_ADD_TO_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 48,
+    "modifier": 1,
+    "chord": "Shift+0"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds group 0 to the selection."
+  },
+  {
+   "index": 143,
+   "command": "GROUP_1_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 49,
+    "modifier": 3,
+    "chord": "Alt+1"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 1."
+  },
+  {
+   "index": 144,
+   "command": "GROUP_2_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 50,
+    "modifier": 3,
+    "chord": "Alt+2"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 2."
+  },
+  {
+   "index": 145,
+   "command": "GROUP_3_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 51,
+    "modifier": 3,
+    "chord": "Alt+3"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 3."
+  },
+  {
+   "index": 146,
+   "command": "GROUP_4_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 52,
+    "modifier": 3,
+    "chord": "Alt+4"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 4."
+  },
+  {
+   "index": 147,
+   "command": "GROUP_5_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 53,
+    "modifier": 3,
+    "chord": "Alt+5"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 5."
+  },
+  {
+   "index": 148,
+   "command": "GROUP_6_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 54,
+    "modifier": 3,
+    "chord": "Alt+6"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 6."
+  },
+  {
+   "index": 149,
+   "command": "GROUP_7_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 55,
+    "modifier": 3,
+    "chord": "Alt+7"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 7."
+  },
+  {
+   "index": 150,
+   "command": "GROUP_8_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 56,
+    "modifier": 3,
+    "chord": "Alt+8"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 8."
+  },
+  {
+   "index": 151,
+   "command": "GROUP_9_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 57,
+    "modifier": 3,
+    "chord": "Alt+9"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 9."
+  },
+  {
+   "index": 152,
+   "command": "GROUP_0_ADD_SELECTION",
+   "gadget": null,
+   "page": null,
+   "default": {
+    "vk": 48,
+    "modifier": 3,
+    "chord": "Alt+0"
+   },
+   "ab10": null,
+   "consumer": "G-1",
+   "evidence": [
+    "registry",
+    "g-1",
+    "dbg"
+   ],
+   "debug_query": [
+    "GQ-9031-A",
+    "GQ-9031-B"
+   ],
+   "retail": "Adds the selection to group 0."
+  }
+ ],
+ "eaw": {
+  "count": 119,
+  "note": "Not imported (KM-I1). foc_index gives the shifted FoC entry; EaW ability rows 23..65 have none.",
+  "entries": [
+   {
+    "index": 0,
+    "foc_index": 0,
+    "chord": "1"
+   },
+   {
+    "index": 1,
+    "foc_index": 1,
+    "chord": "2"
+   },
+   {
+    "index": 2,
+    "foc_index": 2,
+    "chord": "3"
+   },
+   {
+    "index": 3,
+    "foc_index": 3,
+    "chord": "4"
+   },
+   {
+    "index": 4,
+    "foc_index": 4,
+    "chord": "5"
+   },
+   {
+    "index": 5,
+    "foc_index": 5,
+    "chord": "6"
+   },
+   {
+    "index": 6,
+    "foc_index": 6,
+    "chord": "7"
+   },
+   {
+    "index": 7,
+    "foc_index": 7,
+    "chord": "8"
+   },
+   {
+    "index": 8,
+    "foc_index": 8,
+    "chord": "9"
+   },
+   {
+    "index": 9,
+    "foc_index": 9,
+    "chord": "0"
+   },
+   {
+    "index": 10,
+    "foc_index": 10,
+    "chord": "Ctrl+A"
+   },
+   {
+    "index": 11,
+    "foc_index": 11,
+    "chord": "Ctrl+Q"
+   },
+   {
+    "index": 12,
+    "foc_index": 12,
+    "chord": "F"
+   },
+   {
+    "index": 13,
+    "foc_index": 13,
+    "chord": "D"
+   },
+   {
+    "index": 14,
+    "foc_index": 14,
+    "chord": "G"
+   },
+   {
+    "index": 15,
+    "foc_index": 15,
+    "chord": "A"
+   },
+   {
+    "index": 16,
+    "foc_index": 16,
+    "chord": "S"
+   },
+   {
+    "index": 17,
+    "foc_index": 17,
+    "chord": "M"
+   },
+   {
+    "index": 18,
+    "foc_index": 18,
+    "chord": "W"
+   },
+   {
+    "index": 19,
+    "foc_index": 19,
+    "chord": "E"
+   },
+   {
+    "index": 20,
+    "foc_index": 20,
+    "chord": "R"
+   },
+   {
+    "index": 21,
+    "foc_index": 21,
+    "chord": "B"
+   },
+   {
+    "index": 22,
+    "foc_index": 22,
+    "chord": "Ctrl+W"
+   },
+   {
+    "index": 23,
+    "foc_index": null,
+    "chord": "Ctrl+C"
+   },
+   {
+    "index": 24,
+    "foc_index": null,
+    "chord": "Ctrl+F"
+   },
+   {
+    "index": 25,
+    "foc_index": null,
+    "chord": "Ctrl+L"
+   },
+   {
+    "index": 26,
+    "foc_index": null,
+    "chord": "Ctrl+R"
+   },
+   {
+    "index": 27,
+    "foc_index": null,
+    "chord": "H"
+   },
+   {
+    "index": 28,
+    "foc_index": null,
+    "chord": "Ctrl+P"
+   },
+   {
+    "index": 29,
+    "foc_index": null,
+    "chord": "Ctrl+D"
+   },
+   {
+    "index": 30,
+    "foc_index": null,
+    "chord": "Ctrl+Z"
+   },
+   {
+    "index": 31,
+    "foc_index": null,
+    "chord": "Ctrl+T"
+   },
+   {
+    "index": 32,
+    "foc_index": null,
+    "chord": "Ctrl+J"
+   },
+   {
+    "index": 33,
+    "foc_index": null,
+    "chord": "Ctrl+V"
+   },
+   {
+    "index": 34,
+    "foc_index": null,
+    "chord": "Ctrl+E"
+   },
+   {
+    "index": 35,
+    "foc_index": null,
+    "chord": "K"
+   },
+   {
+    "index": 36,
+    "foc_index": null,
+    "chord": "Ctrl+K"
+   },
+   {
+    "index": 37,
+    "foc_index": null,
+    "chord": "Ctrl+S"
+   },
+   {
+    "index": 38,
+    "foc_index": null,
+    "chord": "Ctrl+G"
+   },
+   {
+    "index": 39,
+    "foc_index": null,
+    "chord": "Q"
+   },
+   {
+    "index": 40,
+    "foc_index": null,
+    "chord": "Ctrl+O"
+   },
+   {
+    "index": 41,
+    "foc_index": null,
+    "chord": "Ctrl+Y"
+   },
+   {
+    "index": 42,
+    "foc_index": null,
+    "chord": "Ctrl+U"
+   },
+   {
+    "index": 43,
+    "foc_index": null,
+    "chord": "Ctrl+B"
+   },
+   {
+    "index": 44,
+    "foc_index": null,
+    "chord": "Ctrl+X"
+   },
+   {
+    "index": 45,
+    "foc_index": null,
+    "chord": "Ctrl+H"
+   },
+   {
+    "index": 46,
+    "foc_index": null,
+    "chord": "Ctrl+M"
+   },
+   {
+    "index": 47,
+    "foc_index": null,
+    "chord": "Ctrl+N"
+   },
+   {
+    "index": 48,
+    "foc_index": null,
+    "chord": "Shift+O"
+   },
+   {
+    "index": 49,
+    "foc_index": null,
+    "chord": "Shift+K"
+   },
+   {
+    "index": 50,
+    "foc_index": null,
+    "chord": "Shift+G"
+   },
+   {
+    "index": 51,
+    "foc_index": null,
+    "chord": "Shift+B"
+   },
+   {
+    "index": 52,
+    "foc_index": null,
+    "chord": "Shift+H"
+   },
+   {
+    "index": 53,
+    "foc_index": null,
+    "chord": "Shift+E"
+   },
+   {
+    "index": 54,
+    "foc_index": null,
+    "chord": "Shift+L"
+   },
+   {
+    "index": 55,
+    "foc_index": null,
+    "chord": "Shift+M"
+   },
+   {
+    "index": 56,
+    "foc_index": null,
+    "chord": "Shift+W"
+   },
+   {
+    "index": 57,
+    "foc_index": null,
+    "chord": "Shift+T"
+   },
+   {
+    "index": 58,
+    "foc_index": null,
+    "chord": "Shift+P"
+   },
+   {
+    "index": 59,
+    "foc_index": null,
+    "chord": "Shift+C"
+   },
+   {
+    "index": 60,
+    "foc_index": null,
+    "chord": "Shift+S"
+   },
+   {
+    "index": 61,
+    "foc_index": null,
+    "chord": "Shift+R"
+   },
+   {
+    "index": 62,
+    "foc_index": null,
+    "chord": "Shift+I"
+   },
+   {
+    "index": 63,
+    "foc_index": null,
+    "chord": "Shift+X"
+   },
+   {
+    "index": 64,
+    "foc_index": null,
+    "chord": "Shift+Z"
+   },
+   {
+    "index": 65,
+    "foc_index": null,
+    "chord": "Shift+D"
+   },
+   {
+    "index": 66,
+    "foc_index": 67,
+    "chord": "NumMinus"
+   },
+   {
+    "index": 67,
+    "foc_index": 68,
+    "chord": "Enter"
+   },
+   {
+    "index": 68,
+    "foc_index": 69,
+    "chord": "Up"
+   },
+   {
+    "index": 69,
+    "foc_index": 70,
+    "chord": "Down"
+   },
+   {
+    "index": 70,
+    "foc_index": 71,
+    "chord": "Left"
+   },
+   {
+    "index": 71,
+    "foc_index": 72,
+    "chord": "Right"
+   },
+   {
+    "index": 72,
+    "foc_index": 73,
+    "chord": "End"
+   },
+   {
+    "index": 73,
+    "foc_index": 74,
+    "chord": "PageUp"
+   },
+   {
+    "index": 74,
+    "foc_index": 75,
+    "chord": "Home"
+   },
+   {
+    "index": 75,
+    "foc_index": 76,
+    "chord": "Insert"
+   },
+   {
+    "index": 76,
+    "foc_index": 77,
+    "chord": "ScrollLock"
+   },
+   {
+    "index": 77,
+    "foc_index": 78,
+    "chord": "Space"
+   },
+   {
+    "index": 78,
+    "foc_index": 79,
+    "chord": "C"
+   },
+   {
+    "index": 79,
+    "foc_index": 80,
+    "chord": "F12"
+   },
+   {
+    "index": 80,
+    "foc_index": 81,
+    "chord": "F6"
+   },
+   {
+    "index": 81,
+    "foc_index": 82,
+    "chord": "F5"
+   },
+   {
+    "index": 82,
+    "foc_index": 83,
+    "chord": "Tab"
+   },
+   {
+    "index": 83,
+    "foc_index": 84,
+    "chord": "Num1"
+   },
+   {
+    "index": 84,
+    "foc_index": 85,
+    "chord": "Num2"
+   },
+   {
+    "index": 85,
+    "foc_index": 86,
+    "chord": "Num3"
+   },
+   {
+    "index": 86,
+    "foc_index": 87,
+    "chord": "Shift+Y"
+   },
+   {
+    "index": 87,
+    "foc_index": 88,
+    "chord": "I"
+   },
+   {
+    "index": 88,
+    "foc_index": 89,
+    "chord": "P"
+   },
+   {
+    "index": 89,
+    "foc_index": 123,
+    "chord": "Ctrl+1"
+   },
+   {
+    "index": 90,
+    "foc_index": 124,
+    "chord": "Ctrl+2"
+   },
+   {
+    "index": 91,
+    "foc_index": 125,
+    "chord": "Ctrl+3"
+   },
+   {
+    "index": 92,
+    "foc_index": 126,
+    "chord": "Ctrl+4"
+   },
+   {
+    "index": 93,
+    "foc_index": 127,
+    "chord": "Ctrl+5"
+   },
+   {
+    "index": 94,
+    "foc_index": 128,
+    "chord": "Ctrl+6"
+   },
+   {
+    "index": 95,
+    "foc_index": 129,
+    "chord": "Ctrl+7"
+   },
+   {
+    "index": 96,
+    "foc_index": 130,
+    "chord": "Ctrl+8"
+   },
+   {
+    "index": 97,
+    "foc_index": 131,
+    "chord": "Ctrl+9"
+   },
+   {
+    "index": 98,
+    "foc_index": 132,
+    "chord": "Ctrl+0"
+   },
+   {
+    "index": 99,
+    "foc_index": 133,
+    "chord": "Shift+1"
+   },
+   {
+    "index": 100,
+    "foc_index": 134,
+    "chord": "Shift+2"
+   },
+   {
+    "index": 101,
+    "foc_index": 135,
+    "chord": "Shift+3"
+   },
+   {
+    "index": 102,
+    "foc_index": 136,
+    "chord": "Shift+4"
+   },
+   {
+    "index": 103,
+    "foc_index": 137,
+    "chord": "Shift+5"
+   },
+   {
+    "index": 104,
+    "foc_index": 138,
+    "chord": "Shift+6"
+   },
+   {
+    "index": 105,
+    "foc_index": 139,
+    "chord": "Shift+7"
+   },
+   {
+    "index": 106,
+    "foc_index": 140,
+    "chord": "Shift+8"
+   },
+   {
+    "index": 107,
+    "foc_index": 141,
+    "chord": "Shift+9"
+   },
+   {
+    "index": 108,
+    "foc_index": 142,
+    "chord": "Shift+0"
+   },
+   {
+    "index": 109,
+    "foc_index": 143,
+    "chord": "Alt+1"
+   },
+   {
+    "index": 110,
+    "foc_index": 144,
+    "chord": "Alt+2"
+   },
+   {
+    "index": 111,
+    "foc_index": 145,
+    "chord": "Alt+3"
+   },
+   {
+    "index": 112,
+    "foc_index": 146,
+    "chord": "Alt+4"
+   },
+   {
+    "index": 113,
+    "foc_index": 147,
+    "chord": "Alt+5"
+   },
+   {
+    "index": 114,
+    "foc_index": 148,
+    "chord": "Alt+6"
+   },
+   {
+    "index": 115,
+    "foc_index": 149,
+    "chord": "Alt+7"
+   },
+   {
+    "index": 116,
+    "foc_index": 150,
+    "chord": "Alt+8"
+   },
+   {
+    "index": 117,
+    "foc_index": 151,
+    "chord": "Alt+9"
+   },
+   {
+    "index": 118,
+    "foc_index": 152,
+    "chord": "Alt+0"
+   }
+  ]
+ }
+}

@@ -170,6 +170,21 @@ std::uint64_t save(platform::LiveGameSession& live, std::string name, bool quick
         && found->completed_tick == target, "save outcome separates capture from completed file");
     return token;
 }
+// #9031: a galactic speed set from an Options step is part of the saved clock: a restored game runs at the saved speed.
+void speed_step_roundtrip(std::size_t workers, const std::string& directory) {
+    auto initial = setup(); auto live = take(platform::LiveGameSession::start(initial, options(workers, directory)));
+    live->advance_to(2); expect(live->wait_for(2, 5s), "live galaxy reaches the speed order boundary");
+    live->set_galactic_speed_step({1}, 4);
+    live->advance_to(4); expect(live->wait_for(4, 5s), "the speed step order executes");
+    expect(live->frame().latest->clock().strategic_speed == platform::galactic_speed_step_factor(4)
+        && platform::galactic_speed_step_factor(4).raw() == 2 * Fixed::scale, "step 4 is the 2x galactic speed");
+    (void)save(*live, "speed-step");
+    auto prepared = take(live->prepare_load("speed-step", false));
+    auto restored = take(platform::LiveGameSession::start(std::move(prepared), options(workers, directory)));
+    expect(restored->frame().latest->clock().strategic_speed == platform::galactic_speed_step_factor(4),
+        "a restored game keeps the saved galactic speed");
+    live->stop(); restored->stop();
+}
 void galaxy_roundtrip(std::size_t workers, const std::string& directory) {
     auto initial = setup(); auto live = take(platform::LiveGameSession::start(initial, options(workers, directory)));
     live->advance_to(4); expect(live->wait_for(4, 5s), "live galaxy reaches save boundary");
@@ -385,7 +400,7 @@ void pending_roundtrip(std::size_t workers, const std::string& directory) {
     };
     services->configure = [fixture, content, admission](auto& game) {
         game.set_conflict_service(admission, content, {}, eawr::campaign::ScriptRequirement::none);
-        return game.queue_conflict(fixture.conflict, {campaign::ConflictRoute::pending_tactical, false, false});
+        return game.queue_conflict(fixture.conflict, {campaign::ConflictRoute::pending_tactical, false});
     };
     services->restore.content = content; services->restore.conflict_service = admission;
     services->restore.script_requirement = eawr::campaign::ScriptRequirement::none;
@@ -435,7 +450,7 @@ void prebattle_autosave(std::size_t workers, const std::string& directory) {
         auto services = std::make_shared<platform::CampaignServiceConfiguration>();
         services->configure = [fixture, content, admission](auto& game) {
             game.set_conflict_service(admission, content, {}, eawr::campaign::ScriptRequirement::none);
-            return game.queue_conflict(fixture.conflict, {campaign::ConflictRoute::pending_tactical, false, false});
+            return game.queue_conflict(fixture.conflict, {campaign::ConflictRoute::pending_tactical, false});
         };
         services->restore.content = content; services->restore.conflict_service = admission;
         services->restore.script_requirement = eawr::campaign::ScriptRequirement::none;
@@ -617,7 +632,7 @@ int case_galactic_live_save_tests(int argc, char** argv) {
         std::vector<std::vector<std::uint8_t>> reference_bytes;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             const auto root = (std::filesystem::path(directory) / std::to_string(workers)).string();
-            galaxy_roundtrip(workers, root); player_load(workers, root); pending_roundtrip(workers, root); prebattle_autosave(workers, root + "-prebattle"); child_roundtrip(workers, root);
+            galaxy_roundtrip(workers, root); speed_step_roundtrip(workers, root + "-speed"); player_load(workers, root); pending_roundtrip(workers, root); prebattle_autosave(workers, root + "-prebattle"); child_roundtrip(workers, root);
             disk_failure(workers, root); campaign_identity(workers, root); discovery_roundtrip(workers, root); mounted_mod_notes(workers, root);
             const auto bytes = saved_bytes(root);
             if (reference_bytes.empty()) reference_bytes = bytes;

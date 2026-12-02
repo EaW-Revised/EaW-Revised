@@ -165,6 +165,7 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 20 | tactical-host | a standalone battle's script host: Lua scheduler, routed script commands, routing cursors, native AI | skirmish saves, v1, below |
 | 21 | offer-pool | the one copy of every planet's production offer table | required, galaxy v56, [Offer pool](#offer-pool) |
 | 22 | battle-debug | a battle used debug commands: first tick, count, last inner opcode (marker for the Load list); written only when used | optional, standalone battle saves, v1 |
+| 23 | debug-console | the GC debug-used latch: first tick u64, count u32, last verb u16 (version 1) | optional, galaxy saves; ABSENT unless a debug command was applied, so a clean save's bytes are unchanged; inside the multiplayer-resume capture commitment when present (legacy EAWR-8377) |
 | 0x8000 | presentation-hints | camera and selection per seat; never hashed | player saves |
 | 0x8001 | live-input | deferred local orders and future command envelopes outside the completed simulation frontier | live player saves, v3; v4 when its two recordings reference the offer pool (every live save of a galaxy checkpoint) |
 | 0x8002 | campaign-identity | authored campaign/set/difficulty, saving seat/faction and optional custom startup economy/hero values (WGP-190) | player saves of authored campaigns, v2 |
@@ -312,7 +313,7 @@ Version 5 adds each member's own terrain detour (WLPA-69): a short temporary pat
 owned by the member's locomotor while a terrain contact is installed. The squad route is unchanged.
 Versions 1 to 5 are refused.
 
-### Child state (ID 11, version 4)
+### Child state (ID 11, version 8)
 
 New tactical saves include both the child log and the required child-state section. The log
 retains the setup, input frontier and replay history; the state restores the completed tick
@@ -322,7 +323,8 @@ An invalid child-state section is refused; it never falls back to re-simulation.
 The section uses explicit fixed-width little-endian fields, boolean bytes (0 or 1), u64
 container counts, presence bytes for optional values, and strictly ordered map keys. The
 field lists in `src/sim/tactical/checkpoint_fields_internal.hpp` and the owning accessors in
-`checkpoint_access_internal.hpp` define version 4. Raw object memory, padding and pointer
+`checkpoint_access_internal.hpp` define the current version (`child_state_section_version` in
+`include/eawr/checkpoint/tactical.hpp`); a reader requires that exact version. Raw object memory, padding and pointer
 values are excluded. A field-order change requires a section-version change after release.
 The current field list includes
 `AbilityState::stealth_end`, the independent cloak deadline sampled from
@@ -403,7 +405,7 @@ recipe (by default 120 ticks before the scene's measurement window) and keeps th
 
 ## Restore is validate-then-swap
 
-### Galactic composition (section versions 3)
+### Galactic composition
 
 `include/eawr/checkpoint/game.hpp` composes the galaxy and the child lifecycle in the
 same container. Session, seats, players, planets, fleets, production, conflicts, victory,
@@ -412,14 +414,17 @@ have their independent version 1. Earlier project section versions are refused.
 The players and fleets sections reuse the galaxy's
 canonical state bytes. Planets begins with u64-length-prefixed planets and routes
 blobs and then the enabled graph/control/observer/economy-corruption payloads.
-Galaxy sections are version **7**: the planets DTO ends with always-framed
+The current galaxy section version is **62** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
+with galactic rules **7**, GC state encoding **25** (domain `eawr-galactic-state-v14`) and galactic replay
+format **15**; the per-version notes below say what each version added. Since galaxy section
+version **7** the planets DTO ends with always-framed
 conditional state-section **18** explicit invasion queue followed by state-section
 **19** authoritative AI planet access. Access stores its generation and the complete
 ordered planet restriction/local-reveal table; it is restored before native AI owners.
 The invasion queue is rebuilt
 from native effect kind **10** in replay tag **16**, then verified against the
 saved bytes. Older galaxy section versions are refused. Child section versions
-retain their existing ownership; the child-host payload is version **4**.
+retain their existing ownership; the child-host payload is version **5**.
 The seats section retains the existing 16-byte DTO; explicit human sides are also retained
 in the canonical galaxy session blob, so the tactical seats format does not change.
 
@@ -434,7 +439,7 @@ prologues, each with tick u64, seat u32, sequence u64 and a u64-length-prefixed 
 of the typed post-load command. These prologues execute at the barrier before player input
 and do not consume a submission cursor or advance time.
 
-Seats admitted into a loaded multiplayer save, and departed seats taken back by a joining player (legacy EAWR-7869, EAWR-7876), are recorded as further load prologues. They are not in the list above: when a save holds any, a tail follows the timeline fields of the session section, with a u32 count (at most sixteen) and rows of tick u64, seat u32 (the new seat, or the departed seat taken back), sequence u64, session opcode u16 (19 admit a seat, 12 take a departed seat back) and a u64-length-prefixed payload (admit: three u32, faction, lobby slot, human side; take back: empty). A save that admitted no seat has no tail, so its bytes are unchanged. On load the rows merge back into the prologue list by tick.
+Seats admitted into a loaded multiplayer save, departed seats taken back by a joining player, and saved human seats that no player holds at load (legacy EAWR-7869, EAWR-7876, EAWR-8890), are recorded as further load prologues. They are not in the list above: when a save holds any, a tail follows the timeline fields of the session section, with a u32 count (at most twenty-four) and rows of tick u64, seat u32 (the new seat, or the departed seat taken back), sequence u64, session opcode u16 (19 admit a seat, 12 take a departed seat back, 11 leave: an unclaimed saved human seat departs) and a u64-length-prefixed payload (admit: three u32, faction, lobby slot, human side; take back and leave: empty). A save that admitted no seat has no tail, so its bytes are unchanged. On load the rows merge back into the prologue list by tick.
 
 Conflicts holds a u32 count, then entry tick u64 and a u64-length-prefixed conflict record
 for each entry. The record stores the stable IDs, force order/roles, effective battle seats,
@@ -541,7 +546,7 @@ so those entries stay until then.
 
 ### Story plot state (galaxy v35)
 
-The campaign owner blob requires format 7 (each objective stores its suggestion as a Boolean and the owner's objective list is followed by the objective numbering counter, i64; older owner blobs are refused) (legacy EAWR-236). After the auto-resolve resolver bytes it ends with an optional story state
+The campaign owner blob requires format 8; older owner blobs are refused. Format 7 (legacy EAWR-236): each objective stores its suggestion as a Boolean and the owner's objective list is followed by the objective numbering counter, i64. Format 8 (story intake, 2026-12-01): the story state below always carries, after the flag table, the Lua event edits (WST-56), the TRIGGER_AI flags, the event counters (WST-32/34/35) and the speech queue (the last issued line id u64, kill count u64, then each line's id u64, owning player and name; WST-110), with no optional tails after the goals; and the owner scalar fields end with the pending story battle (optional: planet, invader, defender, map, plot, option bytes; WST-50), the skipped battle-end flag (WST-114) and the pending land mission (optional: request u64, planet, invader, defender, attacker faction, plot; WST-123). A save without story plots must have those three empty. After the auto-resolve resolver bytes it ends with an optional story state
 (presence byte, then): the started flag, the story clock (Q24), the trigger sequence (u64), the sub-plots in table order
 (name, owning player, active flag, then every event by name with its triggered, active and disabled flags, start time,
 elapsed accumulator and last-seen time, tech-level primed flag and inactivity stamp) and the flag table (name to i64, names
@@ -570,7 +575,7 @@ checkpoint contracts compare its hash and canonical world components with indepe
 loads on 1/2/4/8 workers and continue for 90 ticks. Production loads always use direct import.
 
 A live child appends an optional presence-marked host payload to galaxy scripts section 9 v5;
-without a child this section's bytes remain unchanged. The tail begins with u32 child-host version **4**, the
+without a child this section's bytes remain unchanged. The tail begins with u32 child-host version **5**, the
 child mode timeline value u32 (0..5) and the parent tick u64 at which that timeline was last serviced (it lags
 the parent across save-only and paused barriers and is restored, never derived from the parent clock), then the child
 completed tick u64 and a u64-length-prefixed scheduler save. Next are u32 native presence
@@ -976,8 +981,7 @@ Galaxy section version **55** adds the optional `prevent_ai_usage` and `prefer_g
 
 ## Agreed capture and resume metadata
 
-Galaxy sections require version 56 and GC state encoding 21 (domain `eawr-galactic-state-v13`).
-Required section 19 (`multiplayer-resume`, version 1) retains the logical player and seat
+Since galaxy section version 56, required section 19 (`multiplayer-resume`, version 1) retains the logical player and seat
 identities, active and departed seat flags, team leads, faction control and AI configuration,
 and producer sequence cursors, independently of ephemeral transport peer indices.
 Its four u64 clocks are completed tick N, first send tick N, first seal tick N and initial
@@ -1052,7 +1056,7 @@ resetting admission on resume. The network continuation is covered by the captur
 
 ### Staging distribution and restored launch
 
-GC checkpoint starts retain the format above and GCSU v3. Pre-setup message kinds
+GC checkpoint starts retain the format above and GCSU v6. Pre-setup message kinds
 90 through 94 carry manifest, chunk, progress, restore proof and cancellation.
 Every frame begins with u8 kind and u64 selection epoch. The manifest adds u64 file
 length, u32 peer count, u32 staging peer indices in dense setup order, then u32
@@ -1106,8 +1110,7 @@ loading a checkpoint schedules the loaded boundary for the next step.
 
 ## Campaign transport and rules split
 
-Galaxy sections require version 56, galactic rules 7 and state encoding 21
-(domain `eawr-galactic-state-v13`). Their recorded replay uses format 14 and keeps
+Since galaxy section version 56, the recorded replay keeps
 an explicit local/networked transport override independently of campaign balance.
 The setup v2 identity seals the rules flavour as well as transport. Both are
 reconstructed from the saved setup and identities; loading with a different

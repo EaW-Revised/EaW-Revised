@@ -9,9 +9,14 @@
 
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/battle_scoring.hpp"
+#include "eawr/platform/sim_workers.hpp"
+#include "eawr/script/authoritative/tactical_bridge.hpp"
+#include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/sim/tactical/session.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/vfs/vfs.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <exception>
@@ -336,6 +341,155 @@ void absent_module_refuses() {
     expect(!scoring, "a named scoring module that is not authored still refuses");
 }
 
+// L-55 (#8726): a shared environment reads the game's registry after its own staged writes and hands those writes over
+// in order; what it kept before it was shared comes back as writes in key order.
+void shared_environment_stages_writes() {
+    namespace lua = eawr::script::authoritative;
+    const std::string module =
+        "function Base_Definitions() GlobalValue.Set(\"B_KEY\", 2) GlobalValue.Set(\"A_KEY\", \"first\") end\n"
+        "function main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
+        "function Get_Game_Stat_For_Control_ID(player, control, for_tactical)\n"
+        "  if control == \"WRITE\" then GlobalValue.Set(\"A_KEY\", \"second\") GlobalValue.Set(\"B_KEY\", nil) return 0 end\n"
+        "  return tostring((GlobalValue.Get(\"A_KEY\"))) .. \",\" .. tostring((GlobalValue.Get(\"B_KEY\"))) .. \",\" .. tostring((GlobalValue.Get(\"GAME\")))\n"
+        "end\n";
+    eawr::units::UnitTables tables;
+    auto created = create_with_catalog(module, std::nullopt, tables);
+    expect(created->scoring != nullptr, "the shared-registry scorer starts: " + created->failure);
+    if (!created->scoring) return;
+    auto& scoring = *created->scoring;
+    std::map<std::string, lua::Value> game{{"GAME", lua::Value::text("owner")}};
+    const auto seeded = scoring.share_globals([&game](const std::string& key) -> std::optional<lua::Value> {
+        const auto found = game.find(key);
+        if (found == game.end()) return std::nullopt;
+        return found->second;
+    });
+    const auto key_of = [](const lua::ScriptCommand& command) {
+        const auto* key = command.arguments.empty() ? nullptr : std::get_if<std::string>(&command.arguments[0].data);
+        return key ? *key : std::string();
+    };
+    expect(seeded.size() == 2 && key_of(seeded[0]) == "A_KEY" && key_of(seeded[1]) == "B_KEY"
+        && seeded[0].verb == lua::global_value_command, "the scorer's start registry comes back as writes in key order");
+    const auto empty_read = scoring.query(1, "READ");
+    expect(empty_read && empty_read.value() == "nil,nil,owner", "a shared scorer reads the game's registry, not its old own one: "
+        + (empty_read ? empty_read.value() : empty_read.error().message));
+    expect(static_cast<bool>(scoring.query(1, "WRITE")), "a shared scorer writes");
+    const auto own_read = scoring.query(1, "READ");
+    expect(own_read && own_read.value() == "second,nil,owner", "a shared scorer reads its own staged writes before the owner commits them: "
+        + (own_read ? own_read.value() : own_read.error().message));
+    const auto writes = scoring.take_global_writes();
+    expect(writes.size() == 2 && key_of(writes[0]) == "A_KEY" && key_of(writes[1]) == "B_KEY"
+        && writes[1].arguments.size() == 2 && std::holds_alternative<std::monostate>(writes[1].arguments[1].data),
+        "the staged writes, a delete included, come back in service order");
+    expect(scoring.take_global_writes().empty(), "a take empties the staged writes");
+    const auto after_take = scoring.query(1, "READ");
+    expect(after_take && after_take.value() == "nil,nil,owner", "after the take the scorer reads the owner's registry again");
+    const auto saved = scoring.save();
+    expect(saved && saved.value().find("\"A_KEY\"") == std::string::npos, "a shared scorer's continuation keeps no registry");
+    // A continuation that holds its own registry does not load into a shared scorer.
+    auto unshared = create_with_catalog(module, std::nullopt, tables);
+    expect(unshared->scoring != nullptr, "an unshared scorer starts: " + unshared->failure);
+    if (!unshared->scoring) return;
+    const auto private_bytes = unshared->scoring->save();
+    expect(private_bytes && private_bytes.value().find("\"A_KEY\"") != std::string::npos, "an unshared scorer saves its registry");
+    if (private_bytes) expect(!scoring.load(private_bytes.value()), "a private registry is refused by a shared scorer");
+}
+
+// L-55 (#8726): in one battle the scoring script, the AI scripts and the object scripts share one GlobalValue registry. A
+// TR-shaped case in our own words: the scoring script's start sets MOD_ID, an AI script lower-cases it at its first
+// service (string.lower(nil) faults while the stores are separate) and writes back, and the scorer reads that write.
+// It holds across save/load (the registry is in the AI's saved native state) and on 1/2/4/8 workers.
+void battle_shares_one_registry() {
+    namespace lua = eawr::script::authoritative;
+    namespace foc = eawr::script::foc;
+    namespace tactical = eawr::sim::tactical;
+    const auto scorer = [] {
+        lua::ModuleManifest manifest;
+        expect(manifest.add("data/scripts/miscellaneous/SharedProbe.lua",
+            "function Base_Definitions() GlobalValue.Set(\"MOD_ID\", \"ICW\") end\n"
+            "function main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
+            "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return tostring((GlobalValue.Get(control))) end\n").has_value(),
+            "the shared-registry scoring module is admitted");
+        return eawr::platform::BattleScoring::from_scripts(std::move(manifest), "SharedProbe", "synthetic");
+    };
+    foc::AiSetup base;
+    base.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, false, ""}};
+    base.freestore_module = "Data/Scripts/FreeStore/SharedFree.lua";
+    // The goal system owns the battle's registry; a synthetic one with no goals is enough to stand it up.
+    base.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
+        eawr::script::numeric::LuaNumber(1000), eawr::script::numeric::LuaNumber(-1000)};
+    base.xml = {{"data/xml/gameconstants.xml", "<Root/>"}};
+    std::map<std::string, std::string> modules{
+        {"Data/Scripts/FreeStore/SharedFree.lua",
+            "function Base_Definitions() ServiceRate=0; UnitServiceRate=0\n"
+            "  GlobalValue.Set(\"SEEN\", string.lower(GlobalValue.Get(\"MOD_ID\")))\nend\n"
+            "function main() while true do coroutine.yield(true) end end\n"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    for (const auto name : {"PGCommands", "PGBaseDefinitions", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+        modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+    tactical::TacticalSetup world_setup;
+    world_setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    const auto answer = [](eawr::platform::BattleScoring& scoring, const char* key) {
+        const auto value = scoring.query(1, key);
+        return value ? value.value() : "error: " + value.error().message;
+    };
+    std::vector<std::string> golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto scoring = scorer();
+        expect(scoring.has_value(), "the shared-registry scorer starts");
+        if (!scoring) return;
+        std::shared_ptr<eawr::platform::BattleScoring> live = std::move(scoring).value();
+        auto setup = base;
+        setup.scoring = live;
+        auto world = tactical::TacticalSession::create(world_setup);
+        expect(world.has_value(), "the synthetic battle world starts");
+        if (!world) return;
+        auto session = foc::create_session(std::move(world).value(), setup, modules);
+        expect(session.has_value(), "the battle with scoring and a goal-system AI starts: " + (session ? std::string() : session.error().message));
+        if (!session) return;
+        std::vector<std::string> hashes;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            const auto tick = session.value().step(executor);
+            if (!tick) { expect(false, "the shared-registry battle steps: " + tick.error().message); return; }
+            // The goal system's startup notes are warnings; a script fault (string.lower(nil)) is an error.
+            const auto& diagnostics = tick.value().scripts.diagnostics;
+            const auto fault = std::find_if(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
+                return diagnostic.code != std::string(lua::codes::script_warning);
+            });
+            expect(fault == diagnostics.end(), "the AI script reads the scoring script's MOD_ID without a fault: "
+                + (fault == diagnostics.end() ? std::string() : fault->code + " " + fault->message));
+            hashes.push_back(tick.value().state_sha256);
+        }
+        // Save, then continue both the original and a restore with a newly started scorer, whose start writes are dropped.
+        const auto saved = session.value().save_scripts();
+        const auto checkpoint = session.value().world().save_checkpoint_state();
+        auto restored_scoring = scorer();
+        auto restored_world = tactical::TacticalSession::from_replay(session.value().record());
+        expect(saved && checkpoint && restored_scoring && restored_world, "the shared-registry battle saves");
+        if (!saved || !checkpoint || !restored_scoring || !restored_world) return;
+        std::shared_ptr<eawr::platform::BattleScoring> reloaded = std::move(restored_scoring).value();
+        auto restored_setup = base;
+        restored_setup.scoring = reloaded;
+        auto prepared = foc::prepare_session(restored_setup, modules);
+        expect(prepared && restored_world.value().load_checkpoint_state(checkpoint.value()), "the restored battle prepares");
+        if (!prepared) return;
+        auto restored = lua::ScriptedTacticalSession::restore(std::move(restored_world).value(), std::move(prepared.value().scripts), saved.value());
+        expect(restored && prepared.value().bind(restored.value()), "the restored battle binds its scorer to the saved registry");
+        if (!restored) return;
+        const auto original_tick = session.value().step(executor);
+        const auto restored_tick = restored.value().step(executor);
+        expect(original_tick && restored_tick && original_tick.value().state_sha256 == restored_tick.value().state_sha256,
+            "the restored battle continues with the same world, script and registry state");
+        if (original_tick) hashes.push_back(original_tick.value().state_sha256);
+        expect(answer(*live, "SEEN") == "icw" && answer(*live, "MOD_ID") == "ICW",
+            "the scorer reads the AI script's write and its own start write from the one registry: " + answer(*live, "SEEN"));
+        expect(answer(*reloaded, "SEEN") == "icw" && answer(*reloaded, "MOD_ID") == "ICW",
+            "a restored scorer reads the saved registry: " + answer(*reloaded, "SEEN"));
+        if (golden.empty()) golden = hashes;
+        else expect(golden == hashes, "the shared-registry battle hashes are equal on 1/2/4/8 workers");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -357,6 +511,8 @@ int main() {
         tr_shaped_scoring();
         halo_shaped_scoring();
         absent_module_refuses();
+        shared_environment_stages_writes();
+        battle_shares_one_registry();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

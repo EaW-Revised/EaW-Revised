@@ -87,7 +87,7 @@ def fixture_root(path: pathlib.Path) -> pathlib.Path:
 
 
 def expected_pan_speed(zoom: float) -> float:
-    return 823.529412 + (2400.0 - 823.529412) * zoom
+    return 600.0 + (2400.0 - 600.0) * zoom
 
 
 def run_viewer(root: pathlib.Path, name: str, extra=(), capture=False, unlocked_capture=False, harness=False):
@@ -263,7 +263,7 @@ class SpaceCameraGraphical(unittest.TestCase):
             eye, target = tilted["eye"], tilted["target"]
             pitch = math.degrees(math.atan2(eye[1] - target[1],
                                           math.hypot(eye[0] - target[0], eye[2] - target[2])))
-            self.assertAlmostEqual(pitch, -60.0, delta=0.05)
+            self.assertAlmostEqual(pitch, -10.0, delta=0.05)
             self.assertIn("duel_t0042.png", report["captures"])
 
     @unittest.skipUnless(os.environ.get("EAWR_EAW_GAME_ROOT"),
@@ -287,8 +287,8 @@ class SpaceCameraGraphical(unittest.TestCase):
             self.assertEqual(report["space"]["slice"], "E-space-environment-v1")
             self.assertEqual(report["map_camera"]["context"], "space")
             # The authored config starts at local player 1's TED spawn marker, at distance 1200
-            # since #348 (owner: a bit further out than FoC's Distance_Default 1000), and zooms in
-            # to 100 since #390 (owner: closer ship detail than FoC's Distance_Min 200).
+            # since #348 (owner: a bit further out than FoC's Distance_Default 1000), and uses
+            # the authored Space_Mode minimum distance.
             self.assertEqual(report["map_camera"]["config_sha256"], hashlib.sha256(config.read_bytes()).hexdigest())
             self.assertEqual(report["space"]["camera"]["default"]["target_record"], 55)
             self.assertEqual(report["capture_identity"]["camera"]["target"], [4118.37, 0, 4976])
@@ -326,7 +326,7 @@ class SpaceCameraGraphical(unittest.TestCase):
         self.assertEqual(camera["constant_precedence"],
                          ["effective-vfs-xml", "project-authored-map-override", "fixed-capture-frame"])
         self.assertEqual({entry["tag"] for entry in camera["constant_overrides"]},
-                         {"Distance_Min", "Tactical_Min_Scroll_Speed", "Pitch_Min"})
+                         set())
         ledger = camera["input_defaults"]
         self.assertEqual(ledger["control_provenance"], "project-authored")
         self.assertTrue(ledger["original_binding_source"].startswith("unresolved"))
@@ -335,8 +335,8 @@ class SpaceCameraGraphical(unittest.TestCase):
         self.assertIn({"action": "translate_x", "rate_tags": ["Distance_Min", "Distance_Max"]},
                       ledger["actions"])
         self.assertEqual(ledger["pan_speed_scale"], 1)
-        # The owner floor replaces the synthetic XML Pitch_Min; Pitch_Max stays 80.
-        self.assertEqual(camera["final"]["orbit_pitch_range_degrees"], [-60, 80])
+        # The synthetic XML supplies both pitch limits.
+        self.assertEqual(camera["final"]["orbit_pitch_range_degrees"], [-20, 80])
         self.assertEqual(report["map"]["kind"], "space")
 
     def test_real_input_pan_clamp_drag_wheel_edge_focus_resize_reset(self):
@@ -393,13 +393,13 @@ class SpaceCameraGraphical(unittest.TestCase):
             self.assertTrue(orbit)
             self.assertTrue(all(entry["pitch_after"] < entry["pitch_before"] for entry in orbit))
             self.assertLess(orbit[-1]["pitch_after"], 0)
-            self.assertGreaterEqual(orbit[-1]["pitch_after"], -60)
+            self.assertGreaterEqual(orbit[-1]["pitch_after"], -20)
             # The later middle click reset the view: default pitch, no orbit.
             self.assertEqual(camera["view_resets"], 1)
             self.assertEqual([entry["consumed"]["view_resets"] for entry in trace].count(1), 1)
             self.assertEqual(camera["final"]["pitch_degrees"], 45)
             self.assertEqual(camera["final"]["orbit_pitch_offset_degrees"], 0)
-            self.assertEqual(camera["final"]["orbit_pitch_range_degrees"], [-60, 80])
+            self.assertEqual(camera["final"]["orbit_pitch_range_degrees"], [-20, 80])
             self.assertEqual(report["captures"]["configured"], hashlib.sha256(png.read_bytes()).hexdigest())
             identity = report["capture_identity"]
             self.assertEqual(identity["camera"]["position"], camera["final"]["eye"])

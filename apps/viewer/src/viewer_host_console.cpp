@@ -46,7 +46,8 @@ void ViewerHost::open_console() {
         console_bridge_ = std::make_unique<ConsoleBridge>(*this);
         auto* overlay = memnew(EawrConsoleOverlay);
         const std::filesystem::path settings_file = options_ ? options_->settings_file : std::filesystem::path{};
-        overlay->setup(*console_bridge_, ViewerPath::utf8(SettingsStore{settings_file}.file().parent_path() / "console_history.txt"));
+        overlay->setup(*console_bridge_, ViewerPath::utf8(SettingsStore{settings_file}.file().parent_path() / "console_history.txt"),
+                       ViewerPath::utf8(SettingsStore{settings_file}.file()));
         add_child(overlay);
         console_ = overlay;
     }

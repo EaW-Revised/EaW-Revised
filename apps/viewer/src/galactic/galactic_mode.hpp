@@ -19,6 +19,8 @@
 #include <string_view>
 #include <vector>
 
+namespace eawr::presentation::console { class GalaxyLink; }
+
 namespace eawr::presentation::godot_backend {
 
 // The galactic mode (`--eawr-galactic <campaign>`, docs/galactic-architecture.md
@@ -174,6 +176,8 @@ public:
         bool battle{}; // a battle of this campaign is on screen
     };
     [[nodiscard]] ConsoleFacts console_facts() const;
+    // DC-5 (#8378): what the galaxy lends the console's phase 1 commands (names, permission, the order path, the reveal).
+    [[nodiscard]] presentation::console::GalaxyLink& console_galaxy();
     [[nodiscard]] std::optional<bool> perf_overlay(std::optional<bool> shown);
     // The window closed: an interactive run writes its report.
     void close();

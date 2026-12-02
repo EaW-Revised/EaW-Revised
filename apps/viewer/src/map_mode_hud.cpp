@@ -798,10 +798,14 @@ void MapMode::State::sync_production() {
             slot.percent->assign(label.data(), static_cast<std::size_t>(formatted.ptr - label.data()) + 1);
         }
         view.credits = presentation::ui::credits_text(economy->credits);
+        // HCB-61: a campaign battle shows the host's displayed level (adjustment included, label hidden for the Consortium
+        // faction); the multiplayer-style space skirmishes this viewer also hosts keep the hidden label.
+        const bool campaign_label = options.campaign_displayed_tech.has_value() && space;
         view.tactical_tech = presentation::ui::TacticalTechView{
-            static_cast<std::int32_t>(economy->tech_level),
+            campaign_label ? static_cast<std::int32_t>(*options.campaign_displayed_tech)
+                           : static_cast<std::int32_t>(economy->tech_level),
             presentation::ui::hud_faction_from(live.local_faction()).value_or(presentation::ui::HudFaction::rebel),
-            true, true}; // HCB-61: this viewer hosts multiplayer-style space skirmishes.
+            !campaign_label, true};
         // PU-21: a type's population value from the station menus.
         const auto population_of = [&live](const sim::tactical::TypeId type) {
             if (live.economy().campaign) for (const auto& [id, population] : live.economy().campaign_population)
@@ -1310,6 +1314,20 @@ std::string MapMode::State::overview_report_json() const {
     return output.str();
 }
 
+std::string MapMode::State::minimap_outline_report_json() const {
+    std::ostringstream output;
+    output << "{\"reference_height\": ";
+    if (minimap_height) output << *minimap_height;
+    else output << "null";
+    output << ", \"units\": [";
+    for (std::size_t index = 0; index < minimap_height_units.size(); ++index) {
+        output << (index ? ", " : "") << "[" << json(minimap_height_units[index].first) << ", "
+               << minimap_height_units[index].second << "]";
+    }
+    output << "]}";
+    return output.str();
+}
+
 void MapMode::State::sync_minimap() {
     if (!hud || !live_session || !battle || !space || hud->minimap() == nullptr) return;
     // V-5c: the radar's contents stop updating while either overview level is on.
@@ -1332,10 +1350,18 @@ void MapMode::State::sync_minimap() {
             if (!live.player_colour(instance.owner)) continue;
             const auto name = minimap_type_names.find(instance.type_id);
             if (name == minimap_type_names.end() || !hud->minimap_looks(name->second).visible) continue;
-            sum += to_double(instance.fixed_transform.rows[2][3]);
+            // Our unverified exclusion departs from MM-09: stock special weapons have
+            // Is_Visible_On_Radar=Yes, but including their backdrop height enlarges the outline.
+            // A retail read of this exclusion is pending.
+            const auto* body = live.tables() ? live.tables()->find(name->second) : nullptr;
+            if (body && body->special_weapon_in_space) continue;
+            const double z = to_double(instance.fixed_transform.rows[2][3]);
+            sum += z;
             ++count;
+            minimap_height_units.emplace_back(name->second, z);
         }
         if (count > 0) minimap_height = sum / static_cast<double>(count);
+        else minimap_height_units.clear();
     }
     TacticalHud::MinimapView view;
     if (battle_audio) {

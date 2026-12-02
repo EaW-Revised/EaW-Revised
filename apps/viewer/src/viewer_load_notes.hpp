@@ -65,6 +65,15 @@ inline ViewerLoadNoteContext& viewer_load_note_context(const bool startup = fals
 inline void publish_viewer_load_notes(std::vector<core::LoadNote> notes,
                                       const std::vector<std::string>& layers, bool append = false,
                                       void (*startup_message_check)() = nullptr) {
+    for (const auto& note : notes) {
+        if (note.code == "EAWR-GC-AI-PLANS")
+            godot::UtilityFunctions::print(godot::String::utf8((note.code + ": " + note.message).c_str()));
+        else if (note.code == "EAWR-GC-AI-PLAN-SKIPPED")
+            godot::UtilityFunctions::push_warning(godot::String::utf8((note.code + ": " + note.message).c_str()));
+    }
+    std::erase_if(notes, [](const auto& note) {
+        return note.code == "EAWR-GC-AI-PLANS" || note.code == "EAWR-GC-AI-PLAN-SKIPPED";
+    });
     auto& context = viewer_load_note_context();
     if (!append) { context.collected.reset(); context.layers = layers; }
     std::vector<std::string> raw_mods;

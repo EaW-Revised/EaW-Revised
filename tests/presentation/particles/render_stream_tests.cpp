@@ -370,6 +370,62 @@ void test_particle_detail_gates() {
     }
 }
 
+// PS-54 (#9051): 0x2e (XY plane), 0x41 (kite) and 0x3b (heat) are independent V1 flags. A moving
+// kite stretches along its motion even with 0x2e; 0x2e flattens only ordinary quads and the kite's
+// zero-motion fallback; heat picks the draw phase without dropping either geometry.
+void test_v1_kite_wins_over_xy_plane() {
+    LegacyEmitter both; both.name = "xy kite"; both.blend = 1; both.world = true; both.tail = true;
+    both.tail_size = 15; both.parent_link_strength = 1;
+    LegacyEmitter heat_kite = both; heat_kite.name = "heat kite"; heat_kite.world = false; heat_kite.heat = true;
+    LegacyEmitter heat_xy; heat_xy.name = "heat xy"; heat_xy.blend = 1; heat_xy.heat = true; heat_xy.world = true;
+    LegacyEmitter plain_kite = both; plain_kite.name = "kite"; plain_kite.world = false;
+    const auto loaded = particles::load_alo(legacy_system({both, heat_kite, heat_xy, plain_kite}), "xy-kite.alo");
+    expect(bool(loaded), "PS-54: both-flag fixture parses");
+    if (!loaded) return;
+    const auto& emitters = loaded.value().emitters;
+    expect(emitters[0].renderer_id == 52 && emitters[0].world_oriented && emitters[0].kite_sprite,
+           "PS-54: 0x41 wins the family over 0x2e and both flags are kept");
+    expect(emitters[1].renderer_id == 38 && emitters[1].kite_sprite, "PS-54: heat keeps its renderer and the kite flag");
+    const auto plans = particles::plan_system(loaded.value());
+    expect(plans[0].drawable && plans[0].family == particles::RenderFamily::kites && plans[0].kite_geometry
+               && plans[0].world_plane, "PS-54: the both-flag plan draws kites with an XY-plane fallback");
+    expect(plans[1].drawable && plans[1].phase == particles::DrawPhase::heat && plans[1].kite_geometry
+               && !plans[1].world_plane, "PS-54: a heat kite stays in the heat phase with kite geometry");
+    expect(plans[2].drawable && plans[2].phase == particles::DrawPhase::heat && plans[2].world_plane
+               && !plans[2].kite_geometry, "PS-54: a heat XY-plane emitter keeps flat quads");
+    expect(!plans[3].world_plane, "PS-54: a kite without 0x2e falls back to camera-facing corners");
+
+    // Camera looks along +Y: a camera-facing quad keeps Y fixed, a flat XY quad keeps Z fixed.
+    particles::CameraFrame camera;
+    camera.position = {0, -100, 3}; camera.right = {1, 0, 0}; camera.up = {0, 0, 1};
+    particles::Particle particle;
+    particle.position = {0, 0, 3}; particle.size = 1; particle.motion_velocity = {1000, 0, 0};
+    particle.velocity = {1000, 0, 0};
+    const auto build = [&](const particles::EmitterRenderPlan& plan, particles::Particle value) {
+        particles::VertexStream stream;
+        value.emitter_index = plan.emitter_index;
+        particles::build_stream(plan, std::span{&value, 1}, camera, stream);
+        return stream;
+    };
+    const auto flat = [&](const particles::VertexStream& stream) {
+        bool result = stream.vertices.size() == 4;
+        for (const auto& vertex : stream.vertices) result = result && close(vertex.position.z, 3);
+        return result && !close(stream.bounds_min.y, stream.bounds_max.y);
+    };
+    auto moving = build(plans[0], particle);
+    expect(moving.quads == 1 && close(moving.bounds_min.x, -16) && close(moving.bounds_max.x, 1),
+           "PS-54: a moving both-flag kite stretches along its motion (MD-07/MD-09), not a flat blob");
+    auto heat_moving = build(plans[1], particle);
+    expect(heat_moving.quads == 1 && close(heat_moving.bounds_min.x, -16),
+           "PS-54: a moving heat kite stretches too");
+    particle.motion_velocity = {}; particle.velocity = {};
+    expect(flat(build(plans[0], particle)), "PS-54: a stationary both-flag kite falls back to a flat XY quad");
+    const auto facing = build(plans[3], particle);
+    expect(facing.vertices.size() == 4 && close(facing.bounds_min.y, 0) && close(facing.bounds_max.y, 0),
+           "PS-54: a stationary plain kite falls back to a camera-facing quad");
+    expect(flat(build(plans[2], particle)), "PS-54: a heat XY-plane quad lies flat");
+}
+
 void test_parser_retains_renderer_fields() {
     const auto spec = [](std::string name, const std::uint32_t blend) {
         LegacyEmitter value; value.name = std::move(name); value.blend = blend; return value;

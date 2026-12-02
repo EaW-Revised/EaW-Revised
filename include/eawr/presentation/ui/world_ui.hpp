@@ -232,6 +232,20 @@ struct SquadronIconRect final { float x{}, y{}, width{}, height{}; };
 [[nodiscard]] SquadronIconRect squadron_icon_rect(std::array<float, 2> centre, float side,
     bool pixel_align = true) noexcept;
 
+// WU-21a (#9033): where a unit icon image is drawn. The battle world icon (the grab bar above a ship,
+// squadron, hero or structure) multiplies the whole icon image by the owner colour, as its frame;
+// the command-bar hero tray and the land-battle tray keep their slot's own colour (white here).
+enum class UnitIconSurface : std::uint8_t { battle_world, hero_tray, land_tray };
+// `unit_icon_colours` is `gameplay.unit_icon_colours`: 0 retail (icon tinted), 1 frame colour only.
+[[nodiscard]] constexpr Rgb unit_icon_modulate(const UnitIconSurface surface, const int unit_icon_colours,
+                                               const Rgb owner) noexcept {
+    return surface == UnitIconSurface::battle_world && unit_icon_colours == 0 ? owner : Rgb{255, 255, 255};
+}
+// WU-21: the frame keeps the owner colour in both modes; selected/hovered draws the untinted select frame.
+[[nodiscard]] constexpr Rgb unit_icon_frame_modulate(const bool selected_or_hovered, const Rgb owner) noexcept {
+    return selected_or_hovered ? Rgb{255, 255, 255} : owner;
+}
+
 // WU-47: named heroes and explicit heads share the world identity frame.
 [[nodiscard]] constexpr bool hero_world_identity(const bool named_hero, const bool show_hero_head) noexcept {
     return named_hero || show_hero_head;

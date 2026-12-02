@@ -663,13 +663,13 @@ void installed_layer_services(const vfs::Vfs& files, const data::Catalog& catalo
                 "D10 presentation and restored AI setup read the recorded difficulty");
             // D9 / WGM-47: the vote deadline is the mounted XML constant converted at 30 Hz, never a hardcoded 450.
             expect(game.recording().multiplayer_vote_timeout == std::optional<std::uint64_t>{450},
-                "stock Battle_Pending_Timeout_Seconds (15 s) configures the 450-tick multiplayer vote");
+                "stock Battle_Pending_Timeout_Seconds (15 s) configures the 450-tick multiplayer vote of a setup without a lobby value");
             auto modded = authored;
             for (auto& constant : modded.constants) if (constant.tag == "Battle_Pending_Timeout_Seconds") constant.text = "7";
             auto modded_root = take(campaign::CampaignRoot::create(plan, services));
             check(campaign::configure_live_campaign_conflicts(modded_root, files, catalog, modded, types, provider));
             expect(modded_root.game()->recording().multiplayer_vote_timeout == std::optional<std::uint64_t>{210},
-                "a mod's Battle_Pending_Timeout_Seconds retunes the multiplayer vote deadline");
+                "a mod's Battle_Pending_Timeout_Seconds retunes the multiplayer vote deadline of a setup without a lobby value");
             return;
         }
         // Relabeling a retained space entry must not supply a land provider.

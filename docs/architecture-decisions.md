@@ -281,10 +281,15 @@ validation retains its original capacity; the common tactical router and checkpo
 seat representation retain shared-owner support for Galactic Conquest. See
 [seats and coop](galactic-architecture.md#seats-and-coop-galactic-conquest).
 
-Every human seat whose faction is not in a battle must join one of its two sides before it
-starts (owner rules D11-D13; there is no spectate choice yet) (legacy EAWR-8082). Each seat decides for
-itself with a conflict-scoped session command; a seat that has not decided when the countdown
-ends joins the player team. A joiner shares the units of the side it joined with that side's
+Every human seat whose faction is not in a battle chooses, before it starts, to join one of its
+two sides or to stay on the galaxy (owner rules D11-D13 as amended) (legacy EAWR-8082). A seat that
+stays out has no battle player: it commands nothing in the battle, keeps playing the galaxy
+(its paused galactic orders work under the room's paused-orders policy), and may later watch the
+battle view only (presentation, no simulation input; spectating never changes the simulation, and a
+seat that chose a side can never switch). Each seat decides for itself with a conflict-scoped
+session command (the join side, or stay out). A seat that has not chosen when the countdown ends
+stays out (owner 12-01); the default is the single constant `battle_join_deadline_default`. A
+joiner shares the units of the side it joined with that side's
 players like a co-op teammate; the joiners of an AI side take all of that side's units, split
 among them, and the AI stops commanding it. The conflict-scoped command, the effective battle
 assignment and the deadline are replay/checkpoint state, with every peer participating in

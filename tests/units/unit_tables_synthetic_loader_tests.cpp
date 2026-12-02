@@ -2503,6 +2503,39 @@ void synthetic_tables() {
     const auto motion = eawr::units::motion_table(tables);
     expect(static_cast<bool>(motion), "motion table builds");
     if (!motion) return;
+    // WMV-49: a maximum alone, with zero deceleration, must reach merge admission
+    // and content identity. Child overrides include explicit zero.
+    for (const auto& [child_tags, maximum] : std::array{
+            std::pair{"", "4"}, std::pair{"<Max_Speed>6</Max_Speed>", "6"},
+            std::pair{"<Max_Speed>0</Max_Speed>", "0"}}) {
+        TempTree authored_team;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const std::string base = "<Container Name=\"Test_Pair_Base_Container\">";
+        const std::string child = "<Container Name=\"Test_Pair_Container\">";
+        xml.insert(xml.find(base) + base.size(), "<Max_Speed>4</Max_Speed>");
+        xml.insert(xml.find(child) + child.size(), child_tags);
+        write_fixture(authored_team.root, xml);
+        const auto loaded = load(authored_team.root, models(-40.0F));
+        expect(loaded.tables.has_value(), "WMV-49: inherited maximum fixture loads");
+        if (!loaded.tables) continue;
+        const auto bound = eawr::units::motion_table(*loaded.tables);
+        const auto* profile = bound ? bound.value().squadrons.find_squadron(
+            eawr::assets::object_type_crc("Test_Squadron_Pair")) : nullptr;
+        const auto expected = Fixed::from_decimal(maximum).value();
+        expect(profile && profile->formation_merge_max_speed == expected,
+            "WMV-49: merge maximum keeps the raw inherited/overridden value without space scaling");
+        auto changed = *loaded.tables;
+        for (auto& item : changed.units) if (item.id == "Test_Squadron_Pair")
+            item.team_movement.max_speed = Fixed::from_raw(expected.raw() + Fixed::scale);
+        expect(eawr::units::content_identity(changed) != eawr::units::content_identity(*loaded.tables),
+            "WMV-49: maximum alone changes identity even without a deceleration override");
+    }
+    {
+        const auto* profile = motion.value().squadrons.find_squadron(eawr::assets::object_type_crc("Test_Squadron_Pair"));
+        expect(profile && profile->formation_merge_max_speed == Fixed::from_raw(Fixed::scale / 4),
+            "WMV-49: missing container maximum retains the raw type default 0.25");
+    }
+
     // WMV-48: formation minimum belongs to the resolved runtime team. Exercise
     // inheritance, a child override and explicit zero without borrowing purchase/craft data.
     for (const auto& [child_tags, minimum] : std::array{
@@ -2731,10 +2764,12 @@ void synthetic_tables() {
         eawr::core::LoadNoteCollector collector;
         collector.merge(notes);
         const auto captured = collector.snapshot();
+        // WGC-01: an omitted guard range keeps retail's initial 1000; the fixture authors 750.
+        const auto guard = std::string_view(tag) == "Space_Guard_Range" ? 1000 : 750;
         expect(recovered && recovered.value().rules.reevaluation_frames == 10
-            && recovered.value().rules.guard_range == Fixed::from_raw(raw(750))
+            && recovered.value().rules.guard_range == Fixed::from_raw(raw(guard))
             && recovered.value().nebula_disable_seconds == Fixed::from_raw(raw(5)),
-            "omitted interval, guard and nebula globals use their stock values");
+            "omitted interval, guard and nebula globals use retail's absent-tag values (WGC-01)");
         expect(count_motion_notes(captured, "EAWR-LOAD-0150", tag) == 1
             && std::any_of(captured.begin(), captured.end(), [&](const auto& note) {
                 return note.tag == tag && note.classification == eawr::core::LoadCategory::retail_accepts
@@ -2750,6 +2785,50 @@ void synthetic_tables() {
             const eawr::sim::InlineExecutor executor;
             expect(static_cast<bool>(live.value().step(executor)), "missing-global motion session steps");
         }
+    }
+    // WGC-01/02 (docs/behaviour/walks/game-constants-defaults.md): retail resets every GameConstants
+    // field before it reads the XML, so an omitted tag keeps that initial value. The 14 tags whose
+    // initial value differs from the stock XML: each one, left out alone, loads the WGC-01 value with
+    // one default_used note; the fixture (all tags authored) uses none.
+    {
+        eawr::core::LoadNoteBuffer stock_notes;
+        const auto stock = eawr::units::motion_table(tables, {}, nullptr, &stock_notes);
+        eawr::core::LoadNoteCollector stock_collector;
+        stock_collector.merge(stock_notes);
+        const auto stock_captured = stock_collector.snapshot();
+        expect(stock && std::none_of(stock_captured.begin(), stock_captured.end(), [](const auto& note) {
+            return note.action == eawr::core::LoadAction::default_used && note.object == "motion rules";
+        }), "WGC-01: a GameConstants that authors every motion tag uses no absent-tag value");
+    }
+    for (const auto& [tag, retail] : {std::pair{"Object_Max_Speed_Multiplier_Space", "1"},
+             std::pair{"Object_Max_Speed_Multiplier_Land", "1"}, std::pair{"TurnInPlaceSlowdownCorvette", "1"},
+             std::pair{"TurnInPlaceSlowdownFrigate", "1"}, std::pair{"TurnInPlaceSlowdownCapital", "1"},
+             std::pair{"WaitOperatorSpeedCoefficient", "0.1"}, std::pair{"WaitOperatorCostCoefficient", "1"},
+             std::pair{"MinObstacleCostSpace", "5"}, std::pair{"CurrentPathCostCoefficientSpace", "1"},
+             std::pair{"OccupationRadiusCoefficientSpace", "1"}, std::pair{"SpacePathFailureMaxExpansionsCoefficient", "2"},
+             std::pair{"SpacePathfindMaxExpansions", "3000"}, std::pair{"SpacePathingTries", "4"},
+             std::pair{"Space_Guard_Range", "1000"}}) {
+        auto changed = tables;
+        // The land multiplier is read only for a land battle; the space fixture never authors it.
+        if (std::string_view(tag) == "Object_Max_Speed_Multiplier_Land")
+            changed.domain = eawr::sim::tactical::BattleDomain::land;
+        auto& constants = changed.constants.scalars;
+        constants.erase(std::remove_if(constants.begin(), constants.end(), [&](const auto& entry) {
+            return entry.tag == tag;
+        }), constants.end());
+        eawr::core::LoadNoteBuffer notes;
+        const auto recovered = eawr::units::motion_table(changed, {}, nullptr, &notes);
+        eawr::core::LoadNoteCollector collector;
+        collector.merge(notes);
+        const auto captured = collector.snapshot();
+        const auto expected = Fixed::from_decimal(retail).value();
+        const auto used = std::count_if(captured.begin(), captured.end(), [&](const auto& note) {
+            if (note.tag != tag || note.action != eawr::core::LoadAction::default_used) return false;
+            const auto effective = Fixed::from_decimal(note.effective_value);
+            return effective && effective.value() == expected;
+        });
+        expect(recovered && used == 1,
+            std::string{"WGC-01: omitted "} + tag + " loads retail's absent-tag value " + retail);
     }
     for (const auto& [text, effective, changed_value] : {std::tuple{"-1", "2", true},
              std::tuple{"400", "360", true}, std::tuple{"2", "2", false}, std::tuple{"360", "360", false}}) {
@@ -2799,6 +2878,91 @@ void synthetic_tables() {
         for (const auto& note : captured)
             if (note.tag == "SpacePathingTries") expect(note.effective_value == std::to_string(effective),
                 "0158: even a count above uint32 reports the final effective count");
+    }
+    // WSQ-05 (#8117): the teamless craft idle speed is GameConstants SpaceIdleMovementSpeed, unscaled (debug build).
+    // The fixture does not author it: the speed stays at the debug build's initializer, 1, with no scalar row.
+    {
+        const auto absent = std::count_if(tables.constants.scalars.begin(), tables.constants.scalars.end(),
+            [](const auto& constant) { return constant.tag == "SpaceIdleMovementSpeed"; });
+        const auto unauthored = eawr::units::motion_table(tables);
+        expect(absent == 0 && unauthored && unauthored.value().squadrons.space_idle_speed == Fixed::from_raw(raw(1)),
+            "WSQ-05: without SpaceIdleMovementSpeed a teamless craft idles toward 1");
+    }
+    for (const auto& [text, effective, changed_value] : {std::tuple{"0.0", "0", false}, std::tuple{".2", ".2", false},
+             std::tuple{"2.5", "2.5", false}, std::tuple{"-1", "0", true}}) {
+        auto changed = tables;
+        set_motion_constant(changed, "SpaceIdleMovementSpeed", text);
+        eawr::core::LoadNoteBuffer notes;
+        const auto recovered = eawr::units::motion_table(changed, {}, nullptr, &notes);
+        eawr::core::LoadNoteCollector collector;
+        collector.merge(notes);
+        const auto captured = collector.snapshot();
+        expect(recovered && recovered.value().squadrons.space_idle_speed == Fixed::from_decimal(effective).value(),
+            std::string{"WSQ-05: SpaceIdleMovementSpeed "} + text + " loads without the space speed multiplier");
+        expect(count_motion_notes(captured, "EAWR-LOAD-0158", "SpaceIdleMovementSpeed") == (changed_value ? 1 : 0),
+            "WSQ-05: only a negative idle speed is clamped, with one note");
+    }
+    // WSQ-05 (#8117): a ship-class unit with the fighter locomotor is its own one-member squadron, the teamless idle's
+    // condition, with or without the escort tags: the BFC Raider shape (Is_Escort, Number_per_Squadron 1, Min_Speed 0)
+    // and the BFC Hunter shape (neither tag, Min_Speed 0, no Max_Thrust). The authored SpaceIdleMovementSpeed 0.0
+    // reaches the table.
+    for (const bool escort : {true, false}) {
+        TempTree escort_tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const std::string simple = "SIMPLE_SPACE_LOCOMOTOR";
+        const auto locomotor = xml.find(simple, xml.find("<SpaceUnit Name=\"Test_Frigate\">"));
+        expect(locomotor != std::string::npos, "WSQ-05: the fixture frigate has a space locomotor");
+        if (locomotor != std::string::npos) {
+            xml.replace(locomotor, simple.size(), "FIGHTER_LOCOMOTOR");
+            const std::string close = "<Victory_Relevant>yes</Victory_Relevant>";
+            xml.insert(xml.find(close, locomotor), escort
+                ? "<Is_Escort>Yes</Is_Escort><Number_per_Squadron>1</Number_per_Squadron><Min_Speed>0.0</Min_Speed>"
+                : "<Min_Speed>0.0</Min_Speed>");
+            write_fixture(escort_tree.root, xml);
+            const auto path = escort_tree.root / "XML" / "GameConstants.xml";
+            std::string authored;
+            {
+                std::ifstream in(path, std::ios::binary);
+                authored.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            const auto end = authored.rfind("</GameConstants>");
+            expect(end != std::string::npos, "WSQ-05: the fixture has a GameConstants root");
+            if (end != std::string::npos) authored.insert(end, "<SpaceIdleMovementSpeed> 0.0 </SpaceIdleMovementSpeed>\n");
+            {
+                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                out << authored;
+            }
+            const auto loaded = load(escort_tree.root, models(-40.0F));
+            const auto* type = loaded.tables ? loaded.tables->find("Test_Frigate") : nullptr;
+            const std::string shape = escort ? "Raider shape" : "Hunter shape";
+            expect(type && type->kind == UnitKind::craft, "WSQ-05: the fighter-locomotor unit is a craft: " + shape);
+            std::optional<eawr::sim::tactical::MotionTable> bound;
+            if (loaded.tables) {
+                if (auto rebound = eawr::units::motion_table(*loaded.tables)) bound = std::move(rebound).value();
+            }
+            const auto id = eawr::assets::object_type_crc("Test_Frigate");
+            const auto* squadron = bound ? bound->squadrons.find_squadron(id) : nullptr;
+            expect(squadron && squadron->members.size() == 1 && squadron->members.front() == id,
+                "WSQ-05: the craft is its own one-member squadron, so it idles without a team: " + shape);
+            expect(bound && bound->squadrons.space_idle_speed.raw() == 0,
+                "WSQ-05: the authored SpaceIdleMovementSpeed 0.0 loads: " + shape);
+        }
+    }
+    {
+        // #9052: a zero path cost coefficient keeps its clamp; the note cites the debug build's (0, 1] assert.
+        auto changed = tables;
+        set_motion_constant(changed, "CurrentPathCostCoefficientSpace", "0");
+        eawr::core::LoadNoteBuffer notes;
+        const auto recovered = eawr::units::motion_table(changed, {}, nullptr, &notes);
+        eawr::core::LoadNoteCollector collector;
+        collector.merge(notes);
+        const auto captured = collector.snapshot();
+        expect(recovered && recovered.value().avoidance->path_cost_coefficient == Fixed::from_raw(1),
+            "#9052: a zero path cost coefficient is clamped to the smallest step");
+        expect(std::count_if(captured.begin(), captured.end(), [](const auto& note) {
+            return note.code == "EAWR-LOAD-0158" && note.tag == "CurrentPathCostCoefficientSpace"
+                && note.retail.find("(0, 1]") != std::string::npos;
+        }) == 1, "#9052: the path cost clamp note cites the debug build's (0, 1] assert");
     }
     for (const auto extent : {Fixed::from_raw(raw(262144)), Fixed::from_raw(raw(300000)), Fixed::from_raw(INT64_MAX)}) {
         auto changed = tables;

@@ -82,7 +82,7 @@ struct LoadGameEntry final {
     std::string date_text;
     bool playable{};
     std::string problem;  // why it is not
-    bool cheated{};       // DC-4 #8372: a saved game whose battle used debug commands; the list row shows a marker
+    bool cheated{};       // DC-4 #8372 / DC-3 #8377: a saved game that used debug commands (battle or galaxy); the list row shows a marker
 };
 
 // "YYYY-MM-DD HH:MM" in UTC.

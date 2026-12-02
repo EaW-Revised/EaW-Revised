@@ -20,6 +20,7 @@ NOT_BINDING = {
     "NONE": "not a key",
     "CTRL": "a modifier; the tray key has none",
     "F": "only used as Ctrl+F (the planet search); a bare F is free",
+    "P": "only used as Ctrl+P (the players list of a multiplayer galaxy map, #8803); a bare P is free",
     "KP_ENTER": "named 'Kp Enter'; a name with a space is refused by the binding rule",
     "TAB": "the tray key's own default",
 }

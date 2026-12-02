@@ -579,6 +579,39 @@ std::string production_denial_text(sim::galactic::ProductionAdmission admission)
     }
 }
 
+std::optional<std::int64_t> allied_displayed_tech(const sim::galactic::PlayerEconomySetup& accounts,
+    const sim::galactic::EconomyCorruptionState& factions, const std::vector<sim::galactic::ControlRelation>& relations,
+    const PlayerId local) {
+    const auto allied = [&](const PlayerId other) {
+        if (other == local) return true;
+        return std::any_of(relations.begin(), relations.end(), [&](const auto& relation) {
+            return relation.allied && ((relation.player == local && relation.other == other)
+                || (relation.player == other && relation.other == local));
+        });
+    };
+    std::optional<std::int64_t> highest;
+    bool local_known = false;
+    for (const auto& account : accounts.players) {
+        if (!allied(account.player)) continue;
+        const auto faction = std::find_if(factions.players.begin(), factions.players.end(),
+            [&](const auto& row) { return row.player == account.player; });
+        if (faction == factions.players.end()) continue;
+        const auto value = account.current_tech, adjustment = faction->displayed_tech_adjustment;
+        if ((adjustment >= 0 && value > std::numeric_limits<std::int64_t>::max() - adjustment)
+            || (adjustment < 0 && value < std::numeric_limits<std::int64_t>::min() - adjustment)) continue;
+        local_known = local_known || account.player == local;
+        highest = std::max(highest.value_or(std::numeric_limits<std::int64_t>::min()), value + adjustment);
+    }
+    return local_known ? highest : std::nullopt;
+}
+
+std::optional<std::int64_t> allied_displayed_tech(const sim::galactic::GalacticSnapshot& snapshot, const PlayerId local) {
+    if (!snapshot.player_economy() || !snapshot.economy_corruption()) return std::nullopt;
+    static const std::vector<sim::galactic::ControlRelation> none;
+    return allied_displayed_tech(*snapshot.player_economy(), *snapshot.economy_corruption(),
+        snapshot.control() ? snapshot.control()->relations : none, local);
+}
+
 PlayerHudFacts published_player_hud_facts(const sim::galactic::GalacticSnapshot& snapshot, PlayerId observer_player) {
     PlayerHudFacts result;
     // WGUI-35, WGEP-99: display the local account plus its authored faction

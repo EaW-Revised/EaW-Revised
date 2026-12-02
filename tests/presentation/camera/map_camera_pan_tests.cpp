@@ -524,10 +524,7 @@ constexpr std::string_view coruscant_sha =
 
 } // namespace
 
-// #390 (owner): both committed space cameras zoom in to 100 instead of FoC's
-// Space_Mode Distance_Min 200, keep 1900 and the 1200 opening, and keep FoC's
-// pan-speed line; the Ctrl-drag tilt goes down to -60 instead of FoC's Pitch_Min -10,
-// and a plain middle drag never changes the depth.
+// Space cameras use the effective authored limits and scroll speed.
 void test_space_close_zoom_and_depth_floor() {
     const auto foc = foc_space();
     if (!foc) return;
@@ -542,35 +539,39 @@ void test_space_close_zoom_and_depth_floor() {
                                                             camera::Mode::space);
         expect(parsed.has_value(), label + " parses");
         if (!parsed) continue;
-        const MapCameraConfig& config = parsed.value();
-        expect(config.constant_overrides.size() == 3
-               && config.overview_clicks == 5U
-               && config.constant_overrides[0].tag == "Distance_Min"
-               && config.constant_overrides[0].value == "100"
-               && config.constant_overrides[1].tag == "Tactical_Min_Scroll_Speed"
-               && config.constant_overrides[2].tag == "Pitch_Min"
-               && config.constant_overrides[2].value == "-60"
-               && config.overrides_source_id == "space-camera-owner-deviations",
-               label + " carries the #390 and #413 overrides");
+        MapCameraConfig& config = parsed.value();
+        expect(config.constant_overrides.empty() && config.halve_overview_clicks && config.owner_opening,
+               label + " keeps only the relative owner policies");
         auto resolved = eawr::viewer::resolve_map_constants(config, *foc, name, config_sha);
         expect(resolved.has_value(), label + " resolves over FoC Space_Mode");
         if (!resolved) continue;
         const camera::Constants& constants = resolved.value().constants;
-        close(constants.distance_min, 100.0F, label + ": minimum distance 100");
-        close(constants.distance_max, 1900.0F, label + ": FoC maximum kept");
-        close(constants.pitch_min, -60.0F, label + ": tilt floor -60");
-        close(constants.pitch_max, 85.0F, label + ": FoC Pitch_Max kept");
-        // Pan speed keeps FoC's line (1000 at 200, 4000 at 1900) and extends it below 200.
-        const auto speed_at = [](const camera::Constants& values, const float distance) {
-            auto solved = camera::solve(values,
-                (distance - values.distance_min) / (values.distance_max - values.distance_min));
-            return solved ? solved.value().pan_speed : std::numeric_limits<float>::quiet_NaN();
-        };
-        for (const float distance : {200.0F, 1000.0F, 1200.0F, 1900.0F}) {
-            close(speed_at(constants, distance), speed_at(foc->constants, distance),
-                  label + ": FoC pan speed kept", 0.05F);
+        close(constants.distance_min, 200.0F, label + ": authored minimum distance");
+        close(constants.pitch_min, -10.0F, label + ": authored tilt floor");
+        close(constants.tactical_min_scroll_speed, 1000.0F, label + ": authored minimum scroll speed");
+        auto mod = *foc;
+        mod.constants.distance_min = 300.0F;
+        mod.constants.pitch_min = -25.0F;
+        mod.constants.tactical_min_scroll_speed = 750.0F;
+        auto mod_resolved = eawr::viewer::resolve_map_constants(config, mod, name, config_sha);
+        expect(mod_resolved && mod_resolved.value().constants.distance_min == 300.0F
+               && mod_resolved.value().constants.pitch_min == -25.0F
+               && mod_resolved.value().constants.tactical_min_scroll_speed == 750.0F,
+               label + ": mod-authored values win");
+        // Owner #348 opening follows the mod's own Distance_Default and range.
+        if (mod_resolved) {
+            const auto& mod_constants = mod_resolved.value().constants;
+            close(camera::solve(mod_constants, eawr::viewer::map_opening_zoom(config, mod_constants)).value().distance,
+                  1200.0F, label + ": mod Distance_Min 300 still opens at 1000 x 1.2", 0.05F);
+            auto far = mod_constants;
+            far.distance_default = 1500.0F;
+            far.distance_max = 3000.0F;
+            close(camera::solve(far, eawr::viewer::map_opening_zoom(config, far)).value().distance,
+                  1800.0F, label + ": mod Distance_Default 1500 opens at 1800", 0.05F);
         }
-        close(speed_at(constants, 100.0F), 1000.0F - 3000.0F / 17.0F, label + ": FoC's pan line at 100", 0.05F);
+
+        // As the host does: the opening is resolved from the effective constants.
+        config.zoom = eawr::viewer::map_opening_zoom(config, constants);
 
         MapCameraBridge bridge{true, input::Context::space};
         auto active = bridge.activate(config, constants, read(bindings), 1280, 720, std::nullopt);
@@ -579,15 +580,15 @@ void test_space_close_zoom_and_depth_floor() {
         close(bridge.controller().state().distance, 1200.0F, label + ": still opens at 1200", 0.05F);
         close(bridge.controller().state().pitch_degrees, 50.0F, label + ": Space_Mode pitch 50");
 
-        // Wheel all the way in: the distance stops at 100, the pitch stays 50 (Space_Mode has
+        // Wheel all the way in: the distance stops at 200, the pitch stays 50 (Space_Mode has
         // no zoom-linked pitch: Pitch_Per_Zoom_Unit 0, Pitch_Zoom_Begin_Fraction -1).
         for (int detent = 0; detent < 6; ++detent) {
             expect(handled(bridge, wheel(false)) && bridge.step(0.0F).has_value(), label + ": wheel in");
         }
         expect(bridge.step(5.0F).has_value(), label + ": zoom settles");
-        close(bridge.controller().state().distance, 100.0F, label + ": zooms in to 100");
-        close(bridge.controller().state().pitch_degrees, 50.0F, label + ": pitch unchanged at 100");
-        close(eye_distance(bridge.frame()), 100.0F, label + ": the eye is 100 from the target");
+        close(bridge.controller().state().distance, 200.0F, label + ": zooms in to 200");
+        close(bridge.controller().state().pitch_degrees, 50.0F, label + ": pitch unchanged at 200");
+        close(eye_distance(bridge.frame()), 200.0F, label + ": the eye is 200 from the target");
         close(bridge.frame().near_plane, 10.0F, label + ": FoC Near_Clip kept");
         const auto closest = bridge.frame();
 
@@ -597,23 +598,18 @@ void test_space_close_zoom_and_depth_floor() {
         close(bridge.controller().state().pitch_degrees, 50.0F, label + ": plain drag does not tilt");
         close(bridge.frame().target[1], closest.target[1], label + ": plain drag keeps the plane");
         close(bridge.frame().eye[1], closest.eye[1], label + ": plain drag keeps the eye height");
-        // 360 of 720 px x4 is 200 units, each 1/100 of the 100 distance: 200 back (+Z at yaw 0).
-        close(bridge.frame().target[2], closest.target[2] + 200.0F, label + ": plain drag moves back", 0.05F);
+        // 360 of 720 px x4 is 200 units, each 1/100 of the 200 distance: 400 back (+Z at yaw 0).
+        close(bridge.frame().target[2], closest.target[2] + 400.0F, label + ": plain drag moves back", 0.05F);
         expect(handled(bridge, middle(false)) && bridge.step(0.0F).has_value(), label + ": plain release");
 
-        // Ctrl + middle drag up: FoC would stop at Space_Mode Pitch_Min -10, the floor the owner
-        // reported; the project floor is -60 (#390). A full-height drag down stops at Pitch_Max 85.
+        // Ctrl drag clamps at the authored pitch floor.
         expect(handled(bridge, ctrl(middle(true))) && handled(bridge, ctrl(pointer(0.0F, -480.0F)))
-               && bridge.step(0.0F).has_value(), label + ": Ctrl drag up 66.7 units");
-        close(bridge.controller().state().pitch_degrees, -50.0F,
-              label + ": the tilt passes FoC's -10 without stopping", 0.01F);
-        expect(handled(bridge, ctrl(pointer(0.0F, -1440.0F))) && bridge.step(0.0F).has_value(),
-               label + ": Ctrl drag up past the floor");
-        close(bridge.controller().state().pitch_degrees, -60.0F, label + ": tilt floor is the project -60");
-        close(bridge.frame().eye[1] - bridge.frame().target[1], -100.0F * std::sin(60.0F * degrees),
-              label + ": lowest eye is 100 sin 60 below the plane", 0.01F);
-        expect(bridge.orbit_pitch_range() == camera::OrbitPitchRange{-60.0F, 85.0F},
-               label + ": space orbit range is -60..85");
+               && bridge.step(0.0F).has_value(), label + ": Ctrl drag up");
+        close(bridge.controller().state().pitch_degrees, -10.0F, label + ": authored tilt floor");
+        close(bridge.frame().eye[1] - bridge.frame().target[1], -200.0F * std::sin(10.0F * degrees),
+              label + ": lowest eye follows authored floor", 0.01F);
+        expect(bridge.orbit_pitch_range() == camera::OrbitPitchRange{-10.0F, 85.0F},
+               label + ": authored space orbit range");
         expect(handled(bridge, ctrl(pointer(0.0F, 1440.0F))) && bridge.step(0.0F).has_value(),
                label + ": Ctrl drag down");
         close(bridge.controller().state().pitch_degrees, 85.0F, label + ": tilt ceiling is FoC's Pitch_Max");

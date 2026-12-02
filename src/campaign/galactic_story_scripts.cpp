@@ -533,9 +533,11 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, Galacti
 }
 
 core::Result<std::shared_ptr<const GalacticObjectScripts>> GalacticObjectScripts::load(
-    const vfs::Vfs& files, std::span<const std::pair<sim::galactic::TypeId, std::string>> scripts) {
+    const vfs::Vfs& files, std::span<const std::pair<sim::galactic::TypeId, std::string>> scripts,
+    std::span<const std::pair<sim::galactic::TypeId, std::string>> type_names) {
     using Result = core::Result<std::shared_ptr<const GalacticObjectScripts>>;
     auto out = std::make_shared<GalacticObjectScripts>();
+    for (const auto& [type, name] : type_names) out->type_names_.emplace(type, name);
     if (std::none_of(scripts.begin(), scripts.end(), [](const auto& row) { return !trimmed(row.second).empty(); }))
         return Result::success(std::move(out));
     auto assets = files.enumerate("data/scripts", ".lua");
@@ -589,7 +591,7 @@ core::Result<std::shared_ptr<const GalacticObjectScripts>> load_world_object_scr
     const vfs::Vfs& files, const data::Catalog& catalog, std::span<const FleetTypeBinding> bindings) {
     using Result = core::Result<std::shared_ptr<const GalacticObjectScripts>>;
     const auto types = units::galactic_type_table(catalog, true);
-    std::vector<std::pair<sim::galactic::TypeId, std::string>> scripts;
+    std::vector<std::pair<sim::galactic::TypeId, std::string>> scripts, names;
     StockNameSkips skips;
     for (const auto& binding : bindings) {
         auto resolved = resolve_stock_name(catalog, binding.original_type, data::Category::game_object, "object script type", skips);
@@ -602,10 +604,13 @@ core::Result<std::shared_ptr<const GalacticObjectScripts>> load_world_object_scr
         if (!object.value()) continue;
         if (const auto* value = object.value()->value("Lua_Script")) {
             data::tag_trace::used(value->value);
-            if (!trimmed(value->value.raw_text).empty()) scripts.emplace_back(binding.id, value->value.raw_text);
+            if (!trimmed(value->value.raw_text).empty()) {
+                scripts.emplace_back(binding.id, value->value.raw_text);
+                names.emplace_back(binding.id, source.value().name);
+            }
         }
     }
-    return GalacticObjectScripts::load(files, scripts);
+    return GalacticObjectScripts::load(files, scripts, names);
 }
 
 std::string GalacticObjectScripts::fingerprint() const {
@@ -655,7 +660,7 @@ core::Result<std::vector<auth::ObjectScript>> GalacticObjectScripts::attachments
     std::span<const sim::galactic::CensusObject> actors, const sim::PartitionExecutor& executor) const {
     // Actor identities are session-unique. Reserve a separate RNG/instance
     // namespace from the AI and story hosts for each retained actor.
-    constexpr std::uint64_t first_object_instance = std::uint64_t{1} << 40;
+    constexpr std::uint64_t first_object_instance = instance_base;
     std::vector<std::optional<auth::ObjectScript>> proposals(actors.size());
     const auto prepared = executor.execute_phase("galactic-object-script-attachments", sim::tick_partition_count,
         [&](std::size_t partition) {
@@ -673,6 +678,50 @@ core::Result<std::vector<auth::ObjectScript>> GalacticObjectScripts::attachments
     std::vector<auth::ObjectScript> objects;
     for (auto& proposal : proposals) if (proposal) objects.push_back(std::move(*proposal));
     return core::Result<std::vector<auth::ObjectScript>>::success(std::move(objects));
+}
+
+// #9050: the script behind an object script diagnostic: its module and the type's XML name. The object id and the tick are
+// kept in the row's own fields (publish_object_script_diagnostics names them). Log text only: deterministic, never saved or
+// hashed.
+void GalacticObjectScripts::describe_diagnostics(std::vector<auth::ScriptDiagnostic>& rows,
+    std::span<const sim::galactic::CensusObject> actors) const {
+    for (auto& row : rows) {
+        if (row.instance < instance_base) continue;
+        const auto id = row.instance - instance_base;
+        const auto actor = std::lower_bound(actors.begin(), actors.end(), id,
+            [](const auto& value, std::uint64_t key) { return value.id < key; });
+        std::string module, type_name;
+        if (actor != actors.end() && actor->id == id) {
+            if (const auto found = types_.find(actor->current_type); found != types_.end()) module = found->second;
+            if (const auto found = type_names_.find(actor->current_type); found != type_names_.end()) type_name = found->second;
+        }
+        if (!module.empty() && row.message.starts_with(module)) continue; // a load failure already names its module
+        row.message = (module.empty() ? std::string("object") : module) + " ("
+            + (type_name.empty() ? std::string("unknown type") : type_name) + "): " + row.message;
+    }
+}
+
+std::vector<core::Diagnostic> publish_object_script_diagnostics(std::span<const auth::ScriptDiagnostic> rows) {
+    struct Group { std::size_t count{}; std::uint64_t instance{}, tick{}; };
+    std::map<std::pair<std::string, std::string>, Group> counted;
+    for (const auto& row : rows) {
+        auto& group = counted[{row.code, row.message}];
+        if (!group.count || row.instance < group.instance) { group.instance = row.instance; group.tick = row.tick; }
+        ++group.count;
+    }
+    std::vector<core::Diagnostic> out;
+    for (const auto& [text, group] : counted) {
+        core::Diagnostic note; note.code = text.first;
+        note.severity = text.first == "EAWR-SCRIPT-0216" || text.first == "EAWR-SCRIPT-0217"
+            ? core::Severity::warning : core::Severity::error;
+        std::string where;
+        if (group.instance >= GalacticObjectScripts::instance_base)
+            where = "object #" + std::to_string(group.instance - GalacticObjectScripts::instance_base) + " tick " + std::to_string(group.tick);
+        if (group.count > 1) where = std::to_string(group.count) + " instances" + (where.empty() ? std::string{} : ", first " + where);
+        note.message = "object script: " + text.second + (where.empty() ? std::string{} : " (" + where + ")");
+        out.push_back(std::move(note));
+    }
+    return out;
 }
 
 core::Result<auth::ServiceReport> GalacticObjectScripts::service(
@@ -1067,6 +1116,7 @@ public:
         if (!result) return result;
         result.value().diagnostics.insert(result.value().diagnostics.begin(),
             std::make_move_iterator(diagnostics.begin()), std::make_move_iterator(diagnostics.end()));
+        content_->describe_diagnostics(result.value().diagnostics, snapshot->actor_records());
         return result;
     }
 private:

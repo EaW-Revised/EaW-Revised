@@ -113,4 +113,17 @@ inline std::optional<DropIntent> ground_stack_launch(const sim::galactic::Galact
     }
     return result;
 }
+
+// GFDH-04 (#8553): the empty look of an allied ground control while a ground stack is held (the GGS-05 receiver). Only the
+// planets the held stack's hyperspace path reaches show it, lit in the local faction colour at half alpha with the second
+// mouse-over entry. A neutral empty surface keeps the GGS-05 project rule (always a receiver, unlit). A held fleet changes nothing.
+struct EmptyReceiverInput {
+    bool ground_stack_held{}, allied{}, reachable{};
+};
+[[nodiscard]] constexpr bool ground_empty_receiver_shown(const EmptyReceiverInput& input) noexcept {
+    return !input.ground_stack_held || !input.allied || input.reachable;
+}
+[[nodiscard]] constexpr bool ground_empty_receiver_lit(const EmptyReceiverInput& input) noexcept {
+    return input.ground_stack_held && input.allied && input.reachable;
+}
 } // namespace eawr::viewer::galactic

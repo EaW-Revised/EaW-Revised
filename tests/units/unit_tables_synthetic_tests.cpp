@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -797,6 +798,160 @@ void retail_value_rules() {
                 return note.code == "EAWR-LOAD-0456" && note.object == "Skirmish_Test_Base";
             }) == 1, "#5559: a hangar that can never launch is reported once");
         }
+    }
+    // #9052 FL-05a: a fighter bay without a resolved Attachment_Bone stays a bay (Halo's
+    // UNSC_Supply_Depot_HP). It stands at Fire_Bone_A with a zero spawn vector; with neither bone
+    // it stands at the world origin and is noted once (EAWR-LOAD-0458).
+    for (const auto& [bones, fire_point, world] : {
+        std::tuple{std::string{"<Fire_Bone_A>SPAWN_00</Fire_Bone_A>"}, true, false},
+        std::tuple{std::string{"<Attachment_Bone>NO_SUCH_BONE</Attachment_Bone><Fire_Bone_A>SPAWN_00</Fire_Bone_A>"}, true, false},
+        std::tuple{std::string{}, false, true}}) {
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        auto points = std::string(hardpoints_xml);
+        const std::string authored = "<Attachment_Bone>SPAWN_00</Attachment_Bone>";
+        const auto at = points.find(authored);
+        expect(at != std::string::npos, "#9052: the bay hardpoint authors its attachment bone");
+        if (at == std::string::npos) return;
+        points.replace(at, authored.size(), bones);
+        write(tree.root / "XML" / "eawr_hardpoints.xml", points);
+        const auto loaded = load(tree.root, models(-40.0F));
+        expect(static_cast<bool>(loaded.tables), "#9052: the bay fixture loads: " + bones);
+        if (!loaded.tables) continue;
+        eawr::core::LoadNoteBuffer load_notes;
+        const auto motion = eawr::units::motion_table(*loaded.tables, {}, nullptr, &load_notes);
+        expect(static_cast<bool>(motion), "#9052: the motion table binds: " + bones);
+        if (!motion) continue;
+        const auto& spawners = motion.value().squadrons.spawners;
+        const auto spawner = std::find_if(spawners.begin(), spawners.end(), [](const auto& profile) {
+            return profile.type_id == eawr::assets::object_type_crc("Skirmish_Test_Base");
+        });
+        expect(spawner != spawners.end() && spawner->bays.size() == 1,
+            "#9052: a fighter bay without an attachment bone is kept: " + bones);
+        if (spawner == spawners.end() || spawner->bays.size() != 1) continue;
+        const auto& bay = spawner->bays.front();
+        const Vec3 fire{Fixed{}, Fixed{}, Fixed::from_raw(raw(-150))};
+        expect(bay.world_origin == world && (!fire_point || bay.position == fire) && bay.spawn_vector == Vec3{},
+            "#9052: the bay stands at Fire_Bone_A (or the world origin) with a zero spawn vector: " + bones);
+        eawr::core::LoadNoteCollector collector;
+        collector.merge(load_notes);
+        const auto notes = collector.snapshot();
+        expect(std::count_if(notes.begin(), notes.end(), [](const auto& note) {
+            return note.code == "EAWR-LOAD-0458" && note.object == "Skirmish_Test_Base";
+        }) == (world ? 1 : 0), "#9052: only a bay with neither bone is noted: " + bones);
+    }
+    {
+        // #9052: a type whose only hardpoint is no fighter bay still has no bay and still reports EAWR-LOAD-0456.
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        auto points = std::string(hardpoints_xml);
+        const std::string authored = "<Type>HARD_POINT_FIGHTER_BAY</Type>";
+        const auto at = points.find(authored);
+        expect(at != std::string::npos, "#9052: the bay hardpoint authors its type");
+        if (at == std::string::npos) return;
+        points.replace(at, authored.size(), "<Type>HARD_POINT_ENGINE</Type>");
+        write(tree.root / "XML" / "eawr_hardpoints.xml", points);
+        const auto loaded = load(tree.root, models(-40.0F));
+        expect(static_cast<bool>(loaded.tables), "#9052: the no-bay fixture loads");
+        if (loaded.tables) {
+            eawr::core::LoadNoteBuffer load_notes;
+            const auto motion = eawr::units::motion_table(*loaded.tables, {}, nullptr, &load_notes);
+            expect(static_cast<bool>(motion), "#9052: the no-bay fixture binds motion");
+            if (!motion) return;
+            const auto& spawners = motion.value().squadrons.spawners;
+            const auto spawner = std::find_if(spawners.begin(), spawners.end(), [](const auto& profile) {
+                return profile.type_id == eawr::assets::object_type_crc("Skirmish_Test_Base");
+            });
+            expect(spawner == spawners.end() || spawner->bays.empty(),
+                "#9052: a type without a fighter-bay hardpoint has no bay");
+            eawr::core::LoadNoteCollector collector;
+            collector.merge(load_notes);
+            const auto notes = collector.snapshot();
+            expect(std::count_if(notes.begin(), notes.end(), [](const auto& note) {
+                return note.code == "EAWR-LOAD-0456" && note.object == "Skirmish_Test_Base";
+            }) == 1 && std::none_of(notes.begin(), notes.end(), [](const auto& note) {
+                return note.code == "EAWR-LOAD-0458";
+            }), "#9052: a type with no fighter bay at all still reports 0456, not 0458");
+        }
+    }
+    {
+        // #9052: motion and hangar notes name where the value was authored (file and line of the type's own
+        // definition; the GameConstants file for a rule), not the "stock" default. The provenance is diagnostic only.
+        TempTree tree;
+        const auto xml = units_xml("3600", "Unit_Select_Test");
+        write_fixture(tree.root, xml);
+        auto points = std::string(hardpoints_xml);
+        const std::string authored = "<Attachment_Bone>SPAWN_00</Attachment_Bone>";
+        const auto at = points.find(authored);
+        expect(at != std::string::npos, "#9052: the bay hardpoint authors its attachment bone");
+        if (at == std::string::npos) return;
+        points.replace(at, authored.size(), "");
+        write(tree.root / "XML" / "eawr_hardpoints.xml", points);
+        const auto loaded = load(tree.root, models(-40.0F));
+        expect(static_cast<bool>(loaded.tables), "#9052: the provenance fixture loads");
+        if (!loaded.tables) return;
+        eawr::core::LoadNoteBuffer load_notes;
+        const auto motion = eawr::units::motion_table(*loaded.tables, {}, nullptr, &load_notes);
+        expect(static_cast<bool>(motion), "#9052: the provenance fixture binds motion");
+        eawr::core::LoadNoteCollector collector;
+        collector.merge(load_notes);
+        const auto notes = collector.snapshot();
+        const auto ends_with = [](std::string text, const std::string_view suffix) {
+            std::transform(text.begin(), text.end(), text.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        const auto definition = xml.find("<StarBase Name=\"Skirmish_Test_Base\">");
+        const auto line = static_cast<std::uint64_t>(1 + std::count(xml.begin(), xml.begin() + static_cast<std::ptrdiff_t>(definition), '\n'));
+        const auto bay = std::find_if(notes.begin(), notes.end(), [](const auto& note) {
+            return note.code == "EAWR-LOAD-0458" && note.object == "Skirmish_Test_Base";
+        });
+        expect(bay != notes.end() && ends_with(bay->file, "eawr_units.xml") && bay->line == std::optional(line),
+            "#9052: a hangar note names the type's own file and definition line");
+        // The fixture authors every motion rule; drop one so it takes its default (LSA-P5).
+        auto omitted = *loaded.tables;
+        std::erase_if(omitted.constants.scalars, [](const auto& entry) { return entry.tag == "Space_Guard_Range"; });
+        std::erase_if(omitted.constant_sources, [](const auto& row) { return row.tag == "Space_Guard_Range"; });
+        eawr::core::LoadNoteBuffer omitted_buffer;
+        const auto omitted_motion = eawr::units::motion_table(omitted, {}, nullptr, &omitted_buffer);
+        expect(static_cast<bool>(omitted_motion), "#9052: the omitted-rule fixture binds motion");
+        eawr::core::LoadNoteCollector omitted_collector;
+        omitted_collector.merge(omitted_buffer);
+        const auto omitted_notes = omitted_collector.snapshot();
+        const auto rule = std::find_if(omitted_notes.begin(), omitted_notes.end(), [](const auto& note) {
+            return note.object == "motion rules" && note.tag == "Space_Guard_Range"
+                && note.action == eawr::core::LoadAction::default_used;
+        });
+        expect(rule != omitted_notes.end() && ends_with(rule->file, "gameconstants.xml") && !rule->line,
+            "#9052: an omitted motion rule names the GameConstants file that left it out (got "
+            + (rule == omitted_notes.end() ? std::string("no note") : rule->tag + " file '" + rule->file + "' line "
+                + (rule->line ? std::to_string(*rule->line) : std::string("none"))) + ")");
+        const auto constant = std::find_if(loaded.tables->constant_sources.begin(), loaded.tables->constant_sources.end(),
+            [](const auto& row) { return row.tag == "MaxRotationsSpace"; });
+        expect(constant != loaded.tables->constant_sources.end() && ends_with(constant->source.file, "gameconstants.xml")
+            && constant->source.line > 1, "#9052: an authored constant keeps its file and line");
+        // A note stamped first keeps its source: a TurnInPlaceSlowdown clamp names its GameConstants node, and the
+        // later stamp from the unit's definition does not overwrite it.
+        auto slowdown = *loaded.tables;
+        for (auto& entry : slowdown.constants.scalars)
+            if (entry.tag == "TurnInPlaceSlowdownFrigate") { entry.value = Fixed{}; entry.text = "0"; }
+        eawr::core::LoadNoteBuffer slowdown_buffer;
+        const auto slowdown_motion = eawr::units::motion_table(slowdown, {}, nullptr, &slowdown_buffer);
+        eawr::core::LoadNoteCollector slowdown_collector;
+        slowdown_collector.merge(slowdown_buffer);
+        const auto slowdown_notes = slowdown_collector.snapshot();
+        const auto turn = std::find_if(slowdown_notes.begin(), slowdown_notes.end(), [](const auto& note) {
+            return note.tag == "TurnInPlaceSlowdownFrigate";
+        });
+        expect(slowdown_motion && turn != slowdown_notes.end() && ends_with(turn->file, "gameconstants.xml") && turn->line,
+            "#9052: a note already stamped from its constant keeps that source (got "
+            + (turn == slowdown_notes.end() ? std::string("no note") : "file '" + turn->file + "'") + ")");
+        auto cleared = *loaded.tables;
+        for (auto& unit : cleared.units) unit.source = {};
+        for (auto& obstacle : cleared.obstacles) obstacle.source = {};
+        cleared.constants_file = {};
+        cleared.constant_sources.clear();
+        expect(eawr::units::content_identity(cleared) == eawr::units::content_identity(*loaded.tables),
+            "#9052: note provenance is outside replay content identity");
     }
 }
 

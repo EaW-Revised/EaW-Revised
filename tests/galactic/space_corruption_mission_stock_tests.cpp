@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <iterator>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -21,7 +23,11 @@
 #include "../presentation/galactic/stock_hero_place.hpp"
 #include "galactic_support.hpp"
 #include "galactic/map_input.hpp"
+#include "eawr/battle/start.hpp"
+#include "eawr/campaign/conflict_entry.hpp"
+#include "eawr/campaign/game_session.hpp"
 #include "eawr/campaign/live_conflict.hpp"
+#include "eawr/sim/tactical/replay.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/setup.hpp"
 #include "eawr/campaign/space_entry.hpp"
@@ -139,6 +145,78 @@ void provider_missions(const std::vector<eawr::vfs::MountSpec>& mounts) {
         std::cout << mission.choice.map << " planet=" << mission.planet << " defender=" << record.defender
             << " invader units=" << invaders << " defender units=" << defenders << '\n';
         expect(invaders > 0, mission.choice.map + ": the mission map places the invader's units");
+        // #8103: each placed unit stands once, owned by a player of the battle (the map places whole fleets).
+        std::set<eawr::sim::EntityId> placed_ids;
+        std::set<std::uint32_t> battle_players;
+        for (const auto& player : resolved.value().conflict.tactical.players) battle_players.insert(player.player_id);
+        bool unique_ids = true, owned = true;
+        for (const auto& unit : resolved.value().conflict.tactical.units) {
+            unique_ids = placed_ids.insert(unit.entity_id).second && unique_ids;
+            owned = battle_players.contains(unit.owner) && owned;
+        }
+        expect(unique_ids && owned && record.forces.empty(),
+            mission.choice.map + ": each mission unit has its own id, owned by a player of the battle, with no galactic force added");
+        // #8103: a start rebuilt from the saved actors alone (a native replay, a provider that did not resolve the entry)
+        // claims the same map records for the placed units as the start the entry built.
+        const auto fresh = take(cp::prepare_stock_space_entry(files, loaded.catalog, data, types, plan));
+        const auto live_view = provider->presentation(resolved.value().conflict, resolved.value().content);
+        const auto saved_view = fresh->presentation(resolved.value().conflict, resolved.value().content);
+        expect(live_view && saved_view && live_view.value()->start && saved_view.value()->start,
+            mission.choice.map + ": the entry's start and the one rebuilt from the saved actors are both presented");
+        if (live_view && saved_view && live_view.value()->start && saved_view.value()->start) {
+            // A claim is the record a unit stands for, whichever claiming role it has; units stacked on one spot may swap records.
+            const auto claims = [](const eawr::battle::BattleStart& start) {
+                std::vector<std::uint32_t> rows;
+                for (const auto& unit : start.units)
+                    if (unit.map_record && (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object))
+                        rows.push_back(unit.record);
+                std::sort(rows.begin(), rows.end());
+                return rows;
+            };
+            const auto real_claims = claims(*live_view.value()->start);
+            const auto saved_claims = claims(*saved_view.value()->start);
+            const auto claimed = real_claims.size();
+            // Records repeat inside one map's placements, so one record can stand for several units (diagnostics below).
+            std::map<std::uint32_t, unsigned> units_per_record;
+            for (const auto& unit : live_view.value()->start->units)
+                if (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object)
+                    ++units_per_record[unit.record];
+            // The units that claim no map record: only the battle's own station (a sim-spawned unit, no map placement).
+            bool only_station_unclaimed = true;
+            for (const auto& unit : live_view.value()->start->units) {
+                if (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object) continue;
+                std::cout << mission.choice.map << " unclaimed unit " << unit.type << " role " << static_cast<int>(unit.role) << '\n';
+                only_station_unclaimed = only_station_unclaimed && unit.role == eawr::battle::UnitRole::station;
+            }
+            expect(only_station_unclaimed, mission.choice.map + ": the only units without a map record are the battle's station");
+            // Diagnostics for a mismatch: sizes, then the rows only one side holds.
+            if (real_claims != saved_claims || live_view.value()->start->units.size() != saved_view.value()->start->units.size()) {
+                std::cout << mission.choice.map << " entry start units " << live_view.value()->start->units.size()
+                    << " claims " << real_claims.size() << "; rebuilt start units " << saved_view.value()->start->units.size()
+                    << " claims " << saved_claims.size() << std::endl;
+                std::vector<std::uint32_t> only_entry, only_rebuilt;
+                std::set_difference(real_claims.begin(), real_claims.end(), saved_claims.begin(), saved_claims.end(), std::back_inserter(only_entry));
+                std::set_difference(saved_claims.begin(), saved_claims.end(), real_claims.begin(), real_claims.end(), std::back_inserter(only_rebuilt));
+                for (std::size_t i = 0; i < only_entry.size() && i < 6; ++i)
+                    std::cout << "  only in entry start: record " << only_entry[i] << std::endl;
+                for (std::size_t i = 0; i < only_rebuilt.size() && i < 6; ++i)
+                    std::cout << "  only in rebuilt start: record " << only_rebuilt[i] << std::endl;
+                for (const auto& unit : saved_view.value()->start->units) {
+                    if (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object) continue;
+                    std::cout << "  rebuilt unit without a record: " << unit.type << " role " << static_cast<int>(unit.role) << " at " << unit.state.position.x.raw() << ',' << unit.state.position.y.raw() << std::endl;
+                    for (const auto& twin : live_view.value()->start->units)
+                        if (twin.type == unit.type) std::cout << "    entry start same type: record " << twin.record << " role " << static_cast<int>(twin.role) << " at " << twin.state.position.x.raw() << ',' << twin.state.position.y.raw() << std::endl;
+                }
+                for (const auto& unit : live_view.value()->start->units)
+                    if (units_per_record[unit.record] > 1U && (unit.role == eawr::battle::UnitRole::placed || unit.role == eawr::battle::UnitRole::map_object))
+                        std::cout << "  shared record " << unit.record << " by " << unit.type << " role " << static_cast<int>(unit.role) << std::endl;
+            }
+            const bool same = real_claims == saved_claims
+                && live_view.value()->start->units.size() == saved_view.value()->start->units.size();
+            std::cout << mission.choice.map << " claimed records " << claimed << '\n';
+            expect(claimed > 0 && same, mission.choice.map
+                + ": the start rebuilt from the saved actors claims the same map records as the entry's own start");
+        }
     }
     if (!missions.empty()) {
         gc::LiveCorruptionMission live; live.request = 1; live.planet = missions.front().planet; live.player = human;
@@ -474,15 +552,107 @@ Route player_route(const std::vector<eawr::vfs::MountSpec>& mounts, unsigned wor
     for (unsigned more = 0; more < 90; ++more) step();
     const auto stepped = live->frame();
     expect(stepped.battle ? stepped.battle->completed_tick() > 0 : stepped.result.has_value(), label + ": the mission battle steps");
+    // #8103: the live battle holds exactly the units the entry placed; nothing is added in its first ticks.
+    if (stepped.battle)
+        expect(stepped.battle->instances().size() == frame.conflict->tactical.units.size(),
+            label + ": the mission battle holds each placed unit once");
     std::cout << label << " mission child stepped to " << (stepped.battle ? stepped.battle->completed_tick() : 0) << '\n';
     feed->stop(); feed.reset();
     report();
     return finish();
 }
+
+// #8103 GPU look: the stock Corellia Piracy battle as the viewer's native replay. Run by the rig as the case's builder
+// (--piracy-corellia <game root> <out>): the invader's mobile units are ordered to the middle of the map at tick 20, so the
+// battle shows each unit away from the spot the map placed it on.
+int export_corellia(const std::vector<eawr::vfs::MountSpec>& mounts, const std::filesystem::path& out) {
+    const auto files = take(eawr::vfs::Vfs::mount(mounts));
+    const auto loaded = take(eawr::data::load_catalog(files, eawr::data::Profile::foc));
+    const auto data = take(eawr::data::galactic::load_galactic_data(files, loaded.catalog));
+    constexpr std::string_view campaign = "Sandbox_Equal_Footing_Underworld";
+    const auto referenced = cp::campaign_referenced_types(data, campaign);
+    const auto types = eawr::units::galactic_type_table(loaded.catalog, false, referenced);
+    const auto options = campaign_options(data, types, campaign);
+    const auto plan = take(cp::plan_live_campaign_setup(files, data, types, campaign, options, "Normal_Default"));
+    const auto services = take(cp::prepare_live_campaign_services(files, loaded.catalog, data, types, plan, "Normal_Default"));
+    const auto provider = take(cp::prepare_stock_space_entry(files, loaded.catalog, data, types, plan));
+    const auto human = *options.solo_reference_human;
+    auto root_game = take(cp::CampaignRoot::create(plan, services));
+    take(cp::configure_live_campaign_conflicts(root_game, files, loaded.catalog, data, types, provider));
+    auto& game = *root_game.game();
+    const auto snapshot = game.galaxy().snapshot();
+    const auto& host = game.galaxy().setup().ability_host;
+    if (!host) throw std::runtime_error("the stock campaign has no ability host");
+    std::optional<Mission> corellia;
+    for (const auto& planet : host->corruption_planets)
+        for (const auto& choice : planet.slots) if (choice.mode == 2 && choice.map == kRouteMap) corellia = Mission{planet.planet, choice};
+    if (!corellia) throw std::runtime_error("the stock campaign has no Corellia Piracy mission");
+    const auto next = game.galaxy().next_entity_id();
+    gc::LiveCorruptionMission live; live.request = 1; live.planet = corellia->planet; live.player = human;
+    const auto built = take(provider->corruption_mission(*snapshot, live, corellia->choice, next));
+    if (!built) throw std::runtime_error("the Corellia Piracy mission battle was not built");
+    auto resolved = take(provider->resolve(built->conflict, *snapshot, next + 1));
+    // The mission flags only steer the entry; the staged battle is an ordinary child.
+    auto conflict = resolved.conflict;
+    conflict.corruption_mission = false; conflict.corruption_request = 0;
+    take(game.stage_battle(conflict, resolved.content, cp::ScriptRequirement::none));
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    take(game.step(executor));
+    for (int tick = 0; tick < 60; ++tick) take(game.step(executor));
+    // The first minute as recorded: every unit still stands where the map placed it.
+    const auto first = game.battle_record();
+    if (!first) throw std::runtime_error("the mission battle recorded no replay");
+    std::filesystem::create_directories(out);
+    const auto plain = take(eawr::sim::tactical::write_replay(*first));
+    std::ofstream plain_file(out / "child.eawr-replay", std::ios::binary);
+    plain_file.write(reinterpret_cast<const char*>(plain.data()), static_cast<std::streamsize>(plain.size()));
+    // The longer recording gives the moved fleet time to leave its placed spot.
+    for (int tick = 0; tick < 440; ++tick) take(game.step(executor));
+    const auto recording = game.battle_record();
+    if (!recording) throw std::runtime_error("the mission battle recorded no replay");
+    auto moved = *recording;
+    const std::array mobile{eawr::battle::type_id("Vengeance_Frigate"), eawr::battle::type_id("StarViper_Squadron"),
+        eawr::battle::type_id("Skipray_Squadron"), eawr::battle::type_id("The_Peacebringer")};
+    // A battle that names its controllers takes the order from the invader's own seat; one that names none takes an
+    // ordinary order (seat 0).
+    std::optional<eawr::sim::SeatId> invader_seat;
+    if (recording->setup.controllers)
+        for (const auto& row : recording->setup.controllers->seats) if (row.player == human) { invader_seat = row.seat; break; }
+    std::uint64_t sequence{};
+    for (const auto& unit : recording->setup.units) {
+        if (unit.owner != human || std::find(mobile.begin(), mobile.end(), unit.type_id) == mobile.end()) continue;
+        eawr::sim::tactical::PlayerCommand order;
+        order.key = {20, static_cast<std::uint32_t>(human), ++sequence};
+        order.units = {unit.entity_id};
+        order.payload = eawr::sim::tactical::MovePayload{{eawr::sim::math::Fixed{}, eawr::sim::math::Fixed{}, eawr::sim::math::Fixed{}}};
+        if (invader_seat) { order.origin = eawr::sim::tactical::CommandOrigin::seat; order.issuing_seat = *invader_seat; }
+        moved.commands.push_back(std::move(order));
+    }
+    // The longer recording already holds the battle's own orders: the new ones go in by (tick, player, sequence).
+    std::stable_sort(moved.commands.begin(), moved.commands.end(), [](const auto& left, const auto& right) { return left.key < right.key; });
+    std::cout << "ordered " << moved.commands.size() << " mobile units of player " << human << " of " << recording->setup.units.size() << std::endl;
+    const auto bytes = eawr::sim::tactical::write_replay(moved);
+    if (!bytes) {
+        std::cout << "the orders were refused: " << bytes.error().message << std::endl;
+        root_game.stop_root();
+        return 1;
+    } else {
+        std::ofstream file(out / "child-moved.eawr-replay", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.value().data()), static_cast<std::streamsize>(bytes.value().size()));
+    }
+    root_game.stop_root();
+    return plain_file ? 0 : 1;
+}
 } // namespace
 
-int main() {
+int main(const int argc, char** argv) {
     try {
+        if (argc == 4 && std::string(argv[1]) == "--piracy-corellia") {
+            std::vector<eawr::vfs::MountSpec> export_mounts;
+            for (const auto& [id, folder] : {std::pair{"expansion", "corruption"}, std::pair{"base", "GameData"}})
+                export_mounts.push_back(take(eawr::vfs::resolve_manifest_mount(id, std::filesystem::path(argv[2]) / folder / "Data")).mount);
+            return export_corellia(export_mounts, argv[3]);
+        }
         const auto root = eawr::testing::game_root();
         if (!root) return eawr::testing::skip_installed("SKIPPED: the stock space corruption mission test requires EAWR_EAW_GAME_ROOT\n", 0, std::cout);
         std::vector<eawr::vfs::MountSpec> mounts;

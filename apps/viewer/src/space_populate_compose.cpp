@@ -127,7 +127,7 @@ bool SpacePopulation::compose(GodotRenderer& renderer, const assets::Map& map, c
         debug_input.extra_placements = nullptr; // a one-ship scene: the remains props belong to the map's scene only
         debug_input.map = &debug_map;
         scene::Scene debug_scene = scene::build(debug_input);
-        if (debug_scene.placements.size() != 1 || !debug_scene.placements.front().drawable()) {
+        if (debug_scene.placements.size() != 1 || !debug_scene.placements.front().composable()) {
             failure_ = "--eawr-space-place-object: " + ship.object_id + " has no drawable FoC model";
             return false;
         }

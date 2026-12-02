@@ -5,6 +5,7 @@
 #include "eawr/sim/tactical/session.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/net/setup.hpp"
+#include "eawr/net/tactical_adapter.hpp"
 #include "../skirmish/setup_map_golden.hpp"
 #include <algorithm>
 #include <array>
@@ -484,6 +485,156 @@ void advanced_options_three_peers() {
         bytes.push_back(require(net::encode_skirmish_setup(setup)));
     }
     expect(bytes[0] == bytes[1] && bytes[1] == bytes[2], "all three peers start from identical setup bytes");
+    for (auto& match : matches) match->cancel();
+}
+
+// DC-7 #8374: the host's ONE "cheats permitted" flag in the agreed skirmish setup. Off by default; only the host sets it;
+// every peer sees it before Ready; it becomes the battle's debug permission (replay header tag 21) on every peer; a
+// change after Start is refused. Off: a debug command is refused on every peer with no state change. On: it applies
+// identically on every peer.
+void cheats_flag_two_peers() {
+    stage = "cheats permitted flag on two peers";
+    const std::vector<std::string> factions{"Parity_A", "Parity_B"};
+    const std::vector<tactical::PlayerId> owners{1, 2};
+    auto initial = human_setup(2);
+    eawr::skirmish::FixtureOptions plain;
+    plain.map = initial.skirmish->map; plain.match = initial.skirmish->match; plain.seed = initial.seed;
+    plain.match->allow_heroes = plain.match->allow_superweapons = true;
+    plain.match->pre_built_base = plain.match->free_starting_units = false;
+    plain.slots.emplace();
+    eawr::skirmish::SetupMap map; map.path = *plain.map;
+    map.metadata.capacity = 2; map.metadata.new_markers = true; map.metadata.start_positions.emplace(4);
+    for (unsigned row = 0; row < 2; ++row) {
+        plain.slots->push_back({row + 1, factions[row], row, true, {}, row});
+        map.teams.push_back({row, {factions[row]}, 1});
+    }
+    expect(!plain.cheats_permitted, "a new skirmish room starts with cheats off");
+    auto cheats = plain; cheats.cheats_permitted = true;
+    // The production chain: lobby options -> Fixture (fixture_from_options copies the flag) -> build_start -> lan_recording_setup.
+    const viewer::LanLobbyBuilder builder = [factions](const eawr::skirmish::FixtureOptions& options) {
+        eawr::units::UnitTables tables;
+        eawr::skirmish::Fixture fixture;
+        fixture.map = *options.map; fixture.map_sha256 = std::string(64, 'a'); fixture.seed = options.seed.value_or(0);
+        fixture.match = options.match; fixture.slots = *options.slots; fixture.cheats_permitted = options.cheats_permitted;
+        eawr::skirmish::StartInputs inputs; inputs.map = fixture.map; inputs.map_sha256 = fixture.map_sha256;
+        inputs.tables = &tables; inputs.lobby_colours.resize(9);
+        for (unsigned team = 0; team < factions.size(); ++team) {
+            eawr::skirmish::StartFaction faction; faction.name = factions[team]; faction.playable = true;
+            inputs.factions.push_back(std::move(faction));
+            eawr::skirmish::MapPlacement marker; marker.record = team;
+            marker.type = "Team_0" + std::to_string(team) + "_Spawn_Point_Marker";
+            marker.marker = true; marker.position = sim::math::Vec3{}; marker.orientation_degrees = sim::math::Vec3{};
+            inputs.placements.push_back(std::move(marker));
+        }
+        auto start = eawr::skirmish::build_start(fixture, inputs);
+        if (!start) return eawr::core::Result<tactical::TacticalSetup>::failure(start.error());
+        return eawr::core::Result<tactical::TacticalSetup>::success(viewer::lan_recording_setup(fixture, start.value()));
+    };
+    // The flag alone moves the agreed setup bytes: tag 21 is present only when it is on.
+    const auto plain_bytes = require(net::encode_skirmish_setup(require(builder(plain))));
+    const auto cheat_bytes = require(net::encode_skirmish_setup(require(builder(cheats))));
+    expect(!require(net::decode_skirmish_setup(plain_bytes)).debug_permitted && require(net::decode_skirmish_setup(cheat_bytes)).debug_permitted,
+        "the agreed setup bytes carry the flag as the battle's debug permission");
+    expect(plain_bytes != cheat_bytes, "the cheats flag is part of the agreed setup bytes");
+    std::vector<std::shared_ptr<viewer::LanMatch>> matches;
+    for (unsigned peer = 0; peer < 2; ++peer) {
+        auto match = make_match(); match->configure_factions(factions); match->configure_seats(owners);
+        match->configure_lobby("Cheat_" + std::to_string(peer), peer, {map}, builder);
+        matches.push_back(std::move(match));
+    }
+    auto& host = *matches.front(); host.host(0);
+    const eawr::skirmish::FixtureOptions* current = &plain;
+    host.pump_setup(*current);
+    matches[1]->join("127.0.0.1:" + std::to_string(host.view().port));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto wait = [&](const auto& predicate) {
+        while (true) {
+            for (auto& match : matches) match->pump_setup(*current);
+            if (predicate()) return;
+            expect(std::chrono::steady_clock::now() < deadline, "cheats flag staging deadline");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto synced = [&] {
+        return std::all_of(matches.begin(), matches.end(), [&](const auto& match) {
+            return match->lobby_state() && match->lobby_state()->snapshot == host.lobby_state()->snapshot && !match->lobby_state()->identity_pending;
+        });
+    };
+    wait([&] { return host.lobby_state() && host.lobby_state()->snapshot.seats.size() == 2 && synced(); });
+    // Seats bind to the agreed setup's players in order (the lobby seats carry no player before Start); the same on every peer.
+    std::vector<tactical::SeatBinding> bindings;
+    for (const auto& player : require(builder(plain)).players) if (player.commandable())
+        bindings.push_back({sim::SeatId{static_cast<std::uint32_t>(bindings.size() + 1)}, player.player_id});
+    const bool bound = bindings.size() == 2 && std::all_of(bindings.begin(), bindings.end(), [](const auto& b) { return b.player != 0; });
+    expect(bound, "both seats are bound to a player");
+    if (!bound) { for (auto& match : matches) match->cancel(); return; }
+    // Each peer reads the flag from its own copy of the room (the agreed staging options).
+    std::vector<eawr::skirmish::FixtureOptions> staged;
+    for (const auto& match : matches) {
+        const auto decoded = viewer::decode_lan_lobby_game(match->lobby_state()->snapshot);
+        expect(decoded && !decoded.value().cheats_permitted, "every peer sees cheats off in a new room");
+        if (decoded) staged.push_back(decoded.value());
+    }
+    if (staged.size() != matches.size()) { for (auto& match : matches) match->cancel(); return; }
+    // One debug command on every peer's own agreed setup. Off: refused everywhere, and the tick leaves each peer exactly
+    // where a peer that never saw the command is. On: applied everywhere, identically.
+    const auto debug_round = [&](const std::vector<std::vector<std::uint8_t>>& per_peer, const bool permitted) {
+        static const sim::InlineExecutor executor;
+        const sim::SeatCommandKey key{0, bindings.front().seat, 0};
+        const net::LocalIntent reveal{{}, tactical::RevealAllPayload{bindings.front().player}, true};
+        const net::SeatInput input{key, require(net::encode_tactical_input(key, bindings.front(), reveal))};
+        std::vector<std::string> hashes;
+        for (const auto& bytes : per_peer) {
+            const auto setup = require(net::decode_skirmish_setup(bytes));
+            expect(setup.debug_permitted == permitted, "each peer's battle permission is the agreed flag");
+            net::TacticalSessionAdapter peer(require(tactical::TacticalSession::create(setup, content())), executor, bindings);
+            net::TacticalSessionAdapter untouched(require(tactical::TacticalSession::create(setup, content())), executor, bindings);
+            const auto valid = peer.validate(input);
+            expect(static_cast<bool>(valid) == permitted, permitted ? "a permitted debug command validates on every peer"
+                : "a debug command is refused on every peer while the host keeps cheats off");
+            require(peer.install(static_cast<bool>(valid) ? std::vector<net::SeatInput>{input} : std::vector<net::SeatInput>{}));
+            require(peer.step());
+            require(untouched.install(std::vector<net::SeatInput>{}));
+            require(untouched.step());
+            expect(peer.simulation().debug_use().count == (permitted ? 1U : 0U), "only a permitted battle records the debug command");
+            if (!permitted) expect(peer.state_hash() == untouched.state_hash(), "a refused debug command changes no state");
+            hashes.push_back(peer.state_hash());
+        }
+        for (const auto& hash : hashes) expect(hash == hashes.front(), "every peer agrees on the state hash");
+    };
+    std::vector<std::vector<std::uint8_t>> off_bytes;
+    for (const auto& options : staged) off_bytes.push_back(require(net::encode_skirmish_setup(require(builder(options)))));
+    expect(off_bytes[0] == off_bytes[1], "both peers build identical setup bytes with cheats off");
+    debug_round(off_bytes, false);
+    const auto game_before = host.lobby_state()->snapshot.game;
+    expect(!matches[1]->lobby_game(cheats), "a guest cannot turn cheats on");
+    wait([&] { return synced(); });
+    expect(host.lobby_state()->snapshot.game == game_before, "a refused guest change leaves the room's flag off");
+    current = &cheats;
+    expect(host.lobby_game(cheats), "the host turns cheats on in the host settings");
+    wait([&] { return synced() && host.lobby_state()->snapshot.game != game_before; });
+    for (const auto& match : matches) {
+        const auto decoded = viewer::decode_lan_lobby_game(match->lobby_state()->snapshot);
+        expect(decoded && decoded.value().cheats_permitted, "every peer sees the host's cheats flag before Ready");
+    }
+    for (auto& match : matches) expect(match->lobby_ready(true), "each peer readies the revision that carries the flag");
+    wait([&] { return host.view().start_enabled; });
+    host.start(cheats);
+    wait([&] { return std::all_of(matches.begin(), matches.end(), [](const auto& match) {
+        return match->lobby_state()->snapshot.phase == net::LobbyPhase::starting;
+    }); });
+    const auto started_game = host.lobby_state()->snapshot.game;
+    expect(!host.lobby_game(plain), "the host cannot change the cheats flag after Start");
+    expect(!matches[1]->lobby_game(plain), "a guest cannot change the cheats flag after Start");
+    std::vector<std::vector<std::uint8_t>> on_bytes;
+    for (auto& match : matches) {
+        const auto start = match->take_start();
+        expect(start.has_value() && start->cheats_permitted, "each peer's Start hands over the host's cheats flag");
+        if (start) on_bytes.push_back(require(net::encode_skirmish_setup(require(builder(*start)))));
+    }
+    expect(host.lobby_state()->snapshot.game == started_game, "the agreed flag is unchanged after Start");
+    expect(on_bytes.size() == 2 && on_bytes[0] == on_bytes[1], "both peers start from identical setup bytes with cheats on");
+    if (on_bytes.size() == 2) debug_round(on_bytes, true);
     for (auto& match : matches) match->cancel();
 }
 

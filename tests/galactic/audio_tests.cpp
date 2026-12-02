@@ -87,6 +87,14 @@ int main() {
         assert(!galactic_corruption_commencing_sound(commencing, 0, ""));
         assert(!galactic_corruption_commencing_sound(Notice{Notice::Kind::corruption_success_voiced, 3, 10}, 3, ""));
         assert(galactic_sound_tag(GalacticSound::corruption_commencing) == "SFXEvent_Tactical_Corruption_Mission_Commencing");
+        // WGM-136: a due hero placement selects no faction sound; the local owner's notice names the scheduled type
+        // (whose own SFXEvent_Hero_Respawned the viewer requests), another seat's notice names nothing.
+        Notice respawn{Notice::Kind::hero_respawned, 3, 10}; respawn.source_type = 5000;
+        assert(!galactic_event_sound(event, 3, {}, {}, false, {}, respawn));
+        assert(galactic_hero_respawn_type(respawn, 3) == eawr::sim::galactic::TypeId{5000});
+        assert(!galactic_hero_respawn_type(respawn, 2));
+        assert(!galactic_hero_respawn_type(respawn, 0));
+        assert(!galactic_hero_respawn_type(commencing, 3));
         // The win/lose pair: the corruption pair replaces the plain land or space cue.
         assert(battle_outcome_hud_tag(true, false, true) == "SFXEvent_HUD_Won_Tactical_Corruption_Mission");
         assert(battle_outcome_hud_tag(false, true, true) == "SFXEvent_HUD_Lost_Tactical_Corruption_Mission");

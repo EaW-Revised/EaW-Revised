@@ -55,7 +55,8 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
   is drawn last.
 - MM-09 (MME-7, MME-12). The camera outline: the rays through the viewport's four corners meet the plane at
   the reference height (the mean height of the playable factions' radar-visible objects at the
-  start). If either upper ray meets that plane behind the near face or beyond the far face, both
+  start). Our implementation currently excludes Is_Special_Weapon_In_Space objects despite
+  their radar visibility; this departure is unverified and a retail read is pending. If either upper ray meets that plane behind the near face or beyond the far face, both
   upper points use the plane's cuts through the far face's vertical edges. If either lower ray
   meets it behind the near face, both lower points use the near face's vertical-edge cuts and
   both upper points use the far face's cuts (debug build: radar update and expanded frustum

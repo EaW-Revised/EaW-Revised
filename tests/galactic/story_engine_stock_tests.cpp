@@ -43,6 +43,7 @@ struct Installed {
     eawr::data::galactic::GalacticData data;
     eawr::units::GalacticTypeTable types;
     cp::CampaignSetupOptions options;
+    std::string campaign;
     static std::shared_ptr<const eawr::vfs::Vfs> mount() {
         const auto root = eawr::testing::game_root();
         if (!root) throw std::runtime_error("story engine stock tests need EAWR_EAW_GAME_ROOT");
@@ -51,11 +52,11 @@ struct Installed {
             mounts.push_back(must(eawr::vfs::resolve_manifest_mount(id, std::filesystem::path(*root) / folder / "Data")).mount);
         return std::make_shared<const eawr::vfs::Vfs>(must(eawr::vfs::Vfs::mount(mounts)));
     }
-    Installed() : files(mount()), loaded(must(eawr::data::load_catalog(*files, eawr::data::Profile::foc))),
+    explicit Installed(std::string_view name = campaign_name) : files(mount()), loaded(must(eawr::data::load_catalog(*files, eawr::data::Profile::foc))),
         data(must(eawr::data::galactic::load_galactic_data(*files, loaded.catalog))),
-        types(eawr::units::galactic_type_table(loaded.catalog)) {
-        const auto* source = data.campaign(campaign_name);
-        if (!source) throw std::runtime_error("installed Equal Footing campaign missing");
+        types(eawr::units::galactic_type_table(loaded.catalog)), campaign(name) {
+        const auto* source = data.campaign(campaign);
+        if (!source) throw std::runtime_error("installed campaign " + campaign + " missing");
         options.seed = 42;
         for (const auto& faction : data.factions) { // the viewer's layout: every faction a seat, one human
             const auto id = static_cast<gc::PlayerId>(options.players.size() + 1);
@@ -70,7 +71,7 @@ struct Installed {
         for (const auto& name : originals) options.types.push_back({options.types.size() + 1, name});
     }
     [[nodiscard]] cp::CampaignSetupPlan plan() const {
-        return must(cp::plan_live_campaign_setup(*files, data, types, campaign_name, options, "Normal_Default"));
+        return must(cp::plan_live_campaign_setup(*files, data, types, campaign, options, "Normal_Default"));
     }
     [[nodiscard]] gc::PlayerId player_of(const cp::CampaignSetupPlan& plan, std::string_view faction) const {
         for (const auto& binding : plan.player_bindings()) if (binding.faction == faction) return binding.player.player_id;
@@ -370,6 +371,69 @@ void corruption_story_hooks(const Installed& installed) {
         else expect(hashes == baseline, "stock corruption story hooks are equal on 1/2/4/8 workers");
     }
 }
+
+// The FoC story campaign's opening: its first mission (a land battle) is played as won (WST-116), so the story closes the
+// mission, sets the mission's win flag, pays the starting credits and starts the corruption tutorial, whose speech lines end
+// as a viewer without audio ends them (WST-109).
+void story_campaign_opening() {
+    const Installed installed("Full_Story_Campaign_Underworld");
+    const auto plan = installed.plan();
+    const auto services = must(cp::prepare_live_campaign_services(*installed.files, installed.loaded.catalog, installed.data, installed.types, plan, "Normal_Default"));
+    auto root = must(cp::CampaignRoot::create(plan, services));
+    const auto space = must(cp::prepare_stock_space_entry(*installed.files, installed.loaded.catalog, installed.data, installed.types, *root.plan()));
+    must(cp::configure_live_campaign_conflicts(root, *installed.files, installed.loaded.catalog, installed.data, installed.types, space));
+    auto* game = root.game();
+    expect(game && game->story_engine(), "the story campaign installs its plot");
+    if (!game || !game->story_engine()) return;
+    gc::SeatId human{};
+    for (const auto& seat : installed.options.seats) if (seat.kind == gc::SeatKind::human) human = seat.seat_id;
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    std::uint64_t sequence{}, spoken{};
+    std::vector<std::string> notes;
+    for (int i = 0; i < 900; ++i) {
+        const auto& lines = game->story_engine()->speech().lines;
+        if (!lines.empty()) {
+            must(game->submit({{game->completed_tick(), human, ++sequence}, gc::StorySpeechDone{lines.front().line}}));
+            ++spoken;
+        }
+        const auto tick = must(game->step(executor));
+        for (const auto& row : tick.diagnostics) notes.push_back(row.message);
+    }
+    const auto& story = *game->story_engine();
+    constexpr std::string_view plot = "Story_Campaign_Underworld.xml";
+    for (const char* event : {"UNDERWORLD_ACTI_M01_LOAD", "M01_PLAYER_CLOSES_MISSION_END_SCREEN", "UNDERWORLD_SET_STARTING_CASH",
+             "UNDERWORLD_ACTI_M01_COMPLETED", "CORRUPTION_TUTORIAL_DIALOG_00", "CORRUPTION_TUTORIAL_DIALOG_04A",
+             "UNDERWORLD_CORRUPTION_TUTORIAL_TASK_TEXT_00"})
+        expect(story.triggered(plot, event), std::string("WST-116: the opening reaches ") + event);
+    expect(story.flag("Underworld_Mission_01_Win") == std::optional<std::int64_t>(1), "WST-116: the skipped mission sets its own win flag");
+    expect(spoken >= 4, "WST-109: the tutorial's speech lines end and the next ones follow");
+    expect(std::any_of(notes.begin(), notes.end(), [](const auto& text) { return text.find("WST-116") != std::string::npos; }),
+        "WST-116: the skip is reported");
+    // WGUI-130/WST-42: the opening reveals the act's planets to the local player and restricts Mandalore.
+    std::map<std::string, gc::PlanetId> planets;
+    for (const auto& location : plan.locations()) if (location.planet) planets.emplace(location.original_type, location.planet->id);
+    const auto snapshot = game->galaxy().snapshot();
+    const auto access = [&](std::string_view name) -> std::optional<gc::PlanetAccess> {
+        const auto at = planets.find(std::string(name));
+        if (at == planets.end() || !snapshot->planet_access()) return std::nullopt;
+        for (const auto& row : snapshot->planet_access()->planets) if (row.planet == at->second) return row;
+        return std::nullopt;
+    };
+    const auto discovered = [&](std::string_view name) {
+        const auto at = planets.find(std::string(name));
+        if (at == planets.end() || !snapshot->observer()) return false;
+        for (const auto& row : snapshot->observer()->records)
+            if (row.player == snapshot->observer()->solo_reference_human && row.planet == at->second) return row.discovered;
+        return false;
+    };
+    for (const char* name : {"Honoghr_Story", "Kessel", "Ryloth", "Shola", "NalHutta_Story"}) {
+        const auto row = access(name);
+        expect(row && row->local_revealed == std::optional<bool>(true) && discovered(name),
+            std::string("WGUI-130: REVEAL_PLANET discovers ") + name + " for the local player");
+    }
+    const auto mandalore = access("Mandalore_Story");
+    expect(mandalore && mandalore->restricted, "WST-42: SET_PLANET_RESTRICTED restricts Mandalore until the piracy mission");
+}
 } // namespace
 
 int case_galactic_story_engine_stock_tests() {
@@ -378,6 +442,7 @@ int case_galactic_story_engine_stock_tests() {
         plots_per_faction(installed);
         session(installed);
         corruption_story_hooks(installed);
+        story_campaign_opening();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

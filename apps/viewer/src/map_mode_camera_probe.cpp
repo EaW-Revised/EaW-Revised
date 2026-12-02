@@ -8,6 +8,7 @@
 #include "viewer_path.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <cctype>
 #include <cmath>
@@ -119,8 +120,8 @@ std::optional<eawr::viewer::MapCameraSource> MapMode::State::load_map_camera(
                  << generated->bounds.min_y << ' ' << generated->bounds.max_y << ' '
                  << generated->target_x << ' ' << generated->target_y;
         if (mode == camera::Mode::space) {
-            identity << " distance=1200 yaw=XML"
-                     << " Distance_Min=100 Tactical_Min_Scroll_Speed=823.529412 Pitch_Min=-60 overview=5";
+            identity << " opening=owner-opening yaw=XML"
+                     << " authored camera constants overview=half";
         } else {
             identity << " land zoom=" << generated->zoom << " yaw=" << generated->yaw_degrees
                      << " height=" << generated->target_height;
@@ -143,7 +144,10 @@ std::optional<eawr::viewer::MapCameraSource> MapMode::State::load_map_camera(
         return std::nullopt;
     }
     // --eawr-camera-zoom (validated in ready) replaces the initial and reset zoom.
-    if (options.camera_zoom) config.value().zoom = *options.camera_zoom;
+    if (options.camera_zoom) {
+        config.value().zoom = *options.camera_zoom;
+        config.value().owner_opening = false;
+    }
     const std::filesystem::path bindings_path = (generated ? ViewerPath{std::string(
         ProjectSettings::get_singleton()->globalize_path("res://config").utf8().get_data())}.native()
         : map_camera_config_path.parent_path()) / ViewerPath{config.value().bindings_path}.native();
@@ -176,13 +180,7 @@ std::optional<eawr::viewer::MapCameraSource> MapMode::State::load_map_camera(
         failure_text = core::format_diagnostic(loaded.error());
         return std::nullopt;
     }
-    if (generated && mode == camera::Mode::space) {
-        // Same project distance and owner overrides as the Coruscant live XML.
-        const auto& constants = loaded.value().constants;
-        config.value().zoom = options.camera_zoom.value_or(std::clamp(
-            (1200.0F - 100.0F) / (constants.distance_max - 100.0F), 0.0F, 1.0F));
-        config.value().yaw_degrees = constants.yaw_default;
-    }
+    if (generated && mode == camera::Mode::space) config.value().yaw_degrees = loaded.value().constants.yaw_default;
     // Precedence: effective-VFS XML, then the config's project-authored map
     // overrides; a fixed capture later pins the whole frame over both.
     auto resolved = eawr::viewer::resolve_map_constants(config.value(), std::move(loaded.value()),
@@ -190,6 +188,17 @@ std::optional<eawr::viewer::MapCameraSource> MapMode::State::load_map_camera(
     if (!resolved) {
         failure_text = core::format_diagnostic(resolved.error());
         return std::nullopt;
+    }
+    // Owner #348: open relative to the effective Distance_Default and range,
+    // the same rule for the Coruscant XML configs and the generated ones.
+    if (config.value().owner_opening) {
+        // The opening follows the effective (spline or linear) distance; a
+        // spline that cannot give the target clamps and says so once.
+        const auto opening = eawr::viewer::resolve_owner_opening(resolved.value().constants);
+        if (!opening.diagnostic.empty()) {
+            godot::UtilityFunctions::printerr(godot::String::utf8(opening.diagnostic.c_str()));
+        }
+        config.value().zoom = opening.zoom;
     }
     source.config = std::move(config.value());
     source.constants = std::move(resolved.value().constants);

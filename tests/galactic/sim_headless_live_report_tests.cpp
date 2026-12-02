@@ -87,11 +87,46 @@ void other_stops() {
         && awaited.str().find("timed out") == std::string::npos,
         "an unanswerable wait is named in the report");
 }
+
+void victory_report(const std::filesystem::path& report_path) {
+    namespace gc = eawr::sim::galactic;
+    std::ostringstream output;
+    InstalledCampaignReport report(output);
+    report.victory("absent", 0, {});
+    std::optional<gc::VictoryState> monitor{std::in_place};
+    report.victory("active", 60, monitor);
+    monitor->context.players.push_back({.player = 2, .faction = "Other\"Side"});
+    gc::GalacticVictoryCondition pending{};
+    pending.kind = gc::VictoryKind::no_enemy_planets;
+    pending.player = 2;
+    monitor->pending = pending;
+    monitor->remaining = 30;
+    report.victory("held", 120, monitor);
+    monitor->remaining = 0;
+    monitor->waits = 1;
+    report.victory("waiting", 150, monitor);
+    monitor->waits = 0;
+    report.victory("mature", 180, monitor);
+    expect(report.write(report_path.string()), "victory report writes JSON");
+    std::ifstream input(report_path, std::ios::binary);
+    const std::string json{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    expect(output.str().find("no victory monitor") != std::string::npos
+        && output.str().find("no pending victory") != std::string::npos,
+        "report distinguishes a missing monitor from an active campaign");
+    expect(output.str().find("no_enemy_planets, winner 2") != std::string::npos
+        && output.str().find("result available") != std::string::npos,
+        "report names the actual winning rule and player");
+    expect(json.find("\"held\": {\"tick\":120,\"installed\":true,\"pending\":true,\"kind\":\"no_enemy_planets\",\"winner\":2,\"faction\":\"Other\\\"Side\",\"remaining\":30,\"waits\":0,\"mature\":false}") != std::string::npos
+        && json.find("\"waits\":1,\"mature\":false") != std::string::npos
+        && json.find("\"waits\":0,\"mature\":true") != std::string::npos,
+        "JSON retains the rule, escaped faction and delay/wait admission gates");
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     live_failure_report(argv[1]);
     other_stops();
+    victory_report(argv[1]);
     return galactic_test::failures ? 1 : 0;
 }

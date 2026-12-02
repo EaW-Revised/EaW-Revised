@@ -20,6 +20,35 @@ void GalacticSession::Impl::transfer_planet_spies(PlanetId planet, PlayerId old_
     invalidate_observer_projection(false);
 }
 
+core::Result<bool> GalacticSession::reveal_planet(const PlanetId planet, const bool revealed) {
+    if (!impl_->planet_access || !impl_->observer)
+        return core::Result<bool>::failure(detail::diagnostic(diagnostic_codes::invalid_command, "planet access owner is absent"));
+    const auto& rows = impl_->planet_access->planets;
+    const auto access = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == planet; });
+    if (access == rows.end()) return core::Result<bool>::failure(detail::diagnostic(diagnostic_codes::invalid_command, "unknown planet to reveal"));
+    auto changed = set_planet_access(planet, access->restricted, revealed);
+    if (!changed) return changed;
+    auto& inputs = *impl_->observer;
+    const auto player = std::find_if(inputs.players.begin(), inputs.players.end(),
+        [&](const auto& row) { return row.player == inputs.solo_reference_human; });
+    const auto at = std::find_if(inputs.planets.begin(), inputs.planets.end(), [&](const auto& row) { return row.planet == planet; });
+    if (!inputs.solo_reference_human || player == inputs.players.end() || at == inputs.planets.end()
+        || inputs.records.size() != inputs.players.size() * inputs.planets.size())
+        return changed;
+    auto& record = inputs.records[static_cast<std::size_t>(player - inputs.players.begin()) * inputs.planets.size()
+        + static_cast<std::size_t>(at - inputs.planets.begin())];
+    if (record.discovered == revealed) return changed;
+    record.discovered = revealed;
+    if (revealed) {
+        const auto fleets = impl_->sorted_fleets();
+        od::refresh(record, *player, *at, od::presence(inputs, fleets, impl_->movement_inputs.get(), impl_->actor_inputs()), record.refresh_frame);
+    }
+    impl_->dirty[static_cast<std::size_t>(StateSection::observer)] = true;
+    impl_->invalidate_observer_projection(false);
+    impl_->refresh_snapshot();
+    return core::Result<bool>::success(true);
+}
+
 namespace observer_detail {
 void planet_spy_transition(ObserverSetup& observer, std::span<const Planet> planets, PlanetId source,
     PlayerId old_owner, PlayerId new_owner, std::uint64_t frame,

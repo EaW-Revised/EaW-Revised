@@ -105,6 +105,16 @@ public:
         std::vector<std::string> notes)
         : host_(std::move(host)), goals_(std::move(goals)), closure_(std::move(closure)), startup_notes_(std::move(notes)) {
         hint_rows_ = build_hint_rows(host_->setup);
+        // L-55: the battle has one GlobalValue registry, the goal system's (saved and hashed with its native state). The
+        // scorer reads it from now on and hands its writes over after each visit; what the scorer's start events wrote
+        // before this battle existed enters the registry at a fresh start (a restore has it in the saved registry).
+        if (goals_ && host_->setup.scoring) {
+            const std::weak_ptr<ai::Engine> registry = goals_;
+            scoring_seed_ = host_->setup.scoring->share_globals([registry](const std::string& key) -> std::optional<Value> {
+                const auto engine = registry.lock();
+                return engine ? engine->global_value(key) : std::nullopt;
+            });
+        }
     }
 
     bool supports_battle_ai(const tactical::PlayerId player) const noexcept override {
@@ -205,6 +215,9 @@ public:
         auto scoring = host_->setup.scoring->visit(*world.snapshot());
         if (!scoring) return core::Result<void>::failure(scoring.error());
         if (scoring.value()) { host_->ai_suspended = *scoring.value(); host_->suspension_used = true; }
+        // L-55: the scorer's writes of this visit, committed before the world step and this tick's object and AI
+        // services, which therefore read them.
+        commit_scoring_globals(host_->setup.scoring->take_global_writes(), world.completed_tick());
         return core::Result<void>::success();
     }
 
@@ -212,6 +225,8 @@ public:
         host_->view = build_view(world, *world.snapshot(), nullptr, hint_rows_);
         host_->world = &world;
         host_->snapshot = world.snapshot();
+        // L-55: the scorer's start writes are in the registry before the first object script runs.
+        commit_scoring_globals(std::exchange(scoring_seed_, {}), world.completed_tick());
         std::uint64_t sequence = 0;
         const sim::InlineExecutor executor;
         auto prepared = service_objects(executor, host_, scripts, sequence,
@@ -276,6 +291,7 @@ public:
             || (!has_scoring && !scoring.empty()) || (!has_goals && !native.empty())) return refuse();
         host_->world = &world; host_->snapshot = world.snapshot();
         host_->view = build_view(world, *host_->snapshot, nullptr, hint_rows_);
+        scoring_seed_.clear(); // L-55: the saved registry already holds the scorer's start writes
         if (goals_) {
             const std::vector<std::uint8_t> state(native.begin(), native.end());
             if (auto restored = goals_->restore_tactical_native(state, content, scripts); !restored) return restored;
@@ -319,6 +335,10 @@ public:
         for (const auto& note : startup_notes_) report.diagnostics.push_back({
             std::string(authoritative::codes::script_warning), note, report.tick, 0, -1});
         startup_notes_.clear();
+        // L-55: the registry's refusals of the scorer's writes, which committed before this service.
+        report.load_notes.insert(report.load_notes.begin(), std::make_move_iterator(scoring_notes_.begin()),
+            std::make_move_iterator(scoring_notes_.end()));
+        scoring_notes_.clear();
         report.diagnostics.insert(report.diagnostics.end(), object_diagnostics_.begin(), object_diagnostics_.end());
         object_diagnostics_.clear();
         if (goals_) {
@@ -582,6 +602,18 @@ private:
         return type != nullptr && type->locomotor && !type->star_base;
     }
 
+    // L-55: the scorer's GlobalValue writes enter the battle's registry in their service order, through the same
+    // checked commit as the AI and object scripts' writes (archive quotas, refusal notes).
+    void commit_scoring_globals(std::vector<authoritative::ScriptCommand> writes, const std::uint64_t tick) {
+        if (!goals_ || writes.empty()) return;
+        authoritative::ServiceReport report;
+        report.tick = tick;
+        report.commands = std::move(writes);
+        goals_->commit_global_values(report);
+        scoring_notes_.insert(scoring_notes_.end(), std::make_move_iterator(report.load_notes.begin()),
+            std::make_move_iterator(report.load_notes.end()));
+    }
+
     HostPtr host_;
     std::shared_ptr<ai::Engine> goals_;
     std::shared_ptr<const std::vector<ViewUnit>> hint_rows_;
@@ -590,6 +622,8 @@ private:
     LuaNumber staggered_resume_shift_{}; // derived each turn, never continuation state
     std::vector<authoritative::ScriptDiagnostic> object_diagnostics_;
     std::vector<std::string> startup_notes_; // observer output only; never saved or hashed
+    std::vector<authoritative::ScriptCommand> scoring_seed_; // L-55: the scorer's start writes, until the fresh start
+    std::vector<core::LoadNote> scoring_notes_; // L-55: refused scorer writes, published with the next service
     std::uint32_t object_count_{};
     std::uint32_t object_pumps_{};
 };
@@ -833,7 +867,7 @@ core::Result<PreparedAiSession> prepare_session(
             std::sort(omitted_types.begin(), omitted_types.end());
             if (auto admitted = session.omit_object_script_decisions(omitted_types); !admitted) return admitted;
         }
-        for (const std::string_view verb : {verb_move, verb_face, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
+        for (const std::string_view verb : {verb_move, verb_face, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
             if (auto added = session.register_verb(verb, translate_order); !added) return added;
         }
         if (auto added = session.register_presentation_verb(verb_letter_box); !added) return added;

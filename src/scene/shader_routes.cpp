@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -75,7 +76,7 @@ ShaderRoute shader_route(const std::string_view shader, const bool effect_missin
     return ShaderRoute::unhandled;
 }
 
-ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(std::string_view)) {
+ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(std::string_view), const bool collect_routes) {
     ShaderAudit audit;
     const AssetAccess access{
         .exists = [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); },
@@ -93,12 +94,15 @@ ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(s
     std::stable_sort(order.begin(), order.end(), [&](const std::size_t a, const std::size_t b) { return where[a] < where[b]; });
 
     std::map<Key, ShaderAuditEntry> found;
+    std::map<std::tuple<std::string, std::string, ShaderRoute>, ShaderAuditRouteEntry> routes;
     std::map<std::string, bool> missing_cache;
     for (const std::size_t index : order) {
         const vfs::AssetRecord& record = records[index];
         ++audit.models_scanned;
         const auto scan = scan_record(filesystem, record);
         if (!scan.complete) ++audit.models_unreadable;
+        std::optional<std::set<std::tuple<std::string, std::string, ShaderRoute>>> routes_in_model;
+        if (collect_routes) routes_in_model.emplace();
         std::map<std::string, std::uint64_t> in_model; // folded shader -> visible meshes in this model
         for (const assets::MeshShaderName& mesh : scan.meshes) {
             if (!mesh.visible) continue;
@@ -109,6 +113,17 @@ ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(s
             const bool admitted = translated && translated(mesh.shader);
             const ShaderRoute route = shader_route(mesh.shader, missing->second, admitted);
             ++audit.by_route[route];
+            if (collect_routes) {
+                auto route_key = std::make_tuple(record.layer_id, key, route);
+                auto& entry = routes[route_key];
+                if (entry.use.shader.empty()) {
+                    entry.use.shader = mesh.shader; entry.use.layer = record.layer_id;
+                    entry.use.example_model = record.original_path.empty() ? record.canonical_path : record.original_path;
+                    entry.route = route;
+                }
+                ++entry.use.meshes;
+                routes_in_model->insert(std::move(route_key));
+            }
             if (route != ShaderRoute::unhandled) continue;
             ++in_model[key];
             auto& entry = found[Key{record.layer_id, key}];
@@ -119,11 +134,13 @@ ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(s
             }
             ++entry.meshes;
         }
+        if (routes_in_model) for (const auto& key : *routes_in_model) ++routes.at(key).use.models;
         for (const auto& [key, count] : in_model) {
             (void)count;
             ++found[Key{record.layer_id, key}].models;
         }
     }
+    for (auto& [key, entry] : routes) audit.routes.push_back(std::move(entry));
     for (auto& [key, entry] : found) audit.unhandled.push_back(std::move(entry));
     std::stable_sort(audit.unhandled.begin(), audit.unhandled.end(), [](const ShaderAuditEntry& a, const ShaderAuditEntry& b) {
         if (a.layer != b.layer) return a.layer < b.layer;

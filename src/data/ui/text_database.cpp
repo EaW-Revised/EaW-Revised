@@ -204,7 +204,7 @@ struct BuiltinText final {
     std::string_view key;
     std::u16string_view value;
 };
-constexpr std::array<BuiltinText, 161> builtin_texts{{
+constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_MONEY", u"money <amount> [faction]: add credits to a faction in this battle."},
     {"TEXT_EAWR_CONSOLE_SPAWN", u"spawn <type> [count] [faction] [x y | cursor | camera]: create units at a point (up to 50)."},
     {"TEXT_EAWR_CONSOLE_KILL", u"kill [sel | id] [-silent]: destroy the selected or named unit; -silent removes it with no death."},
@@ -212,6 +212,20 @@ constexpr std::array<BuiltinText, 161> builtin_texts{{
     {"TEXT_EAWR_CONSOLE_SPEED", u"speed <factor>: set the battle speed (0.33, 0.67, 1, 1.5, 2 or 4 times)."},
     {"TEXT_EAWR_CONSOLE_QUEUED", u"Sent to the battle:"},
     {"TEXT_EAWR_CONSOLE_SPEED_SET", u"Battle speed:"},
+    {"TEXT_EAWR_CONSOLE_GC_MONEY", u"money <amount> [faction]: add credits to a faction (a negative amount removes them)."},
+    {"TEXT_EAWR_CONSOLE_GC_SPAWN", u"spawn <type> [count] [faction] [planet]: create up to 50 units at a planet (default: the selected one)."},
+    {"TEXT_EAWR_CONSOLE_GC_KILL", u"kill [sel | id]: remove the selected or named fleets from the galaxy."},
+    {"TEXT_EAWR_CONSOLE_GC_OWNER", u"owner <planet> [faction]: give a planet to a faction; conquer <planet> gives it to you."},
+    {"TEXT_EAWR_CONSOLE_GC_TECH", u"tech [level] [faction]: set a faction's tech level (no level: one level up)."},
+    {"TEXT_EAWR_CONSOLE_GC_COMPLETE", u"complete <player>: finish the first build in each queue on that player's planets."},
+    {"TEXT_EAWR_CONSOLE_GC_VICTORY", u"victory <faction>: force a galactic victory for the faction."},
+    {"TEXT_EAWR_CONSOLE_GC_VICTORY_PENDING", u"Victory is already pending."},
+    {"TEXT_EAWR_CONSOLE_GC_SPEED", u"speed <factor>: set the galaxy speed (the same order as the speed buttons)."},
+    {"TEXT_EAWR_CONSOLE_GC_REVEAL", u"reveal [on | off]: show the whole galaxy on this screen only (single player)."},
+    {"TEXT_EAWR_CONSOLE_GC_REVEAL_ON", u"Galaxy reveal on (this screen only)."},
+    {"TEXT_EAWR_CONSOLE_GC_REVEAL_OFF", u"Galaxy reveal off."},
+    {"TEXT_EAWR_CONSOLE_GC_QUEUED", u"Sent to the galaxy:"},
+    {"TEXT_EAWR_CONSOLE_GC_SPEED_SET", u"Galaxy speed set."},
     {"TEXT_EAWR_CHEATS_MARKER", u"CHEATS"},
     {"TEXT_EAWR_CHEATS_RESULTS", u"Cheats were used in this battle."},
     {"TEXT_EAWR_CONSOLE_NO_ACTIVE_GAME", u"No active game."},
@@ -219,6 +233,7 @@ constexpr std::array<BuiltinText, 161> builtin_texts{{
     {"TEXT_EAWR_CONSOLE_ERROR_ARGUMENT", u"Invalid console argument."},
     {"TEXT_EAWR_CONSOLE_ERROR_CONTEXT", u"That command is not available here."},
     {"TEXT_EAWR_CONSOLE_ERROR_UNKNOWN", u"Unknown console command."},
+    {"TEXT_EAWR_CHEATS_VICTORY", u"Cheats were used in this game."},
     {"TEXT_EAWR_CONSOLE_HELP", u"List commands or show help for one command."},
     {"TEXT_EAWR_CONSOLE_LIST", u"List known names."},
     {"TEXT_EAWR_CONSOLE_CLEAR", u"Clear console output."},
@@ -251,11 +266,18 @@ constexpr std::array<BuiltinText, 161> builtin_texts{{
     {"TEXT_EAWR_GC_FACTION_UNITS", u"Faction units, player icons"},
     {"TEXT_EAWR_GC_PLAYER_UNITS", u"Player-coloured units"},
     {"TEXT_EAWR_GC_COLOURS_TOOLTIP", u"This choice applies only to your view."},
+    {"TEXT_EAWR_UNIT_ICON_COLOURS", u"Unit icons in battle"},
+    {"TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL", u"Retail (icon tinted)"},
+    {"TEXT_EAWR_UNIT_ICON_COLOURS_FRAME", u"Frame colour only"},
+    {"TEXT_EAWR_UNIT_ICON_COLOURS_TOOLTIP", u"How the unit icons in battle show whose unit it is. This choice applies only to your view."},
+    {"TEXT_EAWR_UNIT_ICON_COLOURS_RETAIL_HINT", u"As in the original game: the unit icons in battle are coloured with the owner's player colour."},
+    {"TEXT_EAWR_UNIT_ICON_COLOURS_FRAME_HINT", u"Only the frame around the unit icons in battle shows the player colour; the icon keeps its own colours."},
     {"TEXT_EAWR_BATTLE_AUDIO_VOICES", u"Battle sound channels"},
-    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_AUTO", u"Auto"},
     {"TEXT_EAWR_BATTLE_AUDIO_VOICES_ORIGINAL", u"32 (original)"},
-    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_128_SCALED", u"128, scaled sound limits (not original)"},
-    {"TEXT_EAWR_BATTLE_AUDIO_VOICES_256_SCALED", u"256, scaled sound limits (not original)"},
+    {"TEXT_EAWR_BATTLE_AUDIO_HINT_32", u"32 sounds at once (original). Applies next battle."},
+    {"TEXT_EAWR_BATTLE_AUDIO_HINT_64", u"64 sounds at once. Applies next battle."},
+    {"TEXT_EAWR_BATTLE_AUDIO_HINT_128", u"128 sounds at once. Applies next battle."},
+    {"TEXT_EAWR_BATTLE_AUDIO_HINT_256", u"256 sounds at once. Applies next battle."},
     {"TEXT_EAWR_BATTLE_AUDIO_VOICES_TOOLTIP", u"How many sounds can play at once in a battle. The original games had 32; more channels cut fewer sounds in big battles. Applies when the next battle starts."},
     {"TEXT_EAWR_PERFORMANCE", u"Performance"},
     {"TEXT_EAWR_PARTICLE_THREADS", u"Particle threads"},
@@ -265,6 +287,7 @@ constexpr std::array<BuiltinText, 161> builtin_texts{{
     {"TEXT_EAWR_SELECTION_HOTKEYS", u"Selection hotkeys"},
     {"TEXT_EAWR_FIT_RADAR_TO_GALAXY", u"Fit radar to galaxy"},
     {"TEXT_EAWR_SPACE_PAUSES_GALACTIC", u"Space pauses the galactic game"},
+    {"TEXT_EAWR_PLANET_NAME_BACKING", u"Add a background behind planet names"},
     {"TEXT_EAWR_GALACTIC_BUILD_TRAY", u"Galactic build tray"},
     {"TEXT_EAWR_BUILD_TRAY_MORE", u"+"},
     {"TEXT_EAWR_BUILD_TRAY_TOOLTIP", u"Show every build choice"},
@@ -337,6 +360,8 @@ constexpr std::array<BuiltinText, 161> builtin_texts{{
     // D11 (legacy #8082): the join dialog of a player whose faction is not in the battle; project captions.
     {"TEXT_EAWR_BATTLE_JOIN_PENDING", u"Choose a side"},
     {"TEXT_EAWR_BATTLE_JOIN", u"Join"},
+    // Step 1 of the bystander work: the third button of the join prompt (owner 12-01: "Spectate"), a seat that takes no side and keeps the galaxy.
+    {"TEXT_EAWR_BATTLE_STAY_OUT", u"Spectate"},
     // #8823 (owner rule 1): the tooltip of the disabled retreat button of a joiner who may not retreat the side it joined.
     {"TEXT_EAWR_RETREAT_JOINER_BARRED", u"Only the players of this side's own faction can order its retreat."},
     // #8821: what a seat with nothing to choose sees while another seat still chooses its side (nobody loads before then).
@@ -373,9 +398,22 @@ constexpr std::array<BuiltinText, 161> builtin_texts{{
     {"TEXT_EAWR_BATTLE_FORCED_TACTICAL", u"Auto-Resolve is not available: this battle must be fought"},
     {"TEXT_EAWR_BATTLE_CHOICE_SENT", u"Your choice has been sent"},
     {"TEXT_EAWR_BATTLE_CHOICE_UNAVAILABLE", u"That choice is not available right now"},
+    // #8803: the players list of a multiplayer galaxy map. The original has no such list (its name, faction and colour rows are
+    // the lobby dialog's), so these words are the project's; a language or mod text table may override any of them.
+    {"TEXT_EAWR_ROSTER_BUTTON", u"Players"},
+    {"TEXT_EAWR_ROSTER_BUTTON_OPEN", u"Hide players"},
+    {"TEXT_EAWR_ROSTER_YOU", u"You"},
+    {"TEXT_EAWR_ROSTER_HOST", u"Host"},
+    {"TEXT_EAWR_ROSTER_WAITING", u"Waiting"},
+    {"TEXT_EAWR_ROSTER_LEFT_QUIT", u"Left the game"},
+    {"TEXT_EAWR_ROSTER_LEFT_LOST", u"Lost connection"},
+    {"TEXT_EAWR_ROSTER_LEFT", u"Left"},
+    {"TEXT_EAWR_ROSTER_AI", u"AI"},
+    {"TEXT_EAWR_ROSTER_COMPUTER", u"Computer"},
+    {"TEXT_EAWR_ROSTER_PLAYER", u"Player"},
     {"TEXT_MODS_OPTIONS", u"Mods"},
     {"TEXT_SELECT_MOD_TITLE", u"Select Mod"},
-}};
+});
 
 } // namespace
 

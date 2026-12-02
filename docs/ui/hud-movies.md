@@ -12,6 +12,10 @@ speech or gameplay and records load note `EAWR-LOAD-1237`. The tested DLL expose
 the current one-based selected frame in the fourth 32-bit word of its handle prefix;
 the helper checks that field after decoding against the admitted frame count.
 `EAWR_BINK_TRACE=1` enables selected-frame diagnostics for validation captures.
+HUD playback is silent: the stock HUD and hologram loops have no audio tracks. The same
+helper now also decodes a movie's first audio track, for the startup movies
+(Logo1 to Logo3) only; see FES-16 in `docs/behaviour/front-end-shell.md`. Mod HUD
+movies that carry an audio track still play without it.
 The project does not
 redistribute the DLL or movie data. The owner's licence-risk decision and the
 compatibility limitation for other installed DLL versions remain as described below.
@@ -168,8 +172,8 @@ texture size, distinct frames, loops and state.
 | EAWR-UI-0703 | `Movie_File` empty or not in the VFS | `resolve_hud_movie` |
 | EAWR-UI-0704 | Not Bink 1 (Bink 2, Ogg or unknown bytes) | `resolve_hud_movie` |
 | EAWR-UI-0705 | No cache entry for these bytes: run the conversion | `attach_hud_movie` |
-| EAWR-UI-0706 | No usable FFmpeg (absent, no Bink decoder, no libtheora) | `convert_hud_movie.py` |
-| EAWR-UI-0707 | Conversion or cache write failed; the old entry is kept | `convert_hud_movie.py`, `hud_movie_prepare` |
+| EAWR-UI-0706 | No usable FFmpeg (absent, no Bink decoder, no libtheora) | `tools/ui/convert_hud_movie.py` |
+| EAWR-UI-0707 | Conversion or cache write failed; the old entry is kept | `tools/ui/convert_hud_movie.py`, `apps/hud_movie_prepare` |
 | EAWR-UI-0708 | Cache entry is not Ogg, or Godot decoded no frame from it | `attach_hud_movie`, `validate_hud_movie` |
 
 Tests: `ui_data_tests` (synthetic resolution with 0701 to 0704; every declaration of

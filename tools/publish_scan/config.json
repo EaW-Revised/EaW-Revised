@@ -1293,12 +1293,13 @@
       "third_party/lua/doc/logo.gif": "9c3a3208ef05e12110f9b7b491cef676e650e4ebf3d36c4414268666bcc95d8a",
       "third_party/lua/etc/lua.ico": "7a4ecc09ce82d90535591c6d98c1882527803747338b8c698422e56ec45169ee",
       "third_party/lua/etc/lua.xpm": "2efc535d4e7ea430363a9592a6238217c3a24d825994f6546262bac3c83b709e",
-      "docs/ui/images/galactic-build-tray.svg": "4a893fddf6751183bb3322a0f48760ed6de40fc6ac612744fd0f2070bb9644ac"
+      "docs/ui/images/galactic-build-tray.svg": "4a893fddf6751183bb3322a0f48760ed6de40fc6ac612744fd0f2070bb9644ac",
+      "tools/revised_icon/revised.ico": "a90ceab2dd67e4da901f13902ddbf6c2e644ac71ca39fc2c594371725cef2a50"
     },
     "binary_allowlist": {
-      "tests/fidelity/fixtures/S-15-duel-damage.eawr-replay": "d444c5cd04b205aacdb333ad8059f4903911582ea011e4c03bf2960e693ab0a0",
-      "tests/fidelity/fixtures/S-28-squadron-vs-capital.eawr-replay": "d182054b0059c0217c9c984826273a69788150c237839421f3b2584ae5376e51",
-      "tests/fidelity/fixtures/S-51-mc80-ion-drains-tartan.eawr-replay": "6fea32e8ea0206b3f28e290139f258820bfb710a8057961f881197cd916589b4",
+      "tests/fidelity/fixtures/S-15-duel-damage.eawr-replay": "4fd0b5f28ed77d75a28cb7dd7b2a7d405f54f7cccd3e8412684a44d34c0a46ad",
+      "tests/fidelity/fixtures/S-28-squadron-vs-capital.eawr-replay": "becb29c00d9adfbb379e1636435fc63580896a9b5d503d9029db827578d1461c",
+      "tests/fidelity/fixtures/S-51-mc80-ion-drains-tartan.eawr-replay": "0245e3f683b3ed188b7e7f2287acdb2f649a0fec41c7bb5e8471eb4bc1e87178",
       "tests/fog/fixtures/fog-stub-v1-one-cell.eawr-fog": "a3f3015681fac46bb56f8fd5270c46bf29e7f090559a6d6d2f8e7c29246f9b27",
       "tests/fog/fixtures/fog-stub-v1-zero-tick.eawr-fog": "34a86fcc4b9bc2a39556d8aa249355c5df37e9955a3bda7e983c10bb5e53664b",
       "tests/fog/fixtures/fog-stub-v1.eawr-fog": "259541928e1855e91b084d6743fbde1f579851cd41b81199f440f1881c0a9c58",
@@ -1369,7 +1370,7 @@
       "tests/replay/fixtures/tactical-visibility-frame-6.eawr-replay": "8bc3d6aa2d789702fde9af586071cb36a06ff28f0d679907b3eba9219f85668a",
       "tests/replay/fixtures/tactical-visibility-frame-7.eawr-replay": "74a4215f28f015cae40e791baf58d3be76efb3ba2125ac588e57126d24d7c9c4",
       "tests/replay/fixtures/zero-tick-v1.eawr-replay": "f92cda7a6f86d6a321a1f0a8858b35318959d54b6f35a6457f353d0dbeab9345",
-      "tests/skirmish/fixtures/m2-start.eawr-replay": "977c59def65d3011b0ab1b75b9c34194ed9702988c5f4970ad7582b3b6551844",
+      "tests/skirmish/fixtures/m2-start.eawr-replay": "c7611d13ae0bb408be98646608f34df12cf58d25cf389904e46abfd578529ea3",
       "tests/skirmish/fixtures/saves/tactical-v2-host.eawr-ckp": "9b58532c4b54b3f7dabdb0433e05ef2a5d6e28da9d65f134b84bf421a9d10961",
       "third_party/lua/test/life.lua": "8b6d100472572d4baf4ff06901077aad24d98336cdf7500871f07a486c7a25d2",
       "tests/galactic/fixtures/control-corpus/political-conquest.eawr-gcreplay": "4ad94db38ee11569fd9b928620956ec580cd8f0cc77728137325e48073203f86",
@@ -1384,16 +1385,17 @@
       "tests/galactic/fixtures/production-corpus/queues-basic.eawr-gcreplay": "2d033a5287eb40b05443d53e2781b54909d1b8378ce6dcef3f372c4a00de655e",
       "tests/galactic/fixtures/production-corpus/queues-orbit.eawr-gcreplay": "482ecf40d38a116f1675a9b5097bbdf4e80d01cd15b33d604d44a9cfc9f9bdbb",
       "tests/galactic/fixtures/production-corpus/queues-paygo.eawr-gcreplay": "0b804f5262051b454a28feb7d97570e589ee0ed312c28fc2f6fe8b1e589640ad",
-      "tests/skirmish/fixtures/installed/banked-hardpoints.eawr-replay": "fb086cf51b0062b5aea382a584f3c60f68228a91822f662d79da458378434dce",
-      "tests/skirmish/fixtures/installed/carrier-waypoints.eawr-replay": "80a1205431e258f6d13c2b6ae497f676e634d22f320dadcccf5d9c26df1f9fd5",
-      "tests/skirmish/fixtures/installed/leech-shields.eawr-replay": "6624569d9c77d7dd8873f2ac9d24b22dd1cb5bff4780693f75105573985cf8ab",
-      "tests/skirmish/fixtures/installed/special-blast.eawr-replay": "1ee8ff2328182ab0f93419a190fddaa7f2f6705346330e115266793660b5195e"
+      "tests/skirmish/fixtures/installed/banked-hardpoints.eawr-replay": "d73429bec99222cb42f896905c2553bbead097942a8120dee959105254731610",
+      "tests/skirmish/fixtures/installed/carrier-waypoints.eawr-replay": "81e56b420ad6919aac487248df30d44dff6c0d04ccd9a2fcf992fd7d0a7d46f3",
+      "tests/skirmish/fixtures/installed/leech-shields.eawr-replay": "af55682872698d9df895683a72460531cd3cd3bf732f541c4f504dfce0edfd68",
+      "tests/skirmish/fixtures/installed/special-blast.eawr-replay": "bf375f3a20b3c3459bc0ddf5d7a8e20a81fcf8dba91828356c623e2e05aa3691"
     },
     "image_allowlist_origins": {
       "third_party/lua/doc/logo.gif": "Unmodified upstream Lua 5.0.2 distribution artwork; Lua logo from https://www.lua.org/ftp/lua-5.0.2.tar.gz (see third_party/lua/COPYRIGHT).",
       "third_party/lua/etc/lua.ico": "Unmodified upstream Lua 5.0.2 distribution artwork; Lua logo from https://www.lua.org/ftp/lua-5.0.2.tar.gz (see third_party/lua/COPYRIGHT).",
       "third_party/lua/etc/lua.xpm": "Unmodified upstream Lua 5.0.2 distribution artwork; Lua logo from https://www.lua.org/ftp/lua-5.0.2.tar.gz (see third_party/lua/COPYRIGHT).",
-      "docs/ui/images/galactic-build-tray.svg": "Project-drawn layout schematic (plain rectangles and text, no game art) for the galactic build tray spec; reviewed by exact SHA-256."
+      "docs/ui/images/galactic-build-tray.svg": "Project-drawn layout schematic (plain rectangles and text, no game art) for the galactic build tray spec; reviewed by exact SHA-256.",
+      "tools/revised_icon/revised.ico": "The project owner's own Revised logo (placeholder art, 12-01; no game art): 256/48/32/16 px entries with alpha, scaled from the owner's 447 px transparent picture. EAWR.exe / EAWR Mods.exe icon and the Revised layer's revised.ico; reviewed by exact SHA-256."
     },
     "binary_allowlist_origins": {
       "third_party/lua/test/life.lua": "Upstream Lua 5.0.2 Life sample with non-UTF-8 display glyphs, normalized to LF; reviewed by exact SHA-256, from the distribution identified in third_party/lua/COPYRIGHT.",

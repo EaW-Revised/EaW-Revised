@@ -28,4 +28,12 @@ struct BattleSeatView {
     if (binding == frame.conflict->seats.end() || binding->player == 0) return {};
     return {true, binding->player, true};
 }
+
+// Whether the loaded child battle of `frame` is still waited for by `seat`: the seat will mount it (a battle player is
+// bound) or its join is still open, so the outcome is not known yet. Evaluated on every look, not once at load: a save
+// taken while the join was open resolves later, and a seat that resolves to stay-out never mounts, so a load must not
+// wait for it (the readiness signal comes from mounting).
+[[nodiscard]] inline bool battle_mount_awaited(const platform::LiveGameFrame& frame, const sim::SeatId seat) {
+    return frame.conflict && (platform::battle_join_open(frame) || battle_seat_view(frame, seat).enter);
+}
 } // namespace eawr::viewer::galactic

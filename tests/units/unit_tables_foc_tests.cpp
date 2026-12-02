@@ -422,8 +422,22 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
     for (const auto& item : fleet) spawners += item.spawner ? 1U : 0U;
     expect(spawners == 3, "no other roster ship spawns squadrons (SK-23)");
     expect(tables.priority_sets.size() >= 5, "Corvette, Frigate, Capital, Fighter and Bomber priority sets");
-    // #270: the FoC space sets (SpaceUnitTargetingPriorities.xml) and R-09 on the fleet.
-    for (const auto& set : tables.priority_sets) {
+    // #270: the FoC space sets the fleet types name (Targeting_Priority_Set, SpaceUnitTargetingPriorities.xml) and
+    // R-09 on the fleet. WTA-21 also loads every other registry set (plan overrides such as the *_Attack_Move and
+    // Bomber_Hit_And_Run sets, the land and turret sets); those keep their own retail shapes, which LC-28
+    // (unit_tables_foc_priority_tests.cpp) checks set by set (#9104).
+    std::set<std::uint32_t> fleet_sets;
+    for (const auto& item : fleet) {
+        if (item.targeting_priority_set_index == eawr::units::no_index) continue;
+        expect(item.targeting_priority_set_index < tables.priority_sets.size(),
+               "the fleet type's priority set index is in the table: " + item.id);
+        if (item.targeting_priority_set_index < tables.priority_sets.size()) {
+            fleet_sets.insert(item.targeting_priority_set_index);
+        }
+    }
+    expect(!fleet_sets.empty(), "the FoC fleet names its space priority sets");
+    for (const auto index : fleet_sets) {
+        const auto& set = tables.priority_sets[index];
         bool categories = !set.attack_priorities.empty();
         for (const auto& entry : set.attack_priorities) {
             categories = categories && entry.match == eawr::units::PriorityMatch::category && entry.bits != 0;
@@ -499,7 +513,7 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
         expect((item.production.upgrade_object || item.kind == UnitKind::squadron || item.category_bits != 0) && (item.property_bits & 0x100) == 0,
                "fleet type has categories and is an opportunity target: " + item.id);
     }
-    expect(tables.constants.scalars.size() == 56, "combat, hazard and multiplayer tech scalars");
+    expect(tables.constants.scalars.size() == 57, "combat, hazard, multiplayer tech and craft idle scalars");
     for (const auto& [tag, expected] : {
             std::pair{std::string_view{"Under_Construction_Damage_Multiplier"}, Fixed::from_raw(raw(2))},
             std::pair{std::string_view{"Asteroid_Field_Damage"}, Fixed::from_raw(raw(20))},
@@ -525,6 +539,9 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
                && motion.value().squadrons.side_error_min.raw() > 0
                && motion.value().squadrons.side_error_min < Fixed::from_raw(raw(1)),
            "FoC squadron table: side errors 0.1 and 30");
+    // WSQ-05 (#8117): stock FoC authors SpaceIdleMovementSpeed 0.0, so a craft without a team stops when idle.
+    expect(motion && motion.value().squadrons.space_idle_speed.raw() == 0,
+           "FoC squadron table: SpaceIdleMovementSpeed 0.0 reaches the teamless idle");
     if (motion) {
         const auto* corvette = motion.value().find(eawr::assets::object_type_crc("Corellian_Corvette"));
         const auto* assault = motion.value().find(eawr::assets::object_type_crc("Acclamator_Assault_Ship"));

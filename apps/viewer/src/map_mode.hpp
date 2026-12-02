@@ -110,6 +110,9 @@ public:
         std::optional<std::string> campaign_planet{};
         // WGP-206: the borrowed campaign battle carries a corruption mission (its win/lose HUD cue is the corruption pair).
         bool corruption_mission{};
+        // HCB-61: a campaign battle's Text_Tactical_Tech value, the highest displayed technology (adjustment included)
+        // among the local player's allies, prepared by the campaign host. Absent: a skirmish, which hides the label.
+        std::optional<std::int64_t> campaign_displayed_tech{};
         std::string campaign_briefing_movie; // prepared while the loading screen owns presentation
         std::filesystem::path report_path;
         std::filesystem::path capture_path;

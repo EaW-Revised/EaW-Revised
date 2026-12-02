@@ -382,6 +382,13 @@ def main(argv=None):
     parser.add_argument('--admission-cap-minutes', type=float, metavar='MIN',
                         help='cross route only: the longest estimated wait linux_cross_build accepts (default its own 120 min; 0 = no cap, '
                              'for a release cut that has to wait behind a long queue)')
+    parser.add_argument('--priority-reason', metavar='TEXT',
+                        help='cross route only: build through the central scheduler as class P1 (owner kits and hotfix cuts: '
+                             'the next free cross slot ahead of lane work, never preempting a running build, outside the '
+                             'lane cap). Needs --sched-token-file with an MM or chief coordinator token; the scheduler logs '
+                             'the reason. Without it the cut keeps the direct route (docs/scheduler.md section 3)')
+    parser.add_argument('--sched-token-file', type=Path, metavar='FILE',
+                        help='with --priority-reason: the MM or chief coordinator token file for the P1 submit')
     parser.add_argument('--linux-godot', help='the pinned official Linux Godot 4.7.2 editor on the cross host, relative to its base '
                         '(tools/release/godot_linux_import.py fetch provisions it); it writes the project metadata, no Wine')
     parser.add_argument('--no-land-skirmish', action='store_true',
@@ -406,6 +413,10 @@ def main(argv=None):
             raise ValueError('--admission-cap-minutes is for --cross-host and must be >= 0')
         if not args.cross_host and args.linux_godot:
             raise ValueError('--linux-godot requires --cross-host')
+        if bool((args.priority_reason or '').strip()) != bool(args.sched_token_file):
+            raise ValueError('--priority-reason and --sched-token-file go together (P1 needs an MM or chief token and a reason)')
+        if args.priority_reason and not args.cross_host:
+            raise ValueError('--priority-reason is for --cross-host (the scheduler runs the cross route only)')
         if not args.changes.is_file():
             raise FileNotFoundError(f'changes file missing: {args.changes}')
         release = None
@@ -518,6 +529,7 @@ def main(argv=None):
         manifest_path = args.work / kit_manifest.MANIFEST_NAME
         kit_manifest.write(manifest_path, manifest)
         meta = {'base_sha': base, 'kit_sha': commit, 'label': args.label, 'pin': str(args.pin.resolve()),
+                'priority_reason': (args.priority_reason or '').strip() or None,
                 'changes': str(owner_changes), 'extras': [p for _, p in extras], 'ok': False,
                 'manifest': str(manifest_path), 'plan_sha256': manifest['plan_sha256']}
         meta_path.write_text(json.dumps(meta, indent=2), encoding='utf-8')
@@ -531,6 +543,10 @@ def main(argv=None):
                    '--no-test', '--host', args.cross_host, '--package-on-host', str(cfg), '--out', str(build)]
             if args.admission_cap_minutes is not None:
                 cmd += ['--admission-cap-minutes', str(args.admission_cap_minutes)]
+            if args.priority_reason:
+                # P1 through the scheduler: the proxy runs this same packaged build on the next free cross slot.
+                cmd += ['--sched-priority-reason', args.priority_reason.strip(),
+                        '--sched-token-file', str(args.sched_token_file.resolve())]
         else:
             cmd = [sys.executable, str(ROOT / 'tools/offload/windows_build.py'), '--ref', commit, '--viewer',
                    '--viewer-relay-only', '--preset', 'windows-clang-ninja-relay', '--require-symbols', '--no-test',

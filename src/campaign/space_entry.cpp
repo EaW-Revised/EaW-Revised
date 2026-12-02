@@ -1113,6 +1113,7 @@ core::Result<std::vector<tt::CampaignUpgrade>> space_entry_upgrades(const Confli
         battle::StartUnit unit;
         unit.state.entity_id = next++; unit.state.type_id = battle::type_id(type.id); unit.state.owner = owner.player;
         unit.type = type.id; unit.role = battle::UnitRole::map_object;
+        unit.map_record = false; // presentation only: no map placement stands behind it (#8103)
         scene.units.push_back(unit);
         result.push_back({unit.state.type_id, unit.state.entity_id, owner.player});
         return core::Result<void>::success();

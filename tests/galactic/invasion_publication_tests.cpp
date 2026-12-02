@@ -63,6 +63,7 @@ gc::GalacticSetup fixture() {
     control.types = {{1, 1, false, false}, {2, 0, false, true}};
     for (const auto& planet : setup.planets) {
         gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
+        row.retains_residual = true; // a given planet holds (the stock planets retain residual influence); one that retains none falls back to neutral
         control.planets.push_back(row);
     }
     return setup;

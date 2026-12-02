@@ -43,7 +43,7 @@ public:
     EawrConsoleOverlay() = default;
 
     // First open only: builds the panel and restores the history file. `host` outlives the overlay.
-    void setup(console::ConsoleHost& host, std::string history_file_utf8);
+    void setup(console::ConsoleHost& host, std::string history_file_utf8, std::string settings_file_utf8);
     // `toggle_code` and `enabled` follow Options; the host calls this when the settings change and at every open.
     void configure(std::int64_t toggle_code, bool enabled);
     void open();
@@ -70,12 +70,17 @@ private:
     void refresh_output();
     void refresh_strip();
     void save_history();
+    void save_height();
 
     console::Session session_;
     console::ConsoleHost* host_{};
+    std::string settings_file_;
+    float height_fraction_{0.25F};
+    bool dragging_{};
     std::string history_file_; // UTF-8; empty keeps no history file
     godot::Control* root_{};
     godot::PanelContainer* panel_{};
+    godot::Control* grip_{};
     godot::RichTextLabel* output_{};
     godot::Label* strip_{};
     godot::LineEdit* line_{};

@@ -330,6 +330,8 @@ void GalacticMode::State::refresh_fleet_reach() {
     for (const auto id : next) unplace(id);
     hud_label_key.reset();
     fleet_reach_planets = std::move(next);
+    // GFDH-04: a held ground stack lights its empty receivers by this set, which arrives after the drag-start rebuild.
+    if (!dragged_fleet && !dragged_ground_units.empty()) fleet_layout_dirty = true;
 }
 
 galactic_view::ObjectId GalacticMode::State::fleet_reach_slot_planet(const Vector2 point) const {

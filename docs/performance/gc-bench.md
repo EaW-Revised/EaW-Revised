@@ -31,7 +31,8 @@ fleet each tick. Existing debug commands stand in for AI plans and locomotion;
 this does not measure travel, production, combat, Lua or a real AI. The perception
 stub evaluates each faction against each published planet, route and fleet in
 partitioned work with immutable inputs and an ordered reduction (ADR-009).
-Replace the stub when the production evaluator lands, reviewing its work pins.
+The bench does not run the AI's perception evaluator (`src/script/foc/ai_perception.cpp`);
+swapping the stub for it means reviewing the bench's work pins.
 
 `gc_bench_worker_equality` exercises both sizes on 1/2/4/8/hardware workers.
 `gc_bench_work_budgets` runs 60 ticks of command-loaded, quiet and paused galaxies

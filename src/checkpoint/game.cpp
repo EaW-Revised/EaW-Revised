@@ -292,7 +292,7 @@ core::Result<Bytes> encode_conflicts_section(const campaign::GameRecording& reco
             conflicts.u64(entry.entry_tick); blob(conflicts, encoded.value());
             conflicts.u8(static_cast<std::uint8_t>(entry.arbitration.route));
             conflicts.u8(entry.arbitration.forced_tactical ? 1 : 0);
-            conflicts.u8(entry.arbitration.overrun ? 1 : 0);
+            conflicts.u8(static_cast<std::uint8_t>(entry.arbitration.overrun));
         }
     }
     return core::Result<Bytes>::success(std::move(conflicts.bytes()));
@@ -593,10 +593,11 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     detail::write_history_base(context, recorded.value().base);
     context.u8(recorded.value().multiplayer_vote_timeout ? 1 : 0);
     if (recorded.value().multiplayer_vote_timeout) context.u64(*recorded.value().multiplayer_vote_timeout);
-    // Seats admitted into a loaded save (#7869) and departed seats taken back (#7876) ride a tail after the timelines, so a save
+    // Seats admitted into a loaded save (#7869), departed seats taken back (#7876) and saved human seats left to the AI (#8890) ride a tail after the timelines, so a save
     // that never did either keeps its bytes; only PostLoadFixup rows are in this list.
     const auto admission = [](const gc::GameCommand& command) {
-        return std::holds_alternative<gc::SeatAdmit>(command.payload) || std::holds_alternative<gc::SeatRejoin>(command.payload);
+        return std::holds_alternative<gc::SeatAdmit>(command.payload) || std::holds_alternative<gc::SeatRejoin>(command.payload)
+            || std::holds_alternative<gc::SeatLeave>(command.payload);
     };
     const auto& fixups = recorded.value().load_fixups;
     context.u32(static_cast<std::uint32_t>(std::count_if(fixups.begin(), fixups.end(), [&](const auto& c) { return !admission(c); })));
@@ -718,9 +719,17 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     // The pool is complete now. It joins the capture commitment with every other section, so it is added before the
     // resume section computes that commitment and the resume section is then placed ahead of it (IDs ascend).
     add(SectionId::offer_pool, pool.encode());
+    // DC-3 #8377: the debug-used latch is the one optional section after the pool. Absent in every clean game, so a clean
+    // save's bytes (and its capture commitment) are exactly what they were before the section existed.
+    const auto& latch = session.debug_used();
+    if (latch.used()) {
+        detail::Writer debug;
+        debug.u64(latch.first_tick); debug.u32(latch.count); debug.u16(latch.last_verb);
+        out.sections.push_back({static_cast<std::uint16_t>(SectionId::debug_console), 1, false, std::move(debug.bytes())});
+    }
     auto resume = resume_section(session, out, hash, sealed.value().digest, probe.digests);
     if (!resume) return core::Result<Checkpoint>::failure(resume.error());
-    out.sections.insert(out.sections.end() - 1, std::move(resume).value());
+    out.sections.insert(out.sections.end() - (latch.used() ? 2 : 1), std::move(resume).value());
     clock.lap(&GameCaptureTimings::resume_us);
     // Check total size before the final container allocation.
     std::size_t total = header_size;
@@ -924,13 +933,14 @@ core::Result<void> decode_checkpoint_timelines(detail::Reader& context, campaign
     if (!context.failed() && context.remaining() != 0) {
         // The tail of seats admitted into a loaded save (#7869): rows after the fixup list, merged back by tick.
         const auto admitted = context.u32();
-        if (admitted == 0 || admitted > 2 * gc::galactic_max_human_seats || admitted > context.remaining() / 30) // a rejoin row is the smallest: 30 bytes
+        if (admitted == 0 || admitted > 3 * gc::galactic_max_human_seats || admitted > context.remaining() / 30) // a rejoin row is the smallest: 30 bytes
             return fail<void>("section session: invalid admitted-seat count", path);
         for (std::uint32_t i = 0; i < admitted; ++i) {
             gc::GameCommand command; command.key.tick = context.u64(); command.key.seat = sim::SeatId{context.u32()}; command.key.sequence = context.u64();
             const auto opcode = context.u16();
             const auto payload = blob(context);
-            if (opcode != gc::session_opcodes::seat_admit && opcode != gc::session_opcodes::seat_rejoin)
+            if (opcode != gc::session_opcodes::seat_admit && opcode != gc::session_opcodes::seat_rejoin
+                && opcode != gc::session_opcodes::seat_leave)
                 return fail<void>("section session: unknown seat prologue", path);
             auto decoded = gc::decode_payload(gc::CommandLayer::session, opcode, Bytes(payload.begin(), payload.end()));
             if (!decoded) return fail<void>("section session: malformed admitted seat", path);
@@ -968,9 +978,10 @@ core::Result<void> decode_conflicts_section(std::span<const std::uint8_t> bytes,
             if (!conflict) return core::Result<void>::failure(conflict.error());
             entry.conflict = std::move(conflict).value();
             const auto route = conflicts.u8(), forced = conflicts.u8(), overrun = conflicts.u8();
-            if (route > static_cast<std::uint8_t>(campaign::ConflictRoute::tactical) || forced > 1 || overrun > 1)
+            if (route > static_cast<std::uint8_t>(campaign::ConflictRoute::tactical) || forced > 1
+                || overrun > static_cast<std::uint8_t>(campaign::OverrunLoser::invader))
                 return fail<void>("section conflicts: invalid admission policy", path);
-            entry.arbitration = {static_cast<campaign::ConflictRoute>(route), forced != 0, overrun != 0};
+            entry.arbitration = {static_cast<campaign::ConflictRoute>(route), forced != 0, static_cast<campaign::OverrunLoser>(overrun)};
             recording.admissions.push_back(std::move(entry));
         }
     }
@@ -1683,6 +1694,17 @@ static core::Result<GameRestore> load_game_checkpoint_impl(std::span<const std::
     }
     if (auto restored = session.restore_galactic_ai(ai_save.value()); !restored)
         return core::Result<GameRestore>::failure(restored.error());
+    if (const auto* debug = saved.find(SectionId::debug_console)) {
+        detail::Reader reader(debug->bytes);
+        gc::DebugUsedLatch latch;
+        latch.first_tick = reader.u64(); latch.count = reader.u32(); latch.last_verb = reader.u16();
+        if (debug->version != 1 || reader.failed() || reader.remaining() != 0 || latch.count == 0 || gc::find_debug_verb(latch.last_verb) == nullptr)
+            return fail<GameRestore>("malformed debug-console section", path, diagnostic_codes::invalid_save);
+        // A restore that executed the recorded commands has rebuilt the latch itself: the save must agree with it.
+        if (session.debug_used().used() && !(session.debug_used() == latch))
+            return fail<GameRestore>("debug-console section differs from the recorded commands", path, diagnostic_codes::inconsistent);
+        session.restore_debug_used(latch);
+    }
     // #8946: script hosts restored by binding name (saved with another binding list) rebase the hash and what derives from it.
     const auto* script_hosts = session.galactic_scripts();
     const std::vector<auth::GalacticBindingUpgrade> binding_upgrades = script_hosts ? script_hosts->binding_upgrades()

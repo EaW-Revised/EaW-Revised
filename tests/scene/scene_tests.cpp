@@ -122,7 +122,18 @@ void write(const std::filesystem::path& path, const std::string_view value) {
 void write_catalog(const std::filesystem::path& root) {
     write(root / "XML" / "GameObjectFiles.xml",
           "<Game_Object_Files><File>eawr_scene_objects.xml</File></Game_Object_Files>");
-    write(root / "XML" / "HardpointDataFiles.xml", "<Hard_Point_Files></Hard_Point_Files>");
+    write(root / "XML" / "HardpointDataFiles.xml",
+          "<Hard_Point_Files><File>eawr_scene_hardpoints.xml</File></Hard_Point_Files>");
+    // #8526: one hardpoint hangs a model on an owner bone, the other attaches nothing.
+    write(root / "XML" / "eawr_scene_hardpoints.xml", R"xml(<HardPoints>
+<HardPoint Name="HP_EAWR_SCENE_SATELLITE">
+  <Model_To_Attach> eawr_scene_plain.alo </Model_To_Attach>
+  <Attachment_Bone>SAT_01</Attachment_Bone>
+</HardPoint>
+<HardPoint Name="HP_EAWR_SCENE_GUN">
+  <Fire_Bone_A>SAT_01</Fire_Bone_A>
+</HardPoint>
+</HardPoints>)xml");
     write(root / "XML" / "FactionFiles.xml", "<Faction_Files><File>eawr_scene_factions.xml</File></Faction_Files>");
     // Player index i names the i-th faction loaded.
     write(root / "XML" / "eawr_scene_factions.xml", R"xml(<Factions>
@@ -224,6 +235,14 @@ void write_catalog(const std::filesystem::path& root) {
   <Space_Model_Name>eawr_scene_particle.alo</Space_Model_Name>
   <Scale_Factor>2</Scale_Factor>
 </SpaceUnit>
+<SpaceBuildable Name="EAWR_SCENE_SKELETON_GRID">
+  <Space_Model_Name>eawr_scene_skeleton.alo</Space_Model_Name>
+  <HardPoints>HP_EAWR_SCENE_GUN, HP_EAWR_SCENE_SATELLITE</HardPoints>
+</SpaceBuildable>
+<SpaceBuildable Name="EAWR_SCENE_SKELETON_BARE">
+  <Space_Model_Name>eawr_scene_skeleton.alo</Space_Model_Name>
+  <HardPoints>HP_EAWR_SCENE_GUN</HardPoints>
+</SpaceBuildable>
 </Objects>)xml");
 }
 

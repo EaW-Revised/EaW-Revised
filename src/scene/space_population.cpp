@@ -250,7 +250,7 @@ SpacePlacementDecision classify_object(const Placement& placement,
         decision.role = SpaceRole::marker;
     } else if (environment) {
         decision.role = SpaceRole::environment;
-    } else if (placement.drawable() || effect_owner) {
+    } else if (placement.composable() || effect_owner) {
         decision.role = SpaceRole::drawn;
         if (tags) decision.hardpoints = tags->hardpoints;
         const auto decal = [&](const std::string_view mesh) {
@@ -275,7 +275,11 @@ SpacePlacementDecision classify_object(const Placement& placement,
                 decision.missing.push_back(describe(issue));
             }
         }
-        if (decision.drawn_surfaces.empty() && !effect_owner) {
+        // #8526: an attachment owner draws only its hardpoint art, which needs at least one Model_To_Attach.
+        const bool attachment_art = placement.attachment_owner && placement.surfaces.empty()
+            && std::any_of(decision.hardpoints.begin(), decision.hardpoints.end(),
+                   [](const HardpointAttachment& hardpoint) { return !hardpoint.model.empty(); });
+        if (decision.drawn_surfaces.empty() && !effect_owner && !attachment_art) {
             // Only damage decals were supported: nothing of the intact
             // object would draw.
             decision.role = SpaceRole::not_drawable;

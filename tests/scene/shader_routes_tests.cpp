@@ -228,6 +228,24 @@ void audit_contracts() {
                    && audit.unhandled[2].meshes == 1, "a hidden layer does not count");
     }
 
+    const auto census = eawr::scene::audit_model_shaders(mounted.value(), nullptr, true);
+    std::uint64_t census_meshes = 0;
+    bool found_adapter = false;
+    bool found_missing = false;
+    bool found_omitted = false;
+    for (const auto& entry : census.routes) {
+        census_meshes += entry.use.meshes;
+        if (entry.use.shader == "MeshGloss.fx")
+            found_adapter = entry.route == ShaderRoute::hand_adapter && entry.use.meshes == 1 && entry.use.models == 1;
+        if (entry.use.shader == "MeshCollision.fx")
+            found_omitted = entry.route == ShaderRoute::unhandled && entry.use.meshes == 2 && entry.use.models == 2;
+        if (entry.use.shader == "NoFileEffect.fx")
+            found_missing = entry.route == ShaderRoute::missing_effect && entry.use.meshes == 1;
+    }
+    expect(audit.routes.empty(), "ordinary audits do not retain census entries");
+    expect(census_meshes == census.visible_meshes && found_adapter && found_missing && found_omitted,
+           "opt-in census counts handled and missing effects as well as unhandled uses");
+
     const auto translated = eawr::scene::audit_model_shaders(
         mounted.value(), [](const std::string_view shader) { return shader == "MeshLightVisualize.fx"; });
     expect(translated.unhandled.size() == 1 && translated.unhandled[0].shader == "MeshCollision.fx",

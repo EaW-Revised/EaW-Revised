@@ -1,8 +1,10 @@
 # Phase 1: Render the world
 
 Rescoped 2026-09-24. These criteria replace the acceptance checklists in the Phase 1 renderer and fidelity work and the
-earlier gate map. The earlier version is in git history. Target date is unchanged:
-**2026-10-09**.
+earlier gate map. The earlier version is in git history. The target date was **2026-10-09**.
+
+**Status:** M1 was signed off on 2026-09-25 ([roadmap](../backlog.md)). The checkboxes below are the acceptance
+criteria as written; they are not ticked in this file.
 
 ## What M1 is
 

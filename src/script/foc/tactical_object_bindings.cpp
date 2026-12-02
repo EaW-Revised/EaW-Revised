@@ -197,8 +197,9 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
             return object_call_error("Set_Garrison_Spawn", (type != nullptr ? type->name : std::string("object")) +
                 " has no squadron-spawning behavior, so it cannot spawn garrisons.");
         }
-        context.report(authoritative::codes::unsupported_api,
-            "Set_Garrison_Spawn skipped: garrison spawning is not hosted");
+        // The flag is simulation state (the spawner's service reads it): one replayed command, applied next tick.
+        context.issue_command(std::string(verb_garrison_spawn),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], arguments[1]});
         return none();
     });
 

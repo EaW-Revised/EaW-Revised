@@ -375,7 +375,11 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
         emitter.blend_mode=read_u32(props,0x04,1);emitter.disable_depth_test=read_bool(props,0x46);emitter.world_oriented=read_bool(props,0x2e);emitter.tail_size=read_float(props,0x42,50.0F);
         // PS-31/PS-32: primitive mode and requested depth sorting are independent.
         emitter.primitive_mode=read_u32(props,0x05,1);emitter.depth_sort=read_bool(props,0x2b);
-        if(read_bool(props,0x3b))emitter.renderer_id=38;else if(read_bool(props,0x2e))emitter.renderer_id=28;else if(read_bool(props,0x41))emitter.renderer_id=52;else emitter.renderer_id=22;
+        // PS-54: 0x3b (heat), 0x2e (XY plane) and 0x41 (kite) are independent flags. Heat picks the
+        // draw phase only; a kite builds its moving quad from motion and ignores 0x2e, which shapes
+        // ordinary quads and the kite's zero-motion fallback. Geometry flags stay on the emitter.
+        emitter.kite_sprite=read_bool(props,0x41);
+        if(read_bool(props,0x3b))emitter.renderer_id=38;else if(emitter.kite_sprite)emitter.renderer_id=52;else if(emitter.world_oriented)emitter.renderer_id=28;else emitter.renderer_id=22;
         emitter.red=tracks[0];emitter.green=tracks[1];emitter.blue=tracks[2];emitter.alpha=tracks[3];emitter.size=tracks[4];emitter.uv_index=tracks[5];emitter.rotation_rate=tracks[6];
         // Retail V1 size keys are the full quad width and the size variation is
         // the raw fractional spread v: each particle draws a factor 1 + U(-v, v)

@@ -140,7 +140,7 @@ ParticleBounds particle_bounds(const std::span<const EmitterRenderPlan> plans,
         // PS-39: include each world-space particle, not only its current host.
         // Rotation-independent enclosing radius also includes every kite corner.
         float radius = std::abs(particle.size) * 1.414214F;
-        if (plan.family == RenderFamily::kites) {
+        if (plan.family == RenderFamily::kites || plan.kite_geometry) {
             radius = plan.legacy_kite_motion
                 ? std::abs(particle.size) * (1.0F + std::abs(plan.tail_size)) * 1.414214F
                 : (std::abs(particle.size) + std::abs(plan.tail_size)) * 1.414214F;
@@ -176,7 +176,8 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                        const ParticleAt& particle_at, const CameraFrame& camera, VertexStream& stream,
                        StreamBuildTimings* const timing) {
     if (!plan.drawable) return;
-    const bool xy = plan.family == RenderFamily::xy_aligned;
+    const bool xy = plan.family == RenderFamily::xy_aligned || plan.world_plane;
+    const bool kite = plan.family == RenderFamily::kites || plan.kite_geometry;
     stream.sorted_particles.clear();
     stream.sort_candidates = 0;
     const bool sorting = plan.sort_particles && plan.depth_test;
@@ -221,7 +222,7 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
         if (particle.emitter_index != plan.emitter_index || !particle.draw_eligible) continue;
         if (!finite(particle.position) || !std::isfinite(particle.size)) continue;
         const float size = particle.size;
-        if (plan.family == RenderFamily::kites) {
+        if (kite) {
             if (plan.legacy_kite_motion) {
                 // MD-07: project total movement into the camera plane; the
                 // authored length stretches the backward corner of a diamond.
@@ -243,7 +244,9 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
                 const float axis_speed = std::hypot(x, y);
                 if (!std::isfinite(speed)) continue;
                 if (!(axis_speed > 1.0e-6F) || !std::isfinite(axis_speed)) {
-                    append_quad(stream, particle, camera.right, camera.up,
+                    // PS-54: zero motion falls back to ordinary corners; 0x2e picks flat XY.
+                    append_quad(stream, particle, xy ? Vec3{1.0F, 0.0F, 0.0F} : camera.right,
+                        xy ? Vec3{0.0F, 1.0F, 0.0F} : camera.up,
                         {{{-size, size}, {-size, -size}, {size, size}, {size, -size}}}, particle.rotation);
                     continue;
                 }

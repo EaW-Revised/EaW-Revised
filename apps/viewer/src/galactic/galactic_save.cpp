@@ -4,6 +4,7 @@
 #include "save_input.hpp"
 #include "options_screen.hpp"
 #include "galactic_mode_internal.hpp"
+#include "battle_seat_view.hpp"
 #include "galactic_error_log.hpp"
 #include "ui/kit.hpp"
 #include "ui/battle_overlay.hpp"
@@ -284,13 +285,23 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     state_.income_labels_snapshot.reset();
     if (!state_.refresh_game()) { message(state_.failure); return false; }
     state_.update_hud(); menu_selection_ = state_.map_input.selected;
-    if (const auto conflict = state_.game->frame(sim::SeatId{state_.galaxy->local.seat}).conflict) {
+    const auto loaded_frame = state_.game->frame(sim::SeatId{state_.galaxy->local.seat});
+    // A restored battle is waited for only while this seat mounts it or its join is open. A seat that stayed on the galaxy
+    // (no battle player, join decided) never signals readiness, so waiting would hold its load forever; service() drops
+    // the wait when an open join resolves to that.
+    if (const auto conflict = loaded_frame.conflict;
+        conflict && viewer::galactic::battle_mount_awaited(loaded_frame, sim::SeatId{state_.galaxy->local.seat})) {
         pending_loaded_child_ = conflict->id; message("Loading space battle…");
     } else {
-        ++completed_loads_; state_.game->presentation_ready(); message("Game loaded.");
-        modal_ = Modal::none; if (modal_root_) modal_root_->hide(); close();
+        finish_load();
     }
     return true;
+}
+void GalacticSaveControls::finish_load() {
+    ++completed_loads_;
+    state_.game->presentation_ready(); message("Game loaded."); modal_ = Modal::none;
+    if (modal_root_) modal_root_->hide(); // widgets are built lazily; a start restore has none
+    close();
 }
 void GalacticSaveControls::prepare_reviewed_load(presentation::ui::SavedGameRequest request) {
     approved_load_ = std::move(request);
@@ -372,11 +383,14 @@ void GalacticSaveControls::service() {
         if (!loaded) (void)refuse_load(viewer::saved_game_restore_refusal(loaded.error()), false);
         else (void)accept_loaded(std::move(loaded).value());
     }
-    if (pending_loaded_child_ && state_.game && state_.tactical && state_.game->battle_is_ready(pending_loaded_child_)) {
-        pending_loaded_child_ = 0; ++completed_loads_;
-        state_.game->presentation_ready(); message("Game loaded."); modal_ = Modal::none;
-        if (modal_root_) modal_root_->hide(); // widgets are built lazily; a start restore has none
-        close();
+    if (pending_loaded_child_ && state_.game) {
+        const auto frame = state_.game->frame(sim::SeatId{state_.galaxy->local.seat});
+        const bool mounted = state_.tactical && state_.game->battle_is_ready(pending_loaded_child_);
+        // A join that was open at save time resolves after the load: a seat that ends up with no battle player (stay-out) stays
+        // on the galaxy and never mounts, so its wait is over too (also when the conflict is gone).
+        const bool still_awaited = frame.conflict && frame.conflict->id == pending_loaded_child_
+            && viewer::galactic::battle_mount_awaited(frame, sim::SeatId{state_.galaxy->local.seat});
+        if (mounted || !still_awaited) { pending_loaded_child_ = 0; finish_load(); }
     }
     const bool busy = token_ != 0 || listing_.valid() || loading_.valid() || pending_loaded_child_ != 0
         || pending_quick_load_ || modal_ != Modal::none;

@@ -97,3 +97,27 @@ hash streams and final state hash are equal and the claimed seats are the roster
 
 If setup cannot launch within 300 seconds, it writes a failing lobby
 `report.json` and exits with status 3; this cannot earn gameplay credit.
+
+## Reloading a saved campaign (`--eawr-gc-lan-load`)
+
+`--eawr-gc-lan-load <saved .eawrsave>` (host only, with the GC acceptance options above) makes the scripted host reload a saved
+multiplayer campaign instead of starting a new one. Once `--eawr-gc-lan-peers` seats are in the room, the host takes the same
+steps as the lobby screen's Load Game and Apply Saved Seats: it reads and inspects the save, seats each player in the room on a
+saved human seat in saved order, applies the save's faction rows to the room, restores the save and sends it to the guests. The
+restore, the transfer, the agreement and the launch are the product's own (`GalacticLobbyBackend`). Every saved human seat that no
+player of the room holds leaves at the load barrier and the computer plays its faction (a deliberate deviation from retail,
+`docs/behaviour/deviations.md` DEV-35). The save must have been made by the same build; the run then starts through the room's
+own Start and plays under the usual acceptance scripts until the final tick. A save that needs a joining player (more players
+than saved humans) is refused, because the scripted peers do not join factions.
+
+Two viewers loading a 3-human save is the vacant-seat case. The rig test
+`tests/presentation/renderer/test_galactic_reload_acceptance_runtime.py` runs it with a private save named by
+`EAWR_JOB_RELOAD_SAVE` (never committed) and keeps a picture of the running game.
+
+## `--eawr-lan-lobby` and the acceptance mode
+
+The standalone `--eawr-lan-lobby` mode (`apps/viewer/src/lan_lobby_mode.cpp`) shows the lobby screens and runs scripted steps in
+them, but it has no launch: its report only records `started`, and nothing hands a started room to a game. A Start there ends at
+"The campaign room is frozen for Start; the galactic game driver finishes the launch" (legacy EAWR-9091). It is for lobby pictures and lobby
+behaviour (staging rows, Apply Saved Seats, the restore and its agreement), not for launching. To launch a game on the rig use the
+acceptance mode of this page (`--eawr-lan-acceptance --eawr-gc-lan-acceptance`), or the full front end by hand.

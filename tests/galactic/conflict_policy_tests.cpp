@@ -107,12 +107,28 @@ void arbitration() {
     p.custom_option = 3; expect(route() == Route::vote, "non-forced non-ask choice enters vote branch");
     p.multiplayer = false; p.local_involved = true; p.invader_power = f(80); p.defender_power = f(10);
     p.overrun_multiple = f(8);
-    expect(!campaign::arbitrate_conflict(p).value().overrun, "overrun comparison is strict, equality does not overrun");
-    p.invader_power = f(81);
-    expect(campaign::arbitrate_conflict(p).value().overrun && route() == Route::instant_auto, "strict stronger power enables authored overrun");
-    p.defender_named_hero = true; expect(!campaign::arbitrate_conflict(p).value().overrun, "weaker named hero blocks automatic overrun");
-    p.defender_named_hero = false; p.overrun_multiple = {};
-    expect(!campaign::arbitrate_conflict(p).value().overrun, "WGM-93 omitted zero scalar disables stock overrun");
+    using Loser = campaign::OverrunLoser;
+    const auto loser = [&] { return campaign::arbitrate_conflict(p).value().overrun; };
+    expect(loser() == Loser::none, "overrun comparison is strict, equality does not overrun");
+    p.defender_power = f(11);
+    expect(loser() == Loser::none && route() != Route::instant_auto, "a weaker side above stronger / multiple is not overrun");
+    p.defender_power = f(10); p.invader_power = f(81);
+    expect(loser() == Loser::defender && route() == Route::instant_auto, "strict stronger power enables authored overrun");
+    p.defender_named_hero = true; expect(loser() == Loser::none, "weaker named hero blocks automatic overrun");
+    p.invader_named_hero = true; p.defender_named_hero = false;
+    expect(loser() == Loser::defender, "a stronger-side named hero does not block the overrun");
+    p.invader_named_hero = false; p.invader_power = f(10); p.defender_power = f(81);
+    expect(loser() == Loser::invader, "a weaker invader is the overrun loser");
+    p.invader_power = f(0); p.defender_power = f(0);
+    expect(loser() == Loser::none, "zero powers on both sides do not overrun (0 x multiple < 0 is false)");
+    p.invader_power = f(81); p.defender_power = f(10); p.tutorial_disables_auto = true;
+    expect(loser() == Loser::none, "forced tactical blocks the overrun");
+    p.tutorial_disables_auto = false; p.multiplayer = true; p.invader_human = p.defender_human = true; p.custom_option = 2;
+    expect(loser() == Loser::none, "multiplayer never overruns");
+    p.multiplayer = false; p.custom_option = 3; p.overrun_multiple = f(4);
+    expect(loser() == Loser::defender, "a mod's own multiple decides (81 > 10 x 4)");
+    p.overrun_multiple = {};
+    expect(loser() == Loser::none, "WGM-93 omitted zero scalar disables stock overrun");
     p.custom_option = 4; expect(!campaign::arbitrate_conflict(p), "unknown arbitration option refuses");
 }
 void selection() {

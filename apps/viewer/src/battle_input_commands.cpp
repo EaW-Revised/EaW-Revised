@@ -1,7 +1,9 @@
 #include "battle_input.hpp"
+#include "key_map_input.hpp"
 #include "settings_store.hpp"
 
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/battle/start.hpp"
@@ -31,6 +33,12 @@ using namespace godot;
 namespace {
 [[nodiscard]] ui::Modifiers modifiers_of(const InputEventWithModifiers& event) {
     return ui::Modifiers{event.is_shift_pressed(), event.is_ctrl_pressed(), event.is_alt_pressed()};
+}
+
+[[nodiscard]] const ui::PlayerSettings& key_settings() {
+    static const ui::PlayerSettings defaults;
+    const auto* saved = ActiveSettings::get();
+    return saved != nullptr ? *saved : defaults;
 }
 
 } // namespace
@@ -267,16 +275,15 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
                 return select_action(action);
             }
         }
-        std::int64_t command_code = static_cast<std::int64_t>(code);
         const auto modifiers = modifiers_of(*pressed_key);
-        if (const auto* saved = ActiveSettings::get(); saved && !modifiers.ctrl && !modifiers.shift
-            && !modifiers.alt && !pressed_key->is_meta_pressed() && code >= KEY_A && code <= KEY_Z) {
-            const char letter = ui::camera_command_key(static_cast<char>('A' + (code - KEY_A)), saved->camera_wasd);
-            if (letter == '\0') return false; // The bound camera position owns this bare chord.
-            command_code = static_cast<std::int64_t>(KEY_A) + letter - 'A';
+        // ST-K3: with the camera preset on, the camera pans on bare W/A/S/D; the key map has moved their commands.
+        if (const auto* saved = ActiveSettings::get(); saved && saved->camera_wasd && !modifiers.ctrl && !modifiers.shift
+            && !modifiers.alt && !pressed_key->is_meta_pressed() && code >= KEY_A && code <= KEY_Z
+            && ui::camera_command_key(static_cast<char>('A' + (code - KEY_A)), true) == '\0') {
+            return false; // The bound camera position owns this bare chord.
         }
         refresh(live, population, space);
-        const bool taken = key(command_code, modifiers, live, space);
+        const bool taken = key(static_cast<std::int64_t>(code), modifiers, live, space);
         if (taken) {
             refresh_cards(live);
             ++events_;
@@ -757,7 +764,13 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         cancel_ability_target("escape");
         return true;
     }
-    if (code == static_cast<std::int64_t>(KEY_A) && modifiers.ctrl && !modifiers.shift && !modifiers.alt) {
+    // #9031: the remaining keys come from the player's key map (docs/ui/keyboard-map.md): an override, else the
+    // default; a rebound command answers on its new chord only, an unbound one on none (KM-B2).
+    const ui::PlayerSettings& settings = key_settings();
+    const ui::KeyChord chord{modifiers.ctrl, modifiers.shift, modifiers.alt, key_map_name(code)};
+    const auto command = ui::battle_key(settings, chord);
+    using Action = ui::BattleKeyAction;
+    if (command && command->action == Action::select_all) {
         // S-5a: use the selection path, without issuing an order or focusing the camera.
         auto own_units = units_;
         for (auto& unit : own_units) {
@@ -771,21 +784,23 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         acknowledge(Acknowledgement::Kind::select);
         return true;
     }
-    if (code >= static_cast<std::int64_t>(KEY_0) && code <= static_cast<std::int64_t>(KEY_9)) {
+    if (command && (command->action == Action::group_select || command->action == Action::group_assign
+                    || command->action == Action::group_add_to_selection || command->action == Action::group_add_selection)) {
         // G-1 (foc-battle-selection): n selects group n, Ctrl assigns, Shift adds the
-        // group to the selection, Alt adds the selection to the group.
-        const auto group = static_cast<std::size_t>(code - static_cast<std::int64_t>(KEY_0));
+        // group to the selection, Alt adds the selection to the group (the default chords).
+        const auto group = command->group;
         std::optional<ui::Vec3f> focus;
-        if (modifiers.ctrl) {
+        if (command->action == Action::group_assign) {
             selection_.assign_group(group);
             note("assign group " + std::to_string(group));
-        } else if (modifiers.alt) {
+        } else if (command->action == Action::group_add_selection) {
             focus = selection_.add_to_group(group, logical_frame(live), units_);
             note("add to group " + std::to_string(group));
             acknowledge(Acknowledgement::Kind::select);
         } else {
-            focus = selection_.recall_group(group, modifiers.shift, logical_frame(live), units_);
-            note((modifiers.shift ? "add group " : "select group ") + std::to_string(group));
+            const bool add = command->action == Action::group_add_to_selection;
+            focus = selection_.recall_group(group, add, logical_frame(live), units_);
+            note((add ? "add group " : "select group ") + std::to_string(group));
             acknowledge(Acknowledgement::Kind::select);
         }
         if (focus) {
@@ -795,65 +810,42 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         }
         return true;
     }
-    // #454 AB-10: FoC's default ability keys press the selection's buttons of that ability; a key no
+    // #454 AB-10: an ability key presses the selection's buttons of that ability; a key no
     // shown button takes goes on to the other bindings.
-    const auto key_char = [&]() -> std::optional<char> {
-        if (code >= static_cast<std::int64_t>(KEY_A) && code <= static_cast<std::int64_t>(KEY_Z)) {
-            return static_cast<char>('A' + (code - static_cast<std::int64_t>(KEY_A)));
-        }
-        switch (code) {
-        case KEY_BRACKETLEFT: return '[';
-        case KEY_BRACKETRIGHT: return ']';
-        case KEY_SEMICOLON: return ';';
-        case KEY_COMMA: return ',';
-        case KEY_PERIOD: return '.';
-        case KEY_SLASH: return '/';
-        default: return std::nullopt;
-        }
-    };
-    if (const auto letter = key_char()) {
-        if (const auto ability = ui::ability_hotkey(*letter, modifiers)) {
-            const bool shown = std::any_of(ability_bar_.buttons.begin(), ability_bar_.buttons.end(),
-                [&](const ui::AbilityButton& button) { return button.ability == *ability; });
-            if (shown) {
-                ++ability_hotkeys_;
-                note("ability key " + std::string(ui::ability_name(*ability)));
-                static_cast<void>(press_ability(*ability, live));
-                return true;
-            }
+    if (const auto ability = ui::ability_hotkey(settings, chord)) {
+        const bool shown = std::any_of(ability_bar_.buttons.begin(), ability_bar_.buttons.end(),
+            [&](const ui::AbilityButton& button) { return button.ability == *ability; });
+        if (shown) {
+            ++ability_hotkeys_;
+            note("ability key " + std::string(ui::ability_name(*ability)));
+            static_cast<void>(press_ability(*ability, live));
+            return true;
         }
     }
-    if (modifiers.ctrl || modifiers.alt || modifiers.shift) return false;
-    if (code == static_cast<std::int64_t>(KEY_S)) {
+    if (!command) return false;
+    if (command->action == Action::stop) {
         command_click(ui::OrderMode::none, true, live, ui::CommandOrigin::hotkey);
         return true;
     }
-    // OR-01: the default keys are A attack, M move, T attack-move and G guard; the key
+    // OR-01: attack, move, attack-move, guard and waypoint arm their mode; the key
     // of the armed mode disarms it, another key replaces it (OR-01).
-    if (code == static_cast<std::int64_t>(KEY_A) || code == static_cast<std::int64_t>(KEY_M)
-        || code == static_cast<std::int64_t>(KEY_T) || code == static_cast<std::int64_t>(KEY_G)
-        || code == static_cast<std::int64_t>(KEY_W)) {
-        if (input == nullptr) return true;
-        ui::OrderMode mode = ui::OrderMode::move;
-        const char* name = "move mode";
-        if (code == static_cast<std::int64_t>(KEY_A)) {
-            mode = ui::OrderMode::attack;
-            name = "attack mode";
-        } else if (code == static_cast<std::int64_t>(KEY_T)) {
-            mode = ui::OrderMode::attack_move;
-            name = "attack-move mode";
-        } else if (code == static_cast<std::int64_t>(KEY_G)) {
-            mode = ui::OrderMode::guard;
-            name = "guard mode";
-        } else if (code == static_cast<std::int64_t>(KEY_W)) {
-            mode = ui::OrderMode::waypoint;
-            name = "waypoint mode";
+    const auto order = [&]() -> std::optional<std::pair<ui::OrderMode, const char*>> {
+        switch (command->action) {
+        case Action::attack: return std::pair{ui::OrderMode::attack, "attack mode"};
+        case Action::move: return std::pair{ui::OrderMode::move, "move mode"};
+        case Action::attack_move: return std::pair{ui::OrderMode::attack_move, "attack-move mode"};
+        case Action::guard: return std::pair{ui::OrderMode::guard, "guard mode"};
+        case Action::waypoint: return std::pair{ui::OrderMode::waypoint, "waypoint mode"};
+        default: return std::nullopt;
         }
-        command_click(mode, false, live, ui::CommandOrigin::hotkey);
-        note(name);
+    }();
+    if (order) {
+        if (input == nullptr) return true;
+        command_click(order->first, false, live, ui::CommandOrigin::hotkey);
+        note(order->second);
         return true;
     }
-    if (code == static_cast<std::int64_t>(KEY_INSERT)) {
+    if (command->action == Action::overview) {
         space.live_camera_overview_key();
         note("overview " + space.live_camera_overview());
         return true;

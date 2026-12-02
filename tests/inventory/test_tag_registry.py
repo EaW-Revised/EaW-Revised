@@ -389,6 +389,9 @@ class RegistryRuleTests(Fixture):
         self.assertIn("names its rule IDs", self.problems(registry(*rows, none)))
         self.assertEqual(self.problems(registry(*rows, auto)), "")
         self.assertEqual(self.problems(registry(*rows, noted)), "")
+        # consumer-auto is a known basis and, like auto, needs no rule IDs; an unknown basis is still refused.
+        self.assertEqual(self.problems(registry(*rows, {**none, "basis": "consumer-auto"})), "")
+        self.assertIn("basis 'guess' is not one of", self.problems(registry(*rows, {**none, "basis": "guess"})))
 
     def test_rows_are_sorted_and_classes_too(self) -> None:
         rows = full_rows()

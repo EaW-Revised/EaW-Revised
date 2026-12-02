@@ -362,6 +362,16 @@ void GalacticSession::finish_victory_frame() {
     impl_->publish_snapshot(std::move(events));
 }
 
+// RCC-117: an already pending winner is preserved rather than overwritten.
+core::Result<bool> GalacticSession::debug_story_victory(PlayerId winner, const PartitionExecutor& executor) {
+    if (!impl_->victory || impl_->victory->pending || impl_->victory->installed.size() >= galactic_max_objects
+        || !player(impl_->victory->context, winner))
+        return core::Result<bool>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "debug victory has no available monitor/player"));
+    for (auto& condition : impl_->victory->installed) if (condition.player == winner) condition.occurred = true;
+    impl_->dirty[16] = true;
+    return apply_story_victory(winner, false, executor);
+}
+
 core::Result<bool> GalacticSession::apply_story_victory(PlayerId winner, bool suppress,
     const PartitionExecutor& executor) {
     auto& impl = *impl_;

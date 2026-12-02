@@ -136,7 +136,9 @@ A cut no longer pauses or holds a specific host. The pool's own FIFO slot lock i
 The Linux cross route produces the same player folder as the pool apart from the rebuilt binaries and the files that carry the build hash or version (`README.md`, `SHA256SUMS`, `runtime.json`); the hand-made shortcuts are not produced by either route. Both routes still need the fresh-user and GPU verification on the finished bytes.
 
 For a Linux cross-host, replace `--host any` with `--cross-host <host> --linux-godot <base-relative-editor>`: the pinned official Linux Godot 4.7.2 editor
-(`python tools/release/godot_linux_import.py fetch <dir>` provisions it under the host base without root). The client stages
+(`python tools/release/godot_linux_import.py fetch <dir>` provisions it under the host base without root). It only writes
+the project's three import-metadata files and never runs the game or a package; packages still run only on the patched
+engines in `tools/engine_pins.json` (see the module docstring of `godot_linux_import.py`). The client stages
 the inputs only after the VM slot is acquired, builds and packages under that slot, and fetches a hash-verified bundle
 containing the archives and private symbols. The host must have that editor, its cross compiler, and its
 normal queue and toolchain setup. See `docs/releasing.md` for packaging an already completed cross-build tree.

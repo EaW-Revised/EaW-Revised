@@ -1,7 +1,7 @@
 # Work estimate: standalone remake
 
-Date: 2026-10-11. Current forecast: "Re-estimate 2026-10-11" below.
-Earlier dated sections are historical records. This revision replaces the October 2
+Date: 2026-10-11. This file is a dated record and is no longer updated; every forecast date in it has passed.
+The latest section is "Re-estimate 2026-10-11" below; earlier dated sections are older records. This revision replaces the October 2
 calendar with the pace measured since then; it does not change milestone bookings.
 Galactic conquest has run in parallel with Phase 2 since October 7.
 

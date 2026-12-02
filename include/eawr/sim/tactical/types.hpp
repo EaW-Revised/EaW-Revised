@@ -168,6 +168,7 @@ enum class OrderKind : std::uint8_t {
     script_max_speed_override = 45, // Lua Override_Max_Speed(number | false): replay opcode 52, no unit order.
     script_capture_disable = 46, // Lua Disable_Capture(flag): replay opcode 53, no unit order.
     script_targeting_set = 47, // Lua Set_Targeting_Priorities(set): replay opcode 54, no unit order.
+    script_garrison_spawn = 48, // Lua Set_Garrison_Spawn(flag): replay opcode 56, no unit order.
 };
 
 // The order a unit last accepted: a move or face keeps its point in `destination`, an attack its
@@ -635,6 +636,12 @@ struct ScriptSelectablePayload {
     friend constexpr bool operator==(const ScriptSelectablePayload&, const ScriptSelectablePayload&) noexcept = default;
 };
 
+// Lua `Set_Garrison_Spawn(flag)` (TL-07): switches the listed object's garrison-spawn flag (FL-13) on or off.
+struct ScriptGarrisonSpawnPayload {
+    bool enabled{true};
+    friend constexpr bool operator==(const ScriptGarrisonSpawnPayload&, const ScriptGarrisonSpawnPayload&) noexcept = default;
+};
+
 // Lua `Prevent_AI_Usage(flag)` (TL-08): true takes each listed unit out of its owner's AI free store, false puts it back.
 struct ScriptPreventAiPayload {
     bool excluded{};
@@ -683,7 +690,7 @@ struct ScriptCancelHyperspacePayload {
 using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, DamagePayload, FacePayload,
     AttackMovePayload, GuardPayload, AbilityPayload, BuyPayload, CancelPayload, ReinforcePayload, PadBuildPayload,
     CreditGrantPayload, QuitPayload, PadSellPayload, AreaAbilityPayload, ManualTargetPayload, RevealAllPayload,
-    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload>;
+    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload>;
 
 // Whether a command acts on the issuer's economy (#530) rather than on units.
 [[nodiscard]] constexpr bool economy_command(const CommandPayload& payload) noexcept {
@@ -745,6 +752,7 @@ struct PlayerCommand {
     if (std::holds_alternative<ScriptMaxSpeedOverridePayload>(payload)) return OrderKind::script_max_speed_override;
     if (std::holds_alternative<ScriptCaptureDisablePayload>(payload)) return OrderKind::script_capture_disable;
     if (std::holds_alternative<ScriptTargetingSetPayload>(payload)) return OrderKind::script_targeting_set;
+    if (std::holds_alternative<ScriptGarrisonSpawnPayload>(payload)) return OrderKind::script_garrison_spawn;
     if (std::holds_alternative<ScriptChangeOwnerPayload>(payload)) return OrderKind::script_change_owner;
     if (std::holds_alternative<ScriptTeleportPositionPayload>(payload)) return OrderKind::script_teleport_position;
     if (std::holds_alternative<ScriptHidePayload>(payload)) return OrderKind::script_hide;

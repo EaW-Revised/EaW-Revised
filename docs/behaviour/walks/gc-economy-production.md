@@ -108,7 +108,7 @@ gate here.
 | WGEP-24 | A starbase purchase must be exactly the next buildable `Base_Level`, fit the planet's `Max_Space_Base`, and have no qualifying nonowner fleet in orbit. The blocking fleet is not pending deletion, does not skip space combat, and declares that its presence cancels starbase production. A fresh fleet constructs that declaration as true; the traced AI unit-hijack route can change it. The check uses **different owner**, not the ally relationship. | debug build GEP-E17/E21, CSP-E05; data | production admission now consumes explicit fleet blocker declarations and live fleet owner/orbit through `ProductionSetup::fleet_blockers`. Pending deletion, skip-combat and cancellation declarations remain owning-service inputs. The absent declaration table preserves the legacy setup-only `starbase_blocked` gate; a present table selects the live check. |
 | WGEP-25 | Ground and orbital structures with nonnegative `Build_Max_Instances_Per_Planet` require completed plus queued instances of their exact type below that limit. `Build_Limit_Lifetime_Per_Player` rejects **0** or a positive limit already reached by historical completions. `Build_Limit_Current_Per_Player` rejects **0** or a positive limit reached by owned plus currently producing instances. Negative values are unrestricted. The inspected GC admission path does not read the two tactical all-allies limits. | debug build GEP-E17 | production, shared production_allowed concepts; missing |
 | WGEP-26 | A surface-inaccessible planet rejects ordinary ground company, ground-base and ground-structure production, with the inspected generic-hero exception. `Build_Requires_Initial_Placement` requires that type in the planet's initially placed set. Ground-base purchases have already been rejected by WGEP-18; this later check does not enable them. | debug build GEP-E17 | production, validated planet tables; missing |
-| WGEP-27 | After those gates, buy admission checks human queue length against `Max_Build_Queue` (**5**, the default established by WPR-30); AI has no such limit. It then checks global population room including already queued production. Either failure leaves credits and queues unchanged. | debug build GEP-E22; WPR-30/33 | production, economy_rules; missing |
+| WGEP-27 | After those gates, buy admission checks human queue length against `Max_Build_Queue` (**5**, the default established by WPR-30); AI has no such limit. It then checks global population room including already queued production. Either failure leaves credits and queues unchanged. | debug build GEP-E22; WPR-30/33 | production, economy_rules; the human cap is read from `Max_Build_Queue` (`galactic_human_queue_cap`, code default 5 when the tag is omitted; a value outside 1..62 is refused at setup) and applies only to human purchases: native ledger admission retains the actual AI builder rather than relabelling it as human (`src/sim/galactic/production.cpp`); the population check and the rest of the buy gates are separate rows |
 | WGEP-28 | Compute the location-adjusted price, duration, builder ID, build ID and location ID for the new entry. A human without pay-as-you-go is charged the full price immediately; append the entry to the planet's selected queue, then emit production-begin. Humans use `Pay_As_You_Go` (**false** in stock); every **nonhuman player always uses pay-as-you-go**, independently of that constant. | debug build GEP-E22/E23; data | production, AI engine, save/replay; missing |
 | WGEP-29 | Price before rounding is `Build_Cost_Credits × production_price_multiplier × corruption_price_multiplier × tech_purchase_multiplier`. Non-corruption-benefiting factions select their corruption multiplier by the planet's corrupted flag; Rebel/Empire author **1.0 / 0.9**. Corruption-benefiting factions use **1.0** on this route. The tech-purchase multiplier applies only to `Build_Advances_Tech_Level` types. | debug build GEP-E24; data | economy_rules, production; missing |
 | WGEP-30 | The price getter raises a positive result below **1.0** to **1.0**, then rounds to the nearest integer, with half ties away from zero. The tech-purchase multiplier is **1 + sum of unexpired simple modifiers**; an invalid nonpositive multiplier is replaced with **0.0001**. | debug build GEP-E25/E26 | economy_rules; missing |
@@ -145,7 +145,7 @@ gate here.
 | WGEP-51 | Next starbase level is unavailable while any starbase is queued, at an invalid planet owner, at level **5**, or when the next level exceeds the planet's live station cap. Planetary state supplies that cap when present, limited to **5**; otherwise use `Max_Space_Base`. With no starbase owner the next level is **1** only if the planet permits a station; otherwise it is current level plus **1**. This progression does not change global tech. | debug build GEP-E21/E20 | production, new planet starbase state; missing |
 | WGEP-52 | The inspected next-type helper chooses an existing station's `Next_Level_Base`; without one it recognizes the Rebel and Empire level-1 XML object types from target control faction. It returns the candidate only when its `Base_Level` does not exceed the available next level. It does not contain a Consortium fallback; Consortium construction discovery is U-11, not inferred from the Rebel/Empire branch. | debug build GEP-E41 | production, content discovery, AI engine; missing |
 | WGEP-53 | A starbase level change to zero from a positive level emits the story destroy-base event. Emit the level-change notification, set the new type, then revalidate space production. Zero clears station ownership. These are strategic state changes, separate from WPR-52's tactical hardpoint and selection transfer. | debug build GEP-E42 | production, movement/control, Lua bindings; missing |
-| WGEP-54 | A production reduction ability with `Galaxy_Wide` on a planet applies to that planet's current controlling player; other cases use a planet-local route. Destroyed planet sources fail application; global application also rejects intimidation corruption. Register each affected type's authored reduction/category under the unique source, with no expiry. A galaxy-wide time effect on ownership change removes the old player's source and applies to the new player; a local source planet keeps its local effect. Nonplanet time sources remove/apply on loss/gain by their owner. Removal uses the corresponding global/local route. WGEP-73/74 sources filters and equivalent price/time rebinding; complete already-queued adjustment qualification remains U-08. | debug build GEP-E43/E27; data | economy_rules, Lua/ability lifecycle; missing |
+| WGEP-54 | A production reduction ability with `Galaxy_Wide` on a planet applies to that planet's current controlling player; other cases use a planet-local route. Destroyed planet sources fail application; global application also rejects intimidation corruption. Register each affected type's authored reduction/category under the unique source, with no expiry. A galaxy-wide time effect on ownership change removes the old player's source and applies to the new player; a local source planet keeps its local effect. Nonplanet time sources remove/apply on loss/gain by their owner. Removal uses the corresponding global/local route. WGEP-73/74 sources filters and equivalent price/time rebinding; complete already-queued adjustment qualification remains U-08. | debug build GEP-E43/E27, GWT-E01..04; data | economy_rules, Lua/ability lifecycle; missing |
 | WGEP-55 | A black-market purchase execution resolves the buyer object again and rejects a missing buyer or insufficient credits. Otherwise debit the prepared price, add the prepared item to the buyer player's independent black-market unlock state, emit local new-options/slice-success/production-complete feedback, and hand the buyer to the despawn route. This operation uses no ordinary planet build queue. Availability after an owned item or buyer loss remains U-12. | debug build GEP-E44 | economy_rules, Lua bindings, black-market state; missing |
 | WGEP-56 | Cancellation by type searches the selected queue **backwards** and removes the last matching type, optionally refunding first, then emits cancellation and promotes a successor if needed. Bulk stop emits cancellation for each entry in forward order, clears the queue, and calls no direct refund. Indexed cancellation remains WGEP-45. | debug build GEP-E45 | production, command/Lua bindings; missing |
 | WGEP-57 | Queue checkpoint data records each domain's order/count and each entry's type identifier, full duration, last serviced remaining time, current remaining time, builder/build/location identity and stored price. It also saves both AI prequeues and local per-type price/time modifier tables. Load rebuilds entries in order and sets both countdown and last serviced remaining to saved **current** remaining. Saving asserts each actual queue has fewer than **63** entries; this is not the human purchase cap. Other GC account/planet save fields are U-13. | debug build GEP-E46 | save/replay, production, AI engine; missing |
@@ -342,6 +342,19 @@ WGEP-73's category selection and separate explicit-type append. Admission reads
 unrounded price/time bases, applies the current source reductions and retains the
 entry's resulting purchase values under WGEP-44. Factory, technology, difficulty
 and corruption factors remain inputs from their existing production owners.
+
+A bounded debug-build recheck of time reduction dispatch, player application,
+removal and ownership callbacks (GWT-E01..04) confirms WGEP-54/74: `Galaxy_Wide`
+selects player-wide time modifiers only for a **planet source**. A nonplanet
+source, including `HeroUnit` or `SpecialStructure`, uses the planet-local route
+even with that flag authored true. The flag does not promote that source to an
+owner-wide bonus. `nonplanet_galaxy_wide_time` in `tests/galactic/income_tests.cpp`
+covers both classes with true and false authoring, live source gathering and
+production admission on 1/2/4/8 workers. A local nonplanet reduction and a global
+planet reduction still share WGEP-31's category maximum; distinct category
+winners sum. Other same-owner planets retain only the global planet effect.
+These nonplanet registry exclusions close a misleading authoring backlog;
+they do not exclude the local time reduction ability itself.
 
 Gambling initialization retains a randomized inclusive first deadline without an
 activation sample. Admitted turns stage source work on the partition executor,
@@ -1168,6 +1181,28 @@ journal/payload integrity are also unchanged.
 The synthetic contracts exercise effective values and emitted notes, actual
 session creation/stepping, and 1/2/4/8 equality after an entire force pass is
 omitted. Stock acceptance additionally requires replay76 and the stock GC pair.
+
+### Owner-qualified production reduction targets (WGEP-73/74)
+
+The category selector reads the particular source object's current owner faction
+when applying a reduction. Two nonplanet sources of one original type can
+therefore select different category targets. A source created after startup uses
+its own owner; it does not inherit the union of every faction listed on its type.
+Planet sources keep the affiliation bypass, and explicit `Applicable_Unit_Types`
+entries keep their separate bypass of category, exclusion and affiliation gates.
+Fresh read-only debug-build evidence P7662-E01 rechecks the target selector, local
+application and ownership callbacks; private reads remain in ignored research.
+This qualifies target selection, without adding new callback ordering claims.
+
+The campaign provider compiles one selector result per campaign player for each
+nonplanet source type. `EconomicReduction::source_owner` retains that qualification;
+the live source gather selects only matching rows. Planet and explicit primitive
+profiles can leave it absent. Existing lifecycle removal, movement and ownership
+inputs continue to select the contributing source. Existing queue entries retain
+their stored purchase values (WGEP-44). `owner_qualified_reductions` covers distinct
+owners of one source type, explicit target bypass, a late-produced source, replay
+and checkpoint round trips, and equal results on 1/2/4/8 workers; the installed
+campaign start also checks nonplanet row qualification.
 
 ### Authored orbital mining profile qualification (WGEP-10/94)
 

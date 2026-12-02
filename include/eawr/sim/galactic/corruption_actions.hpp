@@ -43,9 +43,8 @@ struct Location {
 struct Unit {
     Id id{}, owner{}, original_type{}, container{}, planet{};
     bool present{true}, consumable{}, named{};
-    // WGCH-07/62: caller supplies synchronized weight in [0,4]. U-03 equal
-    // weights have no established stable-ID policy: tie_rank is an explicit
-    // unverified seam supplied by the host, unique within an equal-weight group.
+    // WGCH-07/62/212: caller supplies the synchronized 15-bit weight draw (0..32767; the weight is four times it over
+    // 32767). tie_rank orders equal weights first; equal ranks consume the larger identity first (WGCH-212).
     unsigned weight{}, tie_rank{};
 };
 struct Fixture {

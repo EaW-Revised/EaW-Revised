@@ -1,7 +1,10 @@
 #include "bink_movie.hpp"
 
-#include <utility>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <deque>
+#include <utility>
 
 namespace eawr::presentation::godot_backend {
 bool admit_bink(const std::span<const std::byte> bytes, const std::uint64_t memory_budget,
@@ -23,22 +26,88 @@ bool admit_bink(const std::span<const std::byte> bytes, const std::uint64_t memo
     if (static_cast<std::uint64_t>(word(4)) + 8 != bytes.size() || count == 0 || count > bound
         || bound > 1'000'000 || max_packet == 0 || max_packet > bytes.size()
         || width == 0 || width > 32767 || height == 0 || height > 32767
-        || numerator == 0 || denominator == 0 || word(40) != 0) return false;
+        || numerator == 0 || denominator == 0 || word(40) > 256) return false;
     const auto image_bytes = static_cast<std::uint64_t>(width) * 4 * height;
     if (image_bytes > memory_budget || bytes.size() > memory_budget - image_bytes) return false;
-    const std::uint64_t table_end = 44ULL + 4ULL * (static_cast<std::uint64_t>(count) + 1ULL);
+    const std::uint64_t table_start = 44ULL + 12ULL * word(40);
+    const std::uint64_t table_end = table_start + 4ULL * (static_cast<std::uint64_t>(count) + 1ULL);
     if (table_end > bytes.size()) return false;
-    auto previous = static_cast<std::uint64_t>(word(44) & ~1U);
+    auto previous = static_cast<std::uint64_t>(word(table_start) & ~1U);
     if (previous < table_end) return false;
     for (std::uint32_t i = 0; i < count; ++i) {
-        const auto next = static_cast<std::uint64_t>(word(44 + 4ULL * (static_cast<std::uint64_t>(i) + 1)) & ~1U);
+        const auto next = static_cast<std::uint64_t>(word(table_start + 4ULL * (static_cast<std::uint64_t>(i) + 1)) & ~1U);
         if (next <= previous || next > bytes.size() || next - previous > max_packet) return false;
         previous = next;
     }
     if (previous != bytes.size()) return false;
     metadata = {static_cast<std::uint32_t>(width), height, count, numerator, denominator};
+    // Bink 1 track table (12 bytes per track, inside the admitted range above): every track's
+    // decoded-size bound, then every track's u16 rate and u16 flags, then every track's id.
+    metadata.audio_tracks = word(40);
+    if (metadata.audio_tracks != 0) {
+        const auto rate_flags = word(44ULL + 4ULL * metadata.audio_tracks);
+        const auto flags = rate_flags >> 16U;
+        metadata.audio_max = word(44);
+        metadata.audio_rate = rate_flags & 0xffffU;
+        metadata.audio_channels = (flags & 0x2000U) != 0 ? 2U : 1U;
+        metadata.audio_bits = (flags & 0x4000U) != 0 ? 16U : 8U;
+    }
     return true;
 }
+bool bink_audio_playable(const BinkMetadata& metadata) {
+    return metadata.audio_tracks != 0 && metadata.audio_bits == 16
+        && (metadata.audio_channels == 1 || metadata.audio_channels == 2)
+        && metadata.audio_rate >= 8000 && metadata.audio_rate <= 192000;
+}
+std::uint32_t bink_audio_slot(const BinkMetadata& metadata) {
+    if (!bink_audio_playable(metadata)) return 0;
+    const std::uint64_t second = static_cast<std::uint64_t>(metadata.audio_rate) * metadata.audio_channels * 2U;
+    const std::uint64_t slot = std::max<std::uint64_t>(metadata.audio_max, second) + 65536U;
+    // Bounded by the 192 kHz stereo second plus slack, or by a header value we then refuse.
+    if (slot > 16U * 1024U * 1024U) return 0;
+    return static_cast<std::uint32_t>((slot + 15U) & ~std::uint64_t{15});
+}
+namespace movie_audio {
+std::size_t append_stereo(const std::span<const std::int16_t> samples, const std::uint32_t channels,
+                          std::vector<float>& out) {
+    if (channels != 1 && channels != 2) return 0;
+    const std::size_t frames = samples.size() / channels;
+    out.reserve(out.size() + frames * 2);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const float left = static_cast<float>(samples[i * channels]) / 32768.0F;
+        const float right = channels == 2 ? static_cast<float>(samples[i * channels + 1]) / 32768.0F : left;
+        out.push_back(left);
+        out.push_back(right);
+    }
+    return frames;
+}
+double audio_seconds(const std::uint64_t pushed, const std::uint64_t queued, const std::uint32_t rate,
+                     const double latency) {
+    if (rate == 0 || queued >= pushed) return 0.0;
+    return std::max(0.0, static_cast<double>(pushed - queued) / rate - latency);
+}
+double clock(const bool has_audio, const double audio, const double wall) {
+    return has_audio ? std::max(audio, wall - wall_grace) : wall;
+}
+std::uint32_t due_frames(const double seconds, const std::uint32_t numerator, const std::uint32_t denominator,
+                         const std::uint32_t total) {
+    if (numerator == 0 || denominator == 0 || !(seconds >= 0.0)) return std::min<std::uint32_t>(1U, total);
+    // Frame k starts at k * den / num; frames 0..floor(seconds * num / den) are due.
+    const double started = std::floor(seconds * numerator / denominator + 1e-9) + 1.0;
+    return started >= static_cast<double>(total) ? total : static_cast<std::uint32_t>(started);
+}
+bool finished(const double seconds, const std::uint32_t numerator, const std::uint32_t denominator,
+              const std::uint32_t total) {
+    if (numerator == 0 || denominator == 0) return true;
+    return seconds + 1e-9 >= static_cast<double>(total) * denominator / numerator;
+}
+std::uint32_t peak(const std::span<const std::int16_t> samples) {
+    std::uint32_t result = 0;
+    for (const std::int16_t sample : samples)
+        result = std::max<std::uint32_t>(result, static_cast<std::uint32_t>(std::abs(static_cast<std::int32_t>(sample))));
+    return result;
+}
+} // namespace movie_audio
 namespace {
 // Joins retired workers away from gameplay; never join under the DLL loader lock.
 class BinkReaper {

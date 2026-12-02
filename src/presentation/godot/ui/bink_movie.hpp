@@ -18,14 +18,53 @@ struct BinkFrame {
     std::vector<std::uint8_t> rgba;
     std::shared_ptr<void> presentation_data;
     std::uint32_t selected_frame{}, total_frames{}, trace_first[3]{}, trace_last{};
+    // #9022: this frame's audio (track 0), interleaved 16-bit samples; empty without audio or
+    // when the movie has none for this frame (Bink front-loads the first frame).
+    std::vector<std::int16_t> pcm;
+    std::uint32_t audio_rate{}, audio_channels{};
+    // The movie has an audio track the decoder could not open with the header's format.
+    bool audio_unavailable{};
 };
 
 struct BinkMetadata {
     std::uint32_t width{}, height{}, frames{}, rate_numerator{}, rate_denominator{};
+    // #9022: the audio track count and track 0's header description (Bink 1: per-track decoded
+    // size bound, then rate and flags; flag 0x4000 = 16-bit, 0x2000 = stereo).
+    std::uint32_t audio_tracks{}, audio_max{}, audio_rate{}, audio_channels{}, audio_bits{};
 };
 // Structural admission only; compressed data must still be decoded in a child process.
 [[nodiscard]] bool admit_bink(std::span<const std::byte> bytes, std::uint64_t memory_budget,
                               BinkMetadata& metadata);
+
+// #9022: whether track 0 is a format the viewer plays (16-bit, mono or stereo, 8-192 kHz).
+[[nodiscard]] bool bink_audio_playable(const BinkMetadata& metadata);
+// The parent's audio slot for track 0: the larger of the header's per-frame bound and one second
+// of samples, plus slack for the decoder's own bound; 0 when track 0 is absent or not playable.
+[[nodiscard]] std::uint32_t bink_audio_slot(const BinkMetadata& metadata);
+
+// #9022: Godot-free pieces of startup-movie audio playback, unit-tested on their own.
+namespace movie_audio {
+// A late audio clock never holds the picture back by more than this (seconds): a stalled or
+// missing audio device, or a decoder slower than real time, still plays the movie through.
+// Our presentation choice, not a retail value.
+inline constexpr double wall_grace = 0.25;
+// Appends interleaved 16-bit samples (1 or 2 channels) as stereo float pairs (L, R) to `out`;
+// mono is duplicated. Returns the number of stereo frames appended (0 for other channel counts).
+std::size_t append_stereo(std::span<const std::int16_t> samples, std::uint32_t channels, std::vector<float>& out);
+// Seconds of audio heard: frames handed to the output minus those still queued there, minus
+// the output latency; never negative.
+[[nodiscard]] double audio_seconds(std::uint64_t pushed, std::uint64_t queued, std::uint32_t rate, double latency);
+// The movie clock: the audio clock when the movie has audio, but never more than wall_grace
+// behind the wall clock; the wall clock alone otherwise.
+[[nodiscard]] double clock(bool has_audio, double audio, double wall);
+// How many frames are due at `seconds` (frame k starts at k * den / num), capped at `total`.
+[[nodiscard]] std::uint32_t due_frames(double seconds, std::uint32_t numerator, std::uint32_t denominator,
+                                       std::uint32_t total);
+// The movie has run its length: the last frame was shown for its full period.
+[[nodiscard]] bool finished(double seconds, std::uint32_t numerator, std::uint32_t denominator, std::uint32_t total);
+// The largest absolute sample (0..32768).
+[[nodiscard]] std::uint32_t peak(std::span<const std::int16_t> samples);
+} // namespace movie_audio
 
 // The backend and its source are owned and called only by the worker thread.
 class BinkDecoder {

@@ -123,3 +123,23 @@ Acceptance:
   minimap, command slots, reinforcement controls or message actions at supported scales.
 - Supply normal, full-roster, leave/defeat and reconnect eye-checks beside the retail
   reference. A source audit alone does not satisfy visual acceptance.
+
+## Players list on the multiplayer galaxy map (legacy EAWR-8803)
+
+A project addition, not a fidelity item. Retail has no player list on the galaxy map of a multiplayer campaign: the multiplayer
+History chart draws the local faction only (GREF-03), the in-game chat is `IDD_INGAME_CHAT_DIALOG`, and the only name, faction,
+colour and team rows of retail are the lobby's (`IDC_PLAYER_NAME_n`, `IDC_PLAYER_FACTION_n`, `IDC_PLAYER_COLOR_n`,
+`IDC_PLAYER_TEAM_n`). The owner asked for the list in the 2026-11-27 six-human playtest (who plays which faction, without leaving
+the map). The tactical overview above (legacy EAWR-4485) stays its own item.
+
+| ID | Rule |
+|---|---|
+| GLR-01 | A `Players` button sits at the top right of the galaxy map in a multiplayer (LAN or online) galactic session, and nowhere else. Ctrl+P does the same as the button. The list is closed when the match starts. |
+| GLR-02 | One row per human seat, in lobby order (a co-op faction lists each of its humans), then one row per AI faction in seat order. The neutral player and script seats are not listed. |
+| GLR-03 | A row shows the faction's owner colour as the map draws it (the colour chip), the lobby name (`Computer` for an AI faction), the faction's name, and a state: `You`, `Host`, `Waiting` (the shared clock waits for that peer), `Left the game`, `Lost connection`, `Left`, `AI`. |
+| GLR-04 | The rows come from the admitted match roster and the live departures only. Planets, credits, fleets and any other world fact are never listed: they are fogged. Nothing is saved, hashed or replayed. |
+| GLR-05 | Names and faction names that do not fit their column are cut at a character boundary and end in three dots. A departed seat is dimmed. Every word (the button, the states, `Computer`, `Player`) is a `TEXT_EAWR_ROSTER_*` key of the project text table (a language or mod table overrides it); faction names come from the data. The rows are rebuilt only when the roster changes (a fingerprint of the seats, departures and waits is compared each frame). |
+| GLR-06 | Button states: normal, hover, pressed, disabled (disabled once the match has ended: Ctrl+P does nothing then either, and the list stays as it was, readable). The panel is a kit frame with kit labels, drawn with the dialogs' own theme: no new palette. |
+| GLR-07 | The tactical battle HUD is unchanged. A row marker for the current battle is not drawn yet (no battle-membership fact reaches the galaxy HUD without new wire). |
+
+Contracts: `tests/net/galactic_lan_hud_tests.cpp` (`players_list`: rows, order, states, clipping).

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "render_profile.hpp"
+#include "root_resize_settle.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/presentation/godot/adapter_memory.hpp"
 
@@ -225,6 +226,8 @@ inline void refresh_render_viewport_sizes() {
     if (!state.profile) return;
     update_render_memory();
     if (state.memory.pending) return;
+    // #9053: no VRAM probe or target change per frame of a window drag; the settled size is checked once.
+    if (root_resize_settling()) return;
     const auto resized = [](godot::Viewport& viewport) {
         const auto found = render_state().targets.find(static_cast<std::uint64_t>(viewport.get_instance_id()));
         const auto size = viewport.get_texture()->get_size();

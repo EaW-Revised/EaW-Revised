@@ -117,6 +117,20 @@ def failures_write_nothing(program: str, fixtures: pathlib.Path, work: pathlib.P
         (2, ("--galactic", str(fixtures / "synthetic-small.json"), "--hash-out", str(out), "--workers", "0"), "zero workers"),
         (2, ("--galactic", str(fixtures / "synthetic-small.json"), "--hash-out", str(out), "--hash-out", str(out)),
          "a repeated option"),
+        (2, ("--galactic", str(fixtures / "synthetic-small.json"), "--hash-out", str(out), "--seed", "0"),
+         "installed seed override cannot replace a synthetic fixture's seed"),
+        (2, ("--galactic-replay", str(replay), "--hash-out", str(out), "--seed", "0"),
+         "installed seed override cannot alter a replay"),
+        (2, ("--galactic", "Example", "--game-root", str(bad), "--seed", "-1"),
+         "negative installed seed"),
+        (2, ("--galactic", "Example", "--game-root", str(bad), "--seed", "42x"),
+         "installed seed with trailing text"),
+        (2, ("--galactic", "Example", "--game-root", str(bad), "--seed", "0", "--seed", "42"),
+         "repeated installed seed"),
+        (3, ("--galactic", "Example", "--game-root", str(bad), "--seed", "0"),
+         "viewer seed zero reaches installed-data mounting"),
+        (3, ("--galactic", "Example", "--game-root", str(bad), "--seed", "42"),
+         "explicit installed seed reaches installed-data mounting"),
         (2, ("--galactic", str(fixtures / "synthetic-small.json"), "--hash-out", str(out), "--live-perception", "Example"),
          "--live-perception on a synthetic campaign"),
         (2, ("--galactic", "Campaign_Equal_Footing", "--game-root", str(bad), "--live", "60", "--live-perception", "Example"),
@@ -128,6 +142,11 @@ def failures_write_nothing(program: str, fixtures: pathlib.Path, work: pathlib.P
          "--live-goals without --live-ai on"),
         (2, ("--galactic", "Campaign_Equal_Footing", "--game-root", str(bad), "--live", "60", "--live-ai", "on", "--live-goals", "0"),
          "--live-goals 0"),
+        # --live-galactic-frames ends a live run on the galactic clock, so it needs --live (the cap) and a positive frame.
+        (2, ("--galactic", "Campaign_Equal_Footing", "--game-root", str(bad), "--live-galactic-frames", "600"),
+         "--live-galactic-frames without --live"),
+        (2, ("--galactic", "Campaign_Equal_Footing", "--game-root", str(bad), "--live", "60", "--live-galactic-frames", "0"),
+         "--live-galactic-frames 0"),
     ]
     for code, arguments, label in cases:
         before = files(bad)

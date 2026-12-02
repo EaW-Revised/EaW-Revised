@@ -45,20 +45,22 @@ std::string motion_decimal(const Fixed value) {
 Fixed motion_scalar(const UnitTables& tables, std::string_view tag, core::LoadNoteBuffer& notes) {
     for (const auto& constant : tables.constants.scalars)
         if (constant.tag == tag && constant.value) return *constant.value;
-    // Stock GameConstants.xml defaults; omitted globals retain defaults (LSA-P5).
+    // Retail's absent-tag values: loading GameConstants resets every field to its initial value and
+    // then writes only the tags it finds, so an omitted tag keeps that value (debug-build read WGC-01/02,
+    // docs/behaviour/walks/game-constants-defaults.md). Stock data authors all 25 (LSA-P5).
     const std::pair<std::string_view, std::string_view> defaults[] = {
-        {"Object_Max_Speed_Multiplier_Space", "1.2"}, {"Object_Max_Speed_Multiplier_Land", "1.56"},
+        {"Object_Max_Speed_Multiplier_Space", "1"}, {"Object_Max_Speed_Multiplier_Land", "1"},
         {"MaxRotationsSpace", "24"}, {"XYExpansionDistanceSpace", "300"},
-        {"TurnInPlaceSlowdownCorvette", "2"}, {"TurnInPlaceSlowdownFrigate", "3"},
-        {"TurnInPlaceSlowdownCapital", "4"}, {"WaitOperatorSpeedCoefficient", ".2"},
-        {"WaitOperatorBaseFrameTime", "100"}, {"WaitOperatorCostCoefficient", ".8"},
-        {"MinObstacleCostSpace", "15"}, {"CurrentPathCostCoefficientSpace", ".66"},
-        {"OccupationRadiusCoefficientSpace", "1.2"}, {"SpacePathFailureDistanceCutoffCoefficient", ".25"},
-        {"SpacePathFailureMaxExpansionsCoefficient", "1.7"}, {"SpacePathFailureRotationExpansionIncrement", ".5"},
-        {"SpacePathFailureForwardExpansionIncrement", ".5"}, {"SpacePathfindMaxExpansions", "3500"},
-        {"SpacePathingTries", "6"}, {"SpaceObjectTrackingInterval", "90"},
+        {"TurnInPlaceSlowdownCorvette", "1"}, {"TurnInPlaceSlowdownFrigate", "1"},
+        {"TurnInPlaceSlowdownCapital", "1"}, {"WaitOperatorSpeedCoefficient", ".1"},
+        {"WaitOperatorBaseFrameTime", "100"}, {"WaitOperatorCostCoefficient", "1"},
+        {"MinObstacleCostSpace", "5"}, {"CurrentPathCostCoefficientSpace", "1"},
+        {"OccupationRadiusCoefficientSpace", "1"}, {"SpacePathFailureDistanceCutoffCoefficient", ".25"},
+        {"SpacePathFailureMaxExpansionsCoefficient", "2"}, {"SpacePathFailureRotationExpansionIncrement", ".5"},
+        {"SpacePathFailureForwardExpansionIncrement", ".5"}, {"SpacePathfindMaxExpansions", "3000"},
+        {"SpacePathingTries", "4"}, {"SpaceObjectTrackingInterval", "90"},
         {"SpaceObjectTrackingTreeCount", "45"}, {"DestinationSearchRadiusIncrementSpace", "50"},
-        {"MovementReevaluationFrameCount", "10"}, {"Space_Guard_Range", "750"},
+        {"MovementReevaluationFrameCount", "10"}, {"Space_Guard_Range", "1000"},
         {"Nebula_Ability_Disable_Time", "5"}
     };
     for (const auto& [name, text] : defaults) {
@@ -409,6 +411,8 @@ void append_squadron_motion_profiles(const UnitTables& tables, tactical::MotionT
         const Fixed formation_deceleration = member_movement.deceleration.value_or(Fixed{});
         // WMV-44/E2675-01: the debug-build type maximum defaults to 0.25.
         const Fixed type_maximum = member_movement.max_speed.value_or(Fixed::from_raw(Fixed::scale / 4));
+        // WMV-49: merge compatibility calls the type without a live object; no speed modifiers.
+        squadron.formation_merge_max_speed = type_maximum;
         squadron.formation_type_max_speed = scaled(type_maximum, unit.id + " formation Max_Speed");
         squadron.formation_deceleration = type_maximum.raw() == 0
             ? formation_deceleration : scaled(formation_deceleration, unit.id + " formation OverrideDeceleration");
@@ -484,16 +488,36 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
         const auto turn = [](const Vec3& value) { return Vec3{Fixed::from_raw(-value.y.raw()), value.x, value.z}; };
         for (std::uint32_t index = 0; index < unit.hardpoints.size(); ++index) {
             const auto& hardpoint = unit.hardpoints[index];
-            if (hardpoint.type != HardpointType::fighter_bay || !hardpoint.attachment.position) continue;
-            const auto& at = *hardpoint.attachment.position;
-            const auto axis = hardpoint.bay_axis.value_or(Vec3{one, Fixed{}, Fixed{}});
-            const Fixed flyout = hardpoint.fighter_bay_flyout_distance.value_or(one);
+            if (hardpoint.type != HardpointType::fighter_bay) continue;
+            // FL-05a (#9052): every fighter-bay hardpoint is a bay, with or without an attachment bone. Without
+            // a resolved Attachment_Bone the bay stands at Fire_Bone_A, its spawn vector is zero (the bone
+            // transform lookup fails), and with neither bone it stands at the world origin.
             tactical::BayProfile bay;
             bay.hardpoint = index;
-            bay.position = turn(Vec3{times(at.x, scale, unit.id + " bay"), times(at.y, scale, unit.id + " bay"),
-                times(at.z, scale, unit.id + " bay")});
-            bay.spawn_vector = turn(Vec3{times(axis.x, flyout, unit.id + " bay"), times(axis.y, flyout, unit.id + " bay"),
-                times(axis.z, flyout, unit.id + " bay")});
+            const auto& at = hardpoint.attachment.position ? hardpoint.attachment.position : hardpoint.fire_a.position;
+            if (at) {
+                bay.position = turn(Vec3{times(at->x, scale, unit.id + " bay"), times(at->y, scale, unit.id + " bay"),
+                    times(at->z, scale, unit.id + " bay")});
+            } else {
+                bay.world_origin = true;
+                core::LoadNote note;
+                note.code = "EAWR-LOAD-0458";
+                note.object = unit.id;
+                note.tag = "Attachment_Bone";
+                note.authored_value = hardpoint.attachment.bone.empty() ? std::string("(absent)") : hardpoint.attachment.bone;
+                note.effective_value = "world origin";
+                note.action = core::LoadAction::runtime_degraded;
+                note.diagnostic_code = std::string(diagnostic_codes::motion);
+                note.message = "fighter bay " + hardpoint.id + " resolves neither Attachment_Bone nor Fire_Bone_A;"
+                    " it launches from the world origin";
+                load_notes.append(std::move(note));
+            }
+            if (hardpoint.attachment.position) {
+                const auto axis = hardpoint.bay_axis.value_or(Vec3{one, Fixed{}, Fixed{}});
+                const Fixed flyout = hardpoint.fighter_bay_flyout_distance.value_or(one);
+                bay.spawn_vector = turn(Vec3{times(axis.x, flyout, unit.id + " bay"), times(axis.y, flyout, unit.id + " bay"),
+                    times(axis.z, flyout, unit.id + " bay")});
+            }
             spawner.bays.push_back(bay);
         }
         spawner.mobile = unit.kind != UnitKind::station;
@@ -655,6 +679,8 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     // FO-11 (#599): a squadron's lane steer on a group move; without the constants it is off.
     squadrons.side_error_min = scalar("FormationMinimumSideError").value_or(Fixed{});
     squadrons.side_error_max = scalar("FormationMaximumSideError").value_or(Fixed{});
+    // WSQ-05 (#8117, debug build): the teamless idle reads the loaded constant as it is, without the speed multiplier.
+    if (const auto idle = scalar("SpaceIdleMovementSpeed")) squadrons.space_idle_speed = *idle;
     const Fixed one = Fixed::from_raw(Fixed::scale);
     append_craft_motion_profiles(tables, table, multiplier, error);
     append_squadron_motion_profiles(tables, table, multiplier, error);
@@ -676,6 +702,18 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     core::LoadNoteCollector collector;
     collector.merge(normalized_notes);
     collector.merge(load);
+    // #9052: a note names where its value was authored (file, load layer, line), never the "stock" default.
+    const auto stamp = [](core::LoadNote& note, const AuthoredSource& source) {
+        if (!note.file.empty() || source.file.empty()) return;
+        note.file = source.file;
+        if (source.line != 0) note.line = source.line;
+        if (!source.layer.empty()) note.layer.mod_id = source.layer;
+    };
+    const auto constant_source = [&tables](const std::string_view tag) -> const AuthoredSource& {
+        for (const auto& row : tables.constant_sources)
+            if (row.tag == tag) return row.source;
+        return tables.constants_file; // an omitted constant: the GameConstants file that left it out
+    };
     for (auto note : collector.snapshot()) {
         for (const auto& unit : tables.units) {
             if (!type_selection.keeps(unit)) continue;
@@ -687,6 +725,7 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
                     : layer == tactical::SpaceLayer::frigate ? "TurnInPlaceSlowdownFrigate" : "TurnInPlaceSlowdownCapital";
                 for (const auto& constant : tables.constants.scalars)
                     if (constant.tag == note.tag) note.authored_value = constant.text;
+                stamp(note, constant_source(note.tag));
             }
             const auto* profile = table.find(assets::object_type_crc(unit.id));
             if (profile && note.code == "EAWR-LOAD-0155") {
@@ -708,11 +747,15 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
                     note.effective_value = motion_decimal(profile->roll_rate);
                 }
             }
+            stamp(note, unit.source);
         }
-        for (const auto& obstacle : tables.obstacles)
+        for (const auto& obstacle : tables.obstacles) {
             if (std::to_string(assets::object_type_crc(obstacle.id)) == note.object) note.object = obstacle.id;
+            if (obstacle.id == note.object) stamp(note, obstacle.source);
+        }
         for (const auto& constant : tables.constants.scalars)
             if (note.object == "motion rules" && constant.tag == note.tag) note.authored_value = constant.text;
+        if (note.object == "motion rules") stamp(note, constant_source(note.tag));
         if (note.tag == "MovementReevaluationFrameCount")
             note.effective_value = std::to_string(table.rules.reevaluation_frames);
         if (load_notes) load_notes->append(std::move(note));

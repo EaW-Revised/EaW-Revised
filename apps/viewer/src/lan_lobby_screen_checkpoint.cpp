@@ -535,11 +535,12 @@ void EawrLanLobby::apply_checkpoint_selection() {
     const auto departed = viewer::checkpoint_departed(saved_roster);
     const auto joins = join_choices(*impl.galactic_backend, saved_roster);
     impl.checkpoint_problem.clear(); impl.checkpoint_status.clear(); impl.checkpoint_recoverable = false;
-    // A peer without a saved seat joins the save (#7869): the room may hold more peers than the save has humans, never fewer.
-    if (impl.checkpoint_bindings.size() != room->snapshot.seats.size() || humans.size() > room->snapshot.seats.size()) {
+    // A peer without a saved seat joins the save (#7869). With fewer peers than saved humans (#8890) the unclaimed saved seats are
+    // played by the computer from the load (a deliberate deviation from retail, which hides such a save); the host is always present.
+    if (impl.checkpoint_bindings.size() != room->snapshot.seats.size() || room->snapshot.seats.empty()) {
         impl.checkpoint_problem = "checkpoint: missing_human_seat";
-        lobby_line("saved seats refused: the save has " + std::to_string(humans.size()) + " human seats but the room has "
-            + std::to_string(room->snapshot.seats.size()) + " players");
+        lobby_line("saved seats refused: the room has " + std::to_string(room->snapshot.seats.size()) + " players but "
+            + std::to_string(impl.checkpoint_bindings.size()) + " saved seat assignments");
         return;
     }
     std::set<sim::SeatId> assigned;
@@ -571,24 +572,15 @@ void EawrLanLobby::apply_checkpoint_selection() {
         })) { impl.checkpoint_problem = "checkpoint: unknown_saved_human_seat"; lobby_line("saved seats refused: a player was given a seat that is not a saved human seat"); return; }
         ++active_mapped;
     }
-    if (active_mapped != humans.size()) {
-        impl.checkpoint_problem = "checkpoint: missing_human_seat";
-        lobby_line("saved seats refused: " + std::to_string(active_mapped) + " of the save's " + std::to_string(humans.size()) + " human seats have a player");
+    if (active_mapped > humans.size()) {
+        impl.checkpoint_problem = "checkpoint: duplicate_saved_seat";
+        lobby_line("saved seats refused: more players than saved human seats were mapped");
         return;
     }
-    auto options = *impl.galactic_options;
-    options.campaign = roster.campaign; options.difficulty = roster.difficulty; options.seed = candidate.seed;
-    options.custom = roster.custom; options.credits = roster.credits; options.starting_tech = roster.starting_tech;
-    options.maximum_tech = roster.maximum_tech; options.allow_heroes = roster.allow_heroes; options.rows.clear();
-    // #6156: the save's own battle-vote timeout (zero: a save that recorded none keeps the room's value).
-    if (roster.vote_timeout_seconds) options.vote_timeout = roster.vote_timeout_seconds;
-    for (const auto& player : roster.players) {
-        net::GalacticLobbyRow row{}; row.player = player.player; row.faction_id = player.faction_id;
-        row.flags = player.flags; row.faction = player.faction; row.dropout = player.dropout;
-        row.human = std::any_of(humans.begin(), humans.end(), [&](const auto& seat) { return seat.player == player.player; })
-            || joined.contains(player.player);
-        options.rows.push_back(std::move(row));
-    }
+    if (active_mapped < humans.size())
+        lobby_line("Humans present " + std::to_string(active_mapped) + " of " + std::to_string(humans.size()) + "; the AI takes the other saved human seats");
+    // The save's settings and faction rows over the room's options: one helper, shared with the GC acceptance mode's reload.
+    const auto options = viewer::checkpoint_room_options(*impl.galactic_options, roster, humans, candidate.seed, assigned, joined);
     // The options and every faction owner change together, before the backend captures the exact room.
     if (!match_->lobby_galactic_checkpoint(options, impl.checkpoint_bindings)) {
         const auto current = match_->lobby_state();

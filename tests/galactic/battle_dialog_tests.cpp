@@ -35,6 +35,7 @@ int main() {
         assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_PENDING 12");
         assert(battle_join_caption(join, 0, join_text) == "TEXT_EAWR_BATTLE_JOIN Alpha");
         assert(battle_join_caption(join, 1, join_text) == "TEXT_EAWR_BATTLE_JOIN Beta");
+        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_BATTLE_STAY_OUT"); // the third join button (owner 12-01: "Spectate")
         assert(battle_join_enabled(join, false) && !battle_join_enabled(join, true));
         join.join_allowed = false; assert(!battle_join_enabled(join, false));
         join.join_allowed = true; join.phase = BattleDialogPhase::progress; assert(!battle_join_enabled(join, false));

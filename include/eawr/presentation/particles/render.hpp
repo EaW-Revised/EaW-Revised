@@ -81,6 +81,10 @@ struct EmitterRenderPlan final {
     // Bump-mapped selectors only: the emitter's normal-map texture (may be empty).
     std::string normal_texture;
     float tail_size{};
+    // PS-54: geometry flags independent of the family; the family still picks the phase. A plan
+    // built by hand may leave them false: the family alone then decides the geometry.
+    bool kite_geometry{};   // build kite quads (family kites, or a heat emitter with 0x41)
+    bool world_plane{};     // ordinary quads and the kite zero-motion fallback lie in world XY
     bool legacy_kite_motion{};
     bool legacy_slot_order{};
     bool inherit_emitter_motion{};

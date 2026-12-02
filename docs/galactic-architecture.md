@@ -42,7 +42,7 @@ phase map), [fixed point](fixed-point.md) (Q24), [replay format](replay-format.m
 | `src/script/authoritative/galactic_bridge.cpp`, `src/script/foc/galactic_*.cpp` | `eawr_script` | `ScriptedGalacticSession`, the galactic Lua bindings, the story host and the galactic AI host. | `eawr_sim_galactic`, the scheduler |
 | `include/eawr/checkpoint/`, `src/checkpoint/` | `eawr_checkpoint` (new) | The `EAWRCKP` container: header, identities, section registry, bounds, validate-then-swap, the `child-log` section over a tactical replay. Knows sections as bytes; their owners encode them. | `eawr_core`, `eawr_sim` (tactical replay) |
 | `include/eawr/campaign/`, `src/campaign/` | `eawr_campaign` (new) | `GameSession`: the scripted galaxy plus an optional tactical child; the conflict entry builder, auto-resolve dispatch and result record; the whole-session replay; checkpoint composition; campaign start. | everything above, `eawr_skirmish` placement |
-| `src/platform/live_game_session.cpp` | `eawr_platform` | The game build's GC session on its simulation thread; publishes snapshots, takes commands. | `eawr_campaign` |
+| `src/platform/galactic/live_game_session.cpp` | `eawr_platform` | The game build's GC session on its simulation thread; publishes snapshots, takes commands. | `eawr_campaign` |
 | `apps/sim_headless/cli_galactic.cpp` | app | `--galactic` and `--galactic-replay` runs. | `eawr_campaign` |
 | `apps/viewer/src/galactic/` | viewer (own `sources.cmake` included once) | The galactic mode: scene, camera, HUD, input to commands, mode switches. | `eawr_platform`, presentation |
 | `tests/galactic/` | tests (own CMake) | Unit tests, the GC replay corpus, the lockstep loopback gate, restore-and-continue. | all of the above |
@@ -385,7 +385,7 @@ winning order. The admission helper does not itself seal ticks or choose battle 
 | Battle choice and vote | session | WGM-44..47 | fight, auto-resolve, multiplayer vote; injected timeout vote |
 | Versus battle team assignment | session | owner requirement, coop GC (legacy EAWR-2013) | non-fighting team's active lead assigns all its active seats to AI-side control, temporary allied control, or read-only spectating; conflict-scoped |
 | Dialog and speech acknowledge | session | WGM-07/47, story walk | single-player waits on speech end; the presentation sends the acknowledgement |
-| Story speech finished, battle-end dialog closed, retry response | session | WST-11, WST-56, WST-59 | typed notification IDs and conflict/host scope; external completion is stamped by the session service |
+| Story speech finished, battle-end dialog closed, retry response | session | WST-11, WST-56, WST-59, WST-109 | typed notification IDs and conflict/host scope; external completion is stamped by the session service. Speech finished is `StorySpeechDone{line}` (session opcode 64): the story line's id, taken off the queue only while it is the front line |
 | Victory retry or continue | session | WGS-31 | |
 | Create fleet and add | galactic | WGM-08 | optional move and land flags (WGM-14) |
 | Add members to fleet | galactic | WGM-09 | |
@@ -465,7 +465,7 @@ one-seat case; the faction table has no fixed count and includes non-playable ow
   itself, not its team: a conflict-scoped session command names the side (1 the player team, 2 the
   other fighting side); a seat that is not uninvolved at the start of the conflict, a stale
   conflict ID, a second decision and a decision after the start are refused. The countdown is
-  the room's battle vote timeout in session ticks (30 seconds when a session has none); the
+  the room's battle vote timeout in session ticks (30 seconds when a session has none: that default is the join countdown only; the battle vote itself reads `AutoResolveVoteDefaultTimeOut`, owner decision 2026-11-30); the
   deadline is part of the agreed session state, so every peer applies the default at the same
   tick, and the child battle waits at tick zero until every active seat has decided or the
   deadline has passed. A seat that has not decided joins the **player team**, defined from the
@@ -669,9 +669,10 @@ Rules:
   persistence and command routing, around a `GalacticSession`. The script engine interface
   gains a galactic form (`before_service` reads the stepped galaxy); the shared machinery is
   not forked.
-- **Hosts.** A mode-neutral story engine in `src/script/story/` owns plot parsing, graph
-  reduction and bounded Lua callbacks; `eawr_campaign` adapters supply typed notifier feeds
-  and reward effects without making `eawr_script` depend on campaign or viewer code. Each
+- **Hosts.** The story engine in `src/sim/galactic/story_engine.cpp` owns the event graph,
+  its evaluation, its own rewards and its saved state; `eawr_campaign` loads the plot files into
+  its definitions (`src/campaign/story_plots.cpp`), and the adapters
+  (`src/sim/galactic/story_adapters.cpp`) supply typed notifier feeds and reward effects without making `eawr_script` depend on campaign or viewer code. Each
   active mode has its own story, with one shared flag table across hosts (WST-10, WST-27/28). Session scoping is a proposed
   remake policy, not an established FoC fact: WST-U04 gates the lifecycle fidelity decision. Story and
   AI scheduler instance sets remain separate, with host identities in save and hash.

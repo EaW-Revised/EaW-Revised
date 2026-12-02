@@ -288,6 +288,7 @@ int main() {
     test_space_close_zoom_and_depth_floor();
     test_middle_button_law_in_every_map_table();
     test_committed_m1_configs_parse();
+    test_owner_deviations_follow_the_data();
     if (failures == 0) std::cout << "map camera bridge contracts passed\n";
     return failures == 0 ? 0 : 1;
 }

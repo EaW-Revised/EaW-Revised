@@ -440,6 +440,36 @@ void checkpoint_screen_models() {
     expect(host.can_assign && !host.can_accept && host.rows[0] == "Description: Host description",
         "host sees its metadata and can assign while acceptance waits for restore");
     expect(host.rows[4] == "Required humans: 2", "inactive saved humans are not required and cannot be assigned");
+    // #8890: one player for two saved human seats: the other seat is played by the computer from the load.
+    const std::vector<net::SetupSeat> one_player{{0, {11}, 4}};
+    const auto fewer = eawr::viewer::checkpoint_lobby_model(true, true, roster, 90, one_player, {0}, 0, progress, "", "", "");
+    expect(fewer.rows[4] == "Humans present: 1 of 2" && fewer.rows[5] == "AI plays Mod faction (seat 19)",
+        "fewer players than saved humans: the lobby names the faction the AI plays");
+    expect(eawr::viewer::checkpoint_vacant_seats(roster, one_player).size() == 1 && eawr::viewer::checkpoint_vacant_seats(roster, bindings).empty(),
+        "only an active saved human seat that no player holds is vacant");
+    {
+        // #9094: the room options Apply sets come from one helper (the lobby screen and the GC acceptance reload share it).
+        auto saved = roster;
+        saved.cheats_permitted = true; saved.vote_timeout_seconds = 45;
+        sim::galactic::MpRosterPlayer other{}; other.player = 5; other.faction_id = 9; other.faction = "Other faction";
+        saved.players.push_back(other);
+        net::GalacticLobbyOptions room{};
+        room.cheats_permitted = false; room.vote_timeout = 30; room.rows.resize(7);
+        const auto humans = eawr::viewer::checkpoint_humans(saved);
+        const std::set<sim::SeatId> assigned{sim::SeatId{11}};
+        const auto one = eawr::viewer::checkpoint_room_options(room, saved, humans, 77, assigned, {});
+        expect(one.campaign == "Mod campaign" && one.seed == 77 && one.cheats_permitted && one.vote_timeout == 45 && one.rows.size() == 2,
+            "the save's campaign, seed, cheats flag and vote timeout replace the room's, one row per saved player");
+        expect(one.rows[0].player == 4 && one.rows[0].human && one.rows[1].player == 5 && !one.rows[1].human,
+            "a faction with a held saved human seat is a human row; any other faction is the computer's");
+        expect(!eawr::viewer::checkpoint_room_options(room, saved, humans, 77, {}, {}).rows[0].human,
+            "a saved human seat nobody holds is no human row");
+        expect(eawr::viewer::checkpoint_room_options(room, saved, humans, 77, {}, {5}).rows[1].human,
+            "a faction a player joins or takes back a departed seat of is a human row");
+        saved.vote_timeout_seconds = 0;
+        expect(eawr::viewer::checkpoint_room_options(room, saved, humans, 77, assigned, {}).vote_timeout == 30,
+            "a save that recorded no vote timeout keeps the room's value");
+    }
     auto guest = eawr::viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 3,
         progress, "", "", "");
     auto guest_with_metadata = eawr::viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 3,

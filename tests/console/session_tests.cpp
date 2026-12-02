@@ -318,6 +318,15 @@ int main() {
     check(console_width(320.0F, 900.0F) == 320.0F, "console width in a narrow window");
     check(console_width(1.0F, 1.0F) < 1.0F, "console width in a tiny window");
     check(console_width(0.0F, 0.0F) == 0.0F, "console width in an empty window");
+    using eawr::presentation::godot_backend::console_height_fraction;
+    check(console_height_fraction(0.0F) == 0.25F, "height minimum");
+    check(console_height_fraction(1.0F) == 0.8F, "height maximum");
+    using eawr::presentation::godot_backend::console_height;
+    check(console_height(900.0F, 0.5F) == 450.0F, "height at 16:9");
+    check(console_height(720.0F, 0.5F) == 360.0F, "height at 21:9");
+    check(console_height(540.0F, 0.5F) == 270.0F, "height at 32:9");
+    check(console_height(1.0F, 0.5F) == 0.5F, "height in a tiny window");
+    check(console_height(900.0F, 1.0F) == 720.0F, "height clamps before mapping to pixels");
     test_commands();
     test_multiplayer_gate();
     test_welcome_and_history_navigation();

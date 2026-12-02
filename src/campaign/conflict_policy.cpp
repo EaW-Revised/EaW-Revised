@@ -249,11 +249,12 @@ core::Result<Arbitration> arbitrate_conflict(const ArbitrationInputs& p) {
             const bool defender_weaker = p.defender_power <= p.invader_power;
             auto scaled = sim::math::multiply(std::min(p.invader_power, p.defender_power), p.overrun_multiple);
             if (!scaled) return core::Result<Arbitration>::failure(scaled.error());
-            out.overrun = scaled.value() < std::max(p.invader_power, p.defender_power)
-                && !(defender_weaker ? p.defender_named_hero : p.invader_named_hero);
+            if (scaled.value() < std::max(p.invader_power, p.defender_power)
+                && !(defender_weaker ? p.defender_named_hero : p.invader_named_hero))
+                out.overrun = defender_weaker ? OverrunLoser::defender : OverrunLoser::invader;
         }
         // WAR-02/03: a forcing gate does not veto uninvolved/profile instant resolution.
-        if (!p.local_involved || p.profile_auto || out.overrun) {
+        if (!p.local_involved || p.profile_auto || out.overrun != OverrunLoser::none) {
             out.route = ConflictRoute::instant_auto; return core::Result<Arbitration>::success(out);
         }
         if (!out.forced_tactical && p.custom_option == 0) {

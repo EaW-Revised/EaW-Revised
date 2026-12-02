@@ -251,13 +251,25 @@ void payloads() {
     const galactic::CommandPayload leave = galactic::SeatLeave{};
     const galactic::CommandPayload rejoin = galactic::SeatRejoin{};
     const galactic::CommandPayload role = galactic::JoinBattleSide{99, galactic::BattleJoinSide::second};
+    // Stay on the galaxy rides the same session opcode (14) as a side: its wire byte is the enum value, no format change.
+    const galactic::CommandPayload stay = galactic::JoinBattleSide{99, galactic::BattleJoinSide::stay_out};
+    expect(galactic::layer_of(stay) == CommandLayer::session && galactic::opcode_of(stay) == galactic::session_opcodes::battle_join_side
+            && galactic::opcode_of(stay) == 14 && galactic::encode_payload(stay).size() == 9 && galactic::encode_payload(stay).back() == 3,
+        "stay on the galaxy is the join command (opcode 14) with side byte 3");
+    {
+        auto setup = galactic::synthetic_galaxy();
+        const galactic::GalacticReplay replay{setup, 1, {{{0, {1}, 1}, stay}, {{0, {2}, 1}, role}}};
+        const auto written = galactic::write_replay(replay);
+        expect(written && galactic::parse_replay(written.value()).value() == replay,
+            "a journaled stay-out choice survives replay bytes next to a side choice");
+    }
     expect(galactic::layer_of(set_owner) == CommandLayer::session && galactic::opcode_of(set_owner) == 62,
         "debug set-owner is session opcode 62");
     expect(galactic::layer_of(set_orbit) == CommandLayer::session && galactic::opcode_of(set_orbit) == 63,
         "debug set-orbit is session opcode 63");
     expect(galactic::layer_of(tactical) == CommandLayer::tactical && galactic::opcode_of(tactical) == 3,
         "a tactical command keeps its tactical opcode");
-    for (const auto& payload : {set_owner, set_orbit, tactical, leave, rejoin, role}) {
+    for (const auto& payload : {set_owner, set_orbit, tactical, leave, rejoin, role, stay}) {
         const auto bytes = galactic::encode_payload(payload);
         expect(galactic::decode_payload(galactic::layer_of(payload), galactic::opcode_of(payload), bytes) == payload,
             "a payload decodes from its bytes");

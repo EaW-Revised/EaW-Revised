@@ -306,7 +306,8 @@ core::Result<void> session_detail::Tick::PlanLanes::spread_squadrons(const std::
         if (const auto* squadron = squadron_table.find_squadron(state.squadron_type);
             squadron != nullptr && !squadron->members.empty()) {
             if (const auto* craft = squadron_table.find_craft(squadron->members.front())) {
-                member.max_speed = craft->max_speed;
+                // WMV-49: type maximum without a live object is unscaled.
+                member.max_speed = squadron->formation_merge_max_speed.value_or(craft->max_speed);
                 // WMV-48: merging reads the formation member's type without live modifiers.
                 member.min_speed = squadron->formation_min_speed;
                 member.attack_distance = craft->attack_distance;

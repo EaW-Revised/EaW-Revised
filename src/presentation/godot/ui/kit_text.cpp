@@ -1,6 +1,8 @@
 #include "gpu_debug_labels.hpp"
 #include "kit_internal.hpp"
 
+#include <godot_cpp/core/class_db.hpp>
+
 namespace eawr::presentation::godot_backend {
 using namespace kit_detail;
 
@@ -128,6 +130,10 @@ EawrUiLabel::EawrUiLabel() {
     set_texture_repeat(CanvasItem::TEXTURE_REPEAT_DISABLED);
     set_mouse_filter(MOUSE_FILTER_IGNORE);
     track_oversampling(*this);
+}
+
+void EawrUiLabel::_bind_methods() {
+    godot::ClassDB::bind_method(godot::D_METHOD("get_text"), &EawrUiLabel::get_text);
 }
 
 void EawrUiLabel::set_text(const String& text) {

@@ -66,6 +66,7 @@ core::Result<void> validate_squadron_table(const SquadronTable& table) {
     if (!rate(table.side_error_min, false) || !rate(table.side_error_max, false)) {
         return invalid("a formation side error is out of range");
     }
+    if (!rate(table.space_idle_speed, false)) return invalid("the space idle speed is out of range");
     for (const auto& craft : table.craft) {
         const auto label = "craft type " + std::to_string(craft.type_id);
         if (!rate(craft.max_speed, true) || !rate(craft.min_speed, false) || !rate(craft.rate_of_turn, true)
@@ -97,7 +98,8 @@ core::Result<void> validate_squadron_table(const SquadronTable& table) {
             || !distance(squadron.idle_chase_range) || !distance(squadron.attack_move_response_range)
             || !distance(squadron.formation_tolerance) || !distance(squadron.autonomous_move_extension_vs_attacker)
             || !distance(squadron.formation_deceleration) || !distance(squadron.formation_type_max_speed)
-            || squadron.formation_min_speed.raw() < 0) {
+            || squadron.formation_min_speed.raw() < 0
+            || (squadron.formation_merge_max_speed && squadron.formation_merge_max_speed->raw() < 0)) {
             return invalid(label + ": an offset or range is out of range");
         }
     }

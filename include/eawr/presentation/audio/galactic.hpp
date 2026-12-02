@@ -21,6 +21,10 @@ enum class GalacticSound {
 // corruption mission, only when the chosen slot authors no commencing speech event (`speech_event` is that slot's text).
 [[nodiscard]] std::optional<GalacticSound> galactic_corruption_commencing_sound(
     const sim::galactic::GalacticFeedbackNotice&, std::uint32_t local_player, std::string_view speech_event) noexcept;
+// WGM-136: the scheduled hero type whose own SFXEvent_Hero_Respawned the local owner's due placement requests; empty
+// for another seat's placement (MP peers publish every human's notice), any other notice, or no local player.
+[[nodiscard]] std::optional<sim::galactic::TypeId> galactic_hero_respawn_type(
+    const sim::galactic::GalacticFeedbackNotice&, std::uint32_t local_player) noexcept;
 // WGP-206: the faction HUD tag of a battle's win/lose cue. A corruption mission takes its own pair instead of the plain
 // space or land cue.
 [[nodiscard]] std::string_view battle_outcome_hud_tag(bool won, bool land, bool corruption_mission) noexcept;

@@ -304,6 +304,7 @@ void test_corruption_actual_reservation_budget();
 void test_emitter_glow_follows_turning_pose();
 void test_present_allocates_nothing();
 void test_legacy_moving_kite();
+void test_v1_kite_wins_over_xy_plane();
 void test_camera_and_attachment_frames();
 void test_mesh_registry_boundary();
 void test_mesh_root_precedence();

@@ -66,7 +66,8 @@ struct BattleScoring::Impl final : ScoringLookups {
     std::map<sim::tactical::TypeId, std::string> declared_ids;
     std::map<std::string, std::uint64_t> categories;      // upper-case category name -> bit
     std::optional<sim::tactical::PlayerId> local_player;
-    // GlobalValue registry and the shared scoring names (#6899): isolated from battle and AI state.
+    // The shared scoring names (#6899) and GlobalValue: the scorer's own registry until the battle's AI host shares the
+    // battle's one registry with it (share_globals, L-55); battle and AI state stay out of reach either way.
     ScoringEnvironment environment;
     std::map<sim::tactical::PlayerId, std::string> factions;
     std::set<sim::tactical::PlayerId> humans; // seats a person holds: Player.Is_Human (the setup, never script state)
@@ -508,6 +509,10 @@ Void BattleScoring::load(const std::string_view bytes) {
     }
     auto globals = ScoringEnvironment::read(in, bytes.size());
     if (!globals) return Void::failure(globals.error());
+    // L-55: a shared scorer's GlobalValues are in the battle's registry, saved by its owner; a continuation that holds
+    // its own registry belongs to an unshared scorer.
+    if (impl_->environment.shared() && !globals.value().empty())
+        return Void::failure(error("scoring continuation keeps its own GlobalValue registry in a shared battle"));
     if (!(in >> std::quoted(scheduler)) || !(in >> std::ws).eof()) return Void::failure(error("invalid scoring scheduler bytes"));
     if (auto loaded = impl_->scheduler->load(scheduler); !loaded) return loaded;
     impl_->environment.replace(std::move(globals).value());
@@ -518,6 +523,11 @@ Void BattleScoring::load(const std::string_view bytes) {
     impl_->losses.clear(); impl_->gate_write = gate_write < 0 ? std::nullopt : std::optional<bool>(gate_write != 0);
     return Void::success();
 }
+
+std::vector<lua::ScriptCommand> BattleScoring::share_globals(lua::GlobalValueReader reader) {
+    return impl_->environment.share(std::move(reader));
+}
+std::vector<lua::ScriptCommand> BattleScoring::take_global_writes() { return impl_->environment.take_writes(); }
 
 std::uint64_t BattleScoring::pumps() const noexcept { return impl_->pump_count; }
 double BattleScoring::combat_rating(const sim::tactical::TypeId type) const noexcept {

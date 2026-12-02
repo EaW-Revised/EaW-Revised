@@ -409,6 +409,94 @@ void test_hangar_replacement() {
       }
     }
 }
+// TL-07 / FL-13 (#8635): Lua Set_Garrison_Spawn(flag) is a replayed command that writes the object's garrison-spawn flag.
+// A station switched off before its first service launches nothing; switching it on again lets it launch; a dead or
+// unknown unit is skipped; the flag is hashed, survives a checkpoint and a replay round trip, and agrees at 1/2/4/8 workers.
+void test_script_garrison_spawn() {
+    const auto command = [](const std::uint64_t tick, const std::uint32_t sequence, const eawr::sim::EntityId unit, const bool enabled) {
+        return t::PlayerCommand{{tick, 1, sequence}, {unit}, t::ScriptGarrisonSpawnPayload{enabled}};
+    };
+    const auto build = [&](const std::vector<t::PlayerCommand>& commands) -> std::optional<t::TacticalSession> {
+        auto launch_setup = setup();
+        std::erase_if(launch_setup.units, [](const auto& unit) { return unit.entity_id == 2; });
+        auto health = durability(); auto craft_health = health.profiles.front(); craft_health.type_id = 20;
+        health.profiles.insert(health.profiles.begin() + 1, craft_health);
+        t::MotionTable motion;
+        t::CraftProfile craft;
+        craft.type_id = 20; craft.max_speed = whole(5); craft.min_speed = whole(1);
+        craft.rate_of_turn = whole(6); craft.lift = whole(6); craft.thrust = decimal("0.2");
+        craft.roll_rate = whole(6); craft.bank_angle = whole(70); craft.strafe_distance = whole(200);
+        motion.squadrons.craft = {craft};
+        motion.squadrons.squadrons = {{30, {20}, {m::Vec3{}}, whole(1000), whole(200), whole(300), whole(20)}};
+        for (const auto type : {40ULL, 41ULL}) {
+            t::SpawnerProfile hangar; hangar.type_id = type; hangar.entries = {{30, 1, -1}}; hangar.delay_frames = 1;
+            hangar.bays = {{0, {}, {whole(1), {}, {}}}};
+            motion.squadrons.spawners.push_back(hangar);
+        }
+        auto made = t::TacticalSession::create(launch_setup, {}, health, motion, std::nullopt, {}, {}, {}, economy());
+        expect(static_cast<bool>(made), "TL-07: garrison switch fixture creates");
+        if (!made) return std::nullopt;
+        auto session = std::move(made).value();
+        for (const auto& item : commands) expect(static_cast<bool>(session.submit(item)), "TL-07: garrison command submits");
+        return session;
+    };
+    const auto flag = [](const t::TacticalSession& session) {
+        const auto units = session.units();
+        const auto station = std::find_if(units.begin(), units.end(), [](const auto& unit) { return unit.entity_id == 1; });
+        return station != units.end() && station->garrison_enabled;
+    };
+    const std::vector<t::PlayerCommand> resume_commands{command(0, 0, 1, false), command(60, 1, 1, true)};
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        auto control = build({});
+        auto switched = build({command(0, 0, 1, false), command(0, 1, 9999, false)});
+        auto resumed = build(resume_commands);
+        auto copy = build(resume_commands);
+        if (!control || !switched || !resumed || !copy) return;
+        std::vector<std::uint8_t> checkpoint_bytes;
+        std::string checkpoint_sha;
+        for (unsigned frame = 0; frame < 160; ++frame) {
+            const auto a = control->step(executor);
+            const auto b = switched->step(executor);
+            const auto c = resumed->step(executor);
+            expect(a && b && c, "TL-07: garrison switch fixtures step"); if (!a || !b || !c) return;
+            hashes.push_back(a.value().state_sha256 + b.value().state_sha256 + c.value().state_sha256);
+            if (frame == 59) {
+                expect(flag(*control) && !flag(*switched) && !flag(*resumed),
+                    "TL-07: the command writes the flag of the listed object only");
+                expect(control->squadrons().size() == 1U && switched->squadrons().empty() && resumed->squadrons().empty(),
+                    "FL-13: a station switched off before its first service launches nothing");
+                expect(control->state_sha256() != switched->state_sha256(), "TL-07: the garrison flag is part of the canonical hash");
+            }
+            if (frame == 99) {
+                const auto checkpoint = resumed->save_checkpoint_state();
+                expect(static_cast<bool>(checkpoint), "TL-07: a session with the flag saves");
+                if (checkpoint) checkpoint_bytes = checkpoint.value();
+                checkpoint_sha = resumed->state_sha256();
+            }
+        }
+        expect(!flag(*switched) && flag(*resumed) && switched->squadrons().empty(), "FL-13: a station that stays off never launches");
+        expect(resumed->squadrons().size() == 1U, "FL-13: switching the station back on lets it launch");
+        // A fresh session with the same command log loads the mid-run checkpoint and lands on the same state.
+        const auto loaded = copy->load_checkpoint_state(checkpoint_bytes);
+        expect(static_cast<bool>(loaded), "TL-07: a checkpoint with the garrison flag round-trips");
+        expect(!checkpoint_sha.empty() && copy->state_sha256() == checkpoint_sha,
+            "TL-07: the loaded copy's state hash equals the resumed session's at frame 99");
+        const auto bytes = t::write_replay(resumed->record());
+        expect(static_cast<bool>(bytes), "TL-07: the replay with opcode 56 writes");
+        if (bytes) {
+            const auto parsed = t::parse_replay(bytes.value());
+            bool off_seen = false, on_seen = false;
+            if (parsed) for (const auto& recorded : parsed.value().commands)
+                if (const auto* payload = std::get_if<t::ScriptGarrisonSpawnPayload>(&recorded.payload)) (payload->enabled ? on_seen : off_seen) = true;
+            expect(off_seen && on_seen, "TL-07: opcode 56 round-trips through the replay writer and parser");
+        }
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "TL-07: garrison switch hashes agree at 1/2/4/8 workers");
+    }
+}
 // #5527 / WSL-16, WSL-16a: two non-Squadron craft (own CraftProfile) leave one bay as arriving single ships. Each
 // takes its own free spot beside the bay's spawn vector and holds it: the idle anchor is that spot, not the arrival
 // lane start (arrival_tail behind the exit), so the craft does not fly back to where the lane began.

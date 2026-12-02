@@ -1,4 +1,5 @@
 #include "eawr/sim/galactic/replay.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 
 #include "../replay_internal.hpp"
 #include "encoding.hpp"
@@ -171,6 +172,11 @@ core::Result<void> validate_replay(const GalacticReplay& replay) {
         if (debug && !replay.setup.debug_commands) {
             return fail<void>(diagnostic_codes::replay_command, context + ": a debug command in a setup without debug commands");
         }
+        if (const auto* console = std::get_if<DebugConsoleCommand>(&command.payload)) {
+            if (const auto problem = debug_console_admission_problem(replay.setup, console->verb, console->version, console->args.size());
+                !problem.empty())
+                return fail<void>(diagnostic_codes::replay_command, context + ": " + std::string(problem));
+        }
         if (const auto* tactical = std::get_if<TacticalLayerCommand>(&command.payload);
             tactical != nullptr && tactical->conflict == invalid_entity_id) {
             return fail<void>(diagnostic_codes::replay_command, context + ": a tactical command names no conflict");
@@ -183,7 +189,7 @@ core::Result<void> validate_replay(const GalacticReplay& replay) {
         const auto& effect = replay.native_effects[i];
         if (effect.sequence != i + 1 || effect.frontier > replay.final_tick_count
             || effect.phase > NativeEffectPhase::world_service || effect.kind < NativeEffectKind::fleet
-            || effect.kind > NativeEffectKind::object_despawn
+            || effect.kind > last_native_effect_kind
             || (effect.phase == NativeEffectPhase::world_service && effect.frontier == replay.final_tick_count)
             || effect.payload.size() > galactic_replay_max_payload)
             return fail<void>(diagnostic_codes::replay_order, "invalid native effect framing, phase or frontier");
@@ -627,6 +633,10 @@ core::Result<void> parse_replay_extensions(sim::detail::Reader& reader, Galactic
             continue;
         }
         if (tag == income_tag) {
+            // An income block of an earlier encoding is named for what it is, not reported as a corrupt payload.
+            if (!payload.empty() && payload.front() < detail::income_encoding_version)
+                return malformed("income setup version " + std::to_string(payload.front())
+                    + " was written by an older build (this build reads " + std::to_string(detail::income_encoding_version) + ")");
             auto decoded = detail::decode_income(payload);
             if (!decoded) return malformed("invalid income extension");
             setup.income = std::move(*decoded);

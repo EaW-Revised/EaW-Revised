@@ -4432,8 +4432,12 @@ void battle_object_bindings() {
     bad("CaptureCount", cap, "Disable_Capture", "TL-06: a missing flag is a script error");
     bad("CaptureType", cap, "Disable_Capture", "TL-06: a non-Boolean flag is a script error");
     const auto garrison_ok = call("GarrisonOk", {spawn});
-    expect(names(garrison_ok, "Set_Garrison_Spawn", auth::codes::unsupported_api) && flag(garrison_ok, "garrison_nil"),
-        "TL-07: a squadron spawner accepts Set_Garrison_Spawn with an unsupported_api note");
+    expect(garrison_ok.diagnostics.empty() && flag(garrison_ok, "garrison_nil")
+            && garrison_ok.verbs == std::vector<std::string>{std::string(foc::verb_garrison_spawn)},
+        "TL-07: a squadron spawner queues one replayed garrison-spawn command, answers nothing and notes nothing");
+    expect(call("Dead", {dead}).verbs.empty(), "TL-07: a dead object queues no garrison-spawn command");
+    for (const char* name : {"GarrisonNone", "GarrisonCount", "GarrisonType"})
+        expect(call(name, {name == std::string("GarrisonNone") ? ship : spawn}).verbs.empty(), "TL-07: a refused call queues nothing");
     bad("GarrisonNone", ship, "Set_Garrison_Spawn", "TL-07: a type without the spawner behaviour is a script error");
     bad("GarrisonCount", spawn, "Set_Garrison_Spawn", "TL-07: two arguments are a script error");
     bad("GarrisonType", spawn, "Set_Garrison_Spawn", "TL-07: a non-Boolean flag is a script error");

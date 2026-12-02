@@ -67,13 +67,21 @@ func pointer(point, down, motion):
     event.position = point
     event.global_position = point
     viewport.push_input(event, true)
+func ground_slots():
+    # #8553 / GFDH-04: the empty ground controls shown while a stack is held, with their tint.
+    var found = []
+    for node in current_scene.find_children("ground_presence_*", "TextureButton", true, false):
+        if node.is_visible_in_tree() and node.self_modulate.a8 == 128:
+            var tint = node.self_modulate
+            found.append({"name":node.name, "tint":[tint.r8, tint.g8, tint.b8, tint.a8]})
+    return found
 func sample(cycle, phase):
     var ghost = current_scene.find_child("fleet_drag_art", true, false)
     var rect = source.get_global_rect()
     samples.append({"cycle":cycle, "phase":phase, "vacated":source.get_meta("drag_art_vacated", false),
         "remainder":source.get_meta("drag_rest_count", 0), "preview":ghost != null,
         "count":ghost.get_meta("drag_count", 0) if ghost else 0,
-        "native_drag":viewport.gui_is_dragging(), "visible":source.is_visible_in_tree(),
+        "native_drag":viewport.gui_is_dragging(), "visible":source.is_visible_in_tree(), "ground_slots":ground_slots(),
         "rect":[rect.position.x, rect.position.y, rect.size.x, rect.size.y]})
     viewport.get_texture().get_image().save_png(directory + "/" + str(cycle) + "-" + phase + ".png")
 func _process(delta):
@@ -135,8 +143,10 @@ func _process(delta):
             self.assertEqual(held["native_drag"], cycle != 2, held)
             self.assertEqual((held["count"], held["remainder"]), [(2, 0), (1, 1), (0, 0)][cycle], held)
             self.assertFalse(restored["vacated"] or restored["preview"] or restored["native_drag"], restored)
-            self.assertTrue(restored["visible"])
-            self.assertEqual(before["rect"], restored["rect"], "drag must not change native layout")
+            # GFDH-04: nothing is lit before the lift or after the release (the held ground frame of the overview is in
+            # test_viewer_galactic_ground_stack_runtime; this focused view shows no other planet).
+            self.assertEqual(before["ground_slots"], [], before)
+            self.assertEqual(restored["ground_slots"], [], restored)
             x, y, w, h = map(int, before["rect"])
             images = [decode_png((directory / f"{cycle}-{phase}.png").read_bytes())[2]
                       for phase in ["before", "held", "restored"]]

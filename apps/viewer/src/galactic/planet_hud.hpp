@@ -543,6 +543,20 @@ struct PlayerHudView final {
 };
 [[nodiscard]] PlayerHudFacts published_player_hud_facts(const sim::galactic::GalacticSnapshot& snapshot,
     PlayerId observer_player);
+// HCB-61: the campaign tactical technology label shows the highest DISPLAYED technology (internal current technology
+// plus the faction's Displayed_Tech_Level_Adjustment, WGEP-99) among the local player and the players allied to it.
+// Gameplay keeps the raw value. Absent when the local player has no account or faction row.
+[[nodiscard]] std::optional<std::int64_t> allied_displayed_tech(const sim::galactic::PlayerEconomySetup& accounts,
+    const sim::galactic::EconomyCorruptionState& factions, const std::vector<sim::galactic::ControlRelation>& relations,
+    PlayerId local);
+[[nodiscard]] std::optional<std::int64_t> allied_displayed_tech(const sim::galactic::GalacticSnapshot& snapshot, PlayerId local);
+// The value the host hands a campaign space battle (MapMode::Options::campaign_displayed_tech). A LAN/co-op campaign is a
+// multiplayer game, and multiplayer space hides the label (HCB-61): no value.
+[[nodiscard]] inline std::optional<std::int64_t> campaign_battle_displayed_tech(
+    const sim::galactic::GalacticSnapshot* snapshot, PlayerId local, bool multiplayer) {
+    if (multiplayer || !snapshot) return std::nullopt;
+    return allied_displayed_tech(*snapshot, local);
+}
 [[nodiscard]] std::string income_forecast_text(const sim::galactic::EconomyForecast* forecast);
 [[nodiscard]] std::string income_overlay_text(double income);
 

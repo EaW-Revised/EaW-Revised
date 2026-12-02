@@ -322,7 +322,8 @@ std::string motion_decimal(const Fixed value) {
 
 void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
     const auto clamp = [&](Fixed& value, const std::int64_t minimum, const std::int64_t maximum,
-                           const char* code, const char* tag, const std::string& object, const char* message) {
+                           const char* code, const char* tag, const std::string& object, const char* message,
+                           const char* retail = nullptr) {
         if (value.raw() >= minimum && value.raw() <= maximum) return;
         core::LoadNote note;
         note.code = code;
@@ -331,6 +332,7 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
         note.authored_value = motion_decimal(value);
         note.diagnostic_code = std::string(diagnostic_codes::invalid_setup);
         note.message = message;
+        if (retail != nullptr) note.retail = retail;
         core::LoadNoteBuffer temporary;
         const auto effective = core::clamp_note(value.raw(), minimum, maximum, std::move(note), temporary);
         core::LoadNoteCollector collector;
@@ -355,6 +357,8 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
     };
     clamp(table.nebula_disable_seconds, 0, 3600 * Fixed::scale, "EAWR-LOAD-0154",
           "Nebula_Ability_Disable_Time", "motion rules", "invalid nebula service content");
+    clamp(table.squadrons.space_idle_speed, 0, rate_limit_raw, "EAWR-LOAD-0158", "SpaceIdleMovementSpeed",
+          "motion rules", "the idle speed must be in [0, 1024]");
     // An unbound table has no path rules to normalize; keep its identity unchanged.
     if (table.profiles.empty() && table.footprints.empty() && !table.avoidance) return;
     clamp(table.rules.arc_degrees, 1, max_motion_arc_degrees * Fixed::scale, "EAWR-LOAD-0151", "MaxRotationsSpace",
@@ -405,7 +409,10 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
     rule(rules.wait_frames, 0, rate_limit_raw, "WaitOperatorBaseFrameTime");
     rule(rules.wait_cost, 0, rate_limit_raw, "WaitOperatorCostCoefficient");
     rule(rules.min_obstacle_cost, 1, rate_limit_raw, "MinObstacleCostSpace");
-    rule(rules.path_cost_coefficient, 1, Fixed::scale, "CurrentPathCostCoefficientSpace");
+    // #9052: the clamp stays. The debug build asserts this coefficient is in (0, 1] when a space path search starts;
+    // a release build divides by the raw value (0 with MinObstacleCostSpace 0 is 0/0, no defined search order).
+    clamp(rules.path_cost_coefficient, 1, Fixed::scale, "EAWR-LOAD-0158", "CurrentPathCostCoefficientSpace", "motion rules",
+        "avoidance rules are out of range", "debug build asserts CurrentPathCostCoefficientSpace in (0, 1] at search start");
     rule(rules.occupation_radius, 1, rate_limit_raw, "OccupationRadiusCoefficientSpace");
     rule(rules.failure_cutoff, 0, rate_limit_raw, "SpacePathFailureDistanceCutoffCoefficient");
     rule(rules.failure_expansions, 1, rate_limit_raw, "SpacePathFailureMaxExpansionsCoefficient");

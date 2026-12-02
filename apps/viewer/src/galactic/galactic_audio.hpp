@@ -20,6 +20,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eawr::diagnostics { class GcMemory; }
@@ -52,6 +53,11 @@ public:
     // WGCH-09/128: a direct corruption's authored success speech event, queued behind any speech in progress.
     // An empty name queues nothing; a name no speech event defines is a recorded problem.
     void corruption_success_speech(std::string_view event);
+    // WST-108..110: follow the story's speech lines. A changed kill count stops every speech playing or queued here (story lines
+    // and announcements alike, as the original's kill does); a line not seen before joins the end of the queue.
+    void story_speech(const sim::galactic::story::SpeechQueue& queue);
+    // The story lines that finished, could not start or have no speech event here since the last call, in queue order.
+    [[nodiscard]] std::vector<std::uint64_t> take_finished_story_lines() { return std::exchange(finished_story_lines_, {}); }
     // An authored GUI SFX event by name (command-bar Click_SFX / Mouse_Over_SFX).
     void ui_sound(std::string_view name) { play_event(name); }
     void ability_sound(std::string_view name, audio::Vec3 position);
@@ -68,6 +74,8 @@ public:
     }
     // WGP-181: an accepted local fleet move; member_types are the fleet's member type names.
     void fleet_move(std::span<const std::string> member_types);
+    // WGM-136: the scheduled type's respawn cue, requested after a due hero is placed for the local owner.
+    void hero_respawned(std::string_view scheduled_type);
     void outcome(bool exact_local_winner, bool participants_present,
         std::string_view winner_faction, std::string_view loser_faction);
     void service(double delta, const FixedCamera& camera, bool paused);
@@ -80,6 +88,7 @@ private:
     void play_event(std::string_view name);
     const std::vector<audio::Field>& type_fields(std::string_view type);
     void update_speech(bool paused);
+    void pop_speech();
     void record_start(std::string_view kind, std::string_view event,
         const godot::StringName& bus_name, float stream_db, double gain);
     const vfs::Vfs& filesystem_;
@@ -97,6 +106,11 @@ private:
     audio::SpeechStream::Handle speech_handle_{};
     bool speech_started_{};
     double speech_started_at_{};
+    // WST-108..110: the story kill count already applied, the newest story line queued here, the lines to report finished,
+    // and the stand-in for a story line this table cannot play (it keeps its place and then fails to start).
+    std::uint64_t story_kills_{}, story_queued_{};
+    std::vector<std::uint64_t> finished_story_lines_;
+    SpeechEvent missing_speech_;
     std::map<std::string, std::vector<audio::Field>> type_fields_;
     std::vector<std::string> speech_log_;
     audio::SfxRegistry registry_;

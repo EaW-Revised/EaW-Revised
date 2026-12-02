@@ -45,8 +45,13 @@ Void ScoringEnvironment::bind(lua::ScriptScheduler& scheduler, Handles handles) 
     const auto bind_one = [&](const std::string_view name, lua::Binding binding) {
         return scheduler.register_binding(name, std::move(binding));
     };
-    // GlobalValue.Get/Set: any key; a write is staged and committed by apply() after the service.
+    // GlobalValue.Get/Set: any key; a write is staged and committed by apply() after the service. Shared (L-55): the
+    // game's registry, after this host's writes its owner has not committed yet.
     if (auto bound = lua::register_shared_global_values(scheduler, [this](const std::string& key) -> std::optional<lua::Value> {
+        if (shared_) {
+            if (const auto staged = staged_values_.find(key); staged != staged_values_.end()) return staged->second;
+            return shared_(key);
+        }
         const auto found = globals_.find(key);
         if (found == globals_.end()) return std::nullopt;
         return found->second;
@@ -99,9 +104,35 @@ Void ScoringEnvironment::apply(const lua::ScriptCommand& command) {
         if (number == nullptr) return Void::failure(error("scoring fog policy is not numeric"));
         allow_ai_fog_reveal_ = *number;
     }
-    if (std::holds_alternative<std::monostate>(args[1].data)) globals_.erase(*key);
+    const bool erase = std::holds_alternative<std::monostate>(args[1].data);
+    if (shared_) {
+        staged_.push_back(command);
+        staged_values_.insert_or_assign(*key, erase ? std::nullopt : std::optional<lua::Value>(args[1]));
+        return Void::success();
+    }
+    if (erase) globals_.erase(*key);
     else globals_.insert_or_assign(*key, args[1]);
     return Void::success();
+}
+
+std::vector<lua::ScriptCommand> ScoringEnvironment::share(lua::GlobalValueReader reader) {
+    std::vector<lua::ScriptCommand> seeded;
+    seeded.reserve(globals_.size());
+    for (auto& [key, value] : globals_) {
+        lua::ScriptCommand write;
+        write.sequence = seeded.size();
+        write.verb = std::string(lua::global_value_command);
+        write.arguments = {lua::Value::text(key), std::move(value)};
+        seeded.push_back(std::move(write));
+    }
+    globals_.clear();
+    shared_ = std::move(reader);
+    return seeded;
+}
+
+std::vector<lua::ScriptCommand> ScoringEnvironment::take_writes() {
+    staged_values_.clear();
+    return std::exchange(staged_, {});
 }
 
 void ScoringEnvironment::write(std::ostream& out) const {

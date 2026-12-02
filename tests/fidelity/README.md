@@ -15,7 +15,7 @@ From the recorder checkout, using absolute paths for the scenario files, output 
 remake rig-queue script:
 
 ```powershell
-pwsh tools/behaviour_recorder/Invoke-BehaviourRecording.ps1 `
+pwsh <recorder>/tools/behaviour_recorder/Invoke-BehaviourRecording.ps1 `
   -Scenario <remake>/tests/fidelity/S-10-straight-move.json `
   -Runs 3 -AllowNoExpect -Seed 12345 `
   -OutputRoot <recorder>/out/p2-06-final `
@@ -30,8 +30,8 @@ checked before attaching, and hook restoration is checked afterwards. Fog is rev
 player AI is suspended. Quick load gives neither faction a human nor an AI player, so this
 isolates commands and autonomous ship behaviour rather than the full M2 Normal AI match.
 
-Convert each run with `trace.py <run>/out/raw.json --scenario <batch>/S-NN.scenario.json
---run N --out <trace-prefix>`. Use `spread.py` on the three CSVs with `--scenario` naming the
+Convert each run with the recorder checkout's `trace.py <run>/out/raw.json --scenario <batch>/S-NN.scenario.json
+--run N --out <trace-prefix>`. Use the recorder's `spread.py` on the three CSVs with `--scenario` naming the
 snapshot and `--comparer <remake>/tools/compare_traces.py`. All nine unit fields are recorded;
 S-15 also records the selected laser's target and projectile count each tick. `record_only`
 means no automatic targeting-outcome assertion; it does not skip trace validation or field

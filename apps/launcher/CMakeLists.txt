@@ -41,6 +41,9 @@ eawr_target_project_warnings(eawr_launcher_core)
 set(EAWR_VERSION_COMMA "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
 set(EAWR_VERSION_DOTTED "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.0")
 set(EAWR_LAUNCHER_RESOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/resources")
+# The Revised logo (owner art, 12-01): the application icon of EAWR.exe and EAWR Mods.exe. The same file is the Revised
+# layer's revised.ico (tools/install_selection_advisor.py REPO_LAYER_FILES), so swapping the art there changes both.
+get_filename_component(EAWR_REVISED_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/revised_icon/revised.ico" ABSOLUTE)
 configure_file(src/eawr_launcher.manifest.in "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.manifest" @ONLY)
 configure_file(src/eawr_launcher.rc.in "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.rc" @ONLY)
 configure_file(src/mods_start.rc.in "${EAWR_LAUNCHER_RESOURCE_DIR}/mods_start.rc" @ONLY)
@@ -48,7 +51,8 @@ configure_file(src/mods_start.rc.in "${EAWR_LAUNCHER_RESOURCE_DIR}/mods_start.rc
 add_executable(eawr_launcher WIN32 src/win_main.cpp "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.rc")
 target_link_libraries(eawr_launcher PRIVATE eawr_launcher_core)
 set_target_properties(eawr_launcher PROPERTIES OUTPUT_NAME EAWR MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
-set_source_files_properties("${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.rc" PROPERTIES OBJECT_DEPENDS "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.manifest")
+set_source_files_properties("${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.rc" PROPERTIES OBJECT_DEPENDS
+    "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.manifest;${EAWR_REVISED_ICON}")
 if(MSVC)
     # The manifest (asInvoker, common controls 6, per-monitor DPI) is a resource of eawr_launcher.rc.
     target_link_options(eawr_launcher PRIVATE /MANIFEST:NO)
@@ -59,7 +63,8 @@ eawr_target_project_warnings(eawr_launcher)
 add_executable(eawr_mods_start WIN32 src/mods_start.cpp "${EAWR_LAUNCHER_RESOURCE_DIR}/mods_start.rc")
 target_link_libraries(eawr_mods_start PRIVATE eawr_launcher_core)
 set_target_properties(eawr_mods_start PROPERTIES OUTPUT_NAME "EAWR Mods" MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
-set_source_files_properties("${EAWR_LAUNCHER_RESOURCE_DIR}/mods_start.rc" PROPERTIES OBJECT_DEPENDS "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.manifest")
+set_source_files_properties("${EAWR_LAUNCHER_RESOURCE_DIR}/mods_start.rc" PROPERTIES OBJECT_DEPENDS
+    "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.manifest;${EAWR_REVISED_ICON}")
 if(MSVC)
     target_link_options(eawr_mods_start PRIVATE /MANIFEST:NO)
 endif()

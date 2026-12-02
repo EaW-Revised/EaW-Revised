@@ -285,6 +285,40 @@ void test_teamless_idle() {
     };
     expect(run(true).raw() == 0, "WSQ-05: a teamless craft idles straight, with no turn");
     expect(run(false) > units(5), "FM-20: a squadron craft still circles its hold point");
+
+    // #8117: the idle speed is the loaded GameConstants SpaceIdleMovementSpeed. FoC and BFC author 0.0: a teamless
+    // craft (the BFC Hunter and Raider, Min_Speed 0) slows at its thrust and then stays still. Without the tag the
+    // debug build's initializer, 1, leaves it drifting straight at 1 unit per frame.
+    const auto settle = [&](const std::optional<Fixed> idle_speed, math::Vec3& moved) {
+        tactical::CraftView craft{1, at(0, 0), {}, &profile};
+        craft.state.velocity = {profile.max_speed, Fixed{}, Fixed{}};
+        tactical::CraftFrame frame;
+        frame.self = &craft;
+        frame.leader = &craft;
+        frame.hold = craft.position;
+        frame.teamless = true;
+        if (idle_speed) frame.idle_speed = *idle_speed;
+        math::Vec3 settled{};
+        for (int tick = 0; tick < 120; ++tick) {
+            if (tick == 90) settled = craft.position;
+            const auto stepped = tactical::step_craft(frame);
+            expect(static_cast<bool>(stepped), "the teamless craft advances");
+            if (!stepped) return math::Vec3{units(-1), Fixed{}, Fixed{}};
+            craft.position = stepped.value().position;
+            craft.state = stepped.value().state;
+        }
+        moved = {Fixed::from_raw(craft.position.x.raw() - settled.x.raw()),
+            Fixed::from_raw(craft.position.y.raw() - settled.y.raw()), Fixed::from_raw(craft.position.z.raw() - settled.z.raw())};
+        return craft.state.velocity;
+    };
+    math::Vec3 still{};
+    const math::Vec3 stopped = settle(Fixed{}, still);
+    expect(stopped.x.raw() == 0 && stopped.y.raw() == 0 && stopped.z.raw() == 0 && still.x.raw() == 0 && still.y.raw() == 0 && still.z.raw() == 0,
+        "WSQ-05 (#8117): with SpaceIdleMovementSpeed 0.0 a teamless craft stops and stays put");
+    math::Vec3 drift{};
+    const math::Vec3 drift_velocity = settle(std::nullopt, drift);
+    expect(drift_velocity.x == units(1) && drift_velocity.y.raw() == 0 && drift.x == units(30) && drift.y.raw() == 0 && drift.z.raw() == 0,
+        "WSQ-05: without the tag a teamless craft drifts straight at the initializer's 1 unit per frame");
 }
 
 void test_coordinate_limit() {
@@ -628,7 +662,7 @@ void test_installed_attack_segment() {
 // FL-06 facing: a launch along (1, 0, -1) yaws 0, pitches 45 (nose down) at full speed.
 void test_launch_state() {
     // FM-27: direct ships use the bay's planar heading, including authored vertical vectors.
-    // The full-zero bay vector still takes the existing forward-vector fallback.
+    // FL-05a: the full-zero bay vector keeps heading zero (FM-27) and its ring centre on the bay point.
     for (const std::int64_t vertical : {-1, 0, 1}) {
         std::vector<std::string> reference;
         for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -1053,9 +1087,82 @@ void test_restore_bindings() {
 }
 
 // C-04 (FL-06, FL-07): the station's squadron leaves its bay; craft first, then the container.
+// #9052 FL-05a: a bay with neither Attachment_Bone nor Fire_Bone_A launches from the world origin, not from
+// its owner, and its zero spawn vector takes the owner's forward fallback.
+static void world_origin_bay() {
+    tactical::TacticalSetup setup;
+    setup.seed = seed;
+    setup.players = players();
+    setup.units = {unit(1, carrier_type, empire, at(500, 300))};
+    auto table = motion();
+    table.squadrons.spawners[0].entries = {{squadron_a, 1, 0}};
+    table.squadrons.spawners[0].bays.front().world_origin = true;
+    table.squadrons.spawners[0].bays.front().spawn_vector = {};
+    auto created = tactical::TacticalSession::create(setup, sensors(), durability(), table);
+    expect(static_cast<bool>(created), "FL-05a: the world-origin bay session builds");
+    if (!created) return;
+    auto session = std::move(created).value();
+    const eawr::platform::ThreadWorkerAdapter executor(2);
+    bool launched = false;
+    for (std::uint64_t tick = 0; tick < 40 && !launched; ++tick) {
+        const auto stepped = session.step(executor);
+        expect(static_cast<bool>(stepped), "FL-05a: steps");
+        if (!stepped) return;
+        launched = instance(*stepped.value().snapshot, 4) != nullptr;
+    }
+    const auto snapshot = session.snapshot();
+    const auto* craft = instance(*snapshot, 2);
+    expect(launched && craft != nullptr && position(*craft) == at(0, 0),
+        "FL-05a: a bay with neither bone launches from the world origin");
+}
+
+// #9052 FL-05a: a zero spawn vector (a bay without an attachment bone) keeps its launch end on the bay point. A
+// single ship's free-spot ring is centred there and its heading is zero (FM-27), not the owner's turned X axis.
+static void zero_vector_single_ship() {
+    tactical::TacticalSetup setup;
+    setup.seed = seed;
+    setup.players = players();
+    setup.units = {unit(1, carrier_type, empire, at(500, 300))};
+    const auto turned = tactical::yaw_rotation(units(90));
+    expect(static_cast<bool>(turned), "FL-05a: the owner's 90 degree facing builds");
+    if (!turned) return;
+    setup.units.front().rotation = turned.value();
+    auto table = motion();
+    auto& hangar = table.squadrons.spawners.front();
+    hangar.entries = {{frigate_type, 1, 0, true}};
+    hangar.bays.front().spawn_vector = {};
+    auto made = tactical::TacticalSession::create(setup, sensors(), durability(), table);
+    expect(static_cast<bool>(made), "FL-05a: the zero-vector single-ship fixture creates");
+    if (!made) return;
+    auto session = std::move(made).value();
+    const eawr::platform::ThreadWorkerAdapter executor(2);
+    std::optional<tactical::UnitState> ship;
+    for (int tick = 0; tick < 40 && !ship; ++tick) {
+        const auto step = session.step(executor);
+        expect(static_cast<bool>(step), "FL-05a: the zero-vector single-ship fixture steps");
+        if (!step) return;
+        for (const auto& unit : session.units())
+            if (unit.type_id == frigate_type) ship = unit;
+    }
+    expect(ship.has_value(), "FL-05a: the single ship launches");
+    if (!ship) return;
+    // The ring centre is the bay point itself (the owner's transform of the bay), not one unit along the owner's X.
+    const auto owner = math::to_matrix(turned.value(), at(500, 300));
+    const auto bay = owner ? math::transform_point(owner.value(), table.squadrons.spawners.front().bays.front().position)
+                           : eawr::core::Result<math::Vec3>::failure(owner.error());
+    expect(bay && ship->position.x == bay.value().x && ship->position.y == bay.value().y,
+        "FL-05a: a zero spawn vector centres the free-spot ring on the bay point (ship at "
+        + std::to_string(ship->position.x.raw()) + ", " + std::to_string(ship->position.y.raw()) + "; bay at "
+        + (bay ? std::to_string(bay.value().x.raw()) + ", " + std::to_string(bay.value().y.raw()) : std::string("?")) + ")");
+    const auto yaw = tactical::yaw_degrees(ship->rotation);
+    expect(yaw && yaw.value() == Fixed{}, "FL-05a: a zero spawn vector launches with heading zero (FM-27)");
+}
+
 void test_launch() {
     test_restore_bindings();
     controller_launch_attribution();
+    world_origin_bay();
+    zero_vector_single_ship();
     tactical::TacticalSetup setup;
     setup.seed = seed;
     setup.players = players();

@@ -116,6 +116,9 @@ struct StartUnit final {
     std::string type;
     UnitRole role{UnitRole::station};
     std::uint32_t record{}; // the marker it starts on, or the map object's own record
+    // False when no map placement stands behind `record` (WGT-117: a campaign upgrade created at the origin), so a
+    // viewer never claims the map art of that record for it (#8103).
+    bool map_record{true};
     Fixed yaw_degrees{};
     // A map object whose record also has roll or pitch: tick zero keeps the
     // yaw alone (the Euler order is unresolved, docs/asset-formats.md).

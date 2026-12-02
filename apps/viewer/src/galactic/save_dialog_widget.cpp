@@ -198,6 +198,11 @@ bool GalacticSaveControls::prepare_options(const bool finish) {
         screen_options.mod_root = state_.options.mod_root;
         screen_options.context = EawrOptionsScreen::Context::in_game;
         screen_options.apply_window = state_.options.capture_path.empty();
+        // #9031: Accept with a changed galactic speed step sets this game's speed now.
+        screen_options.gameplay_committed = [this](const presentation::ui::GameplaySettings& before,
+                                                   const presentation::ui::GameplaySettings& after) {
+            state_.apply_options_galactic_speed(before.strategic_speed, after.strategic_speed);
+        };
         screen->begin_build(std::move(screen_options));
         options_ = screen; options_id_ = static_cast<int64_t>(screen->get_instance_id());
         options_warm_done_ = false;

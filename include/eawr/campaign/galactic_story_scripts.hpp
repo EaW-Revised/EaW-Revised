@@ -130,9 +130,14 @@ void add_galactic_despawn_rule(GalacticWorldImmediateRules&);
 // is independent of story plots and of the galactic AI scheduler.
 class GalacticObjectScripts final {
 public:
+    // An object script's instance is its actor id in this separate namespace (AI and story hosts use lower instances).
+    static constexpr std::uint64_t instance_base = std::uint64_t{1} << 40;
     [[nodiscard]] static core::Result<std::shared_ptr<const GalacticObjectScripts>> load(
-        const vfs::Vfs&, std::span<const std::pair<sim::galactic::TypeId, std::string>> scripts);
+        const vfs::Vfs&, std::span<const std::pair<sim::galactic::TypeId, std::string>> scripts,
+        std::span<const std::pair<sim::galactic::TypeId, std::string>> type_names = {});
     [[nodiscard]] const std::map<sim::galactic::TypeId, std::string>& types() const noexcept { return types_; }
+    // #9050: the XML names of the types that carry a script, for log lines only (never part of the fingerprint or a save).
+    [[nodiscard]] const std::map<sim::galactic::TypeId, std::string>& type_names() const noexcept { return type_names_; }
     [[nodiscard]] const std::map<std::string, std::string>& modules() const noexcept { return modules_; }
     [[nodiscard]] const std::vector<std::string>& notes() const noexcept { return notes_; }
     // The mounted perception equations the scripts may evaluate (GOL-17); null when no script is attached.
@@ -150,13 +155,24 @@ public:
     [[nodiscard]] core::Result<script::authoritative::ServiceReport> service(
         script::authoritative::ScriptScheduler&, std::uint64_t galactic_frame,
         const sim::PartitionExecutor&) const;
+    // #9050: prefix each object script diagnostic with its script module and the type's XML name. The object id and the
+    // tick stay in the row's own fields, so the publisher can still count one fault of many objects as one line.
+    // `actors` ascending by id. Log text only.
+    void describe_diagnostics(std::vector<script::authoritative::ScriptDiagnostic>&,
+        std::span<const sim::galactic::CensusObject> actors) const;
 
 private:
     std::map<sim::galactic::TypeId, std::string> types_;
+    std::map<sim::galactic::TypeId, std::string> type_names_;
     std::map<std::string, std::string> modules_;
     std::vector<std::string> notes_;
     std::shared_ptr<const GalacticObjectPerception> perception_;
 };
+
+// #9050: the published lines of a step's object script diagnostics. The same code and text from several objects is one line
+// with a count; each line names its first object (lowest id) and that row's tick. Log text only.
+[[nodiscard]] std::vector<core::Diagnostic> publish_object_script_diagnostics(
+    std::span<const script::authoritative::ScriptDiagnostic> rows);
 
 // Resolve the same authored attachments without constructing an AI runtime.
 [[nodiscard]] core::Result<std::shared_ptr<const GalacticObjectScripts>> load_world_object_scripts(

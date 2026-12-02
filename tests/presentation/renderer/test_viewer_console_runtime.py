@@ -120,6 +120,43 @@ func shot(name):
 func run_line(text):
     line().text = text
     key(KEY_ENTER)
+func drag_height(pos, target):
+    var down = InputEventMouseButton.new()
+    down.button_index = MOUSE_BUTTON_LEFT
+    down.pressed = true
+    down.position = pos
+    down.global_position = pos
+    down.button_mask = MOUSE_BUTTON_MASK_LEFT
+    Input.parse_input_event(down)
+    await process_frame
+    var motion = InputEventMouseMotion.new()
+    motion.position = target
+    motion.global_position = target
+    motion.relative = target - pos
+    motion.button_mask = MOUSE_BUTTON_MASK_LEFT
+    Input.parse_input_event(motion)
+    await process_frame
+    var up = InputEventMouseButton.new()
+    up.button_index = MOUSE_BUTTON_LEFT
+    up.position = target
+    up.global_position = target
+    Input.parse_input_event(up)
+    await process_frame
+    # Simulate a release lost outside the window, followed by unbuttoned motion.
+    down.position = target
+    down.global_position = target
+    Input.parse_input_event(down)
+    await process_frame
+    motion.position = Vector2(target.x, root.size.y * 0.75)
+    motion.global_position = motion.position
+    motion.button_mask = 0
+    Input.parse_input_event(motion)
+    await process_frame
+    motion.position = Vector2(target.x, root.size.y * 0.8)
+    motion.global_position = motion.position
+    Input.parse_input_event(motion)
+    await process_frame
+    trace["lost_release_height"] = overlay().find_child("ConsolePanel", true, false).size.y / root.size.y
 func finish(error):
     trace["error"] = error
     trace["phase"] = phase
@@ -135,19 +172,34 @@ func _process(delta):
     match phase:
         0:
             if elapsed < READY: return false
+            # The front end consumes keys while its startup movies are playing.
+            # Wait for their layer to leave before testing the first console press.
+            if SCENE == "menu" or SCENE.begins_with("layout_"):
+                for layer in root.find_children("*", "CanvasLayer", true, false):
+                    if layer.layer == 100:
+                        return false
             trace["absent_before_first_open"] = overlay() == null
             trace["perf_overlay_before"] = instance.find_child("EawrPerfOverlay", true, false) != null
             key(KEY_QUOTELEFT)
             phase = 1; wait_until = elapsed + 1.0
         1:
             var o = overlay()
+            if o == null:
+                finish("console did not open on the first toggle press")
+                return false
             trace["opened"] = o != null and o.visible
             trace["input_focus"] = line() != null and line().has_focus()
             trace["layer"] = -1 if o == null else o.layer
             shot("1_open")
+            var panel = o.find_child("ConsolePanel", true, false)
+            var pos = Vector2(panel.size.x / 2.0, panel.size.y)
+            drag_height(pos, Vector2(pos.x, root.size.y * 0.6))
             run_line("help")
             phase = 2; wait_until = elapsed + 0.6
         2:
+            trace["dragged_height"] = overlay().find_child("ConsolePanel", true, false).size.y / root.size.y
+            trace["input_inside"] = line().get_global_rect().end.y <= overlay().find_child("ConsolePanel", true, false).get_global_rect().end.y
+            shot("1_dragged")
             shot("2_help")
             line().text = "he"
             line().caret_column = 2
@@ -285,6 +337,7 @@ class ConsoleOverlayGpu(unittest.TestCase):
             self.assertTrue(trace.is_file(), log[-6000:])
             data = json.loads(trace.read_text(encoding="utf-8"))
             self.assertEqual(data["error"], "", data)
+            data["settings"] = settings.read_text(encoding="utf-8")
             return data, log
 
     def check(self, name, game, cheats=False):
@@ -292,6 +345,10 @@ class ConsoleOverlayGpu(unittest.TestCase):
         self.assertTrue(data["absent_before_first_open"], "no overlay node before the first open")
         self.assertTrue(data["opened"], data)
         self.assertTrue(data["input_focus"], "the input line has keyboard focus")
+        self.assertAlmostEqual(data["dragged_height"], 0.6, delta=0.01)
+        self.assertAlmostEqual(data["lost_release_height"], 0.6, delta=0.01)
+        self.assertTrue(data["input_inside"], data)
+        self.assertIn("gameplay.developer_console_height_permille=600", data["settings"])
         self.assertGreater(data["layer"], 1000, "the overlay is above the loading screen and every dialog")
         self.assertEqual(data["texts"]["tab"], "help ", "Tab completes a unique command")
         output = data["output"]
@@ -404,8 +461,8 @@ class ConsoleOverlayGpu(unittest.TestCase):
                                 'shot("0_closed")\n            key(KEY_QUOTELEFT)\n            phase = 1', 1)
         driver = driver.replace('shot("1_open")',
             'trace["client_size"] = [root.size.x, root.size.y]\n'
-            '            var panel = o.find_child("ConsolePanel", true, false)\n'
-            '            trace["panel_size"] = [panel.size.x, panel.size.y]\n'
+            '            var aspect_panel = o.find_child("ConsolePanel", true, false)\n'
+            '            trace["panel_size"] = [aspect_panel.size.x, aspect_panel.size.y]\n'
             '            shot("1_open")', 1)
         driver = driver.replace('trace["texts"]["tab"] = line().text',
                                 'shot("2_typing")\n            trace["texts"]["tab"] = line().text', 1)
@@ -440,6 +497,9 @@ class ConsoleOverlayGpu(unittest.TestCase):
                 self.assertEqual(data["error"], "", data)
                 self.assertEqual(data["client_size"], [width, height], data)
                 self.assertAlmostEqual(data["panel_size"][0], min(width, height * 8 / 9), delta=1)
+                self.assertAlmostEqual(data["dragged_height"], 0.6, delta=0.01)
+                self.assertAlmostEqual(data["lost_release_height"], 0.6, delta=0.01)
+                self.assertTrue(data["input_inside"], data)
 
 
 if __name__ == "__main__":

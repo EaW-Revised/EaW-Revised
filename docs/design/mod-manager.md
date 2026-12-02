@@ -24,8 +24,9 @@ Licensing changed on 2026-10-26: the launcher repository is not clean-room (sect
 
 Decision source: the owner's 2026-10-11 decision for an external mod manager (legacy EAWR-3009, EAWR-3008). Retail
 chooses a mod on its in-game Mods page and restarts with it (MNU-18). We deliberately deviate: a separate manager
-beside the game chooses mods, orders them and shows conflicts. The in-game page attempt is parked
-(legacy EAWR-2983); this design reuses its discovery and choice-record ideas.
+beside the game chooses mods, orders them and shows conflicts. Mods are managed only in the launcher: the game has
+no Mods page and no Mods button, and never will. This design reuses the discovery and choice-record ideas of the
+dropped in-game page attempt.
 
 Owner rules this design keeps:
 
@@ -62,7 +63,7 @@ Owner rules this design keeps:
 | 5. MP chain identity, join picks profile | build | not covered | build |
 | 6. read-only, offline, no credentials | yes | USVFS writes go to an overwrite folder; offline yes | yes |
 | 7. Linux / Steam Deck | Godot UI runs there | Wine/Proton only | Godot UI runs there |
-| 8. engine-readable profile, in-game Mods button | yes | no (state lives in MO2) | yes |
+| 8. engine-readable profile (no in-game Mods page) | yes | no (state lives in MO2) | yes |
 
 ### Recommendation
 
@@ -113,7 +114,7 @@ EAWR.exe (apps/launcher, native, no console) -----+
   |      manager saves the profile via the service, writes launcher/next-action.json {launch-profile <id>}, quits 0
   |-- launch: Godot [--render-thread separate] --path project -- --eawr-front-end
   |           --eawr-game-root <root> --eawr-mod-profile <profile file> --eawr-report <...>
-  |      game writes launcher/next-action.json {open-manager} or {launch-profile <id>} when asked, quits 0
+  |      the game never writes next-action; a game that quits ends the loop (mods are managed only in the launcher)
   |-- stay-open mode uses launcher/game-running.json to signal the running game to the manager
   '-- loops on next-action.json (deleted before each start); otherwise exits as today
 ```
@@ -138,7 +139,7 @@ EAWR.exe (apps/launcher, native, no console) -----+
 | shared text formats | move `apps/launcher/src/text_formats.*`, `paths.*` and the Steam library part of `install_discovery.*` into `src/mods/steam/` | the launcher already parses `libraryfolders.vdf` and `.acf`; one parser, two users |
 | launcher | `apps/launcher` | manager/launch loop, `next-action.json`, desktop shortcut for "EAWR Mods", `--render-thread` |
 | manager UI | launcher repository Godot project: typed GDScript and scenes | screens in section 6, in typed GDScript (section 4); since the repository split (section 5) this row lives in the launcher repository and talks to `eawr_mods_service` |
-| engine side | viewer host config + `sim_headless` | `--eawr-mod-profile`; the in-game Mods button |
+| engine side | viewer host config + `sim_headless` | `--eawr-mod-profile`; no in-game Mods page |
 
 `src/mods` keeps the VFS boundary. Discovery reads only directory listings, `.acf`/`.vdf`, `modinfo.json` and
 (for chain hints) the text of a mod's top-level `.bat`/`.cmd` files. Asset bytes are read only through `Vfs`.
@@ -226,7 +227,7 @@ provenance so the UI can say why a parent is there: `player`, `modinfo`, `known-
 - the vanilla catalog: `load_catalog` on the FoC profile alone (no mod layers). This is the "original value"
   column. It is cached once per game install, keyed by the FoC data's registry hashes.
 - the profile catalog: `load_catalog` on the profile's mount loads the VFS winner for each active include path. `find_all(id)` returns definitions from those winning files, including duplicates across active includes, but not definitions in shadowed same-path candidates.
-- A loader-owned diagnostic pass (`load_shadowed_definitions`, added by MM-10 step A in draft PR (legacy EAWR-5480); not on main yet), opens `Vfs::candidates` in precedence order for each active include path and parses the shadowed candidates. It adds their definitions and source, layer, line/column and include order to the record index without changing the effective catalog. The view groups definitions by layer; effective occurrences and their provenance come from the catalog (`docs/xml-model.md`).
+- A loader-owned diagnostic pass (`load_shadowed_definitions`, `src/data/xml.cpp`, used by `apps/mods_loadcheck/records.cpp`) opens `Vfs::candidates` in precedence order for each active include path and parses the shadowed candidates. It adds their definitions and source, layer, line/column and include order to the record index without changing the effective catalog. The view groups definitions by layer; effective occurrences and their provenance come from the catalog (`docs/xml-model.md`).
 - per object: its type and category, defining layers, winning definition, `Variant_Of_Existing_Type` chain (derived to base), digest, source location and include order/rank for each definition, including occurrence order within a file. Values are read from the cached catalog or diagnostic sources when opened.
 - whole-file XML outside the five registries, read by fixed name (for example game constants): use VFS raw candidates for that fixed logical path, parsed through the same `parse_document` parser used by `data::load_document` (`src/data/xml.cpp`); the diagnostic pass must adapt it to candidate bytes and provenance. The VFS winner supplies the whole file; the view compares vanilla and each mod candidate tag by tag.
 
@@ -500,7 +501,7 @@ local service process rather than GDExtension classes loaded in-process.
 | `known-chains.json` (reviewed ids and names) | load check, chain code, profile content code (match identity) |
 | the GDScript client of the service protocol, plus a fake service for its tests | `eawr_mods_service`: the local service process and its protocol (below) |
 | the Linux launch loop (`.desktop` entry, manager scene starts the game) | `EAWR.exe` (`apps/launcher`): the Windows entry point and launch loop, `next-action.json` |
-| its own release artifact (project zip + manifest + SHA-256) | the in-game Mods button and the lobby's chain-code check |
+| its own release artifact (project zip + manifest + SHA-256) | the lobby's chain-code check |
 | its tests, lint and release script | the player release: bundles a pinned launcher artifact |
 
 The rule is the same as in section 4. Anything whose answer must equal the engine's stays in the game repository
@@ -529,7 +530,9 @@ Three bindings were considered:
   through its stdio pipes.
 - **The protocol.** One JSON object per line, request/response with ids, plus progress events:
   - Protocol 1.8 implements `hello`, `shutdown`, `game.find`, `mods.discover`, `chain.resolve`, and `profile.list`, `profile.load`, `profile.save`, `profile.delete` (initial service methods); `chain.check` (1.2); `loadcheck.start`, `loadcheck.cancel`, `loadcheck.result` (1.3); `files.page` (1.4); `mods.changes` (1.5); `loadnotes.read` (1.7); and `settings.set_builtin_layer` (1.8). `hello` returns version, engine build id, release version and capabilities.
-  - Planned for MM-10: `records.query`, `records.get`, and `source.get`. Planned for MM-14: `identity.codes`. Their shapes remain provisional.
+  - Later minors add `records.index`, `records.get` and `records.cancel` (1.9) and `profile.locks` (1.12); the service is at
+    protocol 1.14, and [the protocol](../mods-service-protocol.md) is the authoritative list.
+  - Planned for MM-10: `records.query` and `source.get`. Planned for MM-14: `identity.codes`. Their shapes remain provisional.
 
 - **Shape of the answers.** Responses carry finished rows: winner, `DROPPED`, inherited-from, the layer for each
   cell. GDScript only displays them.
@@ -593,7 +596,7 @@ The tickets move as follows (section 7 shows the updated tables):
 - **Game repository:**
   - MM-1, MM-2, MM-3, MM-4;
   - the runner half of MM-6;
-  - MM-7, MM-9, MM-10, MM-11;
+  - MM-7, MM-10, MM-11;
   - MM-14 (the code; display is in the launcher and the lobby) and MM-15 (in-game lobby).
 - **New, game repository:**
   - **MM-S1** `eawr_mods_service` with protocol v1 (`hello`, discovery, resolve, profiles, load check with
@@ -789,7 +792,7 @@ start files with profiles.
 |---|---|---|
 | MM-7 | **game repo**: file index: candidates per path from `Vfs`, per-candidate digests, per-layer win/lose/only flags, versioned cache, built inside the load-check pass | model |
 | MM-8 | **launcher repo**: load-order flags + file-conflict view with combined filters (layer, winner/loser, type, path, identical copies), link to records | UI |
-| MM-9 | **game repo**: in-game Mods button: writes `next-action {open-manager}` and quits (retail's restart, MNU-18 deviation noted); close or park the in-game page PR (legacy EAWR-2983) | launcher |
+| MM-9 | **retired** (owner decision 2026-12-01: no in-game Mods page, ever): there is no in-game Mods page or button; mods are managed only in the launcher | none |
 | MM-18 | **launcher repo**: Workshop W2, opt-in: keyless item and collection lookups (titles, descriptions, tags, `time_updated`), cache, "update available" badge, "import collection as profile" | UI |
 
 Median 22.57 h, p80 35.74 h.

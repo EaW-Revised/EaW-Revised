@@ -85,6 +85,7 @@ inline constexpr std::string_view verb_hide_sound = "foc.hide_sound"; // object,
 inline constexpr std::string_view verb_hyperspace_in = "foc.hyperspace_in"; // issuer, unit, frames (Lua Cinematic_Hyperspace_In)
 inline constexpr std::string_view verb_cancel_hyperspace = "foc.cancel_hyperspace"; // issuer, unit, zero placeholder (Lua Cancel_Hyperspace)
 inline constexpr std::string_view verb_selectable = "foc.selectable"; // issuer, unit, selectable (Lua Set_Selectable)
+inline constexpr std::string_view verb_garrison_spawn = "foc.garrison_spawn"; // issuer, unit, bool (Lua Set_Garrison_Spawn)
 inline constexpr std::string_view verb_prevent_ai_usage = "foc.prevent_ai_usage"; // issuer, unit, excluded (Lua Prevent_AI_Usage)
 inline constexpr std::string_view verb_prevent_all_fire = "foc.prevent_all_fire"; // issuer, unit, enabled
 inline constexpr std::string_view verb_change_owner = "foc.change_owner"; // issuer, unit, new owner player

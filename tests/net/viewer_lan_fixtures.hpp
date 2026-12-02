@@ -45,6 +45,7 @@ void nine_seat_staging(const std::vector<std::uint32_t>& owners);
 void editable_staging_team_rules();
 void ready_reaches_host_before_prepare();
 void advanced_options_three_peers();
+void cheats_flag_two_peers();
 void ai_difficulty_two_peers();
 void seat_controls_three_peers(bool drop_during_formation = false);
 void authoritative_staging(bool play, std::optional<eawr::net::LobbyReason> end_during_start = {});

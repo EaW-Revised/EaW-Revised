@@ -1,11 +1,13 @@
 #pragma once
 
 #include "eawr/core/result.hpp"
+#include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace eawr::script::authoritative {
 
@@ -19,6 +21,13 @@ public:
         const sim::tactical::TacticalSnapshot&) = 0;
     [[nodiscard]] virtual core::Result<std::string> save() = 0;
     [[nodiscard]] virtual core::Result<void> load(std::string_view) = 0;
+    // L-55: one GlobalValue registry per game. The owner of the battle's registry hands the scorer its reader once,
+    // before the first visit; from then on the scorer keeps no registry of its own: it reads the owner's and stages
+    // its writes (global_value_command, in service order) for the owner to commit after each visit. The answer is the
+    // registry the scorer built before it was shared (its start events), as writes in key order; a restore drops it.
+    [[nodiscard]] virtual std::vector<ScriptCommand> share_globals(GlobalValueReader) { return {}; }
+    // The writes staged since the last call, in service order; empty for a scorer that was never shared.
+    [[nodiscard]] virtual std::vector<ScriptCommand> take_global_writes() { return {}; }
 };
 
 } // namespace eawr::script::authoritative

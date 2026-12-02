@@ -153,22 +153,17 @@ core::Result<Execution> execute(Fixture& f, const Prepared& p, const ExecutionIn
         result.refusal = Refusal::units; return R::success(std::move(result));
     }
     // WGCH-06/07/62. Named prerequisites use default hero scheduling; generic
-    // candidates use descending synchronized weights. Equal-weight order is U-03.
+    // candidates use descending synchronized weights, equal weights the larger identity first (WGCH-212).
     std::sort(selected.begin(), selected.end(), [](const Unit* l, const Unit* r) {
-        return l->weight != r->weight ? l->weight > r->weight : l->tie_rank < r->tie_rank;
+        if (l->weight != r->weight) return l->weight > r->weight;
+        return l->tie_rank != r->tie_rank ? l->tie_rank < r->tie_rank : l->id > r->id;
     });
     const auto count = std::min(selected.size(), static_cast<std::size_t>(requirements.unit_count));
-    // Validate the host's unresolved ordering seam before consuming any units,
-    // including a tied runner-up when only one prerequisite will be consumed.
+    // Validate the weights before consuming any units.
     if (count) for (std::size_t i = 0; i < selected.size(); ++i) {
         const auto& u = *selected[i];
         if (!u.consumable || u.named) continue;
-        if (u.weight > 4) return R::failure(invalid("WGCH-07 prerequisite weight outside [0,4]"));
-    }
-    for (std::size_t i = 1; i <= count && i < selected.size(); ++i) {
-        const auto& u = *selected[i];
-        if (selected[i - 1]->weight == u.weight && selected[i - 1]->tie_rank == u.tie_rank)
-            return R::failure(invalid("U-03 unresolved prerequisite tie order"));
+        if (u.weight > 32767) return R::failure(invalid("WGCH-212 prerequisite weight draw outside [0,32767]"));
     }
     for (std::size_t i = 0; i < count; ++i) {
         const auto& u = *selected[i];

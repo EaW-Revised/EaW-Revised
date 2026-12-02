@@ -105,6 +105,7 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
     options.mode = CampaignSetupMode::multiplayer;
     options.rules_flavour = flavour;
     if (roster.vote_timeout_seconds) options.vote_timeout_seconds = roster.vote_timeout_seconds;
+    options.debug_commands = roster.cheats_permitted; // DC-7 #8374: the host's one cheats flag
     if (roster.custom) options.custom = CampaignCustomOptions{roster.credits, roster.starting_tech, roster.maximum_tech, roster.allow_heroes};
     for (const auto& player : roster.players) options.players.push_back({{player.player, player.faction_id, player.flags}, player.faction, player.active});
     options.seats = roster.seats;
@@ -143,6 +144,10 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
         control.controllers.push_back(std::move(controller));
     }
     options.seat_control = std::move(control);
+    // #8956: orders while paused for a room with several human sides, which the builder's default refuses. Only then is it stated: for
+    // every other room the default already admits, and an explicit policy also enters the content identity, which a saved game of
+    // those rooms was made without.
+    if (roster.pause_orders && roster.teams.size() > 1) options.pause_policy = sim::galactic::PausePolicy::admit_all();
     if (auto playable = validate_live_campaign_seats(data, options.players, options.seats); !playable)
         return Result::failure(playable.error());
     std::optional<core::gc_load::Scope> plan_scope(std::in_place, "mp.derive_local.plan");
@@ -163,6 +168,9 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
         if (!saved) return Result::failure(saved.error());
         auto saved_setup = checkpoint::inspect_game_setup(saved.value());
         if (!saved_setup) return Result::failure(saved_setup.error());
+        // DC-7 #8374: a save keeps the cheats flag it was played with; a resume offer cannot turn it on or off. Checked
+        // before the identity so the rules-flavour retry of the restore entry points reports it too.
+        if (saved_setup.value().debug_commands != roster.cheats_permitted) return refuse<Derived>("saved_cheats_flag_mismatch");
         const auto identities = checkpoint::game_identities(out.plan->galaxy());
         if (!saved_setup.value().uses_network_transport()
             || saved_setup.value().seed != out.plan->galaxy().seed
@@ -409,16 +417,25 @@ core::Result<void> admit_mp_extra_seats(GameSession& session, const std::span<co
     // A joiner's seat is in place when it exists; a taken-back seat when it is active again.
     const auto has = [&](const MpExtraSeat& extra) {
         const auto seats = session.galaxy().seats();
+        if (extra.leave)
+            return std::any_of(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == extra.seat && !row.active; });
         return std::any_of(seats.begin(), seats.end(), [&](const auto& row) {
             return row.seat_id == extra.seat && row.kind == sim::SeatKind::human && row.player == extra.player && (!extra.rejoin || row.active); });
     };
     std::vector<sim::SeatId> back;
+    std::vector<sim::SeatId> gone;
     std::vector<gc::PlayerId> players;
     bool joins_missing = false;
     for (const auto& extra : extras) {
-        if (extra.rejoin) { if (!has(extra)) back.push_back(extra.seat); }
+        if (extra.leave) {
+            // A seat that is already inactive (a recovery base saved after it left) is left as it is.
+            const auto seats = session.galaxy().seats();
+            if (std::any_of(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == extra.seat && row.active; })) gone.push_back(extra.seat);
+        }
+        else if (extra.rejoin) { if (!has(extra)) back.push_back(extra.seat); }
         else { players.push_back(extra.player); joins_missing = joins_missing || !has(extra); }
     }
+    if (auto left = session.depart_human_seats(gone); !left) return left;
     if (auto reseated = session.reseat_human_seats(back); !reseated) return reseated;
     if (joins_missing)
         if (auto admitted = session.admit_human_seats(players); !admitted) return admitted;

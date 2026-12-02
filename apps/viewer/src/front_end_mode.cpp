@@ -1,5 +1,6 @@
 #include "front_end_mode.hpp"
 #include "render_profile_viewport.hpp"
+#include "letterbox_resize.hpp"
 #include "eawr/core/build_identity.hpp"
 #include "eawr/core/build_label.hpp"
 #include "eawr/core/gc_load_trace.hpp"
@@ -21,6 +22,7 @@
 #include "ui/load_game_view.hpp"
 #include "skirmish_setup_mode.hpp"
 #include "viewer_path.hpp"
+#include "bink_child.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "ui/dialog_builder.hpp"
 #include "ui/font_provider.hpp"
@@ -29,6 +31,8 @@
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/data/ui/dialog_catalog.hpp"
+#include "eawr/data/ui/movie.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
@@ -41,6 +45,8 @@
 #include "eawr/presentation/ui/theme.hpp"
 
 #include <godot_cpp/classes/audio_server.hpp>
+#include <godot_cpp/classes/audio_stream_generator.hpp>
+#include <godot_cpp/classes/audio_stream_generator_playback.hpp>
 #include <godot_cpp/classes/audio_stream_mp3.hpp>
 #include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/audio_stream_player.hpp>
@@ -53,6 +59,8 @@
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
+#include <godot_cpp/classes/input_event_key.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
@@ -62,6 +70,7 @@
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
@@ -271,6 +280,92 @@ private:
     std::vector<std::string> problems_;
 };
 
+// #9022: a startup movie's own sound (Bink track 0). Retail plays Bink audio through the Miles 2D
+// driver at Bink's default volume, and no options slider reaches that driver (debug-build read
+// 12-01, out/pw/9022-movie-audio/volume-query.md); so the movie plays on its own bus, sent
+// straight to Master at 0 dB, outside the four slider buses. The bus is also what the rig meters.
+constexpr const char* startup_movie_bus = "EAWR_Movie";
+class StartupMovieAudio final {
+public:
+    StartupMovieAudio(Node& parent, std::string name, const std::uint32_t rate, const std::uint32_t channels)
+        : name_(std::move(name)), rate_(rate), channels_(channels) {
+        AudioServer* server = AudioServer::get_singleton();
+        if (server != nullptr && server->get_bus_index(startup_movie_bus) < 0) {
+            server->add_bus();
+            const int32_t index = server->get_bus_count() - 1;
+            server->set_bus_name(index, startup_movie_bus);
+            server->set_bus_send(index, "Master");
+            server->set_bus_volume_db(index, 0.0F);
+        }
+        generator_.instantiate();
+        generator_->set_mix_rate(static_cast<float>(rate));
+        generator_->set_buffer_length(0.5F);
+        player_ = memnew(AudioStreamPlayer);
+        player_->set_bus(startup_movie_bus);
+        player_->set_stream(generator_);
+        parent.add_child(player_);
+    }
+    ~StartupMovieAudio() {
+        UtilityFunctions::print("EAWR startup movie audio: ", text(name_), " rate=", static_cast<int64_t>(rate_),
+                                " channels=", static_cast<int64_t>(channels_),
+                                " pushed_seconds=", static_cast<double>(pushed_) / static_cast<double>(rate_),
+                                " peak=", static_cast<int64_t>(peak_), " skips=", static_cast<int64_t>(skips_),
+                                " complete=", complete_);
+        // Skip, end and mode exit all come here: the sound stops with the picture.
+        player_->stop();
+        player_->queue_free();
+    }
+    StartupMovieAudio(const StartupMovieAudio&) = delete;
+    StartupMovieAudio& operator=(const StartupMovieAudio&) = delete;
+    void add(const BinkFrame& frame) {
+        (void)movie_audio::append_stereo(frame.pcm, channels_, pending_);
+        peak_ = std::max(peak_, movie_audio::peak(frame.pcm));
+    }
+    // Starts the output on the first call, then tops its buffer up from the decoded samples.
+    void feed() {
+        if (playback_.is_null()) {
+            player_->play();
+            playback_ = player_->get_stream_playback();
+            if (playback_.is_null()) return;
+            capacity_ = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
+        }
+        const std::size_t waiting = (pending_.size() - read_) / 2;
+        const auto room = static_cast<std::size_t>(std::max<int32_t>(0, playback_->get_frames_available()));
+        const std::size_t count = std::min(waiting, room);
+        if (count != 0) {
+            PackedVector2Array buffer;
+            buffer.resize(static_cast<int64_t>(count));
+            Vector2* out = buffer.ptrw();
+            for (std::size_t i = 0; i < count; ++i, read_ += 2) out[i] = Vector2(pending_[read_], pending_[read_ + 1]);
+            (void)playback_->push_buffer(buffer);
+            pushed_ += count;
+        }
+        if (read_ == pending_.size()) { pending_.clear(); read_ = 0; }
+        else if (read_ > pending_.size() / 2) { pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(read_)); read_ = 0; }
+    }
+    [[nodiscard]] std::uint64_t queued() const {
+        if (playback_.is_null()) return 0;
+        const auto room = static_cast<std::uint64_t>(std::max<int32_t>(0, playback_->get_frames_available()));
+        return capacity_ > room ? capacity_ - room : 0;
+    }
+    [[nodiscard]] double seconds() const {
+        return movie_audio::audio_seconds(pushed_, queued(), rate_, AudioServer::get_singleton()->get_output_latency());
+    }
+    [[nodiscard]] bool drained() const { return pending_.size() == read_ && queued() == 0; }
+    // Underruns while the movie was still delivering samples (the tail after it is silence by design).
+    void last_frame_shown() { if (playback_.is_valid()) skips_ = playback_->get_skips(); complete_ = true; }
+private:
+    std::string name_;
+    std::uint32_t rate_{}, channels_{}, peak_{};
+    Ref<AudioStreamGenerator> generator_;
+    Ref<AudioStreamGeneratorPlayback> playback_;
+    AudioStreamPlayer* player_{};
+    std::vector<float> pending_;
+    std::size_t read_{};
+    std::uint64_t pushed_{}, capacity_{}, skips_{};
+    bool complete_{};
+};
+
 void click(Vector2 position) {
     for (bool pressed : {true, false}) {
         Ref<InputEventMouseButton> event;
@@ -379,6 +474,21 @@ struct FrontEndMode::State final {
     TextureRect* overlay{};
     Control* root{};
     ColorRect* fade{};
+    data::ui::StartupMovieSequence startup_sequence;
+    CanvasLayer* startup_layer{};
+    ColorRect* startup_black{};
+    TextureRect* startup_picture{};
+    Ref<ImageTexture> startup_texture;
+    std::unique_ptr<BinkWorker> startup_worker;
+    std::unique_ptr<StartupMovieAudio> startup_audio;
+    BinkFrame startup_held;
+    std::uint32_t startup_frames{}, startup_total{}, startup_taken{}, startup_numerator{}, startup_denominator{};
+    double startup_elapsed{};
+    bool startup_has_held{}, startup_audio_noted{};
+    bool startup_active{};
+    void startup_next();
+    void startup_process(double delta);
+    void startup_finish();
     std::optional<data::ui::TextDatabase> text_database;
     std::optional<data::ui::TextLookup> text_lookup;
     std::array<Menu, 3> menus;
@@ -495,6 +605,105 @@ struct FrontEndMode::State final {
     [[nodiscard]] bool write_report() const;
 };
 
+void FrontEndMode::State::startup_finish() {
+    startup_audio.reset();
+    startup_worker.reset();
+    startup_active = false;
+    if (startup_layer) { startup_layer->queue_free(); startup_layer = nullptr; }
+    startup_black = nullptr; startup_picture = nullptr;
+    fade_started_ms = Time::get_singleton()->get_ticks_msec();
+    show_screen();
+}
+
+void FrontEndMode::State::startup_next() {
+    startup_audio.reset();
+    startup_worker.reset(); startup_texture.unref(); startup_frames = 0; startup_total = 0; startup_taken = 0;
+    startup_numerator = 0; startup_denominator = 0; startup_elapsed = 0;
+    startup_held = {}; startup_has_held = false; startup_audio_noted = false;
+    if (startup_picture) startup_picture->set_texture({});
+    while (!startup_sequence.current().empty()) {
+        const auto name = startup_sequence.current();
+        auto definition = data::ui::resolve_startup_movie(*resources.filesystem, name);
+        if (!definition) {
+            UtilityFunctions::printerr("EAWR startup movie: ", text(core::format_diagnostic(definition.error())));
+            startup_sequence.advance(); continue;
+        }
+        if (definition.value().file.empty()) { startup_sequence.advance(); continue; }
+        auto source = resources.filesystem->open(definition.value().file);
+        if (!source || data::ui::movie_format(source.value()) != data::ui::MovieFormat::bink1) {
+            UtilityFunctions::printerr("EAWR startup movie unavailable: ", text(name));
+            startup_sequence.advance(); continue;
+        }
+        startup_sequence.set_cannot_skip(definition.value().cannot_skip);
+        const auto helper = ViewerPath{utf8(ProjectSettings::get_singleton()->globalize_path("res://common/eawr_bink_helper.exe"))}.native();
+        const auto game_root = options.game_root;
+        startup_worker = std::make_unique<BinkWorker>([helper, game_root, bytes = std::move(source).value()](std::shared_ptr<std::atomic_bool> cancelled) mutable {
+            return open_bink_child(helper, game_root, std::move(bytes), std::move(cancelled));
+        });
+        return;
+    }
+    startup_finish();
+}
+
+void FrontEndMode::State::startup_process(const double delta) {
+    const Vector2 size = host->get_viewport()->get_visible_rect().size;
+    startup_black->set_size(size);
+    if (startup_texture.is_valid()) {
+        const auto rect = model::fit_content({static_cast<std::uint32_t>(std::max(0.0F, size.x)), static_cast<std::uint32_t>(std::max(0.0F, size.y))},
+            {static_cast<std::uint32_t>(startup_texture->get_width()), static_cast<std::uint32_t>(startup_texture->get_height())});
+        startup_picture->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
+        startup_picture->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
+    }
+    // #9022: one decoded frame waits here while the worker decodes the next; its sound is queued
+    // as soon as it is decoded (Bink front-loads about 0.8 s into the first frame), and the picture
+    // follows the audio clock.
+    if (!startup_has_held) {
+        BinkFrame frame;
+        if (startup_worker->take(frame)) {
+            if (frame.audio_unavailable && !startup_audio_noted) {
+                UtilityFunctions::printerr("EAWR startup movie audio unavailable: ", text(startup_sequence.current()));
+                startup_audio_noted = true;
+            }
+            if (frame.audio_rate != 0 && !startup_audio)
+                startup_audio = std::make_unique<StartupMovieAudio>(*startup_layer, std::string(startup_sequence.current()),
+                                                                    frame.audio_rate, frame.audio_channels);
+            if (startup_audio) startup_audio->add(frame);
+            startup_total = frame.total_frames;
+            startup_numerator = frame.rate_numerator; startup_denominator = frame.rate_denominator;
+            startup_held = std::move(frame); startup_has_held = true;
+            if (++startup_taken < startup_total) startup_worker->request();
+        } else if (startup_worker->failed()) {
+            UtilityFunctions::printerr("EAWR startup movie could not be decoded: ", text(startup_sequence.current()));
+            startup_sequence.advance(); startup_next();
+            return;
+        }
+    }
+    if (startup_frames != 0) startup_elapsed += delta;
+    if (startup_audio && startup_frames != 0) startup_audio->feed();
+    const double clock = movie_audio::clock(startup_audio != nullptr, startup_audio ? startup_audio->seconds() : 0.0,
+                                            startup_elapsed);
+    if (startup_has_held && (startup_frames == 0
+            || movie_audio::due_frames(clock, startup_numerator, startup_denominator, startup_total) > startup_frames)) {
+        const BinkFrame& frame = startup_held;
+        PackedByteArray pixels; pixels.resize(static_cast<int64_t>(frame.rgba.size()));
+        std::memcpy(pixels.ptrw(), frame.rgba.data(), frame.rgba.size());
+        auto image = Image::create_from_data(static_cast<int32_t>(frame.width), static_cast<int32_t>(frame.height), false, Image::FORMAT_RGBA8, pixels);
+        if (startup_texture.is_null()) { startup_texture = ImageTexture::create_from_image(image); startup_picture->set_texture(startup_texture); }
+        else startup_texture->update(image);
+        startup_held = {}; startup_has_held = false;
+        // The sound starts with the first picture.
+        if (++startup_frames == 1 && startup_audio) startup_audio->feed();
+        if (startup_frames == startup_total && startup_audio) startup_audio->last_frame_shown();
+    }
+    if (startup_total != 0 && startup_frames == startup_total
+        && movie_audio::finished(clock, startup_numerator, startup_denominator, startup_total)
+        && (!startup_audio || startup_audio->drained()
+            // the sound's tail plays out, but a stalled output never holds the menu back
+            || movie_audio::finished(startup_elapsed - movie_audio::wall_grace, startup_numerator, startup_denominator, startup_total))) {
+        startup_sequence.advance(); startup_next();
+    }
+}
+
 bool FrontEndMode::State::write_report() const {
     if (options.report_path.empty()) return true;
     std::error_code error;
@@ -605,8 +814,9 @@ void FrontEndMode::State::sync_attract() {
         MenuTimeline::mark("attract_start_end");
         MenuTimeline::report("attract_start_end");
     }
-    // MAT-22: a screen with an opaque backing hides the battle, so it is held (not run, not drawn).
-    attract->set_held(backdrop_covered());
+    // MAT-22: a screen with an opaque backing hides the battle, so it is held (not run, not drawn). #9087: so does a
+    // window drag; the battle resumes where it stopped once the drag settles.
+    attract->set_held(attract_held(backdrop_covered(), root_resize_settling()));
     if (attract->running()) {
         const bool focused = DisplayServer::get_singleton()->window_is_focused();
         // The menu is always a dialog for the attract: its keys are not the attract's (MAT-07).
@@ -843,7 +1053,7 @@ void FrontEndMode::State::layout() {
     backdrop->set_size(size);
     overlay->set_size(size);
     fade->set_size(size);
-    static_cast<void>(fit_letterbox_canvas(*root, size, Vector2(canvas_width, canvas_height)));
+    static_cast<void>(fit_letterbox_canvas_during_resize(*root, size, Vector2(canvas_width, canvas_height)));
 }
 
 void FrontEndMode::State::show_screen() {
@@ -1803,13 +2013,15 @@ FrontEndMode::Options FrontEndMode::from_command_line(const std::filesystem::pat
         if (argument == "--eawr-front-end-test") options.test = true;
         if (argument == "--eawr-front-end-test-online") { options.test = true; options.online_routes_test = true; }
         if (argument == "--eawr-settings-file" && i + 1 < arguments.size()) options.settings_file = ViewerPath{utf8(arguments[i + 1])}.native();
-        if (argument == "--eawr-front-end-test-quit-open") options.quit_with_options_open = true;
-        if (argument == "--eawr-front-end-test-battle") options.battle_round_trip = true;
-        if (argument == "--eawr-front-end-test-load-battle") { options.battle_round_trip = true; options.load_battle_test = true; }
-        if (argument == "--eawr-front-end-test-start") options.start_battle = true;
+        if (argument == "--eawr-front-end-test-quit-open") { options.test = true; options.quit_with_options_open = true; }
+        if (argument == "--eawr-front-end-test-battle") { options.test = true; options.battle_round_trip = true; }
+        if (argument == "--eawr-front-end-test-load-battle") { options.test = true; options.battle_round_trip = true; options.load_battle_test = true; }
+        if (argument == "--eawr-front-end-test-start") { options.test = true; options.start_battle = true; }
         if (argument == "--eawr-front-end-test-credits") { options.test = true; options.credits_test = true; }
-        if (argument == "--eawr-front-end-test-campaign" && i + 1 < arguments.size())
+        if (argument == "--eawr-front-end-test-campaign" && i + 1 < arguments.size()) {
+            options.test = true;
             options.campaign_test = utf8(arguments[i + 1]);
+        }
         if (argument == "--eawr-front-end-test-lan-soak" && i + 1 < arguments.size()) {
             options.test = true;
             options.lan_soak_frames = static_cast<std::uint32_t>(std::max(0, std::atoi(utf8(arguments[i + 1]).c_str())));
@@ -1917,7 +2129,23 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
         state.fade->set_color(Color(0.0F, 0.0F, 0.0F, 1.0F));
     }
     state.layout();
-    state.show_screen();
+    if (!state.options.test && state.options.capture_path.empty()) {
+        state.startup_active = true;
+        state.startup_layer = memnew(CanvasLayer);
+        state.startup_layer->set_layer(100);
+        host.add_child(state.startup_layer);
+        state.startup_black = memnew(ColorRect);
+        state.startup_black->set_color(Color(0, 0, 0));
+        state.startup_black->set_mouse_filter(Control::MOUSE_FILTER_STOP);
+        state.startup_layer->add_child(state.startup_black);
+        state.startup_picture = memnew(TextureRect);
+        state.startup_picture->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+        state.startup_picture->set_stretch_mode(TextureRect::STRETCH_SCALE);
+        state.startup_picture->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        state.startup_black->add_child(state.startup_picture);
+        state.startup_black->set_size(host.get_viewport()->get_visible_rect().size);
+        state.startup_next();
+    } else state.show_screen();
     state.front_end_ready = true;
     state.music_playing = state.audio && state.audio->music_playing();
     UtilityFunctions::print("EAWR front end ready");
@@ -1926,8 +2154,21 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
 
 void FrontEndMode::input(const Ref<InputEvent>& event) {
     State& state = *state_;
+    if (state.startup_active) {
+        const auto* key = Object::cast_to<InputEventKey>(event.ptr());
+        if (key && key->is_pressed() && !key->is_echo()) {
+            const auto input = key->get_keycode() == KEY_ESCAPE ? data::ui::StartupMovieInput::escape
+                : key->get_keycode() == KEY_SPACE ? data::ui::StartupMovieInput::space
+                : data::ui::StartupMovieInput::other_key;
+            if (state.startup_sequence.skip(input)) state.startup_next();
+        }
+        state.host->get_viewport()->set_input_as_handled();
+        return;
+    }
     if (state.attract && state.attract->running()) state.attract->input(event);
 }
+
+bool FrontEndMode::startup_playing() const { return state_->startup_active; }
 
 void FrontEndMode::window_activated() {
     State& state = *state_;
@@ -1984,6 +2225,7 @@ bool FrontEndMode::owns_frame() const {
 
 std::optional<int> FrontEndMode::process() {
     State& state = *state_;
+    if (state.startup_active) { state.startup_process(state.host->get_process_delta_time()); return std::nullopt; }
     MenuTimeline::frame(state.attract != nullptr && state.attract->visible());
     state.layout();
     if (state.fading) {

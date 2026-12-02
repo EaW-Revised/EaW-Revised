@@ -127,11 +127,13 @@ struct MpAgreement {
     const sim::galactic::MpRoster&, const MpSessionTerms&);
 
 // #7869: a human joining a loaded save: the faction it plays and the seat id the room agreed for it. With `rejoin` (#7876) the
-// seat is a departed human seat of the save that a joining player takes back.
+// seat is a departed human seat of the save that a joining player takes back. With `leave` (#8890) it is an active saved human seat
+// that no player in the room holds: it departs at the load barrier.
 struct MpExtraSeat {
     sim::galactic::PlayerId player{};
     sim::SeatId seat{};
     bool rejoin{};
+    bool leave{}; // #8890: a saved human seat nobody holds: it leaves at the load barrier and the AI plays the faction
     friend bool operator==(const MpExtraSeat&, const MpExtraSeat&) = default;
 };
 // Seats the extra humans into a just-restored session (GameSession::admit_human_seats, and reseat_human_seats for the departed

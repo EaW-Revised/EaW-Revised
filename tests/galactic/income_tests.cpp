@@ -29,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -422,6 +423,56 @@ void nested_sources() {
         else expect(reference == hashes, "nested income and price lifecycle is equal on 1/2/4/8 workers");
     }
 }
+// WGEP-54/74: Galaxy_Wide selects the player ledger only for a planet source.
+// Nonplanet sources retain their local footprint and share its category winners.
+void nonplanet_galaxy_wide_time() {
+    for (const bool structure : {false, true}) for (const bool galaxy_wide : {false, true}) {
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto config = setup();
+            eawr::units::GalacticType target; target.name = "Product"; target.affiliation = {"Side"};
+            target.category_mask = {"Vehicle"};
+            eawr::units::GalacticTypeTable types; types.types.push_back(target);
+            eawr::units::GalacticEconomicType source;
+            source.object_class = structure ? "SpecialStructure" : "HeroUnit";
+            eawr::units::GalacticReductionAbility stronger;
+            stronger.galaxy_wide = galaxy_wide; stronger.category = 1;
+            stronger.reduction = d("0.5"); stronger.included_categories = {"Vehicle"};
+            auto independent = stronger; independent.category = 2; independent.reduction = d("0.125");
+            source.reductions = {stronger, independent};
+            const auto source_type = structure ? gc::TypeId{2001} : gc::TypeId{1000};
+            const std::vector<eawr::campaign::EconomicTypeBinding> bindings{{"Product", 2000}};
+            auto profile = take(eawr::campaign::prepare_economic_type(source, source_type, "Side", types, bindings));
+            config.income->types[0].reductions = {{2000, 1, d("0.25"), false, true}};
+            config.income->types[1] = profile;
+            if (structure) {
+                config.fleets.clear();
+                config.production->planets[0].objects = {{60000, source_type, 1, {},
+                    gc::ProductionDomain::ground, gc::ProductionKind::structure}};
+            } else config.fleets.resize(1);
+            eawr::platform::ThreadWorkerAdapter pool(workers);
+            auto game = take(gc::GalacticSession::create(config));
+            // Use the live source roster, rather than assuming profile authoring activated it.
+            const auto& inputs = game.snapshot()->income()->inputs;
+            const auto gathered = gc::production_reduction_sources(inputs, config.planets);
+            expect(gathered.size() == 3, "planet and nonplanet time sources reach the live reducer");
+            for (const auto& planet : config.planets) {
+                const auto factor = planet.id == 1 ? d("0.375") : planet.owner == 1 ? d("0.75") : f(1);
+                expect(take(gc::income_production_multiplier(gathered, planet.id, planet.owner, 2000, false)) == factor,
+                    "nonplanet Galaxy_Wide stays local; shared categories take max, distinct categories sum");
+                expect(take(gc::income_production_multiplier(gathered, planet.id, planet.owner, 2000, true)) == f(1),
+                    "time reductions leave price unchanged");
+            }
+            take(game.submit(buy(0, 1))); (void)take(game.step(pool));
+            const auto& entry = game.snapshot()->production()->planets[0].queues[0].front();
+            expect(entry.full_seconds == d("3.75") && entry.price == f(100),
+                "admitted production uses the local and global category winners");
+            const auto hash = game.state_sha256();
+            if (reference.empty()) reference = hash;
+            else expect(reference == hash, "nonplanet time footprint and stacking equal on 1/2/4/8 workers");
+        }
+    }
+}
 void lifecycle_and_queues() {
     eawr::sim::InlineExecutor serial;
     auto config = setup();
@@ -517,6 +568,80 @@ void lifecycle_and_queues() {
     auto placed = take(gc::GalacticSession::create(config)); take(placed.submit(buy(0, 1)));
     for (int i = 0; i < 4; ++i) (void)take(placed.step(serial));
     expect(placed.snapshot()->player_economy()->players[0].credits == f(950), "GFD-08 completion attaches mining source before same-frame fiscal read");
+}
+// WGEP-73/74: one original source type can have different owner-filtered targets.
+void owner_qualified_reductions() {
+    eawr::units::GalacticTypeTable types;
+    for (const auto& name : {"Own", "Foreign", "Explicit"}) {
+        eawr::units::GalacticType type; type.name = name; type.category_mask = {"Vehicle"};
+        type.affiliation = {std::string(name) == "Own" ? "Side" : "Other"};
+        type.build_cost_credits = f(100); types.types.push_back(type);
+    }
+    eawr::units::GalacticEconomicType source; source.object_class = "HeroUnit";
+    eawr::units::GalacticReductionAbility ability; ability.price = true; ability.galaxy_wide = false;
+    ability.category = 1; ability.reduction = d("0.2"); ability.included_categories = {"Vehicle"};
+    ability.excluded_types = {"Explicit"}; ability.included_types = {"Explicit"}; source.reductions = {ability};
+    ability.price = false; source.reductions.push_back(ability);
+    const std::vector<eawr::campaign::EconomicTypeBinding> bindings{{"Own", 2000}, {"Foreign", 2001}, {"Explicit", 2002}};
+    auto profile = take(eawr::campaign::prepare_economic_type(source, 1000, "Side", types, bindings, 1));
+    const auto other = take(eawr::campaign::prepare_economic_type(source, 1000, "Other", types, bindings, 2));
+    profile.reductions.insert(profile.reductions.end(), other.reductions.begin(), other.reductions.end());
+    std::sort(profile.reductions.begin(), profile.reductions.end(), [](const auto& a, const auto& b) {
+        return std::tuple{a.type, a.price, a.category, a.galaxy_wide, a.source_owner}
+            < std::tuple{b.type, b.price, b.category, b.galaxy_wide, b.source_owner};
+    });
+    const auto factor = take(eawr::sim::math::subtract(f(1), d("0.2")));
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto config = setup(); config.income->types = {profile}; config.income->sources.clear();
+        auto game = take(gc::GalacticSession::create(config));
+        const auto check = [&](const gc::IncomeSetup& income, std::span<const gc::Planet> planets) {
+            for (const auto& fleet : config.fleets) for (const bool price : {false, true}) {
+                const bool first = fleet.owner == 1;
+                expect(take(gc::income_production_multiplier(income, planets, fleet.orbit, fleet.owner, 2000, price))
+                    == (first ? factor : f(1)), "same source type filters Side targets per live owner");
+                expect(take(gc::income_production_multiplier(income, planets, fleet.orbit, fleet.owner, 2001, price))
+                    == (first ? f(1) : factor), "same source type filters Other targets per live owner");
+                expect(take(gc::income_production_multiplier(income, planets, fleet.orbit, fleet.owner, 2002, price))
+                    == factor, "explicit targets bypass affiliation and exclusion for either owner");
+            }
+        };
+        check(game.snapshot()->income()->inputs, game.snapshot()->planets());
+        auto fresh = take(gc::GalacticSession::create(config));
+        take(fresh.load_checkpoint_state(take(game.save_checkpoint_state())));
+        check(fresh.snapshot()->income()->inputs, fresh.snapshot()->planets());
+        expect(fresh.state_sha256() == game.state_sha256(), "owner-qualified rows round trip through checkpoint fields");
+        auto decoded = take(gc::GalacticSession::from_replay(game.record()));
+        check(decoded.snapshot()->income()->inputs, decoded.snapshot()->planets());
+        expect(decoded.state_sha256() == game.state_sha256(), "owner-qualified rows round trip through replay income encoding");
+        auto late_config = setup(); auto late_profile = profile; late_profile.type = 2000;
+        late_config.income->types = {late_profile}; late_config.income->sources.clear();
+        late_config.income->offers[0].seconds = d("0.1");
+        late_config.production->planets[0].offers[0].seconds = d("0.1");
+        auto late = take(gc::GalacticSession::create(late_config));
+        expect(late.snapshot()->income()->inputs.sources.empty(), "future produced source is absent at startup");
+        take(late.submit(buy(0, 1)));
+        for (int tick = 0; tick < 5; ++tick) (void)take(late.step(pool));
+        expect(!late.snapshot()->income()->inputs.sources.empty(), "completed production attaches a late economic source");
+        expect(take(gc::income_production_multiplier(late.snapshot()->income()->inputs, late.snapshot()->planets(), 1, 1, 2000, true)) == factor
+            && take(gc::income_production_multiplier(late.snapshot()->income()->inputs, late.snapshot()->planets(), 1, 1, 2001, true)) == f(1),
+            "late-produced source retains its owner's category selection");
+        const auto hash = take(game.step(pool)).state_hash.get() + late.state_sha256();
+        if (reference.empty()) reference.push_back(hash); else expect(reference.front() == hash, "owner-qualified source hashes equal on 1/2/4/8");
+    }
+    // A profile may have no source at startup. Later lifecycle insertion must use
+    // that particular owner's rows, rather than a union of source affiliations.
+    auto absent = setup(); absent.income->types = {profile}; absent.income->sources.clear();
+    const auto& fleet = absent.fleets.back();
+    expect(take(gc::income_production_multiplier(*absent.income, absent.planets, fleet.orbit, fleet.owner, 2000, true)) == f(1),
+        "uninstantiated authored source has no reduction");
+    absent.income->sources.push_back({fleet.members.front().id, 1000, fleet.orbit, fleet.owner, false, true});
+    expect(take(gc::income_production_multiplier(*absent.income, absent.planets, fleet.orbit, fleet.owner, 2000, true)) == f(1)
+        && take(gc::income_production_multiplier(*absent.income, absent.planets, fleet.orbit, fleet.owner, 2001, true)) == factor,
+        "late source selects its owner instead of all factions in its authored affiliation");
+    std::cout << "WGEP-73/74 owner-qualified reductions exercised: same-type owners, late production, "
+        "explicit bypass, replay/checkpoint and workers 1/2/4/8\n";
 }
 void filters() {
     eawr::units::GalacticTypeTable types;
@@ -621,6 +746,18 @@ void replay_checkpoint() {
     const auto bytes = take(gc::write_replay(replay));
     expect(take(gc::parse_replay(bytes)) == replay, "income replay extension round trip");
     for (std::size_t n = 0; n < bytes.size(); n += 53) expect(!gc::parse_replay(std::span(bytes).first(n)), "truncated income tables refused");
+    {
+        // The income block of an earlier encoding (version byte 2) is named as an older build's, not a corrupt extension. The
+        // block is found by its tag (13), a length that fits and the current version byte 3.
+        bool named = false;
+        for (std::size_t at = 0; at + 7 < bytes.size() && !named; ++at) {
+            if (bytes[at] != 13 || bytes[at + 1] != 0 || bytes[at + 6] != 3) continue;
+            auto older = bytes; older[at + 6] = 2;
+            const auto parsed = gc::parse_replay(older);
+            named = !parsed && parsed.error().message.find("written by an older build") != std::string::npos;
+        }
+        expect(named, "an income block of version 2 is refused as written by an older build");
+    }
     std::vector<std::string> hashes;
     for (std::size_t workers : {1U, 2U, 4U, 8U}) {
         eawr::platform::ThreadWorkerAdapter pool(workers, eawr::platform::ThreadWorkerAdapter::Dispatch::always_pool);
@@ -1375,8 +1512,8 @@ void malformed_service_restore() {
 }
 } // namespace
 int case_galactic_income_tests() {
-    try { income_breakdown_rows(); mod_space_mining(); malformed_service_restore(); math_rules(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
-        gathered_reduction_categories(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); }
+    try { income_breakdown_rows(); mod_space_mining(); malformed_service_restore(); math_rules(); owner_qualified_reductions(); filters(); planet_reduction_cards(); technology_price_planets(); technology_price_callbacks(); lifecycle_and_queues(); replay_checkpoint(); installed_data(); publication_cache(); political_income_retention(); land_return_publication();
+        gathered_reduction_categories(); nonplanet_galaxy_wide_time(); nested_sources(); ruined_income_readers(); income_memos_follow_inputs(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return failures ? 1 : 0;
 }

@@ -465,8 +465,12 @@ struct MapMode::State final {
     std::unique_ptr<OverviewFadeView> overview_fade;
     // The report's "overview_ui" object.
     [[nodiscard]] std::string overview_report_json() const;
+    // The report's "minimap_outline" object: the MM-09 reference height and the units it was taken from.
+    [[nodiscard]] std::string minimap_outline_report_json() const;
     // MM-09: the reference plane's height, the mean Z of the lobby players' units at the first frame.
     std::optional<double> minimap_height;
+    // The units that set minimap_height (type name, Z), for the report's "minimap_outline".
+    std::vector<std::pair<std::string, double>> minimap_height_units;
     std::map<sim::tactical::TypeId, std::string> minimap_type_names;
     std::map<sim::tactical::TypeId, std::array<double, 3>> minimap_hazard_sizes;
 

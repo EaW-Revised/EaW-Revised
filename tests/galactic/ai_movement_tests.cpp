@@ -347,7 +347,7 @@ cp::GameSession::NativeConflictService fixture_invasion_provider() {
         record.invader = request.invader; record.defender = request.defender; record.forces = cp::live_conflict_force_manifest(record, presence);
         record.tactical.first_free_entity_id = first_free + 1;
         record.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
-        return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success(cp::RecordedAdmission{snapshot.completed_tick(), std::move(record), {cp::ConflictRoute::pending_tactical, false, false}});
+        return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success(cp::RecordedAdmission{snapshot.completed_tick(), std::move(record), {cp::ConflictRoute::pending_tactical, false}});
     };
 }
 // GCMP-04: acceptance is the journaled InvasionAccept session command, decided by the step that executes it.

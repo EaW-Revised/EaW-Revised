@@ -312,6 +312,9 @@ const std::vector<std::string_view>& galactic_constant_tags() {
         "Planet_Reveal_Delay_Time",             // WGUI-02, GFC-21
         "Strategic_Queue_Tactical_Battles",
         "Battle_Pending_Timeout_Seconds",
+        "AutoResolveVoteDefaultTimeOut",       // WAR-74: the multiplayer vote deadline (seconds)
+        "AutoResolveVoteDefaultToTactical",    // WAR-74: what a vote that timed out chooses
+        "AlwaysBypassAutoResolve",             // WAR-08: hides the pending-battle auto-resolve button
         "AutoResolveDisplayTime",              // WAR-28
         "AutoResolveWinnerAttrition",          // WAR-29/39
         "AutoResolveLoserAttrition",
@@ -320,6 +323,9 @@ const std::vector<std::string_view>& galactic_constant_tags() {
         "AutoResolveAttritionAllowanceFactor", // WAR-44
         "AutoResolveTransportLosses",          // WAR-38
         "Auto_Resolve_Tactical_Multiplier",     // WAR-40 (mid-tactical seam)
+        "Overrun_Auto_Resolve_Multiple",        // WAR-04 / WGM-45
+        "Space_Auto_Resolve_Delay_Seconds",     // WAR-06 / GFC-24: space dialog start delay
+        "Land_Auto_Resolve_Delay_Seconds",      // WAR-06/51 / GFC-24: land dialog start delay and every re-arm
     };
     return tags;
 }
@@ -348,6 +354,20 @@ void load_constants(const vfs::Vfs& filesystem, GalacticData& data) {
             data.constants.push_back({std::string(tag), {}, std::nullopt});
             continue;
         }
+        // EAR-61 (docs/behaviour/walks/gc-autoresolve.md): a mod that omits the vote timeout gets the retail code default 10 s.
+        // The two booleans have no recorded debug-build default, so an omission stays a missing_required issue below.
+        if (node == nullptr && tag == "AutoResolveVoteDefaultTimeOut") {
+            Constant fallback{std::string(tag), "10", Fixed::from_integer(10).value()};
+            data.constants.push_back(std::move(fallback));
+            continue;
+        }
+        // EAR-61 / WGM-93: the code initializes these to zero, so a mod that omits one has no overrun (stock comments the
+        // multiple out) or no dialog delay. Zero is the omitted value, not a copy of stock XML.
+        if (node == nullptr && (tag == "Overrun_Auto_Resolve_Multiple" || tag == "Space_Auto_Resolve_Delay_Seconds"
+            || tag == "Land_Auto_Resolve_Delay_Seconds")) {
+            data.constants.push_back({std::string(tag), {}, Fixed{}});
+            continue;
+        }
         if (node == nullptr) {
             record.issue(IssueKind::missing_required, nullptr, std::string(tag), {},
                 "absent; its consumer must not invent a default");
@@ -357,9 +377,10 @@ void load_constants(const vfs::Vfs& filesystem, GalacticData& data) {
         if (tag != "Good_Side_Name" && tag != "Evil_Side_Name" && tag != "Corrupt_Side_Name"
             && tag != "Strategic_Queue_Tactical_Battles" && tag != "Political_Income_Curve"
             && tag != "AIUsesFogOfWarGalactic" && tag != "Raid_Force_Required_Faction"
+            && tag != "AutoResolveVoteDefaultToTactical" && tag != "AlwaysBypassAutoResolve"
             && tag != "Raid_Force_Free_Object_Category_Mask" && tag != "Raid_Force_Limited_Object_Category_Mask") {
             if (tag == "Raid_Force_Max_Heros" || tag == "Raid_Force_Max_Limited_Objects"
-                || tag == "Battle_Pending_Timeout_Seconds")
+                || tag == "Battle_Pending_Timeout_Seconds" || tag == "AutoResolveVoteDefaultTimeOut")
                 constant.number = Fixed::from_integer(retail::integer_constant(node->raw_text)).value();
             else constant.number = record.number(tag);
         }

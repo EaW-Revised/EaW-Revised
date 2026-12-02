@@ -8,6 +8,7 @@
 #include "eawr/core/build_identity.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/presentation/console/battle.hpp"
+#include "eawr/presentation/console/galaxy.hpp"
 #include "eawr/presentation/console/session.hpp"
 
 #include <godot_cpp/variant/string.hpp>
@@ -23,8 +24,8 @@ namespace eawr::presentation::godot_backend {
 
 namespace console_detail {
 
-// The menus and the galaxy register no names yet (the GC command set, DC-3/DC-5, is parked); a skirmish battle lends its
-// own through the battle console below. `list <kind>` and Tab then simply find nothing to offer.
+// The menus register no names; a skirmish battle and the galaxy of a campaign (DC-5 #8378) lend their own through the battle
+// and galaxy consoles below. `list <kind>` and Tab then simply find nothing to offer on a menu.
 struct NoNames final : console::NameIndex {
     [[nodiscard]] std::vector<console::Name> names(console::ArgumentType) const override { return {}; }
 };
@@ -43,6 +44,7 @@ struct ViewerHost::ConsoleBridge final : console::ConsoleHost {
     }
     [[nodiscard]] const console::NameIndex& names() const override {
         if (const auto* battle = battle_console(); battle != nullptr && battle->active()) return battle->names();
+        if (const auto* galaxy = galaxy_console(); galaxy != nullptr && galaxy->active()) return galaxy->names();
         return names_;
     }
     // DC-6 viewer attachment (#9035): a skirmish battle (space or land) lends its facts and command path; its one
@@ -50,18 +52,20 @@ struct ViewerHost::ConsoleBridge final : console::ConsoleHost {
     // facts the same way once its command set lands), so the galaxy and a GC battle report "not permitted".
     [[nodiscard]] console::CheatStatus cheats() const override {
         if (const auto* battle = battle_console()) return battle->cheats();
+        if (const auto* galaxy = galaxy_console()) return galaxy->cheats();
         return {};
     }
     // In multiplayer the console opens only where the host allowed cheats: read from the same agreed flag (DC-7 #8374 sets it).
     [[nodiscard]] bool host_cheats() const override { return multiplayer() && cheats().permitted; }
     [[nodiscard]] const std::vector<console::Command>& mode_commands() const override {
         if (const auto* battle = battle_console()) return battle->commands();
+        if (const auto* galaxy = galaxy_console()) return galaxy->commands();
         return ConsoleHost::mode_commands();
     }
     ModeOutcome run_mode_command(const std::string_view line) override {
-        auto* battle = battle_console();
-        if (battle == nullptr) return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
-        return battle->run(line, *this);
+        if (auto* battle = battle_console()) return battle->run(line, *this);
+        if (auto* galaxy = galaxy_console()) return galaxy->run(line, *this);
+        return {true, text("TEXT_EAWR_CONSOLE_ERROR_CONTEXT")};
     }
     [[nodiscard]] std::string text(const std::string_view key) const override {
         return data::ui::to_utf8(lookup_.text(key));
@@ -97,7 +101,21 @@ private:
         return battle_.get();
     }
 
+    // DC-5 (#8378): the galaxy console of the running campaign while its galaxy map is on screen (a battle of the campaign is
+    // not attached yet); null elsewhere.
+    console::GalaxyConsole* galaxy_console() const {
+        if (!host_.galactic_mode_ || host_.galactic_mode_->console_facts().battle) return nullptr;
+        auto& link = host_.galactic_mode_->console_galaxy();
+        if (galaxy_link_ != &link) {
+            galaxy_ = std::make_unique<console::GalaxyConsole>(link);
+            galaxy_link_ = &link;
+        }
+        return galaxy_.get();
+    }
+
     ViewerHost& host_;
+    mutable console::GalaxyLink* galaxy_link_{};
+    mutable std::unique_ptr<console::GalaxyConsole> galaxy_;
     mutable console::BattleLink* battle_link_{};
     mutable std::unique_ptr<console::BattleConsole> battle_;
     console_detail::NoNames names_;

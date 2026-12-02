@@ -22,7 +22,8 @@ struct EconomicTypeBinding { std::string name; sim::galactic::TypeId type{}; };
 // WGEP-73: category selection and explicit append are distinct routes.
 [[nodiscard]] core::Result<sim::galactic::EconomicType> prepare_economic_type(
     const units::GalacticEconomicType&, sim::galactic::TypeId, std::string_view source_faction,
-    const units::GalacticTypeTable&, std::span<const EconomicTypeBinding>);
+    const units::GalacticTypeTable&, std::span<const EconomicTypeBinding>,
+    std::optional<sim::galactic::PlayerId> source_owner = {});
 [[nodiscard]] core::Result<sim::galactic::EconomicPlanet> prepare_economic_planet(
     const units::GalacticEconomicType&, sim::galactic::PlanetId, bool destroyed, bool intimidation);
 

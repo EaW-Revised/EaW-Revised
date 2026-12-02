@@ -27,7 +27,7 @@ space-movement PL-01/PL-03. No new claim about original-game behaviour is made.
   mean XY position of the local player's starting free units and fleet placed
   from that player's selected spawn by PL-01/PL-03 (the spawn itself for an empty
   fleet), clamped to those bounds, at battle-plane height zero. It starts at
-  distance 1200 and XML `Yaw_Default`, with the same owner overrides as the
+  the authored `Distance_Default` x 1.2 (owner deviation, stock 1200) (legacy EAWR-348) and XML `Yaw_Default`, with the same owner policies as the
   Coruscant live camera. Explicit camera XML and fixed capture poses retain
   precedence. This is project framing, not an original-game opening-camera rule.
 

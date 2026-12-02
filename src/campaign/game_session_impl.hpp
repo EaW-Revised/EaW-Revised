@@ -63,10 +63,24 @@ public:
     std::map<galactic::PlayerId, std::string> story_factions;
     std::map<galactic::TypeId, std::string> story_types; // WST-31: fleet contents by authored type name
     std::set<galactic::TypeId> story_heroes; // WST-31: the types that count as heroes for STORY_MOVE (named heroes)
+    std::vector<std::string> story_market_items; // WST-113: black-market item names by registration ordinal (1-based)
+    // WST-44: the plots of the story missions the campaign's plots link to (LINK_TACTICAL parameter 7), by upper-cased plot
+    // file name, and the configuration the galactic plots were installed with (a mission's engine uses the same tables).
+    std::map<std::string, std::vector<galactic::story::SubPlotDef>> story_missions;
+    galactic::story::Config story_config;
+    // Campaign owner format 8 (story intake): saved, mandatory owner fields, empty until the story battle (WST-50/114) and the
+    // land-mission Begin (WST-123) fill them; a game without story plots must keep them empty.
+    std::optional<GameSession::StoryBattleRequest> pending_story_battle; // WST-50: queued by the next step's conflict tail
+    bool pending_battle_end{}; // WST-114: a skipped battle-end screen closes at the next story service, after its flag poll
+    std::optional<PendingLandMission> pending_land_mission; // WST-123: waiting for its Begin
+    core::Result<bool> skip_story_mission(galactic::story::Triggered& record); // WST-116
+    core::Result<void> play_story_mission_won(const std::string& winner_faction, const std::string& file); // WST-116
     std::vector<GameStoryNotice> story_notices; // current publication only, never saved/hashed
     core::Result<void> story_notice(GameStoryNotice notice);
     // GuiClick and CorruptionDialogOpened commands share the per-seat/tick bound; never saved or hashed.
     std::uint64_t gui_click_tick{};
+    // DC-3 #8377: set when a gated debug-console envelope is applied. Hashed and saved only once used (see hash(), section 23).
+    galactic::DebugUsedLatch debug_used;
     std::map<galactic::SeatId, unsigned> gui_clicks_this_tick;
     // #683: the live plot engine; absent when the campaign names no plots. Fed by story_notice and the
     // assigned-technology notice, serviced once per galaxy step (GFS-15).
@@ -93,10 +107,13 @@ public:
     // the conflict tail's) step the solver once, and skips the entry on later ticks. Never saved or hashed.
     std::map<sim::EntityId, std::uint64_t> entry_fallback; // conflict -> the tick of the decision
     StoryRewardApplier story_rewards;
+    DebugVerbApplier debug_verbs; // DC-5 #8378
     std::shared_ptr<AiControlSwitch> ai_control_switch = std::make_shared<AiControlSwitch>();
     const sim::PartitionExecutor* executor{}; // the running step's, for rewards applied inside it
     std::set<std::string> story_reported;     // refusal texts already published (diagnostics only, never saved)
-    core::Result<void> apply_story_rewards();
+    core::Result<void> apply_story_rewards(unsigned depth = 0);
+    core::Result<bool> story_speech_request(galactic::story::Triggered& record, bool replaying, unsigned depth); // WST-74/108
+    core::Result<void> story_speech_done(const galactic::story::SpeechLine& line); // WST-109
     bool force_click_request(galactic::story::Triggered& record);
     bool story_pause_request(galactic::story::Triggered& record, bool replaying); // #7826
     bool story_hud_request(galactic::story::Triggered& record);
@@ -208,6 +225,7 @@ public:
     std::multimap<std::uint64_t, RecordedAdmission> replay_admissions;
     std::map<galactic::PlayerId, bool> votes;
     std::optional<std::uint64_t> multiplayer_vote_timeout, vote_started;
+    bool vote_default_tactical{true}, bypass_auto_resolve{}; // content constants, see set_auto_resolve_tags
     galactic::PlayerId withdrawing_player{};
     bool conflict_pause{};
     galactic::SeatId interactive_seat{};
@@ -231,7 +249,7 @@ public:
     tactical::CampaignReserveAdmission reserve_admission(const tactical::PlayerId owner) const;
     core::Result<void> refresh_battle_seats(bool initial_policy = true);
     bool role_pending() const;
-    // D11: the length of the join countdown in session ticks: the room's battle vote timeout, else a default of 30 seconds.
+    // D11: the length of the join countdown in session ticks: the room's battle vote timeout, else a default of 30 seconds (owner 11-23; only the join countdown keeps it, the vote reads AutoResolveVoteDefaultTimeOut since 2026-11-30).
     std::uint64_t join_timeout_ticks() const;
     std::string queued_context(std::string digest) const;
     std::string child_context_hash() const;

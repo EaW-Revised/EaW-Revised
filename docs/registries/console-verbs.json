@@ -47,6 +47,535 @@
       "name": "reveal",
       "class": "S",
       "note": "tactical debug command wrapping reveal all (inner opcode 21); land battles take it too"
+    },
+    {
+      "id": 200,
+      "block": "galactic",
+      "name": "set_planet_owner",
+      "class": "S",
+      "note": "session opcode 62 behaviour: args planet u64, owner u32"
+    },
+    {
+      "id": 201,
+      "block": "galactic",
+      "name": "set_fleet_orbit",
+      "class": "S",
+      "note": "session opcode 63 behaviour: args fleet u64, planet u64",
+      "console": false
+    },
+    {
+      "id": 202,
+      "block": "galactic",
+      "name": "money",
+      "class": "S",
+      "note": "campaign debug executor (native effect 24): args player u32, amount i64 whole credits"
+    },
+    {
+      "id": 203,
+      "block": "galactic",
+      "name": "spawn",
+      "class": "S",
+      "note": "campaign debug executor (native effect 24, one entry per object): args player u32, planet u64, type u64, count u8 1..50"
+    },
+    {
+      "id": 204,
+      "block": "galactic",
+      "name": "kill",
+      "class": "S",
+      "note": "script removal of a fleet or object (native effect 23): args object u64"
+    },
+    {
+      "id": 205,
+      "block": "galactic",
+      "name": "tech",
+      "class": "S",
+      "note": "story technology write (native effect 12, maximum raised to the target): args player u32, level i64"
+    },
+    {
+      "id": 206,
+      "block": "galactic",
+      "name": "complete",
+      "class": "S",
+      "note": "RCC-101: player u32"
+    },
+    {
+      "id": 207,
+      "block": "galactic",
+      "name": "victory",
+      "class": "S",
+      "note": "RCC-117: player u32"
+    }
+  ],
+  "commands": [
+    {
+      "scope": "core",
+      "name": "help",
+      "aliases": [
+        "?"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "command",
+          "optional": true,
+          "default": "",
+          "text": "A command to explain."
+        }
+      ],
+      "summary": "Lists the commands you can use here, or explains one.",
+      "example": "help money",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": ""
+    },
+    {
+      "scope": "core",
+      "name": "list",
+      "aliases": [
+        "ls"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "kind",
+          "optional": false,
+          "default": "",
+          "text": "What to list (for example `units` or `planets`)."
+        },
+        {
+          "name": "prefix",
+          "optional": true,
+          "default": "",
+          "text": "Only names containing this text."
+        }
+      ],
+      "summary": "Lists the names the current game offers for an argument kind.",
+      "example": "list planets cor",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": ""
+    },
+    {
+      "scope": "core",
+      "name": "clear",
+      "aliases": [
+        "cls"
+      ],
+      "verb": null,
+      "args": [],
+      "summary": "Empties the console output.",
+      "example": "clear",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": ""
+    },
+    {
+      "scope": "core",
+      "name": "history",
+      "aliases": [],
+      "verb": null,
+      "args": [
+        {
+          "name": "n",
+          "optional": true,
+          "default": "20",
+          "text": "How many entries."
+        }
+      ],
+      "summary": "Shows your last commands.",
+      "example": "history 5",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": ""
+    },
+    {
+      "scope": "core",
+      "name": "fps",
+      "aliases": [
+        "perf"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "enabled",
+          "optional": true,
+          "default": "",
+          "text": "`on` or `off`."
+        }
+      ],
+      "summary": "Switches the performance overlay (the F3 overlay) on or off. With no argument it toggles.",
+      "example": "fps on",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": "Skirmish and campaign only; the menus have no overlay."
+    },
+    {
+      "scope": "core",
+      "name": "version",
+      "aliases": [
+        "ver"
+      ],
+      "verb": null,
+      "args": [],
+      "summary": "Shows the game version.",
+      "example": "version",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": ""
+    },
+    {
+      "scope": "core",
+      "name": "cheats",
+      "aliases": [],
+      "verb": null,
+      "args": [],
+      "summary": "Says whether cheats are permitted in this game and whether any have been used.",
+      "example": "cheats",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": "Reports \"no active game\" on a menu."
+    },
+    {
+      "scope": "galactic",
+      "name": "money",
+      "aliases": [
+        "cash",
+        "$"
+      ],
+      "verb": 202,
+      "args": [
+        {
+          "name": "amount",
+          "optional": false,
+          "default": "",
+          "text": "Whole credits; negative removes credits."
+        },
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Adds credits to a faction.",
+      "example": "money 5000 p2",
+      "record": "Journaled as a cheat command; replays and saves of the game repeat it exactly.",
+      "limits": "At most 1,000,000,000 credits either way per command; zero is refused."
+    },
+    {
+      "scope": "galactic",
+      "name": "spawn",
+      "aliases": [
+        "su"
+      ],
+      "verb": 203,
+      "args": [
+        {
+          "name": "type",
+          "optional": false,
+          "default": "",
+          "text": "A unit or fleet type the campaign can create."
+        },
+        {
+          "name": "count",
+          "optional": true,
+          "default": "1",
+          "text": "How many, 1 to 50."
+        },
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        },
+        {
+          "name": "planet",
+          "optional": true,
+          "default": "here",
+          "text": "A planet name, or `here` for the selected planet."
+        }
+      ],
+      "summary": "Creates objects of a type in orbit around a planet.",
+      "example": "spawn Victory_Star_Destroyer 2 p2 Corellia",
+      "record": "One journaled entry per object; replays and saves repeat it exactly.",
+      "limits": "At most 50 per command. Only types the campaign knows how to create are offered."
+    },
+    {
+      "scope": "galactic",
+      "name": "kill",
+      "aliases": [
+        "destroy"
+      ],
+      "verb": 204,
+      "args": [
+        {
+          "name": "target",
+          "optional": true,
+          "default": "sel",
+          "text": "A fleet or object id you can see, or `sel` for the selection."
+        }
+      ],
+      "summary": "Removes fleets or objects at once, without a battle.",
+      "example": "kill sel",
+      "record": "Journaled as a cheat command; replays and saves repeat it exactly.",
+      "limits": "At most 50 per command. Only objects you can currently see are offered."
+    },
+    {
+      "scope": "galactic",
+      "name": "owner",
+      "aliases": [
+        "conquer"
+      ],
+      "verb": 200,
+      "args": [
+        {
+          "name": "planet",
+          "optional": false,
+          "default": "",
+          "text": "A planet name or `here`."
+        },
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Gives a planet to a faction.",
+      "example": "owner Kuat me",
+      "record": "Journaled as a cheat command; replays and saves repeat it exactly.",
+      "limits": "Known limit: it changes the owner of the planet but does not yet run a full capture."
+    },
+    {
+      "scope": "galactic",
+      "name": "tech",
+      "aliases": [
+        "techup",
+        "TechLevel"
+      ],
+      "verb": 205,
+      "args": [
+        {
+          "name": "level",
+          "optional": true,
+          "default": "",
+          "text": "The tech level to set."
+        },
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Sets a faction's tech level, raising its maximum when needed. With no level it adds one.",
+      "example": "tech 3",
+      "record": "Journaled as a cheat command; replays and saves repeat it exactly.",
+      "limits": "A negative level is refused."
+    },
+    {
+      "scope": "galactic",
+      "name": "speed",
+      "aliases": [
+        "sp"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "factor",
+          "optional": false,
+          "default": "",
+          "text": "Galactic speed factor above zero."
+        }
+      ],
+      "summary": "Sets the galactic game speed through the same order the clock bar sends.",
+      "example": "speed 2",
+      "record": "Recorded like any speed change from the clock bar; it is not a cheat and does not mark the game.",
+      "limits": "The game applies its own speed limits."
+    },
+    {
+      "scope": "galactic",
+      "name": "reveal",
+      "aliases": [
+        "fow",
+        "RevealAll",
+        "viewall"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` or `off`."
+        }
+      ],
+      "summary": "Shows the whole galaxy on your screen. With no argument it toggles.",
+      "example": "reveal on",
+      "record": "Draw-only and local to your screen: the game, saves and replays never see it.",
+      "limits": "Refused when more than one human plays."
+    },
+    {
+      "scope": "battle",
+      "name": "money",
+      "aliases": [
+        "cash",
+        "$"
+      ],
+      "verb": 100,
+      "args": [
+        {
+          "name": "amount",
+          "optional": false,
+          "default": "",
+          "text": "Whole credits above zero."
+        },
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Adds credits to a faction's ledger for the rest of the battle.",
+      "example": "money 5000",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "No negative amount. In the game it credits only your own faction."
+    },
+    {
+      "scope": "battle",
+      "name": "spawn",
+      "aliases": [
+        "su"
+      ],
+      "verb": 101,
+      "args": [
+        {
+          "name": "type",
+          "optional": false,
+          "default": "",
+          "text": "A unit type the battle can create."
+        },
+        {
+          "name": "count",
+          "optional": true,
+          "default": "1",
+          "text": "How many, 1 to 50."
+        },
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        },
+        {
+          "name": "at",
+          "optional": true,
+          "default": "cursor",
+          "text": "Where: two numbers `x y`, `cursor` or `camera`."
+        }
+      ],
+      "summary": "Creates units at a point; they stand in a centred grid 250 world units apart.",
+      "example": "spawn X-wing 4 p2 cursor",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space battles only. At most 50 per command. Known bug: ships made this way in a skirmish battle may be invisible."
+    },
+    {
+      "scope": "battle",
+      "name": "kill",
+      "aliases": [
+        "destroy"
+      ],
+      "verb": 102,
+      "args": [
+        {
+          "name": "target",
+          "optional": true,
+          "default": "sel",
+          "text": "A unit id you can see, or `sel` for the selection."
+        },
+        {
+          "name": "-silent",
+          "optional": true,
+          "default": "",
+          "text": "Remove the unit with no death."
+        }
+      ],
+      "summary": "Destroys a unit so that it dies as in combat; `-silent` removes it with no death.",
+      "example": "kill sel -silent",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Only units you can see."
+    },
+    {
+      "scope": "battle",
+      "name": "reveal",
+      "aliases": [
+        "fow",
+        "viewall",
+        "RevealAll"
+      ],
+      "verb": 103,
+      "args": [
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Reveals the whole map to a faction for the rest of the battle.",
+      "example": "reveal",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space and land battles both take it."
+    },
+    {
+      "scope": "battle",
+      "name": "speed",
+      "aliases": [
+        "sp"
+      ],
+      "verb": null,
+      "args": [
+        {
+          "name": "factor",
+          "optional": false,
+          "default": "",
+          "text": "0.33, 0.67, 1, 1.5, 2 or 4."
+        }
+      ],
+      "summary": "Sets the battle speed.",
+      "example": "speed 2",
+      "record": "Presentation only: nothing is recorded as a cheat. In multiplayer it is the shared speed request.",
+      "limits": "No 4x step in multiplayer."
+    },
+    {
+      "scope": "galactic",
+      "name": "complete",
+      "aliases": [],
+      "verb": 206,
+      "args": [
+        {
+          "name": "player",
+          "optional": false,
+          "default": "",
+          "text": "Player or faction name."
+        }
+      ],
+      "summary": "Makes each owned planet queue front due for normal production.",
+      "example": "complete p1",
+      "record": "Journaled as a cheat command; replays and saves repeat it.",
+      "limits": "Normal production limits apply."
+    },
+    {
+      "scope": "galactic",
+      "name": "victory",
+      "aliases": [],
+      "verb": 207,
+      "args": [
+        {
+          "name": "faction",
+          "optional": false,
+          "default": "",
+          "text": "Player or faction name."
+        }
+      ],
+      "summary": "Forces victory after removing enemy units.",
+      "example": "victory p1",
+      "record": "Journaled as a cheat command; replays and saves repeat it.",
+      "limits": "Refused if a winner is pending; does not stop a playing movie."
     }
   ]
 }

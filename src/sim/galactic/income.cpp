@@ -267,8 +267,13 @@ core::Result<void> validate_income(const GalacticSetup& setup) {
             || type.gambling->interval_frames > 32767)) return invalid("type " + std::to_string(type.type) + ": gambling values out of range"); // GFC-09 supported integer span
         // WGEP-163: the authored halt duration must convert to a bounded frame count.
         if (type.credit_halt && (!bounded(type.credit_halt->seconds) || !halt_frames(type.credit_halt->seconds))) return invalid("type " + std::to_string(type.type) + ": credit halt duration out of range");
-        if (!ordered(type.reductions, [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide}; })) return invalid("type " + std::to_string(type.type) + ": reductions not in canonical order");
-        for (const auto& row : type.reductions) if (!row.type || !bounded(row.reduction)) return invalid("type " + std::to_string(type.type) + ": a reduction with no type or an out-of-range value");
+        if (!ordered(type.reductions, [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide, row.source_owner}; })) return invalid("type " + std::to_string(type.type) + ": reductions not in canonical order");
+        for (const auto& row : type.reductions) {
+            if (!row.type || !bounded(row.reduction)) return invalid("type " + std::to_string(type.type) + ": a reduction with no type or an out-of-range value");
+            if (row.source_owner && std::none_of(setup.players.begin(), setup.players.end(),
+                [&](const auto& player) { return player.player_id == *row.source_owner; }))
+                return invalid("type " + std::to_string(type.type) + ": a reduction qualified by a source owner that is not a campaign player");
+        }
     }
     std::map<EntityId, std::tuple<TypeId, PlanetId, PlayerId>> live_sources;
     for (const auto& row : setup.fleets) for (const auto& member : row.members)
@@ -352,9 +357,13 @@ std::vector<ProductionReductionSource> production_reduction_sources(const Income
         if (at == planets.end() || at->id != source.planet) continue;
         // WGEP-54/74: local planet contributions survive capture; global ones rebind.
         if (!source.planet_source && source.owner != at->owner) continue;
-        for (const auto& reduction : source_type->reductions)
+        for (const auto& reduction : source_type->reductions) {
+            // A qualified row applies only to its own player's source. A source held by a neutral (non-campaign) owner matches no
+            // qualified row, so a nonplanet source of the neutral applies no category reduction.
+            if (reduction.source_owner && *reduction.source_owner != source.owner) continue;
             out.push_back({reduction.type, reduction.price, source.id, source.planet, at->owner, source.planet_source,
                 where->intimidation, reduction.galaxy_wide, reduction.category, reduction.reduction});
+        }
     }
     // Stable: each (type, price) range keeps the income source and authored order.
     std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return std::pair{a.type, a.price} < std::pair{b.type, b.price}; });

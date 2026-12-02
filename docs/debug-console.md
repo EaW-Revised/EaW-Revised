@@ -17,8 +17,10 @@ Each object contains:
 | `requested_ticks` | The requested tick count, defaulting to zero. |
 
 The core runner has no active game and does not advance a simulation. Its `tick` and `state_hash` fields are
-therefore null; `requested_ticks` preserves the requested count for later session-backed runners. Battle and
-galactic integrations will provide a session, advance it, and report its actual tick and hash.
+therefore null; `requested_ticks` preserves the requested count for a session-backed runner, which does not exist
+yet. Inside a game the console's battle and galactic verbs travel as session commands (see
+[Galactic debug envelope and verb registry](#galactic-debug-envelope-and-verb-registry) and
+[battle commands](debug-console-battle-commands.md)); the transcript runner does not run them.
 
 ## Console overlay, key and Options
 
@@ -47,3 +49,22 @@ the console every time it was typed) and that the game does not use: `QuoteLeft`
 Pause, Scroll Lock or Print, and never the galactic build tray's key or a key another command holds (Insert, Delete
 and End are camera keys, so they are not offered). An unusable stored key
 falls back to the default.
+
+## Galactic debug envelope and verb registry
+
+A galactic-conquest game carries every debug effect in one typed session payload, `DebugConsoleCommand {verb u16, version u8, args}`, session opcode 20. The wire carries numbers only (at most 256 argument bytes); names are resolved on the issuing machine. The permanent verb ids are in `docs/registries/console-verbs.json` (block 200-299 is galactic); an id is never reused.
+
+| Verb | Name | Class | Args | Effect |
+|---:|---|---|---|---|
+| 200 | set_planet_owner | S | planet u64, owner u32 | gives a planet to a player |
+| 201 | set_fleet_orbit | S | fleet u64, planet u64 | places a fleet in a planet's orbit at once |
+| 202 | money | S | player u32, amount i64 | adds whole credits to a faction (negative removes); journaled as native effect 24 |
+| 203 | spawn | S | player u32, planet u64, type u64, count u8 | creates 1 to 50 objects of a type at a planet's orbit (direct placement); one native effect 24 entry per object |
+| 204 | kill | S | object u64 | removes a fleet or object with no battle death (the script removal, native effect 23) |
+| 205 | tech | S | player u32, level i64 | sets a faction's tech level, raising its maximum when needed (the story technology write, native effect 12) |
+
+Classes: S is a simulation cheat; P is single-player only and is refused whenever more than one human seat exists.
+
+Gates, identical in admission, the session and the replay: the session must permit debug commands, the verb must be known, the version supported and the arguments the exact length. Permission is derived, never stored: the agreed lobby switch (`debug_commands`), or a local single-human campaign. A networked session needs the agreed switch.
+
+Marking: the first applied envelope sets the "debug used" latch (first tick, count, last verb). The latch is absent from state, hash and save while unused. Once used it is hashed, saved in optional checkpoint section 23 (`debug-console`), shown as a CHEATS marker on the galactic top bar and on the save's row in the Load list, and the victory screen says that cheats were used.

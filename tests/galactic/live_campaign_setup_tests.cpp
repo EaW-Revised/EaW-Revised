@@ -4,6 +4,8 @@
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/live_setup.hpp"
+#include "eawr/campaign/debug_console_live.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/campaign/starting_forces.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/checkpoint/game.hpp"
@@ -191,6 +193,87 @@ void structure_slot_counter(cp::CampaignRoot campaign, const cp::CampaignSetupPl
     std::cout << "slot-counter before=" << *before.structures << " after=" << *after.structures
         << " capacity=" << *after.ground_capacity << " tick=" << completed->completed_tick() << '\n';
 }
+// RCC-101 / RCC-117: exercise the authored stock galaxy and its journal on every worker count.
+void stock_console_orders(const cp::CampaignSetupPlan& plan, const cp::CampaignSetupServices& services,
+    const cp::CampaignSetupOptions& options) {
+    const auto player = *options.solo_reference_human;
+    const auto seat = std::find_if(options.seats.begin(), options.seats.end(), [player](const auto& row) { return row.player == player; });
+    if (seat == options.seats.end()) throw std::runtime_error("stock console human seat missing");
+    const auto configure = [plan](cp::GameSession& game) { return cp::bind_stock_debug_console_verbs(game, plan); };
+    const auto roundtrip = [&](cp::GameSession& game) {
+        namespace ck = eawr::checkpoint;
+        const auto identities = ck::game_identities(game.galaxy().setup());
+        const auto bytes = ck::save_game_checkpoint(game, identities).value();
+        ck::GameLoadOptions load; load.configure_session = configure;
+        for (const auto workers : eawr::platform::determinism_worker_counts()) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto replay = ck::replay_game_checkpoint_for_testing(bytes, identities, load, executor).value();
+            auto restored = ck::load_game_checkpoint(bytes, identities, load, executor).value();
+            expect(replay.session.state_sha256() == game.state_sha256() && restored.session.state_sha256() == game.state_sha256(),
+                "stock console live, replay and restore hashes agree");
+        }
+    };
+    const eawr::sim::InlineExecutor serial;
+    {
+        auto root = cp::CampaignRoot::create(plan, services).value(); auto& game = *root.game();
+        if (!configure(game)) throw std::runtime_error("stock debug binding failed");
+        const auto snapshot = game.galaxy().snapshot();
+        const auto offers = snapshot->production_offers();
+        const auto offer = std::find_if(offers.begin(), offers.end(), [player](const auto& row) {
+            return row.player == player && row.admission == gc::ProductionAdmission::allowed && row.seconds
+                && gc::production_frames(*row.seconds) && gc::production_frames(*row.seconds).value() > 2;
+        });
+        if (offer == offers.end()) throw std::runtime_error("stock console needs an available build offer");
+        const auto planet = offer->planet; const auto domain = offer->domain;
+        if (!game.submit({{0, seat->seat_id, 1}, gc::ProductionCommand{planet, offer->type, gc::ProductionAction::buy, domain, 0, {}}}))
+            throw std::runtime_error("stock build order refused");
+        (void)game.step(serial).value();
+        const auto before = game.galaxy().snapshot();
+        const auto& producers = before->production()->planets;
+        const auto producer = std::find_if(producers.begin(), producers.end(), [planet](const auto& row) { return row.planet == planet; });
+        if (producer == producers.end() || producer->queues[static_cast<std::size_t>(domain)].empty())
+            throw std::runtime_error("stock build did not enter its queue");
+        const auto build = producer->queues[static_cast<std::size_t>(domain)].front().build_id;
+        if (!game.submit({{1, seat->seat_id, 2}, gc::encode_debug_verb(gc::DebugCompleteArgs{player})}))
+            throw std::runtime_error("stock complete order refused");
+        (void)game.step(serial).value();
+        const auto& after = game.galaxy().snapshot()->production()->planets;
+        const auto updated = std::find_if(after.begin(), after.end(), [planet](const auto& row) { return row.planet == planet; });
+        expect(updated != after.end() && std::none_of(updated->queues[static_cast<std::size_t>(domain)].begin(),
+            updated->queues[static_cast<std::size_t>(domain)].end(), [build](const auto& row) { return row.build_id == build; }),
+            "RCC-101 stock queue front completed");
+        roundtrip(game);
+    }
+    {
+        auto root = cp::CampaignRoot::create(plan, services).value(); auto& game = *root.game();
+        if (!configure(game)) throw std::runtime_error("stock debug binding failed");
+        const auto initial = game.galaxy().snapshot();
+        if (!initial->victory()) throw std::runtime_error("stock victory monitor missing");
+        const auto& relations = initial->control() ? initial->control()->relations : initial->victory()->context.relations;
+        std::vector<eawr::sim::EntityId> enemies;
+        for (const auto& actor : initial->actor_records()) {
+            const bool enemy = actor.owner != player && std::any_of(relations.begin(), relations.end(),
+                [&](const auto& row) { return row.player == player && row.other == actor.owner && !row.allied; });
+            const bool location = std::any_of(initial->planets().begin(), initial->planets().end(),
+                [&](const auto& row) { return row.id == actor.id; }) ||
+                std::any_of(initial->routes().begin(), initial->routes().end(), [&](const auto& row) { return row.id == actor.id; });
+            if (enemy && !location && !actor.dead && !actor.delete_pending) enemies.push_back(actor.id);
+        }
+        expect(!enemies.empty(), "RCC-117 stock campaign supplies enemy units");
+        if (!game.submit({{0, seat->seat_id, 1}, gc::encode_debug_verb(gc::DebugVictoryArgs{player})}))
+            throw std::runtime_error("stock victory order refused");
+        (void)game.step(serial).value();
+        const auto result = game.galaxy().snapshot();
+        expect(std::none_of(result->actor_records().begin(), result->actor_records().end(), [&](const auto& actor) {
+            return std::find(enemies.begin(), enemies.end(), actor.id) != enemies.end();
+        }), "RCC-117 removes stock enemy units");
+        const auto& victory = result->victory();
+        expect(victory && victory->pending && victory->pending->player == player && victory->waits == 0,
+            "RCC-117 stock pending winner");
+        roundtrip(game);
+    }
+}
+
 void installed(bool domains_only = false, bool slots_only = false, std::string_view protection_case = {}) {
     const auto root = game_root();
     if (!root) { eawr::testing::skip_installed("SKIPPED: stock live campaign requires EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
@@ -585,6 +668,8 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
         auto created = cp::CampaignRoot::create(planned.value(), services.value());
         if (!created) throw std::runtime_error(eawr::core::format_diagnostic(created.error()));
         auto campaign = std::move(created).value(); const auto& setup = campaign.game()->galaxy().setup();
+        if (name == "Sandbox_Equal_Footing_Empire" && !slots_only && !domains_only && protection_case.empty())
+            stock_console_orders(planned.value(), services.value(), options);
         if (name == "Sandbox_Equal_Footing_Empire") {
             const auto probe = std::find_if(options.types.begin(), options.types.end(),
                 [](const auto& row) { return row.original_type == "Generic_Probe_Droid"; });
@@ -664,6 +749,14 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
                 "CGS-21 live selection keeps a costless original outside the creation table");
             expect(std::none_of(modded_setup.census->objects.begin(), modded_setup.census->objects.end(),
                 [&](const auto& row) { return row.original_type == extra_id; }), "economic target selection creates no object");
+        }
+        // WGEP-73/74: installed nonplanet source profiles retain separate player
+        // selectors even when no source of that original type starts on the map.
+        for (const auto& profile : setup.income->types) {
+            const auto* original = planned.value().original_type(profile.type);
+            if (!original || original->object_class == "Planet") continue;
+            for (const auto& row : profile.reductions)
+                expect(row.source_owner.has_value(), "nonplanet reduction targets are qualified by source owner at campaign startup");
         }
         // Story-only leaders (no starting object) still carry their authored price reductions: the plot places them later.
         for (const auto* leader : {"Emperor_Palpatine", "Mon_Mothma"}) {
@@ -2295,6 +2388,20 @@ void installed_guard_load_notes(bool production_guard = false) {
         }
     }
 }
+// WGEP-27 / PU-14: the Max_Build_Queue reader. Stock omits the tag (code default 5, WPR-30); an authored value is the cap.
+void galactic_queue_cap_constant() {
+    const auto cap = [](std::optional<std::string_view> text) { return cp::galactic_human_queue_cap(text); };
+    expect(cap(std::nullopt) && cap(std::nullopt).value() == 5, "an omitted Max_Build_Queue keeps the code default 5");
+    expect(cap(std::string_view("")) && cap(std::string_view("")).value() == 5 && cap(std::string_view("TBD")) && cap(std::string_view("TBD")).value() == 5,
+        "an empty or TBD placeholder is an omitted tag");
+    expect(cap(std::string_view("3")) && cap(std::string_view("3")).value() == 3, "an authored 3 caps at 3");
+    expect(cap(std::string_view(" 12 ")) && cap(std::string_view(" 12 ")).value() == 12 && cap(std::string_view("+7")) && cap(std::string_view("+7")).value() == 7,
+        "whitespace and a plus sign are read as the retail integer parser reads them");
+    expect(cap(std::string_view("62")) && cap(std::string_view("62")).value() == 62, "the largest supported cap");
+    expect(cap(std::string_view("2.5")) && cap(std::string_view("2.5")).value() == 2, "a fraction reads as its integer part, as the tactical reader does");
+    for (const char* bad : {"0", "-1", "63", "1000000", "abc"})
+        expect(!cap(std::string_view(bad)), std::string("Max_Build_Queue ") + bad + " is refused, not silently clamped");
+}
 // LSA-17/18: temporary XML overlays exercise the live readers and full campaign root.
 void installed_retail_production_numbers() {
     using Fixed = eawr::sim::math::Fixed;
@@ -2330,10 +2437,12 @@ void installed_retail_production_numbers() {
         const std::regex pattern("<" + tag + "\\b[^>]*>[^<]*</" + tag + "\\s*>", std::regex::icase);
         return std::regex_replace(xml, pattern, "<" + tag + ">" + value + "</" + tag + ">");
     };
-    const auto load = [&](unsigned family, const std::string& value, bool omit_benefits = false) {
+    const auto load = [&](unsigned family, const std::string& value, bool omit_benefits = false, std::string_view queue = {}) {
         auto changed = replace(constants, "Production_Speed_Factor", family == 0 ? value : "1");
         for (unsigned i = 0; i < 5; ++i)
             changed = replace(std::move(changed), "Production_Speed_Mod_Base_Vs_Tech_" + std::to_string(i), family == 1 ? value : "1");
+        // WGEP-27: an authored Max_Build_Queue (stock omits the tag) is the galactic human queue cap.
+        if (!queue.empty()) changed.insert(changed.rfind("</GameConstants"), "<Max_Build_Queue>" + std::string(queue) + "</Max_Build_Queue>");
         write("data/xml/gameconstants.xml", changed);
         write("data/xml/difficultyadjustments.xml", replace(difficulty, "Galactic_Build_Time_Multiplier", family == 2 ? value : "1"));
         for (const auto& [path, original] : faction_files) {
@@ -2486,6 +2595,10 @@ void installed_retail_production_numbers() {
     };
     const auto baseline = load(4, "1");
     expect(baseline.first.production.has_value() && baseline.first.economy_corruption.has_value(), "numeric fixture baseline reaches full production and corruption campaign setup");
+    expect(baseline.first.production->maximum_human_queue == 5, "WGEP-27 stock omits Max_Build_Queue: the human queue cap is the code default 5");
+    const auto queued = load(4, "1", false, "3");
+    expect(queued.first.production && queued.first.production->maximum_human_queue == 3,
+        "WGEP-27 an authored Max_Build_Queue of 3 caps the galactic human queue at 3");
     const auto omitted = load(4, "1", true);
     expect(omitted.first.economy_corruption && std::all_of(omitted.first.economy_corruption->players.begin(), omitted.first.economy_corruption->players.end(),
         [](const auto& player) { return !player.benefits; }), "WGS-94 real XML omission defaults the raw economy catalog flag false for playable factions too");
@@ -2943,6 +3056,7 @@ int main(int argc, const char* const argv[]) {
     expect(setenv("EAWR_VERIFY_GALACTIC_HASH", "1", 1) == 0, "installed galactic hash verifier enabled");
 #endif
     try {
+        galactic_queue_cap_constant();
         if (argc == 2 && (std::string_view(argv[1]) == "--mp-heroes-tarkin"
                 || std::string_view(argv[1]) == "--mp-hero-protection-live"
                 || std::string_view(argv[1]) == "--authored-protection-source"

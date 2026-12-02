@@ -313,6 +313,8 @@ core::Result<void> select_lan_ai_level(skirmish::SetupSelection& selection, cons
 sim::tactical::TacticalSetup lan_recording_setup(const skirmish::Fixture& fixture, const skirmish::SkirmishStart& start) {
     auto setup = skirmish::recording_setup(fixture, start);
     setup.queue_identities = true;
+    // DC-7 #8374: the host's agreed "cheats permitted" flag is the battle's debug permission (tag 21); absent = off.
+    setup.debug_permitted = fixture.cheats_permitted;
     if (setup.skirmish) {
         setup.departure_policy.emplace();
         for (const auto& slot : setup.skirmish->slots) if (slot.human) setup.departure_policy->humans.push_back(slot.player);
@@ -325,7 +327,7 @@ core::Result<net::LobbyGame> encode_lan_lobby_game(const skirmish::FixtureOption
     }
     std::ostringstream out; out.imbue(std::locale::classic());
     const auto& m = *options.match;
-    out << 3 << ' ' << input_delay << ' ' << options.seed.has_value() << ' ' << options.seed.value_or(0)
+    out << 4 << ' ' << input_delay << ' ' << options.cheats_permitted << ' ' << options.seed.has_value() << ' ' << options.seed.value_or(0)
         << ' ' << options.victory_condition.has_value() << ' ' << static_cast<unsigned>(options.victory_condition.value_or(sim::tactical::VictoryCondition::none))
         << ' ' << m.allow_heroes << ' ' << m.allow_superweapons << ' ' << m.free_starting_units << ' ' << m.pre_built_base
         << ' ' << m.allow_random_events << ' ' << m.credits.raw() << ' ' << m.start_tech << ' ' << m.max_tech
@@ -366,9 +368,9 @@ core::Result<skirmish::FixtureOptions> decode_lan_lobby_game(const net::LobbySna
     skirmish::FixtureOptions result; result.map = snapshot.game.map; result.match.emplace();
     auto& m = *result.match;
     if (!(in >> version)) return bad();
-    if (version != 3) return Result::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice,
+    if (version != 4) return Result::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice,
         "Unsupported skirmish staging options version; all peers must use the same build."));
-    if (!(in >> delay >> seed_given >> seed >> victory_given >> victory >> m.allow_heroes >> m.allow_superweapons >> m.free_starting_units >> m.pre_built_base
+    if (!(in >> delay >> result.cheats_permitted >> seed_given >> seed >> victory_given >> victory >> m.allow_heroes >> m.allow_superweapons >> m.free_starting_units >> m.pre_built_base
         >> m.allow_random_events >> credits >> m.start_tech >> m.max_tech >> m.game_timer >> m.win_integer >> m.auto_resolve >> win
         >> std::quoted(m.win_condition) >> std::quoted(m.tactical_win_condition) >> count)
         || delay == 0 || delay > net::max_input_delay || victory > static_cast<unsigned>(sim::tactical::VictoryCondition::all_enemy_units_destroyed)

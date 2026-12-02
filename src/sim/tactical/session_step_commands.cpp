@@ -907,6 +907,15 @@ core::Result<void> session_detail::Tick::commands() {
             }
             continue;
         }
+        if (const auto* garrison = std::get_if<ScriptGarrisonSpawnPayload>(&command.payload)) {
+            // Lua Set_Garrison_Spawn(flag) (TL-07): the object's own garrison-spawn flag (FL-13), idempotent, no
+            // expiry. A dead or unknown unit is skipped silently. Only the listed object changes, never its squadron.
+            for (const auto id : command.units) {
+                const auto found = staged.find(id);
+                if (found != staged.end()) found->second.state.garrison_enabled = garrison->enabled;
+            }
+            continue;
+        }
         if (const auto* change = std::get_if<ScriptChangeOwnerPayload>(&command.payload)) {
             if (auto applied = lanes.scripted_change_owner(*change, command.units); !applied) return applied;
             continue;

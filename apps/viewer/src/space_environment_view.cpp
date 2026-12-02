@@ -266,7 +266,9 @@ bool EnvironmentView::prepare_head(Node3D& host, const assets::Map& map, const v
                                        : core::Result<tactical::OverviewConstants>::failure(bytes.error());
                 if (constants) {
                     auto overview_constants = constants.value();
-                    if (source.config.overview_clicks) overview_constants.clicks = *source.config.overview_clicks;
+                    if (source.config.halve_overview_clicks) {
+                        overview_constants.clicks = eawr::viewer::owner_overview_clicks(overview_constants.clicks);
+                    }
                     overview_.emplace(overview_constants);
                     overview_status_ = "off";
                 } else {

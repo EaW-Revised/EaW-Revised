@@ -1,5 +1,6 @@
 #include "eawr/net/galactic_adapter.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/sim/tactical/admission.hpp"
 
 #include <algorithm>
@@ -64,8 +65,10 @@ EAWR_GALACTIC_POLICY(TransferFleetMembers, human_wire);
 EAWR_GALACTIC_POLICY(SetFleetPathfinder, human_wire);
 EAWR_GALACTIC_POLICY(BattleSummaryAcknowledge, human_wire);
 EAWR_GALACTIC_POLICY(CorruptionDialogOpened, human_wire);
+EAWR_GALACTIC_POLICY(DebugConsoleCommand, human_wire); // only with agreed permission; verb and class checked in authorize
 EAWR_GALACTIC_POLICY(GuiClick, human_wire); // a seat raises its own HUD click to its own plots (WST-37)
 EAWR_GALACTIC_POLICY(InvasionAccept, human_wire); // the sending seat accepts its own prepared selection (GCMP-04)
+EAWR_GALACTIC_POLICY(StorySpeechDone, human_wire); // a seat's presentation reports the front story speech line finished (WST-109)
 #undef EAWR_GALACTIC_POLICY
 
 void put(Bytes& bytes, std::uint64_t value, unsigned width) {
@@ -277,6 +280,12 @@ core::Result<galactic::GameCommand> GalacticSessionAdapter::authorize(const Seat
     if (!debug_commands_ && (std::holds_alternative<galactic::DebugSetPlanetOwner>(payload)
         || std::holds_alternative<galactic::DebugSetFleetOrbit>(payload)))
         return fail_with<galactic::GameCommand>(session_errors::admission, "debug commands are off in this session");
+    if (const auto* console = std::get_if<galactic::DebugConsoleCommand>(&payload)) {
+        // DC-3 #8377: the same verdict the session and the replay reach, from agreed setup state only (flag and seat table).
+        if (const auto problem = galactic::debug_console_admission_problem(game_->galaxy().setup(), console->verb, console->version,
+                console->args.size()); !problem.empty())
+            return fail_with<galactic::GameCommand>(session_errors::admission, std::string(problem));
+    }
     if (!options_.child_battle_commands && std::holds_alternative<galactic::TacticalLayerCommand>(payload))
         return fail_with<galactic::GameCommand>(session_errors::admission,
             "child battle commands are disabled for this driver");
@@ -380,6 +389,15 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
         if (const auto* nested = std::get_if<galactic::TacticalLayerCommand>(&command.payload);
             nested && game_->battle() && game_->battle()->controller_policy()) {
             namespace tactical = sim::tactical;
+            // #8864 (D11): the child stays at tick zero until every uninvolved human seat has joined a side, and no seat has a
+            // battle view meanwhile. An order sent in that window is refused for that reason, not as a forged route.
+            if (const auto& roles = game_->galaxy().seat_control();
+                roles && roles->battle && !roles->battle->resolved && roles->battle->conflict == nested->conflict) {
+                refused_.push_back(fail_with<void>(session_errors::admission,
+                    "tactical order refused: the battle has not started, a player is still choosing a side").error());
+                tick_commands_.push_back(std::move(command));
+                continue;
+            }
             // Only the sealed executing tick may consult the canonical child.
             // validate() above depends exclusively on the agreed static roster.
             const auto& setup = game_->battle()->initial_setup();

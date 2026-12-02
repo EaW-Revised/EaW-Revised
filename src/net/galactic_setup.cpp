@@ -81,7 +81,7 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
         if (payload.extra_seats[i].player == 0 || (i > 0 && payload.extra_seats[i].peer <= payload.extra_seats[i - 1].peer))
             return refuse<Bytes>(SetupReason::options, "extra seats are one per peer, ascending, on a listed faction");
     Bytes bytes(magic.begin(), magic.end());
-    word(bytes, 4, 4);
+    word(bytes, 6, 4); // v6: #8956 pause-orders flag after the cheats flag; v5: DC-7 #8374 cheats flag; v4 (no flags) still decodes as both off
     text(bytes, roster.campaign); text(bytes, roster.difficulty);
     word(bytes, roster.custom ? 1U : 0U, 1);
     word(bytes, static_cast<std::uint64_t>(roster.credits), 8);
@@ -89,6 +89,8 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
     word(bytes, static_cast<std::uint64_t>(roster.maximum_tech), 8);
     word(bytes, roster.allow_heroes ? 1U : 0U, 1);
     word(bytes, roster.vote_timeout_seconds, 4);
+    word(bytes, roster.cheats_permitted ? 1U : 0U, 1);
+    word(bytes, roster.pause_orders ? 1U : 0U, 1);
     word(bytes, payload.command_quota, 4); word(bytes, payload.byte_quota, 4);
     word(bytes, roster.players.size(), 4);
     for (const auto& player : roster.players) {
@@ -127,10 +129,13 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
     GalacticSetupPayload payload;
     auto& roster = payload.roster;
     std::uint64_t version{}, credits{}, start{}, maximum{}, quota_commands{}, quota_bytes{}, count{}, vote_timeout{};
-    if (!reader.word(version, 4) || version != 4 || !reader.text(roster.campaign, gc::mp_roster_max_text)
+    if (!reader.word(version, 4) || (version != 4 && version != 5 && version != 6) || !reader.text(roster.campaign, gc::mp_roster_max_text)
         || !reader.text(roster.difficulty, gc::mp_roster_max_text) || !reader.flag(roster.custom)
         || !reader.word(credits, 8) || !reader.word(start, 8) || !reader.word(maximum, 8)
-        || !reader.flag(roster.allow_heroes) || !reader.word(vote_timeout, 4) || !reader.word(quota_commands, 4) || !reader.word(quota_bytes, 4)
+        || !reader.flag(roster.allow_heroes) || !reader.word(vote_timeout, 4)
+        || (version >= 5 && !reader.flag(roster.cheats_permitted)) // v4 has no cheats byte: off
+        || (version >= 6 && !reader.flag(roster.pause_orders)) // v4/v5 have no pause-orders byte: off
+        || !reader.word(quota_commands, 4) || !reader.word(quota_bytes, 4)
         || !reader.word(count, 4) || count > gc::galactic_max_players) return malformed();
     roster.credits = static_cast<std::int64_t>(credits);
     roster.starting_tech = static_cast<std::int64_t>(start);
@@ -188,6 +193,13 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
     // Encoding validates roster enum values; comparison then enforces canonical bytes.
     auto encoded = encode_galactic_setup(payload);
     if (!encoded) return Result::failure(encoded.error());
+    if (version < 6) { // the v4/v5 bytes are the v6 bytes without the pause-orders byte (off), v4 also without the cheats byte (off)
+        const auto cheats_at = magic.size() + 4 + 4 + roster.campaign.size() + 4 + roster.difficulty.size() + 1 + 24 + 1 + 4;
+        auto& bytes = encoded.value();
+        bytes[magic.size()] = static_cast<std::uint8_t>(version);
+        bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(cheats_at + 1)); // the pause-orders byte
+        if (version == 4) bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(cheats_at)); // the cheats byte
+    }
     if (!std::equal(input.begin(), input.end(), encoded.value().begin(), encoded.value().end())) return malformed();
     return Result::success(std::move(payload));
 }

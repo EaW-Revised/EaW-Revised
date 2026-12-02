@@ -195,6 +195,7 @@ struct SpaceFootprint final {
 // A map object type's footprint and, for a solid asteroid, its immutable FD-10 geometry.
 struct ObstacleType final {
     std::string id;
+    AuthoredSource source; // #9052: the type's own definition, for load notes; not part of the content identity
     std::string xml_type;
     std::string space_layer;
     std::optional<Fixed> scale_factor;

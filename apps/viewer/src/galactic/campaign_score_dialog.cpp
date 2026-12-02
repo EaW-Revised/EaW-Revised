@@ -230,7 +230,13 @@ void CampaignScoreDialog::refresh() {
         else if (id == "IDC_VICTORY_LIST") {
             if (auto* list = Object::cast_to<ItemList>(control)) {
                 list->clear();
-                const auto text = captions_.list_key.empty() ? std::string{} : style_.text(captions_.list_key);
+                auto text = captions_.list_key.empty() ? std::string{} : style_.text(captions_.list_key);
+                if (view_ && view_->cheated) {
+                    // DC-3 #8377: a game that used a debug command says so on its result screen.
+                    auto line = style_.text("TEXT_EAWR_CHEATS_VICTORY");
+                    if (line.empty() || line == "TEXT_EAWR_CHEATS_VICTORY") line = "Cheats were used in this game.";
+                    text += (text.empty() ? std::string{} : std::string(1, char{10})) + line;
+                }
                 for (const auto& line : wrap_lines(*list, text)) {
                     const auto index = list->add_item(String::utf8(line.c_str()));
                     list->set_item_selectable(index, false);

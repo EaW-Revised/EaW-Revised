@@ -1,4 +1,5 @@
 #include "ability_ruins_support.hpp"
+#include "eawr/campaign/tactical_return.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/hero_action_views.hpp"
 
@@ -184,15 +185,57 @@ void transport_container(const eawr::sim::PartitionExecutor& pool, std::vector<s
     expect(effects.size() == 1 && effects[0].source_type == 1000,
         "effect metadata comes from the contained bearer, never the supplied transport");
 }
+// WGM-136: a successful due hero placement notifies only the observing owner, naming the scheduled type and
+// destination; a refused placement and an unobserved owner publish nothing. Runtime feedback never moves the hash.
+void hero_respawn_notice(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const gc::PlayerId owner : {gc::PlayerId{2}, gc::PlayerId{1}}) for (const bool accept : {false, true}) {
+        const auto config = destroy_setup();
+        const auto site = std::find_if(config.planets.begin(), config.planets.end(), [&](const auto& row) { return row.owner == owner; });
+        expect(site != config.planets.end(), "the fixture gives the hero owner a planet");
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) {
+            if (notice.kind == gc::GalacticFeedbackNotice::Kind::hero_respawned) notices.push_back(notice);
+        });
+        eawr::campaign::TacticalReturnState pending;
+        pending.heroes = {gc::HeroReturnRecord{9001, weapon_type, 0, owner, owner == 1 ? gc::PlayerId{2} : gc::PlayerId{1}, site->id, 0}};
+        take(game.restore_return_state(eawr::campaign::encode_tactical_return_state(pending)));
+        game.set_hero_placement([accept](const auto&, const auto) { return eawr::core::Result<bool>::success(accept); });
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        if (owner == 2 && accept)
+            expect(notices.size() == 1 && notices[0].player == 2 && notices[0].planet == site->id
+                && notices[0].source_type == weapon_type, "an observed owner's placed hero publishes one scheduled-type notice");
+        else expect(notices.empty(), "refused placements and unobserved owners publish no respawn notice");
+        expect(game.return_state().heroes.empty() == accept, "the notice follows the placement outcome exactly");
+        if (owner != 2 || !accept) continue;
+        // Not on load: a save made after the placement restores the placed hero, and neither the load nor the
+        // following steps request the cue again.
+        const auto ids = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, ids));
+        auto fresh = take(cp::load_game_checkpoint(saved, ids, {}, pool));
+        std::vector<gc::GalacticFeedbackNotice> reloaded;
+        fresh.session.set_feedback_notice_handler([&](const auto& notice) {
+            if (notice.kind == gc::GalacticFeedbackNotice::Kind::hero_respawned) reloaded.push_back(notice);
+        });
+        fresh.session.set_hero_placement([](const auto&, const auto) { return eawr::core::Result<bool>::success(true); });
+        for (int i = 0; i < 5; ++i) {
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            expect(take(fresh.session.step(pool)).state_hash.get() == hashes.back(), "the loaded continuation equals the uninterrupted state");
+        }
+        expect(reloaded.empty() && notices.size() == 1 && fresh.session.return_state().heroes.empty(),
+            "a loaded save never replays the respawn cue; the uninterrupted session requests none again either");
+    }
+}
 } // namespace
 int case_galactic_ability_destruction_tests() {
     try {
         command_round_trip();
         std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1);
         destroyed(one, baseline); contested(one, baseline); admission(one, baseline); transport_container(one, baseline);
+        hero_respawn_notice(one, baseline);
         for (std::size_t count : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;
             destroyed(workers, hashes); contested(workers, hashes); admission(workers, hashes); transport_container(workers, hashes);
+            hero_respawn_notice(workers, hashes);
             expect(hashes == baseline, "destruction command, contested refusal, ruins and restore hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -276,7 +276,7 @@
       "id": 28,
       "name": "XYAligned",
       "family": "renderer",
-      "occurrences": 366,
+      "occurrences": 346,
       "occurrence_basis": "inferred V1 conversion plus encoded V2 IDs",
       "status": "metadata-only",
       "reason": "RenderingServer adapter and visual comparison are deferred"
@@ -492,7 +492,7 @@
       "id": 52,
       "name": "Kites",
       "family": "renderer",
-      "occurrences": 834,
+      "occurrences": 854,
       "occurrence_basis": "inferred V1 conversion plus encoded V2 IDs",
       "status": "metadata-only",
       "reason": "RenderingServer adapter and visual comparison are deferred"

@@ -9,6 +9,7 @@
 // no autofire; a request only adds a report line). #76 implements them over the session's snapshot
 // and its ability commands; nothing here changes then.
 
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
@@ -117,9 +118,10 @@ inline constexpr float card_mark_scale = 0.75F;      // AB-08
 [[nodiscard]] std::optional<AbilityRequest> ability_click(const AbilityButton& button, bool right,
                                                           const AbilityState& state);
 
-// AB-10: the ability FoC's default key map binds to a key (an upper-case letter, or `[`, `]`, `;`,
-// `'`, `,`, `.`, `/` and `\`) with exactly these modifiers; nothing when it binds none.
-[[nodiscard]] std::optional<std::uint32_t> ability_hotkey(char key, Modifiers modifiers) noexcept;
+// AB-10: the ability whose key-map row (docs/ui/keyboard-map.md, the AB-10 rows) answers to `chord` in the
+// player's map: an override, else the default. Nothing when no ability row does, and nothing for an unbound row
+// (KM-B2): a rebound ability answers on its new chord only.
+[[nodiscard]] std::optional<std::uint32_t> ability_hotkey(const PlayerSettings& settings, const KeyChord& chord) noexcept;
 
 // The stand-in state until #76: every ability of a card unit is ready and off autofire; `overrides`
 // stages other states per card unit and ability (the gallery and the eye-check runs).

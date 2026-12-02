@@ -64,6 +64,7 @@ struct UnitType final {
     // Position in the type table: the object's file in registry order, then its place in the file.
     // The AI's category teams enumerate in this order (PL-20); it is not part of the content identity.
     std::uint64_t table_order{};
+    AuthoredSource source; // #9052: the type's own definition, for load notes; not part of the content identity
     UnitKind kind{UnitKind::ship};
     std::string campaign_ship_class; // WGT-45: opt-in Ship_Class, independent of movement layer
     bool campaign_hyperspace{};      // WSL-16a: opt-in Hyperspace tag; a station-spawned ship with it arrives by hyperspace
@@ -455,6 +456,15 @@ struct UnitTables final {
     std::vector<Unresolved> unresolved;
     std::vector<Unresolved> notes;
     std::vector<HardpointHealthDefault> hardpoint_health_defaults;
+    // #9052: where GameConstants and each of its read scalars were authored, for load notes. Diagnostic
+    // provenance only; excluded from canonical content and replay identity.
+    struct ConstantSource final {
+        std::string tag;
+        AuthoredSource source;
+        bool operator==(const ConstantSource&) const = default;
+    };
+    AuthoredSource constants_file;
+    std::vector<ConstantSource> constant_sources;
     std::vector<InputFile> inputs; // XML and ALO files read, sorted by path
     UnitNameIndex unit_names; // derived from `units` by the loader; see UnitNameIndex
 

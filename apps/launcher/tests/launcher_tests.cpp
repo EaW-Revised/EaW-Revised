@@ -978,7 +978,7 @@ void test_flow_launch_loop() {
         if (f.runner.calls == 1) {
             CHECK(std::find(args.begin(), args.end(), L"--eawr-launch-loop") != args.end());
             write_file(request, R"({"action":"launch-profile","profile":"sample"})");
-        } else if (f.runner.calls == 2 || f.runner.calls == 4 || f.runner.calls == 5) {
+        } else if (f.runner.calls >= 2 && f.runner.calls <= 4) {
             auto flag = std::find(args.begin(), args.end(), L"--eawr-mod-profile");
             CHECK(flag != args.end() && flag + 1 != args.end() && *(flag + 1) == profile.wstring());
             auto render = std::find(args.begin(), args.end(), L"--render-thread");
@@ -988,7 +988,7 @@ void test_flow_launch_loop() {
             CHECK(load_state(f.user_data).last_profile == std::optional<std::string>("sample"));
             CHECK(load_state(f.user_data).game_root && same_location(*load_state(f.user_data).game_root, f.game));
             const auto depth = std::find(args.begin(), args.end(), L"--eawr-depth-prepass");
-            if (f.runner.calls == 4) {
+            if (f.runner.calls == 3) {
                 CHECK(depth != args.end() && depth + 1 != args.end() && *(depth + 1) == L"off");
                 write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.depth_prepass=1\n");
                 write_file(request, R"({"action":"launch-profile","profile":"sample"})");
@@ -996,19 +996,16 @@ void test_flow_launch_loop() {
                 CHECK(depth == args.end());
                 if (f.runner.calls == 2) {
                     write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.depth_prepass=0\n");
-                    write_file(request, R"({"action":"open-manager"})");
+                    write_file(profile, profile_json("separate"));
+                    write_file(request, R"({"action":"launch-profile","profile":"sample"})");
                 }
             }
-        } else if (f.runner.calls == 3) {
-            CHECK(args[1] == (f.package / "launcher").wstring());
-            write_file(profile, profile_json("separate"));
-            write_file(request, R"({"action":"launch-profile","profile":"sample"})");
         } else {
             CHECK(false);
         }
     };
     CHECK(f.run(options) == kExitOk);
-    CHECK(f.runner.calls == 5);
+    CHECK(f.runner.calls == 4);
     CHECK(!fs::exists(request));
     // Remembering a profile never changes a plain EAWR start.
     options.mods = false;
@@ -1016,7 +1013,7 @@ void test_flow_launch_loop() {
         CHECK(std::find(f.runner.args.begin(), f.runner.args.end(), L"--eawr-mod-profile") == f.runner.args.end());
     };
     CHECK(f.run(options) == kExitOk);
-    CHECK(f.runner.calls == 6);
+    CHECK(f.runner.calls == 5);
 }
 
 void test_stale_running_state_at_start() {
@@ -1195,12 +1192,13 @@ void test_gpu_reset_and_update_handoff() {
 }
 
 void test_flow_launch_loop_invalid() {
-    const std::string oversized_request = std::string(R"({"action":"open-manager","pad":")")
+    const std::string oversized_request = std::string(R"({"action":"launch-profile","profile":"sample","pad":")")
         + std::string(65536, ' ') + R"("})";
     CHECK(oversized_request.size() > 64 * 1024);
     CHECK(parse_json(oversized_request).has_value());
     const std::vector<std::string> requests = {
         "", "{", "[]", "null", "{}", R"({"action":7})", R"({"action":"unknown"})",
+        R"({"action":"open-manager"})",   // retired: the game never asks for the manager
         R"({"action":"launch-profile"})", R"({"action":"launch-profile","profile":2})",
         R"({"action":"launch-profile","profile":"../escape"})",
         R"({"action":"launch-profile","profile":"CON"})",
@@ -1336,9 +1334,11 @@ void test_flow_launch_loop_guard_and_failure() {
     write_file(f.package / "launcher/project.godot", "manager");
     write_file(f.package / "eawr_mods_service.exe", "service");
     const auto request = f.user_data / "launcher/next-action.json";
+    write_file(f.user_data / "mods/profiles/sample.json",
+        R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":"safe"}})");
     f.runner.on_run = [&] {
         CHECK(!fs::exists(request));
-        write_file(request, R"({"action":"open-manager"})");
+        write_file(request, R"({"action":"launch-profile","profile":"sample"})");
     };
     CHECK(f.run(options) == kExitError);
     CHECK(f.runner.calls == 17);
@@ -1367,8 +1367,7 @@ void test_flow_launch_loop_long_sessions_and_unclearable_request() {
     f.runner.on_run = [&] {
         CHECK(!fs::exists(request));
         if (f.runner.calls < 36) {
-            write_file(request, f.runner.calls % 2 == 1 ? R"({"action":"open-manager"})"
-                : R"({"action":"launch-profile","profile":"sample"})");
+            write_file(request, R"({"action":"launch-profile","profile":"sample"})");
         }
     };
     CHECK(f.run(options) == kExitOk); // real game sessions do not exhaust the restart guard
@@ -2033,7 +2032,7 @@ void test_flow_instance_two() {
     write_file(f.viewer_data / "eawr-profile.cfg", "eawr-profile 1\nplayer.name=Cy\n");
     // Files of instance 1 that instance 2 must never touch or delete.
     const fs::path primary_launcher = f.user_data / "launcher";
-    write_file(primary_launcher / "next-action.json", "{\"action\":\"open-manager\"}");
+    write_file(primary_launcher / "next-action.json", "{\"action\":\"launch-profile\",\"profile\":\"one\"}");
     write_file(primary_launcher / "front-end-report.json", "{\"status\":\"ok\"}");
     write_file(primary_launcher / "game-running.json", "{\"profile\":\"one\",\"pid\":4}");   // PID 4: alive
     write_file(primary_launcher / "launch-result.json", "{\"status\":\"finished\"}");
@@ -2082,7 +2081,7 @@ void test_flow_instance_two() {
     CHECK(read_file(f.viewer_data / "eawr-settings.cfg") == "eawr-settings 1\nvideo.windowed=0\n");   // the primary is untouched
 
     // Instance 1's files are exactly as before.
-    CHECK(read_file(primary_launcher / "next-action.json") == "{\"action\":\"open-manager\"}");
+    CHECK(read_file(primary_launcher / "next-action.json") == "{\"action\":\"launch-profile\",\"profile\":\"one\"}");
     CHECK(read_file(primary_launcher / "front-end-report.json") == "{\"status\":\"ok\"}");
     CHECK(read_file(primary_launcher / "game-running.json") == "{\"profile\":\"one\",\"pid\":4}");
     CHECK(read_file(primary_launcher / "launch-result.json") == "{\"status\":\"finished\"}");
@@ -2385,7 +2384,7 @@ void test_flow_instance_with_manager() {
     write_file(f.package / "eawr_mods_service.exe", "service");
     write_file(f.user_data / "mods/profiles/sample.json", kSampleProfile);
     const fs::path inst = f.user_data / "instances" / "2";
-    write_file(f.user_data / "launcher/next-action.json", "{\"action\":\"open-manager\"}");   // the first window's
+    write_file(f.user_data / "launcher/next-action.json", "{\"action\":\"launch-profile\",\"profile\":\"one\"}");   // the first window's
     f.runner.on_monitored = [&](const auto& poll, const auto& started) {
         if (poll) {
             CHECK(!f.runner.current_appdata);   // the manager child
@@ -2405,7 +2404,7 @@ void test_flow_instance_with_manager() {
     };
     CHECK(f.run(options) == kExitOk);
     CHECK(f.runner.calls == 2);
-    CHECK(read_file(f.user_data / "launcher/next-action.json") == "{\"action\":\"open-manager\"}");
+    CHECK(read_file(f.user_data / "launcher/next-action.json") == "{\"action\":\"launch-profile\",\"profile\":\"one\"}");
     CHECK_CONTAINS(read_file(inst / "launcher/launch-result.json"), "\"status\":\"finished\"");
 }
 

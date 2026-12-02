@@ -35,6 +35,9 @@ private:
 struct Tokens { std::vector<std::string> values; std::string error; };
 [[nodiscard]] Tokens tokenize(std::string_view line);
 [[nodiscard]] const std::vector<Command>& core_commands();
+struct RetailAlias { std::string_view alias, command, argument; unsigned contexts; };
+[[nodiscard]] const std::vector<RetailAlias>& retail_aliases();
+[[nodiscard]] const RetailAlias* find_retail_alias(std::string_view name, unsigned contexts);
 [[nodiscard]] const Command* find_command(const std::vector<Command>& commands, std::string_view name);
 [[nodiscard]] bool permitted(const Command& command, Context context, bool multiplayer, bool host_cheats, unsigned humans);
 

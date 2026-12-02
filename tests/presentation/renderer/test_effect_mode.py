@@ -218,7 +218,7 @@ def scan_corpus(game_root: pathlib.Path, mod_root: pathlib.Path | None) -> dict:
                     if child_kind == 2 and not child_group:
                         props = {item[0]: item for item in inventory.minis(data, child_begin, child_end)}
                 value = lambda key, default=0: inventory.scalar(data, props.get(key, (0, 0, 0)), default)
-                family = (38 if value(0x3B) else 28 if value(0x2E) else 52 if value(0x41) else 22)
+                family = (38 if value(0x3B) else 52 if value(0x41) else 28 if value(0x2E) else 22)  # PS-54
                 blend = value(0x04, 1)
                 families[family] += 1
                 selectors[blend] += 1

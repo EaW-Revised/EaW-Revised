@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import subprocess
+import shutil
 import tempfile
 import unittest
 
@@ -190,8 +191,8 @@ func _process(delta):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-ground-overview-"))
         fonts = directory / "fonts"
         extract(locate_executable(pathlib.Path(support.GAME_ROOT)), fonts, False, False)
-        report, capture, before, probe, driver = [directory / name for name in
-            ["report.json", "capture.png", "before.png", "probe.json", "driver.gd"]]
+        report, capture, before, probe, driver, held_probe, held_picture = [directory / name for name in
+            ["report.json", "capture.png", "before.png", "probe.json", "driver.gd", "held-ground-slots.json", "held.png"]]
         driver.write_text('''extends SceneTree
 var elapsed = 0.0
 var frame = 0
@@ -244,6 +245,19 @@ func locate():
     var file = FileAccess.open(%s, FileAccess.WRITE)
     file.store_string(JSON.stringify(evidence))
     file.close()
+func held_probe():
+    # #8553 / GFDH-04: the empty ground controls lit while the overview ground stack is held, and a picture of them.
+    var found = []
+    for node in current_scene.find_children("ground_presence_*", "TextureButton", true, false):
+        if node.is_visible_in_tree() and node.self_modulate.a8 == 128:
+            var rect = node.get_global_rect()
+            var tint = node.self_modulate
+            found.append({"name":node.name, "rect":[rect.position.x, rect.position.y, rect.size.x, rect.size.y],
+                "tint":[tint.r8, tint.g8, tint.b8, tint.a8]})
+    var file = FileAccess.open(%s, FileAccess.WRITE)
+    file.store_string(JSON.stringify(found))
+    file.close()
+    viewport.get_texture().get_image().save_png(%s)
 func _process(delta):
     elapsed += delta
     if elapsed < 1.5: return false
@@ -259,6 +273,7 @@ func _process(delta):
     if frame == 90: mouse(source, true)
     if frame == 94: motion(source + Vector2(24, 0), true)
     if frame == 98: motion(target, true)
+    if frame == 99: held_probe()
     if frame == 100: mouse(target, false)
     if frame == 160:
         viewport.get_texture().get_image().save_png(%s)
@@ -266,7 +281,7 @@ func _process(delta):
         quit()
     return false
 ''' % (json.dumps("ground_presence_102" if transfer else "fleet_presence_101_0"),
-            *(json.dumps(str(path).replace("\\", "/")) for path in [probe, before, capture])), encoding="utf-8")
+            *(json.dumps(str(path).replace("\\", "/")) for path in [probe, held_probe, held_picture, before, capture])), encoding="utf-8")
         result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
             "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
             "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", "ground-transfer" if transfer else "ground-launch-move",
@@ -280,6 +295,18 @@ func _process(delta):
         self.assertTrue(evidence["ground"] and evidence["orbit"], evidence)
         for point in [evidence["source"], evidence["target"]]:
             self.assertTrue(0 < point[0] < 1280 and 0 < point[1] < 720, evidence)
+        # GFDH-04: the held overview ground stack lights the empty ground control of the allied planets it reaches that have
+        # no ground stack of their own (local faction colour, alpha 128); the picture is kept for the eye check.
+        lit = json.loads(held_probe.read_text(encoding="utf-8"))
+        print("EAWR #8553 held ground slots:", json.dumps(lit))
+        if not transfer:
+            self.assertTrue(lit, "a held ground stack lights the ground control of the planets it reaches")
+        self.assertTrue(all(row["tint"][3] == 128 and row["tint"][:3] != [25, 85, 151] for row in lit), lit)
+        if transfer:
+            self.assertNotIn("ground_presence_102", [row["name"] for row in lit], "a planet with its own ground stack lights none")
+        keep = os.environ.get("EAWR_LAN_LOBBY_CAPTURE_DIR")
+        if keep:
+            shutil.copy(held_picture, pathlib.Path(keep) / ("gc8553-held-ground-" + ("transfer" if transfer else "launch") + ".png"))
         data = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(data["map_input"]["selected"], 101)
         self.assertEqual(data["ground_hud"]["launch_orders"], 1, data["ground_hud"])

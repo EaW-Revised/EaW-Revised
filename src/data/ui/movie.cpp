@@ -81,7 +81,7 @@ struct Declaration {
 bool authored_true(const std::string& value) {
     return detail::iequals(value, "true") || detail::iequals(value, "yes") || value == "1";
 }
-core::Result<Declaration> declaration(const vfs::Vfs& filesystem, const std::string_view name) {
+core::Result<Declaration> declaration(const vfs::Vfs& filesystem, const std::string_view name, bool allow_empty = false) {
     const std::string registry(movies_xml_path);
     const auto record = filesystem.stat(registry);
     const auto bytes = filesystem.open(registry);
@@ -108,7 +108,7 @@ core::Result<Declaration> declaration(const vfs::Vfs& filesystem, const std::str
 
     Declaration found;
     found.file = child_text(selected, "Movie_File");
-    if (found.file.empty()) {
+    if (found.file.empty() && !allow_empty) {
         return core::Result<Declaration>::failure(failure(diagnostic_codes::movie_file,
             "movie \"" + std::string(name) + "\" names no Movie_File", registry, record.value().source_id).error());
     }
@@ -122,6 +122,13 @@ core::Result<Declaration> declaration(const vfs::Vfs& filesystem, const std::str
 
 core::Result<MovieDefinition> resolve_movie_definition(const vfs::Vfs& filesystem, const std::string_view name) {
     auto found = declaration(filesystem, name);
+    if (!found) return core::Result<MovieDefinition>::failure(found.error());
+    return core::Result<MovieDefinition>::success(MovieDefinition{
+        std::string(name), std::move(found.value().file), found.value().cannot_skip, found.value().has_credits});
+}
+
+core::Result<MovieDefinition> resolve_startup_movie(const vfs::Vfs& filesystem, const std::string_view name) {
+    auto found = declaration(filesystem, name, true);
     if (!found) return core::Result<MovieDefinition>::failure(found.error());
     return core::Result<MovieDefinition>::success(MovieDefinition{
         std::string(name), std::move(found.value().file), found.value().cannot_skip, found.value().has_credits});

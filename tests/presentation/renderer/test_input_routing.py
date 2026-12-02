@@ -117,6 +117,17 @@ class InputRoutingStructure(unittest.TestCase):
             self.assertNotIn("TacticalSession", text, path)
             self.assertNotIn(".submit(", text, path)
 
+    def test_world_keys_read_the_key_map(self):
+        # #9031: the stop hotkey and the battle keys compare the pressed chord with the key map, not KEY_* literals.
+        routing = (SRC / "input_routing_mode.cpp").read_text(encoding="utf-8")
+        self.assertIn('ui::effective_key(state.keys, "STOP") == key_map_chord(*key)', routing)
+        self.assertNotIn("get_keycode() == KEY_S", routing)
+        battle = (SRC / "battle_input_commands.cpp").read_text(encoding="utf-8")
+        self.assertIn("ui::battle_key(settings, chord)", battle)
+        self.assertIn("ui::ability_hotkey(settings, chord)", battle)
+        for literal in ("KEY_INSERT", "KEY_0)", "KEY_M)", "KEY_T)", "KEY_G)"):
+            self.assertNotIn(literal, battle)
+
     def test_the_mode_and_sources_are_in_the_build(self):
         build = source_text("apps/viewer/CMakeLists.txt")
         for source in ("src/input_routing_mode.cpp", "src/presentation/godot/ui/input_routing.cpp",
@@ -157,11 +168,16 @@ class InputRoutingRuntime(unittest.TestCase):
         self.assertGreaterEqual(result["cancels"], 2)
         commands = result["commands"]
         self.assertEqual([(c["origin"], c["verb"]) for c in commands],
-                         [("hud_button", "stop"), ("world_click", "move"), ("hotkey", "stop"), ("hud_button", "move")])
+                         [("hud_button", "stop"), ("world_click", "move"), ("hotkey", "stop"), ("hud_button", "move"),
+                          ("hotkey", "stop")])
         strip = lambda c: {k: v for k, v in c.items() if k not in ("tick", "sequence", "origin")}  # noqa: E731
         self.assertEqual(strip(commands[0]), strip(commands[2]), "HUD Stop and the stop hotkey differ")
         self.assertEqual(strip(commands[1]), strip(commands[3]), "a world right click and HUD move mode differ")
-        self.assertEqual([c["sequence"] for c in commands], [0, 1, 2, 3])
+        # #9031: the stop hotkey reads the key map: rebound to J it stops on J only, unbound on neither key.
+        self.assertEqual(strip(commands[2]), strip(commands[4]), "the rebound stop key differs from the stop hotkey")
+        for name in ("a rebound stop key stops and the old one does not", "an unbound stop key stops on neither key"):
+            self.assertIn(name, names)
+        self.assertEqual([c["sequence"] for c in commands], [0, 1, 2, 3, 4])
 
 
 if __name__ == "__main__":

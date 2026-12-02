@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace eawr::platform {
 
@@ -37,6 +38,8 @@ public:
     [[nodiscard]] core::Result<std::optional<bool>> visit(const sim::tactical::TacticalSnapshot&) override;
     [[nodiscard]] core::Result<std::string> save() override;
     [[nodiscard]] core::Result<void> load(std::string_view) override;
+    [[nodiscard]] std::vector<script::authoritative::ScriptCommand> share_globals(script::authoritative::GlobalValueReader) override;
+    [[nodiscard]] std::vector<script::authoritative::ScriptCommand> take_global_writes() override;
     [[nodiscard]] core::Result<void> observe(const sim::tactical::TacticalSnapshot& snapshot);
     [[nodiscard]] core::Result<std::string> query(sim::tactical::PlayerId player, std::string_view control);
     [[nodiscard]] std::uint64_t pumps() const noexcept;

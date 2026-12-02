@@ -84,6 +84,10 @@ std::vector<Name> command_names(const ConsoleHost& host) {
         const std::string help = host.text(command.help_key);
         names.push_back({command.name, help, id});
         for (const auto& alias : command.aliases) names.push_back({alias, help, id});
+        for (const auto& alias : retail_aliases()) {
+            if (alias.command == command.name && (alias.contexts & static_cast<unsigned>(host.context())) != 0)
+                names.push_back({std::string(alias.alias), help, id});
+        }
         ++id;
     }
     return names;
@@ -219,9 +223,14 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
                 const Command& item = *entry;
                 if (!permitted(item, host.context(), host.multiplayer(), host.host_cheats(), host.humans())) continue;
                 std::string row = "  " + item.name;
-                if (!item.aliases.empty()) {
+                auto aliases = item.aliases;
+                for (const auto& alias : retail_aliases()) {
+                    if (alias.command == item.name && (alias.contexts & static_cast<unsigned>(host.context())) != 0)
+                        aliases.emplace_back(alias.alias);
+                }
+                if (!aliases.empty()) {
                     row += " (";
-                    for (std::size_t at = 0; at < item.aliases.size(); ++at) row += (at == 0 ? "" : ", ") + item.aliases[at];
+                    for (std::size_t at = 0; at < aliases.size(); ++at) row += (at == 0 ? "" : ", ") + aliases[at];
                     row += ")";
                 }
                 emit(host, Level::info, row + "  " + host.text(item.help_key));

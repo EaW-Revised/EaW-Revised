@@ -9,14 +9,17 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace eawr::platform {
 
 // The names every scoring host (the battle one and the campaign one) answers for the mounted scoring module.
 // The original runs the scoring script in its normal game Lua environment, so a mod's Base_Definitions may
 // find a declared object type by a variable name, keep GlobalValues and look a player up before any battle or
-// campaign exists. The host supplies what differs (its handle kinds and id spaces); the environment owns the
-// scoring-local GlobalValue registry, which never reaches battle, AI or campaign state.
+// campaign exists. The host supplies what differs (its handle kinds and id spaces). The environment keeps the
+// GlobalValue registry the scoring script builds before a game registry exists; once the game's owner shares its
+// registry (share(), L-55: one store for every script in the game) the environment reads that one and stages its
+// writes for the owner to commit.
 //
 // Bound: Find_Object_Type, Find_Player, Get_Game_Mode, GlobalValue.Get, GlobalValue.Set.
 // Inert (nil, never an error; presentation only): GUI_Component_Enable, GUI_Component_Visibility.
@@ -57,13 +60,24 @@ public:
     [[nodiscard]] const Globals& globals() const noexcept { return globals_; }
     [[nodiscard]] script::numeric::LuaNumber allow_ai_fog_reveal() const noexcept { return allow_ai_fog_reveal_; }
 
+    // L-55: from now on GlobalValue.Get reads `reader` (after this environment's own staged writes) and apply() stages
+    // instead of storing. The answer is the registry kept so far as writes in key order; the local registry empties.
+    [[nodiscard]] std::vector<script::authoritative::ScriptCommand> share(script::authoritative::GlobalValueReader reader);
+    [[nodiscard]] bool shared() const noexcept { return static_cast<bool>(shared_); }
+    // The writes staged since the last take, in apply() order; the owner commits them.
+    [[nodiscard]] std::vector<script::authoritative::ScriptCommand> take_writes();
+
     // The registry in the host's continuation text, and its checked read (nothing changes until replace()).
+    // A shared environment keeps no registry, so it writes an empty one.
     void write(std::ostream& out) const;
     [[nodiscard]] static core::Result<Globals> read(std::istream& in, std::uint64_t byte_bound);
     void replace(Globals globals) { globals_ = std::move(globals); }
 
 private:
     Globals globals_;
+    script::authoritative::GlobalValueReader shared_;
+    std::vector<script::authoritative::ScriptCommand> staged_;
+    std::map<std::string, std::optional<script::authoritative::Value>> staged_values_; // read before shared_
     script::numeric::LuaNumber allow_ai_fog_reveal_{1}; // never an AI decision input
 };
 

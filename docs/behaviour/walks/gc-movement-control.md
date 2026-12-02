@@ -499,7 +499,7 @@ bounded HUD consumer below. This is not a retail capture.
 
 | ID | Rule | Source |
 |---|---|---|
-| WGM-136 | A nonnull primary due-placement result for the **local recorded owner** requests `SFXEvent_Hero_Respawned` from the scheduled type when authored, then forwards the selected destination and returned primary result to the HUD hero notification. The HUD requires both identities, obtains the result's original type and requires that type to be a **named hero**. It searches displayed-planet records for the supplied destination and invokes that planet's hero-icon feedback; no match gives no such icon feedback. This HUD helper does not recursively search company/squadron children, select the destination, zoom the camera or enqueue advisor text. Result-container identity, original type and the scheduled type used for sound are distinct provider inputs. The actual icon animation and sound playback remain runtime qualification. AI freestore and human unification follow WGM-132 separately. | debug build GEH-E17/19/20; data GEH-X03; WGUI-89 |
+| WGM-136 | A nonnull primary due-placement result for the **local recorded owner** requests `SFXEvent_Hero_Respawned` from the scheduled type when authored, then forwards the selected destination and returned primary result to the HUD hero notification. The HUD requires both identities, obtains the result's original type and requires that type to be a **named hero**. It searches displayed-planet records for the supplied destination and invokes that planet's hero-icon feedback; no match gives no such icon feedback. This HUD helper does not recursively search company/squadron children, select the destination, zoom the camera or enqueue advisor text. Result-container identity, original type and the scheduled type used for sound are distinct provider inputs. The actual icon animation and sound playback remain runtime qualification. **Ours:** the local owner's successful due placement publishes a runtime-only respawn notice (never replay or checkpoint state) naming the scheduled type; the viewer requests that type's cue unattached. The HUD icon feedback is separate and not part of this note. AI freestore and human unification follow WGM-132 separately. | debug build GEH-E17/19/20; data GEH-X03; WGUI-89 |
 
 ### Ready to implement: stock due-hero service
 
@@ -935,10 +935,12 @@ prove production installation or the complete capture chain.
 ### GCMP-06 multiplayer session policy
 
 The live campaign installer injects the vote timeout's 30 Hz duration into the campaign session. The host's
-agreed lobby value wins (5 to 120 s, default 30) (legacy EAWR-6156): every peer carries it in the agreed roster. The default of
-30 s is a deliberate project deviation (owner decision, 2026-11-23): a new room opens at 30 s whatever the mounted
-`Battle_Pending_Timeout_Seconds` authors (retail 15), and the host may set 5 to 120. The constant still applies to setups that did
-not come from a lobby. A resumed save keeps the value it recorded, even outside 5 to 120. Every space conflict with at least one
+agreed lobby value wins (5 to 120 s) (legacy EAWR-6156): every peer carries it in the agreed roster. A new room's default is the
+mounted GameConstants `AutoResolveVoteDefaultTimeOut` (retail 15; a mod overrides it). Owner decision 2026-11-30: the vote reads
+this tag, and the fixed 30 s of owner decision D11 (2026-11-23) is retired; there is no project override. A vote that times out
+chooses `AutoResolveVoteDefaultToTactical` (stock False: Auto-Resolve; a room with `AlwaysBypassAutoResolve` on offers no
+Auto-Resolve and its timed-out vote chooses Begin). A setup that did not come from a lobby keeps the pending-battle
+`Battle_Pending_Timeout_Seconds`; the two retail timers stay separate. A resumed save keeps the value it recorded, even outside 5 to 120. Every space conflict with at least one
 active human side opens session vote 8 for the humans of that side or sides (owner update 10-21;
 a human against an AI side votes alone, the AI side never votes). Owner D10 overrides the retail
 WGM-44/WAR-01 arbitration: Begin against an AI side launches a child tactical battle on every
@@ -969,8 +971,10 @@ preparation data only (no filesystem, clock or local configuration), so all peer
 start or restore refuses to run without its auto-resolver, and a recorded child selection is never re-decided. In a solo game
 the refusal stands as before. An auto-resolver failure still ends the match (follow-up).
 The conflict's tactical seed is shared by all peers. An
-uninvolved human team defaults to spectating, so the deferred role dialog cannot hold that
-AI battle pending. Other callers retain the explicit role-choice flow. Agreed departures and
+uninvolved human seat chooses before the battle starts: join one of its two sides, or stay on the galaxy (a seat with no
+battle player that keeps playing the galaxy and commands nothing in the battle). The countdown holds the child at tick zero
+until every such seat has chosen or the deadline has passed; a seat that has not chosen then takes the one agreed default
+(`battle_join_deadline_default`, owner decision O1, 12-01: it stays on the galaxy). Agreed departures and
 rejoins refresh pending child bindings and the D3/D10 route from the completed tick's live
 session seats before selection, including admissions that were initially one-human tactical.
 An inactive human binding cannot block the replacement AI child, and a conflict with no

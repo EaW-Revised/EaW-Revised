@@ -11,6 +11,20 @@
   command-bar XML (X), existing consumers in `hud_shell.cpp` and
   `tactical_hud_build.cpp`, and HCB-19/31/64's presentation scope.
 
+- **HCB-78 (legacy EAWR-9082):** A command-bar text component without a `Font_Name` draws in the
+  command bar's default font: `Command_Bar_Default_Font_Name` at
+  `Command_Bar_Default_Font_Size` from `GameConstants.xml` (stock EmpireAtWar-Medium 7).
+  FoC keeps one shared default font, made by the first text component built; a text
+  button built first makes it from `Text_Button_Default_Font_Name` / `_Size` instead
+  (stock the same face and size), and a text button without a face re-reads the
+  command bar default name. Here a faceless text button takes the text-button default, modelling the first-button
+  case; other faceless components and missing components take the command bar default
+  (`command_component_font`). A
+  component with a face but no `Font_Point_Size` takes the default size (unverified:
+  FoC keeps the component's own unset size). Open: the production-queue count text
+  (EmpireAtWar-Medium 6) is not yet tied to its component. Evidence: debug build
+  (text component and text button construction, text button display text).
+
 - **HCB-66 (legacy EAWR-6757):** A galactic command-bar button's authored `Scale` resizes
   its artwork only: the art is the normal texture size times `Scale`, centred on the shell bone
   origin plus `Icon_Offset`. The hit rectangle is the shell mesh rectangle moved by the same
@@ -120,7 +134,7 @@
   id, 2 new id) renames the first match in place, resets it to incomplete and keeps its number, suggestion and position.
   `REMOVE_ALL_OBJECTIVES` clears the list. `ENABLE_OBJECTIVE_DISPLAY`: empty shows, integer zero hides, any other integer
   shows. The list, its numbers, the display flag and the counter are story state: they ride the checkpoint (campaign
-  owner format 7), stay outside the state digest like the holocron goals, are applied in a native replay too, and a loaded
+  owner format 7 and later), stay outside the state digest like the holocron goals, are applied in a native replay too, and a loaded
   game republishes the restored list to the HUD. **Screen text:** `SCREEN_TEXT` (1 text id; 2 seconds, default 5, -1 until
   removed; 4 any text removes the line with that id instead of showing it; 5 teletype, 6 colour, 7 style word) is a
   local request: the HUD keeps at most 16 lines, resolves the id through the text database and shows a missing id as
@@ -355,7 +369,7 @@ Paths in this table are relative to `src/presentation/ui/`,
 | HCB-19 | `Text_Planet_tactical` | implemented | `hud_shell.cpp` planet-name style and `tactical_hud` text setter | X, R1/R2 |
 | HCB-20 | `Text_Credits_tactical` | implemented | `hud_shell.cpp`, `production_view.cpp`; live economy text in `map_mode_hud.cpp` | X, R1/R2, P PU-65 |
 | HCB-21 | `Text_Pop_Cap` | missing | Main shell readout under time buttons absent. `r_pop_text` and economy population/cap are available but only shown in the reinforcement pane | X, R1/R2, P PU-21/67 |
-| HCB-22 | `Text_Tactical_Tech` | implemented | Shared XML-authored text model and presenter; hidden in multiplayer space under HCB-61 | X, R3, debug build; HCB-61 |
+| HCB-22 | `Text_Tactical_Tech` | implemented | Shared XML-authored text model and presenter; hidden in multiplayer space under HCB-61, shown in campaign space battles with the allied displayed maximum | X, R3, debug build; HCB-61 |
 | HCB-23 | `radar`, `radar_blip` | implemented | `minimap_view.cpp`, `tactical_hud_build.cpp`, blip projection in `map_mode_hud.cpp`; click look/move and warning marker | X, R1/R2; minimap behavior note |
 | HCB-24 | `s_select_00..23`, `s_health_00..23`, `s_shield_00..23` | implemented | `hud_shell.cpp`, `unit_cards_view.cpp`, `battle_input_cards.cpp`: cards, counts, health/shields, selection | X, R1, S P rules |
 | HCB-25 | `special_border_00..11`, `special_button_00..23` | implemented | `hud_shell.cpp`, `ability_buttons_view.cpp`, `battle_input_cards.cpp`: selection ability presentation and activation | X, R1/R2; ability UI rules |
@@ -677,9 +691,14 @@ these code gates.
   Campaign displayed levels include the faction's
   `Displayed_Tech_Level_Adjustment`; multiplayer displayed levels are raw tech.
   The shared presenter accepts the caller's prepared displayed level and mode.
-  The current space-skirmish caller supplies its published economy level and
-  remains hidden. A future campaign caller must supply the allied maximum and
-  authored adjustment. Evidence: debug build, R3, effective XML.
+  The space-skirmish caller supplies its published economy level and remains
+  hidden. The campaign space-battle caller (the galactic host, at the hand-off)
+  supplies the highest displayed technology among the local player and its allies,
+  each player's internal current technology plus its own faction's adjustment
+  (`allied_displayed_tech`); gameplay keeps the raw value. It is read once when the
+  battle starts, so a technology change made by a story script during the battle
+  does not refresh the label. A LAN/co-op campaign is a multiplayer game: its space
+  battles get no value and keep the label hidden. Evidence: debug build, R3, effective XML.
 - **HCB-62:** The two `No_Shell` timer components are independent top-left
   indicators, not selected-unit-card overlays or authored carrier reserve counts.
   `garrison_respawn_counter` reads the local player's free-garrison waiting

@@ -298,7 +298,7 @@ void auto_return(std::size_t workers) {
     }, [](const auto& row) { return eawr::core::Result<tactical::TacticalContent>::success(content(row)); }, {}, eawr::campaign::ScriptRequirement::none);
     // Explicit fixture outcome: tests the existing journal's confirmed return,
     // not installed auto-resolve combat/AI or terminal campaign acceptance.
-    game.set_auto_resolver([](const auto& row, const auto&, const auto&) {
+    game.set_auto_resolver([](const auto& row, const auto&, const auto&, const auto&) {
         campaign::AutoResolveOutcomeApplication result; result.planet = row.planet; result.planet_type = "FixturePlanet";
         result.invader = row.invader; result.defender = row.defender; result.result.conflict = row.id; result.result.winner = row.invader;
         for (const auto& force : row.forces) {

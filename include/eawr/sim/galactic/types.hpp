@@ -83,8 +83,14 @@ struct SeatControlSetup {
     friend bool operator==(const SeatControlSetup&, const SeatControlSetup&) = default;
 };
 // Join choice of an uninvolved human seat (owner rules D11-D13, legacy #8082): a seat whose faction is not in the battle
-// joins one of the two fighting sides before the battle starts. There is no spectate choice (D13).
-enum class BattleJoinSide : std::uint8_t { pending = 0, first = 1, second = 2 };
+// joins one of the two fighting sides before the battle starts, or stays on the galaxy (`stay_out`): a seat that stays out
+// has no battle player (it commands nothing in the battle and keeps playing the galaxy). The wire value is the enum value
+// (u8); `stay_out` only appears in games started after it was added.
+enum class BattleJoinSide : std::uint8_t { pending = 0, first = 1, second = 2, stay_out = 3 };
+// Owner decision O1 (12-01): a seat that has not chosen when the countdown ends stays out (it is not put on a side). This is
+// the one place the default lives; the session applies it at the deadline (GalacticSession::resolve_battle_roles) and tests
+// exercise both values explicitly.
+inline constexpr BattleJoinSide battle_join_deadline_default = BattleJoinSide::stay_out;
 struct BattleJoin {
     SeatId seat{};
     BattleJoinSide side{BattleJoinSide::pending};
@@ -848,6 +854,8 @@ struct EconomicReduction {
     std::uint32_t category{};
     math::Fixed reduction;
     bool price{}, galaxy_wide{};
+    // WGEP-73/74: absent for planet/explicit primitive profiles; otherwise select the live source owner.
+    std::optional<PlayerId> source_owner{};
     friend bool operator==(const EconomicReduction&, const EconomicReduction&) = default;
 };
 // WGEP-163: authored credit-halt sabotage profile. The duration is the authored

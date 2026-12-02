@@ -25,8 +25,8 @@ every v4 peer.
 
 Code: `src/script/sflua/sflua_sandbox.*` (inside the VM) and
 `include/eawr/script/authoritative/` with `src/script/authoritative/` (scheduler). The
-upstream Lua 5.0.2 `.c` sources stay unmodified; some of their compile wrappers changed.
-`upstream/ltable.cpp` renames upstream `luaH_set` and `luaH_setnum` while including
+upstream Lua 5.0.2 `.c` sources stay unmodified; some of their compile wrappers (in
+`src/script/sflua/upstream/`) changed. `upstream/ltable.cpp` renames upstream `luaH_set` and `luaH_setnum` while including
 `ltable.c` and defines the public names as a sandbox check (protected bindings, read-only
 tables, weak and finalizer keys, identity assignment, sort comparator writes) followed by
 the upstream call; `ltable.c`'s own calls (rehash) keep the upstream functions.

@@ -104,6 +104,11 @@ struct Object final {
     void note_duplicates(Report& report) const;
 };
 
+// #9052: where an XML node was authored, for load notes (diagnostic provenance only).
+[[nodiscard]] AuthoredSource authored_source(const data::SourceLocation& source);
+// The object's own (most-derived) definition.
+[[nodiscard]] AuthoredSource authored_source(const Object& object);
+
 [[nodiscard]] std::optional<Object> resolve(const data::Catalog& catalog, std::string_view id,
                                             data::Category category, std::string_view owner,
                                             std::string_view field, Report& report);

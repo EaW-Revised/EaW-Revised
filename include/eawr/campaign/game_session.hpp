@@ -12,6 +12,7 @@
 #include "eawr/script/authoritative/tactical_bridge.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
 #include "eawr/sim/galactic/commands.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/sim/galactic/replay.hpp"
 #include "eawr/sim/galactic/session.hpp"
 #include "eawr/sim/galactic/snapshot.hpp"
@@ -324,6 +325,13 @@ public:
     using StoryRewardApplier = std::function<core::Result<StoryRewardOutcome>(
         sim::galactic::GalacticSession&, const sim::galactic::story::Triggered&, const sim::PartitionExecutor&)>;
     void set_story_rewards(StoryRewardApplier);
+    // DC-5 #8378: the applier of the campaign-effect debug verbs (money, spawn, kill, tech). It runs once per admitted envelope
+    // at the agreed tick, after the gate and the latch, inside the tick executor; it applies through the trusted writers, which
+    // journal what applied. A step that replays the native journal does not call it. A refusal is a diagnostic, never a failure
+    // of the session. Without an applier those verbs are refused by name.
+    using DebugVerbApplier = std::function<core::Result<void>(
+        sim::galactic::GalacticSession&, const sim::galactic::DebugConsoleCommand&, const sim::PartitionExecutor&)>;
+    void set_debug_verbs(DebugVerbApplier);
     // #6917: the entry the live AI runtime gives the control-switch story reward (a player and an AI player type name; the result is
     // empty when the switch was accepted, else the reason it was not). The slot is shared and filled at install, so the reward provider
     // (bound when the session starts) and the AI runtime meet in either order; empty when no native AI is installed.
@@ -369,6 +377,22 @@ public:
     void set_story_identities(std::map<sim::galactic::PlanetId, std::string> planets,
         std::map<sim::galactic::PlayerId, std::string> factions, std::map<sim::galactic::TypeId, std::string> types = {},
         std::set<sim::galactic::TypeId> heroes = {});
+    // WST-113: the registered black-market item names in registration order (the item with ordinal N is names[N - 1]), for the
+    // STORY_BUY_BLACK_MARKET notice; rebuilt on load like the identities, never saved.
+    void set_story_market_items(std::vector<std::string> names);
+    // WST-44: the sub-plots of each story mission the campaign's plots link to, by upper-cased plot file name (LINK_TACTICAL
+    // parameter 7); rebuilt on load like the identities, never saved.
+    void set_story_missions(std::map<std::string, std::vector<sim::galactic::story::SubPlotDef>> plots);
+    // WST-50: a story battle asked for by LINK_TACTICAL and not yet queued (the battle plot, its map and the linked-mission
+    // options). Saved in the campaign owner (format 8); the story battle commit fills it.
+    struct StoryBattleRequest {
+        sim::galactic::PlanetId planet{};
+        sim::galactic::PlayerId invader{}, defender{};
+        std::string map, plot;
+        std::vector<std::uint8_t> options;
+        friend bool operator==(const StoryBattleRequest&, const StoryBattleRequest&) = default;
+    };
+    using PendingLandMission = campaign::PendingLandMission; // WST-123
     void set_technology_notice_handler(sim::galactic::GalacticSession::TechnologyNoticeHandler);
     // WGS-07/WGS-140: install the loaded plots before the first step (or before a checkpoint restore
     // fills the saved state). Fails when plots are already installed or the session has stepped.
@@ -459,9 +483,10 @@ public:
     [[nodiscard]] std::optional<PendingConflictView> pending_conflict_view(sim::galactic::SeatId observer = {}) const;
     using PendingBattleAlertReader = std::function<std::optional<PendingBattleAlertInputs>(const ConflictRecord&)>;
     // Empty result means its sourced delay/solver has not completed. No frame-to-wall-clock
-    // conversion or substitute winner is invented by this session.
+    // conversion or substitute winner is invented by this session. The admitted arbitration carries
+    // the route (dialog delay, WAR-06/51) and the overrun loser (WAR-04/50).
     using AutoResolver = std::function<core::Result<std::optional<AutoResolveOutcomeApplication>>(
-        const ConflictRecord&, const sim::galactic::GalacticSnapshot&, const sim::PartitionExecutor&)>;
+        const ConflictRecord&, const sim::galactic::GalacticSnapshot&, const sim::PartitionExecutor&, const Arbitration&)>;
     void set_auto_resolver(AutoResolver resolve);
     // #8171: a multiplayer game settles an unenterable battle through this resolver on every peer, so a multiplayer
     // live start or restore must have one installed.
@@ -472,6 +497,12 @@ public:
     // GCMP-06 / WGM-47: session-tick timeout injected from mounted XML. Explicit
     // choices still enter through BattleChoice in the agreed seat inbox.
     [[nodiscard]] core::Result<void> configure_multiplayer_votes(std::uint64_t timeout_ticks);
+    // WAR-74 / WAR-08 content constants (mounted data, the same on every peer; not part of the checkpoint, set by the live
+    // conflict install on a fresh start and on a restore). `vote_default_tactical` is AutoResolveVoteDefaultToTactical: what
+    // a side that did not vote by the deadline chooses (stock False: Auto-Resolve; true: Begin). `bypass_auto_resolve` is
+    // AlwaysBypassAutoResolve: the pending-battle alert offers Begin only. A bypassed room cannot auto-resolve, so its
+    // timed-out votes always choose Begin. Without a call: Begin on timeout, button offered.
+    void set_auto_resolve_tags(bool vote_default_tactical, bool bypass_auto_resolve) noexcept;
     // Named zoom/vote/load/speech eligibility input of the manager tail (WGM-43/47,
     // GFD-18). A closed gate delays arbitration, without inventing a timeout.
     using ConflictGate = std::function<bool(const sim::galactic::GalacticSnapshot&)>;
@@ -512,6 +543,10 @@ public:
         ModeId, std::span<const sim::galactic::GalacticPlayer>)>;
     void set_child_timeline_tech(ChildTimelineTech);
     [[nodiscard]] const sim::galactic::GalacticSession& galaxy() const noexcept;
+    // DC-3 #8377: the "debug used" latch. Absent (count 0) in every clean game: it adds no byte to the hash, replay or save then.
+    [[nodiscard]] const sim::galactic::DebugUsedLatch& debug_used() const noexcept;
+    // A direct checkpoint restore sets the latch from section 23; a restore by recording rebuilds it by executing the commands.
+    void restore_debug_used(const sim::galactic::DebugUsedLatch& latch) noexcept;
     // WGS-170/173: callback-completed active-mode boundary, never parent fallback.
     [[nodiscard]] sim::galactic::story::RewardResult apply_story_reward(
         const sim::galactic::story::Reward&, const sim::PartitionExecutor&);
@@ -547,6 +582,9 @@ public:
     // #7876: re-seat departed human seats of a just-restored save, in order, as recorded SeatRejoin load-prologue commands
     // (a returning or new player takes the seat a dropped player left). Each seat must be an inactive human seat.
     [[nodiscard]] core::Result<void> reseat_human_seats(std::span<const sim::SeatId> seats);
+    // #8890: saved human seats nobody in the room holds leave at the load barrier, as recorded SeatLeave load-prologue commands
+    // (the same departure a quitting player causes: the faction's fallback AI seat takes over). Each seat must be an active human seat.
+    [[nodiscard]] core::Result<void> depart_human_seats(std::span<const sim::SeatId> seats);
     [[nodiscard]] core::Result<void> apply_restore_prologue();
     [[nodiscard]] const ConflictRecord* conflict() const noexcept;
     [[nodiscard]] const sim::tactical::TacticalSession* battle() const noexcept;

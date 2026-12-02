@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <tuple>
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
@@ -359,17 +360,22 @@ void land_battle_seam() {
     expect(st::known_event_type("STORY_LAND_TACTICAL") && !st::known_event_type("STORY_POLITICAL_CONTROL")
         && !st::known_event_type("STORY_BASE_DESTROYED") && !st::known_event_type("Story_Trigger"), "WST-04/08 name table is exact and omits the dropped names");
     auto link = make("LINK", "STORY_TECH_LEVEL", {"1"}); link.reward_type = "LINK_TACTICAL"; link.reward_params[0] = {"Naboo"};
+    auto map = make("MAP", "STORY_TECH_LEVEL", {"1"}); map.reward_type = "SET_TACTICAL_MAP"; map.reward_params[0] = {"Naboo"};
     auto e = engine({sub("S.xml", 1, {make("LAND", "STORY_LAND_TACTICAL", {"x.xml"}), make("ENTER", "STORY_SELECT_PLANET", {"Naboo"}), link,
-        make("MYSTERY", "STORY_TRIGGER")})});
+        map, make("MYSTERY", "STORY_TRIGGER")})});
     int refusals{}, pending{};
     for (const auto& row : e.unavailable()) {
         if (row.reason == st::land_battle_refusal) ++refusals; else if (row.reason.find("no evaluator") != std::string::npos) ++pending;
     }
-    expect(refusals == 2 && pending == 1, "the land event and the LINK_TACTICAL reward are refused, STORY_SELECT_PLANET waits for its evaluator");
+    expect(refusals == 2 && pending == 1, "the land event and the SET_TACTICAL_MAP reward are refused, STORY_SELECT_PLANET waits for its evaluator");
     take(e.notify(1, tech(1)));
     const auto records = e.take_triggered();
-    expect(records.size() == 1 && records[0].reward_type == "LINK_TACTICAL" && records[0].refusal == st::land_battle_refusal,
-        "a triggered LINK_TACTICAL carries the refusal and must not run");
+    const auto record_of = [&](std::string_view type) {
+        return std::find_if(records.begin(), records.end(), [&](const auto& row) { return row.reward_type == type; });
+    };
+    expect(records.size() == 2 && record_of("LINK_TACTICAL") != records.end() && record_of("LINK_TACTICAL")->refusal.empty()
+            && record_of("SET_TACTICAL_MAP") != records.end() && record_of("SET_TACTICAL_MAP")->refusal == st::land_battle_refusal,
+        "WST-44/116: a triggered LINK_TACTICAL goes to the session; SET_TACTICAL_MAP carries the refusal");
     st::TacticalNotice tactical; tactical.kind = st::Tactical::land_started;
     take(e.notify(1, tactical));
     expect(!e.triggered("S.xml", "LAND"), "land events never fire");
@@ -1091,6 +1097,274 @@ void counters_in_the_game_checkpoint() {
     expect(earlier.session.story_engine()->state().counters.empty(), "a save without the tail loads with no counters");
 }
 
+// ---- WST-108..111: story speech ----------------------------------------------------------------------------------
+
+st::Config speech_table() {
+    st::Config config;
+    config.speech = {{"LINE_A", "Line_A"}, {"LINE_B", "Line_B"}, {"LINE_C", "Line_C"}, {"LINE_D", "Line_D"}};
+    return config;
+}
+
+// The engine's queue: unknown names queue nothing, a known one keeps the table's spelling, only the front line finishes, a kill
+// takes every line and is counted, and STORY_SPEECH_DONE fires the events that list the finished name (case-insensitive).
+void speech_queue() {
+    const auto plots = [] {
+        return std::vector<st::SubPlotDef>{sub("S.xml", 1, {make("DONE_A", "STORY_SPEECH_DONE", {"line_a"}), trig("AFTER_A", {{"DONE_A"}}, "CREDITS", {"1"}),
+            make("DONE_B", "STORY_SPEECH_DONE", {"other", "LINE_B"})})};
+    };
+    auto e = engine(plots(), speech_table());
+    for (const auto& row : e.unavailable()) expect(row.what != "STORY_SPEECH_DONE", "WST-109 STORY_SPEECH_DONE has an evaluator");
+    const auto untouched = e.digest();
+    expect(!e.queue_speech(1, "Line_X") && e.speech() == st::SpeechQueue{} && e.digest() == untouched,
+        "WST-108 an unknown speech name queues nothing and changes nothing");
+    const auto a = e.queue_speech(1, "line_a");
+    const auto b = e.queue_speech(2, "LINE_B");
+    expect(a && b && a->line == 1 && a->owner == 1 && a->name == "Line_A" && b->line == 2 && b->owner == 2 && b->name == "Line_B",
+        "WST-108 a known name is queued as the table writes it, with increasing ids and the queuing owner");
+    expect(e.digest() != untouched, "the queue joins the plot digest");
+    expect(!e.finish_speech(2) && e.speech().lines.size() == 2, "WST-109 only the front line can finish");
+    const auto finished = e.finish_speech(1);
+    expect(finished && finished->name == "Line_A" && e.speech().lines.size() == 1 && !e.finish_speech(1), "the front line finishes once");
+    take(e.notify(std::nullopt, st::TextNotice{st::Text::speech_done, finished->name, std::nullopt}));
+    expect(names(e.take_triggered()) == Names{"AFTER_A"} && e.triggered("S.xml", "DONE_A") && !e.triggered("S.xml", "DONE_B"),
+        "WST-109/111 the finished name fires the events that list it, case-insensitively, and no other");
+    const auto killed = e.kill_speech();
+    expect(killed.size() == 1 && killed.front().line == 2 && e.speech().lines.empty() && e.speech().kills == 1 && e.speech().issued == 2,
+        "WST-74 a kill takes every queued line and is counted");
+    expect(e.kill_speech().empty() && e.speech().kills == 2, "a kill of an empty queue takes nothing and is still counted");
+    static_cast<void>(e.queue_speech(1, "Line_C"));
+    auto other = engine(plots(), speech_table());
+    take(other.restore(e.state()));
+    expect(other.speech() == e.speech() && other.digest() == e.digest(), "WST-110 the queue comes back from a save");
+    auto broken = e.state();
+    broken.speech.lines = {{3, 1, "Line_C"}, {3, 1, "Line_D"}};
+    expect(!other.restore(broken), "saved lines need increasing ids");
+    broken.speech.lines = {{4, 1, "Line_C"}};
+    expect(!other.restore(broken), "a saved line cannot be newer than the last id issued");
+}
+
+// WST-111/112: STORY_GENERIC, STORY_BUY_BLACK_MARKET and STORY_GALACTIC_SABOTAGE use the string evaluator; STORY_CORRUPTION_CHANGED
+// needs a listed planet and the notice's kind, or CORRUPTION_ANY for any kind but none.
+void text_and_corruption_events() {
+    const auto corruption = [](const char* name, std::vector<std::string> planets, std::vector<std::string> kind = {}) {
+        auto e = make(name, "STORY_CORRUPTION_CHANGED", std::move(planets));
+        e.params[1] = std::move(kind);
+        return e;
+    };
+    auto f = engine({sub("S.xml", 1, {make("GEN", "STORY_GENERIC", {"Open_Black_Market_Menu"}), make("BUY", "STORY_BUY_BLACK_MARKET", {"disruptor_tech"}),
+        make("SAB", "STORY_GALACTIC_SABOTAGE", {"Hutt_Ground_Base_Shield"}), corruption("ANY", {"Kuat"}),
+        corruption("PIR", {"Shola", "Mandalore"}, {"PIRACY"}), corruption("NONE", {"Kuat"}, {"CORRUPTION_NONE"}),
+        corruption("ODD", {"Taris"}, {"piracy"}), // not in the table as spelled: reads as INTIMIDATION (WST-08)
+        corruption("NOWHERE", {}), make("DONE", "STORY_CORRUPTION_TACTICAL_COMPLETE", {"Kuat"})})});
+    for (const auto& row : f.unavailable())
+        expect(row.what.rfind("STORY_CORRUPTION", 0) != 0 && row.what != "STORY_GENERIC" && row.what != "STORY_BUY_BLACK_MARKET"
+            && row.what != "STORY_GALACTIC_SABOTAGE", "WST-111/112 these event types have evaluators");
+    take(f.notify(std::nullopt, st::TextNotice{st::Text::generic, "open_black_market_menu", std::nullopt}));
+    take(f.notify(std::nullopt, st::TextNotice{st::Text::black_market, "Disruptor_Tech", std::nullopt}));
+    take(f.notify(std::nullopt, st::TextNotice{st::Text::sabotage, "Hutt_Ground_Base_Shield", std::nullopt}));
+    expect(f.triggered("S.xml", "GEN") && f.triggered("S.xml", "BUY") && f.triggered("S.xml", "SAB"),
+        "WST-111 a generic notice, a purchase and a sabotage fire the events that list their names");
+    const auto corrupt = [&](std::string planet, std::string kind, st::Corruption what = st::Corruption::changed) {
+        take(f.notify(std::nullopt, st::CorruptionNotice{what, std::move(planet), std::move(kind)}));
+    };
+    corrupt("Kuat", "CORRUPTION_NONE");
+    expect(f.triggered("S.xml", "NONE") && !f.triggered("S.xml", "ANY"), "WST-112 a removed corruption fires CORRUPTION_NONE, not the default ANY");
+    corrupt("Shola", "CORRUPTION_RACKETEERING");
+    expect(!f.triggered("S.xml", "PIR"), "another kind does not fire");
+    corrupt("mandalore", "CORRUPTION_PIRACY");
+    expect(f.triggered("S.xml", "PIR"), "the listed kind on a listed planet fires");
+    corrupt("Kuat", "CORRUPTION_BLACK_MARKET");
+    expect(f.triggered("S.xml", "ANY") && !f.triggered("S.xml", "DONE"), "an absent kind is CORRUPTION_ANY; a change is not a mission completion");
+    corrupt("Taris", "CORRUPTION_PIRACY");
+    expect(!f.triggered("S.xml", "ODD"), "a keyword spelled outside the table reads as INTIMIDATION");
+    corrupt("Taris", "CORRUPTION_INTIMIDATION");
+    expect(f.triggered("S.xml", "ODD") && !f.triggered("S.xml", "NOWHERE"), "and fires for it; an empty planet list never fires");
+    corrupt("Kuat", "CORRUPTION_PIRACY", st::Corruption::complete);
+    expect(f.triggered("S.xml", "DONE"), "a corruption mission's completion uses the same test");
+}
+
+// WST-115/46/62: STORY_VICTORY fires for its own faction only; a forced trigger fires an event whatever its prerequisites and
+// runs its dependants; set_flag writes the flag table. Together they are a skipped mission's winning path (WST-116).
+void victory_and_forced_triggers() {
+    st::Config config;
+    config.factions = {{"UNDERWORLD", 1}, {"EMPIRE", 2}};
+    auto e = engine({sub("M.xml", 1, {make("LUA_WIN", "STORY_AI_NOTIFICATION"), trig("WIN", {{"LUA_WIN"}}, "VICTORY", {"Underworld"}),
+        trig("FLAG", {{"WIN"}}, "SET_FLAG", {"Mission_Win"}, {"1"}), make("VIC_U", "STORY_VICTORY", {"underworld"}),
+        make("VIC_E", "STORY_VICTORY", {"Empire"}), make("VIC_X", "STORY_VICTORY", {"Nobody"})})}, config);
+    for (const auto& row : e.unavailable()) expect(row.what != "STORY_VICTORY", "WST-115 STORY_VICTORY has an evaluator");
+    expect(take(e.force_trigger("M.xml", "WIN")) && e.triggered("M.xml", "WIN") && e.flag("Mission_Win") == std::optional<std::int64_t>(1),
+        "WST-46 a forced trigger ignores the prerequisites and runs the dependants (the win flag is set)");
+    st::BattleNotice won; won.kind = st::Battle::victory; won.faction = "UNDERWORLD";
+    take(e.notify(std::nullopt, won));
+    expect(e.triggered("M.xml", "VIC_U") && !e.triggered("M.xml", "VIC_E") && !e.triggered("M.xml", "VIC_X"),
+        "WST-115 the winner's STORY_VICTORY fires (case-insensitive), another faction's and an unknown faction's do not");
+    e.set_flag("other", 5);
+    expect(e.flag("OTHER") == std::optional<std::int64_t>(5), "WST-62 set_flag writes the table under the upper-cased name");
+    expect(!e.force_trigger("M.xml", "NOPE"), "an unknown event cannot be forced");
+}
+
+// WST-118: which landings an armed STORY_DEPLOY or STORY_LAND_ON event with a LINK_TACTICAL reward takes over. A deploy event
+// needs its planet (parameter 2) and, when an object is named, one of its heroes (parameter 1, case-insensitive); the planet
+// alone (no object) is the refused-invasion question. STORY_LAND_ON is asked only with `land_on` and needs its planet. An
+// event that is not armed, one with another reward, and one with an empty planet list never take a landing over.
+void landing_takeover() {
+    const auto linked = [](std::string name, std::string type, std::vector<std::string> p1, std::vector<std::string> p2,
+                            std::vector<std::vector<std::string>> prereqs = {}, std::string reward = "LINK_TACTICAL") {
+        auto event = make(std::move(name), std::move(type), std::move(p1), std::move(prereqs));
+        event.params[1] = std::move(p2);
+        event.reward_type = std::move(reward);
+        return event;
+    };
+    auto e = engine({sub("S.xml", 1, {linked("DEPLOY", "STORY_DEPLOY", {"Tyber_Zann_Team"}, {"Saleucami"}),
+        linked("LAND", "STORY_LAND_ON", {"Hypori"}, {}), linked("NO_PLANET", "STORY_DEPLOY", {"Urai_Fen"}, {}),
+        linked("WAITING", "STORY_DEPLOY", {"Urai_Fen"}, {"Kessel"}, {{"NEVER"}}), make("NEVER", "STORY_CLICK_GUI", {"b_never"}),
+        linked("OTHER_REWARD", "STORY_DEPLOY", {"Urai_Fen"}, {"Ryloth"}, {}, "CREDITS")})});
+    expect(e.landing_blocked("Saleucami", "tyber_zann_team", false), "WST-118 a deploy event takes over its hero's landing (case-insensitive)");
+    expect(!e.landing_blocked("Saleucami", "Urai_Fen", false), "WST-118 another hero's landing is not taken over");
+    expect(e.landing_blocked("saleucami", std::nullopt, false), "WST-118 the planet alone matches a deploy event (the invasion bounce)");
+    expect(e.landing_blocked("Hypori", std::nullopt, true) && !e.landing_blocked("Hypori", std::nullopt, false),
+        "WST-118 STORY_LAND_ON is asked only when land-on events count");
+    expect(!e.landing_blocked("Naboo", "Urai_Fen", true), "WST-118 an empty planet list never takes a landing over");
+    expect(!e.landing_blocked("Kessel", "Urai_Fen", false), "WST-118 an event that is not armed does not take a landing over");
+    expect(!e.landing_blocked("Ryloth", "Urai_Fen", false), "WST-118 only a LINK_TACTICAL reward takes a landing over");
+}
+
+// WST-116 (owner decision 2026-12-01): a land mission is played as won by the story owner's side, not always by its attacker.
+// The Empire campaign's Carida mission has the Rebels attack and the Empire defend; its campaign waits for the win flag that only
+// the Empire's STORY_VICTORY sets, so an attacker win would stall it. The plot owner here plays the Empire, first defending, then
+// attacking; in both the Empire's winning path runs and the Rebels' does not.
+void land_mission_owner_side() {
+    const auto mission = [] {
+        auto empire_flag = make("VIC_E", "STORY_VICTORY", {"Empire"});
+        empire_flag.reward_type = "SET_FLAG"; empire_flag.reward_params[0] = {"Mission_Win"}; empire_flag.reward_params[1] = {"1"};
+        auto rebel_flag = make("VIC_R", "STORY_VICTORY", {"Rebel"});
+        rebel_flag.reward_type = "SET_FLAG"; rebel_flag.reward_params[0] = {"Rebel_Win"}; rebel_flag.reward_params[1] = {"1"};
+        return std::vector<st::SubPlotDef>{sub("M.xml", 1, {make("LUA_WIN", "STORY_AI_NOTIFICATION"), make("LUA_LOSE", "STORY_AI_NOTIFICATION"),
+            trig("WIN_E", {{"LUA_WIN"}}, "VICTORY", {"Empire"}), trig("LOSE_R", {{"LUA_LOSE"}}, "VICTORY", {"Rebel"}),
+            trig("WIN_FLAG", {{"WIN_E"}}, "SET_FLAG", {"Empire_Path"}, {"1"}), trig("LOSE_FLAG", {{"LOSE_R"}}, "SET_FLAG", {"Rebel_Path"}, {"1"}),
+            empire_flag, rebel_flag})};
+    };
+    const auto campaign = [](const char* attacker, const char* defender) {
+        auto link = make("GO", "STORY_CLICK_GUI", {"b_go"});
+        link.reward_type = "LINK_TACTICAL";
+        link.reward_params[0] = {"Carida"}; link.reward_params[1] = {"LAND"}; link.reward_params[2] = {attacker};
+        link.reward_params[3] = {"mission.ted"}; link.reward_params[4] = {defender}; link.reward_params[6] = {"M.xml"};
+        return std::vector<st::SubPlotDef>{sub("C.xml", 1, {link})};
+    };
+    st::Config config;
+    config.factions = {{"EMPIRE", 1}, {"REBEL", 2}};
+    for (const auto& [attacker, defender, label] : {std::tuple{"Rebel", "Empire", "the plot owner defends"},
+             std::tuple{"Empire", "Rebel", "the plot owner attacks"}}) {
+        eawr::platform::ThreadWorkerAdapter executor(1);
+        auto game = take(eawr::campaign::GameSession::create(session_setup()));
+        game.set_story_identities({}, {{1, "Empire"}, {2, "Rebel"}}, {}, {});
+        take(game.install_story(config, {{1, "c.xml"}}, campaign(attacker, defender)));
+        game.set_story_missions({{"M.XML", mission()}});
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, 1}, gc::GuiClick{"b_go"}}));
+        std::vector<std::string> notes;
+        for (int i = 0; i < 2; ++i)
+            for (const auto& row : take(game.step(executor)).diagnostics) notes.push_back(row.message);
+        const auto& story = *game.story_engine();
+        expect(story.triggered("C.xml", "GO"), std::string("WST-116 the land LINK_TACTICAL fires: ") + label);
+        expect(story.flag("Empire_Path") == std::optional<std::int64_t>(1) && story.flag("Mission_Win") == std::optional<std::int64_t>(1),
+            std::string("WST-116 the owner's side wins: its VICTORY path and its STORY_VICTORY set their flags; ") + label);
+        expect(!story.flag("Rebel_Path") && !story.flag("Rebel_Win"),
+            std::string("WST-116 the other side's VICTORY path and STORY_VICTORY do not run; ") + label);
+        expect(std::any_of(notes.begin(), notes.end(), [](const auto& text) { return text.find("WST-116") != std::string::npos; }),
+            std::string("WST-116 the skip is reported; ") + label);
+    }
+}
+
+// The session: SPEECH and MULTIMEDIA queue story lines, the StorySpeechDone order finishes the front one at the agreed tick, and
+// a kill reports every queued line done, running the rewards that triggers before the new line is queued (WST-74).
+void speech_in_the_session() {
+    const auto plots = [] {
+        const auto said = [](const char* name, const char* type, std::vector<std::string> p1, const char* reward, const char* line) {
+            auto e = make(name, type, std::move(p1));
+            e.reward_type = reward;
+            e.reward_params[reward == std::string_view("MULTIMEDIA") ? 7 : 0] = {line};
+            return e;
+        };
+        auto multimedia = said("DONE_A", "STORY_SPEECH_DONE", {"Line_A"}, "MULTIMEDIA", "Line_B");
+        multimedia.reward_params[0] = {"TEXT_X"};
+        return std::vector<st::SubPlotDef>{sub("S.xml", 1, {said("CLICK_A", "STORY_CLICK_GUI", {"b_a"}, "SPEECH", "Line_A"), multimedia,
+            said("CLICK_C", "STORY_CLICK_GUI", {"b_c"}, "SPEECH", "Line_C"), said("DONE_B", "STORY_SPEECH_DONE", {"line_b"}, "SPEECH", "Line_D"),
+            make("DONE_D", "STORY_SPEECH_DONE", {"LINE_D"}), make("DONE_C", "STORY_SPEECH_DONE", {"LINE_C"}),
+            said("CLICK_X", "STORY_CLICK_GUI", {"b_x"}, "SPEECH", "Unknown_Line")})};
+    };
+    const gc::CommandPayload done = gc::StorySpeechDone{0x0102030405060708ULL};
+    const auto bytes = gc::encode_payload(done);
+    expect(gc::layer_of(done) == gc::CommandLayer::session && gc::opcode_of(done) == gc::session_opcodes::story_speech_done
+        && bytes.size() == 8 && gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_speech_done, bytes) == std::optional(done),
+        "StorySpeechDone is a session command carrying the line id");
+    auto trailing = bytes; trailing.push_back(0);
+    expect(!gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_speech_done, trailing)
+        && !gc::decode_payload(gc::CommandLayer::session, gc::session_opcodes::story_speech_done, std::vector<std::uint8_t>(8)),
+        "a trailing byte or line zero is malformed");
+    const auto setup = session_setup();
+    const auto ids = cp::game_identities(setup);
+    const std::vector<st::PlotRecord> records{{1, "p1.xml"}};
+    const auto ids_of = [](const st::Engine& engine) {
+        std::vector<std::uint64_t> out;
+        for (const auto& line : engine.speech().lines) out.push_back(line.line);
+        return out;
+    };
+    const auto text = [](const std::vector<eawr::campaign::GameTick>& ticks, const std::string& id, bool removal) {
+        for (const auto& tick : ticks)
+            for (const auto& row : tick.story_presentation) {
+                const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+                if (request && request->consumer == st::Consumer::text && request->reward_name == "SCREEN_TEXT" && row.owner == 1
+                    && request->parameters.size() == 7 && request->parameters[0] == id && (request->parameters[3] == "Remove") == removal) return true;
+            }
+        return false;
+    };
+    std::vector<std::string> finals;
+    for (const unsigned workers : {1U, 4U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(eawr::campaign::GameSession::create(setup));
+        take(game.install_story(speech_table(), records, plots()));
+        const auto& engine = *game.story_engine();
+        std::uint64_t sequence{};
+        const auto order = [&](gc::CommandPayload payload) {
+            take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, std::move(payload)}));
+            std::vector<eawr::campaign::GameTick> ticks;
+            for (int i = 0; i < 2; ++i) ticks.push_back(take(game.step(executor)));
+            return ticks;
+        };
+        order(gc::GuiClick{"b_a"});
+        expect(ids_of(engine) == std::vector<std::uint64_t>{1} && engine.speech().lines.front().name == "Line_A" && engine.speech().kills == 1,
+            "WST-108 SPEECH kills (nothing queued yet) and queues its line");
+        const auto finished = order(gc::StorySpeechDone{1});
+        expect(engine.triggered("S.xml", "DONE_A") && ids_of(engine) == std::vector<std::uint64_t>{2} && engine.speech().lines.front().name == "Line_B",
+            "WST-109 the finished line fires STORY_SPEECH_DONE; MULTIMEDIA speaks parameter 8");
+        expect(text(finished, "TEXT_X", false) && text(finished, "TEXT_SPEECH_Line_A", true),
+            "MULTIMEDIA shows parameter 1's screen text, and the finished line's TEXT_SPEECH_ text is removed");
+        order(gc::GuiClick{"b_c"});
+        expect(engine.triggered("S.xml", "DONE_B") && ids_of(engine) == (std::vector<std::uint64_t>{3, 4})
+            && engine.speech().lines[0].name == "Line_D" && engine.speech().lines[1].name == "Line_C",
+            "WST-74 the killed line's completion runs its reward (Line_D) before the new line (Line_C) is queued");
+        order(gc::StorySpeechDone{2});
+        order(gc::StorySpeechDone{4});
+        expect(ids_of(engine) == (std::vector<std::uint64_t>{3, 4}), "a killed line or one behind the front changes nothing");
+        cp::GameLoadOptions options;
+        options.configure_session = [&](eawr::campaign::GameSession& fresh) { return fresh.install_story(speech_table(), records, plots()); };
+        const auto saved = take(cp::save_game_checkpoint(game, ids));
+        auto restored = take(cp::load_game_checkpoint(saved, ids, options, executor));
+        expect(restored.session.story_engine()->speech() == engine.speech() && restored.session.story_engine()->digest() == engine.digest(),
+            "WST-110 the queued lines come back from the game checkpoint");
+        expect(take(cp::save_game_checkpoint(restored.session, ids)) == saved, "and the restored session saves the same bytes");
+        const auto unknown = order(gc::GuiClick{"b_x"});
+        expect(engine.triggered("S.xml", "DONE_D") && engine.triggered("S.xml", "DONE_C") && engine.speech().lines.empty(),
+            "a kill reports every queued line done, in order");
+        expect(std::any_of(unknown.begin(), unknown.end(), [](const auto& tick) {
+            return std::any_of(tick.diagnostics.begin(), tick.diagnostics.end(), [](const auto& row) {
+                return row.message.find("Unknown_Line is not in the speech table") != std::string::npos; }); }),
+            "WST-108 an unknown speech name is reported and queues nothing");
+        finals.push_back(game.state_sha256());
+    }
+    expect(finals.size() == 2 && finals[0] == finals[1], "1 and 4 workers give equal digests");
+}
+
 // ---- WST-31: arrivals and bounces (#5916 batch 2, part A) ------------------------------------------------------
 
 st::TravelNotice arrival(st::Travel kind, std::string planet, st::Player owner, std::vector<std::string> types,
@@ -1118,8 +1392,7 @@ void travel_events() {
         counting("BOUNCE_SNEAK", "STORY_FLEET_BOUNCED", {{"alpha"}, {}, {}, {}, {"1"}}),
         counting("REFUSED", "STORY_INVASION_BOUNCED", {}),
     })}, config);
-    for (const auto& row : e.unavailable()) expect(row.event == "REFUSED" && row.reason.find("no refused-invasion notice") != std::string::npos,
-        "only the invasion bounce lacks an emitter");
+    expect(e.unavailable().empty(), "WST-118: every arrival event, the invasion bounce included, has an emitter");
     take(e.notify(std::nullopt, arrival(st::Travel::enter, "Alpha", 1, {"Type_One"}, 1)));
     expect(names(e.take_triggered()) == (Names{"ANY", "HERE", "MINE"}), "WST-31 a planet list, case-insensitive, and the friendly filter relative to the plot's owner");
     take(e.notify(std::nullopt, arrival(st::Travel::enter, "Zeta", 2, {"Type_One"}, 1)));
@@ -1860,7 +2133,7 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); holocron_goals(); forced_clicks(); story_pause_toggle(); story_hud_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); click_every_control(); session_rewards(); published_story_fault();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); story_pause_toggle(); story_hud_requests(); story_lock_release(); story_objectives(); story_goal_rewards(); click_every_control(); session_rewards(); published_story_fault();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

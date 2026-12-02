@@ -118,6 +118,7 @@ struct Prepared {
     Fixed production_speed, ai_time;
     std::array<Fixed, 5> base_time;
     bool pay_as_you_go{};
+    std::uint32_t human_queue_cap{}; // Max_Build_Queue (WGEP-27), resolved with the other GameConstants in prepare_live_resources
     data::XmlDocument constants, market;
     // Load-time observations, each reported once (CGS-07). They leave setup identity unchanged.
     mutable std::vector<core::Diagnostic> diagnostics;
@@ -486,7 +487,7 @@ core::Result<CampaignPlacementContext> prepare_context(const vfs::Vfs& filesyste
     if (!raid) return core::Result<CampaignPlacementContext>::failure(raid.error());
     context.movement.raid = std::move(raid).value();
     context.control.relations = p.relations.control;
-    context.production.maximum_human_queue = 5; // WGEP-27 / WPR-30 fresh queue default.
+    context.production.maximum_human_queue = p.human_queue_cap; // WGEP-27 / PU-14: Max_Build_Queue, see prepare_live_resources
     context.production.fleet_blockers.emplace();
     for (const auto& binding : plan.player_bindings()) {
         const auto* faction = p.data.faction(binding.faction);
@@ -841,6 +842,16 @@ core::Result<void> prepare_live_resources(Prepared& p, const vfs::Vfs& filesyste
     data::tag_trace::used(pay); const auto pay_flag = data::retail::boolean(pay->raw_text);
     if (!pay_flag) return refuse<void>("invalid Pay_As_You_Go");
     p.pay_as_you_go = *pay_flag;
+    {
+        // WGEP-27 / PU-14: the human queue cap is the authored Max_Build_Queue of the effective GameConstants (any mod layer);
+        // stock omits the tag, and an omitted tag keeps the code default. The galactic data table does not list this tag (it
+        // would then report an authored-only constant missing for stock), so it is read from the document here.
+        const auto* queue = constant("Max_Build_Queue");
+        if (queue) data::tag_trace::used(queue);
+        auto cap = galactic_human_queue_cap(queue ? std::optional<std::string_view>(queue->raw_text) : std::nullopt);
+        if (!cap) return core::Result<void>::failure(cap.error());
+        p.human_queue_cap = cap.value();
+    }
     auto adjustments = data::load_document(filesystem, "data/xml/difficultyadjustments.xml");
     if (!adjustments) return core::Result<void>::failure(adjustments.error());
     std::optional<Fixed> ai_time;
@@ -1511,40 +1522,28 @@ void install_live_income_service(CampaignSetupServices& services,
             // WGEP-163: a halt-only profile is retained for the writer but is not a fiscal source.
             const bool income_source = type.mining || type.gambling || !type.reductions.empty() || !type.technology_prices.empty();
             if (!id || (!income_source && !type.credit_halt.value_or(false))) continue;
-            const auto object = std::find_if(setup.census->objects.begin(), setup.census->objects.end(),
-                [&](const auto& row) { return row.original_type == id; });
-            const auto* owner = object == setup.census->objects.end() ? nullptr : player_source(input, object->owner);
-            // A type no starting object holds (a story hero such as the Emperor or Mon Mothma, placed later by a plot
-            // reward) has no owner yet: it serves every campaign faction its own Affiliation names.
-            std::vector<std::string_view> factions;
-            if (owner) factions.push_back(owner->faction);
-            else if (const auto* original = owned->starting.types.find(type.name))
-                for (const auto& player : input.player_bindings())
-                    if (contains(original->affiliation, player.faction)
-                        && std::none_of(factions.begin(), factions.end(), [&](const auto& f) { return key(f) == key(player.faction); }))
-                        factions.push_back(player.faction);
-            if (factions.empty()) factions.push_back({});
+            // WGEP-73/74: a nonplanet source selects targets using its own live
+            // owner. Compile each campaign player's selection, including players
+            // with no starting source, rather than freezing the first owner's list.
+            const bool planet_source = key(type.object_class) == "PLANET";
             for (const auto& ability : type.reductions) for (const auto& name : ability.included_types)
                 if (!targets.find(name)) owned->note("campaign_unresolved_economic_target", type.name
                     + ": Applicable_Unit_Types names " + owned->unresolved(name) + "; it is left out (CGS-21)");
-            auto economic = prepare_economic_type(type, id, factions.front(), targets, bindings);
+            auto economic = prepare_economic_type(type, id, {}, targets, bindings);
             if (!economic) return core::Result<gc::IncomeSetup>::failure(economic.error());
-            for (std::size_t i = 1; i < factions.size(); ++i) {
-                auto more = prepare_economic_type(type, id, factions[i], targets, bindings);
-                if (!more) return core::Result<gc::IncomeSetup>::failure(more.error());
-                auto& rows = economic.value().reductions;
-                rows.insert(rows.end(), more.value().reductions.begin(), more.value().reductions.end());
-            }
-            if (factions.size() > 1) { // the ledger keeps one row per (type, price, category, galaxy_wide), the largest reduction
-                auto& rows = economic.value().reductions;
-                const auto row_key = [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide}; };
-                std::sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) { return row_key(a) < row_key(b); });
-                std::vector<gc::EconomicReduction> merged;
-                for (const auto& row : rows) {
-                    if (!merged.empty() && row_key(merged.back()) == row_key(row)) merged.back().reduction = std::max(merged.back().reduction, row.reduction);
-                    else merged.push_back(row);
+            if (!planet_source) {
+                economic.value().reductions.clear();
+                for (const auto& player : input.player_bindings()) {
+                    auto selected = prepare_economic_type(type, id, player.faction, targets, bindings, player.player.player_id);
+                    if (!selected) return core::Result<gc::IncomeSetup>::failure(selected.error());
+                    auto& rows = economic.value().reductions;
+                    rows.insert(rows.end(), selected.value().reductions.begin(), selected.value().reductions.end());
                 }
-                rows = std::move(merged);
+                auto& rows = economic.value().reductions;
+                std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                    const auto key = [](const auto& row) { return std::tuple{row.type, row.price, row.category, row.galaxy_wide, row.source_owner}; };
+                    return key(a) < key(b);
+                });
             }
             if (income_source) profiles.emplace(id, &type);
             result.types.push_back(std::move(economic).value());

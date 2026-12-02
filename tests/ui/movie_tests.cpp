@@ -129,6 +129,26 @@ void synthetic() {
     const auto empty_definition = ui::resolve_movie_definition(chain.value(), "Empty");
     expect(!empty_definition && empty_definition.error().code == ui::diagnostic_codes::movie_file,
         "an empty Movie_File is EAWR-UI-0703");
+    const auto startup_empty = ui::resolve_startup_movie(chain.value(), "Empty");
+    expect(startup_empty && startup_empty.value().file.empty(), "startup accepts an intentionally empty slot");
+    const auto startup_missing = ui::resolve_startup_movie(chain.value(), "Missing");
+    expect(startup_missing && !chain.value().open(startup_missing.value().file), "startup distinguishes a missing asset");
+    ui::StartupMovieSequence sequence;
+    expect(sequence.current() == "Logo1", "startup begins with Logo1");
+    sequence.advance(); // empty slot
+    expect(sequence.current() == "Logo2", "empty slot advances in order");
+    using Input = ui::StartupMovieInput;
+    expect(!sequence.skip(Input::other_key) && !sequence.skip(Input::mouse) && sequence.current() == "Logo2",
+        "other keys and mouse clicks do not skip");
+    sequence.set_cannot_skip(true);
+    expect(!sequence.skip(Input::escape) && !sequence.skip(Input::space) && !sequence.skip(Input::other_key)
+        && !sequence.skip(Input::mouse) && sequence.current() == "Logo2", "Cannot_Skip blocks all inputs");
+    sequence.set_cannot_skip(false);
+    expect(sequence.skip(Input::escape) && sequence.current() == "Logo3", "Escape advances to Logo3");
+    expect(sequence.skip(Input::space) && sequence.current().empty(), "Space advances past Logo3");
+    sequence.advance(); // missing or completed
+    sequence.advance();
+    expect(sequence.current().empty() && !sequence.skip(Input::escape), "finished sequence never restarts");
 
     test::ui::write_text(tree.root / "broken/xml/movies.xml", "<Movies><Movie Name=\"x\">");
     const std::array broken{vfs::MountSpec{"broken", tree.root / "broken", "data", {}}};

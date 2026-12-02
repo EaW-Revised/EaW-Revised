@@ -295,6 +295,107 @@ void replay_parity() {
     }
 }
 
+// #9031: the Options speed step goes through the ordinary SetSpeed order: SP applies it, the live record replays to the
+// same hashes under 1/2/4/8 workers, and the factors are the retail step table over the nominal 30 (walk WGM-119 sources
+// the strategic index 0..4 and the same 10/20/30/45/60 lookup).
+// #9031 review: which Options step a starting game applies. New SP applies the saved step, a restored save or a resumed room
+// (it starts past tick 0) keeps its checkpoint's speed, a new MP game applies the host's step only, and the default step or a
+// setting outside 0..4 submits nothing.
+void galactic_start_speed_decision() {
+    using eawr::platform::GalacticStartSpeedInput;
+    using eawr::platform::galactic_start_speed_step;
+    const auto decide = [](const auto& edit) {
+        GalacticStartSpeedInput input; input.interactive = true; input.saved_step = 4;
+        edit(input);
+        return galactic_start_speed_step(input);
+    };
+    expect(decide([](auto&) {}) == std::optional<std::uint32_t>{4}, "a new SP game applies the saved step");
+    expect(!decide([](auto& in) { in.restored_save = true; }), "a restored SP save keeps its saved speed");
+    expect(!decide([](auto& in) { in.multiplayer = true; in.host = true; in.start_tick = 900; }), "a resumed MP saved room keeps its saved speed");
+    expect(decide([](auto& in) { in.multiplayer = true; in.host = true; }) == std::optional<std::uint32_t>{4}, "a new MP game applies the host's step");
+    expect(!decide([](auto& in) { in.multiplayer = true; in.host = false; }), "a new MP guest sends no speed order");
+    expect(!decide([](auto& in) { in.interactive = false; }), "a non-interactive start applies nothing");
+    expect(!decide([](auto& in) { in.saved_step = 2; }), "the default step submits nothing");
+    expect(decide([](auto& in) { in.saved_step = 0; }) == std::optional<std::uint32_t>{0}, "step 0 (1/3x) is applied");
+    expect(!decide([](auto& in) { in.saved_step = 5; }) && !decide([](auto& in) { in.saved_step = -1; }) && !decide([](auto& in) { in.saved_step = 1000; }),
+        "a setting outside 0..4 leaves the speed unchanged (WGM-119)");
+}
+
+// #9031 review (PR #9097): Options Accept/Apply in a running galactic game. A change sends exactly one SetSpeed with the
+// new step's factor; an unchanged step (a second Accept, or Accept after Apply) and a step outside 0..4 send nothing.
+void galactic_options_speed_decision() {
+    using eawr::platform::galactic_options_speed_step;
+    using eawr::platform::galactic_speed_step_factor;
+    expect(!galactic_options_speed_step(2, 2) && !galactic_options_speed_step(4, 4), "an unchanged step sends no order");
+    expect(!galactic_options_speed_step(2, 5) && !galactic_options_speed_step(2, -1) && !galactic_options_speed_step(0, 1000),
+        "a step outside 0..4 sends no order (WGM-119)");
+    expect(galactic_options_speed_step(2, 4) == std::optional<std::uint32_t>{4} && galactic_options_speed_step(4, 0) == std::optional<std::uint32_t>{0}
+        && galactic_options_speed_step(9, 3) == std::optional<std::uint32_t>{3}, "a change moves to the new step");
+    // The viewer's sequence against a live session: Apply 2->4, Accept 4->4, Accept 4->0, Accept 0->0, Accept 0->7.
+    auto started = LiveGameSession::start(setup(), {.workers = 2, .pacing = LiveGameSession::Pacing::driven, .entries = {}});
+    expect(static_cast<bool>(started), "options speed session starts");
+    if (!started) return;
+    auto& live = *started.value();
+    live.advance_to(1); expect(live.wait_for(1, 5s), "first tick runs");
+    std::uint64_t tick = 1;
+    std::vector<eawr::sim::math::Fixed> factors_seen;
+    const std::array<std::pair<std::int64_t, std::int64_t>, 5> commits{{{2, 4}, {4, 4}, {4, 0}, {0, 0}, {0, 7}}};
+    for (const auto& [before, after] : commits) {
+        if (const auto step = galactic_options_speed_step(before, after))
+            live.submit(eawr::platform::LiveGameOrder{{1}, galactic::SetSpeed{false, galactic_speed_step_factor(*step)}, {}});
+        live.advance_to(++tick); expect(live.wait_for(tick, 5s), "a tick runs after the commit");
+        factors_seen.push_back(live.frame().latest->clock().strategic_speed);
+    }
+    live.stop();
+    const std::vector<eawr::sim::math::Fixed> expected{galactic_speed_step_factor(4), galactic_speed_step_factor(4),
+        galactic_speed_step_factor(0), galactic_speed_step_factor(0), galactic_speed_step_factor(0)};
+    expect(factors_seen == expected, "the clock follows only the changed commits");
+    const auto record = live.record();
+    std::vector<eawr::sim::math::Fixed> orders;
+    for (const auto& command : record.commands)
+        if (const auto* speed = std::get_if<galactic::SetSpeed>(&command.payload)) orders.push_back(speed->factor);
+    expect(orders == std::vector<eawr::sim::math::Fixed>{galactic_speed_step_factor(4), galactic_speed_step_factor(0)},
+        "exactly one SetSpeed per changed commit, none for an unchanged or out-of-range one");
+    expect(live.rejected_orders().empty() && !live.failure(), "the options speed orders are accepted");
+}
+
+void galactic_speed_step_hook() {
+    using eawr::platform::galactic_speed_step_factor;
+    const std::array<std::int64_t, 5> expected{Fixed::from_ratio(10, 30).value().raw(), Fixed::from_ratio(20, 30).value().raw(),
+        Fixed::scale, Fixed::from_ratio(45, 30).value().raw(), 2 * Fixed::scale};
+    for (std::uint32_t step = 0; step < 5; ++step) expect(galactic_speed_step_factor(step).raw() == expected[step], "step factor " + std::to_string(step));
+    expect(galactic_speed_step_factor(7) == galactic_speed_step_factor(4) && galactic_speed_step_factor(2).raw() == Fixed::scale,
+        "steps above 4 clamp; the default step 2 is 1x");
+    std::vector<std::string> baseline; std::vector<galactic::GameCommand> baseline_commands;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto started = LiveGameSession::start(setup(), {.workers = workers, .pacing = LiveGameSession::Pacing::driven, .entries = {}});
+        expect(static_cast<bool>(started), "speed step session starts");
+        if (!started) continue;
+        auto& live = *started.value();
+        live.advance_to(1); expect(live.wait_for(1, 5s), "first tick runs");
+        std::uint64_t tick = 1;
+        for (const std::uint32_t step : {4U, 0U, 3U, 2U}) {
+            live.set_galactic_speed_step({1}, step);
+            live.advance_to(++tick); expect(live.wait_for(tick, 5s), "the speed step order executes");
+            expect(live.frame().latest->clock().strategic_speed == galactic_speed_step_factor(step), "the order sets the agreed speed");
+        }
+        live.set_galactic_speed_step({1}, 9);   // out of range: retail leaves the setting unchanged, no order is sent
+        live.advance_to(++tick); expect(live.wait_for(tick, 5s), "a tick runs after the ignored step");
+        expect(live.frame().latest->clock().strategic_speed == galactic_speed_step_factor(2), "an out-of-range step changes nothing");
+        live.advance_to(20); expect(live.wait_for(20, 5s), "run to the target");
+        live.stop();
+        expect(live.rejected_orders().empty() && !live.failure(), "valid speed orders are accepted");
+        const auto record = live.record();
+        auto replayed = eawr::campaign::GameSession::from_replay(record).value();
+        const eawr::sim::InlineExecutor executor;
+        std::vector<std::string> headless;
+        while (replayed.completed_tick() < record.final_tick_count) headless.push_back(replayed.step(executor).value().state_sha256);
+        expect(live.tick_hashes() == headless, "live equals headless replay with speed orders");
+        if (baseline.empty()) { baseline = headless; baseline_commands = record.commands; }
+        expect(headless == baseline && record.commands == baseline_commands, "speed orders: 1/2/4/8 worker parity");
+    }
+}
+
 void pause_and_sequences(const LiveGameSession::Pacing pacing) {
     auto started = LiveGameSession::start(setup(), {.workers = 2, .pacing = pacing,
         .command_source = [](const std::uint64_t tick) {
@@ -1139,7 +1240,7 @@ struct PendingChoiceFixture {
                 }
                 return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({});
             }, {}, eawr::campaign::ScriptRequirement::none);
-            return game.queue_conflict(entry, {cp::ConflictRoute::pending_tactical, forced_tactical, false});
+            return game.queue_conflict(entry, {cp::ConflictRoute::pending_tactical, forced_tactical});
         };
     }
     PendingChoiceFixture(const PendingChoiceFixture&) = delete;
@@ -1917,7 +2018,8 @@ void invasion_accept_command() {
         expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::invasion_accept, invalid),
             "invasion accept rejects truncated, trailing and zero-conflict payloads");
     expect(galactic::session_opcodes::invasion_accept == 16 && galactic::session_opcodes::gui_click == 17 && galactic::session_opcodes::corruption_dialog_opened == 18
-            && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::first_reserved == 20,
+            && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::debug_console == 20 && galactic::session_opcodes::first_reserved == 21
+            && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64,
         "the coordinator-assigned session opcode leaves the reserved walk range after it");
 
     auto started = LiveGameSession::start(setup(), {.pacing = LiveGameSession::Pacing::driven});
@@ -1949,6 +2051,9 @@ int case_galactic_live_game_session_tests() {
     intervals();
     applied_speed_schedule();
     applied_speed_live();
+    galactic_speed_step_hook();
+    galactic_start_speed_decision();
+    galactic_options_speed_decision();
     configured_services();
     campaign_end_owner();
     campaign_end_movies();

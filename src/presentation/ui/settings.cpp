@@ -1,4 +1,5 @@
 #include "eawr/presentation/ui/settings.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/core/text.hpp"
 
 #include <algorithm>
@@ -102,9 +103,13 @@ const IntField fields[] = {
     EAWR_SETTINGS_FIELD("gameplay.delay_tooltips", gameplay.delay_tooltips, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.reinforcement_areas_only_while_placing", gameplay.reinforcement_areas_only_while_placing, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.fit_radar_to_galaxy", gameplay.fit_radar_to_galaxy, 0, 1),
+    EAWR_SETTINGS_FIELD("gameplay.planet_name_backing", gameplay.planet_name_backing, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.space_pauses_galactic", gameplay.space_pauses_galactic, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.gc_battle_colours", gameplay.gc_battle_colours, 0, 1),
-    EAWR_SETTINGS_FIELD("gameplay.battle_audio_voices", gameplay.battle_audio_voices, 0, 6),
+    EAWR_SETTINGS_FIELD("gameplay.unit_icon_colours", gameplay.unit_icon_colours, 0, 1),
+    IntField{"gameplay.battle_audio_voices", [](const PlayerSettings& s) { return s.gameplay.battle_audio_voices; },
+             [](PlayerSettings& s, const int v) { s.gameplay.battle_audio_voices = battle_audio_normalize_choice(v); }, 0, 4},
+    EAWR_SETTINGS_FIELD("gameplay.developer_console_height_permille", gameplay.developer_console_height_permille, 250, 800),
     EAWR_SETTINGS_FIELD("gameplay.developer_console", gameplay.developer_console, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.galactic_build_tray", gameplay.galactic_build_tray, -1, 1),
     EAWR_SETTINGS_FIELD("gameplay.animated_loading_background", gameplay.animated_loading_background, 0, 1),
@@ -223,7 +228,7 @@ constexpr OptionStatus statuses[] = {
     refused_option("IDC_BLOOM", reason_detail),
     // Gameplay (ST-G1 to ST-G3).
     honoured_option("IDC_GAME_SPEED_SLIDER"),
-    refused_option("IDC_STRATEGIC_GAME_SPEED_SLIDER", "The galactic game is not part of this build yet."),
+    honoured_option("IDC_STRATEGIC_GAME_SPEED_SLIDER"), // #9031: a new galactic game starts at it; Accept in a game applies it
     refused_option("IDC_SCROLL_SPEED_SLIDER", "Camera scroll speed is not applied yet."),
     refused_option("IDC_ABSOLUTE_SCROLLING", reason_mouse),
     refused_option("IDC_RIGHT_BUTTON_SCROLL", reason_mouse),
@@ -259,14 +264,6 @@ struct KeyFact final {
     std::string_view key;
 };
 
-// Bare letters the retail command map and the camera preset already take (the WASD preset also
-// moves W/A/S/D's commands onto U/X/V/H); a selection chord on one would shadow it.
-constexpr std::string_view reserved_command_letters = "FGMERTBKCIP";
-constexpr std::string_view reserved_bare_letters = "FGMERTBKCIPWASDUXVH";
-// Ctrl+letter chords the ability key map takes, and Ctrl+A (select all). This file is linked into tools that
-// do not carry the ability table; settings_tests checks that no usable chord shadows an ability.
-constexpr std::string_view reserved_ctrl_letters = "ADZJKGFOBXHMNCERLSITP";
-
 // The keys the project's battle input binds to a retail command (OR-01, G-1, overview).
 constexpr KeyFact key_facts[] = {
     {"IDC_EDIT_WAYPOINT", "W"},
@@ -290,19 +287,6 @@ constexpr KeyFact key_facts[] = {
 };
 
 } // namespace
-
-// All other bare defaults in the sourced map (ST-K3), including interface and
-// ability keys. Validate the preset before any event can be dispatched.
-static_assert([] {
-    constexpr std::string_view occupied = reserved_command_letters;
-    for (std::size_t i = 0; i < camera_key_moves.size(); ++i) {
-        const char key = camera_key_moves[i].wasd;
-        if (occupied.find(key) != std::string_view::npos
-            || std::string_view("WASD").find(key) != std::string_view::npos) return false;
-        for (std::size_t j = 0; j < i; ++j) if (key == camera_key_moves[j].wasd) return false;
-    }
-    return true;
-}());
 
 char camera_command_key(const char physical, const bool camera_wasd) noexcept {
     if (!camera_wasd) return physical;
@@ -338,7 +322,8 @@ bool selection_chord_usable(const std::string_view chord) noexcept {
     const bool ctrl = chord.starts_with("Ctrl+");
     const std::string_view letter = ctrl ? chord.substr(5) : chord;
     if (letter.size() != 1 || letter[0] < 'A' || letter[0] > 'Z') return false;
-    return (ctrl ? reserved_ctrl_letters : reserved_bare_letters).find(letter[0]) == std::string_view::npos;
+    // #9031: the reservations come from the key-map table (rows with a consumer, KM-B3) and the camera preset.
+    return !key_chord_reserved_by_default(KeyChord{ctrl, false, false, letter});
 }
 
 SelectionChordStatus selection_chord_status(const PlayerSettings& settings, const std::size_t action,
@@ -501,6 +486,12 @@ double GameplaySettings::scroll_speed() const noexcept {
 
 std::vector<std::string> clamp_settings(PlayerSettings& settings) {
     std::vector<std::string> repaired;
+    // #9031: a galactic speed step outside 0..4 is not held to the nearest step: retail leaves the speed unchanged for it
+    // (WGM-119), so the setting goes back to the default step, the speed a game starts at.
+    if (settings.gameplay.strategic_speed < 0 || settings.gameplay.strategic_speed > speed_last) {
+        settings.gameplay.strategic_speed = speed_step_default;
+        repaired.emplace_back("gameplay.strategic_speed");
+    }
     for (const IntField& field : fields) {
         int value = field.get(settings);
         if (clamp_field(value, field.minimum, field.maximum)) {
@@ -681,6 +672,9 @@ SettingsLoad parse_settings(const std::string_view text) {
             load.notes.push_back("unknown setting ignored: " + key);
         } else if (!number) {
             load.notes.push_back("bad value for " + key + " ignored");
+        } else if (key == "gameplay.strategic_speed" && (*number < 0 || *number > speed_last)) {
+            // #9031: retail leaves the galactic speed unchanged for a step outside 0..4 (WGM-119): the default stays.
+            load.notes.push_back("out-of-range value for " + key + " ignored");
         } else {
             field->set(load.settings, *number);
             if (key == "keyboard.selection_hotkeys") load.settings.selection_hotkeys_authored = true;

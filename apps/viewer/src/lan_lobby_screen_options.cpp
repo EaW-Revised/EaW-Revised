@@ -351,8 +351,9 @@ void EawrLanLobby::reset_galactic_options() {
     const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& value) { return value.name == edit.campaign; });
     edit.difficulty = campaign != campaigns.end() ? sim::galactic::lobby_default_difficulty(*campaign, "Normal_Default") : "Normal_Default";
     edit.auto_resolve = net::galactic_lobby_default_auto_resolve;
-    // As when the room opened: the project default (30 s, owner decision D11), whatever the data's constant says.
-    edit.vote_timeout = net::galactic_lobby_default_vote_timeout;
+    // As when the room opened: the data's AutoResolveVoteDefaultTimeOut (owner decision 2026-11-30).
+    if (campaign != campaigns.end())
+        if (const auto fresh = net::default_galactic_lobby_options(*campaign, edit.difficulty, edit.seed, edit.input_delay)) edit.vote_timeout = fresh.value().vote_timeout;
     show_galactic_options_values();
 }
 

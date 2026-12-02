@@ -3,7 +3,7 @@
 Phase 0 embeds the exact upstream Lua 5.0.2 archive with SHA-256
 `a6c85d85f912e1c321723084389d63dee7660b81b8292452b190ea7190dd73bc`.
 The sources are under `third_party/lua/`, with an independent CMake integration
-file and one documented portability patch: `src/llimits.h` uses `unsigned int`
+file and one documented portability patch: `third_party/lua/src/llimits.h` uses `unsigned int`
 for the 32-bit instruction word on all supported targets. Upstream's
 `unsigned long` becomes 64-bit on Linux LP64 and fails the converter's four-byte
 instruction ABI. The loader's header validation remains enabled. Configuration

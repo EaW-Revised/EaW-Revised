@@ -32,6 +32,7 @@ struct CampaignEndView {
     std::uint32_t local_player{};
     std::string winner_faction;
     bool local_won{}, explicit_quit{}, tutorial_queued{};
+    bool cheated{}; // DC-3 #8377: the game used a debug command; the score screen says so
     CampaignEndingMode ending_mode{CampaignEndingMode::solo};
     CampaignEndRoute route{CampaignEndRoute::score};
     std::optional<CampaignEndInputs> inputs;

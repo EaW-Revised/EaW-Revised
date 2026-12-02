@@ -82,9 +82,11 @@
 - **WTA-05** (debug build ETA-01 and S3030-E04; PG-03) Combat tracking requires the
   object type's authored `UNIT_AI` behavior. A squadron container without it is excluded while
   its admitted craft contribute their own power; an authored tracking container can still join.
-  An admitted object's zones are built at its first service. After
-  that its unit-AI service re-zones it every 300 frames, when its transform has changed since the
-  last zoning.
+  An admitted object's zones are built at its first service. A skirmish's starting station stays
+  out (PG-03, a project choice backed by the runtime record); a campaign battle's starting station
+  joins like any other object (PG-03; debug build, the grid admission walk, not yet confirmed at
+  runtime). After that its unit-AI service re-zones it every 300 frames, when its transform has
+  changed since the last zoning.
 - **WTA-06** (debug build; PG-05 to PG-08) The force in a rectangle, the total force, the force
   visibility and the power metric are as the note gives them. Each counts only live objects the
   player sees. An AI player with fog off sees everything, so its visibility term is 1 (SK-45).

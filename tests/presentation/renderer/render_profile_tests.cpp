@@ -3,6 +3,7 @@
 #include "../../support/self_test.hpp"
 #include "../../support/check.hpp"
 #include "render_profile.hpp"
+#include "resize_settle.hpp"
 
 #include <cstddef>
 #include <cstdlib>
@@ -26,6 +27,10 @@ using eawr::presentation::godot_backend::startup_render_profile;
 using eawr::presentation::godot_backend::RenderProfile;
 using eawr::presentation::godot_backend::RenderProfileRun;
 using eawr::presentation::godot_backend::RenderSettings;
+using eawr::presentation::godot_backend::attract_held;
+using eawr::presentation::godot_backend::ResizeSettle;
+using eawr::presentation::godot_backend::text_hold_step;
+using eawr::presentation::godot_backend::TextHoldStep;
 
 eawr::testing::Checker local_checker;
 int& failures = local_checker.failures;
@@ -345,6 +350,124 @@ void galactic_layers_take_the_profile_where_it_changes_the_picture() {
           "a middle layer with authored models (a mod) takes the profile");
 }
 
+// #9053: a window drag resizes on every frame; our per-resize work waits and runs once when the drag settles.
+// A single resize (or a resize and back, as the camera probes do) still applies at once.
+void a_resize_storm_settles_once() {
+    using Step = ResizeSettle::Step;
+    ResizeSettle settle;
+    check(settle.observe({1280, 720}, 1000) == Step::none, "the first size is the starting size");
+    check(settle.observe({1280, 720}, 1016) == Step::none, "an unchanged window needs nothing");
+
+    // A drag: one new size per 16 ms frame for 20 s, 8 px a step, as the rig storm does.
+    std::uint64_t now = 2000;
+    std::size_t holds = 0, releases = 0, held_at = 0;
+    for (std::uint32_t step = 1; step <= 1250; ++step, now += 16) {
+        const auto result = settle.observe({1280 + 8 * (step % 40), 720 + 4 * (step % 40)}, now);
+        if (result == Step::settling) { ++holds; held_at = step; }
+        if (result == Step::settled) ++releases;
+    }
+    check(holds == 1 && held_at == ResizeSettle::burst_changes, "the third quick size change starts settling once");
+    check(releases == 0 && settle.holding(), "settling lasts as long as the drag");
+    const std::uint64_t last_change = now - 16; // the loop stepped the clock once more after the last size
+    check(settle.observe(settle.window(), last_change + ResizeSettle::quiet_ms - 1) == Step::none,
+          "a pause shorter than the quiet interval keeps settling");
+    check(settle.observe(settle.window(), last_change + ResizeSettle::quiet_ms) == Step::settled,
+          "one settle once the window keeps its size");
+    check(!settle.holding() && settle.holds() == 1 && settle.releases() == 1, "many size changes, one settle");
+    check(settle.changes() == 1250, "every size change was observed");
+    check(settle.observe(settle.window(), now + 1000) == Step::none, "nothing more after the settle");
+
+    // A single resize (maximise, fullscreen switch, a test's set_size) and a resize and back apply at once.
+    ResizeSettle single;
+    static_cast<void>(single.observe({1280, 720}, 0));
+    check(single.observe({1920, 1080}, 100) == Step::none && !single.holding(), "a single resize is never held");
+    check(single.observe({1920, 1080}, 400) == Step::none, "no settle without a burst");
+    check(single.observe({1264, 704}, 500) == Step::none && single.observe({1280, 720}, 530) == Step::none
+              && !single.holding(), "a resize and back (camera probes) is never held");
+    check(single.observe({1296, 736}, 2000) == Step::none && !single.holding(),
+          "a later resize after a quiet interval starts a new run");
+
+    // A minimised window (zero extent) is no size and does not start or end settling.
+    ResizeSettle minimised;
+    static_cast<void>(minimised.observe({1280, 720}, 0));
+    check(minimised.observe({0, 0}, 10) == Step::none && minimised.window() == ResizeSettle::Size{1280, 720},
+          "a zero extent is ignored");
+
+    // A dropped burst ends without a settle.
+    ResizeSettle pinned;
+    static_cast<void>(pinned.observe({1280, 720}, 0));
+    static_cast<void>(pinned.observe({1288, 724}, 10));
+    static_cast<void>(pinned.observe({1296, 728}, 20));
+    check(pinned.observe({1304, 732}, 30) == Step::settling, "a burst starts settling");
+    pinned.drop_hold();
+    check(pinned.observe({1304, 732}, 1000) == Step::none && pinned.releases() == 0, "a dropped burst has no settle");
+}
+
+// #9087: a menu canvas rasterises its text at every new drawn scale. During a drag the text is held, so a 20 s
+// storm rasterises a handful of times (the two quick changes before the drag is recognised, the hold and the
+// settle) instead of once per frame; a single resize is never held.
+void a_resize_storm_rasterises_menu_text_a_few_times() {
+    ResizeSettle settle;
+    bool held = false;
+    std::size_t rasterised = 0, held_steps = 0, released_steps = 0;
+    const auto frame = [&](const ResizeSettle::Size size, const std::uint64_t now) {
+        const bool changed = size != settle.window();
+        static_cast<void>(settle.observe(size, now));
+        const auto step = text_hold_step(settle.holding(), held);
+        if (step == TextHoldStep::hold) { held = true; ++held_steps; ++rasterised; }       // to the viewport's level
+        else if (step == TextHoldStep::release) { held = false; ++released_steps; ++rasterised; } // the final scale
+        else if (changed && !held) ++rasterised;                                          // a new drawn scale
+    };
+    frame({1280, 720}, 1000);
+    rasterised = 0; // the starting size, rasterised once at startup
+    std::uint64_t now = 2000;
+    for (std::uint32_t step = 1; step <= 1250; ++step, now += 16)
+        frame({1280 + 8 * (step % 40), 720 + 4 * (step % 40)}, now);
+    check(held && held_steps == 1 && released_steps == 0, "the text stays held for the whole drag");
+    frame(settle.window(), now + ResizeSettle::quiet_ms);
+    check(!held && released_steps == 1, "the settle rasterises once at the final scale");
+    check(rasterised == ResizeSettle::burst_changes + 1, "1250 sizes rasterise the menu text four times, not 1250");
+
+    check(text_hold_step(false, false) == TextHoldStep::none, "no drag, nothing held: the text follows every scale");
+    check(text_hold_step(true, true) == TextHoldStep::none, "held text stays held while the drag lasts");
+    ResizeSettle single;
+    static_cast<void>(single.observe({1280, 720}, 0));
+    static_cast<void>(single.observe({1920, 1080}, 100));
+    check(text_hold_step(single.holding(), false) == TextHoldStep::none, "a single resize is rasterised at once");
+}
+
+// #9087: the attract battle behind the menu is held for the whole drag and resumes once, at the settle; a covering
+// screen keeps it held after the settle; a single resize never holds it.
+void the_attract_battle_waits_out_a_window_drag() {
+    ResizeSettle settle;
+    bool held = false;
+    std::size_t holds = 0, resumes = 0;
+    const auto frame = [&](const ResizeSettle::Size size, const std::uint64_t now, const bool covered) {
+        static_cast<void>(settle.observe(size, now));
+        const bool next = attract_held(covered, settle.holding());
+        if (next && !held) ++holds;
+        if (!next && held) ++resumes;
+        held = next;
+    };
+    frame({1280, 720}, 1000, false);
+    std::uint64_t now = 2000;
+    for (std::uint32_t step = 1; step <= 1250; ++step, now += 16) {
+        frame({1280 + 8 * (step % 40), 720 + 4 * (step % 40)}, now, false);
+        if (step >= ResizeSettle::burst_changes) check(held, "the attract stays held while the drag lasts");
+    }
+    check(holds == 1 && resumes == 0, "one hold for the whole drag");
+    frame(settle.window(), now + ResizeSettle::quiet_ms, false);
+    check(!held && resumes == 1, "the attract resumes once, when the drag settles");
+
+    check(attract_held(true, false), "a covering screen still holds the attract (MAT-22)");
+    check(attract_held(true, true) && attract_held(false, true), "a drag holds it, covered or not");
+    check(!attract_held(false, false), "an uncovered menu at rest runs it");
+    ResizeSettle single;
+    static_cast<void>(single.observe({1280, 720}, 0));
+    static_cast<void>(single.observe({1920, 1080}, 100));
+    check(!attract_held(false, single.holding()), "a single resize (maximise) does not hold the attract");
+}
+
 } // namespace
 
 int main() {
@@ -362,6 +485,9 @@ int main() {
     only_a_players_live_view_uses_the_default();
     the_start_decision_matrix();
     galactic_layers_take_the_profile_where_it_changes_the_picture();
+    a_resize_storm_settles_once();
+    a_resize_storm_rasterises_menu_text_a_few_times();
+    the_attract_battle_waits_out_a_window_drag();
     if (failures != 0) return EXIT_FAILURE;
     std::cout << "render profile contracts passed\n";
     return EXIT_SUCCESS;

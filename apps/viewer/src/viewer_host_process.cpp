@@ -1,4 +1,5 @@
 #include "render_profile_viewport.hpp"
+#include "root_resize_settle.hpp"
 #include "viewer_host_internal.hpp"
 #include "lan_match.hpp"
 #include "loading_screen.hpp"
@@ -338,6 +339,8 @@ void ViewerHost::on_startup_viewport_size_changed() {
 
 void ViewerHost::_process(const double delta) {
     if (completed_) return;
+    // #9053: during a window drag our per-resize work waits; it runs once when the drag settles.
+    if (auto* window = get_window()) settle_root_resize(*window);
     refresh_render_viewport_sizes();
     if (startup_splash_pending_) {
         if (startup_splash_frames_++ == 0) return;

@@ -41,19 +41,17 @@ void PauseBannerWidget::build(GalacticMode::State& state) {
         return godot::String::utf8((entry ? data::ui::to_utf8(entry->value) : std::string(key)).c_str());
     };
     const auto& catalog = state.command_catalog;
+    const auto looks = model::battle_message_looks(*state.filesystem);
+    looks_ = looks;
+    // #9082 HCB-78: faceless text buttons take the text-button default font.
     const auto component_font = [&](const std::string_view name) -> std::pair<std::string, std::int32_t> {
-        const auto* component = catalog.find(name);
-        if (!component) return {"EmpireAtWar-Medium", 7};
-        const auto faces = component->list(data::ui::Field::font_name);
-        return {faces.empty() ? std::string("EmpireAtWar-Medium") : faces.front(),
-                component->integer(data::ui::Field::font_point_size).value_or(7)};
+        auto font = model::command_component_font(catalog.find(name), looks);
+        return {std::move(font.face), font.point_size};
     };
     const auto font_of = [&](const std::string& face, const std::int32_t points) {
         const auto resolved = state.hud_fonts->resolve({face, points}, "english");
         return EawrBattleOverlay::Font{state.hud_fonts->font(resolved), resolved.point_size};
     };
-    const auto looks = model::battle_message_looks(*state.filesystem);
-    looks_ = looks;
     const auto* resume_component = catalog.find("attack_button");
     const data::ui::Rgba8 resume_colour = resume_component
         ? resume_component->color(data::ui::Field::text_color).value_or(data::ui::Rgba8{255, 64, 64, 255})

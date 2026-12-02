@@ -20,6 +20,15 @@ using sim::math::Vec3;
 
 inline constexpr std::uint32_t no_index = 0xffffffffU;
 
+// Where a type or a constant was authored (#9052): the file, its load layer (a mod's layer id; empty for none)
+// and the line. Diagnostic provenance for load notes only; excluded from canonical content and replay identity.
+struct AuthoredSource final {
+    std::string file;
+    std::string layer;
+    std::uint64_t line{};
+    bool operator==(const AuthoredSource&) const = default;
+};
+
 // A model-space point of a named ALO bone: the translation of the bone's bind
 // frame composed root-to-bone in Q24 (docs/unit-data.md), in asset units and
 // before the owner's Scale_Factor.

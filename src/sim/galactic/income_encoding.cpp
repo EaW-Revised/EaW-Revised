@@ -11,7 +11,7 @@ bool count(Reader& in, std::uint32_t& n, std::size_t minimum) {
 }
 } // namespace
 void encode_income(std::vector<std::uint8_t>& bytes, const IncomeSetup& income) {
-    put_u8(bytes, 2); // authored technology-price profile format
+    put_u8(bytes, income_encoding_version); // 3: owner-qualified production reduction targets
     put_u32(bytes, static_cast<std::uint32_t>(income.types.size()));
     for (const auto& type : income.types) {
         put_u64(bytes, type.type); put_u8(bytes, type.mining ? 1 : 0);
@@ -25,6 +25,8 @@ void encode_income(std::vector<std::uint8_t>& bytes, const IncomeSetup& income) 
         for (const auto& row : type.reductions) {
             put_u64(bytes, row.type); put_u32(bytes, row.category); put_i64(bytes, row.reduction.raw());
             put_u8(bytes, row.price ? 1 : 0); put_u8(bytes, row.galaxy_wide ? 1 : 0);
+            put_u8(bytes, row.source_owner ? 1 : 0);
+            if (row.source_owner) put_u32(bytes, *row.source_owner);
         }
         put_u8(bytes, type.credit_halt ? 1 : 0); // WGEP-163 authored halt profile
         if (type.credit_halt) put_i64(bytes, type.credit_halt->seconds.raw());
@@ -63,7 +65,7 @@ void encode_income_state(std::vector<std::uint8_t>& bytes, const IncomeState& st
 std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t> bytes) {
     Reader in(bytes); IncomeSetup result; std::uint32_t n{};
     std::uint8_t version{};
-    if (!in.read_u8(version) || version != 2) return std::nullopt;
+    if (!in.read_u8(version) || version != income_encoding_version) return std::nullopt;
     if (!count(in, n, 15)) return std::nullopt;
     for (std::uint32_t i = 0; i < n; ++i) {
         EconomicType type; bool has{};
@@ -79,11 +81,17 @@ std::optional<IncomeSetup> decode_income(std::span<const std::uint8_t> bytes) {
                 || !in.read_u32(type.gambling->interval_frames)) return std::nullopt;
         }
         std::uint32_t reductions{};
-        if (!count(in, reductions, 22)) return std::nullopt;
+        if (!count(in, reductions, 23)) return std::nullopt;
         for (std::uint32_t j = 0; j < reductions; ++j) {
             EconomicReduction row;
             if (!in.read_u64(row.type) || !in.read_u32(row.category) || !fixed(in, row.reduction)
                 || !flag(in, row.price) || !flag(in, row.galaxy_wide)) return std::nullopt;
+            bool qualified{};
+            if (!flag(in, qualified)) return std::nullopt;
+            if (qualified) {
+                row.source_owner.emplace();
+                if (!in.read_u32(*row.source_owner)) return std::nullopt;
+            }
             type.reductions.push_back(row);
         }
         if (!flag(in, has)) return std::nullopt;

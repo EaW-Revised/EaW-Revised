@@ -179,11 +179,35 @@ void lifecycle(const eawr::sim::PartitionExecutor& pool, std::vector<std::string
     order(game, 3, gc::ExecutePreparedAbility{first}); hashes.push_back(take(game.step(pool)).state_hash.get());
     expect(credits(game) == f(900), "a re-enabled service executes the retained preparation");
 }
+// WST-111/113: the human saboteur's menu opening reaches the plots as STORY_GENERIC "open_galactic_sabotage_menu", and the
+// sabotaged structure as STORY_GALACTIC_SABOTAGE with its type name once it is gone.
+void story_moments(const eawr::sim::PartitionExecutor& pool) {
+    namespace st = gc::story;
+    const auto config = setup(); auto game = take(eawr::campaign::GameSession::create(config));
+    game.set_story_identities({{config.planets[0].id, "Alpha"}}, {}, {{2000, "Shield_Generator"}, {2001, "Turbolaser_Tower"}});
+    const auto event = [](const char* name, const char* type, const char* text) {
+        st::EventDef e; e.name = name; e.type = type; e.params[0] = {text};
+        e.reward_type = "CREDITS"; e.reward_params[0] = {"1"};
+        return e;
+    };
+    st::SubPlotDef plot; plot.name = "S.xml"; plot.owner = 2;
+    plot.events = {event("MENU", "STORY_GENERIC", "OPEN_GALACTIC_SABOTAGE_MENU"), event("TOWER", "STORY_GALACTIC_SABOTAGE", "turbolaser_tower"),
+        event("SHIELD", "STORY_GALACTIC_SABOTAGE", "Shield_Generator")};
+    take(game.install_story({}, {{2, "p.xml"}}, {plot}));
+    std::vector<std::string> scratch;
+    const auto first = prepare(game, saboteur(config), config, pool, scratch);
+    const auto* story = game.story_engine();
+    expect(story->triggered("S.xml", "MENU") && !story->triggered("S.xml", "SHIELD"),
+        "the human saboteur's menu opening is STORY_GENERIC open_galactic_sabotage_menu");
+    order(game, 2, gc::ExecutePreparedAbility{first}); static_cast<void>(take(game.step(pool)));
+    expect(structures(game).size() == 3 && story->triggered("S.xml", "SHIELD") && !story->triggered("S.xml", "TOWER"),
+        "the sabotaged structure's type fires STORY_GALACTIC_SABOTAGE");
+}
 } // namespace
 int case_galactic_ability_sabotage_tests() {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline);
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline); story_moments(one);
         for (std::size_t workers : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); lifecycle(pool, hashes);
             expect(hashes == baseline, "sabotage effects and restore hashes equal on 1/2/4/8");
