@@ -46,7 +46,7 @@ template <> struct Fields<session_detail::Sighting> {
 
 template <> struct Fields<ArrivalState> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.frame, v.exit, v.direction);
+        a(v.frame, v.exit, v.direction, v.scripted);
     }
 };
 

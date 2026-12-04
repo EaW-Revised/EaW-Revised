@@ -226,6 +226,7 @@ struct TacticalInstance {
     // canonical snapshot bytes (the SVEW block carries the state).
     bool script_hidden{};
     bool script_unselectable{};
+    bool arrival_scripted{}; // #9461 TL-16: the arrival lane was started by Lua Cinematic_Hyperspace_In; presentation only, not in canonical bytes
     // #9156: the script reference a direct creation gave this object (zero for none). Presentation only: the console recognises
     // its own creations by it, so every peer draws them. Excluded from canonical snapshot bytes (the SVEW block carries it).
     std::uint64_t script_identity{};

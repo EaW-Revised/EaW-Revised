@@ -1356,7 +1356,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const
     const auto direction = math::normalize(flat);
     if (!direction) return core::Result<void>::failure(direction.error());
     const auto frames = std::min<std::uint32_t>(hyperspace.frames, arrival_frames);
-    const ArrivalState arrival{frames >= 25U ? 0U : 25U - frames, live.state.position, direction.value()};
+    const ArrivalState arrival{frames >= 25U ? 0U : 25U - frames, live.state.position, direction.value(), true};
     const auto start = arrival_position(arrival);
     if (!start) return core::Result<void>::failure(start.error());
     live.state.position = start.value();
