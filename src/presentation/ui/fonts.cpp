@@ -175,4 +175,16 @@ double centred_cell_baseline(const double box_top, const double box_height, cons
     return std::round(box_top + (box_height - block) / 2.0 + static_cast<double>(cell.ascent));
 }
 
+std::vector<TextPass> text_passes(const bool outline, const bool smear) {
+    std::vector<TextPass> passes;
+    const std::int32_t ink_last = smear ? 1 : 0;
+    if (outline) {
+        for (std::int32_t dy = -1; dy <= 1; ++dy)
+            for (std::int32_t dx = -1; dx <= ink_last + 1; ++dx)
+                if (dy != 0 || dx < 0 || dx > ink_last) passes.push_back({dx, dy, true});
+    }
+    for (std::int32_t dx = 0; dx <= ink_last; ++dx) passes.push_back({dx, 0, false});
+    return passes;
+}
+
 } // namespace eawr::presentation::ui

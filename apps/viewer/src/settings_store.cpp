@@ -5,7 +5,9 @@
 #include "eawr/presentation/godot/renderer.hpp"
 #include "viewer_path.hpp"
 
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/text_file.hpp"
+#include "eawr/presentation/ui/tooltip_delay.hpp"
 
 #include <godot_cpp/classes/audio_server.hpp>
 #include <godot_cpp/classes/display_server.hpp>
@@ -44,13 +46,14 @@ std::string keyboard_key_label(const std::string_view physical_chord) {
     return label;
 }
 
-std::string camera_keys_help(const bool wasd) {
+std::string camera_keys_help(const ui::PlayerSettings& settings) {
     std::string result = "Pan: Arrows";
-    if (wasd) result += " / " + keyboard_key_label("W") + keyboard_key_label("A")
+    if (settings.camera_wasd) result += " / " + keyboard_key_label("W") + keyboard_key_label("A")
         + keyboard_key_label("S") + keyboard_key_label("D");
-    for (const auto& [control, caption] : std::array<std::pair<const char*, const char*>, 3>{{
-             {"IDC_EDIT_ATTACK", "Attack"}, {"IDC_EDIT_STOP", "Stop"}, {"IDC_EDIT_WAYPOINT", "Waypoint"}}}) {
-        result += "   " + std::string(caption) + ": " + keyboard_key_label(ui::project_key_for(control, wasd));
+    for (const auto& [command, caption] : std::array<std::pair<const char*, const char*>, 3>{{
+             {"ATTACK", "Attack"}, {"STOP", "Stop"}, {"WAYPOINT", "Waypoint"}}}) {
+        const std::string key = ui::effective_key_text(settings, command);
+        result += "   " + std::string(caption) + ": " + (key.empty() ? std::string("-") : keyboard_key_label(key));
     }
     return result;
 }
@@ -154,14 +157,34 @@ const ui::PlayerSettings* ActiveSettings::get() noexcept {
     return active_storage() ? &*active_storage() : nullptr;
 }
 
+namespace {
+std::int32_t authored_tooltip_delay = ui::tooltip_delay_reset_ms;
+void apply_tooltip_delay_setting() {
+    if (auto* project = godot::ProjectSettings::get_singleton())
+        project->set_setting("gui/timers/tooltip_delay_sec", static_cast<double>(active_tooltip_delay_ms()) / 1000.0);
+}
+}
+
+std::uint64_t active_tooltip_delay_ms() noexcept {
+    const auto* active = ActiveSettings::get();
+    return ui::tooltip_delay_gate_ms(ui::selected_tooltip_delay_ms(authored_tooltip_delay, active && active->gameplay.delay_tooltips));
+}
+
+void set_authored_tooltip_delay(const std::int32_t delay_ms) {
+    authored_tooltip_delay = delay_ms;
+    apply_tooltip_delay_setting();
+}
+
 void ActiveSettings::set(ui::PlayerSettings settings) {
     active_storage() = std::move(settings);
     ++active_generation();
+    apply_tooltip_delay_setting();
 }
 
 void ActiveSettings::clear() noexcept {
     active_storage().reset();
     ++active_generation();
+    apply_tooltip_delay_setting();
 }
 
 std::uint64_t ActiveSettings::generation() noexcept { return active_generation(); }

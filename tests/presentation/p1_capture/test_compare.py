@@ -184,6 +184,13 @@ class CaptureComparatorTests(unittest.TestCase):
             *arguments,
         )
 
+    def test_candidate_with_different_pixel_dimensions_is_refused(self):
+        Image.new("RGB", (15, 9)).save(self.candidate_image)
+        self.write_manifest("candidate", self.candidate_image)
+        result = self.compare("--baseline", self.baseline_manifest, "--candidate", self.candidate_manifest)
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        self.assertIn("decoded dimensions 15x9 do not match contract 12x8", result.stderr)
+
     def test_unchanged_decoded_pixels_pass_and_report_region_metrics(self):
         report_path = self.root / "reports/comparison.json"
         result = self.compare(

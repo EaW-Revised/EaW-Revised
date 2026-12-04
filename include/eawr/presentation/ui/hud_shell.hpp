@@ -347,6 +347,9 @@ struct HudHeroFrame {
     std::vector<core::Diagnostic> diagnostics;
 };
 inline constexpr std::size_t hero_slot_limit = 11; // hero_slot_<side>00 to 10 (WHE-44 code capacity)
+// The frame art variant for a shown hero count: the art carries one `_ALT<n>` variant per icon of the first row,
+// ALT0 for one icon up to the last for six or more (the count is clamped to the art); variant 0 for none.
+[[nodiscard]] std::size_t hero_frame_variant(const HudHeroFrame& frame, std::size_t count) noexcept;
 // The model of the frame component, else the retail model name of the side.
 [[nodiscard]] std::string hero_frame_model(const data::ui::CommandBarCatalog& catalog, HeroSide side);
 // Never fails: a missing part is left out with one EAWR-UI-0320 warning.
@@ -458,6 +461,16 @@ struct UnitCardLooks {
     std::optional<data::ui::Rgba8> icon_back_tint;
     float icon_scale{}; // header icon scale; 0 keeps the encyclopedia_icon Size X
     std::vector<Cell> cells;
+    // #9399: a two-column list under the description (the income hover panels): the label at the left edge indented by
+    // `indent` steps, the amount right-aligned; `gap_before` leaves one blank line first (the total row).
+    struct Row {
+        std::string label; // UTF-8
+        std::string amount;
+        std::uint8_t indent{};
+        bool gap_before{};
+        friend bool operator==(const Row&, const Row&) = default;
+    };
+    std::vector<Row> rows;
 };
 // WGUI-166: the fleet encyclopedia starts a new cell row after six cells.
 inline constexpr std::size_t encyclopedia_cell_columns = 6;

@@ -222,10 +222,8 @@ core::Result<void> apply_tactical_return(gc::GalacticSession& galaxy, const Conf
     }
     if (conflict.tactical.campaign) {
         std::erase_if(state.upgrades, [&](const auto& row) { return row.planet == conflict.planet; });
-        for (auto upgrade : plan.result.upgrades) {
-            if (upgrade.holder == conflict.station) upgrade.holder = conflict.planet;
+        for (const auto& upgrade : plan.result.upgrades)
             state.upgrades.push_back({conflict.planet, upgrade});
-        }
     }
     return core::Result<void>::success();
 }

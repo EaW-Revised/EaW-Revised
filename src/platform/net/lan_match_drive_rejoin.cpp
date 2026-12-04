@@ -53,6 +53,7 @@ std::optional<DriverResult> TcpLanMatch::drive_rejoin(const tactical::TacticalSe
                         return fail<void>("Unexpected recovery application frame.");
                     });
                     attach_stage_observer();
+                    attach_chat(context, now);
                     if (setup.departure_policy) core_session().enable_departures([this](sim::SeatCommandKey key) {
                         const auto* bound = static_cast<const LiveAdapter&>(core_session().active_adapter()).binding(key.seat);
                         if (!bound) return fail<Bytes>("Unbound departure seat.");

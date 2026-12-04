@@ -1,4 +1,5 @@
 #include "battle_input.hpp"
+#include "interface_switch.hpp"
 #include "key_map_input.hpp"
 #include "settings_store.hpp"
 
@@ -43,12 +44,23 @@ namespace {
 
 } // namespace
 
+bool BattleInput::ping_input(const Ref<InputEvent>& event, BattleCamera& space) {
+    if (const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr());
+        button && button->get_button_index() == MOUSE_BUTTON_LEFT) {
+        const auto point = button->get_position();
+        return ping_click_.handle(button->is_pressed(), point.x, point.y, ping_hits_,
+            [&](float x, float y) { space.live_camera_focus(x, y); });
+    }
+    return false;
+}
+
 bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, const BattleScene& population,
                         BattleCamera& space) {
     scene_ = &population;
     if (event.is_null()) return false;
     // A watched battle permits inspection, but never enters the order input path.
     if (live.view_only()) {
+        if (ping_input(event, space)) return true;
         if (const auto* motion = Object::cast_to<InputEventMouseMotion>(event.ptr())) {
             pointer_ = {static_cast<float>(motion->get_position().x), static_cast<float>(motion->get_position().y)};
             return false;
@@ -72,6 +84,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
         }
         return false;
     }
+    if (ping_input(event, space)) return true;
     if (const auto* modified = Object::cast_to<InputEventWithModifiers>(event.ptr()))
         right_modifiers_ = modifiers_of(*modified);
     // Capture before refreshing/picking; decoding an input may span simulation
@@ -192,6 +205,15 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
         const ui::Modifiers modifiers = modifiers_of(*button);
         if (index == MOUSE_BUTTON_LEFT) {
             if (button->is_pressed()) {
+                // #9031: with Options > Game "both buttons rotate" on, left held with right turns the camera: the right order and
+                // the left selection box both give way (the camera adapter turns the view).
+                if (right_start_ && saved_both_buttons_rotate()) {
+                    right_start_.reset();
+                    hide_compass();
+                    ignore_left_release_ = true;
+                    left_.reset();
+                    return true;
+                }
                 if (right_start_ && population.domain() == sim::tactical::BattleDomain::space
                     && !selection_.empty() && std::none_of(units_.begin(), units_.end(), [&](const auto& unit) {
                         return selection_.contains(unit.entity) && unit.part != sim::invalid_entity_id;
@@ -201,7 +223,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
                     ignore_left_release_ = true;
                     return true; // O-2: both buttons cancel the compass.
                 }
-                if (button->is_double_click() && !beacon_targeting_
+                if (button->is_double_click() && !beacon_gate_.armed
                     && (!live.order_input() || live.order_input()->mode() != ui::OrderMode::waypoint)) {
                     // FoC: the double click selects the type on screen and its release is spent.
                     // #550 (WU-23a, WSU-38): an own squadron's icon takes it before the world under
@@ -235,6 +257,12 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
             } else {
                 left_release(at, modifiers, live);
             }
+        } else if (button->is_pressed() && left_ && saved_both_buttons_rotate()) {
+            // #9031: right pressed while left is held: the camera turns, nothing is selected or ordered.
+            left_.reset();
+            ignore_left_release_ = true;
+            right_start_.reset();
+            hide_compass();
         } else if (button->is_pressed()) {
             right_start_ = at;
             right_held_seconds_ = 0.0;
@@ -295,7 +323,7 @@ bool BattleInput::input(const Ref<InputEvent>& event, LiveSessionView& live, con
 }
 
 void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifiers modifiers, LiveSessionView& live) {
-    if (beacon_targeting_) {
+    if (beacon_gate_.armed) {
         left_.reset();
         const auto pick = ray(at[0], at[1]);
         const auto point = pick ? ground_point(*pick) : std::nullopt;
@@ -303,7 +331,7 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         const auto x = scene::fixed_from_binary32((*point)[0]);
         const auto y = scene::fixed_from_binary32((*point)[1]);
         if (!x || !y) return;
-        beacon_targeting_ = false;
+        beacon_gate_.placed();
         if (live.place_beacon({x.value(), y.value(), {}})) {
             ++orders_;
             note("beacon placement tick " + std::to_string(live.order_tick()));
@@ -508,11 +536,21 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
     }
 }
 
+bool BattleInput::saved_both_buttons_rotate() const noexcept {
+    const auto* saved = ActiveSettings::get();
+    return saved != nullptr && saved->gameplay.both_buttons_rotate;
+}
+
+bool BattleInput::saved_right_button_scroll() const noexcept {
+    const auto* saved = ActiveSettings::get();
+    return saved != nullptr && saved->gameplay.right_button_scroll;
+}
+
 void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifiers modifiers, LiveSessionView& live) {
     const auto start = right_start_;
     right_start_.reset();
     hide_compass();
-    if (beacon_targeting_) { beacon_targeting_ = false; return; }
+    if (beacon_gate_.armed) { beacon_gate_.cancel(); return; }
     if (special_target_source_) { cancel_special_target("right click"); return; }
     if (placing_) {
         // #530 PU-68: a right click cancels the placement.
@@ -527,6 +565,9 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     auto gesture = ui::right_release(start, at, *world_ui_settings_.drag_select_distance,
                                      *world_ui_settings_.drag_click_distance);
     if (gesture == ui::RightRelease::ignored) return;  // the press was cancelled (focus loss, pointer exit) or never seen
+    // #9031: with Options > Game "right button scroll" on, a right drag scrolled the camera (WGUI-139: scroll tracking instead of
+    // the compass): it orders nothing. A click still orders.
+    if (gesture != ui::RightRelease::click && saved_right_button_scroll()) return;
     // O-2: the double-click move ignores the drag rules (the release point orders it, as a click does).
     if (right_double_click_) gesture = ui::RightRelease::click;
     // O-2: the release point still decides what the order is; a drag only changes a plain move.
@@ -557,6 +598,9 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     const auto unit = std::find_if(units_.begin(), units_.end(),
         [&](const ui::BattleUnit& candidate) { return picked && candidate.entity == *picked; });
     const ui::BattleUnit* over = unit == units_.end() ? nullptr : &*unit;
+    // #7192: a neutral map object that is no enemy (a capture point the squad is sent onto) is no target: the click is
+    // the ground order under it. Without this a pad with a model and a pick volume swallowed the order.
+    over = ui::right_click_target(over, over != nullptr && live.economy().pads.point(over->type) != nullptr);
     const ui::OrderMode mode = input->mode();
     const bool over_selected = over != nullptr && selection_.contains(over->entity);
     // OR-01: Ctrl attack-moves and Ctrl with Alt guards, even over a unit a plain click ignores.
@@ -751,8 +795,8 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         inspect_.reset();
         return true;
     }
-    if (beacon_targeting_ && code == static_cast<std::int64_t>(KEY_ESCAPE)) {
-        beacon_targeting_ = false;
+    if (beacon_gate_.armed && code == static_cast<std::int64_t>(KEY_ESCAPE)) {
+        beacon_gate_.cancel();
         return true;
     }
     if (special_target_source_ && code == static_cast<std::int64_t>(KEY_ESCAPE)) {
@@ -770,6 +814,21 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
     const ui::KeyChord chord{modifiers.ctrl, modifiers.shift, modifiers.alt, key_map_name(code)};
     const auto command = ui::battle_key(settings, chord);
     using Action = ui::BattleKeyAction;
+    // #454 AB-10: an ability key presses the selection's buttons of that ability; a key no shown button takes goes on to
+    // the other bindings. KM-S5 (PR 3, a shared chord is allowed, KM-I6): when a command and an ability row share the chord
+    // the lower index answers, so the ability goes first only when its row comes before the command's.
+    const ui::KeyMapCommand* ability_row = ui::ability_hotkey_row(settings, chord);
+    if (ability_row != nullptr && (!command || ability_row->index < command->command->index)) {
+        const auto ability = ui::ability_index(ability_row->ab10);
+        const bool shown = std::any_of(ability_bar_.buttons.begin(), ability_bar_.buttons.end(),
+            [&](const ui::AbilityButton& button) { return button.ability == ability; });
+        if (shown) {
+            ++ability_hotkeys_;
+            note("ability key " + std::string(ui::ability_name(ability)));
+            static_cast<void>(press_ability(ability, live));
+            return true;
+        }
+    }
     if (command && command->action == Action::select_all) {
         // S-5a: use the selection path, without issuing an order or focusing the camera.
         auto own_units = units_;
@@ -810,18 +869,6 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         }
         return true;
     }
-    // #454 AB-10: an ability key presses the selection's buttons of that ability; a key no
-    // shown button takes goes on to the other bindings.
-    if (const auto ability = ui::ability_hotkey(settings, chord)) {
-        const bool shown = std::any_of(ability_bar_.buttons.begin(), ability_bar_.buttons.end(),
-            [&](const ui::AbilityButton& button) { return button.ability == *ability; });
-        if (shown) {
-            ++ability_hotkeys_;
-            note("ability key " + std::string(ui::ability_name(*ability)));
-            static_cast<void>(press_ability(*ability, live));
-            return true;
-        }
-    }
     if (!command) return false;
     if (command->action == Action::stop) {
         command_click(ui::OrderMode::none, true, live, ui::CommandOrigin::hotkey);
@@ -843,6 +890,23 @@ bool BattleInput::key(const std::int64_t code, const ui::Modifiers modifiers, Li
         if (input == nullptr) return true;
         command_click(order->first, false, live, ui::CommandOrigin::hotkey);
         note(order->second);
+        return true;
+    }
+    if (command->action == Action::place_beacon) {
+        static_cast<void>(beacon_click(live));
+        return true;
+    }
+    if (command->action == Action::toggle_interface) {
+        // TOGGLE_INTERFACE (owner 12-02): hides and restores the command bar and the radar, in a space or a land battle. The press
+        // reaches no command; the map mode, the console and the other surfaces follow the switch (interface_switch.hpp).
+        const bool hidden = InterfaceSwitch::instance().press();
+        ++interface_toggles_;
+        note(hidden ? "interface hidden" : "interface shown");
+        return true;
+    }
+    if (command->action == Action::player_list) {
+        ++player_list_presses_;
+        note("player list");
         return true;
     }
     if (command->action == Action::overview) {
@@ -871,7 +935,7 @@ bool BattleInput::command_click(const ui::OrderMode mode, const bool stop, LiveS
                                 const ui::CommandOrigin origin) {
     auto* input = live.order_input();
     if (!input) return false;
-    beacon_targeting_ = false;
+    beacon_gate_.cancel();
     // OR-01: an ordinary command owns the next gesture, including Stop.
     cancel_special_target("ordinary order");
     cancel_ability_target("ordinary order");

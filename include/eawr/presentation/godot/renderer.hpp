@@ -355,11 +355,19 @@ public:
     // Holds across absence/recreation; unchanged values send no renderer update.
     void set_unit_colorization(sim::EntityId entity_id, const std::array<float, 3>& rgb);
     void clear_unit_colorization(sim::EntityId entity_id);
+    // #9390: the capture point's hologram (debug build hologram colour and
+    // fill): stored RGB for the Color of every MeshAdditive-family surface of the entity and, for the
+    // MeshAdditiveOffset surfaces, the fill whose UVOffset is (0, fill / 2). A fill below zero leaves the authored
+    // offset. Holds across absence/recreation; unchanged values send no update. Other surfaces are untouched.
+    void set_unit_hologram(sim::EntityId entity_id, const std::array<float, 3>& rgb, float fill);
+    void clear_unit_hologram(sim::EntityId entity_id);
     // Presentation-only: the entity's own opacity (#535, docs/behaviour/space-fog-presentation.md
     // FW-16 to FW-18: the local player's fog fading a unit in or out). It holds while the entity
     // is absent and applies when its instance is (re)created; 1 (fully opaque) ends it. Applied as
     // smooth geometry transparency, shared by hull and attachment materials (FW-19).
     void set_unit_opacity(sim::EntityId entity_id, float alpha);
+    // Presentation-only beacon fill and silhouette; retained while the instance is absent.
+    void set_beacon_style(sim::EntityId entity_id, const std::array<float, 3>& rgb);
 
     struct SkinBindingEvidence final {
         sim::EntityId entity_id{};

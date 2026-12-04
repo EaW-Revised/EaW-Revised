@@ -1,5 +1,7 @@
 #include "galactic_mode_internal.hpp"
+#include "../settings_store.hpp"
 #include <charconv>
+#include "eawr/presentation/ui/tooltip_panel.hpp"
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <algorithm>
@@ -29,7 +31,7 @@ void GalacticMode::State::service_planet_hover() {
         planet_hover_id = hovered; planet_hover_position = pointer; planet_hover_since = now;
         hide();
     }
-    if (!hovered || now - planet_hover_since < production_tooltip_delay) { hide(); return; }
+    if (!hovered || now - planet_hover_since < active_tooltip_delay_ms()) { hide(); return; }
     const auto found = hud_facts.find(hovered);
     const auto record = planet_label_records.find(hovered);
     const auto planet = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
@@ -82,7 +84,8 @@ void GalacticMode::State::service_planet_hover() {
             field == ui::Field::blank_texture_name ? "Blank_Texture_Name" : "Icon_Alternate_Texture_Name");
     };
     const auto pixel_size = [&](const ui::CommandBarComponent* component) {
-        return std::max(1, presentation::ui::font_pixel_height(
+        // K1202: the planet hover card's text takes the shared tooltip text factor.
+        return std::max(1, presentation::ui::tooltip_font_pixel_height(
             static_cast<int>(component->integer(ui::Field::font_point_size).value_or(0)), camera.height));
     };
     const auto font_of = [&](const ui::CommandBarComponent* component) {
@@ -223,7 +226,14 @@ void GalacticMode::State::service_planet_hover() {
     if (separator.is_valid()) image(separator,
         Rect2(Vector2(panel.get_center().x - separator->get_width() * scale * 0.5F,at.y),separator->get_size() * scale), Color(1,1,1,1));
     at.y += separator_height;
-    const Color owner(facts.name_colour.r,facts.name_colour.g,facts.name_colour.b,1);
+    auto tint = facts.name_colour;
+    if (simplified_faction_colours() || content->tutorial) {
+        if (const auto* faction = galactic_view::affiliation_for_owner(*content, facts.observed_owner)) {
+            const auto* local = galaxy->local.player ? galactic_view::affiliation_for_owner(*content, galaxy->local.player) : nullptr;
+            tint = galactic_view::resolved_faction_colour(*content, *faction, local, simplified_faction_colours());
+        }
+    }
+    const Color owner(tint.r,tint.g,tint.b,1);
     for (unsigned row = 0; row < pip_art.size(); ++row) {
         if (pip_art[row].is_null()) continue;
         for (std::int64_t pip = 0; pip < maxima[row]; ++pip) {
@@ -271,7 +281,7 @@ void GalacticMode::State::service_hero_tooltip() {
     }
     hero_hover_planet = planet; hero_hover_kind = kind;
     for (auto& cell : hero_tooltip_cells) { cell.frame->hide(); cell.icon->hide(); cell.type = 0; }
-    if (!key || now - hero_hover_since < production_tooltip_delay) { hero_tooltip->hide(); return; }
+    if (!key || now - hero_hover_since < active_tooltip_delay_ms()) { hero_tooltip->hide(); return; }
     const auto facts = hud_facts.find(planet);
     const auto* component = command_catalog.find("tooltip_icon");
     if (facts == hud_facts.end() || !component) { hero_tooltip->hide(); return; }

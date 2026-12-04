@@ -209,12 +209,24 @@ inline constexpr std::string_view invalid_request = "EAWR-CAMERA-0003";
 // pitch_default + pitch_per_zoom_unit * (zoom - max(begin, 0)); that branch is
 // then clamped into [pitch_min, pitch_max].
 //
-// pan_speed: linear interpolation from tactical_min_scroll_speed to
-// tactical_max_scroll_speed on the **normalised distance**, not directly on the
-// zoom parameter. For the linear modes the two agree; for the spline land mode
-// the speed follows the curve the camera actually flies. Also derived; the
-// timed measurement against the original is outstanding.
+// pan_speed: the original's held-key pan rate at the live camera distance, see
+// pan_speed_at_distance (the shared scroll rule, not an interpolation over the
+// distance range).
 [[nodiscard]] core::Result<State> solve(const Constants& constants, float zoom);
+
+// Held-key pan rate in world units per second at a camera distance (behaviour note
+// tactical-camera-input.md, original scroll law, debug-build evidence). The original's scroll request for a
+// held key is tactical_max_scroll_speed (full off-screen penetration, windowed); the
+// retained scroll speed already carries the frame's elapsed seconds, and the camera
+// then moves by that speed times a fixed step factor times the smoothed distance times
+// a fixed distance unit. Both factors are literals in the original's scroll service and
+// translate routine (not GameConstants entries), so they are named once here. The
+// authored minimum speed is not part of the held-key rate.
+inline constexpr float pan_step_factor = 0.03F;
+inline constexpr float pan_distance_unit = 0.01F;
+[[nodiscard]] inline float pan_speed_at_distance(const Constants& constants, const float distance) noexcept {
+    return constants.tactical_max_scroll_speed * pan_step_factor * distance * pan_distance_unit;
+}
 
 // One mouse-wheel detent. Petroglyph stores Distance_Per_Mouse_Unit in world
 // units, so a detent is converted into a zoom-parameter step against the mode's
@@ -259,6 +271,25 @@ struct EdgeScroll final {
 [[nodiscard]] core::Result<EdgeScroll> edge_scroll(
     const Constants& constants, float cursor_x, float cursor_y,
     float extent_x, float extent_y);
+
+// The original's scroll request per direction as a fraction of tactical_max_scroll_speed (debug-build evidence in
+// tactical-camera-input.md, original scroll law): in a window the speed runs from the authored minimum to the maximum with
+// the pointer's penetration beyond the edge region, clamped to the off-screen region, and a held key counts as full
+// penetration; fullscreen uses the midpoint of the two for any nonzero direction. Opposing directions subtract. A zero
+// maximum gives no scroll. `x` is positive to the right and `y` positive down the screen, like the pointer.
+struct EdgeScrollSpeed final {
+    float x{};
+    float y{};
+
+    friend bool operator==(const EdgeScrollSpeed&, const EdgeScrollSpeed&) = default;
+};
+
+[[nodiscard]] core::Result<EdgeScrollSpeed> edge_scroll_speed(
+    const Constants& constants, float cursor_x, float cursor_y,
+    float extent_x, float extent_y, bool fullscreen);
+
+// The same fraction for a held key (full penetration).
+[[nodiscard]] float held_key_speed_fraction(const Constants& constants, bool fullscreen) noexcept;
 
 // Yaw from horizontal mouse motion, wrapped into [yaw_min, yaw_max] when that
 // range spans a full turn and clamped otherwise.

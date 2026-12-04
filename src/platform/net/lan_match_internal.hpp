@@ -6,9 +6,11 @@
 #include "match_transport.hpp"
 #include "skirmish_prepare.hpp"
 #include "eawr/net/desync_monitor.hpp"
+#include "eawr/net/match_chat_hub.hpp"
 #include "eawr/net/match_pause.hpp"
 #include "eawr/net/match_pause_replay.hpp"
 #include "eawr/net/setup.hpp"
+#include <span>
 #include "eawr/net/lan_credentials.hpp"
 #include "eawr/net/tactical_input.hpp"
 #include "eawr/net/tcp_transport.hpp"
@@ -106,6 +108,10 @@ template<class T> core::Result<T> lobby_fail(net::LobbyReason reason, std::strin
     return core::Result<T>::failure(net::lobby_diagnostic(reason, std::move(message)));
 }
 core::Result<skirmish::FixtureOptions> fixture_options(const net::SetupOffer& offer, std::span<const std::string> factions);
+// Chat wiring (the match chat window): the peer-by-peer alliance of the agreed offer and the session's player relation, a pure
+// function so a test can drive it with permuted, unknown, shared and neutral players.
+[[nodiscard]] net::ChatAllianceTable skirmish_chat_alliance(const net::SetupOffer& offer, std::span<const tactical::SnapshotPlayer> players);
+[[nodiscard]] net::ChatAllianceTable skirmish_chat_alliance(const net::SetupOffer& offer, const std::shared_ptr<const tactical::TacticalSnapshot>& snapshot);
 // Owns ordered frames read by the setup screen. After handover it is exclusively
 // polled by the simulation thread, including during loading, stalls and results.
 class BufferedTransport final : public net::MessageTransport {
@@ -781,6 +787,7 @@ private:
     std::chrono::steady_clock::time_point online_pending_deadline_{};
     // Seats the single-decider agreement removed, as curated lines for LanView::mesh_notice (oldest first, bounded).
     std::size_t mesh_seen_{};
+    std::vector<sim::SeatId> departed_seats_; // durable per-seat departures for LanView::roster
     LanDepartureNotices mesh_notices_;
     std::string mesh_left_text_;
     // The session's seats are positions in the staged roster (host first, admission order), not transport slots.
@@ -848,6 +855,10 @@ private:
     net::LockstepSession& core_session();
     net::PeerIndex diagnostic_peer(sim::SeatId seat);
     void attach_stage_observer();
+    // Chat (#9181): the match chat hub follows every session that becomes the core one (start, rejoin).
+    void attach_chat(platform::LiveStepContext& context, std::uint64_t now);
+    void chat_refresh(platform::LiveStepContext& context);
+    void chat_departed(net::PeerIndex position);
     core::Diagnostic repair_diagnostic(core::Diagnostic error) const;
     core::Result<void> activate_adapter(LiveAdapter& adapter);
     void update_desync();
@@ -910,6 +921,8 @@ private:
     platform::LiveStepContext* current_context_{};
     std::optional<net::SetupSession> setup_session_;
     std::optional<net::SetupResult> runtime_;
+    std::shared_ptr<const tactical::TacticalSnapshot> chat_snapshot_; // the snapshot the alliance table was last built from
+    std::shared_ptr<net::MatchChatHub> chat_; // simulation thread owns; the viewer reads it through net::ActiveMatchChat
     std::vector<tactical::PlayerCommand> queued_;
     bool capacity_staging_{};
     std::vector<tactical::PlayerId> owners_{1, 2};

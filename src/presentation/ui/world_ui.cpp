@@ -93,6 +93,47 @@ WorldAbilityRect world_ability_rect(const std::array<float, 2> centre,
             centre[1] - effect_offset[1] * ui_scale - height * 0.5F, width, height};
 }
 
+std::size_t draped_circle_segments(const float side, const float spacing) noexcept {
+    if (!(side > 0.0F) || !(spacing > 0.0F) || !std::isfinite(side) || !std::isfinite(spacing)) return 4;
+    const float wanted = std::ceil(side / (spacing * 0.5F));
+    return static_cast<std::size_t>(std::clamp(wanted, 4.0F, 64.0F));
+}
+
+std::array<float, 2> draped_sample_anchor(const float x, const float y, const float spacing) noexcept {
+    if (!(spacing > 0.0F) || !std::isfinite(spacing)) return {x, y};
+    const float step = spacing * 0.5F;
+    return {std::floor(x / step) * step, std::floor(y / step) * step};
+}
+
+bool DrapedSampleCache::update(const float x, const float y, const float new_side, const float spacing) noexcept {
+    const auto next = draped_sample_anchor(x, y, spacing);
+    if (valid && anchor == next && side == new_side) return false;
+    anchor = next;
+    side = new_side;
+    valid = true;
+    return true;
+}
+
+std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, const std::string_view material) {
+    if (material.empty()) return std::nullopt;
+    const auto doc = data::load_document(filesystem, "Data/XML/ShadowBlobMaterials.xml");
+    if (!doc) return std::nullopt;
+    for (const auto& node : doc.value().root.children) {
+        if (!core::iequals(node.name, "Material")) continue;
+        const auto match = std::find_if(node.attributes.begin(), node.attributes.end(), [&](const auto& attr) {
+            return core::iequals(attr.name, "name") && core::iequals(attr.value, material);
+        });
+        if (match == node.attributes.end()) continue;
+        for (const auto& child : node.children) {
+            if (!core::iequals(child.name, "Texture_Name_2")) continue;
+            const auto value = core::trim(child.raw_text);
+            if (!value.empty()) return std::string(value);
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 std::optional<float> selection_circle_side(const float select_box_scale, const float scale_factor) noexcept {
     // WU-02: no blob unless Select_Box_Scale is positive.
     if (!(select_box_scale > 0.0F) || !std::isfinite(select_box_scale) || !std::isfinite(scale_factor)) return std::nullopt;

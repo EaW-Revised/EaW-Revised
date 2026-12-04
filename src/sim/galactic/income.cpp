@@ -115,7 +115,7 @@ core::Result<void> validate_planet_income_rules(const GalacticSetup& setup) {
         if (rules.routes[i].route != setup.routes[i].id || !bounded(rules.routes[i].factor)) return invalid();
     for (std::size_t i = 0; i < rules.political_curve.size(); ++i)
         if (!bounded(rules.political_curve[i].x) || !bounded(rules.political_curve[i].y)
-            || (i && rules.political_curve[i-1].x >= rules.political_curve[i].x)) return invalid();
+            || (i && rules.political_curve[i-1].x > rules.political_curve[i].x)) return invalid();
     return core::Result<void>::success();
 }
 

@@ -414,7 +414,7 @@ have their independent version 1. Earlier project section versions are refused.
 The players and fleets sections reuse the galaxy's
 canonical state bytes. Planets begins with u64-length-prefixed planets and routes
 blobs and then the enabled graph/control/observer/economy-corruption payloads.
-The current galaxy section version is **62** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
+The current galaxy section version is **63** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
 with galactic rules **7**, GC state encoding **25** (domain `eawr-galactic-state-v14`) and galactic replay
 format **15**; the per-version notes below say what each version added. Since galaxy section
 version **7** the planets DTO ends with always-framed
@@ -1203,3 +1203,10 @@ One agreed save does its capture, history boundary, state hash, capture commitme
 keeps the container it wrote and the boundary it sealed, so the commit does not rebuild the boundary and the writer edits the
 container for the file instead of parsing its own bytes; the saved bytes, the proof digests and the boundary are those of the plain
 save (tests count the calls, and compare the bytes with `save_game_checkpoint`).
+
+## Galaxy section 63 (legacy EAWR-8449)
+
+The seat-control record of an active child battle gains the multiplayer readiness gate: `ready_deadline_tick` (u64), the resolved
+flag (u8) and one `{seat, ready}` row per active human seat at the start of the conflict, after the join rows. Galaxy sections
+require version 63 and GC state encoding 26. Older project checkpoints are refused (no back-compat before 1.0). See
+docs/multiplayer-readiness.md for the gate.

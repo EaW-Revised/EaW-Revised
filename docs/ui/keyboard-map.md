@@ -1,10 +1,13 @@
 # Keyboard map
 
-Status: rules for the key-map work (legacy EAWR-9031). Built: the key-map model (`key_map.hpp`) and its battle consumers:
-select all, the control groups, the OR-01 order keys, the tactical overview and the AB-10 ability keys read the player's
-map (`effective_key`), so a rebound command answers on its new chord only and an unbound one on none. The camera scroll
-rows (69..72) still follow the camera bindings. The editable keyboard pages and the import button follow in later
-changes; this page is their contract.
+Status: rules for the key-map work (legacy EAWR-9031). Built: the key-map model (`key_map.hpp`), its battle consumers
+(select all, the control groups, the OR-01 order keys, the tactical overview, the interface toggle and the AB-10 ability keys read the player's
+map through `effective_key`, so a rebound command answers on its new chord only and an unbound one on none) and the
+editable keyboard pages: every row whose command has a consumer that reads the map can be rebound (click or Enter, then the
+key), and Restore and the Accept gate work. The camera scroll rows (69..72) still follow the camera bindings, so they stay
+disabled with that reason; rows without a consumer stay disabled ("not used by this build yet"). The import button follows
+in a later change; this page is its contract. The index table in section 2 is checked against the JSON by the
+`ui_key_map_table_fresh` test, together with the generated rows.
 Related: [settings](ui-settings.md) (ST-K1, ST-K2, ST-K3, SH-01), [menu screens](menu-screens.md) (MNU-14),
 [player profile](player-profile.md). The machine-readable table is
 [keyboard-map-table.json](keyboard-map-table.json).
@@ -37,7 +40,7 @@ their default, their editor row and what the key does in retail.
 
 Table (also in [keyboard-map-table.json](keyboard-map-table.json), which adds the virtual-key code and
 modifier per entry and the EaW entries). "Our command" names the project consumer that reads the key
-today: G-1 groups, OR-01 orders, select all, tactical overview, ST-K3 camera, or the AB-10 ability. Evidence
+today: G-1 groups, OR-01 orders, select all, tactical overview, interface toggle, ST-K3 camera, or the AB-10 ability. Evidence
 tags: registry (KM-T1), rc (KM-T2), ab10 (AB-10), st-k (ST-K1/ST-K3), g-1 (G-1), dbg (debug-build
 confirm, GQ-9031-A..C; see below the table).
 
@@ -64,7 +67,7 @@ confirm, GQ-9031-A..C; see below the table).
 | 18 | W | WAYPOINT | 1 | OR-01 | registry, rc, st-k |
 | 19 | E | RETREAT | 1 | none yet | registry, rc, dbg |
 | 20 | R | REINFORCE | 1 | none yet | registry, rc, dbg |
-| 21 | B | PLACE_BEACON | 1 | none yet | registry, rc, dbg |
+| 21 | B | PLACE_BEACON | 1 | HCB-12a | registry, rc, dbg |
 | 22 | Ctrl+W | SUPER_WEAPON | 1 | none yet | registry, rc, dbg |
 | 23 | T | ATTACK_MOVE | 1 | OR-01 | registry, rc, st-k |
 | 24 | Ctrl+D | DEPLOY | 2 | AB-10 DEPLOY | registry, rc, ab10 |
@@ -111,7 +114,7 @@ confirm, GQ-9031-A..C; see below the table).
 | 65 | Shift+F | FULL_SALVO | 3 | AB-10 FULL_SALVO | registry, rc, ab10 |
 | 66 | Shift+Q | DEPLOY_SQUADRON | 3 | AB-10 DEPLOY_SQUAD | registry, rc, ab10 |
 | 67 | NumMinus | DROID_ADVISOR | 4 | none yet | registry, rc, dbg |
-| 68 | Enter | INITIATE_CHAT | 4 | none yet | registry, rc, dbg |
+| 68 | Enter | INITIATE_CHAT | 4 | MPC-01 chat | registry, rc, dbg |
 | 69 | Up | SCROLL_UP | 4 | ST-K3 camera | registry, rc, dbg |
 | 70 | Down | SCROLL_DOWN | 4 | ST-K3 camera | registry, rc, dbg |
 | 71 | Left | SCROLL_LEFT | 4 | ST-K3 camera | registry, rc, dbg |
@@ -131,8 +134,8 @@ confirm, GQ-9031-A..C; see below the table).
 | 85 | Num2 | TAUNT_TWO | 4 | none yet | registry, rc, dbg |
 | 86 | Num3 | TAUNT_THREE | 4 | none yet | registry, rc, dbg |
 | 87 | Shift+Y | GIVE_CREDITS | 4 | none yet | registry, rc, dbg |
-| 88 | I | TOGGLE_INTERFACE | 4 | none yet | registry, rc, dbg |
-| 89 | P | TOGGLE_PLAYER_LIST | 4 | none yet | registry, rc, dbg |
+| 88 | I | TOGGLE_INTERFACE | 4 | interface toggle | registry, rc, dbg |
+| 89 | P | TOGGLE_PLAYER_LIST | 4 | player list | registry, rc, dbg |
 | 90 | Alt+K | LUCKY_SHOT | 5 | AB-10 LUCKY_SHOT | registry, rc, ab10 |
 | 91 | Alt+W | CALL_WINGMEN | 5 | AB-10 REPLENISH_WINGMEN | registry, rc, ab10 |
 | 92 | Alt+H | FORCE_CRUSH | 5 | AB-10 FORCE_TELEKINESIS | registry, rc, ab10 |
@@ -204,6 +207,8 @@ pages (Accept, Back, Esc, Restore, page switches, the draft). GQ-9031-E: the pro
 | KM-M2 | **Restore scope (PW decision 2026-12-01):** Restore (`IDC_RESTORE_DEFAULTS`, on all five pages) drops every retail-command override from the draft, on all pages, not just the visible one. It does not touch the project keys of KM-B4 (selection keys, build tray, console) nor the camera preset: those are project choices with their own reset, and the preset is not a binding. Nothing is saved until Accept. | MNU-14 (retail rebuilds the whole temporary map); project |
 | KM-M3 | Back (`IDC_OK`) returns to the options hub without committing: uncommitted edits are dropped. Retail keeps one draft for all five pages (switching pages keeps it); Back and Esc leave without committing, and opening the keyboard pages from the hub rebuilds the draft from the committed map, so only Accept saves. Esc while a row is being edited puts that row back to its committed key instead of leaving. This replaces today's commit-on-Back for the keyboard pages. | MNU-10; MNU-14; debug build (GQ-9031-D) |
 | KM-M4 | The handler matches `IDC_RESTORE_DEFAULTS` exactly (the RC spelling). | RC |
+| KM-M5 | **Back today (PR 3 deviation, kept as it was):** Back (`IDC_OK`) saves the draft and leaves; Esc leaves without saving. This is not KM-M3: retail's Back drops the draft. It is kept until the owner or the PW coordinator settles it (a one-line change in the page's Back handler); Accept is the explicit save either way. | project; KM-M3 |
+| KM-M6 | **Capturing a row (PR 3):** a row whose command has a consumer that reads the map (KM-B3) arms on a click, on Enter while it has the keyboard focus, or on the pad's A. The next chord is its binding: a modifier alone waits; Esc or the pad's B cancels and leaves the draft as it was; a click on another row arms that row, a click on anything else ends the capture and goes on to what it hit (Accept while a row waits applies without binding). A key the map has no name for and a chord with two modifiers are refused and the row stays armed. A chord a project key holds (KM-B4) or the camera preset pans on is refused and the capture ends, with the reason in the status line. A chord another command with a consumer holds is bound, and both rows show a warning (KM-I6, KM-S5). A pad button, the stick and a mouse button are never a chord of these rows (SH-01 keeps its own mouse chords): a captured chord is a keyboard key. | project; KM-I6; KM-S5 |
 
 ## 5. Import from the retail game
 

@@ -8,6 +8,8 @@
 #include "capture_viewport.hpp"
 #include "family_textures.hpp"
 #include "model_preview.hpp"
+#include "mesh_detail_setting.hpp"
+#include "settings_store.hpp"
 #include "render_profile_viewport.hpp"
 #include "viewer_path.hpp"
 #include "shader_activation_owner.hpp"
@@ -268,7 +270,10 @@ bool UnitMode::State::plan(Node3D& host) {
         }
     }
 
-    levels = preview::unit_levels(model, options.lod);
+    const auto* saved = ActiveSettings::get();
+    const auto mesh_detail = eawr::viewer::mesh_detail_setting(*filesystem, saved ? saved->video.detail_level : 3);
+    if (!mesh_detail) UtilityFunctions::printerr("EAWR load note: MeshDetail unavailable; project fallback uses the most detailed level");
+    levels = preview::unit_levels(model, options.lod, mesh_detail.value_or(1.0F));
     for (const preview::UnitSurface& surface : preview::unit_surfaces(model, levels)) {
         const assets::Mesh& mesh = model.meshes[surface.mesh];
         const assets::Submesh& submesh = mesh.submeshes[surface.submesh];

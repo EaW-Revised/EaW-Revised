@@ -170,7 +170,8 @@ func _process(_delta):
         self.assertEqual(result.returncode, 0, data.get("failure") or result.stdout + result.stderr)
         self.assertEqual(data["map_input"]["selected"], initial["map_input"]["selected"])
         self.assertEqual(data["map_input"]["selection_invalidations"], 0)
-        self.assertEqual(data["live_session"]["submitted_orders"], 1)
+        # TM-05: the pause comes with a speed reset (two clock orders); a fixture choice submits no campaign order.
+        self.assertEqual(data["live_session"]["submitted_orders"], 2)
         self.assertTrue(data["paused"], "modal Space leaked to pause input")
         if held:
             evidence = json.loads((directory / "held.json").read_text())
@@ -190,6 +191,67 @@ func _process(_delta):
         self.assertEqual(closed["choices_accepted"], 0)
         self.assertEqual(closed["closes"], 1)
         self.assertEqual((closed["buyer"], closed["planet"], closed["absence_raw"]), (0, 0, 0))
+
+    def assert_dialog_bound(self, menu):
+        labels = {row["name"]: row for row in menu["labels"]}
+        for name in ("market_title00", "market_title01", "market_title02", "market_title03", "market_close"):
+            self.assertTrue(labels.get(name, {}).get("text"), name + " has no text")
+        controls = {row["name"]: row for row in menu["controls"]}
+        badges = menu["badges"]
+        self.assertEqual(len(badges), 5)
+        for slot in range(5):
+            button = controls["market_0%d" % slot]["hit_rect"]
+            name = labels.get("market_title%02d" % (4 + 2 * slot))
+            price = labels.get("market_title%02d" % (5 + 2 * slot))
+            self.assertTrue(name and name["text"], "row %d has no item name" % slot)
+            self.assertTrue(price and price["text"], "row %d has no price or purchased text" % slot)
+            # The line sits on its row, right of the icon.
+            self.assertGreater(name["rect"][0], button[0] + button[2] - 1)
+            middle = name["rect"][1] + name["rect"][3] / 2
+            self.assertTrue(button[1] - 4 <= middle <= button[1] + button[3] + 4, "name %d is off its row" % slot)
+            # One tech badge belongs to this row and sits left of the icon.
+            on_row = [b for b in badges if button[1] <= b["rect"][1] + b["rect"][3] / 2 <= button[1] + button[3]]
+            self.assertEqual(len(on_row), 1, "row %d needs exactly one tech badge" % slot)
+            # The fixture's tech is slot + 1; the badges are numbered by the tech modulo their count.
+            self.assertEqual(on_row[0]["name"], "market_tech_level%02d" % ((slot + 1) % len(badges)))
+            self.assertLess(on_row[0]["rect"][0] + on_row[0]["rect"][2], button[0] + 1)
+            owned = controls["market_0%d" % slot]["owned"]
+            self.assertEqual(price["color"][0] == 1.0 and price["color"][1] == 0.0, owned,
+                             "only a purchased row reads red")
+        self.assertTrue(controls["market_01"]["owned"])
+
+    def test_title_headers_rows_and_tech_badges_are_bound(self):
+        """WGEP-141: the title, both column headers, every row's name and price (or purchased, red) and the tech
+        badges are drawn from the shell's text bones and the XML/text data, one row per button."""
+        self.assert_dialog_bound(self.initial("market")["black_market_hud"])
+
+    def bound_dialog_picture(self, seat, chain=None):
+        """One fixture run with its still (kept beside the report) and the dialog checks."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-black-market-picture-"))
+        report, capture = directory / "report.json", directory / "capture.png"
+        args = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+                "--path", str(support.ROOT / "apps/viewer/project"), "--", "--eawr-galactic", "synthetic",
+                "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-seat", str(seat),
+                "--eawr-galactic-paused", "yes", "--eawr-report", str(report), "--eawr-capture", str(capture),
+                "--eawr-galactic-hud-fixture", "market"]
+        if chain:
+            args += ["--eawr-mod-root", ";".join(str(path) for path in chain)]
+        result = subprocess.run(args, cwd=support.ROOT, capture_output=True, text=True, timeout=600, check=False)
+        self.assertTrue(report.is_file(), result.stdout + result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(result.returncode, 0, data.get("failure") or result.stdout + result.stderr)
+        self.assertTrue(capture.is_file())
+        self.assertTrue(data["black_market_hud"]["active"])
+        self.assert_dialog_bound(data["black_market_hud"])
+
+    @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires a mod host (--NeedsMod)")
+    def test_remake_stack_binds_the_same_dialog(self):
+        """The Remake 4.0 stack authors the same shell, items and text keys: the dialog binds the same way."""
+        remake = pathlib.Path(os.environ["EAWR_REMAKE_MOD_ROOT"])
+        chain = [remake.parent / "3229239424", remake.parent / "2794270450", remake]
+        if not all(path.is_dir() for path in chain):
+            self.skipTest("requires Remake 4.0, Holdouts and French Fried Taters")
+        self.bound_dialog_picture(1, chain)
 
     def test_fractional_display_admission_copies_exact_price(self):
         initial = self.initial("market-fractional")["black_market_hud"]

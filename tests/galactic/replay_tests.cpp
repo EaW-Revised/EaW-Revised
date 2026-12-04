@@ -326,6 +326,10 @@ void refusals() {
     trailing.push_back(0);
     expect(parse_fails(trailing, codes::replay_malformed), "trailing bytes: EAWR-SIM-0510");
     expect(parse_fails(patched(0, 'X'), codes::replay_malformed), "bad magic: EAWR-SIM-0510");
+    const auto old_ready_gate_identity = galactic::parse_replay(patched(8, 15));
+    expect(!old_ready_gate_identity && old_ready_gate_identity.error().code == codes::replay_version
+            && old_ready_gate_identity.error().message == "unsupported galactic replay version 15",
+        "pre-ready-gate replay is refused with its format version");
     expect(parse_fails(patched(8, 1), codes::replay_version), "old format version: EAWR-SIM-0511");
     expect(parse_fails(patched(8, galactic::galactic_replay_format_version + 1), codes::replay_version),
         "unknown format version: EAWR-SIM-0511");

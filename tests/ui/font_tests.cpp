@@ -418,6 +418,36 @@ void fallback_contracts() {
     expect(no_probe.source == FaceSource::engine_default, "UI-F3: without a system probe no system face exists");
 }
 
+void retail_text_pass_contracts() {
+    using fonts::TextPass;
+    // GHUD-S66: a plain line without an outline is just the ink.
+    expect(fonts::text_passes(false, false) == std::vector<TextPass>{TextPass{0, 0, false}}, "a plain line is one ink pass");
+    // A bold request on a lighter face draws the ink a pixel to the right as well, never a pixel down or up.
+    expect(fonts::text_passes(false, true) == (std::vector<TextPass>{TextPass{0, 0, false}, TextPass{1, 0, false}}),
+           "a smeared line is two ink passes one pixel apart");
+    // The outline is the eight one-pixel neighbours of the ink, drawn under it.
+    const auto outlined = fonts::text_passes(true, false);
+    expect(outlined.size() == 9, "an outlined plain line has eight outline passes and one ink pass");
+    for (std::size_t index = 0; index < outlined.size(); ++index) {
+        const bool last = index + 1 == outlined.size();
+        expect(outlined[index].outline != last, "the ink is drawn last, over every outline pass");
+        if (!last) expect(std::abs(outlined[index].dx) <= 1 && std::abs(outlined[index].dy) <= 1
+                              && (outlined[index].dx != 0 || outlined[index].dy != 0),
+                          "an outline pass is a one-pixel neighbour of the ink");
+    }
+    // With the smear the outline covers every neighbour of either ink pass, and no ink position.
+    const auto both = fonts::text_passes(true, true);
+    std::size_t outline_passes = 0;
+    for (const TextPass& pass : both) {
+        if (!pass.outline) continue;
+        ++outline_passes;
+        expect(!(pass.dy == 0 && (pass.dx == 0 || pass.dx == 1)), "an outline pass never lands on an ink pass");
+        expect(pass.dy >= -1 && pass.dy <= 1 && pass.dx >= -1 && pass.dx <= 2, "the outline stays one pixel around the ink");
+    }
+    expect(outline_passes == 10 && both.size() == 12, "a smeared, outlined line has ten outline passes and two ink passes");
+    expect(!both[both.size() - 2].outline && !both.back().outline, "both ink passes come after the outline");
+}
+
 void command_label_cell_contracts() {
     // EmpireAtWar-Medium at 11 px in an 18 px band: GDI cell is 10 + 2 px after rounding the win metrics.
     const fonts::TextCell medium{static_cast<std::int32_t>(std::lround(0.937 * 11)),
@@ -613,5 +643,6 @@ void font_contracts() {
     system_face_contracts();
     fallback_contracts();
     command_label_cell_contracts();
+    retail_text_pass_contracts();
     extraction_contracts();
 }

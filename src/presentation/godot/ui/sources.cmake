@@ -1,6 +1,7 @@
 # Sources owned by this directory; included once by the viewer build.
 set(EAWR_GODOT_UI_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/tactical_hud_team_dock.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/tactical_hud_mp_roster.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/font_provider.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/input_routing.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/kit.cpp"
@@ -17,6 +18,7 @@ set(EAWR_GODOT_UI_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/tactical_hud_report.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/battle_overlay.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/production_view.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/objective_panel.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/perf_overlay_view.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hero_tray_view.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/unit_cards_view.cpp"

@@ -68,6 +68,20 @@ assets::Map fixture() {
 }
 void contracts() {
     auto map = fixture();
+    auto rectangular = fixture();
+    rectangular.terrain->width = 3; rectangular.terrain->height = 2;
+    rectangular.terrain->samples.resize(6);
+    rectangular.raw_passability.clear();
+    for (const auto bits : {1U, 2U, 4U, 8U, 16U, 32U})
+        for (const auto byte : field(0, bits).bytes) rectangular.raw_passability.push_back(byte);
+    auto oriented = skirmish::load_land_terrain(rectangular);
+    expect(bool(oriented), "rectangular passability plane loads");
+    if (oriented) {
+        const std::vector<std::uint32_t> expected{1, 4, 16, 2, 8, 32};
+        const auto actual = oriented.value().passability();
+        expect(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()),
+            "WLPA-101: column-major file values become row-major cells");
+    }
     auto loaded = skirmish::load_land_terrain(map, {{"custom", 0x80000004U}});
     expect(bool(loaded), "synthetic terrain loads"); if (!loaded) return;
     const auto& terrain = loaded.value();

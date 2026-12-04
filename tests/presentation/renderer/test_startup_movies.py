@@ -65,10 +65,12 @@ func audio_process() -> void:
         key.keycode = KEY_ESCAPE
         key.pressed = true
         Input.parse_input_event(key)
-    if (seen_layer and not layer) or Time.get_ticks_msec() - started > 90000:
+    # --eawr-skip-intros: no startup layer may ever appear; settle for 8 s on the menu, then report.
+    var settle_only := OS.get_environment("EAWR_MOVIE_PROBE_NONE") == "1"
+    if (seen_layer and not layer) or Time.get_ticks_msec() - started > 90000 or (settle_only and Time.get_ticks_msec() - started > 8000):
         done = true
         var file := FileAccess.open(OS.get_environment("EAWR_MOVIE_PROBE") + ".audio.json", FileAccess.WRITE)
-        file.store_string(JSON.stringify({"segments": segments, "bus": bus, "layer_gone": seen_layer and not layer, "skipped": skipped}))
+        file.store_string(JSON.stringify({"segments": segments, "bus": bus, "layer_gone": seen_layer and not layer, "skipped": skipped, "seen_layer": seen_layer}))
         file.close()
 func _process(_delta: float) -> void:
     if audio_mode:
@@ -222,3 +224,46 @@ class StartupMoviesGpu(unittest.TestCase):
                 self.assertEqual(first["complete"], "false", first)
                 # Escape at 1.5 s: at most the 0.8 s front-load and the 0.5 s output buffer were handed on.
                 self.assertLess(float(first["pushed_seconds"]), 3.5, first)
+
+    def test_skip_intros_flag(self):
+        """--eawr-skip-intros: stock and Remake play no startup movie and reach the main menu; the flag-less runs above are unchanged."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from window_close import close_windows_of
+        output = Path(tempfile.mkdtemp(prefix="startup-movie-skip-"))
+        project = output / "project"
+        shutil.copytree(ROOT / "apps/viewer/project", project)
+        (project / "movie_probe.gd").write_text(PROBE, encoding="utf-8")
+        with (project / "project.godot").open("a", encoding="utf-8") as config:
+            config.write('\n[autoload]\nMovieProbe="*res://movie_probe.gd"\n')
+        for name, mod in (("stock-skip-intros", False), ("remake-skip-intros", True)):
+            prefix = output / name
+            command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--path", str(project), "--windowed",
+                       "--resolution", "1600x900", "--log-file", str(prefix) + ".engine.log", "--",
+                       "--eawr-front-end", "--eawr-skip-intros", "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
+                       "--eawr-report", str(prefix) + ".report.json"]
+            if mod:
+                command.extend(("--eawr-mod-root", os.environ["EAWR_REMAKE_MOD_ROOT"]))
+            env = dict(os.environ, EAWR_MOVIE_PROBE=str(prefix), EAWR_MOVIE_PROBE_AUDIO="1", EAWR_MOVIE_PROBE_NONE="1")
+            log_path = Path(str(prefix) + ".log")
+            with open(log_path, "w", encoding="utf-8") as log:
+                proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+                result = Path(str(prefix) + ".audio.json")
+                try:
+                    deadline = time.monotonic() + 240
+                    while time.monotonic() < deadline and proc.poll() is None and not result.exists():
+                        time.sleep(.2)
+                    time.sleep(1)
+                    self.assertTrue(result.exists(), name + ": probe result missing")
+                finally:
+                    close_windows_of(proc.pid)
+                    try:
+                        proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            info = json.loads(result.read_text(encoding="utf-8"))
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+            print(f"EAWR skip intros {name}: {info}")
+            self.assertFalse(info["seen_layer"], name + ": a startup layer appeared")
+            self.assertEqual(info["segments"], [], name + ": a startup movie played")
+            self.assertIn("EAWR front end ready", text, name + ": the menu was not reached")

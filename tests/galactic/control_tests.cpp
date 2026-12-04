@@ -802,6 +802,24 @@ void debug_owner_is_a_change_of_control() {
     auto restored = cp::load_game_checkpoint(saved, identities, {}, executor).value();
     expect(restored.session.state_sha256() == game.state_sha256() && owner_of(restored.session, 2) == 2,
         "a checkpoint of the changed galaxy restores equal");
+    // Like a story gift, an empty planet without residual influence returns to neutral (WGM-67).
+    auto no_residual = setup(); no_residual.debug_commands = true;
+    no_residual.control->planets[1].retains_residual = false;
+    auto transient = eawr::campaign::GameSession::create(no_residual).value();
+    transient.submit({{0, gc::SeatId{1}, 1}, gc::DebugSetPlanetOwner{2, 2}}).value();
+    std::size_t transient_events = 0;
+    bool gave_planet = false;
+    for (int i = 0; i < 12; ++i) {
+        const auto tick = transient.step(executor).value();
+        for (const auto& event : tick.galaxy->events()) {
+            if (event.kind == gc::GalacticEventKind::planet_owner_changed && event.subject == 2) {
+                ++transient_events;
+                if (event.value == 2) gave_planet = true;
+            }
+        }
+    }
+    expect(gave_planet && owner_of(transient, 2) == 3 && transient_events == 2,
+        "an empty planet without residual influence goes neutral after the console gift");
     // The same command on a galaxy without a control model keeps the plain owner write.
     auto bare = setup(); bare.debug_commands = true; bare.control.reset();
     auto plain = gc::GalacticSession::create(bare).value();
@@ -2713,7 +2731,7 @@ void world_script_despawn_contract() {
     campaign::GalacticWorldImmediateRules rules;
     rules.credit_multipliers.emplace(1, f(1));
     rules.ai_players.insert(1);
-    campaign::add_galactic_object_world_rules(rules, {}, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     auth::SessionConfig config; config.galactic_clock = true;
     auth::ModuleManifest modules;
@@ -2787,7 +2805,7 @@ Create_Thread('main')
         result.originals.push_back(actor);
         return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(result));
     };
-    campaign::add_galactic_object_world_rules(projected_rules, {}, executor);
+    campaign::add_galactic_object_world_rules(projected_rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto projected_host = campaign::make_galactic_world_immediate_host(projected_world, std::move(projected_rules), 32);
     auto projected_batch = take(projected_host->capture());
     require(projected_batch->apply("galactic.object_despawn", {object}));
@@ -2822,7 +2840,7 @@ Create_Thread('main')
         result.originals.push_back(actor);
         return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(result));
     };
-    campaign::add_galactic_object_world_rules(birth_rules, {}, executor);
+    campaign::add_galactic_object_world_rules(birth_rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto birth_host = campaign::make_galactic_world_immediate_host(birth_world, std::move(birth_rules), 32);
     auto birth_batch = take(birth_host->capture());
     const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
@@ -2867,7 +2885,7 @@ void world_script_error_names_script_and_line() {
     campaign::GalacticWorldImmediateRules rules;
     rules.credit_multipliers.emplace(1, f(1));
     rules.ai_players.insert(1);
-    campaign::add_galactic_object_world_rules(rules, {}, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     auth::SessionConfig config; config.galactic_clock = true;
     auth::ModuleManifest modules;
@@ -3119,7 +3137,7 @@ void script_batch_despawn_removes_emptied_company_transports() {
         campaign::GalacticWorldImmediateRules rules;
         rules.credit_multipliers.emplace(1, f(1));
         rules.ai_players.insert(1);
-        campaign::add_galactic_object_world_rules(rules, {}, executor);
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
         auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
         auto batch = take(host->capture());
         const auto handle = [](eawr::sim::EntityId id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
@@ -3183,7 +3201,7 @@ void script_despawn_takes_dead_rows_of_emptied_transport() {
         campaign::GalacticWorldImmediateRules rules;
         rules.credit_multipliers.emplace(1, f(1));
         rules.ai_players.insert(1);
-        campaign::add_galactic_object_world_rules(rules, {}, executor);
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
         auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
         auto batch = take(host->capture());
         const auto handle = [](eawr::sim::EntityId id) { return auth::Value{auth::Handle{eawr::script::foc::handle_game_object, id}}; };
@@ -3227,7 +3245,7 @@ void world_script_despawn_is_atomic() {
     campaign::GalacticWorldImmediateRules rules;
     rules.credit_multipliers.emplace(1, f(1));
     rules.ai_players.insert(1);
-    campaign::add_galactic_object_world_rules(rules, {}, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     // The journal's last entry is a world-service one at the current tick: a barrier-phase entry would rewind it, the
     // same class of failure as a full journal or an oversized payload, which the apply step used to hit mid-batch.
@@ -3249,7 +3267,7 @@ void world_script_despawn_is_atomic() {
     auto fresh = take(gc::GalacticSession::create(native_force_fixture()));
     campaign::GalacticWorldImmediateRules fresh_rules;
     fresh_rules.credit_multipliers.emplace(1, f(1));
-    campaign::add_galactic_object_world_rules(fresh_rules, {}, executor);
+    campaign::add_galactic_object_world_rules(fresh_rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto fresh_host = campaign::make_galactic_world_immediate_host(fresh, std::move(fresh_rules), 32);
     auto accepted = take(fresh_host->capture());
     require(accepted->apply("galactic.give_money", {player, auth::Value::number(eawr::script::numeric::LuaNumber(50))}));
@@ -3302,7 +3320,7 @@ void world_script_force_failure_is_atomic() {
         }
         return eawr::core::Result<Placement>::success(std::move(result));
     };
-    campaign::add_galactic_object_world_rules(rules, {}, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     const auth::Value player{auth::Handle{eawr::script::foc::handle_player, 1}};
     const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
@@ -3360,7 +3378,7 @@ void world_script_journal_bound_contract() {
     auto world = take(gc::GalacticSession::create(native_force_fixture()));
     campaign::GalacticWorldImmediateRules rules;
     rules.credit_multipliers.emplace(1, f(1));
-    campaign::add_galactic_object_world_rules(rules, {}, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     const auth::Value player{auth::Handle{eawr::script::foc::handle_player, 1}};
     const auth::Value object{auth::Handle{eawr::script::foc::handle_game_object, 20}};
@@ -3378,7 +3396,7 @@ void world_script_journal_bound_contract() {
         campaign::GalacticWorldImmediateRules copy_rules;
         copy_rules.credit_multipliers.emplace(1, f(1));
         copy_rules.ai_players.insert(1);
-        campaign::add_galactic_object_world_rules(copy_rules, {}, executor);
+        campaign::add_galactic_object_world_rules(copy_rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
         auto copy_host = campaign::make_galactic_world_immediate_host(copy_world, std::move(copy_rules), 32);
         copy_world.set_command_journal_bound(4);
         auto original = take(copy_host->capture());
@@ -3528,7 +3546,7 @@ void world_script_birth_probe_contract() {
         eawr::core::Diagnostic error; error.code = "test.ai_type"; error.message = "no selection content for the type";
         return eawr::core::Result<void>::failure(std::move(error));
     };
-    campaign::add_galactic_object_world_rules(rules, {}, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     const auth::Value player{auth::Handle{eawr::script::foc::handle_player, 1}};
     const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
@@ -3585,7 +3603,7 @@ void host_work_bench() {
         result.originals.push_back(actor);
         return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(result));
     };
-    campaign::add_galactic_object_world_rules(rules, {}, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 4096);
     const auth::Value player{auth::Handle{eawr::script::foc::handle_player, 1}};
     const auth::Value planet{auth::Handle{eawr::script::foc::handle_game_object, 2}};
@@ -3712,7 +3730,7 @@ void world_script_sale_contract() {
     const auto catalog = take(campaign::make_galactic_object_query_catalog(eawr::units::UnitTables{}, players.types));
     campaign::GalacticWorldImmediateRules rules;
     rules.credit_multipliers.emplace(1, f(1));
-    campaign::add_galactic_object_world_rules(rules, catalog, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(catalog), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     auth::SessionConfig config; config.galactic_clock = true;
     auth::ModuleManifest modules;
@@ -3778,7 +3796,7 @@ void object_host_is_human_and_game_message() {
     players.types = {{"Spawner", 1}};
     const auto catalog = take(campaign::make_galactic_object_query_catalog(eawr::units::UnitTables{}, players.types));
     campaign::GalacticWorldImmediateRules rules;
-    campaign::add_galactic_object_world_rules(rules, catalog, executor);
+    campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(catalog), executor);
     auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
     auth::SessionConfig config; config.galactic_clock = true;
     auth::ModuleManifest modules;
@@ -3911,7 +3929,7 @@ void world_script_perception_contract() {
         expected = friendly + 2 * enemy + 4 * level + 8 * (10 * level + 1);
         campaign::GalacticWorldImmediateRules rules;
         rules.credit_multipliers.emplace(1, f(1));
-        campaign::add_galactic_object_world_rules(rules, catalog, executor, content->perception());
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(catalog), executor, content->perception());
         auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
         auth::SessionConfig config; config.galactic_clock = true;
         auto scripts = take(content->create_scheduler(config));
@@ -3988,7 +4006,7 @@ Create_Thread('main')
         }
         campaign::GalacticWorldImmediateRules rules;
         rules.credit_multipliers.emplace(1, f(1));
-        campaign::add_galactic_object_world_rules(rules, {}, executor);
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
         auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
         auth::SessionConfig config; config.galactic_clock = true;
         auth::ModuleManifest modules;
@@ -4019,7 +4037,7 @@ Create_Thread('main')
         const auto stepped = world.step(inline_executor); require(stepped);
         campaign::GalacticWorldImmediateRules rules;
         rules.credit_multipliers.emplace(1, f(1));
-        campaign::add_galactic_object_world_rules(rules, {}, inline_executor);
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), inline_executor);
         auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
         auto batch = take(host->capture());
         const auth::Value member{auth::Handle{eawr::script::foc::handle_game_object, 20}};
@@ -4056,7 +4074,7 @@ Create_Thread('main')
             result.originals.push_back(actor);
             return eawr::core::Result<gc::GalacticSession::NativeForcePlacement>::success(std::move(result));
         };
-        campaign::add_galactic_object_world_rules(rules, {}, inline_executor);
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), inline_executor);
         auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
         auto batch = take(host->capture());
         const auth::Value member{auth::Handle{eawr::script::foc::handle_game_object, 20}};

@@ -1,6 +1,7 @@
 #include "viewer_host_internal.hpp"
 #include "root_resize_settle.hpp"
 
+#include "match_chat_overlay.hpp"
 #include "settings_store.hpp"
 
 #include "ui/input_routing.hpp"
@@ -78,6 +79,9 @@ enum class BoundedRead : std::uint8_t { read, unreadable, too_large };
         raw.position_x = button->get_position().x;
         raw.position_y = button->get_position().y;
         raw.has_position = true;
+        raw.buttons = static_cast<std::uint8_t>(((static_cast<std::int64_t>(button->get_button_mask()) & MOUSE_BUTTON_MASK_LEFT) != 0 ? camera_input::button_bit_left : 0U)
+            | ((static_cast<std::int64_t>(button->get_button_mask()) & MOUSE_BUTTON_MASK_RIGHT) != 0 ? camera_input::button_bit_right : 0U));
+        raw.has_buttons = true;
         switch (button->get_button_index()) {
         case MOUSE_BUTTON_LEFT: raw.code = camera_input::mouse_code::left; break;
         case MOUSE_BUTTON_RIGHT: raw.code = camera_input::mouse_code::right; break;
@@ -105,6 +109,9 @@ enum class BoundedRead : std::uint8_t { read, unreadable, too_large };
         raw.position_x = motion->get_position().x;
         raw.position_y = motion->get_position().y;
         raw.has_position = true;
+        raw.buttons = static_cast<std::uint8_t>(((static_cast<std::int64_t>(motion->get_button_mask()) & MOUSE_BUTTON_MASK_LEFT) != 0 ? camera_input::button_bit_left : 0U)
+            | ((static_cast<std::int64_t>(motion->get_button_mask()) & MOUSE_BUTTON_MASK_RIGHT) != 0 ? camera_input::button_bit_right : 0U));
+        raw.has_buttons = true;
         return raw;
     }
     return std::nullopt;
@@ -198,6 +205,15 @@ void ViewerHost::_input(const Ref<InputEvent>& event) {
     // DC-2: an open console takes its keys in its own _input (it is the last child, so it runs first); this is only the
     // press that opens it. Closed, a key event costs one compare against the cached console key.
     if (console_toggle_pressed(event)) return;
+    // #9181: Enter opens the match chat, and its box takes Enter, Tab and Escape while open. Before every other consumer:
+    // the world never sees a key the chat took, and the console and the chat never both own input (an open console took
+    // its keys in its own _input above; a key typed in the chat box is text, so the console key cannot open it).
+    if (auto* chat = EawrMatchChat::active()) {
+        if (const auto* key = Object::cast_to<InputEventKey>(event.ptr()); key != nullptr && chat->handle_key(*key)) {
+            get_viewport()->set_input_as_handled();
+            return;
+        }
+    }
     sync_modal_holds();
     if (map_mode_ && map_mode_->story_controls_locked() && !input_focus(*get_viewport()).modal_open) {
         const auto* mouse = Object::cast_to<InputEventMouseButton>(event.ptr());

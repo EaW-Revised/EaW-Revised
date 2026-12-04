@@ -741,6 +741,7 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "battle-single" && options.hud_fixture != "battle-begin"
                 && options.hud_fixture != "battle-refusal" && options.hud_fixture != "battle-observer"
                 && options.hud_fixture != "battle-passive" && options.hud_fixture != "battle-side-voted"
+                && options.hud_fixture != "battle-join" && options.hud_fixture != "battle-join-disabled"
                 && options.hud_fixture != "battle-timeout" && options.hud_fixture != "battle-forced"
                 && !options.hud_fixture.starts_with("battle-summary")
                 && options.hud_fixture != "battle-invasion" && options.hud_fixture != "battle-invasion-candidate"
@@ -898,7 +899,7 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         view.phase = (options.hud_fixture == "battle-choice" || options.hud_fixture == "battle-refusal" || view.pending_land
             || options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin" || view.passive
             || options.hud_fixture == "battle-side-voted" || options.hud_fixture == "battle-timeout"
-            || options.hud_fixture == "battle-forced") ? galactic_view::BattleDialogPhase::choice
+            || options.hud_fixture == "battle-forced" || options.hud_fixture.starts_with("battle-join")) ? galactic_view::BattleDialogPhase::choice
             : (options.hud_fixture.starts_with("battle-summary") || options.hud_fixture.starts_with("battle-invasion")) ? galactic_view::BattleDialogPhase::summary
             : galactic_view::BattleDialogPhase::progress;
         view.fight_allowed = !view.passive; view.auto_allowed = options.hud_fixture != "battle-single" && !view.passive;
@@ -918,6 +919,11 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
             view.auto_allowed = false; view.auto_refusal = galactic_view::BattleClickRefusal::forced_tactical;
         }
         view.retreat_allowed = view.phase == galactic_view::BattleDialogPhase::progress; view.won = true;
+        if (options.hud_fixture.starts_with("battle-join")) {
+            view.join = true; view.join_allowed = options.hud_fixture != "battle-join-disabled";
+            view.pending_multiplayer = true;
+            view.join_sides[0].name = "First"; view.join_sides[1].name = "Second";
+        }
         if (options.hud_fixture == "battle-summary-audio-auto-win"
             || options.hud_fixture == "battle-summary-audio-auto-loss"
             || options.hud_fixture == "battle-summary-audio-fought") {

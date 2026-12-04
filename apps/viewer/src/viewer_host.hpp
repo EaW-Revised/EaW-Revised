@@ -12,6 +12,7 @@
 #include "options_mode.hpp"
 #include "skirmish_setup_mode.hpp"
 #include "ui_gallery_mode.hpp"
+#include "shader_probe_mode.hpp"
 #include "unit_mode.hpp"
 
 #include "eawr/assets/assets.hpp"
@@ -76,6 +77,7 @@ private:
     void apply_preview_render_overrides();
     static void write_window_title(const std::string& title);
     void reapply_window_title();
+    void apply_window_icon();
     eawr::presentation::ui::OwnedTitle window_title_;
     // The settings file whose sibling keeps this player's window place (#8382); empty for evidence runs.
     std::optional<std::filesystem::path> window_memory_settings_;
@@ -206,6 +208,8 @@ private:
     std::unique_ptr<EffectMode> effect_mode_;
     // `--eawr-unit` (P1-03 whole-unit animation strips) is self-contained too.
     std::unique_ptr<UnitMode> unit_mode_;
+    // `--eawr-shader-probe` (#3824 translator ON/OFF route table) is self-contained and draws nothing.
+    std::unique_ptr<ShaderProbeMode> shader_probe_mode_;
     // `--eawr-fonts` (UI-05 font cache and UI-F3 samples) is self-contained too.
     std::unique_ptr<FontMode> font_mode_;
     // `--eawr-ui-gallery` (UI-06 kit controls and catalogue dialogs) is self-contained too.

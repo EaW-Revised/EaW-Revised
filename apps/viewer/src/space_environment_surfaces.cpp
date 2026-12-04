@@ -210,7 +210,11 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
 
 void EnvironmentView::compose_object(const Placed& placed, const std::vector<space::SceneSurface>& surfaces) {
     const bool sky = placed.role == "primary_sky" || placed.role == "secondary_sky";
+    int highest_lod = -1;
+    for (const auto& mesh : placed.model->meshes) highest_lod = std::max(highest_lod, scene::mesh_levels(mesh.name).lod);
+    const int selected_lod = scene::selected_mesh_lod(highest_lod, options_.mesh_detail);
     for (const space::SceneSurface& surface : surfaces) {
+        if (!scene::mesh_lod_selected(scene::mesh_levels(surface.mesh_name), selected_lod)) continue;
         Item item;
         item.role = placed.role;
         item.object = placed.object;

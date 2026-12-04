@@ -15,6 +15,7 @@ never a second calculation, so it doubles as the economy debug tool: a row that 
 | GIB-05 | `Data/XML/RevisedIncomeBreakdown.xml` in the Revised layer (`tools/revised_income_breakdown/`) defines the tooltip. Layers are tried lowest first; a valid file replaces what is below it whole; an invalid file is skipped with one `EAWR-UI-INCOME-BREAKDOWN` warning and keeps the last valid definition. No valid file in any layer: the authored tooltip only. The file is presentation-only and stays out of the simulation identity. |
 | GIB-06 | Rows appear in the file's `Line` order; a source the file does not list is not shown, except `Other` and `Blocked`. Object rows are labelled with the object's display name (`%s` in the `Object` / `Gambling` text) unless an `Object_Label` overrides it, so a mod's own income objects appear under their own names with no new tag. `Merge_Same_Type` folds objects shown under the same label into one row (`x2`; mods often give several variants one display name); `Hide_Zero_Rows` hides zero rows. Amounts are signed and rounded to `Decimals` places, so the shown rows can differ from the total by the rounding of each row. |
 | GIB-07 | The tooltip text is the readout's native tooltip (the command bar tooltip theme). It is rebuilt only when the displayed publication or the selected planet changes. |
+| GIB-08 | The total income readout's panel (`Text_Day_Credits`) shows the APPLIED income, not a sum of everything the view knows: only the view player's own planets are added (the economy pays owned planets; an enemy planet known through intelligence is never income, whatever the intelligence reveals), then a `Corruption` row (what the corruption rules add on top of the planets' own rows, `EconomyForecast::corruption`) and an `Adjustment` row (the positive credit multiplier and the credit cap), so the total row equals the credits paid per month (`EconomyForecast::adjusted_payment`). A zero row is hidden (legacy EAWR-9399). Both rows take their text from the file's `Corruption` / `Adjustment` keys (defaults `TEXT_EAWR_INCOME_CORRUPTION`, `TEXT_EAWR_INCOME_ADJUSTMENT`). |
 
 ## The file
 
@@ -27,6 +28,8 @@ never a second calculation, so it doubles as the economy debug tool: a row that 
     <Total>TEXT_EAWR_INCOME_TOTAL</Total>
     <Multiplier>TEXT_EAWR_INCOME_MULTIPLIER</Multiplier>
     <Siphon>TEXT_EAWR_INCOME_SIPHON</Siphon>
+    <Corruption>TEXT_EAWR_INCOME_CORRUPTION</Corruption> <!-- faction panel: corruption row -->
+    <Adjustment>TEXT_EAWR_INCOME_ADJUSTMENT</Adjustment> <!-- faction panel: multiplier / cap row -->
     <Object_Label Name="Some_Mod_Trade_Station">TEXT_MY_LABEL</Object_Label>
     <Hide_Zero_Rows>True</Hide_Zero_Rows>
     <Merge_Same_Type>True</Merge_Same_Type>

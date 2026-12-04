@@ -359,7 +359,7 @@ Paths in this table are relative to `src/presentation/ui/`,
 | HCB-09 | `i_main_skirmish` | implemented | `hud_shell.cpp`, `tactical_hud_shell.cpp`: faction shell meshes, anchors and reference scaling | X, R1/R2, S V-5b |
 | HCB-10 | `b_option_t` | implemented | `tactical_hud_build.cpp` options button; viewer options/menu callback | X, R1/R2 |
 | HCB-11 | `b_camera_t` | partial | Shared `HudShell` / `TacticalHud` button, authored letterbox, local moving camera and Escape restoration; project orbit stands in for the retail shot director and reset-before-movie behavior | X, R1/R4; HCB-11a..11d |
-| HCB-12 | `b_beacon_t`, `b_special_weapon2` | partial | `b_special_weapon2` arms point placement through the ordinary human command sink; replayed per-issuer replacement/expiry, allied authored world model, minimap icon and SFX. The button keeps its blank and icon under the hover, selected and disabled art (HCB-12g). `b_beacon_t` has no shell anchor to draw at (HCB-12h). The authored radar-event model animation remains unwired | X, R4; HCB-12a..12h |
+| HCB-12 | `b_beacon_t`, `b_special_weapon2` | partial | `b_special_weapon2` arms point placement through the ordinary human command sink; replayed per-issuer replacement/expiry, allied authored world model, minimap icon and SFX. The button keeps its blank and icon under the hover, selected and disabled art (HCB-12g). `b_beacon_t` has no shell anchor to draw at (HCB-12h). The authored radar-event model animation is presented on the minimap | X, R4; HCB-12a..12h |
 | HCB-13 | `b_special_weapon` | implemented | `hud_shell.cpp`, `tactical_hud_build.cpp`, `battle_input_special.cpp`: faction special weapon slot and targeted command | X; debug-build WSW rules in [weapons](walks/weapons.md); not exercised in R1 |
 | HCB-14 | `b_reinforcement` | implemented | `production_view.cpp`: pane opening, admission/empty-pool state and notification flash | X, R1/R2, P PU-70/71 |
 | HCB-15 | `b_retreat` | partial | `hud_shell.cpp`, `tactical_hud_build.cpp`: the authored slot, blank, first icon alternate, hover/selected/disabled art and lockout dial, disabled by default; skirmish never enables it (HCB-15a). `retreat_button.hpp` and `galactic_retreat.cpp` drive it from the campaign's published retreat view (HCB-15b). Negative-feedback and refusal-reason sounds remain unwired | X, R1/R4, owner scope decision; HCB-15a/15b |
@@ -428,8 +428,7 @@ from the authored lifetime.
 `Space_Model_Name`, `Radar_Icon_Name`, `Radar_Icon_Size`,
 `Beacon_Radar_Map_Event_Name` and `SFXEvent_Beacon_Placed` describe the separate
 world, minimap and audio cues. The existing population, minimap and SFX presenters
-apply the authored model, icon, size and sound. `Beacon_Radar_Map_Event_Name` remains
-a fidelity follow-up: the authored radar-event model animation has no presenter.
+apply the authored model, icon, size, radar-event animation and sound.
 No facing is transmitted by the ordinary point-placement adapter; the beacon keeps
 its default facing. The empty-icon `b_beacon_t` component has no shell anchor and stays unbound (HCB-12h).
 
@@ -456,7 +455,7 @@ rules reject with reason 20. No beacon-specific event kind is required.
 | HCB-41 | `st_garrison_icon` | implemented | `world_ui_bars.cpp`: garrison flag with WU-37..40 provenance | X, W WU-37..40; R1 has no inspected garrison |
 | HCB-42 | `st_hero_icon`, `st_hero_health` | missing | No separate hero world portrait/health component consumer; ordinary unit/card/ability marks do not implement these components | X; hero behavior not exercised in R1/R2 |
 | HCB-43 | `st_power`, `garrison_slot_icon` | not-in-space-skirmish | Power template has no lookup consumer in the inspected debug-build component callers; garrison slots are occupied land transport/bunker slots, not carrier reserves | X, D1, HCB-63 |
-| HCB-44 | `good_hero_frame`, `evil_hero_frame`, `hero_slot_good00..10`, `hero_slot_evil00..10`, `hero_hb_good00..10`, `hero_hb_evil00..10` | partial | `hud_shell.cpp#hero_frame`, `hero_tray.cpp#collect_heroes`, `hero_tray_view.cpp`: each side is its own centred manual shell (`i_main_hero_frame_*`, art variant per hero count), slots draw ring, portrait and health bar. Placement (retail capture 10-20: local team top right, opposing top left), order, fog and overflow are `HeroTrayPolicy`/`Placement` values pending the retail capture (U-12); clicks are a later change (WHE-47/48) | X; hero-rich retail still required |
+| HCB-44 | `good_hero_frame`, `evil_hero_frame`, `hero_slot_good00..10`, `hero_slot_evil00..10`, `hero_hb_good00..10`, `hero_hb_evil00..10` | partial | `hud_shell.cpp#hero_frame`, `hero_tray.cpp#collect_heroes`, `hero_tray_view.cpp`: each side is its own centred manual shell (`i_main_hero_frame_*`, art variant per hero count), slots draw ring, portrait and health bar; the galaxy hero bar (`hero_map_bar.cpp`) draws the same frame art (the variant of its first-row count) behind its portraits, WGUI-89. Placement (retail capture 10-20: local team top right, opposing top left), order, fog and overflow are `HeroTrayPolicy`/`Placement` values pending the retail capture (U-12); clicks are a later change (WHE-47/48) | X; hero-rich retail still required |
 | HCB-45 | `generic_collision` | implemented: nonvisual hit fallback | Existing shared shell alpha/component hit mask consumes anonymous HUD-art hits (UI-I2); this empty Icon template is an input sentinel, not collision feedback art | X, D1, HCB-63 |
 | HCB-45 | `generic_flytext` | partial | Shared XML readout presenter, logical-age view and gallery probe; real bounty awards await their accounting/caller feature | X, D1, HCB-64 |
 | HCB-45 | `bribed_icon`, `surface_mod_icon`, `remote_bomb_icon` | not-in-space-skirmish | Bracket predicates are shared, but stock activation comes from land bribe, terrain surface effects and saboteur bombs | X, D1, HCB-63 |
@@ -743,8 +742,8 @@ these code gates.
   equality. Attack/guard/stop interactions must be sourced before implementation.
 - **HCB-54:** HCB-11a..11d and HCB-12a..12h now source the camera and beacon
   integrations. Remaining fidelity work is retail shot selection/reset behavior,
-  the beacon's authored radar-event animation, optional facing and a mod shell that
-  anchors `b_beacon_t`. No unsupported retail hotkey is inferred from the art.
+  optional beacon facing and a mod shell that
+  anchors `b_beacon_t`.
 - **HCB-55:** HCB-16a/17a establish no help/objective panel activation in the
   observed stock standalone skirmish. Campaign/tutorial admission remains separate.
   Expanded encyclopedia, hero tray and specialized
@@ -797,3 +796,27 @@ The planet-destruction lever and its irreversible sequence are a separate contro
 component's animation metadata is retained in the catalog but does not drive a click
 animation: the audited update chooses ready/base art directly. Synthetic presenter and
 shell contracts cover this path; no retail visual capture was available for this change.
+
+## Interface toggle (TOGGLE_INTERFACE, key-map index 88)
+
+Retail evidence: GTX rig captures of the stock shipping FoC, 1280x720, `out/pw/hide-ui-hotkey/phase2b-sessions/` (paths relative to that
+folder); the command and its default come from the key map ([keyboard map](../ui/keyboard-map.md), debug-build queries GQ-9031-A..C).
+
+| Rule | Behaviour | Evidence |
+|---|---|---|
+| HCB-I1 | The command `TOGGLE_INTERFACE` (default I, rebindable, unbound = off) hides the command bar with its tray and the radar together, one press each way. In a space and in a land player battle the second press restores both. The key reads the player's key map; the lowest index wins a shared chord (KM-S5). | Space: `<capture>-20261202T012832Z-47edf9/step-20261202T013319861Z-click` (before), `.../step-20261202T013354205Z-key` (after I), `.../step-20261202T013427307Z-key` (after the second I). Land: `<capture>-20261202T013718Z-36f006/step-20261202T014238441Z-click`, `.../step-20261202T014312744Z-key`, `.../step-20261202T014346668Z-key`. |
+| HCB-I2 | The galactic map does not react to the key: no effect there. | `<capture>-20261202T014504Z-773b91/step-20261202T014834449Z-click`, `.../step-20261202T014909468Z-key`, `.../step-20261202T014947036Z-key`. |
+| HCB-I3 | What stays: the selected units' brackets and health bar (space), the land selection circle and health bar, and the pointer. The pause menu is drawn while the interface is hidden. | Same space and land paths; pause: `<capture>-20261202T012832Z-47edf9/step-20261202T013529481Z-key`. |
+| HCB-I4 | In a space battle the hidden state survives the pause menu and the resume. | `.../step-20261202T013529481Z-key` (hidden again and paused), `.../step-20261202T013603722Z-key` (resumed, still hidden). |
+| HCB-I5 | Unverified in retail, so kept as today (drawn): shield bars of a damaged unit, a drag rectangle, floating text, messages. Also unverified: save and reload, persistence across another mode. Project choice (not retail): the hidden state is local, never saved, and reset when the battle ends. | Not staged in the Phase 2b captures. |
+| HCB-I6 | Project rule (owner 12-02, not retail): the developer console, and the multiplayer roster and chat window when they exist, follow the same switch: not drawn, and holding no keys or focus, while the interface is hidden; they return as they were. They subscribe to the one switch (`InterfaceSwitch`, `apps/viewer/src/interface_switch.hpp`). The console's own key opens nothing while the interface is hidden. | `eawr/presentation/ui/interface_visibility.hpp`, `console_overlay.cpp`. |
+| HCB-I7 | Composition: the shell shows only when no reason hides it (overview, movie camera, script letterbox, story cinematic, the toggle). A toggle never un-hides what another reason hides, and leaving that reason restores correctly. | `command_shell_visible`, `TacticalHud::apply_shell_visibility`; test `interface_visibility` (`tests/ui/battle_input_tests.cpp`). |
+
+
+Beacon visibility extension: the battle model's authored scale is multiplied by the
+project's `beacon_model_scale` (3). This presentation choice is not a retail data value.
+The white silhouette expands back faces about the model bounds centre by `beacon_outline_pixels` (2 screen pixels); its
+`beacon_outline_priority` (-1) draws the shell before the fill. The nearly white shell's
+`beacon_outline_uniform_epsilon` (0.00001) keeps the shared per-instance colour uniform active.
+`beacon_outline_projection_epsilon` (0.00001) guards the screen-space projection.
+These are project presentation choices.

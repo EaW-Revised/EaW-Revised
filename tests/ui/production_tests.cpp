@@ -581,6 +581,10 @@ int main() {
         && ui::pad_pick_target(42, false, 43, 44) == 42, "WBP-35: hidden-child pick substitution");
     expect(ui::capture_fill(0.25, true) == 0.75 && ui::capture_fill(0.25, false) == 0.25,
         "WBP-37: neutralization reverses owner fill");
+    // #9390: debug build hologram fill: target fill while it runs, 1 minus it toward neutral, end value after.
+    expect(ui::capture_hologram_fill(0.25, false) == 0.25 && ui::capture_hologram_fill(0.25, true) == 0.75
+        && ui::capture_hologram_fill(0.0, false) == 1.0 && ui::capture_hologram_fill(0.0, true) == 0.0,
+        "#9390: the capture hologram fill follows the transition and ends at 0 owned, 1 neutral");
     expect(ui::pad_time_progress(50, 0, 100) == 0.5 && ui::construction_alternate(0.1, 3) == 3
         && ui::construction_alternate(0.8, 3) == 1, "WBP-17/37: hull regression is separate from elapsed time");
     const auto pad = ui::layout_pad_buttons(menu(), credits(550), 100, 100);

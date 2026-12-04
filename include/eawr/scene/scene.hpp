@@ -1,4 +1,5 @@
 #pragma once
+#include "eawr/scene/mesh_levels.hpp"
 #include "eawr/assets/memory.hpp"
 
 #include "eawr/assets/assets.hpp"
@@ -12,12 +13,14 @@
 #include "eawr/sim/world.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -221,6 +224,7 @@ struct AttachedEffect final {
 struct ModelFacts final {
     std::string logical_path;
     std::string sha256;
+    int highest_lod{-1};
     std::vector<Surface> surfaces;
     std::vector<AttachedEffect> effects;
     std::string idle_animation;  // logical path, empty when none was found
@@ -245,6 +249,12 @@ struct AssetAccess final {
 // built-in fallback. A present but unsupported effect stays unsupported.
 // With no existence provider, absence has not been established.
 [[nodiscard]] bool missing_material_effect(const AssetAccess& access, std::string_view program);
+
+// CEM-12: a mod may ship its own compiled `Planet` effect as a byte-identical copy of its `Planet_Deathstar` effect; the
+// engine then runs that family for every model that names Planet.fx. Returns "Planet_Deathstar.fx" when `program` is
+// Planet.fx and both compiled effects are mounted with the same content hash, and an empty string otherwise (stock
+// content has no Planet_Deathstar effect, so it keeps the stock Planet.fx route). Data-driven: nothing names a mod.
+[[nodiscard]] std::string compiled_effect_alias(const AssetAccess& access, std::string_view program);
 
 // Resolve each model proxy in ordinal order, including the documented ALT-number fallback.
 // Shared by scene construction and runtime hardpoint attachments (BP-67).
@@ -277,6 +287,7 @@ struct Placement final {
     std::string model_declared;
     Provenance model_provenance;
     std::string model_path;
+    int highest_lod{-1};
     sim::AssetId asset_id{};  // 0 when no model resolved
 
     std::int64_t scale_raw{sim::math::Fixed::scale};
@@ -317,6 +328,12 @@ struct Placement final {
     // drawable(), or a resolved, placed attachment owner whose hardpoint art carries its whole look (#8526).
     [[nodiscard]] bool composable() const noexcept;
 };
+
+[[nodiscard]] inline int placement_mesh_lod(const Placement& placement, const float detail) {
+    int highest = placement.highest_lod;
+    for (const auto& surface : placement.surfaces) highest = std::max(highest, mesh_levels(surface.mesh_name).lod);
+    return selected_mesh_lod(highest, detail);
+}
 
 struct SceneAsset final {
     sim::AssetId asset_id{};
@@ -425,6 +442,28 @@ inline constexpr std::uint64_t default_model_cache_budget_bytes = 128ULL << 20U;
 // against one mount. Decoded models are immutable and shared by resolved file
 // identity. Strong cache retention is unlimited until a byte budget is set;
 // explicit owners and each wrapper's raw model pointers survive cache eviction.
+// A persistent source of per-file SHA-256 receipts (the model-facts store implements it, platform/model_facts.hpp). The asset
+// cache asks it before hashing the bytes of a model it is decoding and tells it the hash it computed. It is handed the bytes the
+// caller holds, so an implementation can check them against what it recorded; the answer must be the SHA-256 of exactly those
+// bytes as far as the store's trust model (path, size, modification time and a cheap content check, docs/model-facts-store.md)
+// can tell. An implementation that cannot vouch for a path (no stamp, a preparation view) answers nothing. A digest that came
+// from here is tagged as such in the asset cache and is never used by an identity consumer (a view with a content contract, a
+// multiplayer load): those hash the bytes. Thread-safe: decode-ahead readers call it concurrently.
+class FileHashCache {
+public:
+    virtual ~FileHashCache() = default;
+    // The 64-digit lower-case hex SHA-256 recorded for the path's current source and these bytes, or empty (no record, stale,
+    // damaged, or the content check differs).
+    [[nodiscard]] virtual std::string lookup(const vfs::Vfs& filesystem, std::string_view logical_path,
+                                             std::span<const std::byte> bytes) = 0;
+    // Remember the SHA-256 (64 hex digits) just computed from these bytes of the path's current source.
+    virtual void record(const vfs::Vfs& filesystem, std::string_view logical_path, std::span<const std::byte> bytes,
+                        std::string_view sha256_hex) = 0;
+};
+// The process-wide cache (nullptr: every file is hashed from its bytes, as before).
+void set_file_hash_cache(std::shared_ptr<FileHashCache> cache);
+[[nodiscard]] std::shared_ptr<FileHashCache> file_hash_cache();
+
 class VfsAssetCache final {
     struct ModelStore;
 public:
@@ -465,7 +504,7 @@ public:
     [[nodiscard]] core::Result<std::shared_ptr<const assets::Model>> shared_model(std::string_view logical_path);
     // Returns the hash of the same bytes used for this decode, even if the bounded store cannot retain the model.
     [[nodiscard]] core::Result<std::shared_ptr<const assets::Model>> shared_model(std::string_view logical_path, std::string& digest,
-        const ModelPreparationScope* preparation = nullptr);
+        const ModelPreparationScope* preparation = nullptr, bool* digest_from_store = nullptr);
     // Decode-ahead (scene::ModelPrefetch): the same decode as shared_model, but the store does not admit the result to
     // its LRU and the census does not see the request. Negative results are retained without a payload charge.
     // For successful results the caller's shared_ptr is the only owner, so a model nobody
@@ -479,6 +518,15 @@ public:
     // otherwise, so a gameplay frame can never pay for it.
     bool release_raw_pins();
     [[nodiscard]] std::string sha256(std::string_view logical_path);
+    // Whether decodes may take a model's file hash from the process FileHashCache and record the one they compute (default on;
+    // never with a content contract either way). The setting belongs to the mount's shared model store, so it covers every
+    // wrapper of the mount, the decode-ahead readers' included: the multiplayer table loads turn it off for their duration.
+    void set_file_hash_cache_enabled(bool enabled) noexcept;
+    [[nodiscard]] bool file_hash_cache_enabled() const noexcept;
+    // Identity use of this wrapper's hashes: a view with a content contract, or a mount whose file hash cache is off (every
+    // multiplayer load). Such a request is never answered with a digest that came from the FileHashCache, however it was
+    // retained (the model store's entries, the mount-wide memo, this wrapper's memo): the bytes are hashed.
+    [[nodiscard]] bool identity_hashes() const noexcept;
     [[nodiscard]] bool particle_system(std::string_view logical_path);
     // Only a bounded preparation owns policy: changes below become visible in call order after it closes.
     // A ModelLoadScope opened during a bounded preparation ends that bound early, replays pending policy,
@@ -541,6 +589,7 @@ private:
     struct Loaded;
     [[nodiscard]] std::shared_ptr<const Loaded> loaded_model(std::string_view logical_path, bool ahead = false,
         const ModelPreparationScope* preparation = nullptr);
+    void remember_loaded_hash(std::string_view logical_path, const Loaded& loaded);
     const vfs::Vfs* filesystem_;
     std::function<bool(const assets::Submesh&)> admitted_shader_;
     std::shared_ptr<ModelStore> models_;
@@ -553,6 +602,7 @@ private:
     bool census_registered_{};
     std::map<std::string, bool, std::less<>> exists_;
     std::map<std::string, std::string, std::less<>> hashes_;
+    std::set<std::string, std::less<>> store_hashes_; // the paths of hashes_ whose digest came from the FileHashCache
 };
 
 // Canonical text the scene hash is computed over. Exposed so a test can show

@@ -266,8 +266,10 @@ private:
     std::size_t call(Token name, std::size_t depth);
     Type call_type(Token name, const std::vector<std::size_t>& arguments);
     Type binary_type(std::string_view op, Type left, Type right, std::size_t offset);
-    void read(std::size_t node, std::uint32_t required, std::size_t depth = 1U);
-    void write(std::size_t node, bool compound);
+    void read(std::size_t node, std::uint32_t required, std::size_t depth = 1U, bool movement = false);
+    void write(std::size_t node, bool compound, std::uint32_t defined = ~0U);
+    bool is_movement(std::size_t node, std::size_t depth = 1U);
+    std::uint32_t movement_defined(std::size_t node, std::size_t depth = 1U);
     bool one(std::size_t node, std::uint32_t component, const std::vector<std::uint32_t>& known, std::size_t depth = 1U);
     void prove_outputs();
     void emit();
@@ -665,11 +667,55 @@ std::size_t Parser::expression(std::size_t depth, int minimum) {
     return left;
 }
 
-void Parser::read(std::size_t index, std::uint32_t required, std::size_t depth) {
+// A pure data movement (reference, swizzle, literal, constructor of those) may carry a component nothing assigned yet:
+// the result keeps that component undefined (movement_defined) and a later strict read of it still refuses. The compilers
+// emit `r1 = vec4(v.xyz, r1.w)` to keep a partial write's other component; that is not a use of r1.w.
+bool Parser::is_movement(std::size_t index, std::size_t depth) {
+    const auto& node = nodes_[index]; budget_.depth(depth, node.offset);
+    if (node.kind == NodeKind::literal || node.kind == NodeKind::reference) return true;
+    if (node.kind == NodeKind::swizzle) return is_movement(node.children[0U], depth + 1U);
+    if (node.kind == NodeKind::call && named_type(node.text)) {
+        for (const auto child : node.children) if (!is_movement(child, depth + 1U)) return false;
+        return true;
+    }
+    return false;
+}
+std::uint32_t Parser::movement_defined(std::size_t index, std::size_t depth) {
+    const auto& node = nodes_[index]; budget_.depth(depth, node.offset);
+    if (node.kind == NodeKind::literal) return mask(node.type);
+    if (node.kind == NodeKind::reference) return symbols_[node.symbol].assigned & mask(node.type);
+    if (node.kind == NodeKind::swizzle) {
+        std::string_view alphabet;
+        for (const auto group : {std::string_view("xyzw"), std::string_view("rgba"), std::string_view("stpq")})
+            if (group.find(node.text.front()) != std::string_view::npos) alphabet = group;
+        const auto parent = movement_defined(node.children[0U], depth + 1U);
+        std::uint32_t result{};
+        for (std::size_t i = 0U; i < node.text.size(); ++i)
+            if ((parent & (1U << alphabet.find(node.text[i]))) != 0U) result |= 1U << i;
+        return result;
+    }
+    if (node.kind == NodeKind::call && named_type(node.text)) {
+        if (node.children.size() == 1U && nodes_[node.children[0U]].type.width == 1U)
+            return (movement_defined(node.children[0U], depth + 1U) & 1U) != 0U ? mask(node.type) : 0U;
+        std::uint32_t result{}, offset{};
+        for (const auto child : node.children) {
+            result |= movement_defined(child, depth + 1U) << offset;
+            offset += nodes_[child].type.width;
+        }
+        return result & mask(node.type);
+    }
+    return mask(node.type);
+}
+void Parser::read(std::size_t index, std::uint32_t required, std::size_t depth, bool movement) {
     const auto& node = nodes_[index]; budget_.depth(depth, node.offset);
     if (node.kind == NodeKind::reference) {
         auto& source = symbols_[node.symbol];
-        if ((source.assigned & required) != required) fail(symbol, node.offset, "read of an undefined component");
+        if (!movement && (source.assigned & required) != required) {
+            // The name and masks make the refusal attributable (fixed text plus identifiers, no shader body).
+            const std::string detail = "read of an undefined component: " + source.name + " needs " + std::to_string(required)
+                + " has " + std::to_string(source.assigned);
+            fail(symbol, node.offset, detail.c_str());
+        }
         if (source.port) result_.ports[*source.port].read_mask |= required;
         if (source.storage == Storage::uniform)
             result_.uniforms[source.uniforms[node.element]].read_mask |= required;
@@ -680,13 +726,16 @@ void Parser::read(std::size_t index, std::uint32_t required, std::size_t depth) 
         std::uint32_t selected{};
         for (std::size_t i = 0U; i < node.text.size(); ++i)
             if ((required & (1U << i)) != 0U) selected |= 1U << alphabet.find(node.text[i]);
-        read(node.children[0U], selected, depth + 1U);
+        read(node.children[0U], selected, depth + 1U, movement);
     } else {
-        for (const auto child : node.children) read(child, mask(nodes_[child].type), depth + 1U);
+        const bool constructor = node.kind == NodeKind::call && named_type(node.text);
+        for (const auto child : node.children) read(child, mask(nodes_[child].type), depth + 1U, movement && constructor);
     }
 }
-void Parser::write(std::size_t index, bool compound) {
-    std::uint32_t selected = mask(nodes_[index].type);
+void Parser::write(std::size_t index, bool compound, std::uint32_t defined) {
+    // `touched` is every destination component this assignment writes; `selected` is the part whose source is defined.
+    std::uint32_t touched = mask(nodes_[index].type);
+    std::uint32_t selected = touched & defined;
     auto current = index;
     std::size_t depth = 1U;
     while (nodes_[current].kind == NodeKind::swizzle) {
@@ -694,22 +743,29 @@ void Parser::write(std::size_t index, bool compound) {
         std::string_view alphabet;
         for (const auto group : {std::string_view("xyzw"), std::string_view("rgba"), std::string_view("stpq")})
             if (group.find(node.text.front()) != std::string_view::npos) alphabet = group;
-        std::uint32_t all{}, mapped{};
+        std::uint32_t all{}, mapped{}, mapped_touched{};
         for (std::size_t i = 0U; i < node.text.size(); ++i) {
             const auto bit = 1U << alphabet.find(node.text[i]);
             if ((all & bit) != 0U) fail(type, node.offset, "duplicate writable swizzle component");
             all |= bit;
             if ((selected & (1U << i)) != 0U) mapped |= bit;
+            if ((touched & (1U << i)) != 0U) mapped_touched |= bit;
         }
-        selected = mapped; current = node.children[0U];
+        selected = mapped; touched = mapped_touched; current = node.children[0U];
     }
     const auto& node = nodes_[current];
     if (node.kind != NodeKind::reference) fail(symbol, node.offset, "assignment requires a writable variable");
     auto& target = symbols_[node.symbol];
     if (target.readonly || target.storage == Storage::input) fail(symbol, node.offset, "assignment to readonly storage");
     if (compound) read(index, mask(nodes_[index].type));
-    target.assigned |= selected;
-    if (target.port) result_.ports[*target.port].written_mask |= selected;
+    // An ordinary assignment replaces the components it writes: a source component that is undefined leaves the
+    // destination component undefined, whatever it held before. A compound assignment read it first, so it keeps the union.
+    if (compound) target.assigned |= selected;
+    else target.assigned = (target.assigned & ~touched) | selected;
+    if (target.port) {
+        auto& written = result_.ports[*target.port].written_mask;
+        written = compound ? (written | selected) : ((written & ~touched) | selected);
+    }
 }
 void Parser::entry() {
     entry_offset_ = expect("void").offset;
@@ -731,7 +787,9 @@ void Parser::entry() {
         if (operation.text == "=" ? target_type != nodes_[right].type
             : binary_type(operation.text.substr(0U, 1U), target_type, nodes_[right].type, operation.offset) != target_type)
             fail(type, operation.offset, "assignment type mismatch");
-        read(right, mask(nodes_[right].type)); write(left, operation.text != "="); expect(";");
+        const bool movement = operation.text == "=" && is_movement(right);
+        read(right, mask(nodes_[right].type), 1U, movement);
+        write(left, operation.text != "=", movement ? movement_defined(right) : mask(nodes_[right].type)); expect(";");
         statements_.push_back({false, 0U, left, right, true, operation.text, operation.offset});
     }
     entry_end_offset_ = expect("}").offset;

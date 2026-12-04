@@ -285,7 +285,7 @@ func _process(delta):
         self.assertTrue(capture.is_file())
         print("commander GC lit capture:", capture)
 
-    def cycle(self, mode, resize=None, arrival=None, minimap_enemies=False):
+    def cycle(self, mode, resize=None, arrival=None, minimap_enemies=False, force_failure=False):
         directory = Path(tempfile.mkdtemp(prefix="eawr-gc-space-cycle-"))
         report, capture = directory / "report.json", directory / "returned.png"
         began = time.monotonic()
@@ -299,7 +299,8 @@ func _process(delta):
             *(["--eawr-galactic-arrival-proof", arrival] if arrival else []),
             *(["--eawr-live-reveal", "on"] if minimap_enemies else []),
             "--eawr-report", str(report), "--eawr-capture", str(capture)],
-            cwd=support.ROOT, capture_output=True, text=True, timeout=1200, check=False)
+            cwd=support.ROOT, capture_output=True, text=True, timeout=1200, check=False,
+            env={**os.environ, **({"EAWR_TEST_GC_PRESENTATION_FAILURE": "1"} if force_failure else {})})
         (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         self.assertTrue(report.is_file(), result.stdout + result.stderr)
         data = json.loads(report.read_text(encoding="utf-8"))
@@ -319,6 +320,8 @@ func _process(delta):
                 print(f"  {previous['stage']} -> {current['stage']}: {milliseconds}ms, "
                       f"viewer_frame={current['viewer_frame']}, tactical_tick={current['tactical_tick']}")
         self.assertEqual(result.returncode, 0, data.get("failure") or result.stdout + result.stderr)
+        if force_failure:
+            self.assertIn("forced presentation failure", result.stdout + result.stderr)
         proof = data["space_cycle_proof"]
         self.assertTrue(proof["moved"] and proof["fight_enabled"] and proof["summary_seen"])
         self.assertEqual(proof.get("input_refusals", []), [], "ordinary cycle input must reach its owner")
@@ -451,6 +454,9 @@ func _process(delta):
 
     def test_viewer_gc_space_loss(self):
         self.cycle("loss")
+
+    def test_viewer_gc_presentation_failure_returns_to_galaxy(self):
+        self.cycle("loss", force_failure=True)
 
     def test_viewer_gc_space_minimap_draws_enemies(self):
         self.cycle("loss", minimap_enemies=True)

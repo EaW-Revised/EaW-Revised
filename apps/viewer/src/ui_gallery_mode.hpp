@@ -46,6 +46,9 @@ public:
         // MNU-42 `--eawr-message-box <none|one|two|three|small|quit>[-centred]`: the runtime message box and
         // its scripted clicks (ui_gallery_box.cpp).
         std::string message_box;
+        // #9181 `--eawr-match-chat <idle|all|team|refused|spectator>`: the match chat window over a harness hub
+        // (ui_gallery_chat.cpp); one state per run, one capture.
+        std::string match_chat;
         // MNU-39/41 `--eawr-load-game <script|saves|live>`: the Load Game screen, scripted over the
         // recordings (a self-checking run), scripted over the saved games, or left open until Cancel
         // or Play. `--eawr-replay-store <dir>` names the replay store (default: the user data

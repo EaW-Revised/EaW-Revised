@@ -11,6 +11,7 @@
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/skirmish/ai.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/visibility.hpp"
 
 #include <algorithm>
@@ -740,6 +741,23 @@ void admitted_station_cycle(const bool persistent) {
             && force(24).carrier == 20, "empty transport survives without spawning; strict flagship tie carries persistent rider");
         expect(std::count_if(resolved.forces.begin(), resolved.forces.end(), [](const auto& f) { return f.type == 2 && f.role == campaign::ForceRole::escort && f.destroy_after_tactical && !f.parent; }) == 3,
             "each initial ship creates a child-only escort discarded on return");
+        // WU-37 (#9433): the start marks the escort objects it creates, and only those; the mark survives the replay header.
+        {
+            std::size_t marked_escorts = 0, marked_other = 0;
+            for (const auto& unit : resolved.tactical.units) {
+                const auto owner = std::find_if(resolved.forces.begin(), resolved.forces.end(), [&](const auto& f) { return f.id == unit.entity_id; });
+                const bool escort = owner != resolved.forces.end() && owner->type == 2 && owner->role == campaign::ForceRole::escort
+                    && owner->destroy_after_tactical && !owner->parent;
+                if (unit.garrison_unit) (escort ? marked_escorts : marked_other)++;
+            }
+            expect(marked_escorts == 3 && marked_other == 0, "WU-37 escort objects are marked garrison units and no other starting unit is");
+            eawr::sim::tactical::TacticalReplay recording; recording.setup = resolved.tactical;
+            const auto bytes = eawr::sim::tactical::write_replay(recording);
+            const auto parsed = eawr::sim::tactical::parse_replay(bytes ? bytes.value() : std::vector<std::uint8_t>{});
+            expect(bytes && parsed && std::equal(parsed.value().setup.units.begin(), parsed.value().setup.units.end(),
+                resolved.tactical.units.begin(), [](const auto& l, const auto& r) { return l.garrison_unit == r.garrison_unit; }),
+                "WU-37 initial escort marks round-trip through the replay header");
+        }
         expect(resolved.structure_markers == std::vector<std::pair<sim::EntityId, std::uint32_t>>{{41, 6}},
             "orbital structure remembers its authored marker by persistent structure identity");
         const auto station = std::find_if(resolved.tactical.units.begin(), resolved.tactical.units.end(), [&](const auto& u) { return u.entity_id == resolved.station; });
@@ -1395,6 +1413,25 @@ void scene_contracts() {
     }) && std::all_of(up_plan.placements.begin(), up_plan.placements.end(), [&](const auto& p) { return p.force < up_plan.first_free; }),
         "modifier-bearing scene reserves every force, parent, carrier and placement below plan.first_free");
     auto entry = take(campaign::build_space_entry(record, input, 100, 17));
+    {
+        // A completed purchase goes through the parent return and a checkpoint before the next scene.
+        auto parent = take(gc::GalacticSession::create(galaxy_for_entry()));
+        auto returned_conflict = entry.conflict;
+        returned_conflict.tactical.campaign.emplace();
+        campaign::TacticalReturnPlan plan;
+        plan.result.upgrades.push_back({skirmish::type_id("Upgrade"), returned_conflict.station, 1});
+        campaign::TacticalReturnState state;
+        check(campaign::apply_tactical_return(parent, returned_conflict, plan, state, sim::InlineExecutor{}));
+        const auto loaded = take(campaign::decode_tactical_return_state(campaign::encode_tactical_return_state(state)));
+        auto next = record;
+        next.upgrades.clear();
+        for (const auto& row : loaded.upgrades) next.upgrades.push_back(row.upgrade);
+        const auto reentered = take(campaign::build_space_entry(next, input, 100, 17));
+        expect(next.upgrades.size() == 1 && next.upgrades.front().holder != next.planet
+            && std::any_of(reentered.scene_upgrades.begin(), reentered.scene_upgrades.end(), [&](const auto& row) {
+                return row.owner == 1 && row.type == skirmish::type_id("Upgrade") && row.holder == reentered.conflict.station;
+            }), "purchased upgrade survives parent checkpoint and reattaches to the next station");
+    }
     // WGT-14/WGCH-163: rows with no upgrade object in this layer are skipped, never a reason to refuse the battle.
     auto unbound_record = record;
     const campaign::ReturnedUpgrade galactic_only_a{skirmish::type_id("Galactic_Only_Upgrade"), up_plan.conflict.planet, 1},

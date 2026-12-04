@@ -10,7 +10,7 @@
 #include "notice_text.hpp"
 #include "map_mode_types.hpp"
 #include "viewer_path.hpp"
-#include "settings_store.hpp"
+#include "tooltip_theme.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
@@ -62,6 +62,28 @@ namespace {
 constexpr float unverified_default_name_justification = 0.5F;
 constexpr float unverified_name_vertical_anchor = 0.5F;
 constexpr int unverified_name_outline_pixels = 1;
+// WGUI-96 / GHUD-S66: a planet name is drawn the way the original's text builder lays out a text button line. The label
+// stays the node (text, layout, hover, native colour override) and its own glyphs are transparent; this draws the
+// outline and the ink passes (presentation::ui::text_passes) over its draw signal, with whole-pixel offsets.
+constexpr const char* name_smear_meta = "eawr_name_smear";
+constexpr const char* name_outline_meta = "eawr_name_outline";
+constexpr const char* name_ink_alpha_meta = "eawr_name_ink_alpha";
+constexpr const char* name_cell_meta = "eawr_name_cell";
+// GDI's text cell of the drawn face as (ascent, descent), or zero for a face outside the font cache.
+Vector2i name_cell(const Label& label) {
+    return label.has_meta(name_cell_meta) ? static_cast<Vector2i>(label.get_meta(name_cell_meta)) : Vector2i();
+}
+void draw_planet_name(Label& label) {
+    if (!label.has_meta(name_smear_meta)) return;
+    const Ref<Font> font = label.get_theme_font("font");
+    const int pixels = label.get_theme_font_size("font_size");
+    if (font.is_null() || pixels <= 0) return;
+    Color ink = label.get_theme_color("font_color");
+    ink.a = static_cast<float>(label.get_meta(name_ink_alpha_meta, 1.0F));
+    draw_retail_text(label, RetailText{font, static_cast<bool>(label.get_meta(name_smear_meta))}, pixels,
+        label.get_text(), Vector2(0.0F, name_cell(label).x > 0 ? static_cast<float>(name_cell(label).x) : font->get_ascent(pixels)), ink, static_cast<bool>(label.get_meta(name_outline_meta, false)),
+        Color(0, 0, 0, 1));
+}
 std::string unverified_xml_name_fallback(const galactic_view::PlanetArt* art,
     const std::string& xml_name) {
     return art && !art->label.empty() ? art->label : xml_name;
@@ -150,6 +172,18 @@ bool GalacticMode::State::build_hud() {
     departure_hint->add_theme_color_override("font_outline_color", Color(0, 0, 0, 1));
     hud->add_child(departure_hint);
     departure_hint->hide();
+    stayout_hint = memnew(Label);
+    stayout_hint->set_name("GalacticStayoutHint");
+    stayout_hint->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    stayout_hint->set_horizontal_alignment(godot::HORIZONTAL_ALIGNMENT_CENTER);
+    stayout_hint->add_theme_font_override("font", hud_fonts->font(name_font));
+    stayout_hint->add_theme_font_size_override("font_size", 20);
+    stayout_hint->add_theme_constant_override("outline_size", 4);
+    stayout_hint->add_theme_color_override("font_outline_color", Color(0, 0, 0, 1));
+    stayout_hint->set_anchors_and_offsets_preset(Control::PRESET_CENTER_TOP);
+    stayout_hint->set_position(godot::Vector2(0, 120));
+    hud->add_child(stayout_hint);
+    stayout_hint->hide();
     cheats_marker = memnew(Label);
     cheats_marker->set_name("GalacticCheatsMarker");
     cheats_marker->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -243,11 +277,32 @@ void GalacticMode::State::submit_build_choice(const galactic_view::BuildChoiceCo
     if (!choice.enabled || !game) return;
     // WGEP-97: underway feedback belongs to the admitted UI submission, before the request.
     if (audio) audio->build(audio::GalacticBuildCue::underway, choice.type, true);
-    game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
         sim::galactic::ProductionCommand{selected_planet, choice.type_id,
             sim::galactic::ProductionAction::buy, choice.space
                 ? sim::galactic::ProductionDomain::space : sim::galactic::ProductionDomain::ground, 0}, {}});
     ++submitted_orders;
+}
+
+// #9283: every galaxy order of this seat goes through here. A seat that stays out of a running battle may give the independent
+// orders; one that touches the battle is not sent, and the player is told why. The session applies the same rule to any order.
+void GalacticMode::State::submit_order(platform::LiveGameOrder order) {
+    if (!game) return;
+    if (const auto reason = stayout_lock_reason(order.payload)) { show_stayout_reason(*reason); return; }
+    game->submit(std::move(order));
+}
+void GalacticMode::State::submit_orders(std::vector<platform::LiveGameOrder> orders) {
+    if (!game) return;
+    if (stayout_orders_open)
+        for (const auto& order : orders)
+            if (const auto reason = stayout_lock_reason(order.payload)) { show_stayout_reason(*reason); return; }
+    game->submit_batch(std::move(orders));
+}
+void GalacticMode::State::show_stayout_reason(const std::string& reason) {
+    if (!stayout_hint) return;
+    stayout_hint->set_text(godot::String::utf8(reason.c_str()));
+    stayout_hint->show();
+    stayout_hint_until_msec = godot::Time::get_singleton()->get_ticks_msec() + 3000U;
 }
 
 void GalacticMode::State::reset_label_placement() {
@@ -341,7 +396,13 @@ Control* GalacticMode::State::planet_ui_group(const galactic_view::ObjectId plan
 void GalacticMode::State::add_planet_overlay(const galactic_view::ObjectId planet, Control* control) {
     // The group's material (the occluder discs of nearer planet bodies) reaches the control and its children.
     control->set_use_parent_material(true);
-    planet_ui_group(planet)->add_child(control);
+    auto* group = planet_ui_group(planet);
+    const auto count = static_cast<std::size_t>(group->get_child_count());
+    const auto found = planet_labels.find(planet);
+    const auto name_index = found != planet_labels.end() && found->second && found->second != control
+        && found->second->get_parent() == group ? static_cast<std::size_t>(found->second->get_index()) : count;
+    group->add_child(control);
+    group->move_child(control, static_cast<int>(galactic_view::planet_overlay_slot(false, count, name_index)));
 }
 
 namespace {
@@ -475,13 +536,11 @@ void GalacticMode::State::update_planet_labels() {
     if (!hud || !planet_name_style) return;
     // GFDH-03: a change of the held stack's reachable planets invalidates the labels it touches.
     refresh_fleet_reach();
-    const auto* settings = ActiveSettings::get();
-    const bool name_backing = settings && settings->gameplay.planet_name_backing;
     const auto& label_flight = seat_flight();
     const HudLabelKey label_key{displayed_snapshot, camera.eye, camera.target, camera.up,
         camera.vertical_fov_degrees, camera.near_plane, camera.far_plane, camera.width, camera.height,
         label_flight.state(), label_flight.alpha(), base_levels_visible, income_layer_visible, bonus_layer_visible,
-        map_input.gates.hud_enabled, map_input.gates.tutorial_locked, name_backing};
+        map_input.gates.hud_enabled, map_input.gates.tutorial_locked};
     // Hover timers, clock flashes, encyclopedia fade and radar camera tracking
     // have already been serviced. Stationary labels keep their native controls.
     if (hud_label_key == label_key) return;
@@ -489,7 +548,7 @@ void GalacticMode::State::update_planet_labels() {
     ++hud_label_updates;
     ++planet_label_pass;
     const PlanetLabelEnvironment environment{camera.width, camera.height, base_levels_visible, income_layer_visible, bonus_layer_visible,
-        map_input.gates.hud_enabled, map_input.gates.tutorial_locked, name_backing};
+        map_input.gates.hud_enabled, map_input.gates.tutorial_locked};
     if (planet_label_environment != environment) { planet_label_environment = environment; ++planet_label_generation; }
     // Keep an unchanged visible label alive: hiding it during every refresh
     // cancels native hover and the tooltip timer before it can expire.
@@ -549,7 +608,7 @@ void GalacticMode::State::update_planet_labels() {
     const auto& style = *planet_name_style;
     const int font_height = presentation::ui::font_pixel_height(name_font.point_size, camera.height);
     // GHUD-S66: text-button slots request bold; resolve the authored face before applying that raster rule.
-    const auto font = hud_fonts->command_font(name_font, std::max(1, font_height));
+    const auto font = hud_fonts->retail_text(name_font, std::max(1, font_height));
     const Vector3 eye(camera.eye[0], camera.eye[1], camera.eye[2]);
     const Vector3 target(camera.target[0], camera.target[1], camera.target[2]);
     const auto forward = (target - eye).normalized();
@@ -694,6 +753,9 @@ void GalacticMode::State::update_planet_labels() {
                 add_planet_overlay(planet->id, entry->second);
                 entry->second->set_mouse_filter(Control::MOUSE_FILTER_PASS);
                 entry->second->set_name(String::utf8(("planet_name_" + std::to_string(planet->id)).c_str()));
+                entry->second->connect("draw", callable_mp_static(+[](int64_t label) {
+                    draw_planet_name(*reinterpret_cast<Label*>(label));
+                }).bind(reinterpret_cast<int64_t>(entry->second)));
             }
             auto& label = *entry->second;
             auto& content_version = hud_label_content_versions[planet->id];
@@ -706,6 +768,7 @@ void GalacticMode::State::update_planet_labels() {
                 const auto text = String::utf8(name.c_str()).to_upper();
                 if (label.get_text() != text) { label.set_text(text); content_changed = true; }
                 auto selected_font = font;
+                auto selected_face = name_font;
                 if (observation != hud_facts.end()) {
                     const auto& facts = observation->second;
                     const auto alternatives = style.list(data::ui::Field::alternate_font_name);
@@ -714,21 +777,33 @@ void GalacticMode::State::update_planet_labels() {
                         frame = *facts.structures < (*name_size_thresholds)[0] ? 0
                             : (*facts.structures < (*name_size_thresholds)[1] ? 1 : 2);
                     }
-                    if (frame < alternatives.size()) selected_font = hud_fonts->command_font(hud_fonts->resolve(
-                        {alternatives[frame], name_font.point_size}, "english"), std::max(1, font_height));
+                    if (frame < alternatives.size()) {
+                        selected_face = hud_fonts->resolve({alternatives[frame], name_font.point_size}, "english");
+                        selected_font = hud_fonts->retail_text(selected_face, std::max(1, font_height));
+                    }
                 }
                 // Theme overrides invalidate native shaping/layout even when a
                 // clock-only publication supplies the same visible name style.
-                if (!label.has_theme_font_override("font") || label.get_theme_font("font") != selected_font) {
-                    label.add_theme_font_override("font", selected_font); content_changed = true;
+                if (!label.has_theme_font_override("font") || label.get_theme_font("font") != selected_font.font) {
+                    label.add_theme_font_override("font", selected_font.font); content_changed = true;
+                }
+                if (!label.has_meta(name_smear_meta) || static_cast<bool>(label.get_meta(name_smear_meta)) != selected_font.smear) {
+                    label.set_meta(name_smear_meta, selected_font.smear); content_changed = true;
+                }
+                // The original centres the text's GDI cell on the anchor and sets the line on that cell's baseline.
+                const auto cell = presentation::ui::gdi_text_cell(hud_fonts->cache(), selected_face, std::max(1, font_height));
+                const Vector2i cell_pixels(cell.ascent, cell.descent);
+                if (!label.has_meta(name_cell_meta) || name_cell(label) != cell_pixels) {
+                    label.set_meta(name_cell_meta, cell_pixels); content_changed = true;
                 }
                 const int pixels = std::max(1, font_height);
                 if (!label.has_theme_font_size_override("font_size") || label.get_theme_font_size("font_size") != pixels) {
                     label.add_theme_font_size_override("font_size", pixels); content_changed = true;
                 }
-                const int outline = style.flag(data::ui::Field::text_outline) ? unverified_name_outline_pixels : 0;
-                if (!label.has_theme_constant_override("outline_size") || label.get_theme_constant("outline_size") != outline) {
-                    label.add_theme_constant_override("outline_size", outline); content_changed = true;
+                // The outline is the authored flag's one-pixel ring of the text mask, drawn with the ink.
+                const bool outline = style.flag(data::ui::Field::text_outline);
+                if (!label.has_meta(name_outline_meta) || static_cast<bool>(label.get_meta(name_outline_meta)) != outline) {
+                    label.set_meta(name_outline_meta, outline); content_changed = true;
                 }
                 auto colour = style.color(data::ui::Field::text_color).value_or(data::ui::Rgba8{255,255,255,255});
                 Color tint(static_cast<float>(colour.r) / 255.0F, static_cast<float>(colour.g) / 255.0F,
@@ -763,27 +838,26 @@ void GalacticMode::State::update_planet_labels() {
                     ? galactic_view::affiliation_for_owner(*content, observation->second.observed_owner) : nullptr;
                 galactic_view::update_object_name_colour(object_names[planet->id],
                     observed ? &observed->secondary : nullptr, observed_owner);
-                if (!label.has_theme_color_override("font_color") || label.get_theme_color("font_color") != tint) {
-                    label.add_theme_color_override("font_color", tint); content_changed = true;
+                // The label's own glyphs are transparent; draw_planet_name paints the ink in this colour.
+                const Color hidden_ink(tint.r, tint.g, tint.b, 0.0F);
+                if (!label.has_theme_color_override("font_color") || label.get_theme_color("font_color") != hidden_ink) {
+                    label.add_theme_color_override("font_color", hidden_ink); content_changed = true;
                 }
-                if (content_changed) ++hud_label_content_updates;
+                if (!label.has_meta(name_ink_alpha_meta) || static_cast<float>(label.get_meta(name_ink_alpha_meta)) != tint.a) {
+                    label.set_meta(name_ink_alpha_meta, tint.a); content_changed = true;
+                }
+                if (content_changed) { ++hud_label_content_updates; label.queue_redraw(); }
                 content_version = current_version;
-            }
-            // Optional readability aid: a translucent backing, off for the retail presentation.
-            if (name_backing && !label.has_theme_stylebox_override("normal")) {
-                Ref<StyleBoxFlat> backing; backing.instantiate();
-                backing->set_bg_color(Color(0, 0, 0, 0.7F));
-                label.add_theme_stylebox_override("normal", backing);
-            } else if (!name_backing && label.has_theme_stylebox_override("normal")) {
-                label.remove_theme_stylebox_override("normal");
             }
             label.set_modulate(Color(1, 1, 1, alpha));
             const auto measured = label.get_minimum_size();
             const auto size = label.get_size().max(label.get_combined_minimum_size());
+            const auto cell = name_cell(label);
             const auto placement = galactic_view::planet_label_placement(style, anchor.x, anchor.y, ui_scale,
-                measured.x, measured.y, size.x, size.y);
+                measured.x, cell.x > 0 ? static_cast<float>(cell.x + cell.y) : measured.y, size.x, size.y);
             label.set_scale(Vector2(placement.scale, placement.scale));
-            label.set_position(Vector2(placement.x, placement.y));
+            // Whole pixels, so the drawn glyphs and their outline land on pixel edges as the original's text texture does.
+            label.set_position(Vector2(std::round(placement.x), std::round(placement.y)));
             label.set_visible(alpha > 0);
             if (alpha > 0) { visible_labels.push_back(planet->id); record.name_visible = true; }
         }
@@ -1037,7 +1111,7 @@ void GalacticMode::State::refresh_hud_facts_pass() {
         auto facts = galactic_view::observed_hud_facts(observation, observed_planet, production,
             galaxy->local.player, basic_income, actual_income);
         facts.local_benefits_from_corruption = local_benefits_from_corruption;
-        facts.hero_red_green = options.red_green_routes;
+        facts.hero_red_green = simplified_faction_colours();
         if (const auto hero = planet_heroes.find(location.id); hero != planet_heroes.end()) {
             facts.hero_ally = hero->second.ally;
             facts.hero_foreign = hero->second.foreign;
@@ -1451,6 +1525,7 @@ void GalacticMode::State::update_planet_status_icons(const galactic_view::Object
         entries[index].image->set_modulate(Color(1, 1, 1, alpha));
         entries[index].image->show();
     }
+
 }
 
 bool GalacticMode::State::configure_command_bar_constants(const pugi::xml_document& document) {
@@ -1491,6 +1566,7 @@ bool GalacticMode::State::configure_command_bar_constants(const pugi::xml_docume
         std::int32_t delay_ms = presentation::ui::tooltip_delay_reset_ms;
         for (const auto node : document.document_element().children())
             if (presentation::ui::is_tooltip_delay_tag(node.name())) { delay_ms = presentation::ui::tooltip_delay_ms(node.text().as_string()); break; }
+        set_authored_tooltip_delay(delay_ms);
         production_tooltip_delay = presentation::ui::tooltip_delay_gate_ms(delay_ms);
     }
     {
@@ -1578,8 +1654,10 @@ void GalacticMode::State::build_command_bar_tooltip() {
         const auto face = hud_fonts->resolve({std::string(style->text(data::ui::Field::font_name)),
             style->integer(data::ui::Field::font_point_size).value_or(0)}, "english");
         tooltip_theme->set_font("font", "TooltipLabel", hud_fonts->font(face));
+        // K1202: the authored size takes the owner's tooltip text factor (one shared helper), and the line gap with it.
         tooltip_theme->set_font_size("font_size", "TooltipLabel",
-            std::max(1, presentation::ui::font_pixel_height(face.point_size, camera.height)));
+            std::max(1, presentation::ui::tooltip_font_pixel_height(face.point_size, camera.height)));
+        apply_tooltip_line_gap(tooltip_theme.ptr());
         if (const auto tint = style->color(data::ui::Field::text_color)) {
             tooltip_theme->set_color("font_color", "TooltipLabel", Color(tint->r / 255.0F, tint->g / 255.0F, tint->b / 255.0F, tint->a / 255.0F));
         }
@@ -1588,7 +1666,7 @@ void GalacticMode::State::build_command_bar_tooltip() {
     production_tooltip = memnew(Control);
     production_tooltip->set_name("GalacticConstructionTooltip");
     production_tooltip->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-    production_tooltip->set_z_index(10);
+    production_tooltip->set_z_index(galactic_view::hud_layer::tooltip);
     hud->add_child(production_tooltip);
     const auto tooltip_image = [&] {
         auto* result = memnew(TextureRect);
@@ -1617,7 +1695,7 @@ void GalacticMode::State::build_command_bar_tooltip() {
     hero_tooltip = memnew(Control);
     hero_tooltip->set_name("GalacticHeroTooltip");
     hero_tooltip->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-    hero_tooltip->set_z_index(10);
+    hero_tooltip->set_z_index(galactic_view::hud_layer::tooltip);
     hud->add_child(hero_tooltip);
     const auto hero_tooltip_image = [&] {
         auto* result = memnew(TextureRect);
@@ -1643,7 +1721,7 @@ void GalacticMode::State::build_command_bar_tooltip() {
     planet_hover_tooltip = memnew(Control);
     planet_hover_tooltip->set_name("GalacticPlanetHoverPanel");
     planet_hover_tooltip->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-    planet_hover_tooltip->set_z_index(10);
+    planet_hover_tooltip->set_z_index(galactic_view::hud_layer::tooltip);
     hud->add_child(planet_hover_tooltip);
     planet_hover_tooltip->hide();
 }
@@ -1651,7 +1729,12 @@ void GalacticMode::State::build_command_bar_tooltip() {
 void GalacticMode::State::build_command_bar_advisor(const data::ui::TextDatabase* text) {
     // #7196/#7444: the popup's back sits behind its text, in the authored help back's textures; no back when the data has none.
     // It is the encyclopedia back's construction (CARD-19, WGUI-69): glow, edge and backdrop, then the connector, in this order.
-    if (const auto* back = command_catalog.find("help_back")) {
+    // #9387: every layer of the popup draws on the back's own `Base_Layer` (stock 5), below the hover cards (9) and the pointer
+    // tooltips (10), as retail does; a data set without the back keeps the table's value (hud_layers.hpp).
+    const auto* const help_back = command_catalog.find("help_back");
+    const int advisor_layer = help_back ? static_cast<int>(help_back->integer(data::ui::Field::base_layer)
+        .value_or(galactic_view::hud_layer::advisor_popup)) : galactic_view::hud_layer::advisor_popup;
+    if (const auto* back = help_back) {
         approach_glow = memnew(TextureRect);
         approach_glow->set_name("GalacticAdvisorGlow");
         approach_frame = memnew(TextureRect);
@@ -1661,7 +1744,7 @@ void GalacticMode::State::build_command_bar_advisor(const data::ui::TextDatabase
         for (auto* image : {approach_glow, approach_frame, approach_back}) {
             image->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
             image->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-            image->set_z_index(10);
+            image->set_z_index(advisor_layer);
             hud->add_child(image);
             image->hide();
         }
@@ -1680,14 +1763,14 @@ void GalacticMode::State::build_command_bar_advisor(const data::ui::TextDatabase
         approach_text_offset_units = Vector2(static_cast<float>(offset.x), static_cast<float>(offset.y));
         approach_connector = memnew(Polygon2D);
         approach_connector->set_name("GalacticAdvisorConnector");
-        approach_connector->set_z_index(10);
+        approach_connector->set_z_index(advisor_layer);
         hud->add_child(approach_connector);
         approach_connector->hide();
     }
     approach_label = memnew(Label);
     approach_label->set_name("GalacticApproachAdvisor");
     approach_label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-    approach_label->set_z_index(10);
+    approach_label->set_z_index(advisor_layer);
     approach_label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
     // #7196: the advisor text is the authored help text style (the shell's galactic help text); the tooltip text style it used
     // before stays the fallback when the data has none. #7444: every line takes that style's ink and outline, whatever its
@@ -1720,7 +1803,7 @@ void GalacticMode::State::build_command_bar_advisor(const data::ui::TextDatabase
     popup_style.texture = [this](const std::string& name) { return command_texture(name); };
     encyclopedia_panel = memnew(EawrEncyclopediaPopup);
     encyclopedia_panel->set_name("GalacticEncyclopedia");
-    encyclopedia_panel->set_z_index(9);
+    encyclopedia_panel->set_z_index(galactic_view::hud_layer::hover_card);
     hud->add_child(encyclopedia_panel);
     encyclopedia_panel->setup(std::move(popup_style));
     encyclopedia_panel->hide();
@@ -1740,7 +1823,7 @@ void GalacticMode::State::build_command_bar_advisor(const data::ui::TextDatabase
     };
     queue_encyclopedia = memnew(EawrUnitCards);
     queue_encyclopedia->set_name("GalacticQueueEncyclopedia");
-    queue_encyclopedia->set_z_index(9);
+    queue_encyclopedia->set_z_index(galactic_view::hud_layer::hover_card);
     hud->add_child(queue_encyclopedia);
     queue_encyclopedia->setup(std::move(queue_setup));
 
@@ -1794,6 +1877,8 @@ bool GalacticMode::State::build_command_bar_shell() {
         setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
     }
     command_meshes = setup.meshes.size();
+    command_mesh_names.clear();
+    for (const auto& mesh : look.meshes) command_mesh_names.push_back(mesh.name);
     command_bar->setup(std::move(setup), nullptr);
     mask->set_hit_test([this](double x, double y) { return command_bar->is_visible_in_tree() && command_bar->hit(x, y); });
 
@@ -1812,10 +1897,17 @@ void GalacticMode::State::build_command_bar_labels(const data::ui::TextDatabase*
         command_bar->add_child(label);
         const auto* style = command_catalog.find(name);
         const auto keys = style->list(data::ui::Field::tooltip_text);
+        // #9399 (retail, the owner's retail pictures): a readout whose Tooltip_Text lists several keys (a title, then a
+        // description per faction) and the two income readouts open the shared hover panel; retail shows the plain label of
+        // the first key at the pointer beside it, so that label stays.
+        const bool income_readout = std::string_view(name) == "Text_Day_Credits" || std::string_view(name) == "Text_Planetary_Income";
+        if (!keys.empty() && (keys.size() > 1 || income_readout)) {
+            hover_panel_keys.emplace(name, std::vector<std::string>(keys.begin(), keys.end()));
+            label->set_mouse_filter(Control::MOUSE_FILTER_PASS);
+        }
         if (text && !keys.empty()) if (const auto* entry = text->find(keys.front())) {
             label->set_mouse_filter(Control::MOUSE_FILTER_PASS);
             label->set_tooltip_text(String::utf8(data::ui::to_utf8(entry->value).c_str()));
-            if (std::string_view(name) == "Text_Planetary_Income") planet_income_authored_tooltip = data::ui::to_utf8(entry->value);
         }
         command_labels.emplace(name, label);
         if (!style->list(data::ui::Field::icon_texture_name).empty()) {
@@ -2189,7 +2281,7 @@ void GalacticMode::State::build_command_bar_queues() {
             if (index >= queue.size() || queue[index].build_id != row->second.build_id || queue[index].type != row->second.type_id) return;
             // #3931: a queue row built by another player is never cancellable, with the reveal on or off.
             if (queue[index].builder != galaxy->local.player) return;
-            game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                 sim::galactic::ProductionCommand{selected_planet, row->second.type_id,
                     sim::galactic::ProductionAction::cancel_index, domain, index, row->second.build_id}, {}});
             ++submitted_orders;
@@ -2220,8 +2312,8 @@ bool GalacticMode::State::build_command_bar() {
     command_catalog = std::move(loaded).value().catalog;
     const auto* shell = command_catalog.find("i_main_commandbar");
     if (!shell) { failure = "the galactic command-bar shell is absent"; return false; }
-    auto shell_model = assets::load_model(*filesystem,
-        "data/art/models/" + std::string(shell->text(data::ui::Field::model_name)));
+    const auto shell_model_path = "data/art/models/" + std::string(shell->text(data::ui::Field::model_name));
+    auto shell_model = assets::load_model(*filesystem, shell_model_path);
     if (!shell_model) { failure = core::format_diagnostic(shell_model.error()); return false; }
     command_anchors = data::ui::shell_anchors(shell_model.value()).shell;
     // GHUD-C04: ordinary GC encyclopedia uses the advisor popup's bone point,
@@ -2229,6 +2321,13 @@ bool GalacticMode::State::build_command_bar() {
     // The source position getter returns the shell origin for a missing bone.
     encyclopedia_anchor = data::ui::shell_point(shell_model.value(), "text_galactic_help")
         .value_or(assets::Vec2f{});
+    // #9289 / WGP-127: the shell's own idle clip plays on an accepted advisor popup. A shell without a usable clip
+    // (a mod's own shell with no clip file, or one whose bones the clip does not bind to) stays static: one notice.
+    {
+        auto created = presentation::ui::ShellAnimation::create(*filesystem, shell_model_path, std::move(shell_model).value());
+        shell_clip = std::move(created.animation);
+        if (created.notice) UtilityFunctions::push_warning(String::utf8(core::format_diagnostic(*created.notice).c_str()));
+    }
     if (const auto* background = command_catalog.find("encyclopedia_back")) {
         const auto offset = background->vec2(data::ui::Field::default_offset).value_or(data::ui::Vec2{});
         encyclopedia_anchor.x += offset.x;
@@ -2297,7 +2396,7 @@ void GalacticMode::State::service_production_tooltip() {
         production_hover_since = now;
         production_tooltip->hide();
     }
-    if (!hovered || now - production_hover_since < production_tooltip_delay) {
+    if (!hovered || now - production_hover_since < active_tooltip_delay_ms()) {
         production_tooltip->hide(); return;
     }
     const auto& facts = hud_facts.at(hovered);
@@ -2379,6 +2478,7 @@ bool GalacticMode::State::encyclopedia_admitted() const {
 
 void GalacticMode::State::service_encyclopedia() {
     if (corruption_hovercard.panel) corruption_hovercard.panel->hide();
+    hover_panel_shown.clear();
     if (!encyclopedia_panel || !displayed_snapshot) return;
     const auto now = Time::get_singleton()->get_ticks_msec();
     const double elapsed = encyclopedia_wall_time ? static_cast<double>(now - encyclopedia_wall_time) / 1000.0 : 0.0;
@@ -2433,6 +2533,19 @@ void GalacticMode::State::service_encyclopedia() {
         corruption_hovercard.suppressed_planet = information_planet;
     }
     const bool corruption_hover = corruption_planet != 0;
+    // #9399: the readout under the pointer that opens the shared hover panel (1-based index in the label order).
+    constexpr std::uint64_t hover_panel_flag = std::uint64_t{1} << 59;
+    std::uint64_t hover_panel_index = 0;
+    if (!bonus_hover && !weather_hover && !corruption_hover && !information_planet && pointer) {
+        std::uint64_t index = 0;
+        for (const auto& entry : hover_panel_keys) {
+            ++index;
+            const auto label = command_labels.find(entry.first);
+            if (label != command_labels.end() && pointer == label->second && label->second->is_visible_in_tree()) {
+                hover_panel_index = index; break;
+            }
+        }
+    }
     const auto special_planet = bonus_hover ? bonus_planet : weather_hover ? weather_planet
         : corruption_hover ? corruption_planet : information_planet;
     for (const auto& [name, choice] : displayed_choices) {
@@ -2488,7 +2601,8 @@ void GalacticMode::State::service_encyclopedia() {
     }
     encyclopedia_timing.service(bonus_hover ? planet_bonus_identity : weather_hover ? planet_weather_identity
         : corruption_hover ? (planet_corruption_flag | corruption_planet)
-        : information_planet ? (corruption_information_flag | information_planet) : hovered, elapsed, admitted);
+        : information_planet ? (corruption_information_flag | information_planet)
+        : hover_panel_index ? (hover_panel_flag | hover_panel_index) : hovered, elapsed, admitted);
     if (!admitted) { encyclopedia_panel->hide(); return; }
     if (!encyclopedia_timing.shown) { encyclopedia_panel->hide(); encyclopedia_type = 0; return; }
     if (encyclopedia_timing.shown & corruption_information_flag) {
@@ -2575,6 +2689,34 @@ void GalacticMode::State::service_encyclopedia() {
             encyclopedia_corruption_type = facts->second.corruption_type;
             encyclopedia_width = camera.width; encyclopedia_height = camera.height;
         }
+        encyclopedia_panel->set_modulate(Color(1, 1, 1, static_cast<float>(encyclopedia_timing.alpha)));
+        encyclopedia_panel->show(); return;
+    }
+    if (encyclopedia_timing.shown & hover_panel_flag) {
+        // #9399: a readout's hover panel; it keeps its readout while it fades out.
+        const auto position = static_cast<std::size_t>(encyclopedia_timing.shown & ~hover_panel_flag);
+        if (position == 0 || position > hover_panel_keys.size()) { encyclopedia_panel->hide(); return; }
+        const auto& name = std::next(hover_panel_keys.begin(), static_cast<std::ptrdiff_t>(position - 1))->first;
+        const auto key = name + "|" + std::to_string(reinterpret_cast<std::uintptr_t>(displayed_snapshot.get())) + "|"
+            + std::to_string(selected_planet) + "|" + std::to_string(camera.width) + "x" + std::to_string(camera.height);
+        if (hover_panel_key != key || !encyclopedia_ability || encyclopedia_weather || encyclopedia_corruption
+            || encyclopedia_snapshot) {
+            const auto looks = hover_panel_looks(name);
+            if (!looks) { encyclopedia_panel->hide(); return; }
+            const auto placement = command_bar->placement();
+            const auto point = presentation::ui::shell_to_screen({encyclopedia_anchor.x, encyclopedia_anchor.y, 0, 0}, placement);
+            encyclopedia_panel->update(*looks, {}, Vector2(static_cast<float>(point.x), static_cast<float>(point.y)),
+                command_bar->space(), static_cast<float>(placement.scale),
+                Rect2(0, 0, static_cast<float>(camera.width), static_cast<float>(camera.height)));
+            encyclopedia_ability = true; encyclopedia_weather = false; encyclopedia_corruption = false;
+            encyclopedia_existing_object = false; encyclopedia_type = 0;
+            // The snapshot is left empty so every other special popup rebuilds when the pointer moves to it (the key above
+            // already carries the publication).
+            encyclopedia_planet = selected_planet; encyclopedia_snapshot = nullptr;
+            encyclopedia_width = camera.width; encyclopedia_height = camera.height;
+            hover_panel_key = key;
+        }
+        hover_panel_shown = name;
         encyclopedia_panel->set_modulate(Color(1, 1, 1, static_cast<float>(encyclopedia_timing.alpha)));
         encyclopedia_panel->show(); return;
     }
@@ -2680,18 +2822,41 @@ bool GalacticMode::State::update_command_bar_economy(const sim::galactic::Galact
     if (!first && view == player_hud && tooltip == income_tooltip && account == account_text) return false;
     player_hud = std::move(view);
     income_tooltip = std::move(tooltip);
-    if (const auto income = command_labels.find("Text_Day_Credits"); income != command_labels.end()) {
-        income->second->set_tooltip_text(String::utf8(income_tooltip.c_str()));
-    }
     account_text = std::move(account);
     return true;
 }
 
-// #6680 (GIB-05..07): the planet's published income rows formatted by the Revised layer's RevisedIncomeBreakdown.xml.
-// Rebuilt only when the displayed publication or the selected planet changes; the authored tooltip when the planet
-// has no breakdown the local player may see (WGUI-13 income_breakdown knowledge) or the file disables it.
-const std::string& GalacticMode::State::planet_income_tooltip(const galactic_view::ObjectId planet, const bool own_planet) {
+// #9399: what the hover panel of a readout shows. The income readouts list the published income rows (#6680 GIB-05..07,
+// formatted by the Revised layer's RevisedIncomeBreakdown.xml): the selected planet's on Text_Planetary_Income, the view
+// player's planets added together on Text_Day_Credits. Any other panel readout shows its authored title and the
+// description entry of the local faction (the Tooltip_Text list: title, rebel, empire, underworld).
+std::string GalacticMode::State::hover_panel_source_label(const sim::galactic::TypeId type) const {
+    // The retail panel names an income source by its ability's Specific_Mod_Source_Text and prints its missing-text marker
+    // for a key the text database has no entry for (Remake 4.0's Secutor authors TEXT_TOOLTIP_SECUTOR_UPKEEP, which no text
+    // file defines: its -500 row reads [MISSING] in the owner's retail picture). A source that authors no key at all has no
+    // retail capture yet: its row keeps the object's own name (the caller's fallback), an empty label here.
+    const auto name = production_names.find(type);
+    const auto art = name == production_names.end() ? production_art.end() : production_art.find(name->second);
+    if (art == production_art.end() || art->second.income_source_text_id.empty() || !battle_text) return {};
+    const auto value = battle_text(art->second.income_source_text_id);
+    return value.empty() || value == art->second.income_source_text_id
+        ? std::string(presentation::ui::income_breakdown::missing_text) : value;
+}
+
+std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_looks(const std::string& name) {
     namespace breakdown = eawr::presentation::ui::income_breakdown;
+    const auto keys = hover_panel_keys.find(name);
+    if (keys == hover_panel_keys.end() || keys->second.empty() || !battle_text) return std::nullopt;
+    presentation::ui::UnitCardLooks looks;
+    looks.icon_scale = 1.0F; // the header icon at its full texture scale (as the bonus panel)
+    looks.name = battle_text(keys->second.front());
+    if (name != "Text_Day_Credits" && name != "Text_Planetary_Income") {
+        // Tooltip_Text: title, then one description per faction in the order rebel, empire, underworld.
+        const std::size_t wanted = command_faction == presentation::ui::HudFaction::rebel ? 1
+            : command_faction == presentation::ui::HudFaction::empire ? 2 : 3;
+        looks.description = battle_text(keys->second[std::min(wanted, keys->second.size() - 1)]);
+        return looks;
+    }
     if (!income_breakdown_loaded && filesystem) {
         income_breakdown_loaded = true;
         const auto loaded = breakdown::load(*filesystem);
@@ -2701,15 +2866,8 @@ const std::string& GalacticMode::State::planet_income_tooltip(const galactic_vie
                 ? "EAWR-UI-INCOME-BREAKDOWN: invalid file; retaining the last valid one: "
                 : "EAWR-UI-INCOME-BREAKDOWN: invalid file and no valid one below it; no breakdown: ") + loaded.first_error).c_str()));
     }
-    if (income_breakdown_snapshot == displayed_snapshot && income_breakdown_planet == planet) return income_breakdown_text;
-    income_breakdown_snapshot = displayed_snapshot;
-    income_breakdown_planet = planet;
-    income_breakdown_text = planet_income_authored_tooltip;
     const auto* forecast = displayed_snapshot ? displayed_snapshot->economy_forecast() : nullptr;
-    if (!income_breakdown_definition || !forecast || forecast->player != galaxy->local.player) return income_breakdown_text;
-    const auto row = std::lower_bound(forecast->planets.begin(), forecast->planets.end(), planet,
-        [](const auto& value, auto id) { return value.planet < id; });
-    if (row == forecast->planets.end() || row->planet != planet) return income_breakdown_text;
+    if (!income_breakdown_definition || !forecast || forecast->player != galaxy->local.player) return looks;
     struct Labels final : breakdown::Labels {
         const State& state;
         explicit Labels(const State& owner) : state(owner) {}
@@ -2717,20 +2875,55 @@ const std::string& GalacticMode::State::planet_income_tooltip(const galactic_vie
             return state.battle_text ? state.battle_text(key) : std::string{};
         }
         std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type) const override {
-            const auto name = state.production_names.find(type);
-            if (name == state.production_names.end()) return std::nullopt;
-            const auto art = state.production_art.find(name->second);
-            return std::pair{name->second, art == state.production_art.end() ? std::string{} : art->second.text};
+            const auto type_name = state.production_names.find(type);
+            if (type_name == state.production_names.end()) return std::nullopt;
+            return std::pair{type_name->second, state.hover_panel_source_label(type)};
         }
     } labels{*this};
     breakdown::Inputs inputs;
-    inputs.planet = &*row;
-    if (own_planet) inputs.credit_multiplier = forecast->credit_multiplier;
     inputs.labels = &labels;
-    inputs.fallback_header = planet_income_authored_tooltip;
-    if (const auto tooltip = breakdown::build_tooltip(*income_breakdown_definition, inputs))
-        income_breakdown_text = breakdown::tooltip_text(*tooltip);
-    return income_breakdown_text;
+    inputs.fallback_header = looks.name;
+    const bool total = name == "Text_Day_Credits";
+    std::optional<sim::galactic::PlanetIncomeForecast> summed;
+    if (total) {
+        // The economy pays the view player's OWN planets: a planet known through intelligence is never added.
+        const auto view_player = galaxy->local.player;
+        std::vector<sim::galactic::PlanetId> owned;
+        for (const auto& row : forecast->planets) {
+            const auto facts = hud_facts.find(row.planet);
+            if (facts != hud_facts.end() && facts->second.observed_owner && *facts->second.observed_owner == view_player)
+                owned.push_back(row.planet);
+        }
+        summed = breakdown::aggregate_planets(forecast->planets, &owned);
+        inputs.planet = summed ? &*summed : nullptr;
+        inputs.credit_multiplier = forecast->credit_multiplier;
+        inputs.sum_same_label = true;
+        inputs.corruption = forecast->corruption;
+        inputs.applied = forecast->adjusted_payment ? forecast->adjusted_payment : std::optional(forecast->gross_total);
+        // The view player's faction emblem heads the total panel: the planet card's overview emblem (one shared table).
+        if (const auto icon = fleet_faction_icon_name(view_player, true); !icon.empty()) looks.icon = icon;
+    } else {
+        const auto selected = hud_facts.find(selected_planet);
+        const auto row = std::lower_bound(forecast->planets.begin(), forecast->planets.end(), selected_planet,
+            [](const auto& value, auto id) { return value.planet < id; });
+        if (selected == hud_facts.end() || row == forecast->planets.end() || row->planet != selected_planet) return looks;
+        inputs.planet = &*row;
+        if (selected->second.observed_owner && *selected->second.observed_owner == galaxy->local.player)
+            inputs.credit_multiplier = forecast->credit_multiplier;
+    }
+    const auto tooltip = breakdown::build_tooltip(*income_breakdown_definition, inputs);
+    if (!tooltip) return looks;
+    // The planet panel's rows end in a colon in the retail picture; the faction-wide panel's do not.
+    const std::string suffix = total ? std::string() : ":";
+    // The planet panel's first row starts at the left edge and the rows after it are indented one step (owner's retail
+    // planet picture, measured; the rule behind which rows retail indents is not yet captured). The faction panel has none.
+    for (std::size_t index = 0; index < tooltip->rows.size(); ++index) {
+        const auto& row = tooltip->rows[index];
+        looks.rows.push_back({row.label + suffix, row.amount, static_cast<std::uint8_t>(!total && index > 0 ? 1 : 0), false});
+    }
+    looks.rows.push_back({tooltip->total.label + suffix, tooltip->total.amount, 0, true});
+    for (const auto& row : tooltip->footer) looks.rows.push_back({row.label + suffix, row.amount, 0, false});
+    return looks;
 }
 
 void GalacticMode::State::update_command_bar_labels(const presentation::ui::ShellPlacement& placement,
@@ -2789,16 +2982,6 @@ void GalacticMode::State::update_command_bar_labels(const presentation::ui::Shel
         else if (name == "Text_Pop_Cap") value = player_hud.population;
         else if (name == "Text_Day_Counter") value = player_hud.cycle;
         else if (name == "Text_Tech_Level") value = player_hud.technology;
-        // #6680 GIB-06: the selected planet's income readout carries its breakdown; the authored tooltip otherwise.
-        if (name == "Text_Planetary_Income") {
-            const auto& tip = selected != hud_facts.end()
-                ? planet_income_tooltip(selected->first, selected->second.observed_owner
-                    && *selected->second.observed_owner == galaxy->local.player)
-                : planet_income_authored_tooltip;
-            const auto wanted = String::utf8(tip.c_str());
-            if (label->get_tooltip_text() != wanted) label->set_tooltip_text(wanted);
-            label->set_mouse_filter(tip.empty() ? Control::MOUSE_FILTER_IGNORE : Control::MOUSE_FILTER_PASS);
-        }
         // gc_economy_hover_routing: native mouse-stop is the current input
         // adapter for WGUI-51; retail economic label hit shape is unqualified.
         if (name == "Text_Day_Credits") {
@@ -3355,8 +3538,31 @@ void GalacticMode::State::service_advisor_hints() {
     approach_text.push_back(std::move(line)); // ordinary: appended
 }
 
+void GalacticMode::State::advance_shell_clip(const double delta) {
+    if (!shell_clip || !command_bar || !shell_clip->playback().advance(delta)) return;
+    auto pose = shell_clip->anchors();
+    if (!pose) {
+        UtilityFunctions::push_warning(String::utf8(core::format_diagnostic(pose.error()).c_str()));
+        shell_clip.reset(); // the shell stays in its last pose; no further attempts
+        return;
+    }
+    const auto& drawn = command_bar->meshes();
+    for (std::size_t index = 0; index < command_mesh_names.size() && index < drawn.size(); ++index) {
+        const auto* triangles = presentation::ui::ShellAnimation::triangles(pose.value().shell, command_mesh_names[index]);
+        if (triangles == nullptr) continue;
+        const auto& current = drawn[index].triangles;
+        bool same = current.size() == triangles->size();
+        for (std::size_t t = 0; same && t < current.size(); ++t)
+            for (std::size_t v = 0; same && v < 3; ++v)
+                same = current[t].vertices[v].position.x == (*triangles)[t].vertices[v].position.x
+                    && current[t].vertices[v].position.y == (*triangles)[t].vertices[v].position.y;
+        if (!same) command_bar->set_mesh_triangles(index, *triangles);
+    }
+}
+
 void GalacticMode::State::service_approach(double delta) {
     if (advisor_character_seconds < 0 || !approach_label || !hud || !command_bar) return;
+    advance_shell_clip(delta);
     // GFC-29: outer wall-clock update, independent of strategic pause.
     if (!hud->is_visible_in_tree()) return;
     if (test_advisor && !test_advisor_posted && !metadata.planets.empty()) {
@@ -3385,6 +3591,9 @@ void GalacticMode::State::service_approach(double delta) {
         const auto line = std::move(approach_text.front());
         approach_text.pop_front();
         approach_label->set_text(line.text); // in the authored advisor ink; the line's own colour is the history's (WGUI-68)
+        // WGP-127: the accepted popup requests the shell animation, ordinary and urgent entries alike; a popup accepted
+        // while the clip plays starts it again from its first frame (retail capture, out/pw/9289-advisor-droid/retail.md).
+        if (shell_clip) shell_clip->playback().request();
         approach_delay = advisor_character_seconds * static_cast<double>(line.text.length());
         // WGUI-66/WGP-127: an explicit SFX event wins; otherwise the faction's urgent or message cue.
         if (audio) {

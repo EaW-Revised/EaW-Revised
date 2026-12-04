@@ -25,6 +25,11 @@ bool GalacticMode::State::build_hero_map_bar() {
     hero_map_bar->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
     hero_map_bar->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
     hero_map_bar->set_z_index(3);
+    // The frame's art is the bar's first child, so the portraits draw over it.
+    hero_map_art = memnew(EawrHeroFrameArt);
+    hero_map_bar->add_child(hero_map_art);
+    hero_map_art->set_name("galactic_hero_frame_art");
+    hero_map_art->setup([this](const std::string& name) { return command_texture(name); });
     // The first heroes sit on the good hero frame's authored slot bones (hero_slot_good00..), so a data set with more
     // or fewer slots, or its own rows, lays out as authored; heroes past the slots fill the rows below.
     hero_map_frame = {};
@@ -144,6 +149,7 @@ void GalacticMode::State::update_hero_map_bar() {
                                                   space.height * 0.45 * space.scale};
     const auto layout = presentation::ui::hero_strip_layout(hero_map_frame, placement, hero_map_entries.size(), bounds,
                                                            50.0 * placement.scale);
+    if (hero_map_art) hero_map_art->show(&hero_map_frame, presentation::ui::hero_frame_variant(hero_map_frame, hero_map_entries.size()), placement);
     const auto& authored = hero_map_frame.slots.front().button;
     for (std::size_t index = 0; index < hero_map_entries.size(); ++index) {
         auto* button = hero_map_buttons[index];
@@ -172,7 +178,16 @@ void GalacticMode::State::write_hero_map_report(std::ostream& output) const {
         << ", \"local_player\": " << (galaxy ? galaxy->local.player : 0)
         << ", \"current_frame\": " << (hero_map_publication ? hero_map_publication->clock().galactic_frame : 0)
         << ", \"build_texture\": " << json(component ? first(*component, data::ui::Field::build_texture_name) : "")
-        << ", \"entries\": [";
+        << ", \"frame_art\": ";
+    if (hero_map_art && hero_map_art->drawn()) {
+        const auto rect = hero_map_art->art_rect();
+        output << "{\"drawn\": true, \"variant\": " << hero_map_art->variant() << ", \"variants\": "
+            << hero_map_frame.meshes.size() << ", \"model\": " << json(hero_map_frame.model)
+            << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]}";
+    } else {
+        output << "{\"drawn\": false}";
+    }
+    output << ", \"entries\": [";
     for (std::size_t index = 0; index < hero_map_entries.size(); ++index) {
         const auto& entry = hero_map_entries[index];
         const auto& look = production_art.at(production_names.at(entry.type));

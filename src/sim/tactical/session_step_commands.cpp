@@ -1084,6 +1084,82 @@ core::Result<void> session_detail::Tick::commands() {
             }
             continue;
         }
+        // One object leaves with no death (the shared tail of both removals below); false when it is dead or unknown. Whatever it
+        // carries (its passengers) leaves with it, being part of its state.
+        const auto erase_silently = [&](const EntityId id) {
+            const auto found = staged.find(id);
+            if (found == staged.end()) return false;
+            const UnitState removed = found->second.state;
+            impl_->adjust_owned(removed, false);
+            track_victory_change(&removed, nullptr, false);
+            despawned_.insert(id);
+            staged.erase(found);
+            return true;
+        };
+        // Object.Despawn(): false when the unit is dead or unknown, a squadron container or craft, or carries passengers (left alone).
+        const auto remove_silently = [&](const EntityId id) {
+            const auto found = staged.find(id);
+            if (found == staged.end() || !found->second.state.contained.empty()) return false;
+            const bool squadron_part = std::any_of(impl_->squadrons.begin(), impl_->squadrons.end(), [&](const auto& row) {
+                return row.container == id || std::find(row.members.begin(), row.members.end(), id) != row.members.end();
+            });
+            if (squadron_part) return false;
+            return erase_silently(id);
+        };
+        // The console's `removeunit` / `Victory`: every object goes, as one object. A squadron container leaves with all its craft,
+        // a loaded carrier with its passengers (see erase_silently), and a squadron whose last craft goes takes its container.
+        const auto remove_whole = [&](const EntityId id) {
+            const auto row = std::find_if(impl_->squadrons.begin(), impl_->squadrons.end(), [&](const auto& entry) {
+                return entry.container == id || std::find(entry.members.begin(), entry.members.end(), id) != entry.members.end();
+            });
+            if (row == impl_->squadrons.end()) return erase_silently(id);
+            bool removed = false;
+            if (row->container == id) for (const auto member : row->members) removed = erase_silently(member) || removed;
+            removed = erase_silently(id) || removed;
+            if (row->container != id && std::none_of(row->members.begin(), row->members.end(), [&](const EntityId member) { return staged.find(member) != staged.end(); }))
+                erase_silently(row->container);
+            return removed;
+        };
+        if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
+            // The debug console's battle verbs (replay opcode 57, debug wrapper only, space battles). No unit list: this phase
+            // picks its own targets in ascending unit id, so every peer and a replay pick the same ones whatever each can see.
+            switch (cheat->kind) {
+            // A flip (value 2) is the session's own state in command order: two presses in one tick are back where they began.
+            case BattleCheatKind::objects_damaged: objects_off_ = cheat->value == battle_cheat_flip ? !objects_off_ : cheat->value == 0U; break;
+            case BattleCheatKind::cease_fire: cease_fire_ = cheat->value == battle_cheat_flip ? !cease_fire_ : cheat->value != 0U; break;
+            case BattleCheatKind::remove_type: {
+                // The first object whose ORIGINAL (purchase) type is the named one, any owner, a deployed variant included; one per
+                // command, with its craft or passengers. Ids ascend, so the pick is the same on every peer.
+                for (const auto& entry : staged) {
+                    if (purchase_identity(entry.second.state) != cheat->type) continue;
+                    remove_whole(entry.first);
+                    break;
+                }
+                break;
+            }
+            case BattleCheatKind::victory:
+            case BattleCheatKind::end_battle: {
+                const auto winner = static_cast<PlayerId>(cheat->value);
+                // A battle that has already ended keeps its result and its objects.
+                if (pending_outcome_ && pending_outcome_->end_tick <= tick) break;
+                if (cheat->kind == BattleCheatKind::victory) {
+                    // Every object of a player hostile to the winner leaves silently (it counts no loss): squadrons with their craft
+                    // and loaded carriers with their passengers included.
+                    std::vector<EntityId> enemies;
+                    for (const auto& entry : staged)
+                        if (players_hostile(impl_->snapshot_players, winner, entry.second.state.owner)) enemies.push_back(entry.first);
+                    for (const auto id : enemies) static_cast<void>(remove_whole(id));
+                }
+                // The battle is decided for the winner now, replacing a countdown that was still running.
+                const auto condition = impl_->victory.condition != VictoryCondition::none
+                    ? impl_->victory.condition : VictoryCondition::all_enemy_units_destroyed;
+                pending_outcome_ = BattleOutcome{condition, winner, impl_->teams.at(winner), tick, invalid_entity_id, tick};
+                pending_victory_event_ = Event{tick, EventKind::victory, winner};
+                break;
+            }
+            }
+            continue;
+        }
         if (std::holds_alternative<ScriptDespawnPayload>(command.payload)) {
             // #7886: Lua Object.Despawn(). The object leaves the battle in this frame's command phase, in ascending command
             // order like every other engine command: no destruction event, no kill record, no death effect, no score. A dead or
@@ -1092,19 +1168,7 @@ core::Result<void> session_detail::Tick::commands() {
             // Everything else leaves through the same survivor-keyed cleanup a destroyed unit gets later in this frame (hangar
             // spawner, pad and construction links, population share, income source, targets), and the victory census and the
             // star base list are updated here as a silent removal: it counts no loss and decides no battle.
-            for (const auto id : command.units) {
-                const auto found = staged.find(id);
-                if (found == staged.end() || !found->second.state.contained.empty()) continue;
-                const bool squadron_part = std::any_of(impl_->squadrons.begin(), impl_->squadrons.end(), [&](const auto& row) {
-                    return row.container == id || std::find(row.members.begin(), row.members.end(), id) != row.members.end();
-                });
-                if (squadron_part) continue;
-                const UnitState removed = found->second.state;
-                impl_->adjust_owned(removed, false);
-                track_victory_change(&removed, nullptr, false);
-                despawned_.insert(id);
-                staged.erase(found);
-            }
+            for (const auto id : command.units) static_cast<void>(remove_silently(id));
             continue;
         }
         const auto* damage = std::get_if<DamagePayload>(&command.payload);

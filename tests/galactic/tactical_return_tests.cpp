@@ -4,6 +4,7 @@
 #include "../support/temp_dir.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/campaign/auto_resolve_outcome.hpp"
 #include "eawr/assets/map.hpp"
@@ -13,6 +14,9 @@
 #include "eawr/sim/galactic/victory.hpp"
 #include "eawr/sim/galactic/control.hpp"
 #include "../../src/campaign/battle_return_internal.hpp"
+#include "../../src/campaign/campaign_battle_globals.hpp"
+#include "../../src/campaign/galactic_ai_lane_inbox.hpp"
+#include "eawr/script/foc/galactic_ai_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,10 +26,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -119,6 +125,25 @@ void hero(campaign::GameSession& game) {
         d.killer = result.final_blow_player; d.planet = c.planet; d.named = true; d.default_seconds = f(1);
         return eawr::core::Result<std::optional<gc::HeroDefeat>>::success(d);
     });
+}
+void purchased_station_upgrade_return() {
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        auto world = checked(gc::GalacticSession::create(galaxy()));
+        auto c = conflict(galaxy()); c.tactical.campaign.emplace();
+        campaign::TacticalReturnPlan plan;
+        plan.result.upgrades.push_back({1234, c.station, 1});
+        campaign::TacticalReturnState state;
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        okay(campaign::apply_tactical_return(world, c, plan, state, executor));
+        expect(state.upgrades.size() == 1 && state.upgrades[0].upgrade.holder == c.station,
+            "purchased station upgrade stays distinct from a planet entitlement");
+        const auto restored = checked(campaign::decode_tactical_return_state(campaign::encode_tactical_return_state(state)));
+        expect(restored.upgrades.size() == 1 && restored.upgrades[0].upgrade.holder == c.station,
+            "purchased station upgrade identity survives save and reload");
+        plan.result.upgrades.clear();
+        okay(campaign::apply_tactical_return(world, c, plan, state, executor));
+        expect(state.upgrades.empty(), "an empty tactical return clears the previous upgrade list");
+    }
 }
 void retreat_destination_ties() {
     for (const bool surface : {false, true}) for (unsigned tier = 0; tier < 4; ++tier) {
@@ -398,6 +423,211 @@ void gift_keeps_campaign_return() {
     }
 }
 
+// L-55 (#8532): a space battle of a real GameSession continues the campaign's GlobalValue registry. The link is the production
+// CampaignBattleGlobals over the real story-owned store (its checked commit, quotas and saved block); the battle publishes its
+// registry through the link the session hands every child, as the tactical AI host does, and the campaign registry is read back
+// after the child ends by a return and by a retreat. The store rides the session's native state exactly as the runtime's async-lane
+// component carries it, so a real GameSession checkpoint taken right after the return is loaded back and compared (registry,
+// state hash, recapture). A write-back that commits nothing, commits late, or commits for a refused battle fails here.
+std::string text_in(const eawr::campaign::GalacticStoryGlobals& store, const std::string& key) {
+    const auto found = store.values().find(key);
+    if (found == store.values().end()) return "<absent>";
+    const auto* text = std::get_if<std::string>(&found->second);
+    return text ? *text : "<not text>";
+}
+// The story-owned store (its checked commit and quotas) as the campaign-side registry a battle continues.
+struct StoryStoreAdapter final : eawr::campaign::CampaignGlobalStore {
+    explicit StoryStoreAdapter(std::shared_ptr<eawr::campaign::GalacticStoryGlobals> store) : store_(std::move(store)) {}
+    const Registry* values() const override { return &store_->values(); }
+    void commit(eawr::script::authoritative::ServiceReport& report) override { if (on_commit) on_commit(); store_->commit(report); }
+    void notes(std::vector<eawr::core::LoadNote>&) override {}
+    std::shared_ptr<eawr::campaign::GalacticStoryGlobals> store_;
+    std::function<void()> on_commit; // observes the barrier the write-back commits at
+};
+// The campaign registry as a native-state component of the session checkpoint (the runtime keeps it in its async-lane component).
+class RegistryState final : public eawr::script::foc::galactic_ai::StateContributor {
+public:
+    using NativeState = eawr::script::foc::galactic_ai::NativeState;
+    explicit RegistryState(std::shared_ptr<eawr::campaign::GalacticStoryGlobals> store) : store_(std::move(store)) {}
+    eawr::core::Result<NativeState> capture() const override {
+        // A component is never empty: the first byte says whether the registry is live (an unrestored one encodes nothing).
+        NativeState state; std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(store_->active() ? 1 : 0)}; store_->encode(bytes);
+        state.components.emplace("story_globals", std::move(bytes));
+        return eawr::core::Result<NativeState>::success(std::move(state));
+    }
+    eawr::core::Result<void> restore(const NativeState& state) override {
+        const auto found = state.components.find("story_globals");
+        if (found == state.components.end()) return fail("registry component missing");
+        if (found->second.empty()) return fail("registry component is empty");
+        const auto body = std::span<const std::uint8_t>(found->second).subspan(1);
+        if (found->second.front() == 0) return body.empty() ? eawr::core::Result<void>::success() : fail("registry component framing");
+        const auto used = store_->restore_prefix(body);
+        if (!used || used.value() != body.size()) return fail("registry component does not decode");
+        return eawr::core::Result<void>::success();
+    }
+    eawr::core::Result<std::string> state_hash() const override {
+        auto state = capture();
+        if (!state) return eawr::core::Result<std::string>::failure(state.error());
+        return eawr::script::foc::galactic_ai::native_state_hash(state.value());
+    }
+private:
+    static eawr::core::Result<void> fail(std::string message) {
+        eawr::core::Diagnostic error; error.code = "EAWR-TEST-REGISTRY"; error.message = std::move(message);
+        return eawr::core::Result<void>::failure(std::move(error));
+    }
+    std::shared_ptr<eawr::campaign::GalacticStoryGlobals> store_;
+};
+// no_publish: the battle publishes nothing. refused: it publishes, then the layer refuses the result before the campaign applies it.
+enum class Route { victory, retreat, no_publish, refused };
+void campaign_globals_round_trip() {
+    using Store = eawr::campaign::GalacticStoryGlobals;
+    using Link = eawr::campaign::CampaignBattleGlobals;
+    using eawr::script::authoritative::Value;
+    for (const auto route : {Route::victory, Route::retreat, Route::no_publish, Route::refused}) for (const bool quota : {false, true}) {
+        const std::string label = std::string(route == Route::victory ? "return" : route == Route::retreat ? "retreat"
+            : route == Route::no_publish ? "battle that publishes nothing" : "published battle whose result the layer refuses")
+            + (quota ? " at the row quota: " : ": ");
+        auto setup = galaxy();
+        setup.player_economy = gc::PlayerEconomySetup{{{1, f(100), f(1000), 0, 0}, {2, f(100), f(1000), 0, 0}}};
+        setup.seats.push_back({{3}, 1, gc::SeatKind::human, 0, true, 1});
+        setup.seat_control.emplace(); setup.seat_control->teams = {{1, {1}, false}};
+        setup.seat_control->controllers = {{1, gc::FactionControl::human, gc::FactionControl::ai, {}, {}},
+            {2, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}}};
+        auto c = conflict(setup);
+        c.seats.push_back({{3}, 1});
+        c.tactical.campaign.emplace(); c.tactical.controllers.emplace();
+        c.tactical.campaign->reserves = {{22, 1, 1, false, 0, {}}};
+        for (const auto owner : {1U, 2U}) {
+            tactical::EconomyPlayer account; account.player = owner; account.credit_cap = f(1000);
+            account.credits = f(100); account.population_cap = 20;
+            c.tactical.campaign->players.push_back(account);
+        }
+        for (const auto& seat : setup.seats)
+            c.tactical.controllers->seats.push_back({seat.seat_id, seat.player, seat.kind, seat.active});
+        c.tactical.controllers->factions = {{1, tactical::FactionController::humans}, {2, tactical::FactionController::ai}};
+        auto binding = content(c); binding.economy.campaign = true;
+        binding.economy.players = c.tactical.campaign->players;
+        binding.economy.campaign_population = {{1, 1}, {3, 0}};
+        binding.retreat->prevention.clear(); binding.retreat->attrition_factor = {};
+        tactical::RetreatActor reserve_actor{22, 1, true, true, true, true}; reserve_actor.persistent = true;
+        binding.retreat->actors.push_back(reserve_actor);
+
+        // The campaign registry: the quota run holds a store at the row quota whose battle deletes the LAST key and sets one
+        // that sorts first; the plain run sets, changes and deletes a few rows.
+        auto store = std::make_shared<Store>();
+        Store::Values start;
+        if (quota) {
+            for (std::size_t i = 0; i + 2 < eawr::script::foc::galactic_ai::native_state_max_rows; ++i) start.emplace("K" + std::to_string(1000000 + i), std::string("v"));
+            start.emplace("Zdelete", std::string("old"));
+        } else { start.emplace("STALE", std::string("old")); start.emplace("COUNT", Store::Scalar(std::in_place_type<bool>, true)); }
+        start.emplace("Galactic_Map", std::string("SYN"));
+        store->activate(start);
+        const auto adapter = std::make_shared<StoryStoreAdapter>(store);
+        const auto link = std::make_shared<Link>(adapter);
+        auto game = checked(campaign::GameSession::create(setup));
+        game.set_child_globals({link, [link] { return link->write_back(); }});
+        // Observations of the barrier: the campaign registry is committed once, before the layer's result application, and
+        // before the galaxy has taken the return (apply_tactical_return moves it).
+        unsigned commits = 0, decorated = 0, applied = 0, commits_at_apply = 0;
+        std::string galaxy_at_commit, galaxy_at_apply;
+        adapter->on_commit = [&] { ++commits; galaxy_at_commit = game.galaxy().state_sha256(); };
+        campaign::GameSession::ConflictLayerServices layer;
+        layer.script_requirement = campaign::ScriptRequirement::none;
+        layer.content = [](const auto& record) { return resolve_content(record); };
+        layer.decorate = [&](const auto&, const auto&, auto&) {
+            ++decorated;
+            if (route != Route::refused) return eawr::core::Result<void>::success();
+            eawr::core::Diagnostic refusal; refusal.code = "EAWR-TEST-REFUSED"; refusal.message = "the layer refuses the battle result";
+            return eawr::core::Result<void>::failure(std::move(refusal));
+        };
+        layer.apply = [&](auto&, const auto&, const auto&) {
+            ++applied; commits_at_apply = commits; galaxy_at_apply = game.galaxy().state_sha256();
+            return eawr::core::Result<void>::success();
+        };
+        okay(game.install_conflict_layer(campaign::BattleLayer::space, std::move(layer)));
+        const auto contributor = std::make_shared<RegistryState>(store);
+        okay(game.set_galactic_ai_services({contributor, {}}));
+        okay(game.stage_battle(c, binding, campaign::ScriptRequirement::none));
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        (void)checked(game.step(executor));
+        expect(game.battle() != nullptr, label + "the child battle runs");
+        if (!game.battle()) continue;
+        // The battle starts from the campaign's registry and publishes its own.
+        const auto handed = game.child_globals()();
+        expect(handed == link, label + "the session hands its children the campaign link");
+        auto seeded = handed->seed();
+        expect(seeded.size() == start.size(), label + "the battle seeds from the whole campaign registry");
+        auto expected = start;
+        if (quota) {
+            seeded.erase("Zdelete"); seeded.emplace("A_NEW", Value::text("added"));
+            expected.erase("Zdelete"); expected.emplace("A_NEW", std::string("added"));
+        } else {
+            seeded.erase("STALE"); seeded["COUNT"] = Value{false}; seeded.emplace("NEW", Value::text("fresh"));
+            expected.erase("STALE"); expected.insert_or_assign("COUNT", Store::Scalar(std::in_place_type<bool>, false)); expected.emplace("NEW", std::string("fresh"));
+        }
+        if (route == Route::no_publish || route == Route::refused) expected = start;
+        if (route != Route::no_publish) handed->publish(seeded);
+        // End the child: a victory by destroying the defender, or the attacker's retreat.
+        std::optional<campaign::BattleResult> result;
+        if (route == Route::victory)
+            okay(game.submit({{game.completed_tick(), {2}, 1}, envelope(c, {{0, 2, 1}, {40}, tactical::DamagePayload{f(1000)}})})); // the AI seat: engine-only orders
+        else {
+            okay(game.submit({{game.completed_tick(), {1}, 1}, gc::SeatLeave{}}));
+            (void)checked(game.step(executor));
+            tactical::PlayerCommand retreat{{0, 1, 2}, {}, tactical::RetreatPayload{tactical::RetreatAction::start}, {3}, tactical::CommandOrigin::seat};
+            const auto body = checked(tactical::encode_command_body(retreat, game.battle()->initial_setup()));
+            okay(game.submit({{game.completed_tick(), {3}, 2}, gc::TacticalLayerCommand{c.id, tactical::command_body_opcode(retreat), body}}));
+        }
+        bool refused = false;
+        for (unsigned frame = 0; frame < 700 && game.battle() && !refused; ++frame) {
+            auto stepped = game.step(executor);
+            if (!stepped && route == Route::refused) { refused = true; break; }
+            const auto tick = checked(std::move(stepped));
+            if (tick.result) result = tick.result;
+        }
+        if (route == Route::refused) {
+            // Published, then refused at the result: the return never happened, so nothing was written back.
+            expect(refused && decorated == 1 && applied == 0, label + "the layer refused the result before the campaign applied it");
+            expect(commits == 0 && store->values() == start, label + "a refused battle writes nothing back");
+            continue;
+        }
+        expect(result && !game.battle(), label + "the battle ended and the session is back in the galaxy");
+        if (!result) continue;
+        if (route == Route::retreat) expect(result->retreat_player != 0, label + "the battle ended by a retreat");
+        expect(store->values() == expected, label + "the campaign registry after the return holds the battle's sets, changes and deletes");
+        if (route != Route::no_publish) {
+            expect(text_in(*store, quota ? "A_NEW" : "NEW") != "<absent>", label + "the battle's new key reached the campaign");
+            expect(store->values().contains(quota ? "Zdelete" : "STALE") == false, label + "the battle's delete reached the campaign");
+        }
+        expect(text_in(*store, "Galactic_Map") == "SYN", label + "the campaign's own key survives");
+        // The write-back is one commit at the child-ending barrier, before the layer applies the result and before the galaxy
+        // takes the return: a write-back moved after apply_tactical_return commits too late for both observations.
+        expect(decorated == 1 && applied == 1, label + "the result was decorated and applied once");
+        if (route == Route::no_publish) expect(commits == 0, label + "nothing published, nothing committed");
+        else expect(commits == 1 && commits_at_apply == 1 && galaxy_at_commit != galaxy_at_apply,
+            label + "the campaign registry is committed before the return is applied to the galaxy");
+        // A real GameSession checkpoint right after the return, loaded back: the registry (a native-state component of the
+        // checkpoint) and the session state hash survive it, and recapturing the restored session gives the same bytes.
+        const auto identities = eawr::checkpoint::game_identities(setup);
+        const auto saved = checked(eawr::checkpoint::save_game_checkpoint(game, identities));
+        const auto restored_store = std::make_shared<Store>();
+        eawr::checkpoint::GameLoadOptions options; options.script_requirement = campaign::ScriptRequirement::none;
+        options.content = [](const auto& record) { return resolve_content(record); };
+        std::shared_ptr<RegistryState> restored_state;
+        options.configure_native_ai = [&](auto& restored_game) {
+            restored_state = std::make_shared<RegistryState>(restored_store);
+            return restored_game.set_galactic_ai_services({restored_state, {}});
+        };
+        auto loaded = checked(eawr::checkpoint::load_game_checkpoint(saved, identities, options, executor));
+        expect(restored_state && restored_store->active() && restored_store->values() == expected,
+            label + "the campaign registry survives a session checkpoint taken right after the return");
+        expect(loaded.session.state_sha256() == game.state_sha256(), label + "the restored session has the saved state hash");
+        expect(checked(eawr::checkpoint::save_game_checkpoint(loaded.session, identities)) == saved,
+            label + "recapturing the restored session gives the same checkpoint");
+        // Nothing is written back twice: a second write-back with no battle in between changes nothing.
+        expect(static_cast<bool>(link->write_back()) && store->values() == expected, label + "a second write-back commits nothing");
+    }
+}
 void pure_policy() {
     tactical::RetreatRules rules; rules.campaign = true; rules.players = {{1, 2, true}, {2, 2, true}};
     tactical::RetreatState state;
@@ -1761,7 +1991,7 @@ void installed() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

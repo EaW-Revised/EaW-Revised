@@ -146,6 +146,7 @@ void SpaceEnvironment::camera_event(const viewer::camera_input::RawEvent& event)
             state.failure = core::format_diagnostic(bound.error());
             return;
         }
+        state.bridge->set_mouse_options(mouse_options_from(*saved));
     }
     if (auto handled = state.bridge->handle(event); !handled) state.failure = core::format_diagnostic(handled.error());
 }

@@ -1,0 +1,36 @@
+# In-game multiplayer chat window (MPC)
+
+Owner GO 12-02. The chat service (`docs/net-match-chat.md`) is wired into the skirmish and galactic match drivers and shown by one window: the retail authored chat dialog plus a message window. Presentation only: no simulation order, no pause, no log, no replay record. Design: `out/pw/mp-roster-chat-1202/design.md` section 8.
+
+## Behaviour rows
+
+| Row | Behaviour | Source |
+|---|---|---|
+| MPC-01 | Enter (the player's `INITIATE_CHAT` binding in the key map, default Enter) opens the chat box in the galaxy and in space and land battles. It is one window above all of them, so a galaxy -> battle -> galaxy sequence never closes it or reorders the lines. Opening it never pauses anything: this code has no way to ask for a pause (the retail activation path has no pause request either). | WGUI-148, WGUI-153; keyboard-map KM row 68 |
+| MPC-02 | The box is the retail `IDD_INGAME_CHAT_DIALOG` of the effective `guidialogs.rc` / `GUIDialogs.xml`: one edit line (`IDC_IME_EDITBOX`) and the check box `IDC_TEAM_MEMBERS_ONLY` ("Send to allies only"), built through the dialog catalogue, so a mod that restyles the dialog restyles the box. It is placed upper left in the safe area (UI-L4). The dialog and control names come from `Data/XML/RevisedMpChat.xml`. | WGUI-148, WGUI-163; UI-L4 |
+| MPC-03 | While the box is open: Enter sends a non-empty line (an empty line does nothing); the box stays open with an empty line and the team-only choice kept (retail keeps the editor active after a send); Tab ticks the team-only box; Escape closes. Opening restores the retained team-only choice and clears the text. Every other key is the edit line's, which holds keyboard focus, so the input policy (UI-07) keeps typed keys from the game. A console key typed in the box is text: the console and the chat never both own input. | WGUI-148, WGUI-149; UI-07 |
+| MPC-04 | The message window uses the original game's own numbers, which are code values with no XML: upper left at 0.01, 0.075 of the screen; Arial Bold 9; no fade (the authored Fade, if a mod sets it to Yes, lowers a line's opacity linearly over its life); the oldest line at the top; wrap at 0.8 of the width; ten seconds of wall time; 24 lines of which 23 stay after the pre-append eviction. They ship as the defaults of `Data/XML/RevisedMpChat.xml`, each with its source tag, and are not repeated in code. A mod replaces the whole file; an invalid higher layer is skipped and reported once; with no file in any layer there is no window. On an ultrawide screen the window sits in the 16:9 safe area, not at the far edge. | WGUI-82/83/85/151/152 |
+| MPC-05 | A line reads "Name (All): text" or "Name (Team): text" in the sender's lobby colour (the retail labels `TEXT_CHAT_MESSAGE_ALL` / `_TEAM`), one row per wrapped line, each expiring on its own. "Name has left the game" (`TEXT_PLAYER_LEFT_GAME`) shows once per departed seat. | WGUI-151 |
+| MPC-06 | Team-only lines are shown only to the sender and the sender's allies; the alliance is the live relation (`players_allied` in a battle, `ControlRelation` in the galaxy, never the lobby team and never the peer index) refreshed at every handoff and on every completed galactic tick. Privacy is a display filter (owner 12-02): every peer receives every line. | owner 12-02; GC/SK reviews of the match chat service PR |
+| MPC-07 | A spectator (bystander) sends to ALL only; its box has no team-only choice and its lines carry `[Spec]` (`TEXT_EAWR_CHAT_SPECTATOR`). A spectator never sees team lines. Bystanders are the observer peers of the agreed seat list; the one place that will also ask the stay-out source of the stay-out source is `chat_stays_out()` in `galactic_lan_match.cpp`. | owner 12-02; GC review |
+| MPC-08 | A seat that has departed can no longer chat: the host refuses its requests, the way sealed input from a departed seat is ignored. | SK review |
+| MPC-09 | A send that did not go out shows a notice in the window (amber, project colour from the data file): the rate cap (4 per 2 s per sender), too long (128 characters), a spectator's team line, a failed send. | docs/net-match-chat.md |
+| MPC-10 | The input and incoming lines follow `InterfaceSwitch`: hidden together, with no keyboard focus or key handling; an open box and its text return on restore. Enter while hidden does not open chat. Incoming lines continue to age while hidden. Retail line visibility is unverified. | owner 12-02, HCB-I6 |
+| MPC-11 | Chat is in no log, no replay and no hash: nothing in the chat code writes a file, and the service's frames are outside the sealed batches. The hub keeps its history in memory for catch-up only. | owner 12-02; MP-20 |
+
+## Wiring (what the PR adds to the service)
+
+- `net::MatchChatHub` owns the service, the alliance as a seat x seat table (a value, refreshed by the driver, so nothing points into a dying game session), the roles, the departed seats, one monotonic match clock for the rate window (a restarted session clock neither freezes nor reopens a window) and the guest's periodic `request_catch_up()` (every 5 s, also in a quiet room).
+- `LockstepSession::chain_message_handler()` puts the chat handler in front of the installed one for kinds 104..106; the setup runtime's handler is never replaced. The setup handler itself drops chat kinds that arrive before the chain is in place.
+- Skirmish: `TcpLanMatch::attach_chat()` runs where a session becomes the core one (start, rejoin): seat -> `PlayerId` from the `SetupOffer`, teams from the agreed `TacticalSetup`, names and colours from the staged lobby. The galaxy driver does the same in `GalacticLanMatch::State::chat_service()` and re-attaches after a recovered core.
+- The viewer: one `EawrMatchChat` CanvasLayer under the scene root, started by the mode that begins a LAN or online match (`ensure`), built when the match's hub is published (`net::ActiveMatchChat`), freed shortly after the match ends. `ViewerHost::_input` offers every key to it before any other consumer.
+
+## Not retail, said plainly
+
+The retail chat window and box exist; nothing here claims a side-by-side with the original (retail captures are comparison-only and the rig cannot reach an MP match). The 128-character limit and the 4-per-2-s rate are this project's service limits (retail's code limit is 160 characters and has no rate check, WGUI-149/150). The outline on the message text, the amber notice colour and the notice wording are project presentation choices.
+
+## Tests
+
+- `net_match_chat_hub_contracts`: chained handler keeps the original; alliance as a value and live changes; spectator ALL only and tagged; departed seat refused; handoff keeps one ordered log across galaxy -> battle -> galaxy and drops chat on a replaced session; quiet-room catch-up; restarted clock; determinism (hashes, executed inputs and per-round progress identical with UI chat traffic through the session's real handler).
+- `ui_match_chat_window_contracts`: the data file, its rejections and layer rule, line formatting, wrapping, the wall-time window and the input state.
+- `python_presentation_renderer_match_chat_window`: structure everywhere; with the GPU environment, the real presenter in 1600x900 and 1680x720 windows in the four states (idle, typing ALL, typing team-only, refused) and the spectator box.

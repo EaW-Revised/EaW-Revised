@@ -43,7 +43,8 @@ const std::vector<Command>& core_commands() {
 const std::vector<RetailAlias>& retail_aliases() {
     static const std::vector<RetailAlias> aliases{
         {"?", "help", "", 15}, {"$", "money", "", 14}, {"TechLevel", "tech", "", 4},
-        {"RevealAll", "reveal", "on", 14}, {"viewall", "reveal", "", 14},
+        {"RevealAll", "reveal", "on", 14},
+        {"ObjectsDamaged", "damage", "", 10}, {"endgame", "endbattle", "", 10}, {"removeunit", "remove", "", 10},
     };
     return aliases;
 }
@@ -84,15 +85,31 @@ bool permitted(const Command& command, Context context, bool multiplayer, bool h
     if (multiplayer && !host_cheats) return false;
     return command.kind != CommandKind::single_player || (!multiplayer && humans <= 1);
 }
+std::vector<Name> faction_hints(const std::vector<FactionHint>& rows) {
+    std::vector<Name> result;
+    for (const auto& row : rows)
+        result.push_back({row.display_name, std::to_string(row.slot) + " " + row.display_name, row.slot, true});
+    return result;
+}
+std::string faction_echo(const FactionHint& row) {
+    return row.display_name + " (p" + std::to_string(row.slot) + ")";
+}
 std::vector<Name> complete(std::string_view input, const std::vector<Name>& names, std::size_t limit) {
     const auto key = lower(input);
     std::vector<std::pair<int, Name>> matches;
     for (const auto& name : names) {
-        const auto candidate = lower(name.name); const auto at = candidate.find(key);
-        if (at != std::string::npos) matches.emplace_back(candidate == key ? 0 : at == 0 ? 1 : 2, name);
+        const auto candidate = lower(name.name); auto at = candidate.find(key);
+        if (name.faction_hint && std::to_string(name.id).rfind(key, 0) == 0) at = 0;
+        if (at != std::string::npos) { matches.emplace_back(candidate == key ? 0 : at == 0 ? 1 : 2, name); continue; }
+        // A name that carries a display text (a unit type's name from the mod's text database) is found by it too.
+        if (name.faction_hint) continue;
+        const auto shown = lower(name.display); const auto in_display = shown.empty() ? std::string::npos : shown.find(key);
+        if (in_display != std::string::npos) matches.emplace_back(in_display == 0 ? 1 : 2, name);
     }
     std::sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first < b.first;
+        if (a.second.faction_hint != b.second.faction_hint) return a.second.faction_hint;
+        if (a.second.faction_hint) return a.second.id < b.second.id;
         const auto left = lower(a.second.name); const auto right = lower(b.second.name);
         return left != right ? left < right : a.second.id < b.second.id;
     });
@@ -205,9 +222,11 @@ ParseResult parse_arguments(const Command& command, const std::vector<std::strin
             if (spec.type == ArgumentType::fleet || spec.type == ArgumentType::unit) {
                 if (lower(value) == "sel") {
                     parsed.ids = index.selection(spec.type);
-                    if (parsed.ids.empty() || std::any_of(parsed.ids.begin(), parsed.ids.end(), [&names](auto id) {
+                    // Say what is wrong and what is valid (owner 12-02): nothing selected, or a selected id the console cannot name.
+                    if (parsed.ids.empty()) result.error = "TEXT_EAWR_CONSOLE_ERROR_NO_SELECTION";
+                    else if (std::any_of(parsed.ids.begin(), parsed.ids.end(), [&names](auto id) {
                         return std::none_of(names.begin(), names.end(), [id](const auto& name) { return name.id == id; });
-                    })) result.error = "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT";
+                    })) result.error = "TEXT_EAWR_CONSOLE_ERROR_TARGET";
                     break;
                 }
                 std::uint64_t numeric{};
@@ -215,9 +234,35 @@ ParseResult parse_arguments(const Command& command, const std::vector<std::strin
                 if (converted.ec == std::errc{} && converted.ptr == value.data() + value.size()) {
                     const auto found = std::find_if(names.begin(), names.end(), [numeric](const auto& name) { return name.id == numeric; });
                     if (found != names.end()) { parsed.id = found->id; parsed.ids.push_back(found->id); break; }
-                    result.error = "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT";
+                    result.error = "TEXT_EAWR_CONSOLE_ERROR_TARGET";
                     break;
                 }
+            }
+            if (spec.type == ArgumentType::faction) {
+                if (lower(value) == "me") {
+                    const auto found = std::find_if(names.begin(), names.end(), [](const auto& name) { return name.name == "me"; });
+                    if (found != names.end()) { parsed.id = found->id; break; }
+                }
+                auto slot = value;
+                if (slot.size() > 1 && (slot[0] == 'p' || slot[0] == 'P')) slot.erase(0, 1);
+                std::uint64_t numeric{};
+                const auto converted = std::from_chars(slot.data(), slot.data() + slot.size(), numeric);
+                if (converted.ec == std::errc{} && converted.ptr == slot.data() + slot.size()) {
+                    const auto found = std::find_if(names.begin(), names.end(), [numeric](const auto& name) { return name.id == numeric; });
+                    if (found != names.end()) { parsed.id = found->id; break; }
+                    result.error = "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT"; break;
+                }
+                const auto key = lower(value);
+                std::vector<Name> matches;
+                for (const auto& name : names) if (lower(name.name).rfind(key, 0) == 0) matches.push_back(name);
+                // A whole name wins over longer names that start with it (`me`, the default, against a faction `Merchants`),
+                // but only when exactly one slot has that name: two slots of one faction (a 2v2 of two Empires) stay ambiguous.
+                const auto whole = std::count_if(matches.begin(), matches.end(), [&key](const auto& name) { return lower(name.name) == key; });
+                const auto first_whole = std::find_if(matches.begin(), matches.end(), [&key](const auto& name) { return lower(name.name) == key; });
+                if (whole == 1) parsed.id = first_whole->id;
+                else if (whole == 0 && matches.size() == 1) parsed.id = matches.front().id;
+                else { result.error = "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT"; result.suggestions = std::move(matches); }
+                break;
             }
             auto resolved = resolve(value, names);
             if (resolved.value) {

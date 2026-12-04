@@ -40,6 +40,14 @@ Nothing here reaches the simulation.
   `Scale_Factor` (Nebulon-B 300 x 0.7 = 210 units); a type without a positive `Select_Box_Scale`
   (a squadron's container) has none. FoC masks the ring where the unit is drawn (the stencil in
   `BlobStencilMasked.fx`); project policy: a depth-tested quad, so the hull in front hides it.
+- WU-02a (legacy EAWR-7191). On a land map the blob follows sampled terrain in a grid (two segments
+  per terrain cell, 4 to 64 a side), with a project-chosen 0.4-unit lift. To avoid rebuilding a
+  moving group's meshes every frame, samples are cached at half-cell anchors and translated with
+  the unit between anchors; the lift does not guarantee clearance on every possible terrain.
+  The faction's `Land_Mode_Selection_Blob_Material_Name` resolves to the material's authored
+  `Texture_Name_2`; missing material or texture emits a load note and uses the space ring. The
+  land material's stencil mask is not drawn (project policy as WU-02). How FoC conforms the blob
+  to uneven ground is not captured.
 - WU-03. A selected squadron shows the circle of each of its craft (fighter 70 x 0.7 = 49 units).
 - Not drawn: the hover highlight blob of own units (`SpaceModeHighlightBlob`; its material is not
   identified, fidelity list).
@@ -392,10 +400,16 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
 
 - WU-37 (hangar-launched craft flags). A hangar-launched squadron's icon, and the unit bracket of every marked ally unit (WU-39a),
   carries a small white flag. The hangar spawner
-  marks every craft it creates, and the team object that holds them, as a "garrison unit"; the
-  remake's M2 skirmish starting forces are not marked: escort-object starts are not modelled.
-  The debug build's starting-force path marks fleet escort objects, rather than every starting
-  unit. Space reinforcements create their teams with the marking gate off in both the skirmish
+  marks every craft it creates, and the team object that holds them, as a "garrison unit".
+  The campaign-to-space-battle starting-force path marks escort objects, rather than every starting
+  unit: for each starting object it creates one new escort object per entry of the object type's
+  `Space_Escort_Unit_Types`, flagged as an escort, and the battlefield object placed for any
+  escort-flagged parent (also each member ship of an escort-flagged fleet) is set as a garrison unit.
+  Skirmish starts use a separate path that creates no escorts, so their starting units stay unmarked.
+  The remake marks the escort objects of a space entry the same way, from the type data (no fixed
+  type list), and records the initial marks in the replay header (extension 22) so a replay restores
+  them. Evidence: debug build, starting-force creation for both sides of a space conflict and the
+  battlefield placement loops (legacy EAWR-9433). Space reinforcements create their teams with the marking gate off in both the skirmish
   and persistent-fleet branches; purchased hyperspace arrivals therefore stay unmarked, as in
   the remake's reinforcement path. Evidence: debug build, reinforcement team-creation gates.
   Craft a script spawns are not known to be marked: the remake leaves
@@ -438,7 +452,7 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
   an ally of the local player in space and land mode, the icon is set when the unit carries the garrison mark
   (WU-37) and cleared otherwise; an enemy's is always cleared. It is therefore drawn for a single marked ship
   (a hangar-listed corvette or frigate, also while it arrives by hyperspace and after) and for a hovered marked
-  craft; a purchased reinforcement and a starting-force ship are unmarked and show none. A team object in
+  craft; a purchased reinforcement and a starting-force ship that is not an escort object are unmarked and show none. A team object in
   space has no bracket (its icon is the grab bar, WU-38). The flag is the texture's native 12 x 14 pixels times
   the unit type's `GUI_Bounds_Scale` (default 1), at the bracket point's row, its centre shifted right by half
   the scaled health-bar width plus half the flag's width: flush to the bar's right end. Fog, a point behind
@@ -613,3 +627,14 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
 - The dogfight grid's origin, anchor, service order and jump (WU-27); its rows' direction (WU-26).
 - Whether a script-spawned craft is marked as a garrison unit (WU-37); the overlay offset's Y direction is taken from the retail still (WU-39).
 - The bracket flag's exact pixel offset and size (WU-39a): derived from the debug build's layout code, not yet seen in a retail capture; whether it shows while every bar of the bracket is hidden.
+
+
+Off-screen ping arrows: the project insets the free-view border by 40 reference pixels,
+merges arrows less than 56 reference pixels apart and retains at most six groups on each edge.
+These dimensions are presentation choices; they scale with the UI.
+Arrows are 52 by 40 reference pixels at a 720 pixel viewport height, pulse from 60% to full
+opacity on TM-08, and fade over 0.2 seconds when entering or leaving the view. The white outline
+is 2 reference pixels; these are project presentation choices.
+The tail reaches 70% of the half-length behind the centre and the notch 35%; the caption is
+14 reference pixels and the clickable half-extent 30. A target behind the camera projects four
+viewport widths in its view direction. These are project presentation choices.

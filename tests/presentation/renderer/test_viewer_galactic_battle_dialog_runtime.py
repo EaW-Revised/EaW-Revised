@@ -21,6 +21,111 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
     def control(data, name):
         return next(row for row in data["battle_dialog"]["controls"] if row["name"] == name)
 
+    def test_spectate_uses_the_authored_join_size_and_dispatches(self):
+        prompt, capture = self.capture("battle-join")
+        left, right, spectate = (self.control(prompt, name) for name in ("fight", "auto", "stay_out"))
+        self.assertTrue(spectate["visible"])
+        self.assertEqual(spectate["text"], "Spectate")
+        lx, ly, lw, lh = left["rect"]
+        rx, ry, rw, rh = right["rect"]
+        sx, sy, sw, sh = spectate["rect"]
+        self.assertAlmostEqual(sw, lw, delta=1)
+        self.assertAlmostEqual(sh, lh, delta=1)
+        self.assertAlmostEqual(sx + sw / 2, ((lx + lw / 2) + (rx + rw / 2)) / 2, delta=1)
+        self.assertGreaterEqual(sy, max(ly + lh, ry + rh))
+        self.assertTrue(capture.is_file())
+        clicked = self.click("battle-join", spectate)
+        self.assertEqual(clicked["battle_dialog"]["choices"], 1)
+
+    @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires a mod host (--NeedsMod)")
+    def test_spectate_stock_and_mod_at_wide_aspects(self):
+        from PIL import Image, ImageChops
+        for mod in (None, os.environ["EAWR_REMAKE_MOD_ROOT"]):
+            for resolution in ((1280, 720), (1680, 720)):
+              normal_button = None
+              for disabled in (False, True):
+                with self.subTest(mod=mod, resolution=resolution, disabled=disabled):
+                    directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-spectate-states-"))
+                    driver, report = directory / "driver.gd", directory / "report.json"
+                    target = json.dumps(str(directory).replace("\\", "/"))
+                    driver.write_text('''extends SceneTree
+var started = 0.0
+var state = 0
+var disabled_case = %s
+func _initialize():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    root.add_child(instance)
+    current_scene = instance
+func _process(delta):
+    started += delta
+    if started > 120.0:
+        quit(1)
+        return false
+    var button = root.find_child("stay_out", true, false)
+    if button == null or not button.is_visible_in_tree(): return false
+    if state == 0 and started > 1.0:
+        root.get_texture().get_image().save_png(%s + ("/disabled.png" if disabled_case else "/normal.png"))
+        if disabled_case:
+            var press = InputEventMouseButton.new()
+            press.position = button.size / 2
+            press.button_index = MOUSE_BUTTON_LEFT
+            press.pressed = true
+            button.emit_signal("gui_input", press)
+        else:
+            var move = InputEventMouseMotion.new()
+            move.position = button.get_global_rect().get_center()
+            move.global_position = move.position
+            Input.parse_input_event(move)
+        state = 1
+    elif state == 1 and started > 2.0:
+        root.get_texture().get_image().save_png(%s + ("/error.png" if disabled_case else "/hover.png"))
+        if not disabled_case:
+            var press = InputEventMouseButton.new()
+            press.position = button.get_global_rect().get_center()
+            press.global_position = press.position
+            press.button_index = MOUSE_BUTTON_LEFT
+            press.pressed = true
+            Input.parse_input_event(press)
+            state = 2
+            return false
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    elif state == 2 and started > 3.0:
+        root.get_texture().get_image().save_png(%s + "/pressed.png")
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+''' % ("true" if disabled else "false", target, target, target), encoding="utf-8")
+                    command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%sx%s" % resolution,
+                               "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                               "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture",
+                               "battle-join-disabled" if disabled else "battle-join",
+                               "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes",
+                               "--eawr-report", str(report)]
+                    if mod:
+                        command += ["--eawr-mod-root", mod]
+                    result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300)
+                    (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    dialog = json.loads(report.read_text(encoding="utf-8"))["battle_dialog"]
+                    button = next(row for row in dialog["controls"] if row["name"] == "stay_out")
+                    self.assertTrue(button["visible"])
+                    if disabled:
+                        self.assertGreater(dialog["dead_presses"], 0)
+                    for state in (("disabled", "error") if disabled else ("normal", "hover", "pressed")):
+                        with Image.open(directory / (state + ".png")) as image:
+                            self.assertEqual(image.size, resolution)
+                            if state in ("normal", "disabled"):
+                                x, y, width, height = button["rect"]
+                                crop = image.convert("RGB").crop((round(x), round(y), round(x + width), round(y + height)))
+                                if state == "normal":
+                                    normal_button = crop
+                                else:
+                                    self.assertIsNotNone(normal_button)
+                                    self.assertIsNotNone(ImageChops.difference(normal_button, crop).getbbox(),
+                                                         "Spectate normal and disabled states must look different")
+                    print("Spectate state captures:", directory)
+
     def click(self, fixture, row, retry=False, wheel=False, before=None, resize=None, overlap=False):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-battle-dialog-"))
         report, capture, driver = (directory / name for name in ("report.json", "capture.png", "driver.gd"))

@@ -118,6 +118,7 @@ struct CombatUnit {
     EntityId ion_target{};
     std::uint32_t ion_target_hardpoint{no_hardpoint};
     bool in_limbo{}; // WAD-11: hidden hyperspace arrivals are absent from blast admission
+    bool fires_from_garrison{}; // LG-MUZZLE: a contained land member uses the host origin.
     bool in_nebula{};
     EntityId barrage_target{};
     std::optional<math::Fixed> fixed_inaccuracy{};

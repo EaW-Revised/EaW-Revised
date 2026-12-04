@@ -6,6 +6,7 @@
   "steps": [
     {
       "step": "launch",
+      "resolution": [1280, 720],
       "modChain": ["3229239424", "2794270450", "1770851727"],
       "maxSessionSeconds": 1500
     },

@@ -10,6 +10,15 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace eawr::viewer::galactic {
 ProductionChoice production_choice_facts(const sim::galactic::ObservedProductionOffer& row) {
@@ -95,18 +104,36 @@ std::string credit_balance(sim::math::Fixed value) {
     return std::to_string(value.raw() / sim::math::Fixed::scale);
 }
 
-std::string grouped_number(const std::string_view digits, const std::string_view language) {
+namespace {
+std::optional<char> host_thousands_separator() {
+#ifdef _WIN32
+    // GHUD-S63: the engine groups through the host locale's number format; the user's default locale supplies the separator.
+    wchar_t text[8]{};
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STHOUSAND, text, 8) > 1 && text[0] > 0 && text[0] < 128 && text[1] == 0)
+        return static_cast<char>(text[0]);
+#endif
+    return std::nullopt;
+}
+} // namespace
+
+std::string grouped_number(const std::string_view digits, const std::string_view language,
+                           const std::optional<char> host_separator) {
     const auto lower = [](const std::string_view text) {
         std::string out(text);
         for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return out;
     };
     const auto name = lower(language);
-    const char separator = (name == "french" || name == "spanish" || name == "italian") ? '.' : ',';
+    const char language_separator = (name == "french" || name == "spanish" || name == "italian") ? '.' : ',';
+    const char separator = host_separator.value_or(language_separator);
     const bool negative = !digits.empty() && digits.front() == '-';
     std::string body(negative ? digits.substr(1) : digits);
-    for (std::size_t at = body.size(); at > 3; at -= 3) body.insert(at - 3, 1, separator);
+    if (separator != 0) for (std::size_t at = body.size(); at > 3; at -= 3) body.insert(at - 3, 1, separator);
     return negative ? "-" + body : body;
+}
+
+std::string grouped_number(const std::string_view digits, const std::string_view language) {
+    return grouped_number(digits, language, host_thousands_separator());
 }
 
 PlanetHudFacts observed_hud_facts(const sim::galactic::ObservedPlanet& observation,

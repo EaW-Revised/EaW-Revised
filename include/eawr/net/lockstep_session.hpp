@@ -360,6 +360,21 @@ public:
     [[nodiscard]] core::Result<void> retain_reconnect_control(std::uint64_t tick,
         std::span<const std::uint8_t> bytes);
     void set_message_handler(std::function<core::Result<void>(Received)> handler) { handler_ = std::move(handler); }
+    // The transport this session sends and receives on (its peer indices are the session's seats).
+    [[nodiscard]] MessageTransport& transport() const noexcept { return *transport_; }
+    // Puts `handler` in FRONT of the installed message handler for the kinds `accepts` names; every other kind still goes
+    // to the handler that was there (the setup runtime's, say), which is never replaced. Chat (kinds 104..106) is the
+    // first user: an out-of-sim kind the sealed-batch path never sees.
+    void chain_message_handler(std::function<bool(std::uint8_t)> accepts, std::function<core::Result<void>(Received)> handler) {
+        handler_ = [accepts = std::move(accepts), handler = std::move(handler), previous = std::move(handler_)](Received received) {
+            if (!received.frame.empty() && accepts(received.frame.front())) return handler(std::move(received));
+            if (previous) return previous(std::move(received));
+            core::Diagnostic error;
+            error.code = std::string(session_errors::malformed);
+            error.message = "unhandled session message kind";
+            return core::Result<void>::failure(std::move(error));
+        };
+    }
     // GC checkpoint recovery has independent allocation limits and named candidate
     // refusals. Dispatch its reserved 90..98 range before the gameplay frame cap.
     void set_galactic_recovery_handler(std::function<void(Received)> handler) { galactic_recovery_handler_ = std::move(handler); }

@@ -482,7 +482,7 @@ core::Result<std::string> BattleScoring::save() {
     auto saved = impl_->scheduler->save();
     if (!saved) return core::Result<std::string>::failure(saved.error());
     std::ostringstream out;
-    out << "scoring-v2 " << impl_->sequence << ' ' << impl_->pump_count << ' '
+    out << "scoring-v3 " << impl_->sequence << ' ' << impl_->pump_count << ' '
         << impl_->delivered_losses << ' ' << impl_->delivered_productions << ' '
         << impl_->neutral << ' ' << (impl_->gate_write ? int(*impl_->gate_write) : -1)
         << ' ' << impl_->delivered_quits.size();
@@ -499,7 +499,7 @@ Void BattleScoring::load(const std::string_view bytes) {
     int gate_write{};
     sim::tactical::PlayerId neutral{};
     if (!(in >> version >> sequence >> pumps >> losses >> productions >> neutral >> gate_write >> count)
-        || version != "scoring-v2" || gate_write < -1 || gate_write > 1 || count > bytes.size()
+        || version != "scoring-v3" || gate_write < -1 || gate_write > 1 || count > bytes.size()
         || count > std::numeric_limits<sim::tactical::PlayerId>::max())
         return Void::failure(error("invalid scoring continuation"));
     std::map<sim::tactical::PlayerId, bool> quits;

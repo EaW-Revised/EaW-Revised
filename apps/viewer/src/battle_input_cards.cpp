@@ -451,7 +451,7 @@ bool BattleInput::superlaser_click(LiveSessionView& live) {
     }
     cancel_special_target("super laser");
     cancel_ability_target("super laser");
-    beacon_targeting_ = false;
+    beacon_gate_.cancel();
     if (placing_) cancel_placement(live);
     if (auto* input = live.order_input()) input->cancel_mode();
     ++ability_requests_;
@@ -472,7 +472,7 @@ bool BattleInput::ability_click(const std::size_t index, const bool right, const
         return false;
     }
     cancel_special_target("ability");
-    beacon_targeting_ = false;
+    beacon_gate_.cancel();
     ++ability_requests_;
     note_commands_.owner = this;
     // #561 (AB-11): a targeted activation first takes its target from the next world click.

@@ -140,6 +140,7 @@ int run(const std::vector<fs::path>& args, const fs::path& executable) {
     fs::path helper;
     fs::path records_helper;
     fs::path records_clock;
+    fs::path startup_test_gate;
     for (std::size_t index = 0; index < args.size(); ++index) {
         if (args[index] == fs::path("--transcript") && index + 1 < args.size()) {
             transcript_path = args[++index];
@@ -151,6 +152,8 @@ int run(const std::vector<fs::path>& args, const fs::path& executable) {
             records_helper = fs::absolute(args[++index]);
         } else if (args[index] == fs::path("--records-clock-file") && index + 1 < args.size()) {
             records_clock = fs::absolute(args[++index]);
+        } else if (args[index] == fs::path("--startup-test-gate") && index + 1 < args.size()) {
+            startup_test_gate = fs::absolute(args[++index]);
         } else {
             log_line("usage: eawr_mods_service [--user-data <folder>] [--transcript <file>]");
             return 2;
@@ -178,6 +181,7 @@ int run(const std::vector<fs::path>& args, const fs::path& executable) {
         {version, std::string(eawr::core::build_identity()), version, eawr::core::build_label(eawr::core::build_identity())},
         [](std::string_view text) { log_line(text); });
     if (!user_data.empty()) service.model.user_data = user_data;
+    service.model.startup_test_gate = startup_test_gate;
     service.model.player_dir = fs::absolute(executable).parent_path();
     service.loadcheck().executable = helper;
     service.loadcheck().emit = send;

@@ -59,7 +59,7 @@ bool SpacePopulation::compose(GodotRenderer& renderer, const assets::Map& map, c
             // background models (AVC-06) use ordinary surfaces and particle owners.
             tags.background = false;
             return tags;
-        });
+        }, false, options_.mesh_detail);
     for (scene::SpacePlacementDecision& decision : decisions_) {
         const auto record = scene_->placements[decision.scene_ordinal].record_ordinal;
         if (suppress_removed_space_placement(options_.battle_start, record, decision)) continue;
@@ -135,7 +135,7 @@ bool SpacePopulation::compose(GodotRenderer& renderer, const assets::Map& map, c
         placed.scene_ordinal = scene_->placements.size();
         placed.entity_id = static_cast<sim::EntityId>(placed.scene_ordinal + 1);
         scene_->placements.push_back(std::move(placed));
-        auto decision = classify_composed_unit(scene_->placements.back(), effective.value(), resolve);
+        auto decision = classify_composed_unit(scene_->placements.back(), effective.value(), resolve, false, options_.mesh_detail);
         decision.scene_ordinal = scene_->placements.size() - 1;
         if (decision.role != scene::SpaceRole::drawn) {
             failure_ = "--eawr-space-place-object: " + ship.object_id + " has no supported visible hull";

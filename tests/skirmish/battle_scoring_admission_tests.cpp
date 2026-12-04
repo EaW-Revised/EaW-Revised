@@ -7,6 +7,8 @@
 #include "../support/self_test.hpp"
 #include "../support/temp_dir.hpp"
 
+#include "../../src/campaign/campaign_battle_globals.hpp"
+#include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/battle_scoring.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -29,6 +31,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 
 namespace {
 
@@ -405,8 +409,10 @@ void battle_shares_one_registry() {
     const auto scorer = [] {
         lua::ModuleManifest manifest;
         expect(manifest.add("data/scripts/miscellaneous/SharedProbe.lua",
-            "function Base_Definitions() GlobalValue.Set(\"MOD_ID\", \"ICW\") end\n"
-            "function main() end\nfunction Game_Mode_Starting_Event(mode, map) end\n"
+            "function Base_Definitions() ServiceRate=0; pump_n=0; GlobalValue.Set(\"MOD_ID\", \"ICW\") end\n"
+            // The pump runs inside the scorer's visits: from its third run it writes LATE, a write made DURING a visit.
+            "function main() while true do pump_n=pump_n+1; if pump_n >= 3 then GlobalValue.Set(\"LATE\", pump_n) end coroutine.yield(true) end end\n"
+            "function Game_Mode_Starting_Event(mode, map) end\n"
             "function Get_Game_Stat_For_Control_ID(player, control, for_tactical) return tostring((GlobalValue.Get(control))) end\n").has_value(),
             "the shared-registry scoring module is admitted");
         return eawr::platform::BattleScoring::from_scripts(std::move(manifest), "SharedProbe", "synthetic");
@@ -421,7 +427,8 @@ void battle_shares_one_registry() {
     std::map<std::string, std::string> modules{
         {"Data/Scripts/FreeStore/SharedFree.lua",
             "function Base_Definitions() ServiceRate=0; UnitServiceRate=0\n"
-            "  GlobalValue.Set(\"SEEN\", string.lower(GlobalValue.Get(\"MOD_ID\")))\nend\n"
+            "  GlobalValue.Set(\"SEEN\", string.lower(GlobalValue.Get(\"MOD_ID\")))\n"
+            "  GlobalValue.Set(\"MOD_ID\", \"changed\")\nend\n"
             "function main() while true do coroutine.yield(true) end end\n"},
         {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
     for (const auto name : {"PGCommands", "PGBaseDefinitions", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
@@ -481,13 +488,104 @@ void battle_shares_one_registry() {
         expect(original_tick && restored_tick && original_tick.value().state_sha256 == restored_tick.value().state_sha256,
             "the restored battle continues with the same world, script and registry state");
         if (original_tick) hashes.push_back(original_tick.value().state_sha256);
-        expect(answer(*live, "SEEN") == "icw" && answer(*live, "MOD_ID") == "ICW",
-            "the scorer reads the AI script's write and its own start write from the one registry: " + answer(*live, "SEEN"));
-        expect(answer(*reloaded, "SEEN") == "icw" && answer(*reloaded, "MOD_ID") == "ICW",
-            "a restored scorer reads the saved registry: " + answer(*reloaded, "SEEN"));
+        expect(answer(*live, "SEEN") == "icw" && answer(*live, "MOD_ID") == "changed",
+            "the scorer reads the AI script's writes, over its own start write, from the one registry: " + answer(*live, "SEEN"));
+        // #9160: a write the scorer makes during a visit reaches the registry (the before-world commit), and a restore keeps
+        // the AI script's later overwrite of the scorer's start write (a re-seed would bring ICW back).
+        expect(answer(*live, "LATE") != "nil", "a scorer write made during a visit is committed to the one registry");
+        expect(answer(*reloaded, "SEEN") == "icw" && answer(*reloaded, "MOD_ID") == "changed" && answer(*reloaded, "LATE") != "nil",
+            "a restored scorer reads the saved registry and the restore does not re-seed the start write: " + answer(*reloaded, "MOD_ID"));
         if (golden.empty()) golden = hashes;
         else expect(golden == hashes, "the shared-registry battle hashes are equal on 1/2/4/8 workers");
     }
+}
+
+// L-55 (#8532): a campaign battle continues the campaign's registry. The battle starts from the link's seed (an AI script
+// reads a campaign key at its first service), and the link receives the battle's registry after the start, after each
+// service that wrote it and after a restore, so the campaign owner can write it back when the battle ends.
+void campaign_battle_continues_registry() {
+    namespace lua = eawr::script::authoritative;
+    namespace foc = eawr::script::foc;
+    namespace tactical = eawr::sim::tactical;
+    // The production link over the real story-owned store: its checked commit and quotas, not a stand-in.
+    struct Adapter final : eawr::campaign::CampaignGlobalStore {
+        explicit Adapter(std::shared_ptr<eawr::campaign::GalacticStoryGlobals> s) : store_(std::move(s)) {}
+        const Registry* values() const override { return &store_->values(); }
+        void commit(lua::ServiceReport& report) override { store_->commit(report); }
+        void notes(std::vector<eawr::core::LoadNote>&) override {}
+        std::shared_ptr<eawr::campaign::GalacticStoryGlobals> store_;
+    };
+    struct Owner {
+        std::shared_ptr<eawr::campaign::GalacticStoryGlobals> store = std::make_shared<eawr::campaign::GalacticStoryGlobals>();
+        std::shared_ptr<eawr::campaign::CampaignBattleGlobals> link;
+        explicit Owner(const std::map<std::string, std::string>& rows, bool with_flag) {
+            eawr::campaign::GalacticStoryGlobals::Values start;
+            for (const auto& [key, value] : rows) start.emplace(key, value);
+            if (with_flag) start.emplace("STALE", eawr::campaign::GalacticStoryGlobals::Scalar(std::in_place_type<bool>, true));
+            store->activate(std::move(start));
+            link = std::make_shared<eawr::campaign::CampaignBattleGlobals>(std::make_shared<Adapter>(store));
+        }
+        [[nodiscard]] std::string text(const std::string& key) const {
+            const auto found = store->values().find(key);
+            const auto* value = found == store->values().end() ? nullptr : std::get_if<std::string>(&found->second);
+            return value ? *value : std::string("<absent>");
+        }
+    };
+    foc::AiSetup base;
+    base.players = {{1, "SYNTHETIC", false, true, ""}, {2, "SYNTHETIC", false, false, ""}};
+    base.freestore_module = "Data/Scripts/FreeStore/CampaignFree.lua";
+    base.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
+        eawr::script::numeric::LuaNumber(1000), eawr::script::numeric::LuaNumber(-1000)};
+    base.xml = {{"data/xml/gameconstants.xml", "<Root/>"}};
+    std::map<std::string, std::string> modules{
+        {"Data/Scripts/FreeStore/CampaignFree.lua",
+            "function Base_Definitions() ServiceRate=0; UnitServiceRate=0\n"
+            "  GlobalValue.Set(\"SEEN_MAP\", string.lower(GlobalValue.Get(\"Galactic_Map\")))\n"
+            "  GlobalValue.Set(\"STALE\", nil)\nend\n"
+            "function main() while true do coroutine.yield(true) end end\n"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    for (const auto name : {"PGCommands", "PGBaseDefinitions", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+        modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+    tactical::TacticalSetup world_setup;
+    world_setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
+    const eawr::platform::ThreadWorkerAdapter executor(2);
+    Owner campaign({{"Galactic_Map", "SYNTHETIC_MAP"}}, true);
+    auto setup = base;
+    setup.campaign_globals = campaign.link;
+    auto world = tactical::TacticalSession::create(world_setup);
+    expect(world.has_value(), "the campaign battle world starts");
+    if (!world) return;
+    auto session = foc::create_session(std::move(world).value(), setup, modules);
+    expect(session.has_value(), "a campaign battle with a goal-system AI starts");
+    if (!session) return;
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        const auto tick = session.value().step(executor);
+        if (!tick) { expect(false, "the campaign battle steps: " + tick.error().message); return; }
+        const auto& diagnostics = tick.value().scripts.diagnostics;
+        expect(std::none_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
+            return diagnostic.code != std::string(lua::codes::script_warning);
+        }), "#8532: the AI script reads the campaign key without a fault");
+    }
+    // The battle ends: its registry is written back through the session's own link into the campaign's store.
+    expect(static_cast<bool>(campaign.link->write_back()), "#8532: the write-back at the battle's end succeeds");
+    expect(campaign.text("SEEN_MAP") == "synthetic_map" && campaign.text("Galactic_Map") == "SYNTHETIC_MAP" && campaign.text("STALE") == "<absent>"
+        && !campaign.store->values().contains("STALE"),
+        "#8532: the battle's writes and deletes reach the campaign registry: " + campaign.text("SEEN_MAP"));
+    // A restored battle republishes its saved registry (the owner's copy is runtime only), without reseeding.
+    const auto saved = session.value().save_scripts();
+    const auto checkpoint = session.value().world().save_checkpoint_state();
+    auto restored_world = tactical::TacticalSession::from_replay(session.value().record());
+    Owner other({{"Galactic_Map", "OTHER"}}, false);
+    auto restored_setup = base;
+    restored_setup.campaign_globals = other.link;
+    auto prepared = foc::prepare_session(restored_setup, modules);
+    expect(saved && checkpoint && restored_world && prepared && restored_world.value().load_checkpoint_state(checkpoint.value()),
+        "the campaign battle saves and prepares a restore");
+    if (!saved || !checkpoint || !restored_world || !prepared) return;
+    auto restored = lua::ScriptedTacticalSession::restore(std::move(restored_world).value(), std::move(prepared.value().scripts), saved.value());
+    expect(restored && prepared.value().bind(restored.value()), "the restored campaign battle binds");
+    expect(static_cast<bool>(other.link->write_back()) && other.text("SEEN_MAP") == "synthetic_map" && other.text("Galactic_Map") == "SYNTHETIC_MAP",
+        "#8532: a restore publishes the saved battle registry and does not reseed from the campaign");
 }
 
 } // namespace
@@ -513,6 +611,7 @@ int main() {
         absent_module_refuses();
         shared_environment_stages_writes();
         battle_shares_one_registry();
+        campaign_battle_continues_registry();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

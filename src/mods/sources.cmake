@@ -19,6 +19,7 @@ set(EAWR_MODS_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/record.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/save_description.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shader_translation.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/window_icon.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/workshop.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/workshop_watch.cpp"
 )

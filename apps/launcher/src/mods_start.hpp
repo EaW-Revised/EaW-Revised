@@ -6,11 +6,12 @@
 
 namespace eawr::launcher {
 
-enum class ModsStartMode { launch, create_shortcut, invalid };
+enum class ModsStartMode { launch, create_shortcut, migrate_shortcut, invalid };
 
 inline ModsStartMode mods_start_mode(std::span<const std::wstring_view> arguments) {
     if (arguments.empty()) return ModsStartMode::launch;
     if (arguments.size() == 1 && arguments.front() == L"--create-shortcut") return ModsStartMode::create_shortcut;
+    if (arguments.size() == 1 && arguments.front() == L"--migrate-shortcut") return ModsStartMode::migrate_shortcut;
     return ModsStartMode::invalid;
 }
 

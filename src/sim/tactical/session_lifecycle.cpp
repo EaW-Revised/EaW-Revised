@@ -221,6 +221,8 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             if (const auto* profile = combat.find(unit.type_id); profile && profile->tactical_super_weapon && source.tsw)
                 tsw_states.emplace(unit.entity_id, TswState{});
             live.push_back(new_unit(unit, 0));
+            live.back().garrison_unit = unit.garrison_unit; // WU-37 (#9433): initial escort object
+            live.back().state.garrison_unit = false;
             auto slots = radar_slots(unit.type_id);
             if (!slots.empty()) { record_radar_applied(named_ability_locks, unit.owner, unit.type_id); radar_roster.emplace(unit.entity_id, std::move(slots)); }
             if (const auto* health = durability.find(unit.type_id))
@@ -574,6 +576,10 @@ core::Result<TacticalSession> TacticalSession::create(const TacticalSetup& setup
                     "invalid initial land pad child"));
             pad->second.constructed = child;
         }
+        // Initial children decide which pads are occupied before the first order can place a formation.
+        if (!session_detail::land_refresh_pads(*impl->land, impl->pads))
+            return core::Result<TacticalSession>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
+                "land pad body is outside the supported range"));
         return core::Result<TacticalSession>::success(TacticalSession(std::move(impl)));
     }
     if (content.retreat) resolve_cinematic_seats(resolved, content.economy.players);

@@ -101,12 +101,24 @@ struct BattleJoin {
 // has the lower id; with none, the invader). `deadline_tick` is a session tick, agreed by every peer. `joins` holds one
 // row per active uninvolved human seat at the start of the conflict, ascending by seat; `resolved` is set when every
 // active row is decided or the deadline has passed, and the battle starts only then.
+// #8449: the all-peers-ready gate of a multiplayer child battle. One row per active human fighter in the
+// conflict; a seat's viewer reports (BattleViewReady) when its battle scene is loaded. The child stays at tick zero until
+// every active row is ready or `ready_deadline_tick` (a session tick, agreed by every peer) has passed.
+struct BattleReady {
+    SeatId seat{};
+    bool ready{};
+    friend constexpr bool operator==(const BattleReady&, const BattleReady&) noexcept = default;
+};
 struct BattleRoleChoice {
     EntityId conflict{};
     PlayerId first_player{}, second_player{};
     std::uint64_t started_tick{}, deadline_tick{};
     bool resolved{};
     std::vector<BattleJoin> joins;
+    // The readiness gate (#8449): the roster is completed when join choices resolve.
+    std::uint64_t ready_deadline_tick{};
+    bool ready_resolved{true};
+    std::vector<BattleReady> ready;
     friend bool operator==(const BattleRoleChoice&, const BattleRoleChoice&) = default;
 };
 struct SeatControlState {
@@ -1357,6 +1369,11 @@ struct GalacticSetup {
 // days of galactic time at 30 frames a second.
 inline constexpr std::uint64_t galactic_max_ticks = 100'000'000;
 inline constexpr std::size_t galactic_max_objects = 1'000'000;
+// #9283: identities the galaxy keeps for itself while a multiplayer child battle runs. The child's allocator starts above this
+// block, so orders of a seat that stays out of the battle never meet the identities the battle allocates.
+inline constexpr EntityId galactic_stayout_entity_block = 1ULL << 20;
+// The most identities one held order may allocate; an order is refused unless this much of the block is still free.
+inline constexpr EntityId galactic_stayout_order_headroom = 1ULL << 12;
 inline constexpr std::size_t galactic_max_players = 64;
 inline constexpr std::size_t galactic_max_seats = 256;
 // Galactic admission has its own human-seat limit within the shared match capacity.

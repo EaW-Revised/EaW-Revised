@@ -218,6 +218,16 @@ std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame& frame, galac
     return LiveGameOrder{seat, galactic::JoinBattleSide{conflict, side}, {}};
 }
 
+std::optional<LiveGameOrder> battle_ready_order(const LiveGameFrame& frame, galactic::SeatId seat, sim::EntityId conflict) {
+    const auto& join = frame.battle_join;
+    if (!frame.latest || !join || join->conflict != conflict || join->ready_resolved
+        || std::find(join->unready.begin(), join->unready.end(), seat) == join->unready.end()) return std::nullopt;
+    const auto seats = frame.latest->seats();
+    const auto issuer = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat; });
+    if (issuer == seats.end() || !issuer->active || issuer->kind != galactic::SeatKind::human) return std::nullopt;
+    return LiveGameOrder{seat, galactic::BattleViewReady{conflict}, {}};
+}
+
 bool battle_join_open(const LiveGameFrame& frame) noexcept {
     const auto& join = frame.battle_join;
     return join && !join->resolved && frame.conflict && frame.conflict->id == join->conflict;
@@ -546,7 +556,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
             auto query_catalog = campaign::make_galactic_object_query_catalog(shared_hit ? shared_tables->tables() : *own_vocabulary, players.types, players.unplaced_types);
             if (!query_catalog) return Result::failure(query_catalog.error());
             campaign::GalacticObjectEffectsFactory effects = [starting = services.value().stock_starting_forces,
-                query_catalog = std::move(query_catalog).value(), players, perception = content.value()->perception()](galactic::GalacticSession& world,
+                query_catalog = std::make_shared<const campaign::GalacticObjectQueryCatalog>(std::move(query_catalog).value()), players, perception = content.value()->perception()](galactic::GalacticSession& world,
                 const sim::PartitionExecutor& executor) -> core::Result<std::shared_ptr<script::authoritative::ImmediateEffectHost>> {
                 campaign::GalacticWorldImmediateRules rules;
                 rules.placement = [starting](const auto& request, const auto& view, auto first) {
@@ -897,6 +907,13 @@ public:
                 [&](const auto& value) { return value.seat_id == row.seat; });
             if (seat != session_->galaxy().seats().end() && seat->active) join->pending.push_back(row.seat);
         }
+        join->ready_resolved = battle.ready_resolved;
+        if (!battle.ready_resolved) for (const auto& row : battle.ready) {
+            if (row.ready) continue;
+            const auto seat = std::find_if(session_->galaxy().seats().begin(), session_->galaxy().seats().end(),
+                [&](const auto& value) { return value.seat_id == row.seat; });
+            if (seat != session_->galaxy().seats().end() && seat->active) join->unready.push_back(row.seat);
+        }
         frame_.battle_join = std::move(join);
     }
 
@@ -1122,6 +1139,7 @@ public:
             options_.services.reset(); options_.command_source = {}; options_.entries.clear();
             const std::lock_guard lock(mutex_);
             battle_source_ = {}; active_conflict_.reset(); prepared_battle_.reset();
+            battle_sound_calls_.clear(); battle_sound_drops_ = 0;
             order_inbox_.clear(); command_inbox_.clear();
             frame_.conflict.reset(); frame_.battle.reset(); frame_.battle_presentation.reset();
             frame_.pending_conflict.reset(); frame_.invasion_offer.reset();
@@ -1256,6 +1274,7 @@ public:
     }
 
     void publish_battle_frame(core::Result<campaign::GameTick>& stepped) {
+        if (!session_->conflict()) battle_sound_calls_.clear();
         if (const auto* conflict = session_->conflict()) {
             if (!active_conflict_ || active_conflict_->id != conflict->id) {
                 active_conflict_ = std::make_shared<const campaign::ConflictRecord>(*conflict);
@@ -1264,6 +1283,8 @@ public:
                 battle_hashes_.clear();
                 battle_events_ = LiveEventLog{LiveEventLog::Bounds{}};
                 battle_sub_object_hides_.clear();
+                battle_sound_calls_.clear();
+                battle_sound_drops_ = 0;
                 battle_fog_.clear();
                 ready_conflict_ = 0;
                 battle_paused_ = true;
@@ -1304,6 +1325,23 @@ public:
             if (battle_snapshots_.size() > 64) battle_snapshots_.pop_front();
             battle_events_.record(*snapshot, stepped.value().asteroid_impacts, battle_base_types_, stepped.value().damage_changes);
             for (const auto& command : stepped.value().battle_presentation) {
+                if (session_->conflict() && command.verb == script::foc::verb_presentation_call && !command.arguments.empty()) {
+                    const auto* name = std::get_if<std::string>(&command.arguments.front().data);
+                    if (name && *name == "Play_SFX_Event") {
+                        LivePresentationCall call; call.tick = snapshot->completed_tick(); call.name = *name;
+                        bool valid = true;
+                        for (std::size_t i = 1; i < command.arguments.size(); ++i) {
+                            const auto* word = std::get_if<std::string>(&command.arguments[i].data);
+                            if (!word) { valid = false; break; }
+                            call.arguments.push_back(*word);
+                        }
+                        if (valid) {
+                            constexpr std::size_t capacity = 256;
+                            if (battle_sound_calls_.size() == capacity) { battle_sound_calls_.pop_front(); ++battle_sound_drops_; }
+                            battle_sound_calls_.push_back(std::move(call));
+                        }
+                    }
+                }
                 const bool sub_object = command.verb == script::foc::verb_hide_sub_object;
                 if ((!sub_object && command.verb != script::foc::verb_hide_sound)
                     || command.arguments.size() != (sub_object ? 3U : 2U)) continue;
@@ -2015,6 +2053,7 @@ public:
                 owner_.emplace<std::shared_ptr<campaign::GameSession>>(replacement.session);
                 session_ = replacement.session.get(); options_.services = std::move(replacement.services);
                 active_conflict_.reset(); prepared_battle_.reset(); prepared_conflict_ = 0;
+                battle_sound_calls_.clear(); battle_sound_drops_ = 0;
                 published_outcome_view_.reset(); published_owners_.clear(); battle_fog_.clear(); battle_snapshots_.clear();
                 pending_feedback_.clear(); battle_pause_requests_.clear(); sequences_.clear(); hashes_.clear(); costs_.clear();
                 published_load_note_count_ = session_->galaxy().load_note_count();
@@ -2278,6 +2317,8 @@ public:
     std::deque<std::shared_ptr<const sim::tactical::TacticalSnapshot>> battle_snapshots_;
     LiveEventLog battle_events_{LiveEventLog::Bounds{}};
     LiveScriptHideRequests battle_sub_object_hides_;
+    std::deque<LivePresentationCall> battle_sound_calls_;
+    std::uint64_t battle_sound_drops_{};
     std::uint64_t galactic_cursor_{};
     std::deque<LiveGalacticEvent> galactic_events_;
     LiveStoryFeed story_feed_;
@@ -2372,6 +2413,18 @@ public:
         const std::lock_guard lock(owner_->mutex_);
         return current() ? owner_->battle_sub_object_hides_.take() : std::vector<LiveSubObjectHideRequest>{};
     }
+    std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view name) override {
+        const std::lock_guard lock(owner_->mutex_);
+        if (!current() || name != "Play_SFX_Event") return {};
+        std::vector<LivePresentationCall> out(std::make_move_iterator(owner_->battle_sound_calls_.begin()),
+            std::make_move_iterator(owner_->battle_sound_calls_.end()));
+        owner_->battle_sound_calls_.clear();
+        return out;
+    }
+    std::uint64_t take_presentation_drops() override {
+        const std::lock_guard lock(owner_->mutex_);
+        return current() ? std::exchange(owner_->battle_sound_drops_, 0) : 0;
+    }
     bool running() const { return !owner_->stopping_ && current() && owner_->frame_.conflict && owner_->frame_.conflict->id == conflict_->id; }
     std::optional<AgreedPacing> agreed_pacing() const override {
         if (!owner_->options_.step_driver) return {};
@@ -2430,6 +2483,7 @@ public:
         owner_->wake_.notify_all();
     }
     void set_paused(bool paused) override {
+        if (player_ == 0) return;
         if (owner_->options_.step_driver) {
             const std::lock_guard lock(owner_->mutex_);
             const auto pending = owner_->battle_pause_requests_.find(seat_);
@@ -2452,6 +2506,7 @@ public:
         return running() && owner_->battle_paused_;
     }
     void set_target_rate(std::uint32_t rate) override {
+        if (player_ == 0) return;
         const std::lock_guard lock(owner_->mutex_);
         if (owner_->options_.step_driver) {
             if (running()) {
@@ -2569,14 +2624,26 @@ private:
     }
 };
 
-std::shared_ptr<TacticalFeed> LiveGameSession::battle_feed(sim::EntityId conflict, galactic::SeatId seat) {
+std::shared_ptr<TacticalFeed> LiveGameSession::battle_feed(sim::EntityId conflict, galactic::SeatId seat, const bool watching) {
     const std::lock_guard lock(impl_->mutex_);
     const auto record = impl_->frame_.conflict;
     if (!record || record->id != conflict) return {};
     const auto binding = std::find_if(record->seats.begin(), record->seats.end(), [seat](const auto& row) { return row.seat == seat; });
     if (binding == record->seats.end()) return {};
-    // A seat whose join is still open has no battle player yet and gets no feed.
-    if (binding->player == 0) return {};
+    if (binding->player == 0) {
+        const auto& frame = impl_->frame_;
+        if (!frame.latest) return {};
+        const auto& control = frame.latest->seat_control();
+        if (!watching || !control || !control->battle || !control->battle->resolved || !control->battle->first_player ||
+            control->battle->conflict != conflict ||
+            std::none_of(frame.latest->seats().begin(), frame.latest->seats().end(), [&](const auto& row) {
+                return row.seat_id == seat && row.active && row.kind == sim::SeatKind::human;
+            }) ||
+            !std::any_of(control->battle->joins.begin(), control->battle->joins.end(), [&](const auto& row) {
+                return row.seat == seat && row.side == galactic::BattleJoinSide::stay_out;
+            })) return {};
+        return std::make_shared<Impl::Feed>(impl_, record, seat, 0, control->battle->first_player);
+    }
     return std::make_shared<Impl::Feed>(impl_, record, seat, binding->player, binding->player);
 }
 void LiveGameSession::battle_ready(sim::EntityId conflict) {

@@ -764,6 +764,8 @@ struct CombatEvent {
     // OW-04: facing-only creation leaves the retained flight aim and homing scatter offset zero.
     // Transient launch metadata, excluded from canonical event encoding.
     bool facing_only{};
+    // Presentation-only index in the resolved object-weapon muzzle list at the shot.
+    std::optional<std::uint32_t> presentation_muzzle{};
     friend constexpr bool operator==(const CombatEvent&, const CombatEvent&) noexcept = default;
 };
 

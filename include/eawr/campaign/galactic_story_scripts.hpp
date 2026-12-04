@@ -121,7 +121,7 @@ void assign_unplaced_object_types(const data::Catalog& catalog, sim::galactic::T
     std::span<const sim::galactic::CensusObject>, const GalacticObjectQueryCatalog&, const sim::PartitionExecutor&);
 // Extend PR5's world host; staged removals remain private until publication.
 // `perception` answers EvaluatePerception for the scripts (GOL-17); without it the call is refused as unavailable.
-void add_galactic_object_world_rules(GalacticWorldImmediateRules&, GalacticObjectQueryCatalog,
+void add_galactic_object_world_rules(GalacticWorldImmediateRules&, std::shared_ptr<const GalacticObjectQueryCatalog>,
     const sim::PartitionExecutor&, std::shared_ptr<const GalacticObjectPerception> perception = {});
 // #7132: the script removal verb (`galactic.object_despawn`) alone, for the story scripts' world host; the object-script rules above add it too.
 void add_galactic_despawn_rule(GalacticWorldImmediateRules&);

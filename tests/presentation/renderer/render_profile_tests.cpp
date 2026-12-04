@@ -5,6 +5,8 @@
 #include "render_profile.hpp"
 #include "resize_settle.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
@@ -28,6 +30,7 @@ using eawr::presentation::godot_backend::RenderProfile;
 using eawr::presentation::godot_backend::RenderProfileRun;
 using eawr::presentation::godot_backend::RenderSettings;
 using eawr::presentation::godot_backend::attract_held;
+using eawr::presentation::godot_backend::LayerResizeStagger;
 using eawr::presentation::godot_backend::ResizeSettle;
 using eawr::presentation::godot_backend::text_hold_step;
 using eawr::presentation::godot_backend::TextHoldStep;
@@ -470,6 +473,37 @@ void the_attract_battle_waits_out_a_window_drag() {
 
 } // namespace
 
+// #9053: the four galaxy layers take a settled window size one at a time, LayerResizeStagger::gap_frames apart, so the
+// old and the new render targets of the whole set are never alive together.
+void the_galaxy_layers_take_a_new_size_one_per_gap() {
+    LayerResizeStagger stagger;
+    constexpr std::size_t layers = 4;
+    std::array<bool, layers> sized{};
+    std::array<std::uint64_t, layers> frame_of{};
+    std::size_t at_once_peak = 0;
+    for (std::uint64_t frame = 100; frame < 140; ++frame) {
+        std::size_t this_frame = 0;
+        for (std::size_t layer = 0; layer < layers; ++layer) {
+            if (sized[layer] || !stagger.take(frame)) continue;
+            sized[layer] = true;
+            frame_of[layer] = frame;
+            ++this_frame;
+        }
+        at_once_peak = std::max(at_once_peak, this_frame);
+    }
+    check(at_once_peak == 1, "one layer takes the size on a frame, never two");
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        check(sized[layer], "every layer gets the size in the end");
+        if (layer > 0)
+            check(frame_of[layer] - frame_of[layer - 1] == LayerResizeStagger::gap_frames, "one layer per gap_frames frames");
+    }
+    check(frame_of[0] == 100, "the first layer takes the size at once, no delay for a single layer");
+    LayerResizeStagger later;
+    check(later.take(5) && !later.take(5) && !later.take(5 + LayerResizeStagger::gap_frames - 1)
+            && later.take(5 + LayerResizeStagger::gap_frames),
+        "a repeat on the same frame is refused; the next layer waits exactly gap_frames");
+}
+
 int main() {
     if (!eawr::testing::support_contract_self_test()) {
         std::cerr << "FAIL: shared check/require self-test\n";
@@ -488,6 +522,7 @@ int main() {
     a_resize_storm_settles_once();
     a_resize_storm_rasterises_menu_text_a_few_times();
     the_attract_battle_waits_out_a_window_drag();
+    the_galaxy_layers_take_a_new_size_one_per_gap();
     if (failures != 0) return EXIT_FAILURE;
     std::cout << "render profile contracts passed\n";
     return EXIT_SUCCESS;

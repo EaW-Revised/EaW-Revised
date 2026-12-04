@@ -211,18 +211,11 @@ void LiveSessionView::ensure_gc_seat_colours() const {
         view_side = local->player;
     gc_table_policy_ = *policy;
     gc_view_side_ = view_side;
-    std::map<sim::galactic::PlayerId, ui::GcSideLook> looks;
-    for (const auto& faction : policy->factions) {
-        ui::GcSideLook look;
-        const auto name = player_faction(faction.player);
-        if (const auto main = ui::faction_colour(faction_colours_, name))
-            look.main = std::array<std::uint8_t, 3>{main->r, main->g, main->b};
-        if (const auto plain = ui::faction_colour(faction_colours_, name, true))
-            look.plain = std::array<std::uint8_t, 3>{plain->r, plain->g, plain->b};
-        for (const auto& entry : ui::faction_coop_colours(faction_colours_, name)) look.coop.push_back({entry.r, entry.g, entry.b});
-        looks.emplace(faction.player, std::move(look));
-    }
-    gc_side_colours_ = ui::gc_side_colours(gc_live_seats_, *policy, view_side, looks, team_of_player_);
+    // The galaxy passes the exact same match looks used by its Players list, including missing entries.
+    const auto& match_looks = options_.colour_looks;
+    const auto match = ui::gc_match_colours(gc_live_seats_, match_looks, lobby_palette_);
+    gc_side_colours_ = ui::gc_side_colours(gc_live_seats_, *policy, view_side, match_looks, team_of_player_,
+        ui::gc_single_human_side_tinted, lobby_palette_, match);
 }
 
 std::optional<std::array<std::uint8_t, 3>> LiveSessionView::participant_colour(
@@ -335,6 +328,9 @@ bool LiveSessionView::pad_visible(const sim::EntityId entity) const noexcept {
     if (pad == nullptr) return true;
     const auto* instance = snapshot_index_.instance(entity);
     if (instance == nullptr || !tables_) return false;
+    // #7192: a point nobody owns is a map object every player sees, built-on or not; the empty-pad gate below hides a pad from
+    // those who do not own it, which would hide a neutral capture point (drawn by its own slot) until someone captured it.
+    if (instance->owner == economy_.pads.neutral && !pad->state.under_construction && !pad->state.constructed) return true;
     const auto named = presentation_types_.find(instance->type_id);
     if (named == presentation_types_.end()) return false;
     // WBP-01/35: empty-pad visibility gates build pads, not ordinary capturable structures.

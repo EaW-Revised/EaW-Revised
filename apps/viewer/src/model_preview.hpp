@@ -1,4 +1,5 @@
 #pragma once
+#include "eawr/scene/mesh_levels.hpp"
 
 // Engine-independent model/mesh selection and preview framing for the viewer's
 // fixed-scene path. It keeps the frozen P1-01 Hangar draw (default run or an
@@ -196,11 +197,8 @@ struct Projection final {
 // LOD and ALT tags parsed as the pinned MIT viewer does: the first "_ALT"
 // and then the first "_LOD" (case-sensitive), each followed by decimal
 // digits; -1 when a tag is absent or has no digits.
-struct MeshLevels final {
-    int alt{-1};
-    int lod{-1};
-};
-[[nodiscard]] MeshLevels mesh_levels(std::string_view name);
+using eawr::scene::MeshLevels;
+using eawr::scene::mesh_levels;
 
 // The levels a unit draws, as the reference viewer opens a model: ALT 0 (the
 // undamaged state) and the highest tagged LOD (the most detailed), or the
@@ -211,7 +209,8 @@ struct UnitLevels final {
     int max_alt{-1};
     int max_lod{-1};
 };
-[[nodiscard]] UnitLevels unit_levels(const assets::Model& model, std::optional<int> lod = std::nullopt);
+[[nodiscard]] UnitLevels unit_levels(const assets::Model& model, std::optional<int> lod = std::nullopt,
+                                    float mesh_detail = 1.0F);
 
 struct UnitSurface final {
     std::size_t mesh{};

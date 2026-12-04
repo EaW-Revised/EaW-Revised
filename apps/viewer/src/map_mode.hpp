@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/input_routing.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/sim/galactic/types.hpp"
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -113,6 +115,11 @@ public:
         // HCB-61: a campaign battle's Text_Tactical_Tech value, the highest displayed technology (adjustment included)
         // among the local player's allies, prepared by the campaign host. Absent: a skirmish, which hides the label.
         std::optional<std::int64_t> campaign_displayed_tech{};
+        // #9404: a campaign battle (space or land) shows the Mission Objectives panel: whether it is a space battle and
+        // whether the local player is the conflict's defender (the debug build's primary-objective rule). Absent: a
+        // skirmish or a fixture, which has no sandbox objectives.
+        struct CampaignObjective final { bool space{}; bool defender{}; };
+        std::optional<CampaignObjective> campaign_objective{};
         std::string campaign_briefing_movie; // prepared while the loading screen owns presentation
         std::filesystem::path report_path;
         std::filesystem::path capture_path;
@@ -176,6 +183,8 @@ public:
         std::vector<std::pair<sim::SeatId, std::string>> controller_names;
         std::vector<sim::galactic::Seat> colour_seats{};
         std::vector<sim::galactic::TeamLead> colour_teams{};
+        // The look of every faction of the match (galactic player ID): the other factions' colours the mates of a side stay clear of.
+        std::map<sim::galactic::PlayerId, presentation::ui::GcSideLook> colour_looks{};
         // #5130: names belong to the observer, outside deterministic battle content.
         std::vector<std::pair<sim::tactical::PlayerId, std::string>> observer_names;
         std::shared_ptr<const live_session::PreparedBattle> borrowed_battle;
@@ -287,6 +296,8 @@ public:
         std::uint64_t audio_deaths_2d_refused{};
     };
     [[nodiscard]] AttractStatus attract_status();
+    // Cheap read of the battle's presented sim tick (0 without a live session); probes poll it every frame.
+    [[nodiscard]] double attract_presented_tick() const;
     // MAT-05: holds or releases the battle (the start timeout). A no-op without a session.
     void set_attract_paused(bool paused);
 

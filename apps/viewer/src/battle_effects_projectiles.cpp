@@ -576,6 +576,20 @@ bool BattleEffects::draw_healing_lightning(const UnitLookup& units, const ViewFr
     return true;
 }
 
+std::optional<V> BattleEffects::posed_land_launch(const tactical::Projectile& projectile, const tactical::TypeId shooter_type,
+    const tactical::TacticalSnapshot& birth, const bool skipped_birth) const {
+    const auto type = types_.find(shooter_type);
+    if (type == types_.end() || type->second.land_muzzle_bones.empty()) return std::nullopt;
+    for (const auto& shot : birth.combat_events()) {
+        if (shot.kind != tactical::CombatEventKind::weapon_fired || shot.shooter != projectile.shooter
+            || shot.weapon != projectile.weapon || shot.origin != projectile.position || !shot.presentation_muzzle) continue;
+        const auto& bones = type->second.land_muzzle_bones;
+        const auto index = *shot.presentation_muzzle;
+        if (index < bones.size() && bones[index]) return land_muzzle_lookup_(shot.shooter, *bones[index], skipped_birth ? &birth : nullptr);
+    }
+    return std::nullopt;
+}
+
 template <typename ViewFrame>
 bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapshot& previous, const sim::tactical::TacticalSnapshot& latest, const double alpha, const ViewFrame& view) {
     kites_.stream.clear();
@@ -615,8 +629,24 @@ bool BattleEffects::draw_flying_projectiles(const sim::tactical::TacticalSnapsho
             continue;
         }
         const V now = vec(projectile.position);
-        const V centre = before != nullptr ? add(vec(before->position), scale(sub(now, vec(before->position)), static_cast<float>(alpha)))
-                                           : now;
+        auto& visual = visibility->second;
+        const auto& launch = before ? *before : projectile;
+        if (land_muzzle_lookup_ && !visual.land_launch && launch.travelled.raw() == 0) {
+            if (const auto shooter = shooters.find(projectile.id); shooter != shooters.end()) {
+                const auto& birth = before ? previous : latest;
+                visual.land_launch = posed_land_launch(launch, shooter->second, birth, before != nullptr);
+                visual.launch_tick = birth.completed_tick();
+            }
+        }
+        // Q5: keep the posed origin for the birth frame, then interpolate onto the first simulated step.
+        V centre = now;
+        if (before) {
+            const V start = visual.land_launch && previous.completed_tick() == visual.launch_tick
+                ? *visual.land_launch : vec(before->position);
+            centre = add(start, scale(sub(now, start), static_cast<float>(alpha)));
+        } else if (visual.land_launch && latest.completed_tick() == visual.launch_tick) {
+            centre = *visual.land_launch;
+        }
         const auto direction = normalized(vec(projectile.step));
         if (!direction) continue;
         // BP-02: the object axis B1 -> B2 is model +Y, and the model nose is -Y, so B1 -> B2 runs

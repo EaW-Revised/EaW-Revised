@@ -722,7 +722,7 @@ void synthetic_start() {
             "user mod winner remains in identity");
         std::filesystem::remove(mod / "xml/SelectionControls.xml");
         for (const auto name : {"RevisedPlanetSearch.xml", "RevisedGiftSFX.xml", "RevisedBuildTray.xml", "RevisedBuildTrayGroups.xml",
-                 "RevisedIncomeBreakdown.xml"}) {
+                 "RevisedIncomeBreakdown.xml", "RevisedMpChat.xml"}) {
             const auto path = mod / "xml" / name;
             std::ofstream(path) << "user mod presentation";
             const auto mod_presentation = read_layers({mod_mount, revised_mount, mount});

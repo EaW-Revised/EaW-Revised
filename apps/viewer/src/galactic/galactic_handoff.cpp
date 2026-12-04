@@ -19,6 +19,7 @@
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/classes/window.hpp>
+#include <godot_cpp/core/binder_common.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
@@ -31,6 +32,10 @@ namespace eawr::presentation::godot_backend {
 using namespace godot;
 
 namespace {
+// #8449: the unix wall time in milliseconds, for the readiness gate lines the rig proof compares across the viewers of one host.
+std::int64_t wall_clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 std::uint64_t video_memory() {
     return static_cast<std::uint64_t>(Performance::get_singleton()->get_monitor(Performance::RENDER_VIDEO_MEM_USED));
 }
@@ -61,6 +66,7 @@ GalacticMode::State::~State() {
     corruption_uploaded_quads.clear(); corruption_quads.clear(); corruption_particle_layers.clear();
     save_controls.reset();
     if (retreat_layer) memdelete(retreat_layer);
+    if (watch_layer) memdelete(watch_layer);
     campaign_score.reset();
     battle_dialog.reset(); // Its root belongs to galaxy_container, deleted below.
     audio.reset();
@@ -93,12 +99,57 @@ void GalacticMode::State::release_battle_presentation() {
     battle_content.reset();
     campaign_briefing.reset();
     conflict = 0;
+    battle_ready_due.reset();
     loading_frames = 0;
     if (galaxy_container) galaxy_container->show();
     if (galaxy_viewport) galaxy_viewport->set_update_mode(SubViewport::UPDATE_ALWAYS);
     for (auto& layer : scenes) layer.viewport->set_update_mode(SubViewport::UPDATE_ALWAYS);
     held.clear(); orbiting = false; scrolling = false; scroll_hold.end();
     if (audio) audio->ambient(); // WGP-24: return without changing player pause.
+    if (mouse_cursor) mouse_cursor->update("POINTER_NORMAL", 0);
+}
+
+void GalacticMode::State::sync_watch_navigation(const platform::LiveGameFrame& frame) {
+    const auto seat = sim::SeatId{galaxy->local.seat};
+    if (!viewer::galactic::battle_can_watch(frame, seat)) {
+        if (watch_nav) watch_nav->hide();
+        return;
+    }
+    const auto size = host->get_viewport()->get_visible_rect().size;
+    if (!watch_layer) {
+        watch_layer = memnew(CanvasLayer); watch_layer->set_layer(26); host->add_child(watch_layer);
+        watch_nav = memnew(EawrUiButton); watch_layer->add_child(watch_nav);
+        watch_nav->set_name("SpectatorNavigation"); watch_nav->set_fit_to_rect(true);
+        auto* relay = memnew(EawrOverlayButton); watch_layer->add_child(relay); relay->hide();
+        relay->set_action([this] {
+            if (!game || !galaxy) return;
+            const auto current = game->frame(sim::SeatId{galaxy->local.seat});
+            if (!viewer::galactic::battle_can_watch(current, sim::SeatId{galaxy->local.seat})) return;
+            watch_conflict = current.conflict->id;
+            watching_battle = !watching_battle;
+        });
+        watch_nav->connect("pressed", callable_mp(relay, &EawrOverlayButton::activate));
+    }
+    if (size != watch_size) {
+        const auto rect = battle_dialog ? battle_dialog->watch_rect() : std::nullopt;
+        watch_size = size;
+        watch_layout_valid = rect.has_value();
+        if (rect) {
+            watch_nav->set_position(Vector2(static_cast<float>(rect->x), static_cast<float>(rect->y)));
+            watch_nav->set_size(Vector2(static_cast<float>(rect->width), static_cast<float>(rect->height)));
+            if (kit_theme_builder) watch_nav->set_theme(kit_theme_builder(size));
+        }
+    }
+    if (!watch_layout_valid) { watch_nav->hide(); return; }
+    const bool watching = watching_battle && watch_conflict == frame.conflict->id;
+    if (!watch_caption_state || *watch_caption_state != watching) {
+        const auto key = watching ? "TEXT_EAWR_GALACTIC_MAP" : "TEXT_EAWR_WATCH_BATTLE";
+        const auto caption = String::utf8(battle_text ? battle_text(key).c_str() : key);
+        watch_nav->set_text(caption);
+        watch_nav->set_meta("spectator_view", watching);
+        watch_caption_state = watching;
+    }
+    watch_nav->show();
 }
 
 void GalacticMode::State::sync_battle_viewport() {
@@ -153,6 +204,21 @@ void GalacticMode::State::capture_space_cycle_stage(std::string_view stage) {
              << ",\"tactical_tick\":" << (frame.battle ? frame.battle->completed_tick() : 0)
              << ",\"steady_milliseconds\":" << std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count() << "}\n";
+}
+
+void GalacticMode::State::service_stayout_proof(const platform::LiveGameFrame& frame) {
+    if (stayout_proof_sent || !stayout_orders_open || !frame.latest || !galaxy) return;
+    if (OS::get_singleton()->get_environment("EAWR_STAYOUT_ORDER_PROOF").is_empty()) return;
+    stayout_proof_sent = true;
+    const auto selected = galactic_view::space_proof_route(*frame.latest, galaxy->local.player, neutral_owner);
+    if (!selected) { UtilityFunctions::print("EAWR-STAYOUT proof order: no route for the local player"); return; }
+    std::string route;
+    for (const auto planet : selected->path) route += (route.empty() ? "" : "->") + std::to_string(planet);
+    const sim::galactic::MoveFleet move{selected->fleet, selected->path, {}};
+    const auto reason = stayout_lock_reason(move);
+    UtilityFunctions::print(String::utf8(("EAWR-STAYOUT proof order: fleet=" + std::to_string(selected->fleet) + " path=" + route
+        + " session_tick=" + std::to_string(frame.session_tick) + " refused=" + (reason ? *reason : std::string("no"))).c_str()));
+    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, move, {}});
 }
 
 bool GalacticMode::State::service_space_cycle_proof() {
@@ -415,13 +481,16 @@ bool GalacticMode::State::process_battle_transition(double delta) {
     }
     sync_battle_viewport();
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
+    sync_watch_navigation(frame);
     if (const auto error = game->failure()) {
         failure = core::format_diagnostic(*error);
         release_battle_presentation();
         return false;
     }
-    if (conflict && frame.result && frame.result->conflict == conflict) {
+    if ((conflict || failed_presentation_conflict) && frame.result
+        && frame.result->conflict == (conflict ? conflict : failed_presentation_conflict)) {
         release_battle_presentation();
+        failed_presentation_conflict = 0;
         if (!refresh_game()) return false;
         apply_camera();
         submit();
@@ -440,6 +509,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         return false;
     }
     if (!frame.conflict) {
+        if (!frame.pending_conflict && watch_conflict) { watch_conflict = 0; watching_battle = false; }
         if (returned && frames - returned_frame >= 120
             && std::chrono::steady_clock::now() - returned_at >= std::chrono::seconds(3)) {
             return_memory = OS::get_singleton()->get_static_memory_usage();
@@ -457,11 +527,16 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         if (conflict) release_battle_presentation();
         return false;
     }
+    if (failed_presentation_conflict == frame.conflict->id) return false;
     // #8082: a seat whose side took the spectate role has no battle player but still joins the battle, read-only, through
     // the agreed observer perspective. Any other seat without a battle player (a pending role included) stays on the galaxy.
     // #8182: that read-only view never selects or orders (battle_seat_view.hpp).
-    const auto seat_view = eawr::viewer::galactic::battle_seat_view(frame, sim::SeatId{galaxy->local.seat});
-    if (!seat_view.enter) return false;
+    const auto seat_view = eawr::viewer::galactic::battle_seat_view(frame, sim::SeatId{galaxy->local.seat},
+        watching_battle && watch_conflict == frame.conflict->id);
+    if (!seat_view.enter) {
+        if (conflict) release_battle_presentation();
+        return false;
+    }
     const bool spectating = !seat_view.commandable;
     const sim::tactical::PlayerId view_player = seat_view.view_player;
     if (frame.conflict->layer != campaign::BattleLayer::space) {
@@ -471,6 +546,13 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         return false;
     }
     const auto preparation = game->loading(sim::SeatId{galaxy->local.seat});
+    const auto report_ready = [&] {
+        game->battle_ready(conflict);
+        if (const auto ready = platform::battle_ready_order(game->frame(sim::SeatId{galaxy->local.seat}), sim::SeatId{galaxy->local.seat}, conflict)) {
+            game->submit(*ready);
+            UtilityFunctions::print("EAWR-RG report conflict=", conflict, " wall=", wall_clock_ms(), " delay_ms=", static_cast<int64_t>(options.battle_ready_delay_ms));
+        }
+    };
     if (!conflict) {
         if (!filesystem || !audio_catalog) {
             failure = "Space battle presentation requires installed content";
@@ -593,7 +675,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
             if (loading_frames == 2 && !options.space_cycle_proof.empty()) capture_space_cycle_stage("loading");
             return true;
         }
-        const auto feed = game->battle_feed(conflict, sim::SeatId{galaxy->local.seat});
+        const auto feed = game->battle_feed(conflict, sim::SeatId{galaxy->local.seat}, spectating);
         const auto seat = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
             [&](const auto& binding) { return binding.seat == sim::SeatId{galaxy->local.seat}; });
         if (!feed || seat == frame.conflict->seats.end() || (seat->player == 0 && !spectating)) {
@@ -609,19 +691,22 @@ bool GalacticMode::State::process_battle_transition(double delta) {
             [&](const auto& row) { return row.id == frame.conflict->planet; });
         if (planet != metadata.planets.end()) map.campaign_planet = planet->name;
         map.corruption_mission = frame.conflict->corruption_mission;
+        // #9404: a campaign battle shows the Mission Objectives panel; its primary line depends on the layer and the local side.
+        map.campaign_objective = MapMode::Options::CampaignObjective{frame.conflict->layer == campaign::BattleLayer::space,
+            frame.conflict->defender == galaxy->local.player};
         map.populate = true; map.interactive = true;
         map.content = battle_content;
         map.shaders = shaders; // The session's cache: the battle reuses the galaxy's programs instead of compiling its own.
         map.loading = loading;
         // WGP-112/114: only solo campaign completion waits for player Begin.
-        map.loading_begin_barrier = std::count_if(metadata.seats.begin(), metadata.seats.end(),
+        map.loading_begin_barrier = !spectating && std::count_if(metadata.seats.begin(), metadata.seats.end(),
             [](const auto& binding) { return binding.active && binding.human; }) == 1;
         const bool begin_barrier = map.loading_begin_barrier;
         map.borrowed_battle = prepared; map.borrowed_feed = feed;
         map.borrowed_player = view_player;
         map.borrowed_view_only = spectating; // #8182: watched only, no orders or order controls
         map.controller_seat = sim::SeatId{galaxy->local.seat};
-        if (frame.latest) copy_colour_roster(map, *frame.latest);
+        if (frame.latest) { copy_colour_roster(map, *frame.latest); map.colour_looks = match_colour_looks(map.colour_seats); }
         for (const auto& identity : options.lan_players)
             map.controller_names.emplace_back(identity.seat, identity.player);
         map.observer_multiplayer = options.lan_match != nullptr;
@@ -667,32 +752,66 @@ bool GalacticMode::State::process_battle_transition(double delta) {
             release_battle_presentation();
             return false;
         }
-        if (!build_retreat_controls()) {
+        if (!spectating && !build_retreat_controls()) {
             release_battle_presentation();
             return false;
         }
         battle_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
         if (!begin_barrier) loading->dismiss();
         child_ready_tick = feed->completed_tick();
-        game->battle_ready(conflict);
+        // #8449: test fixtures can make this seat the slow loader; the all-peers-ready gate then holds every peer's tick zero.
+        if (!spectating) {
+            if (options.battle_ready_delay_ms)
+                battle_ready_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.battle_ready_delay_ms);
+            else report_ready();
+        }
         tactical_host->set_name("CampaignSpaceBattleReady");
         if (audio) audio->tactical();
         UtilityFunctions::print("EAWR campaign battle: ready conflict=", conflict, " utc=", String(galactic_view::vote_trace_utc().c_str()));
         return true;
     }
+    if (battle_ready_due && std::chrono::steady_clock::now() >= *battle_ready_due) {
+        battle_ready_due.reset();
+        report_ready();
+    }
+    // #8449: the gate release, observed once per conflict (the wall time of the first frame that sees the gate decided).
+    if (ready_gate_logged_conflict != conflict && frame.battle_join && frame.battle_join->conflict == conflict
+        && frame.battle_join->ready_resolved) {
+        ready_gate_logged_conflict = conflict;
+        UtilityFunctions::print("EAWR-RG released conflict=", conflict, " wall=", wall_clock_ms(),
+            " session_tick=", static_cast<int64_t>(frame.session_tick));
+    }
     if (loading && loading->shown() && loading->ready_for_begin()) {
         ++begin_wait_frames;
         if (frame.battle) begin_wait_last_tick = frame.battle->completed_tick();
     }
-    if (const auto ended = tactical->process(delta); ended && *ended != 0) {
-        failure = "Space battle presentation failed on " + frame.conflict->map_identity;
+    // The opt-in cycle proof exercises the same recovery branch after issuing a real battle order.
+    const bool forced_failure = options.space_cycle_proof == "loss" && proof_attack_issued
+        && OS::get_singleton()->has_environment("EAWR_TEST_GC_PRESENTATION_FAILURE");
+    const auto ended = forced_failure ? std::optional<int>{2} : tactical->process(delta);
+    if (ended && *ended != 0) {
+        const auto diagnostic = "Space battle presentation failed on " + frame.conflict->map_identity + ": "
+            + (forced_failure ? std::string("forced presentation failure") : std::string(tactical->failure()));
+        failed_presentation_conflict = conflict;
+        UtilityFunctions::push_warning(String::utf8(diagnostic.c_str()));
+        release_battle_presentation();
+        refuse_hero_ability(diagnostic);
+        return false;
+    } else if (ended && *ended == 0 && (!frame.conflict || frame.conflict->id != conflict)) {
+        // #8449 (review nit A): the view left the battle cleanly (its feed's conflict is no longer the active one: the host
+        // finished it first, or a newer result replaced it) and there is no result for it to return through. Back to the
+        // galaxy at once instead of staying on a released view. A normal quit from the results keeps its conflict until the
+        // return tick, so it never takes this path.
+        UtilityFunctions::print("EAWR campaign battle: left conflict=", conflict, " (no longer active)");
         release_battle_presentation();
         return false;
     }
     combined_memory = std::max(combined_memory, OS::get_singleton()->get_static_memory_usage());
     combined_video_memory = std::max(combined_video_memory, video_memory());
-    service_retreat_controls();
-    service_arrival_cinematic();
+    if (!spectating) {
+        service_retreat_controls();
+        service_arrival_cinematic();
+    }
     if (campaign_briefing && frame.battle) {
         campaign::SpaceBriefingGate gate;
         gate.enabled = campaign_briefing->enabled;
@@ -943,13 +1062,15 @@ bool GalacticMode::State::process_handoff(double delta) {
         map.interactive = true;
         map.content = battle_content;
         map.shaders = shaders;
+        map.campaign_objective = MapMode::Options::CampaignObjective{entry->layer == campaign::BattleLayer::space,
+            entry->defender == galaxy->local.player}; // #9404
         // The handoff owns its loading screen. MapMode's externally supplied
         // screen requires a manual Begin, while this transition begins on ready.
         map.borrowed_battle = prepared;
         map.borrowed_feed = feed;
         map.borrowed_player = battle_player;
         map.controller_seat = sim::SeatId{galaxy->local.seat};
-        if (handoff_frame.latest) copy_colour_roster(map, *handoff_frame.latest);
+        if (handoff_frame.latest) { copy_colour_roster(map, *handoff_frame.latest); map.colour_looks = match_colour_looks(map.colour_seats); }
         for (const auto& identity : options.lan_players)
             map.controller_names.emplace_back(identity.seat, identity.player);
         if (options.lan_match) map.shared_pause_notice = [match = options.lan_match, players = options.lan_players,
@@ -992,6 +1113,8 @@ bool GalacticMode::State::process_handoff(double delta) {
             feed->submit({unit.owner, {unit.entity_id}, sim::tactical::DamagePayload{
                 sim::math::Fixed::from_integer(1'000'000).value(), 0xffffffffU}, options.battle_frames});
         game->battle_ready(conflict);
+        if (const auto ready = platform::battle_ready_order(game->frame(sim::SeatId{galaxy->local.seat}), sim::SeatId{galaxy->local.seat}, conflict))
+            game->submit(*ready); // #8449
         UtilityFunctions::print("EAWR handoff phase: tactical-ready cycle=", cycle + 1);
         return true;
     }

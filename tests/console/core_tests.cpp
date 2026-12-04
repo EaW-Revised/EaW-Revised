@@ -33,7 +33,7 @@ int main() {
     check(find_command(aliases, "$")->name == "money", "RCC alias money");
     check(find_command(aliases, "techlevel")->name == "tech", "RCC alias tech");
     check(find_command(aliases, "REVEALALL")->name == "reveal", "RCC alias reveal all");
-    check(find_command(aliases, "viewall")->name == "reveal", "RCC alias view all");
+    check(!find_command(aliases, "viewall"), "RCC-096 distinct diagnostic view is unavailable");
     check(!find_command(aliases, "techleve") && !find_command(aliases, "unknown"), "RCC exact names");
     check(find_command(core_commands(), "FPS")->name == "fps" && find_command(core_commands(), "?")->name == "help", "RCC core names");
     const std::vector<Command> battle_aliases{
@@ -41,10 +41,23 @@ int main() {
         {"reveal", {}, {}, "help", 10, CommandKind::local, {}},
         {"kill", {}, {}, "help", 10, CommandKind::local, {}}};
     check(find_command(battle_aliases, "$")->name == "money", "RCC-014 battle alias");
-    check(find_command(battle_aliases, "viewall")->name == "reveal", "RCC-096 battle alias");
+    check(!find_command(battle_aliases, "viewall"), "RCC-096 is not battle reveal");
     check(find_command(battle_aliases, "KILL")->name == "kill", "RCC battle kill");
     check(find_command(battle_aliases, "RevealAll")->name == "reveal", "RCC-111 battle reveal alias");
     check(!find_command(battle_aliases, "TechLevel"), "RCC galaxy-only tech alias");
+    const auto factions = faction_hints({{1, "Empire"}, {2, "Rebel Alliance"}, {3, "Remnant"}, {4, "Empty"}});
+    check(factions.size() == 4 && factions[1].display == "2 Rebel Alliance", "faction hint labels");
+    check(faction_echo({3, "Remnant"}) == "Remnant (p3)", "faction echo");
+    struct Factions final : NameIndex {
+        std::vector<Name> rows;
+        std::vector<Name> names(ArgumentType) const override { return rows; }
+    } faction_index;
+    faction_index.rows = factions;
+    const Command faction_command{"owner", {}, {{"faction", ArgumentType::faction, false, ""}}, "help", 4, CommandKind::local, {}};
+    check(parse_arguments(faction_command, {"1"}, faction_index).values[0].id == 1, "faction number");
+    check(parse_arguments(faction_command, {"empi"}, faction_index).values[0].id == 1, "faction prefix");
+    check(parse_arguments(faction_command, {"re"}, faction_index).suggestions.size() == 2, "ambiguous faction prefix");
+    check(parse_arguments(faction_command, {"4"}, faction_index).values[0].id == 4, "empty faction slot");
     Index index;
     Registry registry;
     for (const auto& command : core_commands()) check(registry.add(command), "register core command");

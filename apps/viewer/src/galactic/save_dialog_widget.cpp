@@ -202,6 +202,8 @@ bool GalacticSaveControls::prepare_options(const bool finish) {
         screen_options.gameplay_committed = [this](const presentation::ui::GameplaySettings& before,
                                                    const presentation::ui::GameplaySettings& after) {
             state_.apply_options_galactic_speed(before.strategic_speed, after.strategic_speed);
+            if (before.simplified_faction_colours != after.simplified_faction_colours)
+                state_.apply_options_faction_colours();
         };
         screen->begin_build(std::move(screen_options));
         options_ = screen; options_id_ = static_cast<int64_t>(screen->get_instance_id());

@@ -109,6 +109,8 @@ public:
                std::vector<LiveSessionView::AbilityClick> ability_clicks, const FixedCamera& camera, double delta,
                std::vector<LiveSessionView::ReinforcementFeedback> reinforcement_feedback = {});
     void frame_combat(const LiveSessionView& live, std::vector<BattleEffects::TerminalSound> terminal_sounds = {});
+    void script_sound(const platform::LivePresentationCall& call);
+    void add_script_sound_drops(std::uint64_t count) { script_sound_drops_ += count; }
     void release();
     // RP-05: the local player pressed the retreat button and the request was refused.
     void retreat_refused(sim::tactical::RetreatRefusal refusal);
@@ -355,6 +357,7 @@ private:
         bool hidden{};
         const audio::SfxEvent* event{};
         double distance_floor{};  // PA-01: linear floor of the distance law, 0 = none
+        double volume_multiplier{1.0};
     };
     std::map<audio::EventQueue::Handle, EventState> event_states_;
     std::set<sim::EntityId> silent_sources_;
@@ -581,7 +584,7 @@ private:
     double audio_publish_ms_{}, audio_blocked_ms_{};
     struct AsyncPrepare;
     std::shared_ptr<AsyncPrepare> async_prepare_;
-    std::uint64_t audio_worker_count_{}, deferred_audio_requests_{}, audio_queue_retries_{};
+    std::uint64_t audio_worker_count_{}, deferred_audio_requests_{}, audio_queue_retries_{}, script_sound_drops_{};
 
     std::vector<audio::MusicEvent> music_events_;
     std::vector<audio::Field> tactical_music_fields_;
@@ -808,6 +811,10 @@ private:
     PressureEvent& pressure_event(const audio::SfxEvent& event);
     void note_pressure_cut(std::size_t voice, bool stolen, const audio::SfxEvent* by = nullptr);
     void meter_buses();
+    void update_voice_gain(); // BA-94: the SFX bus's gain follows the 3D voices in use
+    double voice_gain_db_{};
+    double voice_gain_clock_{};
+    bool voice_gain_started_{};
     // --eawr-perf-trace state: laps partition frame() in call order (SumLapTimer, null slots when off).
     bool trace_{};
     std::array<double, audio_trace::lap_count> trace_laps_{};

@@ -92,8 +92,13 @@ std::optional<Semantic> numeric_semantic(const assets::EffectType& parameter_typ
         return core::iequals(item.name, parameter_type.semantic);
     });
     if (found == semantics.end()) fail(diagnostic_codes::unsupported, "used engine semantic is unsupported");
-    if (numeric_shape.kind != EffectValueKind::floating || numeric_shape.rows != found->rows
-        || numeric_shape.columns != found->columns || numeric_shape.elements != found->elements)
+    // A single vector may be declared narrower than the engine input (FOG_VALS and DISTANCE_FADE_VALS are float2 in the
+    // effects, the light object vector float3): the parameter takes the leading components, as a constant register
+    // upload of a shorter vector does. Anything else must match the engine input exactly.
+    const bool narrower_vector = numeric_shape.rows == 1U && found->rows == 1U && numeric_shape.elements == 1U
+        && found->elements == 1U && numeric_shape.columns >= 1U && numeric_shape.columns <= found->columns;
+    if (numeric_shape.kind != EffectValueKind::floating || numeric_shape.rows != found->rows || numeric_shape.elements != found->elements
+        || (numeric_shape.columns != found->columns && !narrower_vector))
         fail(diagnostic_codes::descriptor, "engine semantic has an incompatible numeric shape");
     return *found;
 }

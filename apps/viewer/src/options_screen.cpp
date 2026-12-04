@@ -5,6 +5,7 @@
 #include "eawr/presentation/ui/build_tray_files.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
 #include "dialog_rectangles.hpp"
+#include "key_map_input.hpp"
 
 #include "render_profile_viewport.hpp"
 #include "viewer_path.hpp"
@@ -28,6 +29,9 @@
 
 #include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/global_constants.hpp>
+#include <godot_cpp/classes/input_event_action.hpp>
+#include <godot_cpp/classes/input_event_joypad_button.hpp>
+#include <godot_cpp/classes/input_event_joypad_motion.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
@@ -140,6 +144,59 @@ constexpr PageInfo pages[] = {
 
 constexpr int keyboard_page_count = 5;
 
+// A thin hidden outline around a control: keyboard focus, a key row waiting for its key, a shared chord. Drawn by this screen
+// so the shared kit's look is untouched; the caller shows it by name.
+[[nodiscard]] Control* add_outline(Control& control, const char* name, const Color& colour) {
+    auto* outline = memnew(Control);
+    outline->set_name(name);
+    outline->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+    control.add_child(outline);
+    outline->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
+    outline->set_visible(false);
+    for (int edge = 0; edge < 4; ++edge) {
+        auto* line = memnew(ColorRect);
+        line->set_color(colour);
+        line->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        outline->add_child(line);
+        const bool horizontal = edge < 2;
+        line->set_anchor(SIDE_LEFT, edge == 3 ? 1.0F : 0.0F);
+        line->set_anchor(SIDE_TOP, edge == 1 ? 1.0F : 0.0F);
+        line->set_anchor(SIDE_RIGHT, horizontal || edge == 3 ? 1.0F : 0.0F);
+        line->set_anchor(SIDE_BOTTOM, !horizontal || edge == 1 ? 1.0F : 0.0F);
+        line->set_offset(SIDE_LEFT, edge == 3 ? -2.0F : 0.0F);
+        line->set_offset(SIDE_TOP, edge == 1 ? -2.0F : 0.0F);
+        line->set_offset(SIDE_RIGHT, edge == 2 ? 2.0F : 0.0F);
+        line->set_offset(SIDE_BOTTOM, edge == 0 ? 2.0F : 0.0F);
+    }
+    return outline;
+}
+
+// A control's rectangle in viewport pixels, through the frame's scale (a page fitted into a small window is scaled).
+[[nodiscard]] Rect2 viewport_rect(const Control& control) {
+    return control.get_global_transform().xform(Rect2(Vector2(), control.get_size()));
+}
+
+// "GROUP_1_SELECT" as "Group 1 Select": a key row's name in the status line (the row's own caption is a separate label).
+[[nodiscard]] std::string command_caption(const std::string_view command) {
+    std::string caption(command);
+    bool word_start = true;
+    for (char& c : caption) {
+        if (c == '_') { c = ' '; word_start = true; continue; }
+        c = word_start ? c : static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        word_start = false;
+    }
+    return caption;
+}
+
+// KM-B4: what a project key is called when a row's chord is refused for it.
+[[nodiscard]] std::string project_key_caption(const std::string_view command) {
+    if (command == model::selection_commands[0]) return "Select own units";
+    if (command == model::selection_commands[1]) return "Select own units on screen";
+    if (command == model::build_tray_command) return "the galactic build tray";
+    if (command == model::console_command) return "the developer console";
+    return command_caption(command);
+}
+
 // A page's gadgets that retail hides or this screen leaves to the menu around it.
 [[nodiscard]] bool hidden_gadget(const std::string& id) {
     return id == "IDC_DIALOG_CLOSE_BUTTON" || id == "IDC_MENU_CREDITS" || id == "IDC_MENU_PETRO_LOGO"
@@ -181,6 +238,8 @@ struct EawrOptionsScreen::PageState final {
     std::optional<BuiltDialog> dialog;
     std::map<std::string, Control*> controls;
     std::map<std::string, Control*> focus_outlines;
+    std::map<std::string, Control*> armed_outlines;   // a key row waiting for its key (#9031 PR 3)
+    std::map<std::string, Control*> warning_outlines; // a key row sharing its chord with another command (KM-I6)
     std::map<std::string, std::string> reasons; // disabled controls and why
     std::vector<model::DisplaySize> sizes;      // the video page's list
     model::DisplaySize selected_size;
@@ -457,7 +516,6 @@ void EawrOptionsScreen::show(Node& parent, const Page start) {
     parent.add_child(this);
     set_visible(true);
     shown_ = true;
-    set_process(true);
     set_process_input(true);
     draft_ = committed_;
     page_ = start;
@@ -538,7 +596,6 @@ void EawrOptionsScreen::close_screen() {
         resize_connected_ = false;
     }
     set_process_input(false);
-    set_process(false);
     clear_page();
     set_visible(false);
     if (Node* parent = get_parent()) parent->remove_child(this);
@@ -546,7 +603,10 @@ void EawrOptionsScreen::close_screen() {
 }
 
 void EawrOptionsScreen::rebuild_page() {
-    if (page_ != Page::keyboard) capturing_.reset(); // a waiting binding capture never outlives its page
+    if (page_ != Page::keyboard) { // a waiting binding capture never outlives its page
+        capturing_.reset();
+        row_capture_.clear();
+    }
     clear_page();
     Resources& resources = *resources_;
     state_ = std::make_unique<PageState>();
@@ -846,14 +906,11 @@ void EawrOptionsScreen::rebuild_page() {
             check.id_name = "IDC_GALACTIC_BUILD_TRAY";
             check.text = "TEXT_EAWR_GALACTIC_BUILD_TRAY"; check.rect.y = 246;
             performance.controls.push_back(check);
-            check.id_name = "IDC_PLANET_NAME_BACKING";
-            check.text = "TEXT_EAWR_PLANET_NAME_BACKING"; check.rect.y = 278;
-            performance.controls.push_back(check);
             // DC-2: the Developer console check sits at 278; the colours row and everything under it move down one row.
             check.id_name = "IDC_DEVELOPER_CONSOLE";
-            check.text = "TEXT_EAWR_DEVELOPER_CONSOLE"; check.rect.y = 310;
+            check.text = "TEXT_EAWR_DEVELOPER_CONSOLE"; check.rect.y = 278;
             performance.controls.push_back(check);
-            constexpr int console_row = 64;
+            constexpr int console_row = 32;
             int colours_y = 278 + console_row;
             int colours_label_y = 280 + console_row;
             if (auto layout = eawr::data::load_document(*resources.filesystem, "data/xml/RevisedTweaks.xml")) {
@@ -934,6 +991,10 @@ void EawrOptionsScreen::rebuild_page() {
         add("LTEXT", "IDC_ONLINE_SERVICE_ERROR", "", row, true);
         service.controls.back().rect.height = height / 6;
     }
+    if (page_ == Page::hub && options_.context == Context::main_menu) {
+        // Owner 12-01: no in-game Mods page. Keep all other authored entries.
+        std::erase_if(service.controls, [](const auto& control) { return control.id_name == "IDC_MAIN_OPTIONS_MODS"; });
+    }
     state.dialog.emplace(build_dialog(service, *resources.theme_model, resources.text ? &*resources.text : nullptr, placement, page_ == Page::network || page_ == Page::video || page_ == Page::performance || page_ == Page::tweaks || page_ == Page::keyboard));
     root->add_child(state.dialog->frame);
     for (BuiltGadget& gadget : state.dialog->gadgets) {
@@ -976,32 +1037,22 @@ void EawrOptionsScreen::rebuild_page() {
             }
             gadget.control->set_size(Vector2(static_cast<float>(gadget.rect.width), static_cast<float>(gadget.rect.height)));
         }
-        // Options Tweaks supports ordinary keyboard focus as well as pointer input.
-        if (((page_ == Page::tweaks || page_ == Page::audio) && (gadget.kind == "button" || gadget.kind == "check" || gadget.kind == "combo"))
+        // Options Tweaks supports ordinary keyboard focus as well as pointer input. #9031 PR 3: so do the keyboard pages' own
+        // buttons and the key rows that can be edited (a row the table gives no consumer to takes no focus: nothing to do there).
+        const model::OptionStatus* gadget_status = model::find_option_status(gadget.id);
+        const bool editable_key_row = page_ == Page::keyboard && gadget.kind == "edit"
+            && model::find_key_command_by_gadget(gadget.id) != nullptr && gadget_status != nullptr && gadget_status->honoured;
+        if (((page_ == Page::tweaks || page_ == Page::audio || page_ == Page::keyboard)
+                && (gadget.kind == "button" || gadget.kind == "check" || gadget.kind == "combo"))
+            || editable_key_row
             || (page_ == Page::hub && (gadget.id == "IDC_MAIN_OPTIONS_TWEAKS" || gadget.id == "IDC_IN_GAME_OPTIONS_TWEAKS"))) {
             gadget.control->set_focus_mode(Control::FOCUS_ALL);
             // A thin outline makes keyboard focus visible without changing the shared kit.
-            auto* outline = memnew(Control);
-            outline->set_name("TweaksFocusOutline");
-            outline->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-            gadget.control->add_child(outline);
-            outline->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
-            outline->set_visible(false);
-            state.focus_outlines[gadget.id] = outline;
-            for (int edge = 0; edge < 4; ++edge) {
-                auto* line = memnew(ColorRect);
-                line->set_color(Color(1.0F, 0.85F, 0.3F, 1.0F));
-                line->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-                outline->add_child(line);
-                const bool horizontal = edge < 2;
-                line->set_anchor(SIDE_LEFT, edge == 3 ? 1.0F : 0.0F);
-                line->set_anchor(SIDE_TOP, edge == 1 ? 1.0F : 0.0F);
-                line->set_anchor(SIDE_RIGHT, horizontal || edge == 3 ? 1.0F : 0.0F);
-                line->set_anchor(SIDE_BOTTOM, !horizontal || edge == 1 ? 1.0F : 0.0F);
-                line->set_offset(SIDE_LEFT, edge == 3 ? -2.0F : 0.0F);
-                line->set_offset(SIDE_TOP, edge == 1 ? -2.0F : 0.0F);
-                line->set_offset(SIDE_RIGHT, edge == 2 ? 2.0F : 0.0F);
-                line->set_offset(SIDE_BOTTOM, edge == 0 ? 2.0F : 0.0F);
+            state.focus_outlines[gadget.id] = add_outline(*gadget.control, "TweaksFocusOutline", Color(1.0F, 0.85F, 0.3F, 1.0F));
+            if (editable_key_row) {
+                // A row waiting for its key is outlined white; one sharing its chord with another command, orange (KM-I6).
+                state.armed_outlines[gadget.id] = add_outline(*gadget.control, "KeyRowArmedOutline", Color(1.0F, 1.0F, 1.0F, 1.0F));
+                state.warning_outlines[gadget.id] = add_outline(*gadget.control, "KeyRowWarningOutline", Color(1.0F, 0.45F, 0.1F, 1.0F));
             }
             gadget.control->connect("focus_entered", callable_mp(this, &EawrOptionsScreen::on_focus_changed).bind(text(gadget.id), true));
             gadget.control->connect("focus_exited", callable_mp(this, &EawrOptionsScreen::on_focus_changed).bind(text(gadget.id), false));
@@ -1137,6 +1188,13 @@ void EawrOptionsScreen::rebuild_page() {
             frame->set_position((size - frame_size * fit) / 2.0F);
         }
     }
+    // A control that had the keyboard focus before the rebuild gets it back (a page switch, Restore).
+    if (!pending_focus_.empty()) {
+        const auto found = state.controls.find(pending_focus_);
+        if (found != state.controls.end() && found->second != nullptr && found->second->get_focus_mode() != Control::FOCUS_NONE)
+            found->second->call_deferred("grab_focus");
+        pending_focus_.clear();
+    }
 }
 
 void EawrOptionsScreen::disable(Control& control, const std::string& id, const std::string& reason) {
@@ -1202,6 +1260,16 @@ void EawrOptionsScreen::wire_page() {
         if (const model::OptionStatus* status = model::find_option_status(gadget.id);
             status != nullptr && !status->honoured) {
             disable(*control, gadget.id, std::string(status->reason));
+            if (gadget.kind == "edit") control->set_focus_mode(Control::FOCUS_NONE); // a row with nothing behind it is skipped
+        } else if (page_ == Page::keyboard && gadget.kind == "edit" && model::find_key_command_by_gadget(gadget.id) != nullptr) {
+            // A key row is a read-only box that arms on a click or Enter; the key it waits for is never typed into it.
+            if (auto* edit = Object::cast_to<LineEdit>(control)) {
+                edit->set_editable(false);
+                edit->set_context_menu_enabled(false);
+                edit->set_selecting_enabled(false);
+                edit->set_virtual_keyboard_enabled(false);
+                edit->set_default_cursor_shape(Control::CURSOR_POINTING_HAND);
+            }
         }
     }
     const auto slider = [&](const char* id) { return Object::cast_to<EawrUiSlider>(state.controls[id]); };
@@ -1210,13 +1278,6 @@ void EawrOptionsScreen::wire_page() {
 
     switch (page_) {
     case Page::hub:
-        if (has("IDC_MAIN_OPTIONS_MODS")) {
-            Control* mods = state.controls["IDC_MAIN_OPTIONS_MODS"];
-            // Retail shows the entry unless a mod removes the mods dialog (MNU-10). Its caption is the
-            // executable's built-in "Mods"; the page itself is a separate feature, so it is disabled.
-            if (resources_->catalog->script.find("IDD_SELECT_MOD_DIALOG") == nullptr) mods->set_visible(false);
-            else disable(*mods, "IDC_MAIN_OPTIONS_MODS", "The mods page is not built yet.");
-        }
         break;
     case Page::game_menu:
         // MNU-19: Save and Load are available when the battle supplies their callbacks.
@@ -1272,13 +1333,11 @@ void EawrOptionsScreen::wire_page() {
                 const char* key = battle_audio_hint_keys[static_cast<std::size_t>(i)];
                 combo->get_popup()->set_item_tooltip(i, caption(key, key));
             }
-            combo->get_popup()->connect("id_focused", callable_mp(this, &EawrOptionsScreen::on_battle_audio_choice_focused));
-            combo->get_popup()->connect("popup_hide", callable_mp(this, &EawrOptionsScreen::on_battle_audio_popup_closed));
             if (auto* hint = Object::cast_to<EawrUiLabel>(state.controls["IDC_BATTLE_AUDIO_VOICES_HINT"])) {
+                hint->set_text(caption("TEXT_EAWR_BATTLE_AUDIO_APPLIES", "Applies next battle."));
                 hint->set_wrap(true);
                 hint->set_clip_contents(true);
             }
-            on_battle_audio_choice_focused(model::battle_audio_choice_index(draft_.gameplay.battle_audio_voices));
         }
         break;
     }
@@ -1408,7 +1467,6 @@ void EawrOptionsScreen::wire_page() {
         if (has("IDC_SPACE_PAUSES_GALACTIC")) check("IDC_SPACE_PAUSES_GALACTIC")->set_pressed_no_signal(draft_.gameplay.space_pauses_galactic);
         if (has("IDC_DEVELOPER_CONSOLE")) check("IDC_DEVELOPER_CONSOLE")->set_pressed_no_signal(draft_.gameplay.developer_console);
         if (has("IDC_GALACTIC_BUILD_TRAY")) check("IDC_GALACTIC_BUILD_TRAY")->set_pressed_no_signal(model::galactic_build_tray_enabled(draft_.gameplay, draft_.galactic_build_tray_layer_default));
-        if (has("IDC_PLANET_NAME_BACKING")) check("IDC_PLANET_NAME_BACKING")->set_pressed_no_signal(draft_.gameplay.planet_name_backing);
         if (has("IDC_ANIMATED_LOADING_BACKGROUND")) check("IDC_ANIMATED_LOADING_BACKGROUND")->set_pressed_no_signal(draft_.gameplay.animated_loading_background);
         if (has("IDC_HOVER_OWNER_NAMES")) check("IDC_HOVER_OWNER_NAMES")->set_pressed_no_signal(model::hover_owner_names_enabled(draft_.gameplay, options_.multiplayer));
         if (has("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")) check("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")->set_pressed_no_signal(draft_.gameplay.reinforcement_areas_only_while_placing);
@@ -1514,20 +1572,9 @@ void EawrOptionsScreen::wire_page() {
             combo->add_item("Arrows (default, retail)");
             combo->add_item("WASD (ZQSD on AZERTY)");
             combo->select(draft_.camera_wasd ? 1 : 0);
-            combo->set_tooltip_text(text(camera_keys_help(draft_.camera_wasd)));
+            combo->set_tooltip_text(text(camera_keys_help(draft_)));
         }
-        if (auto* apply = Object::cast_to<BaseButton>(state.controls["IDC_APPLY"])) {
-            apply->set_disabled(draft_.camera_wasd == committed_.camera_wasd && draft_.keys == committed_.keys);
-        }
-        for (BuiltGadget& gadget : state.dialog->gadgets) {
-            if (gadget.control == nullptr) continue;
-            if (auto* edit = Object::cast_to<LineEdit>(gadget.control)) {
-                const auto override_it = draft_.keys.find(gadget.id.substr(9)); // after IDC_EDIT_
-                const std::string_view key = override_it != draft_.keys.end()
-                    ? std::string_view(override_it->second) : model::project_key_for(gadget.id, draft_.camera_wasd);
-                edit->set_text(text(keyboard_key_label(key)));
-            }
-        }
+        sync_key_rows(); // the rows' keys, warnings and armed row, the status line and Accept's gate
         for (int number = 1; number <= keyboard_page_count; ++number) {
             const std::string id = "IDC_KEYBOARD_OPTIONS_" + std::to_string(number);
             if (has(id.c_str())) {
@@ -1585,36 +1632,6 @@ void EawrOptionsScreen::wire_page() {
 
 // --- Signals -------------------------------------------------------------------------------
 
-void EawrOptionsScreen::on_battle_audio_choice_focused(const int64_t index) {
-    if (!state_ || index < 0 || index >= model::battle_audio_voice_choices) return;
-    const auto found = state_->controls.find("IDC_BATTLE_AUDIO_VOICES_HINT");
-    const auto combo_it = state_->controls.find("IDC_BATTLE_AUDIO_VOICES");
-    if (found == state_->controls.end() || combo_it == state_->controls.end()) return;
-    auto* hint = Object::cast_to<EawrUiLabel>(found->second);
-    auto* combo = Object::cast_to<EawrUiCombo>(combo_it->second);
-    if (hint && combo) {
-        const String value = combo->get_popup()->get_item_tooltip(static_cast<int>(index));
-        if (hint->get_text() != value) hint->set_text(value);
-    }
-}
-
-void EawrOptionsScreen::_process(double) {
-    if (!shown_ || page_ != Page::audio || !state_) return;
-    const auto found = state_->controls.find("IDC_BATTLE_AUDIO_VOICES");
-    if (found == state_->controls.end()) return;
-    auto* combo = Object::cast_to<EawrUiCombo>(found->second);
-    if (combo && combo->get_popup()->is_visible()) {
-        on_battle_audio_choice_focused(combo->get_popup()->get_focused_item());
-    }
-}
-
-void EawrOptionsScreen::on_battle_audio_popup_closed() {
-    if (!state_) return;
-    const auto found = state_->controls.find("IDC_BATTLE_AUDIO_VOICES");
-    if (found == state_->controls.end()) return;
-    if (auto* combo = Object::cast_to<EawrUiCombo>(found->second)) on_battle_audio_choice_focused(combo->get_selected());
-}
-
 void EawrOptionsScreen::update_advanced_dirty() {
     dirty_ = draft_.video.detail[model::detail_slot_particle] != committed_.video.detail[model::detail_slot_particle]
         || draft_.video.detail[model::detail_slot_heat] != committed_.video.detail[model::detail_slot_heat];
@@ -1636,7 +1653,6 @@ void EawrOptionsScreen::update_tweaks_dirty() {
         || draft_.gameplay.developer_console != committed_.gameplay.developer_console
         || draft_.gameplay.gc_battle_colours != committed_.gameplay.gc_battle_colours
         || draft_.gameplay.unit_icon_colours != committed_.gameplay.unit_icon_colours
-        || draft_.gameplay.planet_name_backing != committed_.gameplay.planet_name_backing
         || draft_.gameplay.galactic_build_tray != committed_.gameplay.galactic_build_tray
         || draft_.gameplay.animated_loading_background != committed_.gameplay.animated_loading_background
         || draft_.gameplay.hover_owner_names != committed_.gameplay.hover_owner_names
@@ -1659,6 +1675,9 @@ void EawrOptionsScreen::on_toggled(const bool pressed, String id) {
         const int number = name.back() - '0';
         if (number >= 1 && number <= keyboard_page_count && number != keyboard_page_) {
             keyboard_page_ = number;
+            row_capture_.clear(); // the draft is kept across the five pages (KM-M3); a waiting row is not
+            selection_message_.clear();
+            pending_focus_ = name;
             rebuild_page();
         } else if (auto* radio = Object::cast_to<EawrUiCheck>(state_->controls[name])) {
             radio->set_pressed_no_signal(true); // the shown page's own button stays on
@@ -1671,12 +1690,11 @@ void EawrOptionsScreen::on_toggled(const bool pressed, String id) {
         update_advanced_dirty();
         return;
     }
-    if (page_ == Page::tweaks && (name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY" || name == "IDC_PLANET_NAME_BACKING")) {
+    if (page_ == Page::tweaks && (name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_GALACTIC_BUILD_TRAY")) {
         if (name == "IDC_HOVER_OWNER_NAMES") draft_.gameplay.hover_owner_names = pressed ? 1 : 0;
         else if (name == "IDC_FIT_RADAR_TO_GALAXY") draft_.gameplay.fit_radar_to_galaxy = pressed;
         else if (name == "IDC_SPACE_PAUSES_GALACTIC") draft_.gameplay.space_pauses_galactic = pressed;
         else if (name == "IDC_DEVELOPER_CONSOLE") draft_.gameplay.developer_console = pressed;
-        else if (name == "IDC_PLANET_NAME_BACKING") draft_.gameplay.planet_name_backing = pressed;
         else if (name == "IDC_GALACTIC_BUILD_TRAY") draft_.gameplay.galactic_build_tray = pressed ? 1 : 0; // GBT-13: a click is an explicit choice
         else if (name == "IDC_ANIMATED_LOADING_BACKGROUND") draft_.gameplay.animated_loading_background = pressed;
         else draft_.gameplay.reinforcement_areas_only_while_placing = pressed;
@@ -1755,7 +1773,6 @@ void EawrOptionsScreen::on_item_selected(const int64_t index, String id) {
     }
     if (page_ == Page::audio && name == "IDC_BATTLE_AUDIO_VOICES" && index >= 0 && index < presentation::ui::battle_audio_voice_choices) {
         draft_.gameplay.battle_audio_voices = model::battle_audio_choice_value(static_cast<int>(index));
-        on_battle_audio_choice_focused(index);
         return;
     }
     if (page_ == Page::save_game && name == "IDC_SAVE_GAME_LIST") {
@@ -1913,7 +1930,6 @@ void EawrOptionsScreen::sync_draft_from_controls() {
         if (const auto v = value("IDC_FIT_RADAR_TO_GALAXY")) draft_.gameplay.fit_radar_to_galaxy = *v > 0.5;
         if (const auto v = value("IDC_SPACE_PAUSES_GALACTIC")) draft_.gameplay.space_pauses_galactic = *v > 0.5;
         if (const auto v = value("IDC_DEVELOPER_CONSOLE")) draft_.gameplay.developer_console = *v > 0.5;
-        if (const auto v = value("IDC_PLANET_NAME_BACKING")) draft_.gameplay.planet_name_backing = *v > 0.5;
         if (const auto v = value("IDC_GALACTIC_BUILD_TRAY")) draft_.gameplay.galactic_build_tray = *v > 0.5 ? 1 : 0;
         if (const auto v = value("IDC_ANIMATED_LOADING_BACKGROUND")) draft_.gameplay.animated_loading_background = *v > 0.5;
         if (const auto v = value("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING"))
@@ -1939,6 +1955,8 @@ void EawrOptionsScreen::sync_draft_from_controls() {
     case Page::gameplay:
         if (const auto v = value("IDC_GAME_SPEED_SLIDER")) draft_.gameplay.tactical_speed = static_cast<int>(*v + 0.5);
         if (const auto v = value("IDC_STRATEGIC_GAME_SPEED_SLIDER")) draft_.gameplay.strategic_speed = static_cast<int>(*v + 0.5);
+        if (const auto v = value("IDC_SIMPLIFIED_FACTION_COLORS")) draft_.gameplay.simplified_faction_colours = *v > 0.5;
+        if (const auto v = value("IDC_DELAY_TOOLTIPS")) draft_.gameplay.delay_tooltips = *v > 0.5;
         break;
     case Page::network: {
         const auto edit = [&](const char* id) { const auto found = state.controls.find(id); return found != state.controls.end()
@@ -1990,7 +2008,6 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.gameplay.developer_console = draft_.gameplay.developer_console;
         committed_.gameplay.gc_battle_colours = draft_.gameplay.gc_battle_colours;
         committed_.gameplay.unit_icon_colours = draft_.gameplay.unit_icon_colours;
-        committed_.gameplay.planet_name_backing = draft_.gameplay.planet_name_backing;
         committed_.gameplay.galactic_build_tray = draft_.gameplay.galactic_build_tray;
         committed_.gameplay.animated_loading_background = draft_.gameplay.animated_loading_background;
         committed_.gameplay.hover_owner_names = draft_.gameplay.hover_owner_names;
@@ -2053,7 +2070,6 @@ void EawrOptionsScreen::defaults_page() {
         draft_.gameplay.developer_console = defaults.gameplay.developer_console;
         draft_.gameplay.gc_battle_colours = defaults.gameplay.gc_battle_colours;
         draft_.gameplay.unit_icon_colours = defaults.gameplay.unit_icon_colours;
-        draft_.gameplay.planet_name_backing = defaults.gameplay.planet_name_backing;
         draft_.gameplay.galactic_build_tray = defaults.gameplay.galactic_build_tray;
         draft_.gameplay.animated_loading_background = defaults.gameplay.animated_loading_background;
         draft_.gameplay.hover_owner_names = defaults.gameplay.hover_owner_names;
@@ -2065,11 +2081,8 @@ void EawrOptionsScreen::defaults_page() {
         // The honoured options only: the others are not editable here, so Defaults leaves them.
         draft_.gameplay.tactical_speed = defaults.gameplay.tactical_speed;
         draft_.gameplay.strategic_speed = defaults.gameplay.strategic_speed;
-        break;
-    case Page::keyboard:
-        draft_.camera_wasd = defaults.camera_wasd;
-        for (const auto command : model::selection_commands) draft_.keys.erase(std::string(command));
-        draft_.keys.erase(std::string(model::console_command));
+        draft_.gameplay.simplified_faction_colours = defaults.gameplay.simplified_faction_colours;
+        draft_.gameplay.delay_tooltips = defaults.gameplay.delay_tooltips;
         break;
     case Page::network:
         draft_.network.online_host = defaults.network.online_host;
@@ -2243,7 +2256,7 @@ std::optional<Vector2> EawrOptionsScreen::control_point(const std::string& name)
         const Rect2 rect = list->get_item_rect(row);
         return list->get_global_transform().xform(rect.get_center());
     }
-    return found->second->get_global_rect().get_center();
+    return viewport_rect(*found->second).get_center();
 }
 
 void EawrOptionsScreen::handle_button(const std::string& id) {
@@ -2323,20 +2336,37 @@ void EawrOptionsScreen::handle_button(const std::string& id) {
             begin_capture(console_capture);
             break;
         }
-        if (capturing_) end_capture(); // any other button ends a waiting capture
-        if (id == "IDC_SELECTION_KEYS_CANCEL") cancel_page();
-        else if (id == "IDC_SELECTION_KEYS_DEFAULTS") {
-            for (const auto command : model::selection_commands) draft_.keys.erase(std::string(command));
-            draft_.keys.erase(std::string(model::build_tray_command));
-            draft_.keys.erase(std::string(model::console_command));
-            dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
-            selection_message_.clear();
-            rebuild_page();
+        {
+            // #7287: any other button ends a waiting capture without a binding and clears its prompt, so neither the
+            // button's "Press key..." nor the status line outlives it; the page is refreshed after the button's own work.
+            const bool button_capture = capturing_.has_value();
+            const bool had_capture = button_capture || !row_capture_.empty();
+            if (had_capture) {
+                end_capture();
+                row_capture_.clear();
+                selection_message_.clear();
+            }
+            if (id == "IDC_SELECTION_KEYS_CANCEL") cancel_page();
+            else if (id == "IDC_SELECTION_KEYS_DEFAULTS") {
+                // The project keys' own reset (KM-B4): selection, build tray, console. The retail rows are Restore's.
+                for (const auto command : model::selection_commands) draft_.keys.erase(std::string(command));
+                draft_.keys.erase(std::string(model::build_tray_command));
+                draft_.keys.erase(std::string(model::console_command));
+                dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
+                selection_message_.clear();
+                rebuild_page();
+            }
+            else if (id == "IDC_RESTORE_DEFAULTS") restore_keys(); // KM-M4: the RC's own id
+            // KM-M3 (kept as PR 3 found it, see ui-settings.md ST-K1): Back (IDC_OK) saves the draft and leaves.
+            else if (id == "IDC_OK") commit_page(true);
+            else if (id == "IDC_APPLY") {
+                commit_page(false); // Accept: saves, then waits for the next change
+                if (button_capture) rebuild_page(); else sync_key_rows();
+            }
+            else if (id == "IDC_CANCEL" || id == "IDC_BACK") cancel_page();
+            else if (button_capture) rebuild_page();
+            else if (had_capture) sync_key_rows();
         }
-        else if (id == "IDC_OK") commit_page(true);
-        else if (id == "IDC_APPLY") commit_page(false);
-        else if (id == "IDC_CANCEL" || id == "IDC_BACK") cancel_page();
-        else if (id == "IDC_DEFAULTS" || id == "IDC_RESTORE_DEFAULT") defaults_page();
         break;
     case Page::network:
         if (id == "IDC_OK") commit_page(true);
@@ -2353,11 +2383,13 @@ void EawrOptionsScreen::open_page(const Page target) {
     draft_ = committed_;
     page_ = target;
     capturing_.reset();
+    row_capture_.clear();
     selection_message_.clear();
     rebuild_page();
 }
 
 void EawrOptionsScreen::begin_capture(const std::size_t action) {
+    row_capture_.clear();
     capturing_ = action;
     selection_message_ = key_only_capture(action) ? "Press a key (Esc cancels)." : "Press a key or mouse button (Esc cancels).";
     rebuild_page();
@@ -2365,13 +2397,224 @@ void EawrOptionsScreen::begin_capture(const std::size_t action) {
 
 void EawrOptionsScreen::end_capture() { capturing_.reset(); }
 
+// --- The keyboard pages' rows (#9031 PR 3, docs/ui/keyboard-map.md KM-B1..KM-B4, KM-M1..KM-M4) -------------------------
+
+// Refreshes every key row, the status line and Accept's gate from the draft and the armed row, without a rebuild.
+void EawrOptionsScreen::sync_key_rows() {
+    if (!state_ || !state_->dialog || page_ != Page::keyboard) return;
+    PageState& state = *state_;
+    for (BuiltGadget& gadget : state.dialog->gadgets) {
+        auto* edit = gadget.control != nullptr ? Object::cast_to<LineEdit>(gadget.control) : nullptr;
+        const model::KeyMapCommand* row = edit != nullptr ? model::find_key_command_by_gadget(gadget.id) : nullptr;
+        if (row == nullptr) continue;
+        const bool armed = row_capture_ == row->command;
+        std::string shown = model::effective_key_text(draft_, row->command);
+        if (shown.empty() && model::key_row_editable(*row)) shown = "Unbound";
+        edit->set_text(text(armed ? std::string("Press a key...") : keyboard_key_label(shown)));
+        const std::string holder = std::string(model::shared_chord_holder(draft_, row->command));
+        if (const auto found = state.armed_outlines.find(gadget.id); found != state.armed_outlines.end() && found->second)
+            found->second->set_visible(armed);
+        if (const auto found = state.warning_outlines.find(gadget.id); found != state.warning_outlines.end() && found->second)
+            found->second->set_visible(!armed && !holder.empty());
+        if (state.reasons.count(gadget.id) != 0) continue; // a refused row keeps its reason as its tip
+        // A read-only box reads as dimmed; an editable row keeps its full colour.
+        edit->add_theme_color_override("font_uneditable_color", edit->get_theme_color("font_color"));
+        std::string tip = "Click or press Enter, then press the new key. Esc cancels.";
+        if (!holder.empty()) tip += " " + keyboard_key_label(model::effective_key_text(draft_, row->command)) + " is also used by "
+            + command_caption(holder) + "; the one listed first in battle answers.";
+        edit->set_tooltip_text(text(tip));
+    }
+    if (const auto found = state.controls.find("IDC_SELECTION_KEYS_STATUS"); found != state.controls.end()) {
+        if (auto* status = Object::cast_to<EawrUiLabel>(found->second))
+            status->set_text(text(selection_message_.empty() ? std::string("Click a binding, then press a key or mouse button.") : selection_message_));
+    }
+    if (const auto found = state.controls.find("IDC_APPLY"); found != state.controls.end()) {
+        // Accept (retail's IDC_APPLY) commits the draft and waits for the next change (KM-M1).
+        if (auto* apply = Object::cast_to<BaseButton>(found->second))
+            apply->set_disabled(draft_.camera_wasd == committed_.camera_wasd && draft_.keys == committed_.keys);
+    }
+    dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
+}
+
+void EawrOptionsScreen::begin_row_capture(const std::string& command) {
+    if (page_ != Page::keyboard || !state_) return;
+    const model::KeyMapCommand* row = model::find_key_command(command);
+    if (row == nullptr || !model::key_row_editable(*row)) return;
+    capturing_.reset();
+    row_capture_ = command;
+    selection_message_ = "Press the new key for " + command_caption(command) + " (Esc cancels).";
+    sync_key_rows();
+}
+
+// Esc, B, a click elsewhere and every button end a waiting row without a binding; the row shows its draft key again.
+void EawrOptionsScreen::cancel_row_capture() {
+    if (row_capture_.empty()) return;
+    row_capture_.clear();
+    selection_message_.clear();
+    sync_key_rows();
+}
+
+void EawrOptionsScreen::capture_row_chord(const model::KeyChord& chord) {
+    const std::string command = row_capture_;
+    const model::KeyMapCommand* row = model::find_key_command(command);
+    if (row == nullptr) { cancel_row_capture(); return; }
+    // A key the map has no name for or a chord with two modifiers (retail keeps one, KM-S1) is refused; the row stays armed.
+    if (chord.key.empty()) {
+        selection_message_ = "That key cannot be bound; press another (Esc cancels).";
+        sync_key_rows();
+        return;
+    }
+    if (chord.modifier_count() > 1) {
+        selection_message_ = "A key takes one of Ctrl, Shift or Alt, not several; press another (Esc cancels).";
+        sync_key_rows();
+        return;
+    }
+    const std::string text_chord = model::format_key_chord(chord);
+    const std::string label = keyboard_key_label(text_chord);
+    const model::KeyChordCheck check = model::chord_status(draft_, command, text_chord);
+    row_capture_.clear();
+    using Status = model::KeyChordStatus;
+    switch (check.status) {
+    case Status::ok:
+    case Status::duplicate:
+        static_cast<void>(model::set_command_key(draft_, command, text_chord));
+        if (check.status == Status::duplicate) {
+            // KM-I6: retail lets two commands share a chord; both rows are marked and the lower index answers (KM-S5).
+            selection_message_ = label + " bound to " + command_caption(command) + ". It is also used by "
+                + command_caption(check.holder) + "; both rows are marked.";
+        } else {
+            selection_message_ = label + " bound to " + command_caption(command) + ".";
+        }
+        break;
+    case Status::project_key:
+        selection_message_ = label + " is kept by " + project_key_caption(check.holder) + "; press a different key.";
+        notes_.push_back("Key row refused: " + text_chord + " belongs to a game setting.");
+        break;
+    case Status::camera:
+        selection_message_ = label + " is used by the camera keys; press a different key.";
+        notes_.push_back("Key row refused: " + text_chord + " is a camera key.");
+        break;
+    default:
+        selection_message_ = label + " cannot be used for " + command_caption(command) + ".";
+        break;
+    }
+    sync_key_rows();
+}
+
+// Restore (IDC_RESTORE_DEFAULTS, KM-M2): every retail command goes back to its default in the draft, on all five pages.
+// The project keys (selection, build tray, console) and the camera preset have their own reset and stay.
+void EawrOptionsScreen::restore_keys() {
+    capturing_.reset();
+    row_capture_.clear();
+    const std::size_t dropped = model::restore_retail_defaults(draft_);
+    selection_message_ = dropped == 0 ? "Every key already has its default."
+        : "Restored " + std::to_string(dropped) + (dropped == 1 ? " key" : " keys") + " to the default.";
+    pending_focus_ = "IDC_RESTORE_DEFAULTS";
+    rebuild_page();
+}
+
+std::string EawrOptionsScreen::key_row_at(const Vector2 point) const {
+    if (!state_ || !state_->dialog || page_ != Page::keyboard) return {};
+    for (const BuiltGadget& gadget : state_->dialog->gadgets) {
+        if (gadget.control == nullptr || !gadget.control->is_visible_in_tree() || state_->reasons.count(gadget.id) != 0) continue;
+        const model::KeyMapCommand* row = model::find_key_command_by_gadget(gadget.id);
+        if (row != nullptr && viewport_rect(*gadget.control).has_point(point)) return std::string(row->command);
+    }
+    return {};
+}
+
+std::string EawrOptionsScreen::key_row_focused() const {
+    if (!state_ || !state_->dialog || page_ != Page::keyboard || get_viewport() == nullptr) return {};
+    const Control* owner = get_viewport()->gui_get_focus_owner();
+    if (owner == nullptr) return {};
+    for (const BuiltGadget& gadget : state_->dialog->gadgets) {
+        if (gadget.control != owner || state_->reasons.count(gadget.id) != 0) continue;
+        if (const model::KeyMapCommand* row = model::find_key_command_by_gadget(gadget.id)) return std::string(row->command);
+    }
+    return {};
+}
+
+// The keyboard page's own input, before the page's controls see it: a row arms on a click, Enter or the pad's A; a waiting
+// row takes the next key chord (the keyboard makes chords; a pad button or the stick never does) and ends on Esc, the pad's
+// B or a click elsewhere. True when the event was used.
+bool EawrOptionsScreen::handle_row_input(const Ref<InputEvent>& event) {
+    if (page_ != Page::keyboard || !state_ || confirm_open()) return false;
+    const auto use = [this] { get_viewport()->set_input_as_handled(); return true; };
+    const Ref<InputEventMouseButton> mouse = event;
+    const Ref<InputEventKey> key = event;
+    const Ref<InputEventJoypadButton> pad = event;
+    const Ref<InputEventJoypadMotion> stick = event;
+    if (!row_capture_.empty()) {
+        if (mouse.is_valid()) {
+            const auto wheel = mouse->get_button_index();
+            if (!mouse->is_pressed() || (wheel >= MOUSE_BUTTON_WHEEL_UP && wheel <= MOUSE_BUTTON_WHEEL_RIGHT)) return false;
+            const std::string target = key_row_at(mouse->get_position());
+            const bool same = target == row_capture_;
+            cancel_row_capture();
+            if (!target.empty() && !same) begin_row_capture(target);
+            // A click on a row is the row's; a click on anything else goes on to it (Apply while armed still applies).
+            return !target.empty() ? use() : false;
+        }
+        if (pad.is_valid()) {
+            if (pad->is_pressed() && pad->get_button_index() == JOY_BUTTON_B) cancel_row_capture();
+            return use(); // a pad button is never a chord: the waiting row ignores it
+        }
+        if (stick.is_valid()) return use(); // so the stick cannot walk the focus away from the waiting row
+        if (key.is_valid() && key->is_pressed() && !key->is_echo()) {
+            const Key code = key->get_keycode();
+            if (code == KEY_SHIFT || code == KEY_CTRL || code == KEY_ALT || code == KEY_META) return use(); // a modifier waits for its key
+            if (code == KEY_ESCAPE) { cancel_row_capture(); return use(); }
+            if (key->is_meta_pressed()) {
+                selection_message_ = "The Windows/Command key cannot be part of a key; press another (Esc cancels).";
+                sync_key_rows();
+                return use();
+            }
+            capture_row_chord(key_map_chord(*key.ptr()));
+            return use();
+        }
+        return key.is_valid() ? use() : false; // key releases and echoes of a waiting row never reach the page
+    }
+    if (mouse.is_valid() && mouse->is_pressed() && mouse->get_button_index() == MOUSE_BUTTON_LEFT) {
+        const std::string target = key_row_at(mouse->get_position());
+        if (target.empty()) return false;
+        begin_row_capture(target);
+        return use();
+    }
+    const bool accept = (key.is_valid() && key->is_pressed() && !key->is_echo()
+                         && (key->get_keycode() == KEY_ENTER || key->get_keycode() == KEY_KP_ENTER))
+        || (pad.is_valid() && pad->is_pressed() && pad->get_button_index() == JOY_BUTTON_A);
+    if (accept) {
+        const std::string focused = key_row_focused();
+        if (focused.empty()) return false;
+        begin_row_capture(focused);
+        return use();
+    }
+    // The pad's first D-pad or stick press with nothing focused lands on the first row, then Godot's focus walk takes over.
+    const bool walk = event->is_action_pressed("ui_up") || event->is_action_pressed("ui_down")
+        || event->is_action_pressed("ui_left") || event->is_action_pressed("ui_right");
+    if (walk && get_viewport()->gui_get_focus_owner() == nullptr) {
+        for (const BuiltGadget& gadget : state_->dialog->gadgets) {
+            if (gadget.control != nullptr && gadget.control->is_visible_in_tree() && gadget.control->get_focus_mode() != Control::FOCUS_NONE
+                && state_->reasons.count(gadget.id) == 0 && model::find_key_command_by_gadget(gadget.id) != nullptr) {
+                gadget.control->grab_focus();
+                return use();
+            }
+        }
+    }
+    return false;
+}
+
 // The one place a pressed key becomes a binding: the real key path and the scripted `key:` step both land here.
 void EawrOptionsScreen::capture_chord(const std::string& chord) {
     if (!capturing_) return;
     const std::size_t action = *capturing_;
+    // SH-01 vs a rebound retail row (#9031 PR 3): a project key never takes a chord a retail command answers to now (its
+    // effective key, so a row the player moved counts at its new chord and not at its old one).
+    const auto parsed = model::parse_key_chord(chord);
+    const bool retail_holds = parsed && !model::retail_holder_of(draft_, *parsed).empty();
     if (action == build_tray_capture) {
         // GBT-07: one key without modifiers; the galaxy view's own keys and the selection keys are refused.
-        if (model::set_build_tray_key(draft_, chord)) selection_message_ = chord + " bound to the galactic build tray.";
+        if (!retail_holds && model::set_build_tray_key(draft_, chord)) selection_message_ = chord + " bound to the galactic build tray.";
         else {
             selection_message_ = chord + " is used by another command; press a different key.";
             notes_.push_back("Build tray binding refused: " + chord + " is reserved.");
@@ -2383,11 +2626,19 @@ void EawrOptionsScreen::capture_chord(const std::string& chord) {
     }
     if (action == console_capture) {
         // DC-2: one key that types nothing in the console's input line; the tray key and the game's own keys are refused.
-        if (model::set_console_key(draft_, chord)) selection_message_ = chord + " bound to the developer console.";
+        if (!retail_holds && model::set_console_key(draft_, chord)) selection_message_ = chord + " bound to the developer console.";
         else {
             selection_message_ = chord + " cannot open the console; press F1, F2, F7, F8, F10, F11, F12, Pause, Scroll Lock, Print or the key below Esc.";
             notes_.push_back("Console binding refused: " + chord + " is reserved.");
         }
+        end_capture();
+        dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
+        rebuild_page();
+        return;
+    }
+    if (retail_holds) {
+        selection_message_ = keyboard_key_label(chord) + " is used by another command; press a different key.";
+        notes_.push_back("Selection binding refused: " + chord + " is a retail key.");
         end_capture();
         dirty_ = draft_.keys != committed_.keys || draft_.camera_wasd != committed_.camera_wasd;
         rebuild_page();
@@ -2422,14 +2673,39 @@ void EawrOptionsScreen::capture_chord(const std::string& chord) {
     rebuild_page();
 }
 
+// The scripted `key:` step: a key chord ("Ctrl+Y", "Escape", a bare "Shift") or a "Mouse 4" chord is sent through the viewport's
+// input path, the one a real key takes, so the capture's own _input decides what it does (#7287, #9031 PR 3).
 bool EawrOptionsScreen::press_key(const std::string& chord) {
-    if (!shown_ || !capturing_) return false;
-    if (key_only_capture(*capturing_)) { // scripted `key:` step: the key's name, as the real key path sends it
-        if (chord.find("Mouse ") != std::string::npos) return false;
-        capture_chord(chord);
+    if (!shown_ || get_viewport() == nullptr) return false;
+    if (chord.find("Mouse ") == std::string::npos) {
+        auto rest = std::string_view(chord);
+        bool ctrl = false, shift = false, alt = false;
+        for (bool again = true; again;) {
+            again = false;
+            for (const auto& [prefix, held] : {std::pair<std::string_view, bool*>{"Ctrl+", &ctrl}, {"Shift+", &shift}, {"Alt+", &alt}}) {
+                if (rest.starts_with(prefix) && rest.size() > prefix.size()) { *held = true; rest.remove_prefix(prefix.size()); again = true; }
+            }
+        }
+        std::int64_t code = rest == "Ctrl" ? KEY_CTRL : rest == "Shift" ? KEY_SHIFT : rest == "Alt" ? KEY_ALT : key_map_code_of(rest);
+        if (code == 0 && !rest.empty()) { // a name only Godot knows (Print, the media keys): its own table
+            code = static_cast<std::int64_t>(OS::get_singleton()->find_keycode_from_string(String(std::string(rest).c_str())));
+        }
+        if (code == 0) return false;
+        for (const bool pressed : {true, false}) {
+            Ref<InputEventKey> event;
+            event.instantiate();
+            event->set_keycode(static_cast<Key>(code));
+            event->set_physical_keycode(static_cast<Key>(code));
+            event->set_pressed(pressed);
+            event->set_ctrl_pressed(ctrl || code == KEY_CTRL);
+            event->set_shift_pressed(shift || code == KEY_SHIFT);
+            event->set_alt_pressed(alt || code == KEY_ALT);
+            get_viewport()->push_input(event);
+        }
         return true;
     }
-    if (chord.find("Mouse ") != std::string::npos) {
+    if (!capturing_) return false; // a mouse chord is for the selection captures
+    {
         auto suffix = std::string_view(chord);
         const bool ctrl = suffix.starts_with("Ctrl+");
         if (ctrl) suffix.remove_prefix(5);
@@ -2449,18 +2725,72 @@ bool EawrOptionsScreen::press_key(const std::string& chord) {
         mouse->set_ctrl_pressed(ctrl);
         mouse->set_shift_pressed(shift);
         mouse->set_alt_pressed(alt);
-        _input(mouse);
+        get_viewport()->push_input(mouse);
         return true;
     }
-    const bool ctrl = chord.starts_with("Ctrl+");
-    const std::string letter = ctrl ? chord.substr(5) : chord;
-    if (letter.size() != 1 || letter[0] < 'A' || letter[0] > 'Z') return false;
-    capture_chord(model::selection_chord_for(letter[0], ctrl));
+}
+
+// The other scripted input a player has (#9031 PR 3): all of it goes through push_input, the path a real event takes.
+bool EawrOptionsScreen::click(const std::string& id) {
+    const auto point = control_point(id);
+    if (!point || get_viewport() == nullptr) return false;
+    for (const bool pressed : {true, false}) {
+        Ref<InputEventMouseButton> mouse;
+        mouse.instantiate();
+        mouse->set_button_index(MOUSE_BUTTON_LEFT);
+        mouse->set_pressed(pressed);
+        mouse->set_position(*point);
+        mouse->set_global_position(*point);
+        mouse->set_button_mask(pressed ? MOUSE_BUTTON_MASK_LEFT : static_cast<MouseButtonMask>(0));
+        get_viewport()->push_input(mouse);
+    }
     return true;
+}
+
+bool EawrOptionsScreen::focus(const std::string& id) {
+    if (!state_) return false;
+    const auto found = state_->controls.find(id);
+    if (found == state_->controls.end() || found->second == nullptr || found->second->get_focus_mode() == Control::FOCUS_NONE) return false;
+    found->second->grab_focus();
+    return true;
+}
+
+bool EawrOptionsScreen::navigate(const std::string& direction) {
+    if (!shown_ || get_viewport() == nullptr) return false;
+    if (direction != "up" && direction != "down" && direction != "left" && direction != "right") return false;
+    for (const bool pressed : {true, false}) {
+        Ref<InputEventAction> action;
+        action.instantiate();
+        action->set_action(String(("ui_" + direction).c_str()));
+        action->set_pressed(pressed);
+        get_viewport()->push_input(action);
+    }
+    return true;
+}
+
+bool EawrOptionsScreen::press_pad(const std::string& button) {
+    if (!shown_ || get_viewport() == nullptr) return false;
+    const std::pair<std::string_view, JoyButton> buttons[] = {{"A", JOY_BUTTON_A}, {"B", JOY_BUTTON_B}, {"X", JOY_BUTTON_X},
+        {"Y", JOY_BUTTON_Y}, {"Up", JOY_BUTTON_DPAD_UP}, {"Down", JOY_BUTTON_DPAD_DOWN}, {"Left", JOY_BUTTON_DPAD_LEFT},
+        {"Right", JOY_BUTTON_DPAD_RIGHT}};
+    for (const auto& [name, index] : buttons) {
+        if (name != button) continue;
+        for (const bool pressed : {true, false}) {
+            Ref<InputEventJoypadButton> pad;
+            pad.instantiate();
+            pad->set_device(0);
+            pad->set_button_index(index);
+            pad->set_pressed(pressed);
+            get_viewport()->push_input(pad);
+        }
+        return true;
+    }
+    return false;
 }
 
 void EawrOptionsScreen::_input(const Ref<InputEvent>& event) {
     if (!shown_) return;
+    if (handle_row_input(event)) return; // #9031 PR 3: the keyboard pages' rows
     const Ref<InputEventMouseButton> mouse = event;
     if (mouse.is_valid() && capturing_ && !confirm_open()) {
         get_viewport()->set_input_as_handled();
@@ -2592,10 +2922,24 @@ std::vector<EawrOptionsScreen::ControlState> EawrOptionsScreen::control_states()
         entry.id = gadget.id;
         entry.kind = gadget.kind;
         entry.visible = gadget.control->is_visible();
+        entry.focused = gadget.control->has_focus();
         const auto reason = state_->reasons.find(gadget.id);
         entry.enabled = reason == state_->reasons.end();
         if (!entry.enabled) entry.reason = reason->second;
         entry.text = gadget.caption;
+        // The keyboard page's status line changes without a rebuild: report what it shows now.
+        if (gadget.id == "IDC_SELECTION_KEYS_STATUS") {
+            if (const auto* label = Object::cast_to<EawrUiLabel>(gadget.control)) entry.text = utf8(label->get_text());
+        }
+        if (page_ == Page::keyboard) {
+            if (const model::KeyMapCommand* row = model::find_key_command_by_gadget(gadget.id)) {
+                entry.armed = row_capture_ == row->command;
+                if (!entry.armed && entry.enabled) {
+                    const std::string holder(model::shared_chord_holder(draft_, row->command));
+                    if (!holder.empty()) entry.warning = "also used by " + command_caption(holder);
+                }
+            }
+        }
         if (const auto* slider = Object::cast_to<EawrUiSlider>(gadget.control)) {
             entry.value = slider->get_value();
         } else if (const auto* list = Object::cast_to<EawrUiList>(gadget.control)) {

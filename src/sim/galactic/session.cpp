@@ -363,6 +363,18 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         row->side = join->side; event.subject = battle.conflict; event.value = static_cast<std::uint64_t>(row->side);
         session_dirty(); events.push_back(event); return;
     }
+    if (const auto* ready = std::get_if<BattleViewReady>(&command.payload)) {
+        // #8449: one report per active human seat, before the battle starts; anything else changes nothing.
+        if (!seat_control || !seat_control->battle || seat_control->battle->conflict != ready->conflict)
+            return reject(GalacticRejectReason::unknown_subject);
+        if (!issuer || !issuer->active) return reject(GalacticRejectReason::inactive_seat);
+        auto& battle = *seat_control->battle;
+        const auto row = std::find_if(battle.ready.begin(), battle.ready.end(), [&](const BattleReady& value) { return value.seat == issuer->seat_id; });
+        if (issuer->kind != SeatKind::human || row == battle.ready.end() || battle.ready_resolved || row->ready)
+            return reject(GalacticRejectReason::not_authorized);
+        row->ready = true; event.subject = battle.conflict;
+        session_dirty(); events.push_back(event); return;
+    }
     if (const auto* fixup = std::get_if<PostLoadFixup>(&command.payload)) {
         clock.pause_depth = fixup->resume ? 1U : fixup->pause_depth;
         // WGS-61: the single-player zero-depth load uses the normal resume path.
@@ -477,7 +489,8 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         // fleets leave, the control modifiers go, and the planet is given at full control (control state, production
         // gate, visibility, victory tests, corruption, income). Only a galaxy without a control model keeps the field write.
         if (control && std::any_of(control->planets.begin(), control->planets.end(), [&](const auto& row) { return row.planet == order->planet; })) {
-            record_planet_change(order->planet, data.owner, order->owner); // WGP-101, as a conquest records it
+            // Unlike the story gift, a console change of hands records a conquest (WGP-101).
+            record_planet_change(order->planet, data.owner, order->owner);
             if (auto changed = story_planet_faction(order->planet, order->owner, tick, events); !changed) { failed = true; return; }
             return;
         }
@@ -1286,6 +1299,30 @@ core::Result<void> GalacticSession::apply_session_controls(const std::span<const
     return core::Result<void>::success();
 }
 
+core::Result<void> GalacticSession::apply_held_command(const GameCommand& command, const PartitionExecutor& executor,
+    const EntityId entity_limit) {
+    auto& impl = *impl_;
+    if (impl.failed) return fail<void>(diagnostic_codes::worker_failure, "an earlier phase failed; the session cannot continue");
+    if (native_barrier()) return fail<void>(diagnostic_codes::invalid_command, "galactic service requires a completed native action barrier");
+    if (!impl.pending.empty()) return fail<void>(diagnostic_codes::invalid_command, "a held order needs an empty galaxy command queue");
+    if (impl.next_id == invalid_entity_id || impl.next_id > entity_limit || entity_limit - impl.next_id < galactic_stayout_order_headroom)
+        return fail<void>(diagnostic_codes::resource_limit, "the identities reserved for orders during the battle are used up");
+    auto held = command;
+    held.key.tick = impl.completed_tick;
+    if (auto submitted = submit(held); !submitted) return submitted;
+    std::vector<GalacticEvent> events;
+    if (impl.snapshot) events.assign(impl.snapshot->events().begin(), impl.snapshot->events().end());
+    // A paused galaxy admits what its pause policy admits; the child battle's system hold must not widen the refusal for these
+    // orders, because the verdict that kept them off the battle's targets was already taken by the caller.
+    const bool hold = std::exchange(impl.system_hold, false);
+    auto committed = impl.commit_tick_commands(executor, impl.completed_tick, events, false);
+    impl.system_hold = hold;
+    if (!committed) { impl.failed = true; return fail<void>(diagnostic_codes::worker_failure, committed.error().message); }
+    if (impl.next_id > entity_limit) { impl.failed = true; return fail<void>(diagnostic_codes::worker_failure, "a held order crossed the child's identity block"); }
+    impl.snapshot = impl.make_snapshot(std::move(events));
+    return core::Result<void>::success();
+}
+
 core::Result<void> GalacticSession::reconcile_battle(const EntityId first_free,
     const std::uint64_t session_tick, const std::uint64_t tactical_frame) {
     if (first_free == invalid_entity_id || impl_->next_id == invalid_entity_id || first_free < impl_->next_id) {
@@ -1720,7 +1757,7 @@ PlayerId battle_player_team(const std::span<const Seat> seats, const PlayerId in
     return defender_side != 0 && (invader_side == 0 || defender_side < invader_side) ? defender : invader;
 }
 core::Result<void> GalacticSession::begin_battle_roles(const EntityId conflict, const PlayerId invader, const PlayerId defender,
-    const std::uint64_t started_tick, const std::uint64_t deadline_tick) {
+    const std::uint64_t started_tick, const std::uint64_t deadline_tick, const std::optional<std::uint64_t> ready_deadline_tick) {
     if (!impl_->seat_control) return core::Result<void>::success();
     if (impl_->seat_control->battle || conflict == 0 || invader == defender || deadline_tick < started_tick)
         return fail<void>(diagnostic_codes::invalid_setup, "battle role context is already active or invalid");
@@ -1730,8 +1767,17 @@ core::Result<void> GalacticSession::begin_battle_roles(const EntityId conflict, 
     for (const auto& seat : impl_->seats)
         if (seat.kind == SeatKind::human && seat.active && seat.player != invader && seat.player != defender)
             choice.joins.push_back({seat.seat_id, BattleJoinSide::pending});
-    if (choice.joins.empty()) return core::Result<void>::success();
+    // #8449: open the multiplayer gate for fighting seats. Joiners are added when their choices resolve.
+    if (ready_deadline_tick) {
+        for (const auto& seat : impl_->seats)
+            if (seat.kind == SeatKind::human && seat.active && (seat.player == invader || seat.player == defender))
+                choice.ready.push_back({seat.seat_id, false});
+        choice.ready_deadline_tick = *ready_deadline_tick; choice.ready_resolved = false;
+    }
+    if (choice.joins.empty() && choice.ready.empty()) return core::Result<void>::success();
     std::sort(choice.joins.begin(), choice.joins.end(), [](const BattleJoin& left, const BattleJoin& right) { return left.seat < right.seat; });
+    std::sort(choice.ready.begin(), choice.ready.end(), [](const BattleReady& left, const BattleReady& right) { return left.seat < right.seat; });
+    choice.resolved = choice.joins.empty(); // nothing to choose: the roles are decided at once (the gate may still hold)
     // The player team (the friendly side), decided from the agreed roster alone.
     choice.first_player = battle_player_team(impl_->seats, invader, defender);
     choice.second_player = choice.first_player == invader ? defender : invader;
@@ -1755,10 +1801,39 @@ bool GalacticSession::resolve_battle_roles(const std::uint64_t tick, const Battl
     // O1: the one agreed default for a seat that has not chosen (battle_join_deadline_default); pending is never a decision.
     const auto decided = deadline_side == BattleJoinSide::pending ? battle_join_deadline_default : deadline_side;
     for (auto& join : battle.joins) if (join.side == BattleJoinSide::pending) join.side = decided;
+    // Add only humans who chose to control a side, in canonical seat order.
+    if (!battle.ready_resolved) {
+        for (const auto& join : battle.joins) {
+            if (join.side != BattleJoinSide::first && join.side != BattleJoinSide::second) continue;
+            const auto seat = std::find_if(impl_->seats.begin(), impl_->seats.end(), [&](const Seat& row) { return row.seat_id == join.seat; });
+            if (seat != impl_->seats.end() && seat->active) battle.ready.push_back({join.seat, false});
+        }
+        std::sort(battle.ready.begin(), battle.ready.end(), [](const BattleReady& a, const BattleReady& b) { return a.seat < b.seat; });
+    }
     battle.resolved = true;
     impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
     impl_->refresh_snapshot();
     return true;
+}
+bool GalacticSession::resolve_battle_ready(const std::uint64_t tick) {
+    if (!impl_->seat_control || !impl_->seat_control->battle) return false;
+    auto& battle = *impl_->seat_control->battle;
+    if (!battle.resolved || battle.ready_resolved) return false;
+    // A seat that left (or never returned) has nothing to report; the rest report, or the deadline decides for them.
+    const bool waiting = std::any_of(battle.ready.begin(), battle.ready.end(), [&](const BattleReady& row) {
+        if (row.ready) return false;
+        const auto seat = std::find_if(impl_->seats.begin(), impl_->seats.end(), [&](const Seat& value) { return value.seat_id == row.seat; });
+        return seat != impl_->seats.end() && seat->active;
+    });
+    if (waiting && tick < battle.ready_deadline_tick) return false;
+    battle.ready_resolved = true;
+    impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
+    impl_->refresh_snapshot();
+    return true;
+}
+bool GalacticSession::battle_ready_pending() const noexcept {
+    return impl_->seat_control && impl_->seat_control->battle && impl_->seat_control->battle->resolved
+        && !impl_->seat_control->battle->ready_resolved;
 }
 void GalacticSession::end_battle_roles() {
     if (!impl_->seat_control || !impl_->seat_control->battle) return;

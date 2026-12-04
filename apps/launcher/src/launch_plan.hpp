@@ -17,6 +17,7 @@ struct LaunchInputs {
     fs::path report;               // --eawr-report: the viewer writes {"status":"failed","failure":...} here
     bool depth_prepass_off = false; // Saved Off only; otherwise project default.
     bool engine_unverified = false;   // --eawr-engine-unverified: the engine SHA-256 is not the packaged one
+    bool skip_intros = false;          // --eawr-skip-intros: skip startup movies
     bool no_fog = false;              // --eawr-no-fog: owner convenience (not retail), the viewer draws every unit
     bool allow_unknown_build = false; // --eawr-allow-unknown-build: accept a game build the viewer has not verified
     std::optional<bool> safe_render_thread;  // Explicit CLI override: true Safe, false Separate

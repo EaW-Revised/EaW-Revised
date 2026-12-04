@@ -4,6 +4,8 @@
 #include "battle_input.hpp"
 
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/ping_arrow.hpp"
+#include "eawr/presentation/ui/flash_wave.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
@@ -16,6 +18,10 @@
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/theme_db.hpp>
+#include <godot_cpp/classes/font.hpp>
+#include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/classes/world2d.hpp>
 
 #include <algorithm>
@@ -89,6 +95,85 @@ void BattleInput::draw() {
         view.brackets = overview_ui_.unit_brackets;
         view.visible = overview_ui_.world_markers;
         world_ui_->draw(view, canvas_item_);
+    }
+    ping_hits_.clear();
+    if (live_ && overview_ui_.world_markers && viewport_[0] > 0 && viewport_[1] > 0) {
+        auto beacons = live_->visible_beacons();
+        std::sort(beacons.begin(), beacons.end(), [](const auto& a, const auto& b) {
+            return std::pair{a.placed_tick, a.sequence} < std::pair{b.placed_tick, b.sequence};
+        });
+        const ui::PixelRect view = ping_view_ ? ping_view_() : ui::PixelRect{0, 0, viewport_[0], viewport_[1]};
+        const double scale = viewport_[1] / ui::ping_arrow_reference_height;
+        std::vector<ui::PingArrow> arrows;
+        std::vector<sim::tactical::BeaconState> candidates;
+        std::vector<float> alphas;
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const double seconds = std::chrono::duration<double>(now).count();
+        const double elapsed = ping_last_seconds_ > 0 ? std::max(0.0, seconds - ping_last_seconds_) : 0.0;
+        ping_last_seconds_ = seconds;
+        std::vector<ui::PingBeaconKey> live_keys;
+        live_keys.reserve(beacons.size());
+        for (const auto& beacon : beacons) live_keys.push_back({beacon.player, beacon.sequence, beacon.placed_tick});
+        ping_fades_.retain(live_keys);
+        for (const auto& beacon : beacons) {
+            const auto real = [](const sim::math::Fixed v) { return static_cast<float>(static_cast<double>(v.raw()) / sim::math::Fixed::scale); };
+            const auto point = project_ping({real(beacon.position.x), real(beacon.position.y), real(beacon.position.z)});
+            if (!point) continue;
+            const auto arrow = ui::ping_arrow(view, {(*point)[0], (*point)[1]}, scale);
+            const auto fade = ping_fades_.update({beacon.player, beacon.sequence, beacon.placed_tick}, arrow, elapsed);
+            if (!fade) continue;
+            arrows.push_back(fade->arrow);
+            alphas.push_back(static_cast<float>(fade->alpha));
+            candidates.push_back(beacon);
+        }
+        const auto groups = ui::stack_ping_arrows(arrows, scale);
+        const auto owners = live_->observer_owners();
+        const float waveform = ui::ping_arrow_min_opacity + (1.0F - ui::ping_arrow_min_opacity) * ui::flash_level(ui::advance_flash(ui::flash_period_seconds, seconds));
+        const auto font = ThemeDB::get_singleton()->get_fallback_font();
+        for (const auto& group : groups) {
+            const auto& beacon = candidates[group.newest];
+            const float pulse = waveform * alphas[group.newest];
+            const auto rgb = live_->owner_ui_colour(beacon.player).value_or(std::array<std::uint8_t, 3>{255, 255, 255});
+            const Vector2 centre(static_cast<float>(group.position[0]), static_cast<float>(group.position[1]));
+            const Vector2 forward(static_cast<float>(group.direction[0]), static_cast<float>(group.direction[1]));
+            const Vector2 side(-forward.y, forward.x);
+            const float length = static_cast<float>(ui::ping_arrow_half_length * scale), half = static_cast<float>(ui::ping_arrow_half_width * scale);
+            PackedVector2Array points;
+            points.push_back(centre + forward * length);
+            points.push_back(centre - forward * (length * ui::ping_arrow_tail_fraction) + side * half);
+            points.push_back(centre - forward * (length * ui::ping_arrow_notch_fraction));
+            points.push_back(centre - forward * (length * ui::ping_arrow_tail_fraction) - side * half);
+            PackedColorArray colours;
+            colours.push_back(Color(rgb[0] / 255.0F, rgb[1] / 255.0F, rgb[2] / 255.0F, pulse));
+            rendering->canvas_item_add_polygon(canvas_item_, points, colours, PackedVector2Array());
+            points.push_back(points[0]);
+            PackedColorArray outline;
+            outline.push_back(Color(1, 1, 1, pulse));
+            rendering->canvas_item_add_polyline(canvas_item_, points, outline, static_cast<float>(ui::ping_arrow_outline_width * scale), true);
+            auto owner = std::find_if(owners.begin(), owners.end(), [&](const auto& row) {
+                return row.player == beacon.player && row.seat.value == 0;
+            });
+            std::string name = owner == owners.end() ? std::string{} : owner->name;
+            if (group.count > 1) name += " x" + std::to_string(group.count);
+            if (font.is_valid() && !name.empty()) {
+                const int pixels = std::max(1, static_cast<int>(std::lround(ui::ping_arrow_font_size * scale)));
+                const String label = String::utf8(name.c_str());
+                const float width = font->get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels).x;
+                const float label_x = std::clamp(centre.x - width * 0.5F, static_cast<float>(view.x),
+                    static_cast<float>(std::max(view.x, view.right() - width)));
+                const float label_y = std::clamp(centre.y + half + pixels, static_cast<float>(view.y + pixels),
+                    static_cast<float>(std::max(view.y + pixels, view.bottom() - font->get_descent(pixels))));
+                font->draw_string_outline(canvas_item_, Vector2(label_x, label_y),
+                    label, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels,
+                    std::max(1, static_cast<int>(std::lround(ui::ping_arrow_outline_width * scale))), Color(0, 0, 0, pulse));
+                font->draw_string(canvas_item_, Vector2(label_x, label_y),
+                    label, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels, Color(1, 1, 1, pulse));
+            }
+            const float extent = static_cast<float>(ui::ping_arrow_hit_extent * scale);
+            ping_hits_.push_back({{centre.x - extent, centre.y - extent, extent * 2, extent * 2},
+                static_cast<float>(static_cast<double>(beacon.position.x.raw()) / sim::math::Fixed::scale),
+                static_cast<float>(static_cast<double>(beacon.position.y.raw()) / sim::math::Fixed::scale)});
+        }
     }
     // FoC's drag box (SelectBoxBorderColor / SelectBoxFillColor): once the drag passes the select
     // distance, or at once while nothing is selected.

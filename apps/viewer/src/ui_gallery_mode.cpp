@@ -211,6 +211,7 @@ UiGalleryMode::Options UiGalleryMode::from_command_line() {
         else if (argument == "--eawr-ui-hud-flytext") options.hud_flytext = value;
         else if (argument == "--eawr-ui-hud-switch") options.hud_switch = value;
         else if (argument == "--eawr-message-box") options.message_box = value;
+        else if (argument == "--eawr-match-chat") options.match_chat = value;
         else if (argument == "--eawr-load-game") options.load_game = value;
         else if (argument == "--eawr-credits") options.credits = value;
         else if (argument == "--eawr-replay-store") options.replay_store = ViewerPath{value}.native();
@@ -282,7 +283,8 @@ bool UiGalleryMode::ready(Node3D& host) {
     fill->set_size(size);
     fill->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
     root->add_child(fill);
-    if (!state.options.hud.empty()) state.build_hud_page(host);
+    if (!state.options.match_chat.empty()) state.build_chat_page(host);
+    else if (!state.options.hud.empty()) state.build_hud_page(host);
     else if (state.movie) state.build_movie_page(*root, size);
     else if (!state.options.message_box.empty()) state.build_box_page(host, *root);
     else if (!state.options.load_game.empty()) state.build_load_game_page(*root);
@@ -303,6 +305,14 @@ std::optional<int> UiGalleryMode::process() {
     }
     if (state.credits_screen != nullptr) state.sample_credits();
     const bool credits_scripted = state.options.credits == "script" || state.options.credits == "script-click";
+    if (!state.options.match_chat.empty() && state.failure.empty()) {
+        // The chat page: its script takes the one capture itself, once the state it shows is up.
+        if (!state.run_chat_script()) return std::nullopt;
+        state.completed = true;
+        state.status = state.failure.empty() ? "captured" : "failed";
+        const bool chat_written = state.write_report();
+        return state.failure.empty() && chat_written ? 0 : 2;
+    }
     const bool scripted = !state.options.message_box.empty() || state.options.load_game == "script"
         || state.options.load_game == "saves" || state.options.load_game == "save-replay" || credits_scripted;
     if (scripted && state.failure.empty() && !state.run_box_script()) return std::nullopt;

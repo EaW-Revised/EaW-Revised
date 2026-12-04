@@ -35,7 +35,7 @@ struct GalacticAiRuntimeSetup {
     std::shared_ptr<const GalacticStoryScripts> story_scripts;
     std::shared_ptr<const GalacticObjectScripts> object_scripts;
     GalacticStoryPlayers story_players;
-    GalacticObjectQueryCatalog object_query_catalog{};
+    std::shared_ptr<const GalacticObjectQueryCatalog> object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>();
     // RGC-196: the game mode is a multiplayer one; the story scripts' Free_Random then uses the synchronised stream.
     bool multiplayer{};
     std::string content_identity;

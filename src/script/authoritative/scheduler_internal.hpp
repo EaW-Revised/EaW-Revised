@@ -59,6 +59,7 @@ struct ProximityList {
 
 struct Staging {
     std::vector<ScriptCommand> commands;
+    std::vector<ScriptCommand> presentation;
     std::vector<ScriptEvent> posts;
     std::vector<ScriptEvent> timers;
     std::vector<ScriptDiagnostic> diagnostics;
@@ -68,6 +69,7 @@ struct Staging {
 // Host-side state a failed script call must not leave behind.
 struct Mark {
     std::size_t commands{};
+    std::size_t presentation{};
     std::size_t posts{};
     std::size_t timers{};
     std::uint64_t draws{};

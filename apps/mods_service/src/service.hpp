@@ -15,7 +15,7 @@ class Records;
 
 inline constexpr std::size_t kLineLimit = 1024 * 1024;
 inline constexpr int kProtocolMajor = 1;
-inline constexpr int kProtocolMinor = 14;
+inline constexpr int kProtocolMinor = 16;
 
 struct ServiceInfo {
     std::string service_version;

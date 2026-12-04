@@ -31,6 +31,10 @@ MapMode::State::~State() {
         else if (particle_workers) particle_workers->shutdown();
         shutdown_trace::mark("particle lane joined");
         ready_load.reset();
+        // The battle is over: the interface is shown again for whatever comes next (TOGGLE_INTERFACE); the HUD must not outlive
+        // its subscription.
+        interface_follow.reset();
+        InterfaceSwitch::instance().reset();
         // The HUD nodes may already have left their viewport during engine shutdown. The battle is
         // ending, so release its HUD owner without restoring a view that will never be drawn again.
         hud.reset();

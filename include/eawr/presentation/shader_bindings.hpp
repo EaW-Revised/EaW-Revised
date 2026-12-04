@@ -32,7 +32,8 @@ struct NumericShape final {
     std::uint32_t rows{}, columns{}, elements{1U};
 };
 
-enum class ConstantSource { effect_parameter, compiler_default };
+// preshader: a register no stage constant names; its words are written by a stage preshader (shader_evaluation).
+enum class ConstantSource { effect_parameter, compiler_default, preshader };
 struct ConstantBinding final {
     std::string name;
     assets::EffectRegisterSet register_set{};

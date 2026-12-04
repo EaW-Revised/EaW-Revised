@@ -4,6 +4,8 @@
 // (tests/presentation/renderer/test_tactical_hud.py and test_battle_input.py).
 
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/presentation/ui/flash_wave.hpp"
+#include "eawr/presentation/ui/radar_event_pool.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/space/fog_field.hpp"
@@ -258,6 +260,10 @@ void test_blips() {
            "a type without Radar_Show_Facing stays upright with its own icon");
     expect(blips[3].colour == red && blips[2].colour == blue && blips[1].colour == settings.selected,
            "MM-07: owner colour, the selection's colour when selected");
+    units[0].beacon = true;
+    const auto marked = ui::minimap_blips(units, looks, extents, settings);
+    expect(!marked.empty() && marked.back().id == 1 && marked.back().beacon,
+        "beacon identity survives the minimap admission and colour pipeline");
     settings.colorize_selected = false;
     const std::vector<ui::MinimapBlip> plain = ui::minimap_blips(units, looks, extents, settings);
     expect(plain.size() == 4 && plain[1].colour == red, "without Radar_Colorize_Selected_Units a selected unit keeps its colour");
@@ -697,6 +703,55 @@ void test_radar_fog_contract() {
     expect(remembered().empty() && draw().empty(), "WNO-40/44: hazards never produce either identity");
 }
 
+void test_authored_radar_event() {
+    auto event = tag("Event", "");
+    event.attributes.push_back(attribute("name", "Default_Unit_Die"));
+    event.children = {tag("Event_Model_Name", "custom.alo"), tag("Event_Model_Scale", "0.125"),
+        tag("Event_Duration", "3.25"), tag("Event_Single_Instance", "Yes")};
+    auto group = tag("RadarMapEvents", "");
+    group.children.push_back(event);
+    auto root = tag("RadarMap", "");
+    root.children.push_back(group);
+    const auto parsed = ui::radar_event_data(&root, "DEFAULT_UNIT_DIE");
+    expect(parsed && parsed->model == "custom.alo" && near(parsed->scale, 0.125)
+        && near(parsed->duration, 3.25) && parsed->singleton, "authored radar model and policy are loaded by name");
+    expect(!ui::radar_event_data(&root, "unknown"), "an absent event supplies no fallback art");
+    struct Marker { bool active{}; std::optional<std::uint32_t> beacon_player; std::size_t art{}; double born{}; };
+    std::array<Marker, 4> slots{{{true, 2, 4, 0.0}, {true, {}, 5, 1.0}, {true, {}, 6, 2.0}, {false, {}, 0, 0.0}}};
+    expect(ui::radar_event_slot(slots, 5, false, true) == &slots[1], "single-instance replaces matching ordinary event");
+    expect(ui::radar_event_slot(slots, 5, false, false) == &slots[3], "non-singleton events may coexist");
+    expect(ui::radar_event_alive(3.24, parsed ? parsed->duration : 0.0)
+        && !ui::radar_event_alive(3.25, parsed ? parsed->duration : 0.0), "authored lifetime controls expiry");
+}
+
+void test_beacon_event_pool() {
+    struct Marker { bool active{}; std::optional<std::uint32_t> beacon_player; std::size_t art{}; double born{}; };
+    std::array<Marker, 4> slots{{{true, 1, 3, 0.0}, {true, {}, 0, 1.0},
+                                 {true, {}, 1, 2.0}, {true, 2, 3, 3.0}}};
+    // A burst of ordinary clicks must never evict either live beacon, even when the oldest is a beacon.
+    for (int i = 0; i < 20; ++i) {
+        auto* slot = ui::radar_event_slot(slots, 0, false, false);
+        expect(slot && !slot->beacon_player, "ordinary radar events cannot evict live beacons");
+        if (slot) { slot->active = true; slot->art = 0; slot->born = 4.0 + i; }
+    }
+    expect(slots[0].beacon_player == 1 && slots[3].beacon_player == 2, "multiple beacon slots survive a burst");
+    slots[0].active = false; // Replacement by the same owner reuses the released slot.
+    auto* replacement = ui::radar_event_slot(slots, 0, false, false);
+    expect(replacement == &slots[0], "a replacement reuses the released beacon slot");
+    if (replacement) *replacement = {true, 1, 3, 25.0};
+    expect(ui::radar_event_alive(2.49, 2.5) && !ui::radar_event_alive(2.5, 2.5),
+        "the authored duration expires at its boundary");
+    slots[0].active = false; // Expiry releases the slot for the next order.
+    expect(ui::radar_event_slot(slots, 0, false, false) == &slots[0], "an expired beacon slot is reusable");
+    expect(ui::minimap_beacon_layer_z > ui::minimap_event_layer_z, "beacons draw above ordinary radar events");
+    ui::FlashWave battle, galaxy;
+    battle.reset(); galaxy.reset();
+    for (const double elapsed : {0.0, 0.125, 0.25, 0.5, 0.8}) {
+        battle.advance(elapsed); galaxy.advance(elapsed);
+        expect(near(battle.level(), galaxy.level()), "battle ring and galaxy radar share the wall-clock waveform");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -792,7 +847,15 @@ int main() {
     expect(std::all_of(clear.begin(), clear.end(), [](const auto value) { return value == 0; }),
         "WHZ-72: rebuilding without registered hazards clears the map");
     expect(ui::minimap_hazards(overlap, extents, {}, 0, 80).empty(), "WHZ-72: invalid drawable dimensions leave retry to the view");
+    expect(near(ui::flash_level(ui::advance_flash(ui::flash_period_seconds, 0.125)), 0.75),
+        "TM-08: the wall-time flash fades through three quarters");
+    expect(near(ui::flash_level(ui::advance_flash(ui::flash_period_seconds, 1.0)), 1.0),
+        "TM-08: whole periods restart at full intensity");
+    expect(near(ui::flash_level(ui::advance_flash(0.125, 0.25)), 0.75),
+        "TM-08: a frame crossing the boundary wraps the waveform");
     test_settings();
+    test_authored_radar_event();
+    test_beacon_event_pool();
     test_faction_registry();
     test_coop_player_colours();
     test_mapping();

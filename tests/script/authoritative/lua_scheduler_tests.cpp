@@ -914,6 +914,32 @@ void object_turn_workers() {
 // ---- scheduler ----
 
 void run_scheduler() {
+    // The same Lua invocation with and without a presentation sink preserves authoritative state.
+    for (const bool galactic : {false, true}) {
+        auto config = default_config(); config.galactic_clock = galactic;
+        if (galactic) { config.retire_on_lua_error = false; config.label = "story"; }
+        auto quiet = make_session({{"Main.lua", "function Main() Play_SFX_Event('GUI_Text_Hint_SFX') end"}}, config);
+        auto sounding = make_session({{"Main.lua", "function Main() Play_SFX_Event('GUI_Text_Hint_SFX') end"}}, config);
+        const auto install = [](Session& session, bool enabled) {
+            return session.scheduler->register_binding("Play_SFX_Event", [enabled](auth::BindingContext& context, const auth::ValueList& words) {
+                if (enabled) context.issue_presentation("foc.presentation_call", words);
+                return eawr::core::Result<auth::ValueList>::success({});
+            });
+        };
+        expect(install(quiet, false).has_value() && install(sounding, true).has_value(), "presentation fixture bindings");
+        expect(quiet.scheduler->create_instance(1, "Main.lua").has_value()
+            && sounding.scheduler->create_instance(1, "Main.lua").has_value(), "presentation fixture instances");
+        auth::ScriptEvent event; event.key = {1, 16, 1, 0}; event.target = 1;
+        event.kind = auth::ScriptEvent::Kind::call; event.name = "Main";
+        expect(quiet.scheduler->submit_event(event).has_value() && sounding.scheduler->submit_event(event).has_value(), "presentation fixture events");
+        const eawr::sim::InlineExecutor executor;
+        const auto a = quiet.scheduler->service(executor); const auto b = sounding.scheduler->service(executor);
+        expect(a && b && a.value().presentation.empty() && b.value().presentation.size() == 1, "presentation output is isolated");
+        expect(quiet.scheduler->state_hash().value() == sounding.scheduler->state_hash().value()
+            && quiet.scheduler->sync_hash().value() == sounding.scheduler->sync_hash().value()
+            && quiet.scheduler->save().value() == sounding.scheduler->save().value(),
+            galactic ? "galactic presentation leaves script hashes unchanged" : "tactical presentation leaves script hashes unchanged");
+    }
     immediate_contracts();
     host_work_contracts();
     object_turn_contracts();

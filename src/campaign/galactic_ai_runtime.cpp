@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "galactic_ai_usability.hpp"
 #include "galactic_ai_lane_inbox.hpp"
+#include "campaign_battle_globals.hpp"
 #include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
 #include "../script/foc/ai_script_evaluators.hpp"
@@ -2864,8 +2865,8 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             const units::UnitTables& vocabulary = shared_hit ? shared_tables->tables() : *own_vocabulary;
             if (core::gc_load::trace.active()) core::gc_load::trace.mark(std::string("prep.ai_runtime.object_query_unit_tables.shared=") + (shared_hit ? "hit" : "own"));
             phase.emplace("prep.ai_runtime.object_query_catalog");
-            out->object_query_catalog = require(make_galactic_object_query_catalog(vocabulary, out->story_players.types, out->story_players.unplaced_types));
-            if (story_object_query) out->story_players.object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>(out->object_query_catalog);
+            out->object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>(require(make_galactic_object_query_catalog(vocabulary, out->story_players.types, out->story_players.unplaced_types)));
+            if (story_object_query) out->story_players.object_query_catalog = out->object_query_catalog;
         }
         phase.emplace("prep.ai_runtime.story_scripts");
         out->story_players.campaign_name = std::string(plan.campaign_name());
@@ -3024,6 +3025,31 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         return Result::success(std::move(out));
     } catch (const std::exception& error) { return absent<std::shared_ptr<const GalacticAiRuntimeSetup>>(error.what()); }
 }
+
+
+namespace {
+// L-55 (#8532): the campaign registry as its battles see it: the story-owned store on the async schedule, else the AI engine's.
+class RuntimeCampaignStore final : public CampaignGlobalStore {
+public:
+    explicit RuntimeCampaignStore(std::weak_ptr<Runtime> owner) : owner_(std::move(owner)) {}
+    [[nodiscard]] const Registry* values() const override {
+        const auto owner = owner_.lock();
+        if (!owner) return nullptr;
+        return owner->story_globals.active() ? &owner->story_globals.values() : &owner->engine->globals();
+    }
+    void commit(auth::ServiceReport& report) override {
+        const auto owner = owner_.lock();
+        if (!owner) return;
+        if (owner->story_globals.active()) owner->story_globals.commit(report);
+        else owner->engine->commit_global_values(report);
+    }
+    void notes(std::vector<core::LoadNote>& notes) override {
+        if (const auto owner = owner_.lock()) owner->live().add_runtime_load_notes(notes);
+    }
+private:
+    std::weak_ptr<Runtime> owner_;
+};
+} // namespace
 
 core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galactic_ai_runtime(
     std::shared_ptr<const GalacticAiRuntimeSetup> setup, GalacticAiRuntimeProviders providers, GalacticAiRuntimeBirth birth,
@@ -3211,6 +3237,10 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             // from the registry as it stands; a restore then replaces it with the saved store.
             if (runtime->outbox.schedule().apply_delay != 0 && !runtime->story_globals.active())
                 runtime->story_globals.activate(runtime->engine->globals());
+            // L-55 (#8532): the battles of this campaign continue its GlobalValue registry.
+            auto battle_globals = std::make_shared<CampaignBattleGlobals>(
+                std::make_shared<RuntimeCampaignStore>(std::weak_ptr<Runtime>(runtime)));
+            game.set_child_globals({battle_globals, [battle_globals] { return battle_globals->write_back(); }});
             game.galactic_scripts()->set_global_value_committer([weak = std::weak_ptr<Runtime>(runtime)](auth::ServiceReport& report) {
                 const auto owner = weak.lock();
                 if (!owner) return;

@@ -112,7 +112,11 @@ As built (HUD shell, `presentation/ui/hud_shell.hpp`, viewer `--eawr-hud tactica
   ability and build-card hover all use this presenter, including the shared land
   HUD. The shared GC fleet presenter keeps relative z zero, inheriting its
   fleet-popup depth below the enclosing modal dialogs. Independent GC tooltip
-  presenters are separate.
+  presenters are separate. The galaxy HUD's overlays follow one layer table (`hud_layers.hpp`): retail draws by `Base_Layer`, and the
+  droid's notification bubble (`help_back` and `text_galactic_help`, layer 5 in the stock data) sits below the hover
+  encyclopedia (`encyclopedia_back`, 9) and the pointer tooltips (`tooltip_back`, 10), so a hover card or tooltip always
+  covers the bubble, whatever order the nodes were added in. The bubble's layers take `help_back`'s `Base_Layer` from the
+  data (owner 12-03, the owner's retail play knowledge and the retail data agree) (legacy EAWR-9387).
 - The HUD's hit mask is `HudViewModel::hit_test_screen`, so every bound component rect stops
   the pointer, including the slots later tickets fill.
 - Button art keeps its texture's size. In the debug build, each state quad of a button
@@ -393,6 +397,18 @@ Switching the root Window to a scaled `viewport` content mode during the drag wa
 device on NVIDIA (RTX 4060 with vsync on, GTX 970), so the root viewport is never frozen.
 `apps/viewer/src/resize_settle.hpp` decides, `root_resize_settle.hpp` applies it; `render_profile_contracts`
 pins the decision.
+
+**Galaxy layer targets after a size change.** The galaxy draws through four full-window SubViewport layers.
+Giving all four the new size in one frame had the process hold the old and the new render targets of the whole set
+together (measured on the rigs, not derived: +257 MiB at the first resize, a higher peak at every larger size). The layers
+now take the size one per `LayerResizeStagger::gap_frames` (3) frames. That gap is a measured heuristic, not a guarantee:
+the engine frees the old target on its render thread and nothing here observes when, so under a backlog the overlap can
+last longer; the screen stays correct either way. While a layer waits it renders with a covering camera of its own size (`galactic_view::stale_layer_vertical_fov`: the
+vertical angle raised just enough that its frustum contains the whole frustum of the common camera) and its picture is
+scaled up about the window centre to where the common camera puts the same points (`galactic_view::stale_layer_scale`,
+never below 1, the overflow is cropped). So at any aspect (a resize to 1280x760, a maximise, a DPI change, a return from a
+battle) no edge of the window is left uncovered, and every layer, the HUD and picking (which uses the common camera) agree
+on each frame; the waiting layer is only a little coarser in one axis for those few frames.
 
 ### 3.5 Text and localisation
 

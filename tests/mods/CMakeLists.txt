@@ -54,3 +54,11 @@ target_compile_features(mods_content_digest_tool PRIVATE cxx_std_20)
 eawr_target_project_warnings(mods_content_digest_tool)
 
 eawr_label_tests()
+
+# The running window's icon chooser (owner request 12-02, presentation only): the pick inside a folder, the mod chain
+# order and the Revised fallback.
+add_executable(mods_window_icon_tests window_icon_tests.cpp)
+target_link_libraries(mods_window_icon_tests PRIVATE eawr::mods)
+target_compile_features(mods_window_icon_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(mods_window_icon_tests)
+add_test(NAME mods_window_icon_contracts COMMAND mods_window_icon_tests)

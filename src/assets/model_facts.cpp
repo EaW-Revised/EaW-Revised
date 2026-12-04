@@ -228,4 +228,31 @@ std::optional<DecodedModelFacts> decode_model_facts(const std::span<const std::u
     return result;
 }
 
+std::uint64_t file_content_check(const std::span<const std::byte> bytes) noexcept {
+    constexpr std::size_t edge = 64U << 10U, sample = 4U << 10U, samples = 16;
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(bytes.size());
+    const auto mix = [&state](const std::byte* data, const std::size_t count) {
+        std::size_t at = 0;
+        for (; at + 8 <= count; at += 8) {
+            std::uint64_t word;
+            std::memcpy(&word, data + at, 8);
+            state = (state ^ word) * 0xff51afd7ed558ccdULL;
+            state ^= state >> 29U;
+        }
+        std::uint64_t tail = 0;
+        if (at < count) std::memcpy(&tail, data + at, count - at);
+        state = (state ^ tail ^ (static_cast<std::uint64_t>(count) << 56U)) * 0xc4ceb9fe1a85ec53ULL;
+        state ^= state >> 32U;
+    };
+    if (bytes.size() < 2 * edge + sample) { // too small to sample past the two edges: the whole file
+        mix(bytes.data(), bytes.size());
+        return state;
+    }
+    mix(bytes.data(), edge);
+    mix(bytes.data() + (bytes.size() - edge), edge);
+    const std::size_t span = bytes.size() - 2 * edge - sample;
+    for (std::size_t i = 1; i <= samples; ++i) mix(bytes.data() + edge + span / (samples + 1) * i, sample);
+    return state;
+}
+
 } // namespace eawr::assets

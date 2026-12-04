@@ -1,4 +1,5 @@
 #include "eawr/scene/space_population.hpp"
+#include "eawr/scene/mesh_levels.hpp"
 #include "eawr/battle/start.hpp"
 
 #include <algorithm>
@@ -220,7 +221,13 @@ std::string_view to_string(const SpaceRole role) noexcept {
 }
 
 bool is_shadow_volume_shader(const std::string_view shader) noexcept {
-    return ieq(shader, "MeshShadowVolume.fx");
+    // The rigid and the skinned stencil volume, source or compiled spelling: the same geometry class for a shadow pass.
+    for (const std::string_view stem : {std::string_view{"MeshShadowVolume"}, std::string_view{"RSkinShadowVolume"}}) {
+        if (shader.size() <= stem.size() || !ieq(shader.substr(0, stem.size()), stem)) continue;
+        const std::string_view ext = shader.substr(stem.size());
+        if (ieq(ext, ".fx") || ieq(ext, ".fxo")) return true;
+    }
+    return false;
 }
 
 bool drawable_projectile_effects(const Placement& placement) noexcept {
@@ -234,7 +241,8 @@ bool drawable_projectile_effects(const Placement& placement) noexcept {
 
 namespace {
 SpacePlacementDecision classify_object(const Placement& placement,
-    const std::optional<LiveUnitTags>& tags, const bool environment, const bool ability_proxy_owner) {
+    const std::optional<LiveUnitTags>& tags, const bool environment, const bool ability_proxy_owner,
+    const float mesh_detail) {
     SpacePlacementDecision decision;
     decision.scene_ordinal = placement.scene_ordinal;
     decision.object_id = placement.object_id;
@@ -259,14 +267,16 @@ SpacePlacementDecision classify_object(const Placement& placement,
                     return !hardpoint.damage_decal.empty() && ieq(hardpoint.damage_decal, mesh);
                 }) - decision.hardpoints.begin());
         };
+        const int chosen_lod = placement_mesh_lod(placement, mesh_detail);
         for (std::size_t index = 0; index < placement.surfaces.size(); ++index) {
             const Surface& surface = placement.surfaces[index];
             if (!draws_in_space(surface)) continue;
             if (const std::size_t hardpoint = decal(surface.mesh_name); hardpoint < decision.hardpoints.size()) {
                 ++decision.damage_decal_surfaces;
-                decision.damage_decals.push_back({index, hardpoint});
+                decision.damage_decals.push_back({index, hardpoint, mesh_lod_selected(mesh_levels(surface.mesh_name), chosen_lod)});
                 continue;
             }
+            if (!mesh_lod_selected(mesh_levels(surface.mesh_name), chosen_lod)) continue;
             decision.drawn_surfaces.push_back(index);
         }
         for (const Issue& issue : placement.issues) {
@@ -305,14 +315,14 @@ SpacePlacementDecision classify_object(const Placement& placement,
 } // namespace
 
 SpacePlacementDecision classify_live_unit(const Placement& placement,
-    const std::optional<LiveUnitTags>& tags, const bool ability_proxy_owner) {
-    return classify_object(placement, tags, false, ability_proxy_owner);
+    const std::optional<LiveUnitTags>& tags, const bool ability_proxy_owner, const float mesh_detail) {
+    return classify_object(placement, tags, false, ability_proxy_owner, mesh_detail);
 }
 
 std::vector<SpacePlacementDecision> classify_space_placements(
     const Scene& scene,
     const std::function<std::optional<SpaceObjectTags>(std::string_view object_id)>& tags_of,
-    const bool ability_proxy_owner) {
+    const bool ability_proxy_owner, const float mesh_detail) {
     std::vector<SpacePlacementDecision> decisions;
     decisions.reserve(scene.placements.size());
     for (const Placement& placement : scene.placements) {
@@ -321,7 +331,7 @@ std::vector<SpacePlacementDecision> classify_space_placements(
         std::optional<LiveUnitTags> unit;
         if (tags) unit = LiveUnitTags{tags->type_name, tags->marker, tags->idle, tags->hardpoints};
         decisions.push_back(classify_object(placement, unit, tags && (tags->nebula || tags->background),
-                                            ability_proxy_owner));
+                                            ability_proxy_owner, mesh_detail));
     }
     return decisions;
 }

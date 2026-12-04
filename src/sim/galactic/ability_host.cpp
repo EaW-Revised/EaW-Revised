@@ -663,6 +663,15 @@ void GalacticSession::Impl::execute_ability(const GameCommand& command, std::uin
         auto prepared_defeat = prepare_ability_defeat(actor_value, prepared.absence, false);
         if (!prepared_defeat) return reject(GalacticRejectReason::unknown_value);
         defeat = std::move(*prepared_defeat);
+        // #9365: a consumed last passenger leaves no transport or fleet to move; its empty carrier goes in the same loss
+        // commit (as the spy and siphon consumption does), a carrier with another passenger stays.
+        if (movement_inputs && actor_value.container) {
+            const auto* contents = find(movement_inputs->contents, actor_value.container, [](const auto& p) { return p.container; });
+            const auto parent = actor_records.find(actor_value.container);
+            if (contents && contents->children.size() == 1 && contents->children.front().id == actor_value.id
+                && parent != actor_records.end() && parent->second.combat_role == ActorCombatRole::transport)
+                defeat.removed_objects.push_back(actor_value.container);
+        }
     }
     auto* menu = find(economy_corruption->menus, actor, [](const auto& p) { return p.buyer; });
     if (!menu) return reject(GalacticRejectReason::unknown_value);

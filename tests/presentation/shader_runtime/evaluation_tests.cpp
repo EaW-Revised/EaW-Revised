@@ -1,5 +1,6 @@
 #include "eawr/presentation/shader_evaluation.hpp"
 #include "../../support/check.hpp"
+#include "preshader_builder.hpp"
 
 #include <array>
 #include <bit>
@@ -124,8 +125,8 @@ void aliases_and_refusals() {
     Fixture e;
     EffectExpression expression; expression.byte_offset = 444U; e.program.preshaders.push_back(expression);
     const auto pres = eval::prepare(e.effect, e.program);
-    check(!pres && pres.error().code == eval::diagnostic_codes::unsupported && pres.error().column == 445U
-        && pres.error().logical_path == "invented/dynamic.fxo", "PRES refuses even with empty stage constants, with source location");
+    check(!pres && pres.error().code == shader_preshader::diagnostic_codes::structure && pres.error().column == 445U
+        && pres.error().logical_path == "invented/dynamic.fxo", "an unframed PRES refuses even with empty stage constants, with source location");
     e.program.preshaders.clear();
     // A tag-only marker carries no P1 expression descriptor.
     e.program.comments.push_back({EffectCommentKind::preshader, 0x53455250U, 12U, {}});
@@ -217,5 +218,103 @@ void palette_alias_refusal() {
         && result.error().message.find("skin-palette alias") != std::string::npos,
         "numeric alias cannot bypass P3 skin input-policy admission");
 }
+// The effects declare FOG_VALS and DISTANCE_FADE_VALS as float2 and the light object vector as float3; the engine supplies
+// four components and a narrower vector takes the leading ones. A vector wider than the engine input still refuses.
+void narrower_engine_vectors() {
+    Fixture f;
+    const auto fog = f.parameter("Fog", "FOG_VALS", 2U); f.constant(fog, 0U);
+    const auto fade = f.parameter("Fade", "DISTANCE_FADE_VALS", 3U); f.constant(fade, 1U);
+    const auto prepared = eval::prepare(f.effect, f.program);
+    check(bool(prepared), "a float2 fog and a float3 fade vector prepare against the four-component engine inputs");
+    if (!prepared) return;
+    auto output = eval::make_output(prepared.value());
+    const std::array fog_values{bits(0.25F), bits(1.5F), bits(9.0F), bits(9.0F)};
+    const std::array fade_values{bits(0.5F), bits(0.75F), bits(0.125F), bits(9.0F)};
+    const std::array engine{eval::EngineInput{shader_bindings::EngineInput::fog, {EffectValueKind::floating, fog_values}},
+        eval::EngineInput{shader_bindings::EngineInput::distance_fade, {EffectValueKind::floating, fade_values}}};
+    check(bool(eval::update(prepared.value(), {{}, engine}, output)) && output.valid, "narrower engine vectors update");
+    check(output.words[0] == bits(0.25F) && output.words[1] == bits(1.5F) && output.words[2] == 0U && output.words[3] == 0U
+        && output.words[4] == bits(0.5F) && output.words[5] == bits(0.75F) && output.words[6] == bits(0.125F) && output.words[7] == 0U,
+        "the leading components land in their registers and the rest stay zero");
+    Fixture wide;
+    const auto time = wide.parameter("Clock", "TIME", 2U); wide.constant(time, 0U);
+    check(!eval::prepare(wide.effect, wide.program), "a vector wider than the engine input still refuses");
+}
+
+// A stage with a preshader: effect parameters Extrusion (float, preshader register 1) and LightVector (float3, register 0)
+// feed `Extrusion * LightVector`, which lands in stage register 6 that no stage constant names; a second preshader result
+// lands inside a named stage constant. Words are those a Windows compile of the invented HLSL emits.
+void preshader_stage() {
+    namespace tb = tests::preshader;
+    Fixture f;
+    const auto extrusion = f.parameter("Extrusion", "", 1U, bits(1.0F));
+    const auto light = f.parameter("LightVector", "", 3U, bits(0.0F));
+    const auto tint = f.parameter("Tint", "", 4U, bits(0.5F)); f.constant(tint, 5U);
+    // The preshader's own constant table: LightVector at register 0, Extrusion at register 1.
+    tb::Builder first_builder; // owns the section bytes the expression views
+    first_builder.code = {{0xa0500003U, {{2U, 4U}, {2U, 0U}, {4U, 24U}}}, {0x10000001U, {{2U, 4U}, {4U, 20U}}}};
+    EffectExpression expression = first_builder.build();
+    EffectConstantType scalar_type; scalar_type.kind = static_cast<std::uint16_t>(EffectValueKind::floating);
+    scalar_type.value_class = static_cast<std::uint16_t>(EffectValueCategory::scalar); scalar_type.rows = 1U; scalar_type.columns = 1U; scalar_type.elements = 1U;
+    auto vector_type = scalar_type; vector_type.value_class = static_cast<std::uint16_t>(EffectValueCategory::vector); vector_type.columns = 3U;
+    expression.constant_types = {vector_type, scalar_type};
+    EffectConstant vector_input; vector_input.name = "LightVector"; vector_input.parameter = light; vector_input.type = 0U;
+    vector_input.register_set = EffectRegisterSet::floating4; vector_input.register_index = 0U; vector_input.register_count = 1U;
+    EffectConstant scalar_input; scalar_input.name = "Extrusion"; scalar_input.parameter = extrusion; scalar_input.type = 1U;
+    scalar_input.register_set = EffectRegisterSet::floating4; scalar_input.register_index = 1U; scalar_input.register_count = 1U;
+    expression.inputs = {vector_input, scalar_input};
+    f.program.preshaders.push_back(expression);
+    const auto prepared = eval::prepare(f.effect, f.program);
+    check(bool(prepared), "a qualified preshader prepares"); if (!prepared) { std::cerr << prepared.error().code << " " << prepared.error().message << std::endl; return; }
+    const auto& plan = prepared.value();
+    const eval::Uniform* hidden = nullptr;
+    for (const auto& uniform : plan.uniforms)
+        if (uniform.binding.source == shader_bindings::ConstantSource::preshader) { check(!hidden, "one hidden register"); hidden = &uniform; }
+    check(hidden && hidden->binding.first_register == 6U && hidden->binding.register_count == 1U && hidden->words == 4U,
+        "the register no stage constant names becomes a preshader uniform");
+    check(plan.uniforms.size() == 2U && plan.preshaders.size() == 1U && plan.preshaders[0].targets.size() == 4U, "plan shape");
+    auto output = eval::make_output(plan);
+    const auto* words_pointer = output.words.data();
+    std::array extrusion_words{bits(2.0F)};
+    std::array light_words{bits(1.0F), bits(2.0F), bits(3.0F)};
+    std::array tint_words{bits(0.25F), bits(0.5F), bits(0.75F), bits(1.0F)};
+    const std::array parameters{eval::ParameterInput{extrusion, {EffectValueKind::floating, extrusion_words}},
+        eval::ParameterInput{light, {EffectValueKind::floating, light_words}}, eval::ParameterInput{tint, {EffectValueKind::floating, tint_words}}};
+    check(bool(eval::update(plan, {parameters, {}}, output)) && output.valid, "the preshader runs with the draw inputs");
+    const auto& hidden_offset = hidden->offset;
+    check(output.words[hidden_offset] == bits(2.0F) && output.words[hidden_offset + 1U] == bits(4.0F)
+        && output.words[hidden_offset + 2U] == bits(6.0F) && output.words[hidden_offset + 3U] == 0U, "the hidden register holds extrusion times the vector");
+    const auto& named = plan.uniforms[0];
+    check(named.offset == 0U && output.words[0] == bits(2.0F) && output.words[1] == bits(0.5F) && output.words[2] == bits(0.75F)
+        && output.words[3] == bits(1.0F), "a preshader result overwrites its element of a named stage constant and the rest keep their values");
+    extrusion_words[0] = bits(-1.0F);
+    check(bool(eval::update(plan, {parameters, {}}, output)) && output.words[hidden_offset] == bits(-1.0F)
+        && output.words[hidden_offset + 2U] == bits(-3.0F) && output.words.data() == words_pointer, "the next draw reruns it without allocating");
+    const auto work = output.work;
+    check(bool(eval::update(plan, {parameters, {}}, output)) && output.work == work, "work is deterministic");
+    light_words[0] = 0x7f800000U;
+    check(!eval::update(plan, {parameters, {}}, output) && !output.valid, "a non-finite input refuses");
+    light_words[0] = bits(1.0F); extrusion_words[0] = bits(3.0e38F); light_words[1] = bits(100.0F);
+    const auto overflow = eval::update(plan, {parameters, {}}, output);
+    check(!overflow && !output.valid && overflow.error().code == eval::diagnostic_codes::unsupported, "a result that overflows float refuses");
+    auto limited = plan; limited.limits.work = 8U;
+    check(!eval::update(limited, {parameters, {}}, output), "preshader work is bounded");
+    // The preshader writes into a named stage constant: stage constant at register 5 is overwritten in element 0.
+    tb::Builder b; b.code = {{0x10000001U, {{2U, 4U}, {4U, 20U}}}};
+    Fixture g;
+    const auto g_extrusion = g.parameter("Extrusion", "", 1U, bits(1.0F));
+    const auto g_tint = g.parameter("Tint", "", 4U, bits(0.5F)); g.constant(g_tint, 5U);
+    auto g_expression = b.build(); g_expression.constant_types = {scalar_type};
+    auto g_input = scalar_input; g_input.parameter = g_extrusion; g_input.type = 0U; g_expression.inputs = {g_input};
+    g.program.preshaders.push_back(g_expression);
+    const auto g_prepared = eval::prepare(g.effect, g.program);
+    check(bool(g_prepared) && g_prepared.value().uniforms.size() == 1U, "a result inside a named constant adds no hidden register"); if (!g_prepared) return;
+    auto g_output = eval::make_output(g_prepared.value());
+    std::array g_tint_words{bits(0.25F), bits(0.5F), bits(0.75F), bits(1.0F)}; std::array g_extrusion_words{bits(9.0F)};
+    const std::array g_parameters{eval::ParameterInput{g_extrusion, {EffectValueKind::floating, g_extrusion_words}},
+        eval::ParameterInput{g_tint, {EffectValueKind::floating, g_tint_words}}};
+    check(bool(eval::update(g_prepared.value(), {g_parameters, {}}, g_output)) && g_output.words[0] == bits(9.0F) && g_output.words[1] == bits(0.5F)
+        && g_output.words[2] == bits(0.75F) && g_output.words[3] == bits(1.0F), "the result lands in the named constant");
+}
 } // namespace
-int main() { dynamic_draws(); aliases_and_refusals(); matrix_packing(); independent_budgets(); state_only_engine_parameter(); palette_alias_refusal(); return checks.finish(); }
+int main() { preshader_stage(); dynamic_draws(); narrower_engine_vectors(); aliases_and_refusals(); matrix_packing(); independent_budgets(); state_only_engine_parameter(); palette_alias_refusal(); return checks.finish(); }

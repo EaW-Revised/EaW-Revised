@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -120,9 +121,16 @@ void test_the_shipped_file() {
     expect(bool(files), "the shipped file mounts without game data");
     if (!files) return;
     const auto loaded = gib::load(files.value());
-    expect(loaded.value && !loaded.invalid && loaded.value->enabled && loaded.value->lines == gib::default_lines()
-            && loaded.value->header == "TEXT_EAWR_INCOME_BREAKDOWN_HEADER" && loaded.value->decimals == 0,
-        "the shipped file is valid, enabled and spells out the default rows");
+    // #9399: the shipped rows are the retail economy keys, headed by the readout's own authored title, one row per source.
+    auto retail_rows = gib::default_lines();
+    for (auto& row : retail_rows) {
+        if (row.kind == gib::Kind::base) row.text_key = "TEXT_ECONOMY_BASE_INCOME";
+        if (row.kind == gib::Kind::trade) row.text_key = "TEXT_ECONOMY_TRADE_ROUTES";
+    }
+    expect(loaded.value && !loaded.invalid && loaded.value->enabled && loaded.value->lines == retail_rows
+            && loaded.value->header.empty() && loaded.value->total == "TEXT_ECONOMY_TOTAL_INCOME"
+            && !loaded.value->merge_same_type && loaded.value->decimals == 0,
+        "the shipped file is valid, enabled and lists the retail economy keys");
 }
 
 void test_format() {
@@ -176,7 +184,7 @@ void test_rows() {
     const std::vector<gib::Row> expected{{"TEXT_EAWR_INCOME_BASE", "+40"}, {"Mining Facility x2", "+20"},
         {"Casino (gambling)", "+5"}, {"TEXT_EAWR_INCOME_TRADE", "+15"}, {"Other", "+5"}};
     expect(tooltip->rows == expected, "rows in definition order; objects shown under one name merged; zero rows hidden; Other shown");
-    expect(tooltip->header == "Current Planetary Income" && tooltip->total == gib::Row{"TEXT_EAWR_INCOME_TOTAL", "85"},
+    expect(tooltip->header == "Current Planetary Income" && tooltip->total == gib::Row{"TEXT_EAWR_INCOME_TOTAL", "+85"},
         "no Header: the authored tooltip heads the rows; the total is the planet's actual income");
     expect(tooltip->footer == std::vector<gib::Row>{{"TEXT_EAWR_INCOME_MULTIPLIER", "x1.50"}, {"TEXT_EAWR_INCOME_SIPHON", "4"}},
         "the multiplier and the siphon are footer lines outside the sum");
@@ -206,6 +214,67 @@ void test_rows() {
     expect(!gib::build_tooltip(*parse_text(with("<Enabled>False</Enabled>")).value, inputs_for(planet)), "a disabled file shows none");
 }
 
+// #9399: the faction-wide panel adds the planets' rows of one label together and keeps every other row in order.
+void test_aggregate() {
+    sim::galactic::PlanetIncomeForecast one, two, none;
+    one.planet = 1; one.actual = f(50);
+    one.breakdown = std::vector<Line>{{Line::Kind::base, 0, f(40)}, {Line::Kind::source, 7, f(10)}};
+    two.planet = 2; two.actual = f(35);
+    two.breakdown = std::vector<Line>{{Line::Kind::base, 0, f(30)}, {Line::Kind::source, 7, f(-5)}, {Line::Kind::trade, 0, f(10)}};
+    none.planet = 3; none.actual = f(99); // no published breakdown: not part of the sum
+    const std::array planets{one, two, none};
+    const auto sum = gib::aggregate_planets(planets);
+    expect(sum && sum->actual && sum->actual->raw() == f(85).raw() && sum->breakdown && sum->breakdown->size() == 5,
+        "the rows of planets with a breakdown are concatenated and their totals added");
+    expect(!gib::aggregate_planets(std::span<const sim::galactic::PlanetIncomeForecast>(&none, 1)), "no breakdown at all: nothing");
+    if (!sum) return;
+    auto inputs = inputs_for(*sum);
+    inputs.sum_same_label = true;
+    const auto tooltip = gib::build_tooltip(*parse_text(with("")).value, inputs);
+    const std::vector<gib::Row> expected{{"TEXT_EAWR_INCOME_BASE", "+70"}, {"Mining Facility", "+5"}, {"TEXT_EAWR_INCOME_TRADE", "+10"}};
+    expect(tooltip && tooltip->rows == expected && tooltip->total == gib::Row{"TEXT_EAWR_INCOME_TOTAL", "+85"},
+        "same-label rows are added, with no count suffix; the total is signed");
+}
+
+// #9399 (GC review): the total is the APPLIED income. An observer who holds income-breakdown intelligence on an enemy planet
+// still sees only the owned planets' rows, a corruption row, an adjustment row (positive multiplier / credit cap), and a
+// total that equals the credits the economy pays per month (EconomyForecast::adjusted_payment).
+void test_applied_total() {
+    sim::galactic::PlanetIncomeForecast owned, enemy;
+    owned.planet = 1; owned.actual = f(50);
+    owned.breakdown = std::vector<Line>{{Line::Kind::base, 0, f(40)}, {Line::Kind::source, 7, f(10)}};
+    enemy.planet = 2; enemy.actual = f(900); // known through intelligence: not income of the view player
+    enemy.breakdown = std::vector<Line>{{Line::Kind::base, 0, f(900)}};
+    const std::array planets{owned, enemy};
+    const std::vector<sim::galactic::PlanetId> owned_ids{1};
+    const auto owned_only = gib::aggregate_planets(planets, &owned_ids);
+    expect(owned_only && owned_only->actual && owned_only->actual->raw() == f(50).raw() && owned_only->breakdown
+        && owned_only->breakdown->size() == 2, "an enemy planet with intelligence is not added to the total");
+    const auto everything = gib::aggregate_planets(planets);
+    expect(everything && everything->actual && everything->actual->raw() == f(950).raw(), "no filter keeps every row (planet-wide use)");
+    if (!owned_only) return;
+    const auto definition = *parse_text("<Revised_Income_Breakdown></Revised_Income_Breakdown>").value;
+    auto inputs = inputs_for(*owned_only);
+    inputs.sum_same_label = true;
+    inputs.corruption = f(8);
+    inputs.applied = f(87);  // 50 + 8 corruption, x1.5 multiplier = 87
+    const auto tooltip = gib::build_tooltip(definition, inputs);
+    expect(tooltip && tooltip->total == gib::Row{"TEXT_EAWR_INCOME_TOTAL", "+87"}, "the total row is the applied payment");
+    const std::vector<gib::Row> expected{{"TEXT_EAWR_INCOME_BASE", "+40"}, {"TEXT_EAWR_INCOME_OBJECT", "+10"},
+        {"TEXT_EAWR_INCOME_CORRUPTION", "+8"}, {"TEXT_EAWR_INCOME_ADJUSTMENT", "+29"}};
+    if (tooltip) {
+        const auto& rows = tooltip->rows;
+        expect(rows.size() == 4 && rows[2] == expected[2] && rows[3] == expected[3],
+            "corruption and adjustment rows close the gap between the planet rows and the paid total");
+    }
+    // Nothing to adjust: no corruption, no adjustment row, the total equals the owned planets' sum.
+    auto plain = inputs_for(*owned_only);
+    plain.applied = f(50);
+    const auto flat = gib::build_tooltip(definition, plain);
+    expect(flat && flat->rows.size() == 2 && flat->total == gib::Row{"TEXT_EAWR_INCOME_TOTAL", "+50"},
+        "a zero corruption or adjustment is not a row");
+}
+
 } // namespace
 
 int main() {
@@ -214,6 +283,8 @@ int main() {
     test_the_shipped_file();
     test_format();
     test_rows();
+    test_aggregate();
+    test_applied_total();
     eawr::testing::remove_temp_directory(scratch_root());
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " income breakdown check(s) failed\n";

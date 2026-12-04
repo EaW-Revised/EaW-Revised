@@ -201,6 +201,18 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
 - The stock team's retail size/style remains an open visual comparison (legacy EAWR-1369); its default
   textured icon must not be replaced with guessed points or unconditional space scaling.
 - Damage flashes, reinforcement and
-  shield range icons, background objects (the planet icon), asteroid field fill, radar events
-  (click, death and beacon models) and the double click's tether release are not drawn.
+  shield range icons, background objects (the planet icon), asteroid field fill
+  and the double click's tether release are not drawn.
 - The world square follows the project's camera bounds, not FoC's own space camera bounds.
+
+
+Beacon presentation: the authored radar event plays for its data-defined duration; its animation
+is sampled at 30 samples per second, a project presentation choice, and repeats its sampled cycle.
+The added sender-coloured ring uses 32 segments, 3 pixels of padding and a 2 pixel stroke; these are
+our presentation choices. The beacon icon is 1.5 times its authored size during its first
+two seconds, also a project choice. Its additive fade shares the wall-time TM-08 half-second waveform.
+
+Unit death activates the authored `Default_Unit_Die` radar event at the unit's
+last position when the local player's fog does not cover it. The model, scale,
+duration and single-instance policy come from `RadarMap.xml`; the event shares
+the ordinary radar-event layer, below the protected beacon layer.

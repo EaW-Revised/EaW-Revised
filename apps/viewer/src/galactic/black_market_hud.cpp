@@ -3,6 +3,7 @@
 #include "ui/tactical_hud_internal.hpp"
 #include "ui/input_routing.hpp"
 #include "eawr/presentation/ui/layout.hpp"
+#include "eawr/presentation/ui/tooltip_panel.hpp"
 #include "eawr/presentation/ui/loading_screen.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include <godot_cpp/classes/image_texture.hpp>
@@ -56,6 +57,23 @@ bool GalacticMode::State::build_black_market_hud() {
         }
         surface.panel->setup(std::move(setup), nullptr);
         surface.close_name = "market_close";
+        const auto add_label = [&](const std::string& name, const data::ui::CommandBarComponent& component) {
+            auto* label = memnew(Label); label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+            label->set_name(String::utf8((name + "_text").c_str()));
+            const auto face = hud_fonts->resolve({std::string(component.text(data::ui::Field::font_name)),
+                component.integer(data::ui::Field::font_point_size).value_or(0)}, "english");
+            label->add_theme_font_override("font", hud_fonts->font(face));
+            const auto tint = component.color(data::ui::Field::text_color)
+                .value_or(component.color(data::ui::Field::color).value_or(data::ui::Rgba8{255,255,255,255}));
+            label->add_theme_color_override("font_color", Color(tint.r/255.0F,tint.g/255.0F,tint.b/255.0F,tint.a/255.0F));
+            label->set_horizontal_alignment(component.flag(data::ui::Field::left_justified)
+                ? HORIZONTAL_ALIGNMENT_LEFT : HORIZONTAL_ALIGNMENT_CENTER);
+            if (component.flag(data::ui::Field::text_outline)) {
+                label->add_theme_color_override("font_outline_color", Color(0, 0, 0, 1));
+                label->add_theme_constant_override("outline_size", 1);
+            }
+            surface.panel->add_child(label); surface.labels.emplace(name, label);
+        };
         for (const auto& anchor : surface.anchors.anchors()) {
             const auto* component = command_catalog.find(anchor.name);
             if (!component || !anchor.alt.shown_for(presentation::ui::alt_variant(command_faction))) continue;
@@ -78,19 +96,29 @@ bool GalacticMode::State::build_black_market_hud() {
                     surface.choices.emplace_back(anchor.name, button);
                 }
             }
-            if (component->text(data::ui::Field::font_name).empty()) continue;
-            auto* label = memnew(Label); label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
-            label->set_name(String::utf8((anchor.name + "_text").c_str()));
-            const auto face = hud_fonts->resolve({std::string(component->text(data::ui::Field::font_name)),
-                component->integer(data::ui::Field::font_point_size).value_or(0)}, "english");
-            label->add_theme_font_override("font", hud_fonts->font(face));
-            const auto tint = component->color(data::ui::Field::text_color)
-                .value_or(component->color(data::ui::Field::color).value_or(data::ui::Rgba8{255,255,255,255}));
-            label->add_theme_color_override("font_color", Color(tint.r/255.0F,tint.g/255.0F,tint.b/255.0F,tint.a/255.0F));
-            label->set_horizontal_alignment(component->flag(data::ui::Field::left_justified)
-                ? HORIZONTAL_ALIGNMENT_LEFT : HORIZONTAL_ALIGNMENT_CENTER);
-            surface.panel->add_child(label); surface.labels.emplace(anchor.name, label);
+            if (!component->text(data::ui::Field::font_name).empty()) add_label(anchor.name, *component);
         }
+        // WGEP-141 / WGCH-188: the title, header, item names and prices are bones of the shell with no mesh of their own
+        // (like the hero-action menus); the tech-level badges are the shell's `BlackMarketTech` group.
+        for (const auto& bone : surface.anchors.bones()) {
+            const auto* component = command_catalog.find(bone.name);
+            if (!component || surface.anchors.find(bone.name)) continue;
+            if (!component->text(data::ui::Field::font_name).empty()) add_label(bone.name, *component);
+        }
+        const auto add_badge = [&](const std::string& name, const data::ui::CommandBarComponent& component) {
+            if (!component.in_group("BlackMarketTech")) return;
+            auto* badge = memnew(TextureRect); badge->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+            badge->set_name(String::utf8((name + "_badge").c_str()));
+            badge->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+            badge->hide();
+            surface.panel->add_child(badge); market_menu.badges.emplace_back(name, badge);
+        };
+        for (const auto& anchor : surface.anchors.anchors())
+            if (const auto* component = command_catalog.find(anchor.name); component && anchor.alt.shown_for(presentation::ui::alt_variant(command_faction)))
+                add_badge(anchor.name, *component);
+        for (const auto& bone : surface.anchors.bones())
+            if (const auto* component = command_catalog.find(bone.name); component && !surface.anchors.find(bone.name)) add_badge(bone.name, *component);
+        std::sort(market_menu.badges.begin(), market_menu.badges.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         std::sort(surface.choices.begin(), surface.choices.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (std::size_t index = 0; index < surface.choices.size(); ++index)
             surface.choices[index].second->set_action([this, index] { choose_black_market(index); });
@@ -119,6 +147,7 @@ bool GalacticMode::State::build_black_market_encyclopedia() {
         if (upper(node.name) != "ITEM") continue;
         BlackMarketArt art;
         art.icon = field(node, "Icon_Name");
+        art.faction = field(node, "Faction");
         art.title = battle_text(field(node, "Localized_Name"));
         art.description = battle_text(field(node, "Localized_Description"));
         auto references = field(node, "Used_By_Units");
@@ -161,7 +190,7 @@ bool GalacticMode::State::build_black_market_encyclopedia() {
 void GalacticMode::State::close_black_market(bool cancel) {
     if (!market_menu.blocker || !market_menu.blocker->is_visible_in_tree()) return;
     if (cancel && !market_menu.fixture && game && market_menu.facts && market_menu.facts->preparation) {
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
             sim::galactic::CancelGalacticAbility{market_menu.facts->buyer, market_menu.facts->preparation}, {}});
         ++submitted_orders;
     }
@@ -192,7 +221,7 @@ void GalacticMode::State::choose_black_market(std::size_t index) {
     if (!market_menu.fixture) {
         sim::galactic::PreparedAbility prepared_order{menu.preparation, menu.buyer, menu.planet,
             sim::galactic::AbilityKind::black_market, offer.index, offer.item, offer.price, menu.absence, offer.owned, {}, {}, {}, {}, {}, true};
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::ExecutePreparedAbility{prepared_order}, {}});
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::ExecutePreparedAbility{prepared_order}, {}});
         ++submitted_orders;
     }
     ++market_menu.choices_accepted;
@@ -261,15 +290,55 @@ void GalacticMode::State::update_black_market_hud() {
     }
     if (!available) return;
     const auto text = [&](const std::string& name, const std::string& value) {
-        if (const auto found = surface.labels.find(name); found != surface.labels.end()) {
-            found->second->set_text(String::utf8(value.c_str())); found->second->set_visible(!value.empty());
-        }
+        const auto found = surface.labels.find(name);
+        if (found == surface.labels.end()) return;
+        auto* label = found->second;
+        label->set_text(String::utf8(value.c_str())); label->set_visible(!value.empty());
+        // A text bone has no mesh to give a box: the line centres on the bone's height, and on its x unless left-justified.
+        const auto* bone = surface.anchors.find(name) ? nullptr : surface.anchors.find_bone(name);
+        if (!bone) return;
+        const auto* component = command_catalog.find(name);
+        const auto offset = component->vec2(data::ui::Field::text_offset).value_or(data::ui::Vec2{});
+        const auto point = presentation::ui::shell_point_to_screen(bone->origin.x, bone->origin.y, placement);
+        const auto size = label->get_minimum_size();
+        const bool left = label->get_horizontal_alignment() == HORIZONTAL_ALIGNMENT_LEFT;
+        label->set_size(size);
+        label->set_position(Vector2(static_cast<float>(point.x) - (left ? 0.0F : size.x / 2.0F),
+            static_cast<float>(point.y) - size.y / 2.0F) + Vector2(offset.x, offset.y) * static_cast<float>(placement.scale));
+    };
+    // A row's tech badge: the shell's tech-level badges are numbered by the tech modulo their count (the last tech wraps to the
+    // first badge), the picture is entry `allegiance_emblem_index` of the badge's `Icon_Alternate_Texture_Name` list (rebel, empire,
+    // by the faction the item belongs to), the column is the badge's own and the line is the row's.
+    const auto place_badge = [&](int tech, const std::string& faction, const Control& row) {
+        if (market_menu.badges.empty() || !content) return;
+        const auto& [name, badge] = market_menu.badges[static_cast<std::size_t>(tech) % market_menu.badges.size()];
+        const auto* component = command_catalog.find(name);
+        if (!component) return;
+        const auto textures = component->list(data::ui::Field::icon_alternate_texture_name);
+        const auto index = presentation::ui::allegiance_emblem_index(faction, content->side_names);
+        if (index >= textures.size()) return;
+        const auto texture = command_texture(textures[index]);
+        if (texture.is_null()) return;
+        float column;
+        if (const auto* anchor = surface.anchors.find(name)) {
+            const auto rect = presentation::ui::shell_to_screen(anchor->rect, placement);
+            column = static_cast<float>(rect.x + rect.width / 2);
+        } else if (const auto* bone = surface.anchors.find_bone(name)) {
+            column = static_cast<float>(presentation::ui::shell_point_to_screen(bone->origin.x, bone->origin.y, placement).x);
+        } else return;
+        const auto size = texture->get_size() * component->number(data::ui::Field::scale).value_or(1.0F) * static_cast<float>(placement.scale);
+        badge->set_texture(texture); badge->set_size(size);
+        badge->set_position(Vector2(column, row.get_position().y + row.get_size().y / 2.0F) - size / 2.0F); badge->show();
     };
     text("market_title00", battle_text("TEXT_BLACK_MARKET_TITLE"));
     text("market_close", battle_text("TEXT_BUTTON_CANCEL"));
     const auto planet = hud_facts.find(market_menu.facts->planet);
     if (planet != hud_facts.end()) text("market_title01", planet->second.display_name);
+    // WGEP-141: the two column headers over the tech badges and the item rows.
+    text("market_title02", battle_text("TEXT_TECH"));
+    text("market_title03", battle_text("TEXT_BLACK_MARKET_SLOTS"));
     // WGEP-109: header tech/faction awaits copied header publication (legacy #1130).
+    for (const auto& badge : market_menu.badges) badge.second->hide();
     const auto visited = std::min(surface.choices.size(), market_menu.facts->offers.size());
     market_menu.omitted = market_menu.facts->offers.size() - visited;
     for (std::size_t index = 0; index < visited; ++index) {
@@ -285,16 +354,19 @@ void GalacticMode::State::update_black_market_hud() {
         market_menu.bindings[slot] = offer;
         auto* button = surface.choices[slot].second; button->show();
         button->set_icon_texture(command_texture(art->second.icon));
-        button->set_disabled(!enabled || offer.owned || !offer.affordability_available || !offer.affordable || !market_menu.fixture);
+        // The live host executes a choice (choose_black_market); only owned and unaffordable offers are off (WGEP-141).
+        button->set_disabled(!enabled || offer.owned || !offer.affordability_available || !offer.affordable);
+        place_badge(offer.tech, art->second.faction, *button);
         const auto base = 4 + slot * 2;
         text("market_title" + (base < 10 ? std::string("0") : std::string{}) + std::to_string(base), art->second.title);
         const auto price = offer.price.raw(); const auto scale = sim::math::Fixed::scale;
         text("market_title" + (base + 1 < 10 ? std::string("0") : std::string{}) + std::to_string(base + 1),
             offer.owned ? battle_text("TEXT_BLACK_MARKET_PURCHASED") : "$ " + std::to_string(price / scale + (price % scale >= scale / 2 ? 1 : 0)));
-        if (offer.owned || !offer.affordability_available || !offer.affordable) {
+        // Purchased reads red; every other price keeps its authored colour (the retail menu does not grey an unaffordable one).
+        if (offer.owned) {
             const auto name = "market_title" + (base + 1 < 10 ? std::string("0") : std::string{}) + std::to_string(base + 1);
             if (const auto label = surface.labels.find(name); label != surface.labels.end())
-                label->second->add_theme_color_override("font_color", Color(160/255.0F,160/255.0F,160/255.0F));
+                label->second->add_theme_color_override("font_color", Color(1.0F, 0.0F, 0.0F));
         }
     }
     market_menu.shown_item = 0; // refresh text/layout on the next admitted hover service
@@ -334,7 +406,8 @@ void GalacticMode::State::service_black_market_encyclopedia() {
             const auto* component = command_catalog.find(name); if (!component) continue;
             const auto face = hud_fonts->resolve({std::string(component->text(data::ui::Field::font_name)), component->integer(data::ui::Field::font_point_size).value_or(0)}, "english");
             label->add_theme_font_override("font", hud_fonts->font(face));
-            label->add_theme_font_size_override("font_size", std::max(1, presentation::ui::font_pixel_height(face.point_size, camera.height)));
+            // K1202: the black market's hover encyclopedia takes the shared tooltip text factor.
+            label->add_theme_font_size_override("font_size", std::max(1, presentation::ui::tooltip_font_pixel_height(face.point_size, camera.height)));
             const auto tint = component->color(data::ui::Field::text_color).value_or(data::ui::Rgba8{255,255,255,255});
             label->add_theme_color_override("font_color", Color(tint.r/255.0F,tint.g/255.0F,tint.b/255.0F,tint.a/255.0F));
             label->set_size(Vector2(std::max(0.0F, width - inset.x * 2), 0));
@@ -402,6 +475,28 @@ void GalacticMode::State::write_black_market_report(std::ostream& output) const 
     const auto& surface = market_menu.surfaces[0];
     for (std::size_t slot = 0; slot < surface.choices.size(); ++slot)
         control(surface.choices[slot].first, surface.choices[slot].second, market_menu.bindings[slot] ? &*market_menu.bindings[slot] : nullptr);
-    control(surface.close_name, surface.close, nullptr); output << "]}";
+    control(surface.close_name, surface.close, nullptr);
+    // The dialog's lines and tech badges as drawn (WGEP-141): the text, its colour and its screen box.
+    output << "], \"labels\": [";
+    comma = false;
+    for (const auto& [name, label] : surface.labels) {
+        if (!label->is_visible() || label->get_text().is_empty()) continue;
+        const auto rect = label->get_global_rect();
+        const auto tint = label->get_theme_color("font_color");
+        output << (comma ? ", " : "") << "{\"name\": " << json(name) << ", \"text\": " << json(label->get_text().utf8().get_data())
+            << ", \"color\": [" << tint.r << ", " << tint.g << ", " << tint.b << "], \"rect\": ["
+            << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]}";
+        comma = true;
+    }
+    output << "], \"badges\": [";
+    comma = false;
+    for (const auto& [name, badge] : market_menu.badges) {
+        if (!badge->is_visible()) continue;
+        const auto rect = badge->get_global_rect();
+        output << (comma ? ", " : "") << "{\"name\": " << json(name) << ", \"rect\": ["
+            << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]}";
+        comma = true;
+    }
+    output << "]}";
 }
 } // namespace eawr::presentation::godot_backend

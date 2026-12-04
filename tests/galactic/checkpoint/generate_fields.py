@@ -36,6 +36,7 @@ EXCLUDED = {
     "eawr::sim::tactical::UnitState": {
         "control": "serialized and validated by the tagged controller tail in session_state.cpp save_checkpoint_state/load_checkpoint_state; disabled policy requires the default value",
         "controller_seat": "serialized and validated by the tagged controller tail in session_state.cpp save_checkpoint_state/load_checkpoint_state; disabled policy requires the default value",
+        "garrison_unit": "setup-only birth mark of an initial escort object (WU-37); the live mark is the session's garrison state block, so the checkpoint restores it there",
     },
     "eawr::units::LandCompanyMember": {
         "stay_in_transport": "immutable unit-table creation admission; transport members are refused before runtime land state exists",
@@ -82,7 +83,7 @@ OWNER_EXCLUSIONS = {
     },
     "eawr::campaign::GameSession::Impl": {
         "serialized separately by world, script, child and return owner codecs": "galaxy scripts child staged return_state live_hero_returns native_ai story_engine story_goals",
-        "runtime callbacks rebound by the caller": "auto_progress auto_resolver auto_state_reader auto_state_writer auto_withdraw child_tech conflict_gate control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_handler story_rewards debug_verbs ai_control_switch technology_handler vote_progress",
+        "runtime callbacks rebound by the caller": "auto_progress auto_resolver auto_state_reader auto_state_writer auto_withdraw child_globals child_tech conflict_gate control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_handler story_rewards debug_verbs ai_control_switch technology_handler vote_progress",
         "immutable content lookup tables rebound on load": "story_config story_factions story_heroes story_market_items story_missions story_planets story_scripts story_types",
         "WAR-74 / WAR-08 content constants (AutoResolveVoteDefaultToTactical, AlwaysBypassAutoResolve) reapplied from the mounted data by install_live_conflict_adapters on every start and restore, never saved (#9083)": "vote_default_tactical bypass_auto_resolve",
         "transient story-script failure set: filled by a tick's story service with the plots whose script had a thread fail, consumed and cleared by that tick's control-lock release, never saved": "failed_story_plots",

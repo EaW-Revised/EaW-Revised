@@ -272,7 +272,34 @@ func _process(delta):
             phase = 4; wait_until = elapsed + 2.0
         4:
             run_line("money 5000")
-            phase = 5; wait_until = elapsed + 2.0
+            phase = 50; wait_until = elapsed + 2.0
+        50:
+            # The suggestion row of a unit type shows the mod's name beside the id the command takes.
+            line().text = "spawn "
+            line().caret_column = 6
+            line().text_changed.emit("spawn ")
+            phase = 51; wait_until = elapsed + 0.6
+        51:
+            trace["spawn_row"] = strip()
+            shot("1b_spawn_types")
+            line().text = "spawn "
+            line().text_changed.emit("spawn ")
+            line().text = "money 100 "
+            line().caret_column = 10
+            line().text_changed.emit("money 100 ")
+            phase = 52; wait_until = elapsed + 0.6
+        52:
+            trace["faction_row"] = strip()
+            shot("1c_money_factions")
+            line().text = "reveal "
+            line().caret_column = 7
+            line().text_changed.emit("reveal ")
+            phase = 53; wait_until = elapsed + 0.6
+        53:
+            trace["reveal_row"] = strip()
+            line().text = ""
+            line().text_changed.emit("")
+            phase = 5; wait_until = elapsed + 0.4
         5:
             line().text = "spawn "
             line().caret_column = 6
@@ -295,6 +322,40 @@ func _process(delta):
             phase = 10; wait_until = elapsed + 3.0
         10:
             shot("3_after")
+            finish("")
+    return false
+'''
+
+# #9156: console spawns draw for any owner and type (no faction or purchase-row gate): spawn each type of TYPES for the
+# local player, one per step, wait out the hyperspace arrival and look.
+SPAWN_DRIVER = DRIVER.split("func _process(delta):", 1)[0] + '''var types = TYPES
+var index = 0
+func _process(delta):
+    elapsed += delta
+    if elapsed > 600:
+        finish("spawn driver timed out at phase " + str(phase))
+        return false
+    if elapsed < wait_until: return false
+    match phase:
+        0:
+            if elapsed < READY: return false
+            shot("0_before")
+            key(KEY_QUOTELEFT)
+            phase = 1; wait_until = elapsed + 1.0
+        1:
+            if index < types.size():
+                run_line("spawn " + types[index] + " 1 me camera")
+                index += 1
+                wait_until = elapsed + 2.0
+            else:
+                phase = 2; wait_until = elapsed + 12.0
+        2:
+            trace["output"] = output_text()
+            shot("1_after_arrival")
+            key(KEY_QUOTELEFT)
+            phase = 3; wait_until = elapsed + 1.5
+        3:
+            shot("2_console_closed")
             finish("")
     return false
 '''
@@ -435,6 +496,9 @@ class ConsoleOverlayGpu(unittest.TestCase):
         self.assertEqual(output.count("Sent to the battle: money 5000"), 2, output)
         self.assertRegex(output, r"Sent to the battle: spawn 3 \S+")
         self.assertIn("Sent to the battle: reveal", output)
+        # Faction rows read `N Name`, never a bare slot number; unit types carry the mod's name next to the id.
+        self.assertRegex(data["faction_row"], r"1 [^\d\s]+.*2 [^\d\s]+", data["faction_row"])
+        self.assertRegex(output, r"spawn 3 .* \(p\d+\)")
         self.assertIn("Cheats were used: this game is marked as cheated.", output)
         uses = [tuple(int(v) for v in m) for m in re.findall(r"EAWR console debug-use count=(\d+) tick=\d+ opcode=\d+ credits=(-?\d+) objects=(\d+)", log)]
         counts = {count: (credits, objects) for count, credits, objects in uses}
@@ -447,8 +511,60 @@ class ConsoleOverlayGpu(unittest.TestCase):
         self.assertIn(6, counts, "reveal executed")
 
 
+    def run_spawn_case(self, name, slots, types):
+        import re
+        with tempfile.TemporaryDirectory(prefix="console-spawns-") as temporary:
+            directory = pathlib.Path(temporary).resolve()
+            trace = directory / "trace.json"
+            driver = directory / "driver.gd"
+            capture = str(self.shots).replace("\\", "/")
+            driver.write_text(SPAWN_DRIVER.replace("TRACE", json.dumps(str(trace).replace("\\", "/")))
+                              .replace("SCENE", json.dumps(name)).replace("TYPES", json.dumps(types))
+                              .replace("CAPTURE", json.dumps(capture)).replace("READY", "40.0"), encoding="utf-8")
+            settings = directory / "settings.txt"
+            settings.write_text("eawr-settings 1\n", encoding="utf-8")
+            arguments = ["--eawr-live-session", "skirmish", "--eawr-skirmish-map", "data/art/maps/_mp_space_yavin.ted",
+                         "--eawr-live-step", "1", "--eawr-live-ticks", "20000", "--eawr-live-ai", "off",
+                         "--eawr-live-input", "f5:click:hud=begin", "--eawr-populate"]
+            for slot in slots: arguments += ["--eawr-skirmish-slot", slot]
+            arguments += ["--eawr-skirmish-fleet", "1:none", "--eawr-skirmish-fleet", "2:none"]
+            result = subprocess.run([
+                os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+                "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                *arguments, "--eawr-game-root", GAME_ROOT, "--eawr-audio", "off",
+                "--eawr-lighting", "sh", "--eawr-settings-file", str(settings), "--eawr-save-dir", str(directory / "saves")],
+                cwd=ROOT, capture_output=True, text=True, timeout=900)
+            log = result.stdout + result.stderr
+            (self.shots / (name + "_viewer.log")).write_text(log, encoding="utf-8")
+            self.assertTrue(trace.is_file(), log[-6000:])
+            data = json.loads(trace.read_text(encoding="utf-8"))
+        self.assertEqual(data["error"], "", data)
+        for type_name in types:
+            self.assertRegex(data["output"], r"Sent to the battle: spawn 1 (?:.* \(" + re.escape(type_name) + r"\)|" + re.escape(type_name) + r") ", data["output"])
+            self.assertNotIn("No model for this type", data["output"], type_name + " has a model")
+        # No spawned type of this run is left undrawn (the no_slot row is the gate this ticket removed).
+        for line in log.splitlines():
+            if "EAWR undrawn live unit:" in line:
+                for type_name in types: self.assertNotIn("type=" + type_name + " ", line, line)
+        return log
+
+    def test_skirmish_spawn_draws_any_faction(self):
+        """#9156 real-window proof: the human player spawns the other faction's capital ships and squadron and each one
+        is given a model in the frame it appears (godot.log carries one `console spawn drawn` line per grown slot). Both
+        directions: a Rebel player spawns Acclamator, Star Destroyer, a TIE squadron and a Y-wing squadron; an Empire player
+        spawns Nebulon-B, Calamari Cruiser, a Y-wing squadron and a TIE squadron."""
+        rebel = self.run_spawn_case("spawns_rebel", ["1:Rebel:0:human", "2:Empire:1:ai"],
+            ["Acclamator_Assault_Ship", "Star_Destroyer", "TIE_Fighter_Squadron", "Y-Wing_Squadron"])
+        for type_name in ("Acclamator_Assault_Ship", "Star_Destroyer", "TIE_Fighter"):
+            self.assertIn("EAWR console spawn drawn: owner=1 type=" + type_name + " ", rebel)
+        empire = self.run_spawn_case("spawns_empire", ["1:Empire:0:human", "2:Rebel:1:ai"],
+            ["Nebulon_B_Frigate", "Calamari_Cruiser", "Y-Wing_Squadron", "TIE_Fighter_Squadron"])
+        for type_name in ("Nebulon_B_Frigate", "Calamari_Cruiser", "Y-Wing"):
+            self.assertIn("EAWR console spawn drawn: owner=1 type=" + type_name + " ", empire)
+
     def test_campaign_galaxy(self):
-        data = self.check("campaign", game=True)
+        # The galaxy permits cheats since the GC console commands (#8378 phase 1).
+        data = self.check("campaign", game=True, cheats=True)
         self.assertTrue(data["perf_overlay_after_fps"], "fps shows the F3 overlay in the galaxy")
 
     def test_console_layout_aspects(self):

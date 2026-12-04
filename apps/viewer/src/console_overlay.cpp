@@ -12,10 +12,12 @@
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/panel_container.hpp>
 #include <godot_cpp/classes/style_box_flat.hpp>
+#include <godot_cpp/classes/text_server.hpp>
 #include <godot_cpp/classes/v_box_container.hpp>
 #include <godot_cpp/classes/v_scroll_bar.hpp>
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
@@ -170,6 +172,50 @@ void EawrConsoleOverlay::setup(console::ConsoleHost& host, std::string history_f
 
     set_visible(false);
     set_process_input(false);
+    // TOGGLE_INTERFACE: the console follows the switch (the same call also covers an interface hidden before the first open).
+    interface_hidden_ = InterfaceSwitch::instance().hidden();
+    interface_follow_ = InterfaceSwitch::instance().subscribe(follower_);
+}
+
+void EawrConsoleOverlay::follow_interface(const bool hidden) {
+    if (interface_hidden_ == hidden) return;
+    interface_hidden_ = hidden;
+    if (!open_) return;
+    // Hidden: the surface goes, and with it its hold on the keyboard (the world gets the keys, Escape included).
+    set_visible(shown());
+    set_process_input(shown());
+    if (hidden) {
+        if (line_ != nullptr) line_->release_focus();
+        console_escape_gate().closed(false);
+        return;
+    }
+    console_escape_gate().opened();
+    if (line_ != nullptr) line_->grab_focus();
+}
+
+void EawrConsoleOverlay::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("test_press_interface"), &EawrConsoleOverlay::test_press_interface);
+    ClassDB::bind_method(D_METHOD("test_state"), &EawrConsoleOverlay::test_state);
+    ClassDB::bind_method(D_METHOD("test_escape_down", "raw_down"), &EawrConsoleOverlay::test_escape_down);
+}
+
+bool EawrConsoleOverlay::test_press_interface() { return InterfaceSwitch::instance().press(); }
+
+Dictionary EawrConsoleOverlay::test_state() const {
+    Dictionary state;
+    state["open"] = open_;
+    state["interface_hidden"] = interface_hidden_;
+    state["visible"] = is_visible();
+    state["processing_input"] = is_processing_input();
+    state["line_focus"] = line_ != nullptr && line_->has_focus();
+    state["escape_gate_open"] = console_escape_gate().open();
+    return state;
+}
+
+// A copy of the gate: asks what a menu polling Escape would see, without consuming its held-key memory.
+bool EawrConsoleOverlay::test_escape_down(const bool raw_down) const {
+    console::EscapeGate gate = console_escape_gate();
+    return gate.filter(raw_down);
 }
 
 void EawrConsoleOverlay::update_panel_width() {
@@ -187,7 +233,8 @@ void EawrConsoleOverlay::configure(const std::int64_t toggle_code, const bool en
 }
 
 void EawrConsoleOverlay::open() {
-    if (open_ || host_ == nullptr) return;
+    // A hidden interface hides the console too: it does not open until the interface is back.
+    if (open_ || host_ == nullptr || interface_hidden_) return;
     open_ = true;
     ++opens_;
     session_.welcome(*host_);
@@ -324,12 +371,18 @@ void EawrConsoleOverlay::refresh_strip() {
     const std::string typed = std_text(line_->get_text());
     const console::Completion found = session_.completion(typed, *host_);
     std::string text;
-    const std::size_t shown = std::min<std::size_t>(found.matches.size(), 8);
+    const bool faction_row = !found.matches.empty() && found.matches.front().faction_hint;
+    strip_->set_clip_text(!faction_row);
+    strip_->set_autowrap_mode(faction_row ? TextServer::AUTOWRAP_WORD_SMART : TextServer::AUTOWRAP_OFF);
+    const std::size_t shown = faction_row ? found.matches.size() : std::min<std::size_t>(found.matches.size(), 8);
     for (std::size_t at = 0; at < shown; ++at) {
         const console::Name& name = found.matches[at];
         if (!text.empty()) text += "   ";
+        if (name.faction_hint) { text += name.display; continue; }
         text += name.name;
-        if (found.word_start != 0 && !name.display.empty() && name.display != name.name) text += " (" + name.display + ")";
+        if (found.word_start != 0 && !name.display.empty() && name.display != name.name)
+            // A unit row reads `id Name (Faction)`; a display that already ends in a bracket follows the id as it is.
+            text += name.display.back() == ')' ? " " + name.display : " (" + name.display + ")";
     }
     strip_->set_text(text.empty() ? String(" ") : godot_text(text));
 }

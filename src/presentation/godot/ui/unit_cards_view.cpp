@@ -1,6 +1,7 @@
 #include "unit_cards_view.hpp"
 
 #include "eawr/presentation/ui/fonts.hpp"
+#include "eawr/presentation/ui/tooltip_panel.hpp"
 
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
@@ -125,6 +126,7 @@ void EncyclopediaPopupRenderer::clear() {
     popup_rect_ = Rect2();
     for (auto& line : popup_text_) line.draw(*popup_text_owner_, KitTextStyle{}, String(), Rect2(), HORIZONTAL_ALIGNMENT_LEFT, false, false, 1, 1);
     for (auto& line : popup_cell_text_) line->draw(*popup_text_owner_, KitTextStyle{}, String(), Rect2(), HORIZONTAL_ALIGNMENT_LEFT, false, false, 1, 1);
+    for (auto& line : popup_row_text_) line->draw(*popup_text_owner_, KitTextStyle{}, String(), Rect2(), HORIZONTAL_ALIGNMENT_LEFT, false, false, 1, 1);
 }
 EawrUnitCards::~EawrUnitCards() = default;
 void EawrUnitCards::setup(Setup setup) {
@@ -439,7 +441,7 @@ void EawrUnitCards::update_text() {
                 name += " (" + String::num(static_cast<double>(*card->build_frames) / 30.0, 1) + " s)";
             }
             if (!card->disabled_reason.empty()) name += "\n" + String(card->disabled_reason.c_str());
-            const model::FontPixels large = model::font_pixels({10, false, 1.0}, model::font_screen_height(setup_.space()));
+            const model::FontPixels large = model::tooltip_font_pixels({10, false, 1.0}, model::font_screen_height(setup_.space()));
             style.size = large.glyph_height;
             if (setup_.cell) {
                 const model::TextCell cell = setup_.cell(large.glyph_height);
@@ -456,7 +458,7 @@ void EawrUnitCards::update_text() {
                     const auto body = setup_.description(card->type);
                     if (!body.is_empty()) name += String("\n") + body;
                 }
-                style.size = model::font_pixels({setup_.tooltip_point_size, false, 1.0},
+                style.size = model::tooltip_font_pixels({setup_.tooltip_point_size, false, 1.0},
                     model::font_screen_height(setup_.space())).glyph_height;
                 const auto& at = setup_.slots[card->slot].card.origin;
                 const double line_width = style.font.is_valid() ? style.font->get_string_size(name, HORIZONTAL_ALIGNMENT_LEFT, -1, style.size).x : 0;
@@ -503,13 +505,13 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
     const float inner = width - 2.0F * padding;
     KitTextStyle body;
     body.font = setup.popup_body_font;
-    body.size = model::font_pixels({setup.popup_body_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
+    body.size = model::tooltip_font_pixels({setup.popup_body_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
     body.top = body.bottom = setup.popup_body_colour;
     // CARD-19: hover alpha replaces authored ink alpha, not multiplies it.
     body.top.a = body.bottom.a = 1.0F;
     KitTextStyle header = body;
     header.font = setup.popup_header_font;
-    header.size = model::font_pixels({setup.popup_header_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
+    header.size = model::tooltip_font_pixels({setup.popup_header_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
     header.top = header.bottom = Color(1, 1, 1, 1);
     const float row = std::max(setup.tooltip_size.y * scale, static_cast<float>(body.font->get_height(body.size)));
     const float header_row = std::max(setup.popup_header_size.y * scale, static_cast<float>(header.font->get_height(header.size)));
@@ -523,7 +525,7 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
     const Vector2 back_size = popup_content_.icon_back.empty() ? Vector2() : art_size(popup_content_.icon_back) * icon_scale * scale;
     KitTextStyle cost = header;
     cost.font = setup.popup_cost_font;
-    cost.size = model::font_pixels({setup.popup_cost_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
+    cost.size = model::tooltip_font_pixels({setup.popup_cost_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
     cost.top = cost.bottom = setup.popup_cost_colour;
     const String price = status.price && *status.price > 0 ? String("$ ") + String::num_int64(*status.price) : String();
     const float cost_width = price.is_empty() || cost.font.is_null() ? 0.0F
@@ -539,9 +541,15 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
     const String title = wrapped_header(String::utf8(popup_content_.name.c_str()), title_budget);
     const float title_lines = std::max(1.0F, std::round(static_cast<float>(header.font->get_multiline_string_size(
         title, HORIZONTAL_ALIGNMENT_LEFT, name_width, header.size).y) / static_cast<float>(header.font->get_height(header.size))));
-    const float title_height = title_lines * header_row;
+    // #9399: a text panel (the income and capacity hovers: a title with rows or a description, no portrait, class line or
+    // cells) has no line under its title; its header is the title's own line, as in the owner's retail pictures (title,
+    // then the first row about one row below). The cards keep the authored header row.
+    const bool list_panel = !popup_content_.rows.empty()
+        || (popup_content_.icon.empty() && popup_content_.unit_class.empty() && popup_content_.cells.empty());
+    const float title_height = title_lines * (list_panel ? static_cast<float>(header.font->get_height(header.size)) : header_row);
     const float separator_height = art_size("e_line.tga").y * scale;
-    const float header_height = std::max({portrait_size.y, back_size.y, title_height + separator_height});
+    // The separator's height is only reserved for the cards that draw it.
+    const float header_height = std::max({portrait_size.y, back_size.y, title_height + (list_panel ? 0.0F : separator_height)});
     const auto string = [](const std::string& value) { return String::utf8(value.c_str()); };
     String description = string(popup_content_.description);
     if (!status.disabled_reason.empty()) description += String("\n") + String::utf8(status.disabled_reason.c_str());
@@ -569,7 +577,10 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
         row_height = std::max(row_height, std::ceil(size.y * scale));
     }
     if (!cell_sizes.empty()) cells_height += row_height + padding;
-    const float height = padding * 3.0F + header_height + body_height + (against ? row + panel_size.y : 0.0F) + cells_height;
+    // #9399: list rows are one body line each, a gap row one more line.
+    float rows_height = 0.0F;
+    for (const auto& item : popup_content_.rows) rows_height += row * (item.gap_before ? 2.0F : 1.0F);
+    const float height = padding * 3.0F + header_height + body_height + rows_height + (against ? row + panel_size.y : 0.0F) + cells_height;
     popup_rect_ = Rect2(bottom_left - Vector2(0, height), Vector2(width, height));
     Vector2 at = popup_rect_.position + Vector2(padding, padding);
     const float population_width = setup.popup_population_offset * 2.0F * scale;
@@ -611,6 +622,28 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
     popup_text_[2].draw(*popup_text_owner_, body, description, Rect2(at, Vector2(inner, body_height)), HORIZONTAL_ALIGNMENT_LEFT,
         false, true, scale, 1.0F);
     at.y += body_height;
+    while (popup_row_text_.size() < popup_content_.rows.size() * 2) popup_row_text_.push_back(std::make_unique<KitText>());
+    {
+        float row_y = at.y;
+        // The indent step, measured on the owner's retail planet panel: 18 px against a 21.3 px row pitch (0.85 of a row).
+        const float indent_step = row * 0.85F;
+        for (std::size_t index = 0; index < popup_row_text_.size() / 2; ++index) {
+            if (index >= popup_content_.rows.size()) {
+                for (std::size_t part = 0; part < 2; ++part)
+                    popup_row_text_[index * 2 + part]->draw(*popup_text_owner_, body, String(), Rect2(), HORIZONTAL_ALIGNMENT_LEFT, false, false, scale, 1.0F);
+                continue;
+            }
+            const auto& item = popup_content_.rows[index];
+            if (item.gap_before) row_y += row;
+            const float shift = indent_step * static_cast<float>(item.indent);
+            popup_row_text_[index * 2]->draw(*popup_text_owner_, body, string(item.label),
+                Rect2(Vector2(at.x + shift, row_y), Vector2(std::max(0.0F, inner - shift), row)), HORIZONTAL_ALIGNMENT_LEFT, false, false, scale, 1.0F);
+            popup_row_text_[index * 2 + 1]->draw(*popup_text_owner_, body, string(item.amount),
+                Rect2(Vector2(at.x, row_y), Vector2(inner, row)), HORIZONTAL_ALIGNMENT_RIGHT, false, false, scale, 1.0F);
+            row_y += row;
+        }
+        at.y = row_y;
+    }
     for (std::size_t column = 0; column < 2; ++column) {
         const Vector2 origin(popup_rect_.position.x + static_cast<float>(column) * (panel_size.x + 4.0F * scale), at.y);
         body.top = body.bottom = column == 0 ? Color(0, 192.0F / 255.0F, 0, 1) : Color(192.0F / 255.0F, 0, 0, 1);
@@ -625,7 +658,7 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
     while (popup_cell_text_.size() < cell_sizes.size()) popup_cell_text_.push_back(std::make_unique<KitText>());
     KitTextStyle caption;
     caption.font = setup.popup_cell_font.is_valid() ? setup.popup_cell_font : header.font;
-    caption.size = model::font_pixels({setup.popup_cell_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
+    caption.size = model::tooltip_font_pixels({setup.popup_cell_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
     caption.top = caption.bottom = Color(1, 1, 1, 1);
     caption.outline = setup.popup_cell_outline;
     Vector2 cell_at(popup_rect_.position.x + padding, at.y + (against ? row + panel_size.y : 0.0F) + padding);

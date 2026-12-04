@@ -105,6 +105,38 @@ bool EawrTacticalHud::hit(const double x, const double y) const {
     return setup_.view.hit_test_screen({x, y}, space());
 }
 
+void EawrTacticalHud::draw_mesh(const std::size_t index, const model::ShellPlacement& shell) {
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    const Mesh& mesh = setup_.meshes[index];
+    const RID item = items_[index];
+    rendering->canvas_item_clear(item);
+    if (mesh.texture.is_null()) return;
+    if (mesh.alternate && mesh.alternate != alternate_) return;
+    const float tint = mesh.alternate ? alternate_alpha_ : 1.0F;
+    PackedVector2Array points;
+    PackedVector2Array uvs;
+    PackedColorArray colours;
+    PackedInt32Array indices;
+    for (const data::ui::ShellTriangle& triangle : mesh.triangles) {
+        for (const data::ui::ShellVertex& vertex : triangle.vertices) {
+            const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, shell);
+            indices.push_back(static_cast<int32_t>(points.size()));
+            points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
+            uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
+            colours.push_back(Color(1, 1, 1, tint));
+        }
+    }
+    rendering->canvas_item_add_triangle_array(item, indices, points, colours, uvs, PackedInt32Array(),
+                                              PackedFloat32Array(), mesh.texture->get_rid());
+}
+
+void EawrTacticalHud::set_mesh_triangles(const std::size_t index, std::vector<data::ui::ShellTriangle> triangles) {
+    if (index >= setup_.meshes.size()) return;
+    setup_.meshes[index].triangles = std::move(triangles);
+    // Before the first layout the next relayout() draws it; afterwards only this mesh's canvas item is rebuilt.
+    if (laid_out_.x > 0.0F && items_.size() == setup_.meshes.size()) draw_mesh(index, setup_.view.placement(space()));
+}
+
 void EawrTacticalHud::relayout() {
     const Vector2 size = get_size();
     // Nothing to lay out before setup() has made the canvas items.
@@ -116,29 +148,7 @@ void EawrTacticalHud::relayout() {
     const model::ReferenceSpace reference = space();
     const model::ShellPlacement shell = setup_.view.placement(reference);
     RenderingServer* rendering = RenderingServer::get_singleton();
-    for (std::size_t index = 0; index < setup_.meshes.size(); ++index) {
-        const Mesh& mesh = setup_.meshes[index];
-        const RID item = items_[index];
-        rendering->canvas_item_clear(item);
-        if (mesh.texture.is_null()) continue;
-        if (mesh.alternate && mesh.alternate != alternate_) continue;
-        const float tint = mesh.alternate ? alternate_alpha_ : 1.0F;
-        PackedVector2Array points;
-        PackedVector2Array uvs;
-        PackedColorArray colours;
-        PackedInt32Array indices;
-        for (const data::ui::ShellTriangle& triangle : mesh.triangles) {
-            for (const data::ui::ShellVertex& vertex : triangle.vertices) {
-                const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, shell);
-                indices.push_back(static_cast<int32_t>(points.size()));
-                points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
-                uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
-                colours.push_back(Color(1, 1, 1, tint));
-            }
-        }
-        rendering->canvas_item_add_triangle_array(item, indices, points, colours, uvs, PackedInt32Array(),
-                                                  PackedFloat32Array(), mesh.texture->get_rid());
-    }
+    for (std::size_t index = 0; index < setup_.meshes.size(); ++index) draw_mesh(index, shell);
     rendering->canvas_item_clear(panel_item_);
     for (const Setup::Art& art : setup_.panel) {
         if (art.texture.is_null()) continue;

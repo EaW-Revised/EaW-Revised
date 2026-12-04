@@ -41,6 +41,8 @@ public:
         // returns to the setup screen, walk back to the main menu and quit (MNU-45).
         bool battle_round_trip{};
         bool audio{true};
+        // `--eawr-skip-intros`: no startup movie plays; the menu shows at once (data::ui::skip_intros_argument).
+        bool skip_intros{};
         // `--eawr-attract off`: the plain backdrop whatever GameConstants says.
         bool attract{true};
         // With `test`: press Start on the setup screen, report the attract stopped, and exit.

@@ -12,6 +12,7 @@ struct Resident final : shader_activation::Artifact {
     Program program;
     // Real renderer admission/prewarm ownership, retained with its generation.
     std::shared_ptr<const shader_activation::Artifact> device;
+    std::shared_ptr<const shader_activation::Artifact> device_blend_on; // the blend-on material of a parameter-set blend switch
     std::shared_ptr<const void> charge;
 };
 struct Work final {
@@ -50,6 +51,12 @@ public:
     // Bounded wrapper refusal for activation diagnostics and native controls;
     // contains no shader source or compiler-owned message.
     [[nodiscard]] const std::optional<core::Diagnostic>& wrapper_refusal() const noexcept { return wrapper_refusal_; }
+    // Evidence only (the #3824 probe): one row per refused technique assembly, effect identity then the refusal's code and
+    // fixed message. Bounded; never reaches a player-facing report.
+    struct Refusal final { std::string effect, code, message; };
+    [[nodiscard]] const std::vector<Refusal>& refusal_log() const noexcept { return refusal_log_; }
+    // Evidence only: append the generated GLSL of both stages (bounded) to a refusal row. Mod shader text; local output only.
+    void set_capture_glsl(bool on) noexcept { capture_glsl_ = on; }
 private:
     shader_runtime::CompilerSession session_;
     std::shared_ptr<const shader_cache::Cache> cache_;
@@ -59,6 +66,9 @@ private:
     ActivationLimits limits_;
     std::shared_ptr<MemoryBudget> budget_;
     std::optional<core::Diagnostic> wrapper_refusal_;
+    std::vector<Refusal> refusal_log_;
+    bool capture_glsl_{};
+    std::size_t captured_glsl_{};
     [[nodiscard]] shader_runtime::StageResult stage(const shader_activation::Input& input,
         const assets::EffectProgram& program, const shader_activation::Cancellation& cancellation);
 };

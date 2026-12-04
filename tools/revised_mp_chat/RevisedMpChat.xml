@@ -1,0 +1,50 @@
+<?xml version="1.0"?>
+<!-- Project addition MPC-01 (#9181): the in-game multiplayer chat window.
+     The chat DIALOG (the edit line and the "send to allies only" check box) is the retail IDD_INGAME_CHAT_DIALOG of the
+     effective guidialogs.rc / GUIDialogs.xml; a mod that restyles that dialog restyles the chat box. This file names it.
+     The MESSAGE WINDOW values below are the original game's own numbers. The original keeps them in code, not in any XML,
+     so they are carried here as the file's defaults, each with its source tag (docs/behaviour/walks/gc-ui-sensors.md):
+       WGUI-82   position, font, order, fade (the shared message setup, chat stream)
+       WGUI-83   expiry and the maximum number of lines (24; the oldest go before an append, so 23 stay)
+       WGUI-151  the wrap width and the (All)/(Team) labels
+       WGUI-152  the chat stream keeps the constructor's expiry and line limit (only the event stream overrides them)
+     A mod may replace this whole file; a valid higher layer replaces this one entirely.
+     Values marked "project" are this project's own choice, not a retail value. -->
+<Revised_Mp_Chat>
+    <Message_Window>
+        <!-- WGUI-82: upper left, as shares of the screen width and height. -->
+        <Position>0.01 0.075</Position>
+        <!-- WGUI-82: Arial, bold, size 9. -->
+        <Font_Name>Arial</Font_Name>
+        <Font_Bold>Yes</Font_Bold>
+        <Font_Size>9</Font_Size>
+        <!-- WGUI-82: no fade; the oldest line is at the top. -->
+        <Fade>No</Fade>
+        <Oldest_At_Top>Yes</Oldest_At_Top>
+        <!-- WGUI-151: a message wraps to 0.8 of the screen width. -->
+        <Wrap_Width>0.8</Wrap_Width>
+        <!-- WGUI-83 / WGUI-152: ten seconds of wall time; 24 lines, which keeps 23 after the pre-append eviction. -->
+        <Expiry_Ms>10000</Expiry_Ms>
+        <Max_Lines>24</Max_Lines>
+        <!-- project: the colour of a local notice (a message that was not sent), red, green, blue, alpha. -->
+        <Notice_Colour>255 191 0 255</Notice_Colour>
+    </Message_Window>
+    <Input_Dialog>
+        <!-- WGUI-148 / WGUI-163: the authored chat dialog and its two controls (guidialogs.rc IDD_INGAME_CHAT_DIALOG). -->
+        <Name>IDD_INGAME_CHAT_DIALOG</Name>
+        <Edit_Control>IDC_IME_EDITBOX</Edit_Control>
+        <Team_Control>IDC_TEAM_MEMBERS_ONLY</Team_Control>
+    </Input_Dialog>
+    <Text>
+        <!-- WGUI-151: the retail labels, "(All)" and "(Team)"; the retail line for a player who left the game. -->
+        <All>TEXT_CHAT_MESSAGE_ALL</All>
+        <Team>TEXT_CHAT_MESSAGE_TEAM</Team>
+        <Left_Game>TEXT_PLAYER_LEFT_GAME</Left_Game>
+        <!-- project: the spectator tag and the notices (the original has none of these). -->
+        <Spectator>TEXT_EAWR_CHAT_SPECTATOR</Spectator>
+        <Rate_Limited>TEXT_EAWR_CHAT_RATE_LIMITED</Rate_Limited>
+        <Too_Long>TEXT_EAWR_CHAT_TOO_LONG</Too_Long>
+        <Not_Sent>TEXT_EAWR_CHAT_NOT_SENT</Not_Sent>
+        <Spectator_Allies>TEXT_EAWR_CHAT_SPECTATOR_ALL_ONLY</Spectator_Allies>
+    </Text>
+</Revised_Mp_Chat>

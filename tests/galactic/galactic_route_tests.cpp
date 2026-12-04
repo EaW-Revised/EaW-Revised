@@ -6,6 +6,7 @@
 #endif
 #include <cassert>
 #include <cmath>
+#include <vector>
 
 using namespace eawr;
 using namespace viewer::galactic;
@@ -95,6 +96,46 @@ void creation_zoom_and_copies() {
     assert(close(spark_position(-0.45F, 50), 0.45F));
 }
 
+// The original keeps one line per route in BOTH endpoint planets' line lists and every planet's service pass
+// advances each listed line one spark frame: a drawn route's glints move one frame per endpoint per update.
+void spark_frames_follow_route_endpoints() {
+    assert(spark_services_per_update(true, true) == 2);
+    assert(spark_services_per_update(true, false) == 1);
+    assert(spark_services_per_update(false, false) == 0);
+    // Retail capture (Remake 4.0, rig): the glint pattern repeats after 25 updates (50 frames / 2 per update).
+    const std::uint64_t per_update = spark_services_per_update(true, true);
+    assert(close(spark_position(0.15F, 25 * per_update), 0.15F));
+    assert(close(spark_position(-0.45F, 25 * per_update), 0.45F));
+    assert(close(spark_position(0.15F, 1 * per_update), 0.19F));
+    assert(close(spark_position(-0.45F, 1 * per_update), 0.41F));
+    assert(close(spark_position(0.15F, 10 * per_update), 0.55F));
+}
+
+// The production path: the listing count comes from the endpoint planets present in the galaxy data and the counter
+// advances only on an update where the animation clock was serviced.
+void spark_counter_advances_by_the_listing_planets() {
+    struct Planet { std::uint64_t id; };
+    const std::vector<Planet> both{{1}, {2}, {3}}, one{{1}, {3}};
+    assert(route_line_listings(both, 1, 2) == 2);
+    assert(route_line_listings(one, 1, 2) == 1);  // endpoint 2 absent: only one planet lists the line
+    assert(route_line_listings(one, 4, 5) == 0);
+    std::uint64_t count = 0;
+    count = advance_spark_services(count, false, route_line_listings(both, 1, 2));
+    assert(count == 0);                            // paused / unserviced update: no step
+    count = advance_spark_services(count, true, route_line_listings(both, 1, 2));
+    assert(count == 2);
+    std::uint64_t single = 0;
+    single = advance_spark_services(single, true, route_line_listings(one, 1, 2));
+    assert(single == 1);
+    // After 25 serviced updates of a two-listing line the pattern is back; a one-listing line needs 50.
+    for (int i = 1; i < 25; ++i) count = advance_spark_services(count, true, route_line_listings(both, 1, 2));
+    assert(close(spark_position(0.15F, count), 0.15F));
+    for (int i = 1; i < 25; ++i) single = advance_spark_services(single, true, route_line_listings(one, 1, 2));
+    assert(single == 25 && !close(spark_position(0.15F, single), 0.15F));
+    for (int i = 25; i < 50; ++i) single = advance_spark_services(single, true, route_line_listings(one, 1, 2));
+    assert(single == 50 && close(spark_position(0.15F, single), 0.15F));
+}
+
 void travelling_line_is_visible_and_shortened() {
     const Vec3 start{0,0,0}, end{100,0,0};
     const Rgb owner{0.2F,0.4F,0.6F};
@@ -129,6 +170,8 @@ int main() {
     parser_and_perturbations();
     relations_use_faction_identity_and_observer();
     creation_zoom_and_copies();
+    spark_frames_follow_route_endpoints();
+    spark_counter_advances_by_the_listing_planets();
     travelling_line_is_visible_and_shortened();
     fleet_model_turns_to_its_facing();
 }

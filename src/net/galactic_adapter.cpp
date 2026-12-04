@@ -44,6 +44,7 @@ EAWR_GALACTIC_POLICY(SellObject, human_wire);
 EAWR_GALACTIC_POLICY(SeatLeave, human_wire); // a seat leaves itself; the session service synthesizes the rest
 EAWR_GALACTIC_POLICY(SeatRejoin, engine_only); // trusted session service only (held-seat rejoin is GCMP-15)
 EAWR_GALACTIC_POLICY(JoinBattleSide, human_wire);
+EAWR_GALACTIC_POLICY(BattleViewReady, human_wire); // #8449: a human seat reports its own loaded battle view
 EAWR_GALACTIC_POLICY(RecheckOrbit, engine_only); // script-only dispatch (WGM-154)
 EAWR_GALACTIC_POLICY(MoveFleet, human_wire);
 EAWR_GALACTIC_POLICY(LandFleet, human_wire);

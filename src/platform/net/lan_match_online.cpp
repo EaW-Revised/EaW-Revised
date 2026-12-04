@@ -188,7 +188,7 @@ void TcpLanMatch::begin_online(bool hosting, std::string code, std::optional<net
           view_.human_owners = owners_; view_.player = hosting ? owners_.front() : owners_.back();
           view_.message = hosting ? "Creating invitation..." : "Finding game...";
         }
-        online_alias_.clear(); mesh_seen_ = 0; mesh_notices_.clear(); mesh_left_text_.clear(); online_sample_at_ = {};
+        online_alias_.clear(); mesh_seen_ = 0; departed_seats_.clear(); mesh_notices_.clear(); mesh_left_text_.clear(); online_sample_at_ = {};
         online_admission_ = std::make_shared<OnlineAdmission>();
         drain_workers().start(std::function<void()>([state = online_admission_, options = *online_options_, hosting, code = std::move(code), admission = std::move(admission)]() mutable {
             state->run(std::move(options), hosting, std::move(code), std::move(admission));

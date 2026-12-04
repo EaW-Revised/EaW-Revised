@@ -192,6 +192,14 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     return Result::success(std::move(binding));
 }
 
+[[nodiscard]] inline std::optional<sim::math::Fixed> land_speed_multiplier(const units::UnitTables& tables) {
+    std::optional<sim::math::Fixed> multiplier;
+    const auto tag = units::domain_tag(tables.domain, units::DomainTag::speed_multiplier);
+    for (const auto& value : tables.constants.scalars)
+        if (core::iequals(value.tag, tag)) multiplier = value.value;
+    return multiplier;
+}
+
 // LC-13 spacing remains in authored units: L5 applies the cited factor of 20 exactly once.
 // All other physical profile values are world units/second (turns/second for turn rate).
 // `optional_company_types` (#6993): companies a producer's menu offers. Each is bound like a selected one, but one that cannot be
@@ -219,9 +227,8 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     if (tables.domain != BattleDomain::land) return fail("land content", "domain", "requires a land unit table (BF-2)");
     for (const auto& row : tables.unresolved)
         if (equal(row.owner, "MovementClassType")) return fail(row.owner, row.field, row.reason);
-    std::optional<Fixed> multiplier;
     const auto speed_tag = units::domain_tag(tables.domain, units::DomainTag::speed_multiplier);
-    for (const auto& value : tables.constants.scalars) if (equal(value.tag, speed_tag)) multiplier = value.value;
+    const auto multiplier = land_speed_multiplier(tables);
     if (!multiplier || *multiplier <= Fixed{}) return fail("GameConstants", speed_tag, "required positive scalar is absent or invalid");
     LandStartBindings result;
     result.land.contacts = inputs.contacts;

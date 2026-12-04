@@ -98,37 +98,6 @@ bool point_admitted(const LandOccupancy& occupancy, std::uint32_t mask, Fixed ra
         static_cast<std::uint32_t>(high_x), static_cast<std::uint32_t>(high_y), mask);
 }
 
-// Is_Coord_Box_Passable analogue: every cell whose centre lies in the box (and the cell under its origin) is admitted.
-bool box_passable(Calc& c, const LandOccupancy& occupancy, std::uint32_t mask, const Box& box) {
-    const auto& terrain = occupancy.terrain();
-    const auto spacing = terrain.spacing();
-    const auto columns = terrain.width(), rows = terrain.height();
-    const auto forward = c.scale(box.axis, box.hx), side = c.scale(side_of(box.axis), box.hy);
-    Fixed low_x = box.origin.x, high_x = box.origin.x, low_y = box.origin.y, high_y = box.origin.y;
-    for (int corner = 0; corner < 4; ++corner) {
-        const auto a = c.add(box.origin, (corner & 1) != 0 ? forward : Vec2{c.sub(Fixed{}, forward.x), c.sub(Fixed{}, forward.y)});
-        const auto p = c.add(a, (corner & 2) != 0 ? side : Vec2{c.sub(Fixed{}, side.x), c.sub(Fixed{}, side.y)});
-        low_x = std::min(low_x, p.x); high_x = std::max(high_x, p.x);
-        low_y = std::min(low_y, p.y); high_y = std::max(high_y, p.y);
-    }
-    if (!c.ok) return false;
-    const auto first_column = land_cell_of(low_x, spacing, columns), last_column = land_cell_of(high_x, spacing, columns);
-    const auto first_row = land_cell_of(low_y, spacing, rows), last_row = land_cell_of(high_y, spacing, rows);
-    if (!first_column || !last_column || !first_row || !last_row) return false;
-    const auto origin_column = land_cell_of(box.origin.x, spacing, columns), origin_row = land_cell_of(box.origin.y, spacing, rows);
-    const auto cells = occupancy.cells();
-    for (auto row = *first_row; row <= *last_row; ++row) {
-        for (auto column = *first_column; column <= *last_column; ++column) {
-            const Vec2 centre{land_cell_centre(column, spacing), land_cell_centre(row, spacing)};
-            const bool origin_cell = origin_column && origin_row && column == *origin_column && row == *origin_row;
-            if (!origin_cell && !contains(c, box, centre)) continue;
-            const auto index = static_cast<std::size_t>(row) * columns + column;
-            if (index >= cells.size() || (cells[index] & ~mask) != 0) return false;
-        }
-    }
-    return c.ok;
-}
-
 // A straight line is clear when samples half a cell apart are all admitted for the footprint.
 bool line_clear(Calc& c, const LandOccupancy& occupancy, std::uint32_t mask, Fixed radius, Vec2 from, Vec2 to) {
     const auto half = Fixed::from_raw(std::max<std::int64_t>(occupancy.terrain().spacing().raw() / 2, 1));
@@ -595,8 +564,8 @@ std::optional<std::vector<LandFormationPlan>> land_plan_formations(const LandOcc
             bool overlaps_placed = false;
             for (const auto& other : placed) if (intersects(c, box, other)) { overlaps_placed = true; break; }
             if (overlaps_placed) continue;
-            const bool can_occupy = point_admitted(occupancy, formation.mask, objects[formation.members.front()].radius, at);
-            if (!can_occupy || !box_passable(c, occupancy, formation.mask, box)) {
+            // LMF-04: the first object's footprint determines ground admission at this origin.
+            if (!point_admitted(occupancy, formation.mask, objects[formation.members.front()].radius, at)) {
                 if (terrain_mode) { box = saved; break; }
                 blocked_state = true;
                 continue;

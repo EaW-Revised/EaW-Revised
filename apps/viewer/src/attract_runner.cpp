@@ -551,6 +551,9 @@ void AttractRunner::process(const double delta, const bool dialog_active, const 
                             const bool foreground) {
     State& state = *state_;
     if (!state.manager || !state.manager->initialized()) return;
+    // Test-visible sim tick on the host (read by the credits runtime probe); read before the held return so a
+    // held battle that still advanced would show.
+    if (state.host != nullptr && state.map) state.host->set_meta("eawr_sim_tick", state.map->attract_presented_tick());
     if (state.held) return; // MAT-22: covered, nothing runs
     if (state.loading && state.map) {
         const std::uint64_t now = now_ms();

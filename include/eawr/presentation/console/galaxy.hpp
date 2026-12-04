@@ -57,6 +57,7 @@ struct GalaxyFacts {
     std::optional<sim::galactic::PlanetId> here; // the selected planet
     bool permitted{};                       // the agreed setup permits debug commands (DC-3: flag or a single local human)
     bool reveal{};                          // the draw-only reveal is on
+    std::string empty_faction_label{"Empty"};
     bool victory_pending{};                 // a winner is already pending
 };
 

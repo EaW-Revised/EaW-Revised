@@ -82,8 +82,9 @@ struct SpacePopulation::ComposeOwner final {
 
 // Shared by the initial debug ship and every prepared or appended live slot.
 [[nodiscard]] inline scene::SpacePlacementDecision classify_composed_unit(const scene::Placement& placement,
-    const data::EffectiveObject& object, const scene::ObjectResolver& resolve, const bool ability_proxy_owner = false) {
-    return scene::classify_live_unit(placement, scene::live_unit_tags(object, resolve), ability_proxy_owner);
+    const data::EffectiveObject& object, const scene::ObjectResolver& resolve, const bool ability_proxy_owner = false,
+    const float mesh_detail = 1.0F) {
+    return scene::classify_live_unit(placement, scene::live_unit_tags(object, resolve), ability_proxy_owner, mesh_detail);
 }
 
 namespace space_populate_detail {

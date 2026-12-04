@@ -12,6 +12,8 @@
 #include "eawr/core/load_profile.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
+#include "match_chat_overlay.hpp"
+#include "mesh_detail_setting.hpp"
 #include "frame_diag.hpp"
 #include "eawr/presentation/camera/overview.hpp"
 #include "render_profile_viewport.hpp"
@@ -473,6 +475,7 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         state.live_options.fixture = "skirmish";
         state.live_options.skirmish = *state.options.setup;
         state.live_options.lan = state.options.lan;
+        // #9181: a LAN or online battle gets the match chat window; it is started once the content is mounted (mount_ready_content).
         state.live_options.player = state.options.lan ? state.options.lan->local_player() : 1U;
         if (state.options.lan) { state.live_options.begin_barrier = false; state.live_options.reveal = false; }
     }
@@ -493,6 +496,7 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
     if (!state.options.controller_names.empty()) state.live_options.controller_names = state.options.controller_names;
     state.live_options.colour_seats = state.options.colour_seats;
     state.live_options.colour_teams = state.options.colour_teams;
+    state.live_options.colour_looks = state.options.colour_looks;
     if (state.options.borrowed_battle && state.options.borrowed_feed) {
         state.live_options.fixture = "replay";
         state.live_options.borrowed_battle = state.options.borrowed_battle;
@@ -813,6 +817,11 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
         }
     }
 
+    const auto* saved_mesh_settings = ActiveSettings::get();
+    const auto mesh_detail = eawr::viewer::mesh_detail_setting(*state.filesystem,
+        saved_mesh_settings ? saved_mesh_settings->video.detail_level : 3);
+    if (mesh_detail) state.mesh_detail = *mesh_detail;
+    else UtilityFunctions::printerr("EAWR load note: MeshDetail unavailable; project fallback uses the most detailed level");
     if (MemoryAttribution::enabled()) scene::VfsAssetCache::enable_owner_census(*state.filesystem, !state.options.content);
     startup_trace.model_cache(state.filesystem);
     return true;
@@ -874,6 +883,12 @@ bool MapMode::State::activate_land_camera(Node3D& host, const assets::Map& map, 
 
 bool MapMode::State::configure_ready_camera(Node3D& host, const assets::Map& map, const terrain::Mesh& mesh, const assets::Vec3f& minimum, const assets::Vec3f& maximum) {
     State& state = *this;
+    if (!state.options.capture_path.empty()) {
+        // The host pinned this viewport at startup, before a window manager can resize it.
+        const Vector2 viewport = host.get_viewport()->get_visible_rect().size;
+        state.camera.width = static_cast<std::uint32_t>(eawr::viewer::camera_input::whole_viewport_extent(viewport.x));
+        state.camera.height = static_cast<std::uint32_t>(eawr::viewer::camera_input::whole_viewport_extent(viewport.y));
+    }
     const float centre_x = (minimum.x + maximum.x) * 0.5F;
     const float centre_z = (minimum.z + maximum.z) * 0.5F;
     const float extent_x = std::abs(maximum.x - minimum.x);
@@ -1021,6 +1036,10 @@ struct MapMode::State::ReadyLoad final {
         [](ReadyContext& context) {
             auto& state = context.state;
             if (!state.mount_ready_content(context.host, context.catalog, context.catalog_failure)) return false;
+            // The chat window shows lines in the match's own content (its dialog, fonts, colours), so it takes the mounted filesystem:
+            // handed over before this step it held none and never built (owner 12-03, skirmish MP). It builds nothing until the
+            // match's chat hub exists.
+            if (state.options.setup && state.options.lan) EawrMatchChat::ensure(state.filesystem, {});
             context.model_load = std::make_unique<scene::VfsAssetCache::ModelLoadScope>(*state.filesystem);
             // Bound the strong cache from the first decode instead of only at the end of load. A galactic battle load
             // keeps the cache unbounded: the call is ignored while the load scope above is open.

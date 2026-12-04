@@ -241,7 +241,7 @@ bool GalacticMode::State::build_routes() {
         auto [entry, inserted] = route_lines.try_emplace(route.id, style->second);
         static_cast<void>(inserted);
         // Apparent owners (WGUI-100); the adapter keeps null owners neutral.
-        entry->second.recreate(galactic_view::route_type(owners, options.red_green_routes, route_styles->good_faction, route_styles->evil_faction));
+        entry->second.recreate(galactic_view::route_type(owners, simplified_faction_colours(), route_styles->good_faction, route_styles->evil_faction));
     }
     return true;
 }
@@ -358,7 +358,8 @@ bool GalacticMode::State::update_routes() {
         ++route_quads;
         if (line.sparks()) {
             auto& count = spark_services[route.id];
-            if (service) ++count;
+            count = galactic_view::advance_spark_services(count, service,
+                galactic_view::route_line_listings(galaxy->planets, route.from, route.to));
             auto colour = line.colour();
             colour.r *= galactic_view::route_spark_colour_scale;
             colour.g *= galactic_view::route_spark_colour_scale;

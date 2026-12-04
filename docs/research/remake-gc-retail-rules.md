@@ -268,6 +268,8 @@ selection. Removing invalid pairs globally or marking the entire force estimate
 unavailable would differ from the inspected null handling. This walk changes no
 runtime code.
 
+**Update:** the player-wide space and ground totals of the galactic AI economy now read the owner's exact current tier (RGC-23) instead of falling back to a lower nonempty row; the planet-force estimate keeps its fallback.
+
 ## Playable Remake upgrade variants after inheritance
 
 This audit uses the owner-confirmed three-layer Remake chain, leaf first, and

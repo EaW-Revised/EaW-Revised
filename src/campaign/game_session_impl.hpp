@@ -200,6 +200,7 @@ public:
     std::shared_ptr<sim::StateHasher> hasher;
     sim::StateHashPolicy hash_policy{sim::StateHashPolicy::always}; // #8432
     HeroDefeatResolver hero_resolver;
+    std::shared_ptr<GameSession::ChildGlobals> child_globals = std::make_shared<GameSession::ChildGlobals>(); // #8532
     galactic::HeroPlacement hero_placement;
     galactic::HeroStructureResolver hero_structures;
     LiveHeroReturns live_hero_returns;

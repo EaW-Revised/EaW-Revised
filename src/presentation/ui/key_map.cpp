@@ -148,6 +148,8 @@ namespace {
         {"ATTACK", BattleKeyAction::attack}, {"MOVE", BattleKeyAction::move},
         {"ATTACK_MOVE", BattleKeyAction::attack_move}, {"GUARD", BattleKeyAction::guard},
         {"WAYPOINT", BattleKeyAction::waypoint}, {"TACTICAL_OVERVIEW", BattleKeyAction::overview},
+        {"TOGGLE_INTERFACE", BattleKeyAction::toggle_interface}, {"PLACE_BEACON", BattleKeyAction::place_beacon},
+        {"TOGGLE_PLAYER_LIST", BattleKeyAction::player_list},
     };
     for (const auto& [name, action] : plain)
         if (row.command == name) return BattleKey{action, 0, &row};
@@ -208,7 +210,8 @@ KeyChordCheck chord_status(const PlayerSettings& settings, const std::string_vie
 }
 
 bool set_command_key(PlayerSettings& settings, const std::string_view command, const std::string_view text) {
-    if (chord_status(settings, command, text).status != KeyChordStatus::ok) return false;
+    const KeyChordStatus status = chord_status(settings, command, text).status;
+    if (status != KeyChordStatus::ok && status != KeyChordStatus::duplicate) return false; // KM-I6: a shared chord is allowed
     if (text == unbound_key_text) {
         settings.keys[std::string(command)] = unbound_key_text;
         return true;
@@ -218,6 +221,33 @@ bool set_command_key(PlayerSettings& settings, const std::string_view command, c
     if (chord == project_default(settings, row)) settings.keys.erase(std::string(command));
     else settings.keys[std::string(command)] = format_key_chord(chord);
     return true;
+}
+
+std::string_view shared_chord_holder(const PlayerSettings& settings, const std::string_view command) noexcept {
+    const KeyMapCommand* row = find_key_command(command);
+    if (row == nullptr || !row->has_consumer()) return {};
+    const auto chord = effective_of(settings, *row);
+    if (!chord) return {};
+    for (const KeyMapCommand& other : table) {
+        if (&other == row || !other.has_consumer()) continue;
+        if (effective_of(settings, other) == chord) return other.command;
+    }
+    return {};
+}
+
+std::string_view retail_holder_of(const PlayerSettings& settings, const KeyChord& chord) noexcept {
+    if (chord.key.empty()) return {};
+    for (const KeyMapCommand& row : table)
+        if (row.has_consumer() && effective_of(settings, row) == chord) return row.command;
+    return {};
+}
+
+std::string effective_key_text(const PlayerSettings& settings, const std::string_view command) {
+    const KeyMapCommand* row = find_key_command(command);
+    if (row == nullptr) return {};
+    if (!row->has_consumer() && !settings.keys.contains(std::string(command))) return {};
+    const auto chord = effective_of(settings, *row);
+    return chord ? format_key_chord(*chord) : std::string{};
 }
 
 std::size_t restore_retail_defaults(PlayerSettings& draft) {

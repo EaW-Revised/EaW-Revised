@@ -201,7 +201,7 @@ void GalacticMode::State::tray_drop(const std::size_t slot, const std::size_t pa
     std::vector<platform::LiveGameOrder> orders;
     for (auto& command : plan.commands) orders.push_back({sim::SeatId{galaxy->local.seat}, std::move(command), {}});
     submitted_orders += orders.size();
-    game->submit_batch(std::move(orders));
+    submit_orders(std::move(orders));
     ++tray_drops; tray_last_refusal = galactic_view::TrayDropResult::ok;
     if (audio) audio->ui_sound("GUI_Drop_Fleet");
 }

@@ -420,7 +420,7 @@ void players_list() {
     gv::LanRosterWords words;
     words.you = "You"; words.host = "Host"; words.waiting = "Waiting"; words.left_quit = "Left the game"; words.left_lost = "Lost connection";
     words.left = "Left"; words.ai = "AI"; words.computer = "Computer"; words.player = "Player";
-    expect(gv::lan_roster_word_keys.size() == 11 && gv::lan_roster_words([](std::string_view) { return std::string(); }).you == "TEXT_EAWR_ROSTER_YOU",
+    expect(gv::lan_roster_word_keys.size() == 9 && gv::lan_roster_words([](std::string_view) { return std::string(); }).you == "TEXT_EAWR_ROSTER_YOU",
         "a word the table lacks shows as its key");
     lan::GalacticLanView view;
     view.phase = lan::GalacticLanPhase::running;
@@ -432,6 +432,76 @@ void players_list() {
     expect(rows[0].host && !rows[1].host && rows[1].you && !rows[0].you, "host is the first peer; you is the local seat");
     expect(rows[0].faction == "Empire" && rows[0].colour == std::array<std::uint8_t, 3>{20, 20, 30}, "faction name and map colour");
     expect(rows[4].faction == "Player 5" && rows[4].colour == std::array<std::uint8_t, 3>{255, 255, 255}, "an unnameable faction is named by its number, in white");
+    // The chips of humans who share a faction: one colour per player for the whole match (the colours a battle draws them in), not
+    // the faction colour for both. Lone humans, AI rows and seats of other factions keep the faction colour.
+    {
+        using Look = eawr::presentation::ui::GcSideLook;
+        const std::array<std::array<std::uint8_t, 3>, 2> palette{{{237, 78, 78}, {78, 150, 237}}};
+        const auto look_of = [](eawr::sim::galactic::PlayerId) -> std::optional<Look> {
+            return Look{std::array<std::uint8_t, 3>{200, 30, 30}, std::array<std::uint8_t, 3>{200, 30, 30}, {}};
+        };
+        const auto shared = gv::lan_roster_seat_colours(seats, {}, look_of, palette);
+        expect(shared.size() == 2 && shared.at(SeatId{2}) == std::array<std::uint8_t, 3>{200, 30, 30}
+                && shared.at(SeatId{3}) == std::array<std::uint8_t, 3>{78, 150, 237},
+            "the first human of the shared faction takes its colour, the second a distinct palette colour");
+        const std::vector<Seat> versus{seat(11, 2, SeatKind::human, 0), seat(12, 2, SeatKind::human, 1),
+            seat(13, 3, SeatKind::human, 2), seat(14, 3, SeatKind::human, 3)};
+        const std::map<SeatId, std::array<std::uint8_t, 3>> both{{SeatId{11}, {1, 2, 3}}, {SeatId{12}, {4, 5, 6}},
+            {SeatId{13}, {7, 8, 9}}, {SeatId{14}, {10, 11, 12}}};
+        const auto versus_rows = gv::lan_roster_rows(versus, players, view, SeatId{11}, faction_of, words, both);
+        expect(versus_rows[1].colour == both.at(SeatId{12}) && versus_rows[3].colour == std::array<std::uint8_t, 3>{30, 20, 30},
+            "2 versus 2: only the viewer's faction gets match colours");
+        expect(gv::lan_roster_seat_colours(seats, {SeatId{2}}, look_of, palette).empty(), "one human left: plain again");
+        const auto coloured = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words, shared);
+        expect(coloured[1].colour == shared.at(SeatId{2}) && coloured[2].colour == shared.at(SeatId{3}) && coloured[0].colour == rows[0].colour
+                && coloured[3].colour == rows[3].colour,
+            "the chips of the shared faction follow the match colours; every other row keeps the faction colour");
+    }
+    // A joiner with a real home faction (3, its own look): its list chip stays the home faction colour, its battle colour is the next
+    // free colour of the side it joined (faction 2), and the list and the battle read the same galaxy looks.
+    {
+        namespace ui = eawr::presentation::ui;
+        namespace tac = eawr::sim::tactical;
+        using Rgb = std::array<std::uint8_t, 3>;
+        const Rgb red{252, 1, 1}, blue{7, 134, 252}, orange{237, 149, 78};
+        const std::array<Rgb, 6> palette{{{78, 150, 237}, {237, 78, 78}, {119, 237, 78}, {237, 149, 78}, {111, 217, 224}, {224, 111, 209}}};
+        std::map<eawr::sim::galactic::PlayerId, ui::GcSideLook> galaxy_looks{{2, {red, red, {}}}, {3, {orange, orange, {}}}, {4, {blue, blue, {}}}};
+        const std::vector<Seat> match{seat(21, 2, SeatKind::human, 0), seat(22, 2, SeatKind::human, 1), seat(23, 3, SeatKind::human, 2),
+            seat(24, 4, SeatKind::human, 3)};
+        const auto look_of = [&](eawr::sim::galactic::PlayerId player) -> std::optional<ui::GcSideLook> {
+            const auto found = galaxy_looks.find(player);
+            return found == galaxy_looks.end() ? std::nullopt : std::optional<ui::GcSideLook>{found->second};
+        };
+        const auto home_faction_of = [&](eawr::sim::galactic::PlayerId player) -> std::optional<gv::LanRosterFaction> {
+            const auto look = look_of(player);
+            if (!look || !look->main) return std::nullopt;
+            return gv::LanRosterFaction{"Faction " + std::to_string(player), *look->main};
+        };
+        // The joiner (seat 23, home faction 3) fights on faction 2's side; seat 24 is the enemy.
+        tac::BattleControllerPolicy policy;
+        policy.seats = {{SeatId{21}, 2, SeatKind::human, true}, {SeatId{22}, 2, SeatKind::human, true},
+            {SeatId{23}, 2, SeatKind::human, true}, {SeatId{24}, 4, SeatKind::human, true}};
+        policy.factions = {{2, tac::FactionController::humans}, {4, tac::FactionController::humans}};
+        const std::map<eawr::sim::galactic::PlayerId, tac::TeamId> teams{{2, 1}, {4, 2}};
+        const auto list_colours = gv::lan_roster_seat_colours(match, {}, look_of, palette);
+        const auto list = gv::lan_roster_rows(match, players, view, SeatId{21}, home_faction_of, words, list_colours);
+        const auto battle_match = ui::gc_match_colours(match, galaxy_looks, palette);
+        const auto battle = ui::gc_side_colours(match, policy, 2, galaxy_looks, teams, false, palette, battle_match);
+        expect(list.size() == 4 && list[2].seat == SeatId{23} && list[2].colour == orange,
+            "the joiner's list chip is its home faction colour");
+        expect(list[0].colour == battle.seats.at(SeatId{21}) && list[1].colour == battle.seats.at(SeatId{22}),
+            "the own side's list chips are its battle colours");
+        expect(battle.seats.at(SeatId{23}) != orange && battle.seats.at(SeatId{23}) != battle.seats.at(SeatId{21})
+                && battle.seats.at(SeatId{23}) != battle.seats.at(SeatId{22}),
+            "the joiner's battle colour is the next free colour of the joined side, not its home colour");
+        // Differing battle looks never reach the list or the battle: both are built from the galaxy's looks, so changing a
+        // fighter's battle-only look cannot move either result (the battle takes `options_.colour_looks` as handed over).
+        auto other = galaxy_looks;
+        other.at(4).main = other.at(4).plain = battle_match.at(SeatId{22}); // the enemy now looks like the mate
+        expect(ui::gc_match_colours(match, other, palette) != battle_match
+                && gv::lan_roster_seat_colours(match, {}, look_of, palette) == list_colours,
+            "the list and the battle use the galaxy looks; another look is another table");
+    }
     expect(gv::lan_roster_status_text(rows[0], words) == "Host" && gv::lan_roster_status_text(rows[1], words) == "You"
         && gv::lan_roster_status_text(rows[2], words).empty() && gv::lan_roster_status_text(rows[3], words) == "AI", "status words");
     // The clock waits for a peer; a seat leaves on purpose; another loses its connection.
@@ -484,8 +554,98 @@ void players_list() {
     expect(gv::lan_roster_clip(accents, 8) == accents, "exactly the limit is kept");
 }
 
+// Owner 12-03: the galaxy Players list groups the players of one faction under one faction line (name and chip once).
+void players_list_grouping() {
+    namespace gv = eawr::viewer::galactic;
+    namespace ui = eawr::presentation::ui;
+    namespace lan = eawr::presentation::godot_backend;
+    using eawr::sim::SeatId;
+    using eawr::sim::SeatKind;
+    using eawr::sim::galactic::Seat;
+    using Kind = ui::RosterLineKind;
+    const auto line = [](Kind kind, std::size_t row, std::size_t count = 1) { return ui::RosterLine{kind, row, count}; };
+    // The pure helper: groups by first appearance, rows keep their order, a lone row is untouched.
+    expect(ui::roster_group_lines(std::vector<int>{}).empty(), "no rows, no lines");
+    expect(ui::roster_group_lines(std::vector<int>{3, 2, 4}) == std::vector<ui::RosterLine>{line(Kind::single, 0), line(Kind::single, 1), line(Kind::single, 2)},
+        "no shared faction: the list is exactly the rows, in order");
+    expect(ui::roster_group_lines(std::vector<int>{3, 2, 3, 4})
+            == std::vector<ui::RosterLine>{line(Kind::header, 0, 2), line(Kind::member, 0), line(Kind::member, 2), line(Kind::single, 1), line(Kind::single, 3)},
+        "two humans of one faction: one faction line, both under it; the groups follow the first row of each");
+    expect(ui::roster_group_lines(std::vector<std::string>{"a", "a", "a"})
+            == std::vector<ui::RosterLine>{line(Kind::header, 0, 3), line(Kind::member, 0), line(Kind::member, 1), line(Kind::member, 2)},
+        "any equality-comparable key groups, a faction of three lists its three");
+    // The owner's K1203 list: Rebel host, Empire (you), a second Rebel, then an Underworld AI.
+    const auto seat = [](std::uint32_t id, std::uint32_t player, SeatKind kind, std::uint32_t slot, bool active = true) {
+        Seat row; row.seat_id = SeatId{id}; row.player = player; row.kind = kind; row.lobby_slot = slot; row.active = active;
+        return row;
+    };
+    const std::vector<Seat> coop{seat(1, 3, SeatKind::human, 0), seat(2, 2, SeatKind::human, 1), seat(3, 3, SeatKind::human, 2),
+        seat(4, 4, SeatKind::ai, 0)};
+    const std::vector<gv::LanPlayer> players{{0, SeatId{1}, "Fordo #2", "Rebel", ""}, {1, SeatId{2}, "Fordo #3", "Empire", ""},
+        {2, SeatId{3}, "Fordo", "Rebel", ""}};
+    const auto faction_of = [](eawr::sim::galactic::PlayerId player) -> std::optional<gv::LanRosterFaction> {
+        return gv::LanRosterFaction{player == 2 ? "Empire" : player == 3 ? "Rebel" : player == 4 ? "Underworld" : "Hutts",
+            {static_cast<std::uint8_t>(player * 10), 20, 30}};
+    };
+    gv::LanRosterWords words;
+    words.you = "You"; words.host = "Host"; words.waiting = "Waiting"; words.left_quit = "Left the game"; words.left_lost = "Lost connection";
+    words.left = "Left"; words.ai = "AI"; words.computer = "Computer"; words.player = "Player";
+    lan::GalacticLanView view;
+    view.phase = lan::GalacticLanPhase::running;
+    auto rows = gv::lan_roster_rows(coop, players, view, SeatId{2}, faction_of, words);
+    expect(rows.size() == 4 && rows[0].name == "Fordo #2" && rows[1].name == "Fordo #3" && rows[2].name == "Fordo" && rows[3].state == gv::LanRosterState::ai,
+        "the rows themselves keep their order: humans in lobby order, then the AI factions");
+    expect(gv::lan_roster_lines(rows) == std::vector<ui::RosterLine>{line(Kind::header, 0, 2), line(Kind::member, 0), line(Kind::member, 2),
+                                                                      line(Kind::single, 1), line(Kind::single, 3)},
+        "the owner's list: one Rebel line with both Rebel humans under it, then Empire and the Underworld AI as before");
+    expect(rows[0].faction_colour == rows[0].colour && rows[2].faction_colour == rows[2].colour && !rows[0].match_colour && !rows[2].match_colour,
+        "the viewer is on another faction: the Rebel humans carry no match colour, only the faction colour");
+    // The viewer's own faction: its humans keep their own match colours (#9309); the faction line keeps the faction colour.
+    const std::map<SeatId, std::array<std::uint8_t, 3>> mates{{SeatId{1}, {1, 2, 3}}, {SeatId{3}, {4, 5, 6}}, {SeatId{2}, {7, 8, 9}}};
+    rows = gv::lan_roster_rows(coop, players, view, SeatId{1}, faction_of, words, mates);
+    expect(rows[0].match_colour && rows[0].colour == mates.at(SeatId{1}) && rows[2].match_colour && rows[2].colour == mates.at(SeatId{3})
+            && rows[0].faction_colour == std::array<std::uint8_t, 3>{30, 20, 30} && rows[2].faction_colour == rows[0].faction_colour,
+        "own faction: each human keeps its own match colour, the faction colour stays the faction line's");
+    expect(!rows[1].match_colour && rows[1].colour == rows[1].faction_colour && !rows[3].match_colour,
+        "other factions' rows (a lone Empire human, the AI) are untouched");
+    // Three human factions, several humans each; two seats are gone, one is waited for: membership never follows the state.
+    const std::vector<Seat> three{seat(1, 2, SeatKind::human, 0), seat(2, 3, SeatKind::human, 1), seat(3, 4, SeatKind::human, 2),
+        seat(4, 2, SeatKind::human, 3), seat(5, 3, SeatKind::human, 4), seat(6, 4, SeatKind::human, 5), seat(7, 3, SeatKind::human, 6),
+        seat(8, 5, SeatKind::ai, 0)};
+    const std::vector<gv::LanPlayer> more{{0, SeatId{1}, "A", "", ""}, {1, SeatId{2}, "B", "", ""}, {2, SeatId{3}, "C", "", ""},
+        {3, SeatId{4}, "D", "", ""}, {4, SeatId{5}, "E", "", ""}, {5, SeatId{6}, "F", "", ""}, {6, SeatId{7}, "G", "", ""}};
+    view.waiting_for = {4};
+    view.departed = {SeatId{2}, SeatId{3}}; view.departed_quit = {SeatId{2}}; view.departed_lost = {SeatId{3}};
+    rows = gv::lan_roster_rows(three, more, view, SeatId{1}, faction_of, words);
+    const auto lines = gv::lan_roster_lines(rows);
+    expect(rows.size() == 8 && lines.size() == 8 + 3, "eight rows, three faction lines");
+    const std::vector<ui::RosterLine> expected{line(Kind::header, 0, 2), line(Kind::member, 0), line(Kind::member, 3),
+        line(Kind::header, 1, 3), line(Kind::member, 1), line(Kind::member, 4), line(Kind::member, 6),
+        line(Kind::header, 2, 2), line(Kind::member, 2), line(Kind::member, 5), line(Kind::single, 7)};
+    expect(lines == expected, "three human factions: each listed once, in order of their first human, then the AI");
+    expect(rows[1].state == gv::LanRosterState::left_quit && rows[2].state == gv::LanRosterState::left_lost
+            && rows[4].state == gv::LanRosterState::waiting && gv::lan_roster_status_text(rows[0], words) == "You, Host",
+        "the tags (You, Host, Waiting, Left, Lost connection) stay on the player rows");
+    // Everyone of a faction gone: the faction stays one line with its players (no reflow, the viewer dims it).
+    view.departed = {SeatId{2}, SeatId{5}, SeatId{7}}; view.departed_quit = {SeatId{2}, SeatId{5}, SeatId{7}}; view.departed_lost.clear();
+    rows = gv::lan_roster_rows(three, more, view, SeatId{1}, faction_of, words);
+    expect(gv::lan_roster_lines(rows) == expected && rows[1].state == gv::LanRosterState::left_quit && rows[4].state == gv::LanRosterState::left_quit
+            && rows[6].state == gv::LanRosterState::left_quit,
+        "a faction whose humans all left keeps its line and its players, all marked left");
+    // A single human of a faction who then has no mate (only one seat left) stays one plain line.
+    expect(gv::lan_roster_lines(gv::lan_roster_rows(std::vector<Seat>{seat(1, 2, SeatKind::human, 0), seat(2, 3, SeatKind::human, 1)},
+               more, lan::GalacticLanView{}, SeatId{1}, faction_of, words))
+            == std::vector<ui::RosterLine>{line(Kind::single, 0), line(Kind::single, 1)},
+        "one human per faction: the list looks as it did before grouping");
+    // The capture fixtures draw the same grouping.
+    const auto fixture = gv::lan_roster_fixture_set_rows("coop", words);
+    expect(fixture.size() == 4 && gv::lan_roster_lines(fixture).size() == 5 && gv::lan_roster_lines(gv::lan_roster_fixture_set_rows("three", words)).size() == 9
+            && gv::lan_roster_fixture_set_rows("none", words).empty(),
+        "the coop and three fixtures group; an unknown fixture name is empty");
+}
+
 int main() {
-    try { notices(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); }
+    try { notices(); transient_clock_notices(); clock_policy(); waiting_threshold(); shared_speed(); fixed_pace_storage(); cached_pause_notice(); battle_speed_notice(); players_list(); players_list_grouping(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

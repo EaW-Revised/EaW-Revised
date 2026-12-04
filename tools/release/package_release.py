@@ -345,6 +345,12 @@ def archive_stem(version: str, platform: str) -> str:
     return f"eaw-revised-{version}-{platform}"
 
 
+def pinned_launcher_files(artifact: Path) -> frozenset[str]:
+    """The player-relative paths (launcher/<entry>) of the pinned launcher artifact's files."""
+    with zipfile.ZipFile(artifact) as archive:
+        return frozenset(f"launcher/{name}" for name in archive.namelist() if not name.endswith("/"))
+
+
 def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Optional[Path],
                  importer: Callable[[Path, Path], Optional[str]] = godot_import,
                  debug_build_dir: Optional[Path] = None, mods_service: Optional[Path] = None,
@@ -421,9 +427,13 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
             launcher_sha = sha256_file(launcher)
         else:
             print(f"package_release: no --launcher: the player zip has no {PLAYER_LAUNCHER} yet", file=sys.stderr)
+        launcher_files: frozenset[str] = frozenset()
         if with_mods_manager:
-            shutil.copyfile(launcher_artifact.require_start_stub(launcher.parent), folder / "EAWR Mods.exe")
+            shutil.copyfile(launcher_artifact.require_start_stub(launcher.parent), folder / "Revised Launcher.exe")
             launcher_artifact.install_manager(folder, mods_service, manager_artifact, launcher_pin)
+            # The pinned launcher artifact (SHA-256 checked against config/launcher-pin.json) may ship its own images,
+            # e.g. launcher/revised-logo.png since 0.1.41: exactly its files are exempt from the suffix rule below.
+            launcher_files = pinned_launcher_files(manager_artifact)
         preimport_project(folder / player_godot, project, importer)
         for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             shutil.copyfile(ROOT / name, folder / name)
@@ -480,7 +490,9 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
              *(f"tools/{Path(name).with_suffix('.pdb').name}" for name in tool_sha256)} if debug else ()))
         files = sorted(path for path in folder.rglob("*") if path.is_file())
         forbidden = [str(path.relative_to(folder)) for path in files
-                     if path.suffix.lower() in FORBIDDEN_PLAYER_SUFFIXES or path.name.casefold() == "starwarsg.exe"]
+                     if (path.suffix.lower() in FORBIDDEN_PLAYER_SUFFIXES
+                         and path.relative_to(folder).as_posix() not in launcher_files)
+                     or path.name.casefold() == "starwarsg.exe"]
         if forbidden:
             raise ValueError(f"the player folder would carry game or generated files: {forbidden}")
         sums = "".join(f"{sha256_file(path)}  {path.relative_to(folder).as_posix()}\n" for path in files)

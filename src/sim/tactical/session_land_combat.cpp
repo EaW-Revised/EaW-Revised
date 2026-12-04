@@ -126,6 +126,7 @@ void arm_occupants(detail::CombatWorld& world, const LandOccupantFire& fire, con
             [](const detail::CombatUnit& row, const EntityId id) { return row.id < id; });
         if (unit == world.units.end() || unit->id != shooter.id) continue;
         unit->in_limbo = true;
+        unit->fires_from_garrison = true;
         if (!multiplier || multiplier->raw() == Fixed::scale) continue;
         Fixed grown;
         if (const auto base = unit->attack_distance(); base && math::try_multiply(*base, *multiplier, grown))

@@ -493,28 +493,7 @@ Checked<Fit> fit_camera(const Bounds& world, const presentation::FixedCamera& ba
     return Checked<Fit>::ok(fit);
 }
 
-MeshLevels mesh_levels(std::string_view name) {
-    // The reference strips each tag and its digits before looking for the
-    // next one, so "_ALT1_LOD2" and "_LOD2_ALT1" both parse.
-    std::string remaining(name);
-    MeshLevels result;
-    const std::array<std::pair<std::string_view, int*>, 2> tags{{{"_ALT", &result.alt}, {"_LOD", &result.lod}}};
-    for (const auto& [tag, value] : tags) {
-        const std::size_t position = remaining.find(tag);
-        if (position == std::string::npos) continue;
-        std::size_t end = position + tag.size();
-        long long parsed = 0;
-        while (end < remaining.size() && remaining[end] >= '0' && remaining[end] <= '9') {
-            parsed = std::min<long long>(parsed * 10 + (remaining[end] - '0'), std::numeric_limits<int>::max());
-            ++end;
-        }
-        if (end > position + tag.size()) *value = static_cast<int>(parsed);
-        remaining.erase(position, end - position);
-    }
-    return result;
-}
-
-UnitLevels unit_levels(const assets::Model& model, const std::optional<int> lod) {
+UnitLevels unit_levels(const assets::Model& model, const std::optional<int> lod, const float mesh_detail) {
     UnitLevels result;
     for (const assets::Mesh& mesh : model.meshes) {
         const MeshLevels levels = mesh_levels(mesh.name);
@@ -522,7 +501,7 @@ UnitLevels unit_levels(const assets::Model& model, const std::optional<int> lod)
         result.max_lod = std::max(result.max_lod, levels.lod);
     }
     result.alt = 0;
-    result.lod = std::clamp(lod.value_or(result.max_lod), 0, std::max(result.max_lod, 0));
+    result.lod = std::clamp(lod.value_or(scene::selected_mesh_lod(result.max_lod, mesh_detail)), 0, std::max(result.max_lod, 0));
     return result;
 }
 

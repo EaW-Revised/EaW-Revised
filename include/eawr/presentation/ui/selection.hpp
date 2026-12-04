@@ -206,6 +206,9 @@ struct CompassPlan {
 // right click; move mode always moves; with no mode a selected own unit or an ally takes no order.
 enum class RightClick : std::uint8_t { nothing, disarm, order };
 [[nodiscard]] RightClick right_click(OrderMode mode, const BattleUnit* over, bool over_selected) noexcept;
+// #7192: the unit a right click orders against: a neutral, non-hostile, not locally owned map object (`map_object`: a
+// capture point the squad is sent onto) is no target, so the click is the ground order under it (null); every other pick stays.
+[[nodiscard]] const BattleUnit* right_click_target(const BattleUnit* over, bool map_object) noexcept;
 
 struct Modifiers {
     bool shift{};

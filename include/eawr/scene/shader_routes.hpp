@@ -65,8 +65,11 @@ struct ShaderAudit final {
 };
 
 // Scans every winning model of data/art/models in the mounted view by its chunk headers only. `translated` may be empty.
+// `mesh_detail` is the MeshDetail setting (docs/graphics-features.md): like the draw selection, only the one authored
+// `_LODn` level of a model that setting picks counts (scene/mesh_levels.hpp); an untagged mesh always counts. A negative
+// value (the default, the census tool's existing numbers) counts every visible mesh of every level.
 [[nodiscard]] ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(std::string_view) = nullptr,
-                                               bool collect_routes = false);
+                                               bool collect_routes = false, float mesh_detail = -1.0F);
 
 // What a populate actually dropped. A surface of a drawn placement that has no material (its shader is unsupported) is not
 // drawn; this groups those surfaces by shader so a map's report says which layers of which models are missing. Stencil

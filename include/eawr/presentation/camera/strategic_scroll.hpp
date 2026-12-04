@@ -32,6 +32,9 @@ struct StrategicScrollInput final {
 // The retained vector (WGUI-141): world units of pan per call, already scaled by the call's elapsed time. One state per camera.
 struct StrategicScrollState final {
     double x{}, y{};
+    double clock_seconds{};  // the call clock: the sum of the deltas seen, read in whole milliseconds like the original timer
+    long long last_clock_ms{};
+    bool has_clock{};
 };
 
 struct StrategicScrollStep final {
@@ -89,7 +92,16 @@ inline constexpr double strategic_scroll_stop = 0.1;      // WGUI-141: both reta
 [[nodiscard]] inline StrategicScrollStep strategic_scroll_step(const StrategicScrollConstants& constants,
                                                                 const StrategicScrollInput& input,
                                                                 StrategicScrollState& state) noexcept {
-    const double delta = std::clamp(std::isfinite(input.delta_seconds) ? input.delta_seconds : 0.0, 0.0, strategic_scroll_max_delta);
+    // WGUI-141 (#9386): the original reads an integer-millisecond clock once per service call and takes the difference to the
+    // previous call as the elapsed time, so the elapsed of each call is a whole number of milliseconds.
+    const double raw_delta = std::isfinite(input.delta_seconds) ? std::max(input.delta_seconds, 0.0) : 0.0;
+    double elapsed = raw_delta;
+    state.clock_seconds += raw_delta;
+    const auto clock_ms = static_cast<long long>(std::floor(state.clock_seconds * 1000.0 + 1.0e-9));
+    if (state.has_clock) elapsed = static_cast<double>(clock_ms - state.last_clock_ms) / 1000.0;
+    state.last_clock_ms = clock_ms;
+    state.has_clock = true;
+    const double delta = std::clamp(elapsed, 0.0, strategic_scroll_max_delta);
     const double scale = std::max(input.profile_scale, 0.1); // WGUI-140: the profile scroll-speed scale, floored at 0.1
     const auto speed = strategic_requested_speed(constants, input);
     const double want_x = speed.right * delta * scale, want_y = speed.forward * delta * scale;

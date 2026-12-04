@@ -58,6 +58,7 @@ CommandLayer layer_of(const CommandPayload& payload) noexcept {
                           [](const SeatLeave&) { return CommandLayer::session; },
                           [](const SeatRejoin&) { return CommandLayer::session; },
                           [](const JoinBattleSide&) { return CommandLayer::session; },
+                          [](const BattleViewReady&) { return CommandLayer::session; },
                           [](const SaveRequest&) { return CommandLayer::session; },
                           [](const PostLoadFixup&) { return CommandLayer::session; },
                           [](const SeatAdmit&) { return CommandLayer::session; },
@@ -109,6 +110,7 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           [](const SeatLeave&) { return session_opcodes::seat_leave; },
                           [](const SeatRejoin&) { return session_opcodes::seat_rejoin; },
                           [](const JoinBattleSide&) { return session_opcodes::battle_join_side; },
+                          [](const BattleViewReady&) { return session_opcodes::battle_view_ready; },
                           [](const SaveRequest&) { return session_opcodes::save_request; },
                           [](const PostLoadFixup&) { return session_opcodes::post_load_fixup; },
                           [](const SeatAdmit&) { return session_opcodes::seat_admit; },
@@ -201,6 +203,7 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                        detail::put_u64(bytes, command.conflict);
                        detail::put_u8(bytes, static_cast<std::uint8_t>(command.side));
                    },
+                   [&](const BattleViewReady& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const CreateFleet& command) { members(command, command.planet); detail::put_u8(bytes, command.slot); },
                    [&](const AddFleetMembers& command) { members(command, command.fleet); },
                    [&](const RemoveFleetMembers& command) { members(command, command.fleet); },
@@ -357,6 +360,11 @@ std::optional<CommandPayload> decode_payload(
             if (!reader.read_u64(command.conflict) || command.conflict == 0 || !reader.read_u8(side)
                 || side < 1 || side > static_cast<std::uint8_t>(BattleJoinSide::stay_out) || reader.remaining()) return std::nullopt;
             command.side = static_cast<BattleJoinSide>(side); return CommandPayload{command};
+        }
+        if (opcode == session_opcodes::battle_view_ready) {
+            BattleViewReady command;
+            if (!reader.read_u64(command.conflict) || command.conflict == 0 || reader.remaining()) return std::nullopt;
+            return CommandPayload{command};
         }
         if (opcode == session_opcodes::save_request) {
             SaveRequest command; std::uint8_t quick{}, autosave{}, prebattle{};

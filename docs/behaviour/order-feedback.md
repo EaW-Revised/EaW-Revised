@@ -51,9 +51,8 @@ space loop display. `LoopWaypointLineTextureName` is not read by the inspected d
 loop lines use `WaypointLineTextureName` instead. Consumers outside this
 service remain unverified, so its existing deferred registry row is retained. The authored flag's visible surfaces use the
 production model/material renderer without replacing the scene camera,
-environment or light; its shadow-volume surface is not displayed. Other radar event types (unit death, control
-point transitions, beacons and persistent ability events) remain deferred to
-their own consumers. The clock follows presented battle time, including pause
+environment or light; its shadow-volume surface is not displayed. Other radar event types use their own consumers: beacons and unit deaths use the
+shared event pool; control point transitions and persistent ability events remain deferred. The clock follows presented battle time, including pause
 and speed changes; exact paused retail acknowledgement timing remains unverified.
 
 The flag translation uses the renderer basis `(x, z, -y)` while retaining

@@ -90,6 +90,7 @@ void LiveSessionView::begin() {
 }
 
 void LiveSessionView::press_pause() {
+    if (options_.view_only) return;
     if (options_.lan) {
         if (phase_ != Phase::running) return;
         // The agreed shared pause is the only state a press acts on; any seat may pause or resume (#7973).
@@ -224,6 +225,7 @@ void LiveSessionView::set_cinematic_pacing(const bool on) {
 }
 
 bool LiveSessionView::request_speed(const std::uint32_t step) {
+    if (options_.view_only) return false;
     if (session_ && phase_ == Phase::running && session_->agreed_pacing()) {
         if (step >= ui::speed_step_rates.size()) return false;
         session_->set_target_rate(ui::speed_step_rates[step]);
@@ -233,6 +235,7 @@ bool LiveSessionView::request_speed(const std::uint32_t step) {
 }
 
 void LiveSessionView::press_fast_forward() {
+    if (options_.view_only) return;
     if (phase_ != Phase::running) return;
     if (options_.lan) {
         // #5355 (TP-MP06): the shared 2x (speed step 4) and back to the default step through the agreed options input,
@@ -268,6 +271,7 @@ void LiveSessionView::press_fast_forward() {
 }
 
 void LiveSessionView::resume() {
+    if (options_.view_only) return;
     if (options_.lan) {
         if (phase_ == Phase::running) (void)options_.lan->request_pause(false);
         return;
@@ -303,6 +307,7 @@ void LiveSessionView::quit() {
     intent.origin = ui::CommandOrigin::hud_button;
     if (!command_sink()->issue(intent)) return;
     phase_ = Phase::quitting;
+    local_quit_issued_ = true;
     // The scheduled command needs one tick even when Quit was pressed while paused.
     static_cast<void>(time_.resume(session_->completed_tick()));
     if (session_->agreed_pacing()) session_->set_paused(false); // explicit Quit must reach an unpaused child
@@ -364,6 +369,16 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     };
     // The simulation thread stopped: keep the last poses and carry its error to the view.
     const auto stopped = [this](const core::Diagnostic& failure) {
+        if (options_.lan && local_quit_issued_) {
+            // The player pressed Quit: the peer closing the link first (stall, closed link, or a driver error behind it) is the leave itself.
+            // No error text, no failure replay; the peer sees its own 'left' notice.
+            godot::UtilityFunctions::print("EAWR net event=battle-end reason=local-quit tick=", session_->completed_tick(),
+                " code=", godot::String::utf8(failure.code.c_str()));
+            quit_ = true;
+            BattleScene::Update update;
+            update.quit = true;
+            return UpdateResult::success(std::move(update));
+        }
         if (options_.lan && simulation_error_.empty()) godot::UtilityFunctions::print("EAWR net event=battle-end reason=",
             lan_connection_loss(failure.code) ? "connection-loss" : "simulation-error", " tick=", session_->completed_tick(),
             " code=", godot::String::utf8(failure.code.c_str()));
@@ -528,6 +543,7 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     if (auto failure = compose_frame_units(population, poses, spinning, live, clip_poses)) return UpdateResult::failure(std::move(*failure));
     std::erase_if(last_poses_, [this](const auto& entry) { return !unit_frames_.contains(entry.first); });
     std::erase_if(pad_tints_, [this](const auto& entry) { return !unit_frames_.contains(entry.first); });
+    std::erase_if(pad_hologram_fills_, [this](const auto& entry) { return !unit_frames_.contains(entry.first); });
     std::erase_if(pad_empty_since_, [this](const auto& entry) { return snapshot_index_.instance(entry.first) == nullptr; });
     const std::size_t seen = options_.reveal ? poses.size() : visible_now.size();
     visible_units_ = seen;
@@ -574,6 +590,14 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     FrameTimer opacity_timer(trace_frames_ ? &opacity_ms_ : nullptr);
     std::map<sim::EntityId, std::array<float, 3>> visual_scales;
     apply_frame_opacity(latest, population, renderer, poses, visual_scales);
+    for (const auto& beacon : latest->visible_beacons(player_)) {
+        const auto slot = beacon_ships_.find(beacon.player);
+        if (slot == beacon_ships_.end()) continue;
+        const auto colour = owner_ui_colour(beacon.player);
+        if (!colour) continue;
+        const std::array<float, 3> rgb{(*colour)[0] / 255.0F, (*colour)[1] / 255.0F, (*colour)[2] / 255.0F};
+        for (const auto entity : population.live_ship_entities(slot->second)) renderer.set_beacon_style(entity, rgb);
+    }
     opacity_timer.finish();
     FrameTimer tail_timer(trace_frames_ ? &session_tail_ms_ : nullptr);
     FrameTimer clip_timer(trace_frames_ ? &clip_pose_ms_ : nullptr);
@@ -936,6 +960,9 @@ void LiveSessionView::publish_frame_snapshot(const std::shared_ptr<const sim::ta
     // it was first listed, the first tick it was visible to the local team (frame 35) and the tick
     // it had landed (no arrival frame any more).
     for (const tactical::TacticalInstance& instance : latest->instances()) {
+        // #9156: the script reference travels in the journalled order, so every peer marks the console's creations alike.
+        if (instance.script_identity != 0 && presentation::console::is_console_spawn_identity(instance.script_identity))
+            console_spawned_.insert(instance.entity_id);
         if (!instance.arrival) continue;
         auto& row = arrivals_[instance.entity_id];
         if (row.first_tick == 0) {
@@ -1259,6 +1286,11 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                 const auto colour = model_colour_of_type(owner, pose.instance ? pose.instance->type_id : sim::tactical::TypeId{})
                     .value_or(std::array<std::uint8_t, 3>{255, 255, 255});
                 pad_tints_[pose.entity] = ui::capture_colorization(progress, neutralizing, colour);
+                // #9390 (debug build capture service): the hologram takes the colour the model's
+                // colorization gets and the fill, target fill while a capture runs and its end value after it
+                // (1 on a neutral point, 0 on an owned one); a point nobody has touched keeps its authored look.
+                if (progress > 0 || pad_hologram_fills_.contains(pose.entity))
+                    pad_hologram_fills_[pose.entity] = static_cast<float>(ui::capture_hologram_fill(progress, neutralizing));
             }
             if (const auto* construction = pad_construction(pose.entity)) {
                 if (pose.instance && pose.instance->durability && pose.instance->durability->max_hull.raw() > 0) {
@@ -1511,6 +1543,14 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_preview(const std
                 placed.position = {sim::math::Fixed::from_raw(preview_point_->x.raw() + xx.value().raw() - yy.value().raw()),
                     sim::math::Fixed::from_raw(preview_point_->y.raw() + xy.value().raw() + yx.value().raw()),
                     sim::math::Fixed::from_raw(clone.layer_z.raw() + clone.offset.z.raw())};
+                // Project choice, retail capture pending (#7210): ground each member independently;
+                // keep the shared facing and bad-colour behaviour for land.
+                if (options_.land) {
+                    const auto terrain = land_terrain();
+                    const auto height = terrain ? terrain->height_at(placed.position.x, placed.position.y) : std::nullopt;
+                    if (!height) continue;
+                    placed.position.z = *height;
+                }
                 placed.yaw_degrees = yaw;
                 live.push_back(placed);
                 sample << (clone_index++ ? ", " : "") << "[" << to_float(placed.position.x) << ", "
@@ -1612,6 +1652,10 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
         // WBP-52: capture colour belongs to each material mask, independently of lighting.
         for (const sim::EntityId piece : population.live_ship_entities(*ship)) {
             if (pad != pad_tints_.end()) renderer.set_unit_colorization(piece, pad->second);
+            if (pad != pad_tints_.end()) {
+                if (const auto fill = pad_hologram_fills_.find(pose.entity); fill != pad_hologram_fills_.end())
+                    renderer.set_unit_hologram(piece, pad->second, fill->second);
+            }
             renderer.set_light_scale(piece, scale);
         }
     }
@@ -1831,7 +1875,7 @@ void LiveSessionView::finish() {
                 headless.value().begin() + static_cast<std::ptrdiff_t>(from));
         if (!headless) finish_status_ = "headless replay failed: " + core::format_diagnostic(headless.error());
     }
-    if (const auto failure = session_->failure()) {
+    if (const auto failure = session_->failure(); failure && !(options_.lan && local_quit_issued_)) {
         simulation_error_ = core::format_diagnostic(*failure);
         finish_status_ = "simulation_failed";
         save_failure_replay();
@@ -1903,8 +1947,12 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts) {
     console_sequences_.scheduler = scheduler_.get();
     console_sequences_.player = player_;
     facts.me = player_;
-    for (const auto& player : setup_->players)
-        facts.players.push_back({player.player_id, player_faction(player.player_id), player.commandable()});
+    for (const auto& player : setup_->players) {
+        const auto display = console_faction_display_.find(player.player_id);
+        facts.players.push_back({player.player_id, player_faction(player.player_id), player.commandable(),
+            display == console_faction_display_.end() ? std::string{} : display->second});
+    }
+    facts.unnamed_label = console_unnamed_label_;
     if (!console_types_) {
         // #8991: only what the factory can create (SSU-03): a squadron, a craft or a type with a footprint; never an upgrade
         // or a disabled type. Names are the content's own object names, so a mod's units are offered as they are.
@@ -1915,13 +1963,30 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts) {
             const bool squadron = table != nullptr && (table->squadrons.find_squadron(id) != nullptr || table->squadrons.find_craft(id) != nullptr);
             const bool spawnable = (squadron || economy_.footprint_of(id) != nullptr) && economy_.upgrade(id) == nullptr
                 && !economy_.disabled_types.contains(id);
-            if (spawnable) types.push_back({id, type.id, true});
+            if (!spawnable) continue;
+            const auto display = console_type_display_.find(type.id);
+            types.push_back({id, type.id, true, has_space_model(type), display == console_type_display_.end() ? std::string{} : display->second});
         }
         console_types_ = std::move(types);
     }
     facts.types = *console_types_;
-    for (const auto& unit : visible_) facts.units.push_back({unit.entity, unit_type_name(unit.type)});
+    const auto describe = [&](const sim::EntityId entity, const sim::tactical::TypeId type, const sim::tactical::PlayerId owner) {
+        presentation::console::BattleUnit row;
+        row.id = entity;
+        row.type_name = unit_type_name(type);
+        row.owner = owner;
+        if (const auto display = console_type_display_.find(row.type_name); display != console_type_display_.end()) row.display = display->second;
+        if (const auto* instance = snapshot_index_.instance(entity); instance != nullptr && instance->durability && instance->durability->max_hull.raw() > 0)
+            row.health_percent = static_cast<int>(instance->durability->hull.raw() * 100 / instance->durability->max_hull.raw());
+        return row;
+    };
+    for (const auto& unit : visible_) facts.units.push_back(describe(unit.entity, unit.type, unit.owner));
     if (order_input_) facts.selection = order_input_->selection();
+    // A selected unit the frame did not list (no composed ship yet) is still the player's: `kill` and `selected` act on it.
+    for (const auto entity : facts.selection) {
+        if (std::any_of(facts.units.begin(), facts.units.end(), [entity](const auto& row) { return row.id == entity; })) continue;
+        if (const auto* instance = snapshot_index_.instance(entity)) facts.units.push_back(describe(entity, instance->type_id, instance->owner));
+    }
     facts.tick = scheduler_->open_tick();
     facts.permitted = setup_->debug_permitted; // the agreed setup's flag only (SP skirmish: on; LAN: the host's choice)
     facts.space = setup_->domain == sim::tactical::BattleDomain::space;
@@ -1930,6 +1995,8 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts) {
 }
 
 bool LiveSessionView::console_submit(std::vector<sim::tactical::PlayerCommand> commands) {
+    // #9156: the draw demand is not recorded here: it is read from the journalled creation's own script reference in the
+    // snapshot, so the peers that only receive the order draw the unit too.
     if (phase_ != Phase::running || !scheduler_) return false;
     return static_cast<bool>(scheduler_->issue_debug(std::move(commands)));
 }

@@ -6,6 +6,7 @@
 // the window and vsync, and the render profile. Settings are UI state (UI-C2): nothing here
 // reaches the simulation, a replay or a hash.
 
+#include "camera_input.hpp"
 #include "render_profile.hpp"
 
 #include "eawr/presentation/audio/sfx.hpp"
@@ -37,6 +38,17 @@ private:
     std::filesystem::path file_;
 };
 
+// #9031: Options > Game's four camera mouse choices as the camera adapter takes them (scroll speed is the profile scale, WGUI-140).
+[[nodiscard]] inline viewer::camera_input::MouseOptions mouse_options_from(const presentation::ui::PlayerSettings& settings) noexcept {
+    viewer::camera_input::MouseOptions options;
+    options.scroll_scale = static_cast<float>(settings.gameplay.scroll_speed());
+    options.fullscreen = !settings.video.windowed;
+    options.absolute_scrolling = settings.gameplay.absolute_scrolling;
+    options.right_button_scroll = settings.gameplay.right_button_scroll;
+    options.both_buttons_rotate = settings.gameplay.both_buttons_rotate;
+    return options;
+}
+
 // The settings a player's view applies, set once at start-up and read where the engine objects
 // are made (the battle's audio buses, the live session's speed step). Null when none apply.
 class ActiveSettings final {
@@ -48,6 +60,10 @@ public:
     // console's key and switch, checked once per key event).
     [[nodiscard]] static std::uint64_t generation() noexcept;
 };
+
+// Apply the effective GameConstants delay and the active player setting to all tooltip surfaces.
+void set_authored_tooltip_delay(std::int32_t delay_ms);
+[[nodiscard]] std::uint64_t active_tooltip_delay_ms() noexcept;
 
 // What one apply did, for the report: each entry names an option and what happened to it.
 struct ApplyReport final {
@@ -117,6 +133,6 @@ struct DisplayFacts final {
 [[nodiscard]] std::string keyboard_key_label(std::string_view physical_chord);
 // Godot puts four wheel directions between middle and the side buttons.
 [[nodiscard]] int selection_mouse_number(int godot_button) noexcept;
-[[nodiscard]] std::string camera_keys_help(bool wasd);
+[[nodiscard]] std::string camera_keys_help(const presentation::ui::PlayerSettings& settings);
 
 } // namespace eawr::presentation::godot_backend

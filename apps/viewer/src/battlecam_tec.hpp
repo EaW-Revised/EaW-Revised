@@ -1,5 +1,7 @@
 #pragma once
 
+#include "battlecam_shake.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -22,9 +24,16 @@ struct TecValueKey final {
     std::uint32_t frame{}, transition{};
     float value{}, ease_out{}, ease_in{};
 };
+// BCAM-29: a shake key starts a noise effect (the BCAM-25 effect) at `frame` that lasts `duration` frames.
+struct TecShakeKey final {
+    std::uint32_t frame{}, duration{};
+    float frequency{}, up_down{}, left_right{}, ease_out{}, ease_in{};
+};
 struct TecSequence final {
     std::vector<TecPositionKey> camera, target;
     std::vector<TecValueKey> fov;
+    std::vector<TecValueKey> roll; // BCAM-29: degrees
+    std::vector<TecShakeKey> shake;
     std::uint32_t duration{};
 };
 
@@ -63,6 +72,73 @@ template<class Key>
     for (std::size_t i = 1; i < keys.size(); ++i) if (keys[i].frame <= keys[i-1].frame) return false;
     return true;
 }
+// BCAM-29: the roll (group 3) and shake (group 6) keys. These two groups are optional extras: a malformed one is dropped
+// (the sequence plays without it) instead of refusing the whole file.
+[[nodiscard]] inline bool take_roll_keys(std::span<const std::byte> content, std::vector<TecValueKey>& keys) noexcept {
+    std::vector<TecValueKey> result;
+    while (!content.empty()) {
+        Chunk key;
+        if (!take_chunk(content, key) || key.group || key.id != 5U) return false;
+        TecValueKey value;
+        bool has_frame = false, has_value = false;
+        auto mini = key.body;
+        while (!mini.empty()) {
+            if (mini.size() < 2) return false;
+            const auto id = std::to_integer<unsigned char>(mini[0]);
+            const auto size = std::to_integer<unsigned char>(mini[1]);
+            if (size > mini.size() - 2) return false;
+            const auto data = mini.subspan(2, size);
+            if (id == 0 || id == 3 || id == 9 || id == 11 || id == 12) {
+                if (size != 4) return false;
+                if (id == 0) { value.frame = u32(data); has_frame = true; }
+                if (id == 3) value.transition = u32(data);
+                if (id == 9) { value.value = f32(data); has_value = true; }
+                if (id == 11) value.ease_out = f32(data);
+                if (id == 12) value.ease_in = f32(data);
+            }
+            mini = mini.subspan(2 + size);
+        }
+        if (!has_frame || !has_value || !std::isfinite(value.value) || !std::isfinite(value.ease_out) || !std::isfinite(value.ease_in))
+            return false;
+        result.push_back(value);
+    }
+    if (!ordered(result)) return false;
+    keys = std::move(result);
+    return true;
+}
+[[nodiscard]] inline bool take_shake_keys(std::span<const std::byte> content, std::vector<TecShakeKey>& keys) noexcept {
+    std::vector<TecShakeKey> result;
+    while (!content.empty()) {
+        Chunk key;
+        if (!take_chunk(content, key) || key.group || key.id != 7U) return false;
+        TecShakeKey shake;
+        bool has_frame = false;
+        auto mini = key.body;
+        while (!mini.empty()) {
+            if (mini.size() < 2) return false;
+            const auto id = std::to_integer<unsigned char>(mini[0]);
+            const auto size = std::to_integer<unsigned char>(mini[1]);
+            if (size > mini.size() - 2) return false;
+            const auto data = mini.subspan(2, size);
+            if (id == 0 || id == 0xb || id == 0xc || id == 0xd || id == 0xe || id == 0x12 || id == 0x13) {
+                if (size != 4) return false;
+                if (id == 0) { shake.frame = u32(data); has_frame = true; }
+                if (id == 0xb) shake.ease_out = f32(data);
+                if (id == 0xc) shake.ease_in = f32(data);
+                if (id == 0xd) shake.duration = u32(data);
+                if (id == 0xe) shake.frequency = f32(data);
+                if (id == 0x12) shake.up_down = f32(data);
+                if (id == 0x13) shake.left_right = f32(data);
+            }
+            mini = mini.subspan(2 + size);
+        }
+        if (!has_frame || !std::isfinite(shake.frequency) || !std::isfinite(shake.up_down) || !std::isfinite(shake.left_right)
+            || !std::isfinite(shake.ease_out) || !std::isfinite(shake.ease_in)) return false;
+        result.push_back(shake);
+    }
+    keys = std::move(result);
+    return true;
+}
 } // namespace tec_detail
 
 // BCAM-20: only complete, bounded chunks with camera and target keys are playable.
@@ -71,6 +147,12 @@ template<class Key>
     while (!bytes.empty()) {
         tec_detail::Chunk section;
         if (!tec_detail::take_chunk(bytes, section)) return std::nullopt;
+        if (section.id == 3U || section.id == 6U) { // BCAM-29: roll and shake keys, optional
+            if (!section.group) continue;
+            if (section.id == 3U) static_cast<void>(tec_detail::take_roll_keys(section.body, result.roll));
+            else static_cast<void>(tec_detail::take_shake_keys(section.body, result.shake));
+            continue;
+        }
         if (section.id > 2) continue;
         if (!section.group) return std::nullopt;
         auto content = section.body;
@@ -137,5 +219,29 @@ template<class Key>
     const float t = tec_detail::ease((frame - static_cast<float>(first.frame)) / static_cast<float>(next->frame - first.frame),
         first.ease_out, next->ease_in);
     return first.value + t * (next->value - first.value);
+}
+
+// BCAM-29: the authored roll, in radians (0 before the first key, the last key's value after it). Positive turns the camera's up
+// vector towards its right (the view's roll about its forward axis).
+[[nodiscard]] inline float tec_roll(const std::vector<TecValueKey>& keys, float frame) noexcept {
+    constexpr float radians = 3.14159265358979323846F / 180.0F;
+    return tec_fov(keys, frame).value_or(0.0F) * radians;
+}
+// BCAM-29: the summed shake of every authored shake key active at `frame` (right, up). Each key is the BCAM-25 effect started at
+// its frame for its duration; its noise stream is seeded from the shot's presentation seed and its index.
+[[nodiscard]] inline std::array<float, 2> tec_shake_offset(const std::vector<TecShakeKey>& keys, std::uint32_t seed, float frame) noexcept {
+    std::array<float, 2> total{};
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const auto& key = keys[i];
+        const float since = frame - static_cast<float>(key.frame);
+        if (key.duration == 0 || since < 0.0F || since >= static_cast<float>(key.duration)) continue;
+        const BattlecamShake effect{.frequency = key.frequency, .amplitude_right = key.left_right, .amplitude_up = key.up_down,
+            .ease_in = key.ease_in, .ease_out = key.ease_out};
+        const auto offset = effect.offset(seed + static_cast<std::uint32_t>(i) * 0x9E3779B9U, since / BattlecamShake::logical_rate,
+            static_cast<float>(key.duration) / BattlecamShake::logical_rate);
+        total[0] += offset[0];
+        total[1] += offset[1];
+    }
+    return total;
 }
 } // namespace eawr::presentation::godot_backend

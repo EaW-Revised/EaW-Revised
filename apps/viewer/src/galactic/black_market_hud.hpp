@@ -6,7 +6,7 @@
 
 namespace eawr::presentation::godot_backend {
 struct BlackMarketArt {
-    std::string icon, title, description;
+    std::string icon, title, description, faction; // faction: the item's authored `Faction`, picks its tech badge
     std::array<std::string, 3> units;
 };
 struct BlackMarketSubmission {
@@ -17,6 +17,8 @@ struct BlackMarketSubmission {
 };
 struct BlackMarketHudState {
     std::array<HeroActionSurface, 1> surfaces;
+    // The shell's `BlackMarketTech` badges (component name, picture): the tech level of each row.
+    std::vector<std::pair<std::string, godot::TextureRect*>> badges;
     godot::Control* blocker{};
     std::shared_ptr<const sim::galactic::GalacticSnapshot> fixture, publication;
     std::optional<sim::galactic::ObservedBlackMarketMenu> facts;

@@ -283,7 +283,7 @@ bool GalacticMode::State::build_ground_hud() {
         ground_hud.busy_text = localized("TEXT_PRODUCTION_IN_PROGRESS01");
         sale->set_action([this] {
             if (!selectable(*this) || !game || !galaxy || !ground_hud.sale_object || ground_hud.sale_planet != selected_planet) return;
-            game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                 sim::galactic::SellObject{selected_planet, ground_hud.sale_object}, {}});
             if (audio) {
                 audio->ui_sound("GUI_Structure_Sold");
@@ -478,7 +478,7 @@ bool GalacticMode::State::request_ground_land(bool submit, galactic_view::Object
     const auto planets = input_planets();
     const auto command = map_input.command({galactic_view::DropKind::land, id, 0, selected_planet, {}, {}, {}, {}}, planets);
     if (!command) return false;
-    game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
+    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
     ++submitted_orders; ++ground_hud.land_orders; ground_hud.last_land_units = false;
     return true;
 }
@@ -492,7 +492,7 @@ bool GalacticMode::State::request_ground_land_members(bool submit, std::span<con
     if (!units) return false;
     if (!submit) return true;
     if (!map_input.gates.galactic || !map_input.gates.world_allowed() || map_input.gates.tutorial_locked) return false;
-    game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::LandUnits{selected_planet, *units}, {}});
+    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::LandUnits{selected_planet, *units}, {}});
     ++submitted_orders; ++ground_hud.land_orders; ground_hud.last_land_units = true;
     return true;
 }
@@ -584,7 +584,7 @@ bool GalacticMode::State::ground_launch_drop(Vector2 point) {
     const galactic_view::DropIntent intent{galactic_view::DropKind::launch, units.front(), target, selected_planet, std::move(path), slot, units, {}};
     const auto command = map_input.command(intent, planets);
     if (!command) return false;
-    game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
+    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
     ++submitted_orders; ++ground_hud.launch_orders;
     ground_hud.last_launch_units = units; ground_hud.last_launch_target = target; ground_hud.last_launch_slot = slot;
     ground_hud.last_launch_path = intent.path;
@@ -905,6 +905,7 @@ void GalacticMode::State::write_ground_report(std::ostream& output) const {
             && (layer.viewport->get_update_mode() != SubViewport::UPDATE_DISABLED || (index != 0 && scene_refresh.valid(index)));
     }
     output << (black && black->is_visible_in_tree() ? "true" : "false") << ",\"rect\":" << rect_json(black)
+        << ",\"plate_opaque\":" << (advanced_map_plate_opaque ? "true" : "false")
         << ",\"galaxy_updating\":" << (galaxy_updating ? "true" : "false")
         << "},\"back\":{\"visible\":";
     const auto* back = advanced_map_shell ? Object::cast_to<Control>(advanced_map_shell->get_node_or_null("back_button_hit")) : nullptr;

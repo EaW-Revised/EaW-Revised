@@ -42,8 +42,10 @@ struct SpacePopulation {
     std::vector<std::optional<sim::math::Mat3x4>> live_transforms_;
     std::vector<std::vector<Posed>> contact_bones_;
     bool live_ship_drawn(std::size_t) const noexcept { return true; }
+    struct LivePose { std::size_t ship; sim::math::Mat3x4 root; };
+    std::optional<sim::math::Mat3x4> live_transform(const LivePose& pose) const { return pose.root; }
     std::optional<LiveBoneFrame> live_bone_frame(sim::EntityId entity, std::uint32_t bone,
-        std::span<const std::size_t> retiring = {}) const;
+        std::span<const std::size_t> retiring = {}, const LivePose* root = nullptr) const;
     // What retire_live_ship does to the state live_bone_frame reads.
     void retire(std::size_t ship) {
         live_retired_[ship] = true; contact_bones_[ship].clear(); live_transforms_[ship].reset();
@@ -67,6 +69,10 @@ int main() {
             for (std::uint32_t bone = 0; bone < 3; ++bone) rows.push_back(population.live_bone_frame(entity, bone, owed));
         return rows;
     };
+    const SpacePopulation::LivePose birth{2, {90}};
+    const auto muzzle = population.live_bone_frame(102, 1, {}, &birth);
+    assert(muzzle && muzzle->transform.value == 98);
+    assert(!population.live_bone_frame(103, 1, {}, &birth));
     const auto none = snapshot({});
     assert(none[(101 - 99) * 3].has_value() && none[(103 - 99) * 3 + 1].has_value());
     // Retire-mid-contact twin: "owed" before the retirement equals "retired" after it, row for row. The retired side is

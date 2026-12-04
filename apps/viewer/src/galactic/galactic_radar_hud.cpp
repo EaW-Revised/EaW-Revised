@@ -37,8 +37,9 @@ bool GalacticMode::State::build_radar_hud() {
         // Its radar consumes wheel input itself; bonus/zoom icons and empty art pass it.
         mask->set_force_pass_scroll_events(true);
         mask->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
-        // GPD-30: the opened map is a full-screen shell with nothing of the galaxy behind it (the capture shows black
-        // outside the 4:3 backdrop). The rect sits under the shell and is shown with it.
+        // GPD-30 / #9398: with an opaque plate (stock) the opened map covers the window in black and the galaxy scene
+        // behind it is not rendered; a blending plate (the Remake's) leaves the scene visible through it. The rect
+        // sits under the shell and is shown with it, when the plate is opaque.
         auto* black = memnew(ColorRect);
         black->set_name("AdvancedMapBlack");
         black->set_color(Color(0, 0, 0, 1));
@@ -52,6 +53,7 @@ bool GalacticMode::State::build_radar_hud() {
             presentation::ui::alt_variant(command_faction), presentation::ui::vfs_shell_masks(*filesystem),
             presentation::ui::ShellOrigin::centre);
         const auto look = presentation::ui::hud_shell(advanced_map_anchors, command_catalog, command_faction);
+        advanced_map_plate_opaque = galactic_view::shell_plate_opaque(look.meshes);
         for (const auto& mesh : look.meshes) {
             // Authored shell meshes may name cropped command-atlas entries
             // (including i_button_blank.tga), as well as standalone textures.
@@ -244,8 +246,23 @@ void GalacticMode::State::build_advanced_map_labels() {
         advanced_map_preview->hide();
         advanced_map_shell->add_child(advanced_map_preview);
     }
-    make_pads(detail_build_pads, "build_pad");
+    std::array<EawrHudButton*, 80> shell_build_pads{};
+    make_pads(shell_build_pads, "build_pad");
     make_pads(detail_unit_pads, "unit_pad");
+    // #9398: the pad components sort into groups by their authored `Group` (component order within a group, any
+    // numbering): base pads, reinforcement points, and the bunker / skirmish build-pad markers. A component in
+    // neither of the last two groups is a base pad.
+    detail_build_pads = {}; detail_base_slots = 0; detail_post_pads.clear(); detail_strongpoint_pads.clear();
+    std::vector<int> kinds(shell_build_pads.size(), -1);
+    for (std::size_t slot = 0; slot < shell_build_pads.size(); ++slot) {
+        if (!shell_build_pads[slot]) continue;
+        const auto* style = command_catalog.find(std::string("build_pad") + (slot < 10 ? "0" : "") + std::to_string(slot));
+        kinds[slot] = style && style->in_group("reinforce_pad") ? 1 : style && style->in_group("bunker_build_pad") ? 2 : 0;
+    }
+    const auto groups = galactic_view::detail_pad_groups(kinds);
+    for (const auto slot : groups.base) detail_build_pads[detail_base_slots++] = shell_build_pads[slot];
+    for (const auto slot : groups.posts) detail_post_pads.push_back(shell_build_pads[slot]);
+    for (const auto slot : groups.strongpoints) detail_strongpoint_pads.push_back(shell_build_pads[slot]);
     for (auto& ring : detail_shield_rings) {
         ring = memnew(TextureRect);
         ring->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -313,7 +330,7 @@ void GalacticMode::State::update_advanced_map_labels() {
     }
     // GPD-44: pips 0..current are lit, the rest dim. The opened map's shell authors a `day_clock` bone for the bar:
     // the first pip starts there, then the component's `Offset` pitch and `Icon_Offset` apply as on the command bar.
-    // The row is the day text's. Hidden while the fiscal clock is unavailable or the shell has no `day_clock` bone.
+    // The row is the bone's (#9398). Hidden while the fiscal clock is unavailable or the shell has no `day_clock` bone.
     for (auto* pip : advanced_map_pips) if (pip) pip->hide();
     if (const auto* row = advanced_map_anchors.find("Day_Counter_text"))
         if (const auto* clock = advanced_map_anchors.find_bone("day_clock"))
@@ -327,7 +344,10 @@ void GalacticMode::State::update_advanced_map_labels() {
                 const auto texture = command_texture(textures[index <= *current_pip ? 1 : 0]);
                 if (texture.is_null()) continue;
                 const float x = clock->origin.x + offset.x * static_cast<float>(index) + icon_offset.x;
-                const float y = row->rect.y + icon_offset.y;
+                // The bar's row is the `day_clock` bone's own: a shell may author it below the day text (the Remake
+                // shell does, 20 units lower), where the stock one sits on the text row (#9398).
+                const float row_origin_y = row->origin ? row->origin->y : row->rect.y + row->rect.height * 0.5F;
+                const float y = galactic_view::day_bar_bottom(row->rect.y, row_origin_y, clock->origin.y, icon_offset.y);
                 const auto pixels = presentation::ui::shell_to_screen({x, y, static_cast<float>(texture->get_width()),
                     static_cast<float>(texture->get_height())}, placement);
                 pip->set_texture(texture);
@@ -530,6 +550,8 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
     detail_pads_lit_builds = detail_pads_lit_units = 0;
     const auto hide = [&] {
         for (auto* pad : detail_build_pads) if (pad) pad->hide();
+        for (auto* pad : detail_post_pads) if (pad) pad->hide();
+        for (auto* pad : detail_strongpoint_pads) if (pad) pad->hide();
         for (auto* pad : detail_unit_pads) if (pad) pad->hide();
         for (auto* ring : detail_shield_rings) if (ring) ring->hide();
         if (advanced_map_preview) advanced_map_preview->hide();
@@ -617,7 +639,7 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
         std::vector<galactic_view::DetailUnit> units;
         if (facts->second.observed_owner) for (const auto& row : roster->second.companies)
             if (row.owner == *facts->second.observed_owner) units.push_back({row.id, row.type, remembered(row.id)});
-        detail_layout = galactic_view::planet_detail_layout(markers->second, structures, units);
+        detail_layout = galactic_view::planet_detail_layout(markers->second, structures, units, detail_base_slots);
         detail_layout_publication = displayed_snapshot;
         detail_layout_planet = selected_planet;
     }
@@ -633,7 +655,7 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
         });
         detail_defaults_sent = true;
         if (!entries.empty()) {
-            game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                 sim::galactic::SetGroundLayout{selected_planet, std::move(entries)}, {}});
             ++submitted_orders;
         }
@@ -644,10 +666,10 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
     // lights as a drop target, build pads do not. The tray lands only while the game runs (GPD-37), so a drag the
     // paused game would refuse lights nothing.
     const bool tray_held = tray_drag && tray_moving && pause_allows(presentation::GalacticPausedAction::surface_deploy);
-    const auto draw = [&](const auto& pads, const auto& models, const char* prefix, bool building) {
+    const auto draw = [&](const auto& pads, const auto& models, bool building) {
         for (std::size_t slot = 0; slot < std::min(pads.size(), models.size()); ++slot) {
             auto* pad = pads[slot]; if (!pad) continue;
-            const auto name = std::string(prefix) + (slot < 10 ? "0" : "") + std::to_string(slot);
+            const std::string name = String(pad->get_name()).utf8().get_data();
             const auto* anchor = advanced_map_anchors.find(name); if (!anchor) continue;
             const auto& model = models[slot];
             // GPD-41: a specific-marker pad with no structure on it is not drawn; only base pads are free slots.
@@ -662,11 +684,11 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
             pad->set_position({static_cast<float>(pixels.x), static_cast<float>(pixels.y)});
             pad->set_size({static_cast<float>(pixels.width), static_cast<float>(pixels.height)});
             Ref<Texture2D> icon;
-            auto type = production_names.find(model.type);
-            if (!model.specific_type.empty()) {
-                const auto found = production_art.find(model.specific_type);
-                if (found != production_art.end()) icon = command_texture(found->second.icon);
-            } else if (type != production_names.end()) {
+            const auto icon_type = galactic_view::detail_pad_icon_type(model);
+            auto type = icon_type ? production_names.find(*icon_type) : production_names.end();
+            // #9398: a pad shows its structure's own picture; the picture of the type placed at every marker or of a
+            // companion type is not drawn (retail shows only the structure, and no companion pads).
+            if (type != production_names.end()) {
                 const auto found = production_art.find(type->second);
                 if (found != production_art.end()) icon = command_texture(found->second.icon);
             }
@@ -679,12 +701,14 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
                 const auto fps = style->number(data::ui::Field::anim_fps).value_or(0.0F);
                 const auto frame_index = fps > 0 ? static_cast<std::size_t>(static_cast<double>(ticks) * fps / 1000.0) : 0U;
                 const auto frame = frames.empty() ? std::string{} : frames[frame_index % frames.size()];
-                pad->set_texture_normal(command_texture(pulse && !frame.empty() ? frame : first(*style, data::ui::Field::blank_texture_name)));
+                const auto resting = model.fixed ? first(*style, data::ui::Field::disabled_texture_name)
+                    : first(*style, data::ui::Field::blank_texture_name);
+                pad->set_texture_normal(command_texture(pulse && !frame.empty() ? frame : resting));
                 if (pulse && !frame.empty()) ++(building ? detail_pads_lit_builds : detail_pads_lit_units);
             }
             pad->set_disabled(access != galactic_view::PlanetDetailAccess::edit || model.fixed
                 || (detail_moving && detail_drag && detail_drag->first != building) || (tray_held && building));
-            pad->set_modulate(Color(1, 1, 1, model.fixed && model.object ? 192.0F / 255.0F : 1.0F));
+            pad->set_modulate(Color(1, 1, 1, 1));
             pad->show();
             if (building && model.object && model.shield_radius > 0 && model.marker.map_width > 0 && model.marker.map_height > 0) {
                 auto* ring = detail_shield_rings[slot];
@@ -697,8 +721,43 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
             }
         }
     };
-    draw(detail_build_pads, layout.builds, "build_pad", true);
-    draw(detail_unit_pads, layout.units, "unit_pad", false);
+    draw(detail_build_pads, layout.builds, true);
+    draw(detail_unit_pads, layout.units, false);
+    // #9398: reinforcement points (green cone), bunkers and skirmish build pads draw on their own pad groups, as
+    // retail does. They only show where the map has them; nothing can be dragged onto them.
+    const auto mark = [&](const std::vector<EawrHudButton*>& slots, const std::vector<assets::UiMapMarker>& markers, auto&& icon_of) {
+        for (std::size_t index = 0; index < slots.size() && index < markers.size(); ++index) {
+            auto* pad = slots[index]; if (!pad) continue;
+            const std::string name = String(pad->get_name()).utf8().get_data();
+            const auto* anchor = advanced_map_anchors.find(name);
+            const auto* style = command_catalog.find(name);
+            if (!anchor || !style) continue;
+            const auto icon = icon_of(*style, markers[index]);
+            if (icon.is_null()) continue;
+            const auto x = window->rect.x + markers[index].x * window->rect.width;
+            const auto y = window->rect.y + markers[index].y * window->rect.height;
+            // The picture's own size in shell units, centred on the marker (retail draws these small).
+            const auto box = galactic_view::centred_icon_box(x, y, static_cast<float>(icon->get_width()),
+                static_cast<float>(icon->get_height()));
+            const auto pixels = presentation::ui::shell_to_screen({box.x, box.y, box.width, box.height}, placement);
+            pad->set_position({static_cast<float>(pixels.x), static_cast<float>(pixels.y)});
+            pad->set_size({static_cast<float>(pixels.width), static_cast<float>(pixels.height)});
+            pad->set_texture_normal({});
+            pad->set_icon_texture(icon);
+            pad->set_disabled(true);
+            pad->set_modulate(Color(1, 1, 1, 1));
+            pad->show();
+        }
+    };
+    mark(detail_post_pads, layout.posts, [&](const data::ui::CommandBarComponent& style, const assets::UiMapMarker&) {
+        return command_texture(first(style, data::ui::Field::icon_texture_name));
+    });
+    mark(detail_strongpoint_pads, layout.strongpoints, [&](const data::ui::CommandBarComponent& style, const assets::UiMapMarker& marker) {
+        // The component's alternates are the bunker picture, then the build-pad picture.
+        const auto frames = style.list(data::ui::Field::icon_alternate_texture_name);
+        const std::size_t which = marker.kind == assets::UiMarkerKind::bunker ? 0 : 1;
+        return which < frames.size() ? command_texture(frames[which]) : Ref<Texture2D>{};
+    });
 }
 
 bool GalacticMode::State::detail_hit(Vector2 point) const {
@@ -763,7 +822,7 @@ void GalacticMode::State::detail_pointer(int kind, Vector2 point) {
             }
             auto entries = galactic_view::detail_move(detail_layout, target->first, detail_drag->second, target->second, true);
             if (!entries.empty()) {
-                game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+                submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                     sim::galactic::SetGroundLayout{selected_planet, std::move(entries)}, {}});
                 ++submitted_orders;
             }
@@ -819,18 +878,20 @@ void GalacticMode::State::update_radar_hud() {
     if (advanced_map_shell) {
         advanced_map_shell->set_visible(advanced);
         if (auto* black = advanced_map_shell->get_parent() ? Object::cast_to<Control>(advanced_map_shell->get_parent()->get_node_or_null("AdvancedMapBlack")) : nullptr)
-            black->set_visible(advanced);
+            black->set_visible(advanced && advanced_map_plate_opaque);
     }
-    // The opened map covers the whole window, so the galaxy scene behind it is not rendered (it keeps its last frame
-    // and resumes when the map closes). A battle or a loading screen owns these viewports itself (galactic_handoff.cpp).
+    // An opaque plate covers the window, so the galaxy scene behind it is not rendered (it keeps its last frame and
+    // resumes when the map closes); a blending plate shows it (#9398). A battle or a loading screen owns these
+    // viewports itself (galactic_handoff.cpp).
     if (!tactical && !loading && galaxy_container && galaxy_container->is_visible() && galaxy_viewport) {
-        const auto mode = advanced ? SubViewport::UPDATE_DISABLED : SubViewport::UPDATE_ALWAYS;
+        const bool covered = advanced && advanced_map_plate_opaque;
+        const auto mode = covered ? SubViewport::UPDATE_DISABLED : SubViewport::UPDATE_ALWAYS;
         if (galaxy_viewport->get_update_mode() != mode) galaxy_viewport->set_update_mode(mode);
         for (std::size_t index = 0; index < scenes.size(); ++index) {
             auto* viewport = scenes[index].viewport;
             // Cached nonworld passes are scheduled at pre-draw. Hiding still
             // disables every pass immediately; returning refreshes the chain.
-            if (viewport && (advanced || index == 0) && viewport->get_update_mode() != mode)
+            if (viewport && (covered || index == 0) && viewport->get_update_mode() != mode)
                 viewport->set_update_mode(mode);
         }
     }

@@ -50,6 +50,8 @@ public:
     struct Setup final {
         std::vector<presentation::ui::HudQueueSlot> queue;
         std::optional<presentation::ui::HudIconText> credits;
+        godot::Ref<godot::Font> credits_font;
+        std::function<presentation::ui::TextCell(std::int32_t)> credits_cell;
         std::optional<presentation::ui::HudIconText> population;
         godot::Ref<godot::Font> population_font;
         std::function<presentation::ui::TextCell(std::int32_t)> population_cell;
@@ -92,6 +94,8 @@ public:
     struct View final {
         std::vector<QueueView> queue;
         std::optional<std::string> credits;
+        // #9403: the credits as shown (digit-grouped); empty draws `credits`. The report keeps the plain figure.
+        std::string credits_shown;
         std::vector<PoolView> pool;
         std::string population;
         std::string tactical_population;
@@ -221,9 +225,9 @@ private:
     std::uint32_t dials_drawn_{};
     std::vector<std::unique_ptr<KitText>> queue_texts_;
     std::vector<std::unique_ptr<KitText>> pool_texts_;
-    KitText credits_text_;
     KitText population_text_;
     KitText refusal_text_;
+    HudIconTextRenderer tactical_credits_;
     HudIconTextRenderer tactical_population_;
     HudIconTextRenderer tactical_tech_;
     std::string tech_text_;

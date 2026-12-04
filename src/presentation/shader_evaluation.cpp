@@ -113,8 +113,6 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
     const shader_states::Plan& states, Limits limits) {
     try {
         Budget budget{limits.work};
-        if (!program.preshaders.empty()) fail(unsupported,
-            "stage preshader arithmetic is not qualified; explicit fallback required", program.preshaders.front().byte_offset);
         auto bindings = shader_bindings::make_program_bindings(effect, program,
             {.constants = limits.constants, .register_words = limits.words, .work = limits.work});
         if (!bindings) return core::Result<Plan>::failure(bindings.error());
@@ -130,7 +128,7 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
                 fail(unsupported, "dynamic shader expression requires explicit fallback", state.byte_offset);
         }
         Plan plan; plan.source = program.source.logical_path.empty() ? effect.source : program.source; plan.limits = limits;
-        for (const auto& binding : bindings.value().constants) {
+        const auto make_uniform = [&](const shader_bindings::ConstantBinding& binding) {
             budget.step();
             Uniform uniform; uniform.binding = binding; uniform.offset = plan.words;
             uniform.words = std::size_t{binding.register_count} * (binding.register_set == assets::EffectRegisterSet::boolean ? 1U : 4U);
@@ -143,7 +141,61 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
                     return item.engine_input == shader_bindings::EngineInput::skin_palette;
                 })) fail(unsupported, "engine skin-palette alias requires qualified input policy; explicit fallback required");
             }
-            plan.uniforms.push_back(std::move(uniform));
+            return uniform;
+        };
+        for (const auto& binding : bindings.value().constants) plan.uniforms.push_back(make_uniform(binding));
+        if (bindings.value().expressions.size() != program.preshaders.size()) fail(descriptor, "preshader binding plan disagrees with the program");
+        for (std::size_t index = 0U; index < program.preshaders.size(); ++index) {
+            budget.step();
+            const auto& expression = program.preshaders[index];
+            auto parsed = shader_preshader::parse(plan.source, expression);
+            if (!parsed) return core::Result<Plan>::failure(parsed.error());
+            Preshader run; run.program = std::move(parsed).value(); run.byte_offset = expression.byte_offset;
+            for (const auto& binding : bindings.value().expressions[index].constants) run.inputs.push_back(make_uniform(binding));
+            const auto covering = [](const std::vector<Uniform>& uniforms, std::uint32_t reg) -> const Uniform* {
+                for (const auto& uniform : uniforms)
+                    if (uniform.binding.register_set == assets::EffectRegisterSet::floating4
+                        && reg >= uniform.binding.first_register && reg - uniform.binding.first_register < uniform.binding.register_count)
+                        return &uniform;
+                return nullptr;
+            };
+            for (const auto element : run.program.read)
+                if (!covering(run.inputs, element / 4U)) fail(descriptor, "preshader reads an input register no constant binds", run.byte_offset);
+            auto domain = shader_bindings::UpdateDomain::immutable;
+            std::vector<ParameterDependency> dependencies;
+            for (const auto& input : run.inputs) {
+                domain = std::max(domain, input.binding.update);
+                for (const auto& dependency : input.operand.parameters) {
+                    budget.step();
+                    if (std::none_of(dependencies.begin(), dependencies.end(), [&](const ParameterDependency& item) {
+                        return item.parameter == dependency.parameter && item.engine_input == dependency.engine_input;
+                    })) dependencies.push_back(dependency);
+                }
+                if (input.binding.engine_input) dependencies.push_back({0U, input.binding.engine_input});
+            }
+            for (const auto element : run.program.written) {
+                budget.step();
+                const auto reg = element / 4U;
+                const auto* owner = covering(plan.uniforms, reg);
+                if (!owner) {
+                    if (plan.uniforms.size() >= limits.constants) fail(limit, "uniform count budget exceeded");
+                    Uniform hidden;
+                    hidden.binding.name = "preshader.r" + std::to_string(reg);
+                    hidden.binding.register_set = assets::EffectRegisterSet::floating4;
+                    hidden.binding.first_register = reg; hidden.binding.register_count = 1U;
+                    hidden.binding.shape = {EffectValueKind::floating, assets::EffectValueCategory::vector, 1U, 4U, 1U};
+                    hidden.binding.source = shader_bindings::ConstantSource::preshader;
+                    hidden.binding.update = domain;
+                    hidden.operand.kind = EffectValueKind::floating; hidden.operand.parameters = dependencies;
+                    hidden.offset = plan.words; hidden.words = 4U;
+                    if (hidden.words > limits.words - plan.words) fail(limit, "uniform output word budget exceeded");
+                    plan.words += hidden.words;
+                    plan.uniforms.push_back(std::move(hidden));
+                    owner = &plan.uniforms.back();
+                }
+                run.targets.push_back({element, owner->offset + std::size_t{reg - owner->binding.first_register} * 4U + element % 4U});
+            }
+            plan.preshaders.push_back(std::move(run));
         }
         for (const auto& assignment : states.assignments) {
             budget.step();
@@ -164,13 +216,16 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
     }
 }
 Output make_output(const Plan& plan) {
-    Output output; output.words.resize(plan.words); output.states.resize(plan.states.size()); return output;
+    Output output; output.words.resize(plan.words); output.states.resize(plan.states.size());
+    for (const auto& run : plan.preshaders) output.preshaders.push_back(shader_preshader::make_workspace(run.program));
+    return output;
 }
 core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
     output.valid = false; output.work = 0U;
     try {
         Budget budget{plan.limits.work};
-        if (plan.version != policy_version || output.words.size() != plan.words || output.states.size() != plan.states.size())
+        if (plan.version != policy_version || output.words.size() != plan.words || output.states.size() != plan.states.size()
+            || output.preshaders.size() != plan.preshaders.size())
             fail(descriptor, "numeric output storage or policy version mismatch");
         if (inputs.parameters.size() > plan.limits.inputs || inputs.engine.size() > plan.limits.inputs)
             fail(limit, "numeric input count budget exceeded");
@@ -184,16 +239,17 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
                 budget.step();
                 if (inputs.engine[i].input == inputs.engine[j].input) fail(descriptor, "duplicate engine input");
             }
-        for (const auto& uniform : plan.uniforms) {
+        const auto fill = [&](const Uniform& uniform) {
             const auto& binding = uniform.binding;
             budget.step(uniform.words);
             if (uniform.offset > output.words.size() || uniform.words > output.words.size() - uniform.offset)
                 fail(descriptor, "uniform output range is invalid");
             auto destination = std::span(output.words).subspan(uniform.offset, uniform.words);
+            if (binding.source == shader_bindings::ConstantSource::preshader) { std::fill(destination.begin(), destination.end(), 0U); return; }
             if (!binding.engine_input && binding.source == shader_bindings::ConstantSource::compiler_default) {
                 if (binding.default_words.size() != destination.size()) fail(descriptor, "compiler default size mismatch");
                 std::copy(binding.default_words.begin(), binding.default_words.end(), destination.begin());
-                continue;
+                return;
             }
             auto input = resolve(uniform.operand, inputs, budget);
             if (binding.engine_input) {
@@ -207,6 +263,12 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
             const auto& shape = binding.shape;
             const auto count = std::uint64_t{shape.rows} * shape.columns * shape.elements;
             if (count > plan.limits.words) fail(limit, "uniform input word budget exceeded");
+            // An engine input is supplied at the engine's width; a vector declared narrower takes its leading components.
+            const bool engine_sourced = binding.engine_input
+                || std::any_of(uniform.operand.parameters.begin(), uniform.operand.parameters.end(),
+                    [](const auto& item) { return item.engine_input.has_value(); });
+            if (engine_sourced && shape.rows == 1U && shape.elements == 1U && input.words.size() > count)
+                input.words = input.words.first(static_cast<std::size_t>(count));
             check_numeric(input, shape.kind, static_cast<std::size_t>(count), budget);
             const bool column = shape.value_class == assets::EffectValueCategory::column_matrix;
             const auto vectors = column ? shape.columns : shape.rows;
@@ -221,6 +283,31 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
                     const auto col = column ? reg % vectors : lane;
                     destination[reg * stride + lane] = input.words[((reg / vectors) * shape.rows + row) * shape.columns + col];
                 }
+        };
+        for (const auto& uniform : plan.uniforms) fill(uniform);
+        for (std::size_t run_index = 0U; run_index < plan.preshaders.size(); ++run_index) {
+            const auto& run = plan.preshaders[run_index];
+            auto& workspace = output.preshaders[run_index];
+            std::fill(workspace.input.begin(), workspace.input.end(), 0.0);
+            for (const auto& input : run.inputs) {
+                fill(input);
+                if (input.binding.register_set != assets::EffectRegisterSet::floating4) continue;
+                for (std::size_t reg = 0U; reg < input.binding.register_count; ++reg)
+                    for (std::size_t lane = 0U; lane < 4U; ++lane) {
+                        const auto element = (std::size_t{input.binding.first_register} + reg) * 4U + lane;
+                        if (element < workspace.input.size())
+                            workspace.input[element] = static_cast<double>(std::bit_cast<float>(output.words[input.offset + reg * 4U + lane]));
+                    }
+            }
+            budget.step(run.program.instructions.size());
+            auto ran = shader_preshader::evaluate(plan.source, run.program, workspace);
+            if (!ran) return ran;
+            for (const auto& target : run.targets) {
+                budget.step();
+                const auto narrowed = static_cast<float>(workspace.output[target.element]);
+                if (!std::isfinite(narrowed)) fail(unsupported, "preshader result is not finite; explicit fallback required", run.byte_offset);
+                output.words[target.word] = std::bit_cast<std::uint32_t>(narrowed);
+            }
         }
         for (std::size_t i = 0U; i < plan.states.size(); ++i) {
             budget.step(); const auto& state = plan.states[i];

@@ -13,6 +13,9 @@ namespace {
 // position, player) (SSU-10) takes it first, then more arguments.
 constexpr std::string_view lookup_function = "Find_Object_Type";
 constexpr std::string_view creation_function = "Create_Generic_Object";
+// Spawn_Unit takes a type object, never a name (SSU-06): a chunk that spawns gets its type from somewhere, so its string
+// literals are candidate names like those of a chunk with a built lookup (#9138).
+constexpr std::string_view spawn_function = "Spawn_Unit";
 
 bool identifier_start(const char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; }
 bool identifier_part(const char c) { return identifier_start(c) || (c >= '0' && c <= '9'); }
@@ -72,10 +75,23 @@ bool valid_name(const std::string_view name) {
     return !name.empty() && std::none_of(name.begin(), name.end(), [](const char c) { return space(c); });
 }
 
+// A fragment of a built string: an operand of the Lua concatenation operator, on either side.
+bool concatenated(const std::string_view text, const std::size_t begin, const std::size_t end) {
+    std::size_t before = begin;
+    while (before > 0 && space(text[before - 1])) --before;
+    if (before >= 2 && text[before - 1] == '.' && text[before - 2] == '.') return true;
+    const auto after = skip_space(text, end);
+    return after + 1 < text.size() && text[after] == '.' && text[after + 1] == '.';
+}
+
 } // namespace
 
 void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
     std::size_t index = 0;
+    // #9138: the chunk's short string literals that could be a type name, and whether the chunk looks a type up by a name it
+    // builds or picks at run time (or spawns one): then those literals are candidate names.
+    std::vector<std::string_view> literals;
+    bool dynamic = false;
     while (index < text.size()) {
         const char c = text[index];
         if (c == '-' && index + 1 < text.size() && text[index + 1] == '-') {
@@ -84,7 +100,12 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
             index = line == std::string_view::npos ? text.size() : line + 1;
             continue;
         }
-        if (c == '"' || c == '\'') { index = quoted(text, index).end; continue; }
+        if (c == '"' || c == '\'') {
+            const auto literal = quoted(text, index);
+            if (!literal.escaped && valid_name(literal.body) && !concatenated(text, index, literal.end)) literals.push_back(literal.body);
+            index = literal.end;
+            continue;
+        }
         if (c == '[') {
             if (const auto level = long_open(text, index)) { index = long_end(text, index, *level); continue; }
             ++index;
@@ -95,6 +116,10 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
         while (index < text.size() && identifier_part(text[index])) ++index;
         const auto word = text.substr(start, index - start);
         const bool creation = word == creation_function;
+        if (word == spawn_function) {
+            if (const auto at = skip_space(text, index); at < text.size() && text[at] == '(') dynamic = true;
+            continue;
+        }
         if (word != lookup_function && !creation) continue;
         std::size_t at = skip_space(text, index);
         if (at >= text.size()) continue;
@@ -128,8 +153,12 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
             out.names.push_back(upper(name));
         } else {
             ++out.other_calls;
+            dynamic = true;
         }
     }
+    if (!dynamic || literals.empty()) return;
+    ++out.candidate_chunks;
+    for (const auto literal : literals) out.candidates.push_back(upper(literal));
 }
 
 std::vector<std::string> script_type_directories(const bool land) {
@@ -168,6 +197,10 @@ core::Result<ScriptTypeNames> script_type_names(const vfs::Vfs& filesystem, cons
     }
     std::sort(result.names.begin(), result.names.end());
     result.names.erase(std::unique(result.names.begin(), result.names.end()), result.names.end());
+    std::sort(result.candidates.begin(), result.candidates.end());
+    result.candidates.erase(std::unique(result.candidates.begin(), result.candidates.end()), result.candidates.end());
+    std::erase_if(result.candidates,
+        [&](const std::string& name) { return std::binary_search(result.names.begin(), result.names.end(), name); });
     return Result::success(std::move(result));
 }
 

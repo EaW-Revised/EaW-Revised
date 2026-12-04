@@ -16,6 +16,7 @@ struct ForcePlacement {
     std::uint32_t marker{};
     bool garrison_enabled{true};
     std::uint32_t creation_order{}; // zero retains persistent-ID order for fixture callers
+    bool escort_object{}; // WU-37 (#9433): an escort object of the space start is marked a garrison unit
 };
 struct ResolvedConflictEntry {
     ConflictRecord conflict;

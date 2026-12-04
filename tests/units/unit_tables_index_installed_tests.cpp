@@ -29,6 +29,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -110,12 +111,13 @@ int unit_script_named_installed(const bool mod) {
 #endif
         return -1;
     };
-    const auto load = [&](const bool scripts, double& ms) {
+    const auto load = [&](const bool scripts, double& ms, const eawr::units::ScriptTypeNames* scanned = nullptr) {
         eawr::units::LoadInput input;
         input.catalog = &catalog.value().catalog;
         input.filesystem = &filesystem.value();
         input.model = cache.access().model;
         input.script_named_types = scripts;
+        input.scanned_script_names = scanned;
         const auto start = std::chrono::steady_clock::now();
         auto tables = eawr::units::load_unit_tables(input);
         ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -134,6 +136,32 @@ int unit_script_named_installed(const bool mod) {
     auto scan = eawr::units::script_type_names(filesystem.value());
     const auto scan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scan_start).count();
     if (!scan) { std::cerr << eawr::core::format_diagnostic(scan.error()) << '\n'; return 1; }
+    // #9138: the same load with the candidate names left out, so the report shows what the candidates add.
+    auto literal_only_scan = scan.value();
+    literal_only_scan.candidates.clear();
+    // Both arms are warm (the loads above), the order alternates each round, and the report is the median of five rounds.
+    std::vector<double> literal_runs, candidate_runs;
+    std::optional<eawr::units::UnitTables> literal_only;
+    for (int round = 0; round < 5; ++round) {
+        double literal_run{}, candidate_run{};
+        for (const bool literal_first : {round % 2 == 0, round % 2 != 0}) {
+            if (literal_first) {
+                auto loaded = load(true, literal_run, &literal_only_scan);
+                if (!loaded) { std::cerr << eawr::core::format_diagnostic(loaded.error()) << '\n'; return 1; }
+                if (!literal_only) literal_only = std::move(loaded).value();
+            } else {
+                auto loaded = load(true, candidate_run, &scan.value());
+                if (!loaded) { std::cerr << eawr::core::format_diagnostic(loaded.error()) << '\n'; return 1; }
+            }
+        }
+        literal_runs.push_back(literal_run);
+        candidate_runs.push_back(candidate_run);
+    }
+    const auto median = [](std::vector<double> runs) {
+        std::sort(runs.begin(), runs.end());
+        return runs[runs.size() / 2];
+    };
+    const double literal_ms = median(literal_runs), candidates_ms = median(candidate_runs);
     const auto& p = plain.value();
     const auto& f = full.value();
     expect(f.units.size() >= p.units.size() && std::equal(p.units.begin(), p.units.end(), f.units.begin(),
@@ -141,10 +169,22 @@ int unit_script_named_installed(const bool mod) {
     expect(eawr::units::content_identity(f) == eawr::units::content_identity(again.value()),
         "SSU-09: two installed loads with script-named types agree");
     for (const auto& id : f.script_named) expect(p.find(id) == nullptr, "SSU-09: a lookup-only type was not in the closure");
+    expect(f.units.size() >= (*literal_only).units.size(), "#9138: the candidates only add types");
+    std::cout << "candidate names (#9138): types " << (*literal_only).units.size() << " -> " << f.units.size()
+              << ", lookup-only " << (*literal_only).script_named.size() << " -> " << f.script_named.size()
+              << ", projectiles " << (*literal_only).projectiles.size() << " -> " << f.projectiles.size() << ", load ms "
+              << literal_ms << " (literal names only) vs " << candidates_ms << " (with candidates), median of 5 warm rounds, alternating order, same scan handed over\n";
+    for (const auto& id : f.script_named)
+        if (std::find((*literal_only).script_named.begin(), (*literal_only).script_named.end(), id) == (*literal_only).script_named.end())
+            std::cout << "  candidate-added: " << id << '\n';
+    for (const auto& note : f.notes)
+        if (note.owner == "Data/Scripts" && note.field == "Find_Object_Type")
+            std::cout << "note: " << note.value << " types; " << note.reason << '\n';
     std::cout << "script-named types " << (mod ? "remake chain" : "stock") << ": lua files " << scan.value().files
               << " (" << scan.value().bytes << " bytes, " << scan.value().compiled_files << " compiled), literal names "
               << scan.value().names.size() << ", literal calls " << scan.value().literal_calls << ", other calls "
-              << scan.value().other_calls << "; closure units " << p.units.size() << ", with scripts " << f.units.size()
+              << scan.value().other_calls << ", candidate names " << scan.value().candidates.size() << " from "
+              << scan.value().candidate_chunks << " chunks (#9138); closure units " << p.units.size() << ", with scripts " << f.units.size()
               << ", lookup-only " << f.script_named.size() << ", projectiles " << p.projectiles.size() << " -> "
               << f.projectiles.size() << "; scan ms " << scan_ms << ", load ms " << plain_ms << " (plain, cold) / "
               << full_ms << " (with scripts) / " << again_ms << " (again); private bytes growth "

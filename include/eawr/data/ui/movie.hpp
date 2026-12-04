@@ -70,10 +70,25 @@ struct MovieDefinition {
 // Startup alone treats an empty Movie_File as an intentional slot.
 [[nodiscard]] core::Result<MovieDefinition> resolve_startup_movie(const vfs::Vfs& filesystem, std::string_view name);
 
+// The viewer launch argument `--eawr-skip-intros` (a bare flag; the launcher's "skip intro movies" option): the
+// startup sequence plays no movie at all, neither the stock slots nor a mod's declared ones, and the main menu
+// shows at once as if the player had skipped each. Loading screens, menu and in-game movies are not startup
+// movies and are unaffected. Absent, the sequence is unchanged. It is not a settings key.
+inline constexpr std::string_view skip_intros_argument = "--eawr-skip-intros";
+[[nodiscard]] inline bool skip_intros_requested(std::span<const std::string> arguments) noexcept {
+    for (const auto& argument : arguments) {
+        if (argument == skip_intros_argument) return true;
+    }
+    return false;
+}
+
 // One launch owns one sequence; empty and failed slots advance just like completed clips.
 enum class StartupMovieInput { escape, space, other_key, mouse };
 class StartupMovieSequence {
 public:
+    StartupMovieSequence() = default;
+    // With `skip_intros` the sequence starts finished: current() is empty and nothing skips or restarts it.
+    explicit StartupMovieSequence(const bool skip_intros) noexcept : index_{skip_intros ? slots_.size() : 0} {}
     [[nodiscard]] std::string_view current() const noexcept {
         return index_ < slots_.size() ? slots_[index_] : std::string_view{};
     }

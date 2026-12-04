@@ -521,6 +521,13 @@ struct FrontEndMode::State final {
     // A one-button notice box over the screen (a refused campaign or saved game start).
     EawrMessageBox* notice_box{};
     int64_t notice_id{};
+    EawrMessageBox* quit_box{};
+    int64_t quit_id{};
+    // The quit box's answer (set by its result callback) and a held Escape that must not count as a new press.
+    // quit_answer_none until the box answers, then the box's result.
+    static constexpr int64_t quit_answer_none = -1;
+    std::shared_ptr<int64_t> quit_answer;
+    bool escape_swallow{};
 
     // Drops a screen the engine has already freed.
     [[nodiscard]] EawrOptionsScreen* live_options() {
@@ -571,6 +578,11 @@ struct FrontEndMode::State final {
     void start_campaign(const model::CampaignStartRequest& request, const std::string& notice_title = "TEXT_BUTTON_CUSTOM_CAMPAIGN");
     void show_notice(const char* caption_key, const std::string& reason, const std::string& scrollable = {});
     [[nodiscard]] bool notice_open() const;
+    // #8284: Escape on the main menu asks TEXT_QUIT_SURE (Yes / No) before quitting.
+    void ask_quit();
+    void fit_quit_box();
+    [[nodiscard]] bool quit_confirm_open() const;
+    std::optional<int> poll_quit_confirm();
     std::optional<int> poll_campaign();
     std::optional<int> poll_tutorial();
     std::optional<int> run_campaign_test();
@@ -760,7 +772,7 @@ std::string FrontEndMode::State::caption(const std::string_view key) {
 bool FrontEndMode::State::attract_wanted() const {
     if (!options.attract || campaign_started) return false;
     const auto screen = nav.current();
-    if (screen == model::FrontEndScreen::credits) return false; // MNU-07: the credits stop the demo battle
+    // MNU-07 (owner 12-01): credits hold the loaded battle without running or drawing it.
     if (over_backdrop(screen)) return true;
     return setup != nullptr && setup->visible() && !setup->start_pending();
 }
@@ -770,6 +782,7 @@ bool FrontEndMode::State::attract_wanted() const {
 bool FrontEndMode::State::backdrop_covered() const {
     const auto screen = nav.current();
     if (model::covers_backdrop(screen)) return true;
+    if (screen == model::FrontEndScreen::credits) return true;
     return screen == model::FrontEndScreen::skirmish_setup && setup != nullptr && setup->visible() && setup->lan_selected();
 }
 
@@ -826,9 +839,9 @@ void FrontEndMode::State::sync_attract() {
         // MAT-14: the selector keeps the battle visible; the LAN and Internet lobby/chat
         // screens supply their own opaque backing. Every menu return clears the shell backing.
         const model::FrontEndScreen screen = nav.current();
-        backdrop->set_color(Color(0.0F, 0.0F, 0.0F, 1.0F - attract->reveal_fraction()));
+        backdrop->set_color(Color(0.0F, 0.0F, 0.0F, attract->held() ? 1.0F : 1.0F - attract->reveal_fraction()));
         setup->scene_behind(attract->visible() && screen != model::FrontEndScreen::lan_setup
-            && screen != model::FrontEndScreen::online_setup);
+            && screen != model::FrontEndScreen::online_setup && screen != model::FrontEndScreen::credits);
     }
     if (!attract->failure().empty()) attract_failure = attract->failure();
 }
@@ -1260,6 +1273,61 @@ void FrontEndMode::State::show_notice(const char* caption_key, const std::string
     // A long failure text wraps in the box's text area (the setup screen's refusal box does the same).
     if (!scrollable.empty()) notice_box->set_scrollable_text(scrollable);
     notice_id = static_cast<int64_t>(notice_box->get_instance_id());
+}
+
+bool FrontEndMode::State::quit_confirm_open() const {
+    return quit_answer != nullptr;
+}
+
+// #8284 (owner request, a deliberate deviation from the original, which quits at once: MNU-08): the same box
+// the in-game menu's Quit Game raises (MNU-42, WGS-165): TEXT_QUIT_SURE, Yes quits, No or Esc keeps the menu.
+void FrontEndMode::State::ask_quit() {
+    if (quit_confirm_open() || notice_open()) return;
+    MessageBoxContext boxes{resources.dialogs, resources.theme_model, text_lookup ? &*text_lookup : nullptr,
+                            resources.theme, host->get_viewport()->get_visible_rect().size};
+    model::MessageBoxRequest request;
+    request.kind = model::BoxKind::quit_confirm;
+    request.caption = "TEXT_QUIT_SURE";
+    request.buttons = {model::BoxButton{"TEXT_BUTTON_YES", 1, false}, model::BoxButton{"TEXT_BUTTON_NO", 0, true}};
+    quit_box = memnew(EawrMessageBox);
+    if (!quit_box->open(*host, boxes, request)) {
+        UtilityFunctions::printerr("EAWR front end quit confirmation: ", text(quit_box->failure()));
+        memdelete(quit_box);
+        quit_box = nullptr;
+        return;
+    }
+    quit_id = static_cast<int64_t>(quit_box->get_instance_id());
+    quit_answer = std::make_shared<int64_t>(quit_answer_none);
+    quit_box->set_result_sink(quit_answer.get());
+    fit_quit_box();
+    UtilityFunctions::print("EAWR front end quit confirmation opened");
+}
+
+// The box is authored for the shell's 1280 by 720 canvas, where it sits in the middle: its frame takes the menus'
+// uniform letterbox scale and stays centred in the window, every frame it is open. The modal backdrop behind it
+// keeps covering the whole window.
+void FrontEndMode::State::fit_quit_box() {
+    if (quit_box == nullptr || quit_box->frame() == nullptr) return;
+    static_cast<void>(fit_letterbox_canvas_during_resize(*quit_box->frame(), host->get_viewport()->get_visible_rect().size,
+                                                         Vector2(canvas_width, canvas_height)));
+}
+
+// The box answers from its own input phase and frees itself at the end of that frame; the answer reaches this
+// state through the box's result callback, so it is never missed whichever side of the box's input this frame's
+// process falls on. A box that vanished unanswered counts as No. The Escape that closed the box (or any Escape
+// still held when it closed) is not a new press on the menu under it.
+std::optional<int> FrontEndMode::State::poll_quit_confirm() {
+    if (!quit_answer) return std::nullopt;
+    const bool answered = *quit_answer != quit_answer_none;
+    const bool vanished = !answered && !UtilityFunctions::is_instance_id_valid(quit_id);
+    if (!answered && !vanished) { fit_quit_box(); return std::nullopt; }
+    const bool yes = answered && *quit_answer == 1;
+    quit_answer.reset();
+    quit_box = nullptr;
+    escape_swallow = true;
+    UtilityFunctions::print(yes ? "EAWR front end quit confirmed" : "EAWR front end quit cancelled");
+    if (yes) return step(model::Step::quit);
+    return std::nullopt;
 }
 
 // MNU-34: the data's campaigns, read once the menus exist. A failure keeps the entry off with the
@@ -2010,6 +2078,7 @@ FrontEndMode::Options FrontEndMode::from_command_line(const std::filesystem::pat
             options.report_path = ViewerPath{utf8(arguments[i + 1])}.native();
         if ((argument == "--eawr-save-dir" || argument == "--eawr-galactic-save-dir") && i + 1 < arguments.size())
             options.save_directory = ViewerPath{utf8(arguments[i + 1])}.native();
+        if (argument == data::ui::skip_intros_argument) options.skip_intros = true;
         if (argument == "--eawr-front-end-test") options.test = true;
         if (argument == "--eawr-front-end-test-online") { options.test = true; options.online_routes_test = true; }
         if (argument == "--eawr-settings-file" && i + 1 < arguments.size()) options.settings_file = ViewerPath{utf8(arguments[i + 1])}.native();
@@ -2129,7 +2198,8 @@ bool FrontEndMode::ready(Node3D& host, SkirmishSetupMode& setup) {
         state.fade->set_color(Color(0.0F, 0.0F, 0.0F, 1.0F));
     }
     state.layout();
-    if (!state.options.test && state.options.capture_path.empty()) {
+    state.startup_sequence = data::ui::StartupMovieSequence{state.options.skip_intros};
+    if (!state.options.test && state.options.capture_path.empty() && !state.startup_sequence.current().empty()) {
         state.startup_active = true;
         state.startup_layer = memnew(CanvasLayer);
         state.startup_layer->set_layer(100);
@@ -2226,6 +2296,9 @@ bool FrontEndMode::owns_frame() const {
 std::optional<int> FrontEndMode::process() {
     State& state = *state_;
     if (state.startup_active) { state.startup_process(state.host->get_process_delta_time()); return std::nullopt; }
+    if (state.quit_confirm_open()) {
+        if (const auto result = state.poll_quit_confirm(); result) return result;
+    }
     MenuTimeline::frame(state.attract != nullptr && state.attract->visible());
     state.layout();
     if (state.fading) {
@@ -2240,6 +2313,10 @@ std::optional<int> FrontEndMode::process() {
     const bool escape = console_escape_down(Input::get_singleton()->is_physical_key_pressed(KEY_ESCAPE));
     bool escape_edge = escape && !state.escape_was_down;
     state.escape_was_down = escape;
+    if (state.escape_swallow) {
+        if (!escape) state.escape_swallow = false;
+        else escape_edge = false;
+    }
     const auto screen_at_start = state.nav.current();
     if (state.load_screen != nullptr && !UtilityFunctions::is_instance_id_valid(state.load_id)) {
         state.load_screen = nullptr;
@@ -2317,6 +2394,8 @@ std::optional<int> FrontEndMode::process() {
     if (current != screen_at_start) escape_edge = false;
     // A notice box (a refused start) is modal: the screen under it waits.
     if (state.notice_open()) return std::nullopt;
+    // The quit confirmation is modal too: the menu under it waits for Yes or No.
+    if (state.quit_confirm_open()) return std::nullopt;
     if (current == model::FrontEndScreen::campaign_setup) {
         // MNU-34: Escape is Cancel, as on the menus it came from.
         if (escape_edge) {
@@ -2335,8 +2414,9 @@ std::optional<int> FrontEndMode::process() {
         return state.poll_tutorial();
     }
     if (!is_menu(current)) return std::nullopt;
-    // FES-03: Escape is Back on the sub-menus and quit on the main menu.
+    // FES-03: Escape is Back on the sub-menus; on the main menu it asks first (FES-18).
     if (escape_edge) {
+        if (current == model::FrontEndScreen::main_menu) { state.ask_quit(); return std::nullopt; }
         if (const auto result = state.step(model::escape(state.nav)); result) return result;
         return std::nullopt;
     }

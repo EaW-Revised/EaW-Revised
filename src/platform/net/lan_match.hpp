@@ -37,6 +37,17 @@ enum class LanReason { none, version, build, identity, refused, timeout, desync,
     return code == net::session_errors::stalled || code == net::session_errors::link_closed || code == net::departure_errors::timeout;
 }
 enum class LanRecovery { none, waiting, held, catching_up, proving, rejoin_failed, desync, resyncing, recovered, failed };
+// One match seat as the in-match roster shows it (names and lobby choices from the room, link state from the session).
+// Read-only presentation data published by the session I/O owner; never read back into the simulation.
+struct LanRosterSeat {
+    sim::tactical::PlayerId player{};
+    std::string name, faction;       // empty when the match was not made from a room lobby
+    std::uint32_t colour{}, team{};  // lobby choices; team 0 + empty faction mean "not known here"
+    bool local{};
+    bool departed{};                 // durable: stays set after the seat left, unlike LanView::departure
+    std::optional<double> rtt_ms;    // unknown for the local seat and when the transport has no sample yet
+    friend bool operator==(const LanRosterSeat&, const LanRosterSeat&) = default;
+};
 struct LanView {
     LanPhase phase{LanPhase::idle};
     LanReason reason{LanReason::none};
@@ -59,6 +70,7 @@ struct LanView {
     std::optional<bool> victory;
     std::optional<net::DepartureOutcome> departure{};
     std::vector<sim::tactical::PlayerId> human_owners{1, 2};
+    std::vector<LanRosterSeat> roster; // one row per match seat in peer order; empty before the setup offer is known
     std::uint32_t connected_seats{1};
     net::PeerIndex seat{};
     sim::tactical::PlayerId player{1};

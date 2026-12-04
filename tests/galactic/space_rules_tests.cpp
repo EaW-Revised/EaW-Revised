@@ -482,6 +482,15 @@ void proof() {
         auto restored = checkpoint::load_tactical_checkpoint(saved.value(), identity, factory, executor);
         expect(static_cast<bool>(restored), "campaign checkpoint restores ledger, reserve consumption and policy");
         if (!restored) { std::cerr << restored.error().message << '\n'; return; }
+        for (const bool destroy_station : {false, true}) {
+            auto branch = checkpoint::load_tactical_checkpoint(saved.value(), identity, factory, executor).value();
+            expect(static_cast<bool>(branch.session.submit({{35, 1, 50}, {45}, tactical::DamagePayload{whole(destroy_station ? 1000 : 10)}})),
+                "station damage command admitted after purchase");
+            for (int tick = 0; tick < 10; ++tick) expect(static_cast<bool>(branch.session.step(executor)), "station damage advances");
+            const auto outcome = campaign::space_rule_return(setup, tables, branch.session.snapshot()->economy());
+            expect(outcome && (outcome.value().upgrades.empty() == destroy_station),
+                "purchased upgrade survives damage but disappears when its only holder is destroyed");
+        }
         for (int tick = 35; tick < 412; ++tick) {
             const auto frame = live.step(executor).value();
             hashes.push_back(frame.state_hash.get());
@@ -507,6 +516,47 @@ void proof() {
     expect(tactical::change_credits(balance, setup.campaign->players[0], whole(10)) && balance.credits == whole(1000),
         "positive changes obey galactic credit cap");
 }
+// Minimap squadron icons (round 4): a reserve fighter squadron of a GC fleet that arrives from the reinforcement
+// pool registers as ONE squadron of its craft (MM-15 then gives one minimap blip), with the real campaign ledger.
+void reserve_squadron_registers_one_squadron() {
+    auto tables = synthetic_tables();
+    for (const auto& [tag, value] : {std::pair{"Tactical_Build_Time_Multiplier", 1},
+        {"Space_Elevated_Vulnerability_Factor", -3}, {"Space_Elevated_Vulnerability_Duration", 5},
+        {"Space_Reinforcement_Collision_Check_Distance", 10}, {"Credit_Cap_Per_Planet", 1000}, {"MP_Default_Credits", 4321}})
+        tables.constants.scalars.push_back({tag, whole(value), {}});
+    tables.ai_credit_multiplier = whole(1);
+    for (auto& type : tables.units) type.production.population_value = 1;
+    auto inputs = synthetic_inputs(tables);
+    inputs.factions[0].space_unit_cap = 20; inputs.factions[1].space_unit_cap = 20;
+    auto fixture = fixture_for(inputs);
+    fixture.victory_condition = tactical::VictoryCondition::enemy_starbase_destroyed;
+    campaign::ConflictRecord conflict; conflict.id = 90; conflict.planet = 2;
+    conflict.invader = 1; conflict.defender = 2;
+    conflict.map_identity = inputs.map; conflict.station = 45; conflict.station_type = skirmish::type_id("Station");
+    conflict.forces = {{7, skirmish::type_id("Ship"), 1}, {21, skirmish::type_id("Ship"), 2},
+        {45, conflict.station_type, 2}, {79, skirmish::type_id("Squadron"), 1, 0, campaign::ForceRole::reinforcement}};
+    auto built = campaign::build_conflict_entry(conflict, fixture, inputs,
+        std::vector<campaign::ForcePlacement>{{7, 1}, {21, 2}, {45, 3}}, 100, 17);
+    expect(static_cast<bool>(built), "reserve squadron entry builds");
+    if (!built) return;
+    campaign::SpaceRuleInputs rules;
+    rules.players = {{1, whole(777), 3, 5, 1, whole(90), false, {}},
+        {2, whole(2345), 2, 5, 3, whole(180), true, {{whole(600), Fixed::from_raw(Fixed::scale / 2)}}}};
+    auto entry = built.value();
+    expect(static_cast<bool>(campaign::apply_space_rules(entry, inputs, rules)), "reserve squadron campaign rules apply");
+    platform::ThreadWorkerAdapter executor(1);
+    auto created = tactical::TacticalSession::create(entry.conflict.tactical, entry.content);
+    expect(static_cast<bool>(created), "reserve squadron session creates");
+    if (!created) return;
+    auto& live = created.value();
+    expect(static_cast<bool>(live.submit({{0, 1, 1}, {}, tactical::ReinforcePayload{skirmish::type_id("Squadron"),
+        {whole(-500), {}, {}}, 79}})), "the reserve squadron is accepted for reinforcement");
+    for (int tick = 0; tick < 8; ++tick) static_cast<void>(live.step(executor));
+    std::size_t teams{}, craft{};
+    for (const auto& squadron : live.squadrons()) { ++teams; craft += squadron.members.size(); }
+    expect(teams == 1 && craft == 2, "a reinforced GC squadron is one squadron of its two craft");
+}
+
 void campaign_pad_difficulty() {
     for (const bool ai : {false, true}) {
         auto tables = synthetic_tables();
@@ -829,7 +879,7 @@ void installed() {
 }
 }
 int case_galactic_space_rules_tests(int argc, char**) {
-    try { if (argc > 1) installed(); else { normalized_account_return(); proof(); campaign_pad_difficulty(); carrier_codec(); reserve_admission(); presentation_gates(); } }
+    try { if (argc > 1) installed(); else { normalized_account_return(); proof(); reserve_squadron_registers_one_squadron(); campaign_pad_difficulty(); carrier_codec(); reserve_admission(); presentation_gates(); } }
     catch (const std::exception& error) { expect(false, error.what()); }
     return galactic_test::failures == 0 ? 0 : 1;
 }

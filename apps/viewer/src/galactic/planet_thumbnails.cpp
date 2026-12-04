@@ -352,8 +352,8 @@ struct PlanetThumbnails::Impl final {
         const auto environment = state.content ? state.content->lighting : galactic_view::galaxy_lighting({});
         // Decode and texture work off the main thread; the shared mount is read-only and thread-safe.
         loads.push_back({member.key, member.model, member.alternate, std::async(std::launch::async,
-            [filesystem = state.filesystem, path = member.model, alternate = member.alternate, environment] {
-                return galactic_detail::prepare_planet_thumbnail_model(*filesystem, path, alternate, environment);
+            [filesystem = state.filesystem, path = member.model, alternate = member.alternate, environment, mesh_detail = state.mesh_detail] {
+                return galactic_detail::prepare_planet_thumbnail_model(*filesystem, path, alternate, environment, mesh_detail);
             })});
     }
 

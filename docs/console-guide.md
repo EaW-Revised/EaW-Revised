@@ -6,13 +6,21 @@ away, reveal the map, change the speed. This guide covers every command, where i
 The command tables below are generated from the project's console registry (`docs/registries/console-verbs.json`) and
 checked by a guard, so they always list the commands the game really has. The text around them is written by hand.
 
-Retail names include `$ 1000`, `TechLevel 3`, `RevealAll`, `viewall`, `FPS`, `kill` and `?`. Command names
-match exactly, ignoring case; retail also accepts unambiguous prefixes (RCC-M03). `$` without an amount is refused
-here rather than listing accounts, and `TechLevel` without an amount uses our `tech` default. `RevealAll` turns
-on the galactic display reveal (and uses battle reveal in a battle); `viewall` uses our reveal command (a toggle in the galaxy and a one-way reveal in
-battle), which differs from retail's AI-debug view. Numeric arguments are validated strictly here (RCC-M05).
+Retail names include `$ 1000`, `TechLevel 3`, `RevealAll`, `FPS`, `kill` and `?`. Command names match exactly,
+ignoring case; the original also accepts unambiguous prefixes. `$` without an amount is refused here rather than listing
+accounts, and `TechLevel` without an amount uses our `tech` default. `RevealAll` turns on the galactic display reveal
+and uses battle reveal in a battle. The original's `viewall` is an AI debugging view and is not available here. Numeric
+arguments are validated strictly. Factions can be named by their number, such as `1`, as well as `p1` or their name.
 
-RCC-101 `complete` makes the two queue fronts on each owned planet due at debug-verb intake; ordinary production service completes them in that frame. RCC-117 `victory` refuses an already pending winner; stopping a playing movie remains unsupported.
+`complete` finishes the first build in each queue on every planet owned by the player through normal production rules.
+`victory` refuses a command when a winner is already pending; it does not stop a playing movie.
+
+## Planned AI diagnostics
+
+AI logging (`ai log`, `ai filter`) and the tactical AI view (`ai view`) are planned and are not available yet.
+The logging detail selected will apply when the next AI host starts; changing it during a session will not change that
+session's tracing. Galactic AI pages, `ai perception`, and `ai suspend` also remain future work: runtime tracing
+switches and fuller galactic AI diagnostics are planned.
 
 ## Turning it on
 
@@ -100,7 +108,7 @@ These commands work on the galaxy map of a campaign. Objects and names are limit
 | `owner <planet> [faction]` | `conquer` | `planet`: A planet name or `here`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Gives a planet to a faction. | `owner Kuat me` | Journaled as a cheat command; replays and saves repeat it exactly. | Known limit: it changes the owner of the planet but does not yet run a full capture. |
 | `tech [level] [faction]` | `techup`, `TechLevel` | `level`: The tech level to set.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Sets a faction's tech level, raising its maximum when needed. With no level it adds one. | `tech 3` | Journaled as a cheat command; replays and saves repeat it exactly. | A negative level is refused. |
 | `speed <factor>` | `sp` | `factor`: Galactic speed factor above zero. | Sets the galactic game speed through the same order the clock bar sends. | `speed 2` | Recorded like any speed change from the clock bar; it is not a cheat and does not mark the game. | The game applies its own speed limits. |
-| `reveal [shown]` | `fow`, `RevealAll`, `viewall` | `shown`: `on` or `off`. | Shows the whole galaxy on your screen. With no argument it toggles. | `reveal on` | Draw-only and local to your screen: the game, saves and replays never see it. | Refused when more than one human plays. |
+| `reveal [shown]` | `fow`, `RevealAll` | `shown`: `on` or `off`. | Shows the whole galaxy on your screen. With no argument it toggles. | `reveal on` | Draw-only and local to your screen: the game, saves and replays never see it. | Refused when more than one human plays. |
 | `complete <player>` | none | `player`: Player or faction name. | Makes each owned planet queue front due for normal production. | `complete p1` | Journaled as a cheat command; replays and saves repeat it. | Normal production limits apply. |
 | `victory <faction>` | none | `faction`: Player or faction name. | Forces victory after removing enemy units. | `victory p1` | Journaled as a cheat command; replays and saves repeat it. | Refused if a winner is pending; does not stop a playing movie. |
 
@@ -119,14 +127,25 @@ console, and a creation the game cannot make is rejected in the battle log and n
 | Command | Aliases | Arguments | What it does | Example | Replays and saves | Limits |
 |---|---|---|---|---|---|---|
 | `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits above zero.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Adds credits to a faction's ledger for the rest of the battle. | `money 5000` | Journaled as a cheat command; replays repeat it exactly. | No negative amount. In the game it credits only your own faction. |
-| `spawn <type> [count] [faction] [at]` | `su` | `type`: A unit type the battle can create.<br>`count`: How many, 1 to 50. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`at`: Where: two numbers `x y`, `cursor` or `camera`. Default: `cursor`. | Creates units at a point; they stand in a centred grid 250 world units apart. | `spawn X-wing 4 p2 cursor` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. At most 50 per command. Known bug: ships made this way in a skirmish battle may be invisible. |
-| `kill [target] [-silent]` | `destroy` | `target`: A unit id you can see, or `sel` for the selection. Default: `sel`.<br>`-silent`: Remove the unit with no death. | Destroys a unit so that it dies as in combat; `-silent` removes it with no death. | `kill sel -silent` | Journaled as a cheat command; replays repeat it exactly. | Only units you can see. |
-| `reveal [faction]` | `fow`, `viewall`, `RevealAll` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Reveals the whole map to a faction for the rest of the battle. | `reveal` | Journaled as a cheat command; replays repeat it exactly. | Space and land battles both take it. |
+| `spawn <type> [count] [faction] [at]` | `su` | `type`: A unit type the battle can create.<br>`count`: How many, 1 to 50. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`at`: Where: two numbers `x y`, `cursor` or `camera`. Default: `cursor`. | Creates units at a point; they stand in a centred grid 250 world units apart. | `spawn X-wing 4 p2 cursor` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. At most 50 per command. Any faction's unit type can be spawned for any faction, and it is drawn. |
+| `kill [target] [-silent]` | `destroy` | `target`: A unit id (the suggestions read `id Name (Faction)`; `selected` lists the selected ones), or `sel` for every selected unit. Default: `sel`.<br>`-silent`: Remove the unit with no death. | Destroys a unit so that it dies as in combat; `-silent` removes it with no death. | `kill sel -silent` | Journaled as a cheat command; replays repeat it exactly. | Only units you can see. The echo names each unit it took. |
+| `reveal [faction] [shown]` | `fow`, `RevealAll` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`shown`: `on` (also `true`, `1`) reveals; `off` (also `false`, `0`) puts the faction's own fog back. Default: `on`. | Reveals the whole map to a faction until `reveal off` puts its own fog back. | `reveal p2 off` | Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly. | Space and land battles both take it. |
+| `damage [shown]` | `ObjectsDamaged` | `shown`: `on` (also `true`, `1`) lets objects take damage again; `off` (also `false`, `0`) stops all damage. With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Switches damage to every object on or off for the whole battle; the echo names the new state, or `toggled` when no word was given. | `damage off` | Journaled as a cheat command; replays repeat it exactly. Saves and multiplayer read the same switch off the recorded commands. | Space battles only. Takes effect from the tick after the command's own tick for fire and impacts already resolved in that tick. While damage is off nothing takes damage, scripted damage and `kill` included (`kill -silent` still removes). |
+| `ceasefire [shown]` | none | `shown`: `on` (also `true`, `1`) holds every weapon of every unit, hardpoints included; `off` (also `false`, `0`) releases them. With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Stops all weapons firing for the whole battle until switched off again. | `ceasefire on` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Takes effect from the tick after the command's own tick for fire and impacts already resolved in that tick; shots already in flight still land. |
+| `victory <faction>` | none | `faction`: Faction: `me`, `p<N>` or the faction's own name. | Removes every object that is hostile to a faction (no deaths, no losses counted) and decides the battle in its favour at once, replacing a countdown that is running. | `victory p1` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. A squadron goes with all its craft and a carrier with its passengers. The faction must be a playing one. |
+| `endbattle [faction]` | `endgame` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Ends the battle at once in favour of a faction; nothing is removed. | `endbattle p2` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Retail reads a number as the winning side and defaults to side 0; this takes the faction you name and defaults to you. |
+| `remove <type>` | `removeunit` | `type`: A unit type: the name or the text the suggestions show. | Removes the first object of a type, whoever owns it and whether or not you can see it, with no death. One object per command. | `remove stormtrooper` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Lowest unit id first, by the object's original type (a deployed variant counts as the type it was bought as); a squadron goes with all its craft, a carrier with its passengers, and the last craft of a squadron takes its container. Only types you can also spawn are named. |
 | `speed <factor>` | `sp` | `factor`: 0.33, 0.67, 1, 1.5, 2 or 4. | Sets the battle speed. | `speed 2` | Presentation only: nothing is recorded as a cheat. In multiplayer it is the shared speed request. | No 4x step in multiplayer. |
+| `selected` | none | none | Lists the selected units: id, name, faction and health. | `selected` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only units you can see. |
 
 <!-- END GENERATED: battle -->
 
-Only the types the battle can create are offered for `spawn`. `speed` accepts 0.33, 0.67, 1, 1.5, 2 and 4.
+Only the types the battle can create are offered for `spawn`. In a battle the suggestions show each faction as `slot Name`
+(for example `2 Rebel Alliance`) and each unit type with the name the loaded game or mod shows for it next to the id the
+command takes, so you do not have to know the ids. Type the id, or any unique start of the name (not case sensitive); a
+start that two types share is refused with both listed. The echo names the unit and the faction, for example
+`Sent to the battle: spawn 2 Corvette (TYPE_C) Rebel Alliance (p2)`.
+Unit ids are listed the same way (`4012 Stormtrooper (Empire)`); type `selected` to see the ids, names, factions and health of the units you have selected, and `kill` with nothing after it destroys every one of them. `speed` accepts 0.33, 0.67, 1, 1.5, 2 and 4.
 
 ## Land battle
 

@@ -275,7 +275,8 @@ private:
     void note_pool_return(const UnitState& unit, bool garrison, bool team_member);
     void set_special_hardpoint_gate(PlayerId owner, bool enabled);
     void publish_special_hardpoints(const LiveUnit& unit);
-    [[nodiscard]] bool damage_blocked() const { return pending_outcome_.has_value(); }
+    // A decided battle takes no damage, and neither does one the console switched ObjectsDamaged off for.
+    [[nodiscard]] bool damage_blocked() const { return pending_outcome_.has_value() || objects_off_; }
     [[nodiscard]] static Order order_for(const CommandPayload& payload, const std::uint64_t tick);
     [[nodiscard]] static std::optional<math::Vec3> point_move(const CommandPayload& payload);
     [[nodiscard]] static EntityId approach_target_of(const CommandPayload& payload);
@@ -310,6 +311,8 @@ private:
     // Transactional victory state, updated by sparse ordered lifecycle hooks (VT-02).
     std::vector<StarbaseEntry> pending_starbases_;
     std::optional<BattleOutcome> pending_outcome_;
+    bool objects_off_{}; // console ObjectsDamaged off (read off the executed debug commands at the tick's start)
+    bool cease_fire_{};  // console CeaseFire on
     RetreatState pending_retreat_;
     std::optional<PlayerId> pending_midbattle_solve_;
     std::uint64_t pending_rng_{};
@@ -331,7 +334,7 @@ private:
     std::array<std::uint64_t, max_players> victory_counts_{};
     std::vector<PlayerQuit> pending_quits_; // notification order; processed after this frame
     std::vector<BeaconState> beacons_; // transactional, bounded by max_players.
-    std::vector<PlayerId> pending_reveals_; // V-20: applied to the transactional fog copy
+    std::vector<FogRevealChange> pending_reveals_; // V-20: reveals and restores, in command order, applied to the transactional fog copy
     std::map<PlayerId, ManualPlayerClock> manual_clocks_; // transactional tick copy
     std::map<EntityId, SpecialWeaponState> special_weapons_;
     std::set<PlayerId> special_disabled_by_hardpoint_;

@@ -87,7 +87,7 @@ def install_map_camera_fixture(root: pathlib.Path) -> pathlib.Path:
 
 
 def run_resized(test: unittest.TestCase, directory: pathlib.Path, name: str, window: tuple[int, int],
-                arguments: tuple, capture: bool = True) -> tuple:
+                arguments: tuple, capture: bool = True, requested=REQUESTED) -> tuple:
     """Runs the viewer at REQUESTED, resized to `window` on its first frame.
 
     Returns the report, the --eawr-capture PNG (None without one) and the
@@ -99,7 +99,7 @@ def run_resized(test: unittest.TestCase, directory: pathlib.Path, name: str, win
     report = directory / f"{stem}.json"
     png = directory / f"{stem}.png" if capture else None
     completed = subprocess.run(
-        [executable, "--resolution", f"{REQUESTED[0]}x{REQUESTED[1]}",
+        [executable, "--resolution", f"{requested[0]}x{requested[1]}",
          "--path", str(ROOT / "apps/viewer/project"), "--", *arguments,
          "--eawr-window-resize-test", f"{window[0]}x{window[1]}",
          "--eawr-report", str(report), *(("--eawr-capture", str(png)) if png else ())],
@@ -114,7 +114,7 @@ def run_resized(test: unittest.TestCase, directory: pathlib.Path, name: str, win
     before, after, viewport = (tuple(int(value) for value in resized.groups()[index:index + 2])
                                for index in (0, 2, 4))
     test.assertNotEqual(after, before, completed.stdout)
-    test.assertNotEqual(after, REQUESTED, completed.stdout)
+    test.assertNotEqual(after, requested, completed.stdout)
     if png:
         test.assertTrue(png.is_file(), completed.stdout)
     return result, png, viewport
@@ -198,6 +198,25 @@ class CaptureSizeGraphical(unittest.TestCase):
                         "--eawr-map", "data/art/maps/synthetic.ted", "--eawr-game-root", str(root)))
                     self.assertEqual(result["status"], "map_render_passed")
                     self._assert_identity(result, size, viewport)
+
+    def test_synthetic_land_map_larger_capture(self):
+        with tempfile.TemporaryDirectory(prefix="eawr-capture-size-land-large-") as temporary:
+            directory = pathlib.Path(temporary)
+            root = install_land_fixture(directory / "root")
+            requested = (1600, 900)
+            result, capture, viewport = run_resized(self, directory, "land-large", (1000, 800), (
+                "--eawr-map", "data/art/maps/synthetic.ted", "--eawr-game-root", str(root)), requested=requested)
+            self.assertEqual(result["status"], "map_render_passed")
+            self._assert_identity(result, png_size(capture), viewport, requested=requested)
+
+    @unittest.skipUnless(GAME_ROOT, "set EAWR_EAW_GAME_ROOT for the FoC reference maps, effect and unit")
+    def test_space_map_larger_capture(self):
+        with tempfile.TemporaryDirectory(prefix="eawr-capture-size-space-large-") as temporary:
+            requested = (1600, 900)
+            result, capture, viewport = run_resized(self, pathlib.Path(temporary), "space-large", (1000, 800), (
+                "--eawr-map", CORUSCANT, "--eawr-populate", "--eawr-game-root", GAME_ROOT), requested=requested)
+            self.assertEqual(result["status"], "space_environment_rendered")
+            self._assert_identity(result, png_size(capture), viewport, requested=requested)
 
     @unittest.skipUnless(GAME_ROOT, "set EAWR_EAW_GAME_ROOT for the FoC reference maps, effect and unit")
     def test_foc_maps_effect_and_unit(self):

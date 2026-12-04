@@ -1,0 +1,251 @@
+#include "eawr/net/match_chat_hub.hpp"
+
+#include "eawr/net/lockstep_session.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <deque>
+#include <limits>
+#include <mutex>
+#include <utility>
+
+namespace eawr::net {
+
+namespace {
+// Local "left the game" lines kept for display; bounded like the service history (our choice, not a retail value).
+constexpr std::size_t system_line_limit = 32;
+} // namespace
+
+class MatchChatHub::Impl {
+public:
+    explicit Impl(Options options)
+        : self(options.self), host(options.host), roles(options.roles), seats(std::move(options.seats)),
+          service(MatchChatOptions{options.self, options.host, std::move(options.roles), nullptr}) {
+        departed.assign(std::max(seats.size(), roles.size()), false);
+        publish_locked();
+    }
+
+    // One monotonic match clock for the rate windows (SK nit a).
+    std::uint64_t match_now(std::uint64_t session_now) {
+        const auto value = std::max(session_now + offset, total);
+        total = value;
+        return value;
+    }
+    // A new session (child battle, recovered core) brings its own clock origin: the match clock continues from where it
+    // was, so a restarted clock neither freezes nor reopens a sender's rate window.
+    void rebase(std::uint64_t session_now) {
+        offset = total > session_now ? total - session_now : 0;
+        match_now(session_now);
+    }
+
+    core::Result<void> on_receive(std::uint64_t generation_of_session, Received received) {
+        const std::lock_guard lock(mutex);
+        // A session that was replaced (recovery, child battle) or a hub that was detached takes chat for nobody.
+        if (!attached || generation_of_session != generation) return core::Result<void>::success();
+        if (received.from < departed.size() && departed[received.from]) { ++extra_refused; dirty = true; publish_locked(); return core::Result<void>::success(); }
+        // Chat never ends a match: the service already counts peer-caused refusals and returns success; anything else
+        // (a local bug, no transport) is counted here and swallowed.
+        if (!service.receive(received, total)) ++extra_refused;
+        dirty = true;
+        publish_locked();
+        return core::Result<void>::success();
+    }
+
+    void publish_locked() {
+        auto next = std::make_shared<ChatSnapshot>();
+        next->self = self;
+        next->self_role = self < roles.size() ? roles[self] : ChatRole::bystander;
+        next->seats = seats;
+        next->lost_lines = service.lost_lines();
+        next->refused_frames = service.refused_requests() + extra_refused;
+        next->attached = attached;
+        auto role_of = [&](PeerIndex peer) { return peer < roles.size() ? roles[peer] : ChatRole::bystander; };
+        auto system_it = system.begin();
+        const auto emit_system_before = [&](std::uint64_t sequence) {
+            while (system_it != system.end() && system_it->after < sequence) {
+                next->lines.push_back({0, system_it->seat, ChatChannel::all, role_of(system_it->seat), true, {}});
+                ++system_it;
+            }
+        };
+        for (const auto& message : service.log()) {
+            emit_system_before(message.sequence);
+            if (!service.visible_locally(message)) continue;
+            next->lines.push_back({message.sequence, message.sender, message.channel, role_of(message.sender), false, message.text});
+        }
+        emit_system_before(std::numeric_limits<std::uint64_t>::max());
+        next->revision = revision.load(std::memory_order_relaxed) + 1;
+        published = std::move(next);
+        revision.store(published->revision, std::memory_order_release);
+        dirty = false;
+    }
+
+    mutable std::mutex mutex;
+    PeerIndex self{}, host{};
+    std::vector<ChatRole> roles;
+    std::vector<ChatSeatLabel> seats;
+    MatchChatService service;
+    std::shared_ptr<const ChatAllianceTable> alliance; // owned here: the service only borrows the raw pointer
+    std::vector<bool> departed;
+    struct SystemLine { std::uint64_t after{}; PeerIndex seat{}; };
+    std::deque<SystemLine> system;
+    std::deque<std::pair<std::string, ChatChannel>> outbox;
+    std::vector<ChatPostResult> notices;
+    std::uint64_t extra_refused{};
+    bool attached{};
+    std::uint64_t generation{};
+    std::uint64_t offset{}, total{}, last_catch_up{};
+    bool dirty{true};
+    std::shared_ptr<const ChatSnapshot> published;
+    std::atomic<std::uint64_t> revision{0};
+};
+
+MatchChatHub::MatchChatHub(Options options) : impl_(std::make_shared<Impl>(std::move(options))) {}
+MatchChatHub::~MatchChatHub() { detach(); }
+
+std::uint64_t MatchChatHub::revision() const noexcept { return impl_->revision.load(std::memory_order_acquire); }
+
+void MatchChatHub::attach(MessageTransport& transport, const std::uint64_t now_ms) {
+    const std::lock_guard lock(impl_->mutex);
+    impl_->rebase(now_ms);
+    impl_->service.bind(transport);
+    impl_->attached = true;
+    ++impl_->generation;
+    impl_->last_catch_up = impl_->total;
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
+void MatchChatHub::receive_frame(Received received) {
+    std::uint64_t generation{};
+    { const std::lock_guard lock(impl_->mutex); generation = impl_->generation; }
+    static_cast<void>(impl_->on_receive(generation, std::move(received)));
+}
+
+void MatchChatHub::attach(LockstepSession& session, MessageTransport& transport, const std::uint64_t now_ms) {
+    std::uint64_t generation{};
+    {
+        const std::lock_guard lock(impl_->mutex);
+        impl_->rebase(now_ms);
+        impl_->service.bind(transport);
+        impl_->attached = true;
+        generation = ++impl_->generation;
+        // A guest asks for everything it missed while it had no session (the handoff, a recovery).
+        if (!impl_->service.is_host() && !impl_->service.request_catch_up()) ++impl_->extra_refused;
+        impl_->last_catch_up = impl_->total;
+        impl_->dirty = true;
+        impl_->publish_locked();
+    }
+    session.chain_message_handler([](std::uint8_t kind) { return MatchChatService::handles(kind); },
+        [impl = impl_, generation](Received received) { return impl->on_receive(generation, std::move(received)); });
+}
+
+void MatchChatHub::attach(LockstepSession& session, const std::uint64_t now_ms) { attach(session, session.transport(), now_ms); }
+
+void MatchChatHub::detach() {
+    const std::lock_guard lock(impl_->mutex);
+    if (!impl_->attached) return;
+    impl_->service.unbind();
+    impl_->attached = false;
+    ++impl_->generation; // the chained handler on the old session now drops chat
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
+void MatchChatHub::pump(const std::uint64_t now_ms) {
+    const std::lock_guard lock(impl_->mutex);
+    const auto now = impl_->match_now(now_ms);
+    if (impl_->attached) {
+        while (!impl_->outbox.empty()) {
+            auto [text, channel] = std::move(impl_->outbox.front());
+            impl_->outbox.pop_front();
+            const auto result = impl_->service.post(text, channel, now);
+            if (result != ChatPostResult::sent) {
+                if (impl_->notices.size() < notice_limit) impl_->notices.push_back(result);
+            }
+            impl_->dirty = true;
+        }
+        if (!impl_->service.is_host() && now - std::min(now, impl_->last_catch_up) >= catch_up_interval_ms) {
+            if (!impl_->service.request_catch_up()) ++impl_->extra_refused;
+            impl_->last_catch_up = now;
+        }
+    }
+    if (impl_->dirty) impl_->publish_locked();
+}
+
+void MatchChatHub::set_alliance(ChatAllianceTable table) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->alliance && *impl_->alliance == table) return;
+    auto next = std::make_shared<const ChatAllianceTable>(std::move(table));
+    impl_->service.set_alliance(next.get());
+    impl_->alliance = std::move(next);
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
+void MatchChatHub::set_roles(std::vector<ChatRole> roles) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->roles == roles) return; // the galactic driver offers the table every completed tick
+    impl_->roles = roles;
+    impl_->service.set_roles(std::move(roles));
+    if (impl_->departed.size() < impl_->roles.size()) impl_->departed.resize(impl_->roles.size(), false);
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
+void MatchChatHub::set_seat_labels(std::vector<ChatSeatLabel> seats) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->seats == seats) return;
+    impl_->seats = std::move(seats);
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
+void MatchChatHub::depart(const PeerIndex seat) {
+    const std::lock_guard lock(impl_->mutex);
+    if (seat == impl_->self) return;
+    if (impl_->departed.size() <= seat) impl_->departed.resize(static_cast<std::size_t>(seat) + 1, false);
+    if (impl_->departed[seat]) return;
+    impl_->departed[seat] = true;
+    const auto seen = impl_->service.next_expected_sequence();
+    impl_->system.push_back({seen > 0 ? seen - 1 : 0, seat});
+    while (impl_->system.size() > system_line_limit) impl_->system.pop_front();
+    impl_->dirty = true;
+    impl_->publish_locked();
+}
+
+bool MatchChatHub::submit(std::string text, const ChatChannel channel) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->outbox.size() >= outbox_limit) return false;
+    impl_->outbox.emplace_back(std::move(text), channel);
+    return true;
+}
+
+std::shared_ptr<const ChatSnapshot> MatchChatHub::snapshot() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->published;
+}
+
+std::vector<ChatPostResult> MatchChatHub::take_notices() {
+    const std::lock_guard lock(impl_->mutex);
+    return std::exchange(impl_->notices, {});
+}
+
+namespace {
+std::mutex active_mutex;
+std::shared_ptr<MatchChatHub> active_hub;
+} // namespace
+
+void ActiveMatchChat::publish(std::shared_ptr<MatchChatHub> hub) {
+    const std::lock_guard lock(active_mutex);
+    active_hub = std::move(hub);
+}
+void ActiveMatchChat::retire(const MatchChatHub* hub) {
+    const std::lock_guard lock(active_mutex);
+    if (active_hub.get() == hub) active_hub.reset();
+}
+std::shared_ptr<MatchChatHub> ActiveMatchChat::current() {
+    const std::lock_guard lock(active_mutex);
+    return active_hub;
+}
+
+} // namespace eawr::net

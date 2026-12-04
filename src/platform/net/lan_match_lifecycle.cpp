@@ -85,6 +85,7 @@ void TcpLanMatch::configure_seats(std::vector<tactical::PlayerId> owners)  {
     }
 
 TcpLanMatch::~TcpLanMatch()  {
+        if (chat_) { chat_->detach(); net::ActiveMatchChat::retire(chat_.get()); }
         (void)stop_load_pump();
         release_gns_log();
         if (online_admission_) online_admission_->cancelled = true;
@@ -125,7 +126,7 @@ void TcpLanMatch::host(std::uint16_t port)  {
         if (map_port_) mapping_ = std::make_unique<net::PortMapping>(io_->transport.tcp->port());
         const std::lock_guard lock(mutex_);
         host_mod_refresh_owed_ = false;
-        view_ = {}; view_.host = true; view_.port = io_->transport.tcp->port(); view_.phase = LanPhase::connecting;
+        view_ = {}; departed_seats_.clear(); view_.host = true; view_.port = io_->transport.tcp->port(); view_.phase = LanPhase::connecting;
         view_.human_owners = owners_; view_.player = owners_.front();
         view_.reconnect_enabled = recovery_policy_.reconnect && static_cast<bool>(credentials_);
         view_.credential_provider_available = static_cast<bool>(credentials_);
@@ -161,7 +162,7 @@ void TcpLanMatch::join(std::string endpoint)  {
         if (!opened) { set_failure(opened.error()); return; }
         io_->transport.tcp = std::make_unique<MatchTransport>(std::move(opened).value());
         const std::lock_guard lock(mutex_);
-        view_ = {}; view_.read_only = true; view_.port = port; view_.phase = LanPhase::connecting;
+        view_ = {}; departed_seats_.clear(); view_.read_only = true; view_.port = port; view_.phase = LanPhase::connecting;
         view_.human_owners = owners_; view_.player = 2;
         view_.remote_endpoint = remote_endpoint;
         view_.reconnect_enabled = recovery_policy_.reconnect && static_cast<bool>(credentials_);

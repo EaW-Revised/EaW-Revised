@@ -1,6 +1,8 @@
 #include "eawr/skirmish/land_start.hpp"
+#include "../../apps/viewer/src/live_session_fleets.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/skirmish/land_content.hpp"
+#include "eawr/skirmish/land_flag.hpp"
 #include "eawr/skirmish/setup_facts.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
@@ -285,9 +287,26 @@ void setup_domain_contract() {
     skirmish::FixtureOptions untouched;
     expect(untouched.domain == BattleDomain::space, "options default to the space domain");
     expect(skirmish::land_skirmish_enabled == (EAWR_LAND_SKIRMISH != 0), "the flag header follows the build option");
+    expect(!skirmish::land_session_allowed(false, false), "release refuses standalone live land sessions");
+    expect(skirmish::land_session_allowed(false, true), "kits allow standalone land sessions");
+    expect(skirmish::land_session_allowed(true, false), "borrowed campaign policy is unchanged");
 }
 
 void contracts() {
+    {
+        eawr::presentation::godot_backend::live_session::FixtureFleetOrigins origins;
+        auto slots = skirmish::m2_fixture().slots;
+        origins.inherit(slots[0].slot); origins.inherit(slots[1].slot);
+        slots[1].fleet = {"authored-land-company"}; origins.authored(slots[1].slot);
+        auto land = slots;
+        origins.clear_implicit(land);
+        expect(land[0].fleet.empty() && land[1].fleet == slots[1].fleet,
+            "land discards fixture fleets while preserving explicitly supplied forces");
+        expect(!slots[0].fleet.empty(), "space fixture fleet stays unchanged");
+        origins.reset(); origins.inherit(slots[1].slot);
+        land = slots; origins.clear_implicit(land);
+        expect(!land[0].fleet.empty() && land[1].fleet.empty(), "a replaced roster resets implicit origins");
+    }
     setup_domain_contract();
     units::UnitTables tables; tables.domain = BattleDomain::land;
     units::LandCompany company;
@@ -347,6 +366,17 @@ void contracts() {
     expect(authored_inputs.last_known_capacity.size() == 8 && authored_inputs.last_known_capacity.at(8) == 50, "default land content covers eight seats");
     expect(adapter_inputs(tables).unverified_passability_bits.size() == authored_inputs.unverified_passability_bits.size(), "default land content is deterministic");
     const auto authored_start = take(skirmish::build_land_start(fixture, inputs, authored_inputs));
+    {
+        auto duplicate_inputs = inputs;
+        duplicate_inputs.factions[0].company_cap = take(sim::galactic::parse_income_curve("1,10, 1,10, 5,10", true));
+        duplicate_inputs.factions[0].company_cap_duplicate_x = true;
+        const auto duplicate_start = take(skirmish::build_land_start(fixture, duplicate_inputs, authored_inputs));
+        expect(duplicate_start.content.land.reinforcement.caps[0].value == 10,
+            "duplicate land cap points allow the authored curve to start");
+        expect(std::count_if(duplicate_start.notes.begin(), duplicate_start.notes.end(), [](const auto& note) {
+            return note.find("duplicate x accepted") != std::string::npos;
+        }) == 1, "one duplicate curve note per faction");
+    }
     {
         auto capture_tables = tables;
         units::UnitType active; active.id = "Influencing"; active.influences_capture = true;
@@ -878,7 +908,7 @@ void reinforcement_points(const vfs::Vfs& filesystem, const data::Catalog& catal
             && std::any_of(built.content.economy.pads.capture.begin(), built.content.economy.pads.capture.end(), [&](const auto& row) {
                    return is_point(row.type) && row.captures; })
             && std::all_of(built.content.economy.pads.capture.begin(), built.content.economy.pads.capture.end(), [&](const auto& row) {
-                   return !row.captures || (is_point(row.type) && row.radius.raw() > 0 && row.transition_seconds.raw() > 0 && !row.affiliation.empty()); }),
+                   return !row.captures || (row.radius.raw() > 0 && row.transition_seconds.raw() > 0 && !row.affiliation.empty()); }),
         "the capturable points carry their authored capture profile against the declared neutral player");
     // The session runs: the pass over the points and the roster is equal at 1 and at 8 workers.
     const sim::InlineExecutor serial;
@@ -1222,11 +1252,12 @@ void stock_pads(const skirmish::LandStart& built, const skirmish::LandStartInput
         if (!pad.build_pad) continue;
         ++pads;
         const auto* profile = economy.pads.point(skirmish::type_id(pad.id));
-        // No land pad captures until the land capture service (LE-CAPTURE): a CAPTURE_POINT pad keeps its capture inputs but is inert too.
-        expect(profile != nullptr && profile->build_pad && !profile->captures,
-            "every stock pad has an inert pad profile (no land pad captures yet)");
-        if (profile && !profile->captures) {
-            ++inert;
+        // #7192: a neutral CAPTURE_POINT pad is captured once the map declares the neutral player; the stock faction pads are no
+        // capture points and stay inert.
+        expect(profile != nullptr && profile->build_pad && profile->captures == (pad.capture_point && economy.pads.neutral != 0),
+            "a stock pad captures exactly when it is a capture point and the map declares the neutral player");
+        if (profile) {
+            if (!profile->captures) ++inert;
             std::vector<FactionId> expected_affiliation;
             if (pad.capture_point) {
                 auto names = pad.affiliation;
@@ -1292,14 +1323,30 @@ void stock_pads(const skirmish::LandStart& built, const skirmish::LandStartInput
             std::cout << "stock census map=" << fixture.map << " type=" << type << " placed=" << row[0] << " session=" << row[1]
                 << (row[2] ? " pad" : "") << '\n';
     }
-    // A map that places a capture-point pad (Skirmish_Build_Pad is one) still starts: no land pad captures yet, so no neutral player is needed.
+    // #7192: every capture point the session places (a neutral pad, a secondary structure, a reinforcement point) has a capturing
+    // profile against the declared neutral player.
+    if (economy.pads.neutral != 0) {
+        std::size_t capturable{};
+        for (const auto& unit : built.start.setup.units) {
+            const auto row = std::find_if(inputs.static_tables.land_static_objects.begin(), inputs.static_tables.land_static_objects.end(),
+                [&](const auto& candidate) { return skirmish::type_id(candidate.id) == unit.type_id && candidate.capture_point; });
+            if (row == inputs.static_tables.land_static_objects.end()) continue;
+            const auto* profile = economy.pads.point(unit.type_id);
+            expect(profile != nullptr && profile->captures && profile->radius.raw() > 0 && profile->transition_seconds.raw() > 0
+                    && !profile->affiliation.empty(),
+                "a placed static capture point carries a capturing profile (radius, time, affiliation)");
+            ++capturable;
+        }
+        std::cout << "stock capturable statics map=" << fixture.map << " count=" << capturable << '\n';
+    }
+    // A map that places a capture-point pad (Skirmish_Build_Pad is one) still starts; once the neutral player is declared it captures.
     if (capture_pad != nullptr) {
         auto with_capture = inputs;
         skirmish::merge_land_pad_types(with_capture.pad_tables, *capture_pad);
         const auto started = take(skirmish::build_land_start(fixture, with_capture, gates));
         const auto* profile = started.content.economy.pads.point(skirmish::type_id("Skirmish_Build_Pad"));
-        expect(profile != nullptr && profile->build_pad && !profile->captures,
-            "a land start whose pads include the capture-point Skirmish_Build_Pad loads and the pad never captures");
+        expect(profile != nullptr && profile->build_pad && profile->captures == (started.content.economy.pads.neutral != 0),
+            "a land start whose pads include the capture-point Skirmish_Build_Pad loads and the pad captures with a declared neutral player");
     }
     // LC-46: the land rows keep the start credits and the land cap (the builder's own rows are not used).
     for (const auto& player : economy.players)
@@ -1313,6 +1360,7 @@ void stock_pads(const skirmish::LandStart& built, const skirmish::LandStartInput
         for (const auto& ledger : prebuilt.ledgers())
             expect(ledger.credits == built.start.match.credits, "prebuilt children do not debit their owners");
         bool income_child = false;
+        std::size_t prebuilt_bodies = 0;
         for (const auto& [parent, child] : built.content.land.initial_pad_children) {
             const auto state = prebuilt.pads().find(parent);
             const auto unit = prebuilt.unit_state(child);
@@ -1321,8 +1369,16 @@ void stock_pads(const skirmish::LandStart& built, const skirmish::LandStartInput
                 "a starting child is linked to its pad");
             expect(unit && parent_unit && unit->owner == parent_unit->owner,
                 "a starting child belongs to its pad owner");
+            if (parent_unit && std::any_of(built.content.land.pad_bodies.begin(), built.content.land.pad_bodies.end(),
+                    [&](const auto& row) { return row.type == parent_unit->type_id; })) {
+                ++prebuilt_bodies;
+                const auto bodies = prebuilt.land_movement()->pads();
+                expect(std::any_of(bodies.begin(), bodies.end(), [&](const auto& body) { return body.object == parent; }),
+                    "a prebuilt pad has its collision body before the first tick");
+            }
             if (unit && unit->owner == 1 && economy.stream(unit->type_id)) income_child = true;
         }
+        std::cout << "prebuilt pads with bound bodies=" << prebuilt_bodies << '\n';
         expect(income_child, "a prebuilt stock child supplies an authored income stream");
         const auto initial = prebuilt.ledgers().front().credits;
         std::int64_t own_rate{};

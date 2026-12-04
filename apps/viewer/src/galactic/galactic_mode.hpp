@@ -100,6 +100,7 @@ public:
         // Foundation harness: synthetic conflict on the M2 map, then return.
         bool synthetic_battle{};
         std::string space_cycle_proof; // opt-in ordinary-command GPU acceptance
+        std::uint32_t battle_ready_delay_ms{}; // #8449 test only (--eawr-galactic-battle-ready-delay-ms): the loaded battle waits this long before reporting ready
         // Eye-check proof beside --eawr-galactic-space-proof: capture a lit frame per arrival cinematic frame; "defender"
         // forces the defender shot (SK-ARR-04) so one proof battle shows both. Empty: nothing captured, no role forced.
         std::string arrival_proof;

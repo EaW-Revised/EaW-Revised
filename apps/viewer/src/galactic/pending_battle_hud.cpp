@@ -2,19 +2,26 @@
 #include "ui/tactical_hud_internal.hpp"
 #include "ui/theme_builder.hpp"
 #include "ui/hud_icon_text.hpp"
+#include "ui/kit.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/animation/animation.hpp"
+#include "battle_dialog_model.hpp"
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/canvas_item_material.hpp>
 #include <godot_cpp/classes/texture_button.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <limits>
 
 using namespace godot;
 namespace eawr::presentation::godot_backend {
 BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
     const data::ui::CommandBarCatalog& catalog, FontProvider& fonts, presentation::ui::HudFaction faction,
-    Vector2 size, bool single, bool passive, const std::function<Ref<Texture2D>(std::string_view)>& texture,
+    Vector2 size, bool single, bool passive, bool join, const std::function<Ref<Texture2D>(std::string_view)>& texture,
     const std::function<Ref<Texture2D>(std::string_view)>& shell_texture,
     const std::function<std::string(std::string_view)>& text,
     const std::function<void(const std::string&)>& sound) {
@@ -53,6 +60,102 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
     setup.view = presentation::ui::hud_view_model(anchors, catalog, presentation::ui::alt_variant(faction),
         presentation::ui::vfs_shell_masks(filesystem), presentation::ui::ShellOrigin::centre);
     auto shell_look = presentation::ui::hud_shell(anchors, catalog, faction);
+    const auto space = presentation::ui::reference_space({static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y)});
+    setup.view.shell_placement.manual_translation = {0.0, space.height / 2.0};
+    const auto placement = presentation::ui::place_command_bar(space, 0, setup.view.shell_placement);
+    const auto variants = anchors.for_variant(presentation::ui::alt_variant(faction));
+    std::optional<data::ui::ShellAnchor> spectate;
+    if (join && !passive) {
+        const data::ui::ShellAnchor* left = nullptr; const data::ui::ShellAnchor* right = nullptr;
+        const data::ui::ShellAnchor* back = nullptr;
+        for (const auto* anchor : variants) {
+            if (anchor->name == "choice_button_left") left = anchor;
+            if (anchor->name == "choice_button_right") right = anchor;
+        }
+        const auto usable = [&](const data::ui::ShellAnchor* anchor) {
+            if (!anchor || anchor->rect.width <= 0 || anchor->rect.height <= 0) return false;
+            const auto* entry = catalog.find(anchor->name);
+            // Some shells bake the normal button art into the backdrop and
+            // leave an invisible attachment mesh for the component's states.
+            return entry && presentation::ui::hud_readout_style(catalog, anchor->name, *anchor).has_value();
+        };
+        const auto* source = usable(left) ? left : usable(right) ? right : nullptr;
+        bool named_back = false;
+        for (const auto* anchor : variants) {
+            if (!source || anchor == left || anchor == right || !anchor->visible || anchor->triangles.empty()) continue;
+            const auto contains = [&](const data::ui::ShellAnchor* button) {
+                if (!button) return true;
+                const auto x = button->rect.x + button->rect.width / 2;
+                const auto y = button->rect.y + button->rect.height / 2;
+                return x >= anchor->rect.x && x <= anchor->rect.right() && y >= anchor->rect.y && y <= anchor->rect.top();
+            };
+            if (!contains(left) || !contains(right)) continue;
+            auto name = anchor->name;
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            const bool named = name.find("back") != std::string::npos;
+            if (!back || (named && !named_back) || (named == named_back &&
+                anchor->rect.width * anchor->rect.height > back->rect.width * back->rect.height)) {
+                back = anchor; named_back = named;
+            }
+        }
+        // A shell's backdrop can consist of several separate decorative meshes.
+        // Use the bounds of the meshes the shell actually draws in that case.
+        std::optional<data::ui::ReferenceRect> background_rect;
+        if (back) background_rect = back->rect;
+        else for (const auto* anchor : variants) {
+            if (!anchor->visible || anchor->rect.width <= 0 || anchor->rect.height <= 0) continue;
+            if (std::none_of(shell_look.meshes.begin(), shell_look.meshes.end(),
+                    [&](const auto& mesh) { return mesh.name == anchor->name; })) continue;
+            if (!background_rect) { background_rect = anchor->rect; continue; }
+            const auto x = std::min(background_rect->x, anchor->rect.x);
+            const auto y = std::min(background_rect->y, anchor->rect.y);
+            const auto right = std::max(background_rect->right(), anchor->rect.right());
+            const auto top = std::max(background_rect->top(), anchor->rect.top());
+            *background_rect = {x, y, right - x, top - y};
+        }
+        if (source && background_rect && placement.scale > 0 && catalog.find(source->name)) {
+            const auto first = presentation::ui::shell_to_screen((left ? left : source)->rect, placement);
+            const auto second = presentation::ui::shell_to_screen((right ? right : source)->rect, placement);
+            const auto background = presentation::ui::shell_to_screen(*background_rect, placement);
+            double gap = std::numeric_limits<double>::infinity();
+            const auto is_button = [&](const data::ui::ShellAnchor* anchor) {
+                const auto* entry = catalog.find(anchor->name);
+                return entry && (entry->type == data::ui::ComponentType::button || entry->type == data::ui::ComponentType::text_button);
+            };
+            for (const auto* upper : variants) for (const auto* lower : variants) {
+                if (upper == lower || upper == back || lower == back || upper->rect.width <= 0 || upper->rect.height <= 0 ||
+                    lower->rect.width <= 0 || lower->rect.height <= 0 || !is_button(upper) || !is_button(lower)) continue;
+                const auto a = presentation::ui::shell_to_screen(upper->rect, placement);
+                const auto b = presentation::ui::shell_to_screen(lower->rect, placement);
+                const auto separation = b.y - (a.y + a.height);
+                if (separation > 0 && a.x < b.x + b.width && b.x < a.x + a.width) gap = std::min(gap, separation);
+            }
+            if (!std::isfinite(gap)) gap = 0;
+            const auto source_rect = presentation::ui::shell_to_screen(source->rect, placement);
+            const auto rect = viewer::galactic::spectate_button_rect(first, second, source_rect, background, gap);
+            const auto dx = static_cast<float>((rect.x - source_rect.x) / placement.scale);
+            const auto dy = static_cast<float>((source_rect.y - rect.y) / placement.scale);
+            spectate = *source;
+            spectate->rect.x += dx; spectate->rect.y += dy;
+            if (spectate->origin) { spectate->origin->x += dx; spectate->origin->y += dy; }
+        }
+        if (!spectate) {
+            const auto describe = [&](const data::ui::ShellAnchor* anchor) {
+                if (!anchor) return String("missing");
+                const auto* entry = catalog.find(anchor->name);
+                return String("visible=") + String::num_int64(anchor->visible) + " triangles="
+                    + String::num_int64(static_cast<int64_t>(anchor->triangles.size())) + " texture="
+                    + String::utf8(anchor->base_texture.c_str()) + " blend="
+                    + String::num_int64(presentation::ui::shell_blend(anchor->shader).has_value())
+                    + " component=" + String::num_int64(entry != nullptr)
+                    + " normal=" + String::num_int64(entry ? static_cast<int64_t>(entry->list(data::ui::Field::icon_texture_name).size()) : 0)
+                    + " blank=" + String::num_int64(entry ? static_cast<int64_t>(entry->list(data::ui::Field::blank_texture_name).size()) : 0);
+            };
+            UtilityFunctions::push_warning("Spectate unavailable: left ", describe(left), " right ", describe(right),
+                " backdrop=", background_rect.has_value(), " shell meshes=", static_cast<int64_t>(shell_look.meshes.size()),
+                " scale=", placement.scale);
+        }
+    }
     // The tactical helper excludes bound meshes because its separate button
     // builder supplies normal art. These pending buttons use their authored mesh.
     for (const auto* anchor : anchors.for_variant(presentation::ui::alt_variant(faction))) {
@@ -68,12 +171,9 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
         // The caller shares shell resolution, placeholder and unresolved-texture notes.
         setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
     }
-    const auto space = presentation::ui::reference_space({static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y)});
     // GHUD-S75: the alert caller supplies half the UI camera height, moving
     // the authored centre origin to the top of the viewport. Manual_Offset
     // alone does not supply this translation; the shell's axis flags still apply.
-    setup.view.shell_placement.manual_translation = {0.0, space.height / 2.0};
-    const auto placement = presentation::ui::place_command_bar(space, 0, setup.view.shell_placement);
     auto* frame = memnew(Control); built.frame = frame;
     frame->set_name(String::utf8(built.shell.c_str())); frame->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
     frame->set_size(size);
@@ -88,23 +188,32 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
         control->set_name(String::utf8(anchor.name.c_str()));
         built.gadgets.push_back({std::move(id), anchor.name, "", kind, "", "", control, rect});
     };
-    for (const auto* anchor : anchors.for_variant(presentation::ui::alt_variant(faction))) {
+    auto components = variants;
+    if (spectate) components.push_back(&*spectate);
+    for (const auto* anchor : components) {
         const auto* component = catalog.find(anchor->name); if (!component) continue;
+        const bool extra = spectate && anchor == &*spectate;
         const bool begin = anchor->name == "choice_button_left" || anchor->name == "attack_button_single";
         const bool resolve = anchor->name == "choice_button_right";
         const bool title = anchor->name == "text_attack_choice" || anchor->name == "text_attack_single";
         if (!begin && !resolve && !title) continue;
         if (passive && !title) continue; // #8353: no choice buttons and no captions for them
-        const std::string id = begin ? "fight" : resolve ? "auto" : "pending_title";
+        const std::string id = extra ? "stay_out" : begin ? "fight" : resolve ? "auto" : "pending_title";
         if (begin || resolve) {
             auto* button = memnew(EawrHudButton);
+            if (extra) {
+                // Match the tactical Gift control: the input owner carries a
+                // stateful push-button face from the active mod's kit.
+                button->set_kit_face(memnew(EawrUiButton));
+                button->set_kit_text(String::utf8(text("TEXT_EAWR_SPECTATE").c_str()));
+            }
             // The accepted-choice callback owns click feedback; hover still
             // uses this component's authored event.
             button->set_sounds({}, std::string(component->text(data::ui::Field::mouse_over_sfx)), sound);
             button->set_action([] {});
             button->set_focus_mode(Control::FOCUS_NONE); button->set_mouse_filter(Control::MOUSE_FILTER_STOP);
             const auto hover = component->list(data::ui::Field::mouse_over_texture_name);
-            if (!hover.empty()) {
+            if (!extra && !hover.empty()) {
                 const auto source = texture(hover.front());
                 if (source.is_valid()) {
                     if (component->flag(data::ui::Field::swap_texture)) {
@@ -124,8 +233,10 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                     }
                 }
             }
-            button->set_meta("battle_caption", String::utf8(text(begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
+            button->set_meta("battle_caption", String::utf8(text(extra ? "TEXT_EAWR_SPECTATE" : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
             add(id, *anchor, button, "button");
+            if (extra) button->set_name("stay_out");
+            if (extra) continue; // the kit face owns the Push_Button caption
         }
         auto* label = memnew(EawrHudText);
         auto look = presentation::ui::hud_readout_style(catalog, anchor->name, *anchor);
@@ -148,7 +259,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             look->origin.y + look->text_offset.y, placement);
         label->set_meta("battle_text_anchor", Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
         if (!title) {
-            const String caption = String::utf8(text(begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
+            const String caption = String::utf8(text(extra ? "TEXT_EAWR_SPECTATE" : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
             label->set_text(caption); label->set_meta("battle_caption", caption);
             const float width = label->get_minimum_size().x;
             const float shift = alignment == HORIZONTAL_ALIGNMENT_LEFT ? 0.0F

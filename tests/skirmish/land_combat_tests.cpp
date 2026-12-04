@@ -180,6 +180,29 @@ void deterministic() {
     }
 }
 
+void land_muzzle_origins() {
+    auto input = scenario(true, 1);
+    auto& weapon = input.content.combat.profiles.back().weapons.front();
+    weapon.muzzles = {{{}, {}, whole(6)}, {{}, {}, whole(7)}};
+    auto session = take(TacticalSession::create(input.setup, input.content));
+    const auto shooter = session.land_movement()->members().front().object;
+    must(session.submit({{0, 1, 1}, {1}, AttackPayload{2}}));
+    sim::InlineExecutor executor;
+    std::size_t fired = 0;
+    for (int tick = 0; tick < 100 && fired < 2; ++tick) {
+        const auto frame = take(session.step(executor));
+        for (const auto& event : frame.snapshot->combat_events()) {
+            if (event.kind != CombatEventKind::weapon_fired || event.shooter != shooter) continue;
+            const auto body = session.unit_state(shooter);
+            expect(body && event.origin.z.raw() - body->position.z.raw() == weapon.muzzles[fired % 2].z.raw(),
+                "the land object's shots leave its two authored muzzles in order");
+            expect(event.presentation_muzzle == fired % 2, "the view receives the same barrel the simulation selected");
+            ++fired;
+        }
+    }
+    expect(fired >= 2, "the land muzzle witness fired both barrels");
+}
+
 void commands_and_armor() {
     auto input = scenario(false, 1);
     // Give the one target an explicit half-damage armor row and no gun.
@@ -891,7 +914,11 @@ int installed() {
         const auto output = take(session.step(executor));
         for (const auto& event : output.snapshot->combat_events()) if (event.kind == CombatEventKind::weapon_fired) {
             const auto shooter = session.unit_state(event.shooter);
-            if (shooter && shooter->owner >= 1 && shooter->owner <= 2) shots[shooter->owner - 1] = true;
+            if (shooter && shooter->owner >= 1 && shooter->owner <= 2) {
+                    shots[shooter->owner - 1] = true;
+                    if (shooter->type_id == skirmish::type_id("Squad_Stormtrooper"))
+                        expect(event.origin.z > shooter->position.z, "the stock stormtrooper fires above its feet");
+                }
         }
         for (const auto& squad : session.land_movement()->squads()) {
             const auto before = std::find_if(pair.begin(), pair.end(), [&](const auto& row) { return row.entity_id == squad.object; });
@@ -973,6 +1000,13 @@ int installed_walker() {
             return member.locomotion.walk_transition && member.locomotion.start_clock; });
     });
     if (walker_row == built.content.land.companies.end()) throw std::runtime_error("the stock walker company has no Walk_Transition start clock");
+    const auto* walker_guns = built.content.combat.find(walker_row->members.front().type);
+    if (!walker_guns) throw std::runtime_error("stock AT-ST has no combat profile");
+    const auto gun = std::find_if(walker_guns->weapons.begin(), walker_guns->weapons.end(),
+        [](const auto& entry) { return entry.hardpoint == object_weapon; });
+    expect(gun != walker_guns->weapons.end() && gun->muzzles.size() == 2 && gun->muzzles[0] != gun->muzzles[1]
+        && gun->muzzles[0].z > Fixed{} && gun->muzzles[1].z > Fixed{},
+        "the stock AT-ST combat profile resolves its two elevated model muzzles");
     const auto walker_at = std::find_if(initial.units.begin(), initial.units.end(), [&](const auto& unit) {
         return unit.owner == 2 && unit.type_id == walker_row->type; });
     // The witness must be a company too (the static roots were cleared above, so a unit without a company binding would be refused).
@@ -1043,6 +1077,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
         if (argc == 2 && std::string_view(argv[1]) == "--installed-walker") return installed_walker();
         if (argc == 2 && std::string_view(argv[1]) == "--stress") return stress();
-        terrain_contacts(); range_policy(); ground_blast_once(); retained_contact_death(); direct_body_wrapper(); commands_and_armor(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
+        terrain_contacts(); range_policy(); ground_blast_once(); retained_contact_death(); direct_body_wrapper(); land_muzzle_origins(); commands_and_armor(); target_priorities_and_replacement(); replacement_deterministic(); fog_targeting(); fog_two_enemies(); deterministic(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

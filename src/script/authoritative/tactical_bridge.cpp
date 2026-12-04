@@ -367,9 +367,10 @@ core::Result<ScriptedTick> ScriptedTacticalSession::step(
         const auto split = std::stable_partition(commands.begin(), commands.end(), [&](const ScriptCommand& command) {
             return !impl.presentation_verbs.contains(command.verb);
         });
-        out.presentation.assign(std::make_move_iterator(split), std::make_move_iterator(commands.end()));
+        out.presentation = std::move(out.scripts.presentation);
+        out.presentation.insert(out.presentation.end(), std::make_move_iterator(split), std::make_move_iterator(commands.end()));
         commands.erase(split, commands.end());
-        std::sort(out.presentation.begin(), out.presentation.end(), [](const auto& left, const auto& right) {
+        std::stable_sort(out.presentation.begin(), out.presentation.end(), [](const auto& left, const auto& right) {
             return std::tie(left.issuer, left.sequence) < std::tie(right.issuer, right.sequence);
         });
     }

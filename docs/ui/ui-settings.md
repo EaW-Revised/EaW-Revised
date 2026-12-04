@@ -79,10 +79,12 @@ table of controls and reasons lives next to the record (`find_option_status`) an
 | PD-01 | Reinforcement areas only while placing | Enabled Tweaks checkbox. On: red no-drop areas appear only during placement; off: follows the retail/mod panel-or-drag rule. Accept saves immediately, Cancel discards edits, Defaults enables it. Presentation only. |
 | ST-O1 | Gamma, detail sliders, advanced page, widescreen, hardware cursor, subtitles, audio provider | Disabled: the detail levels and cursor kind are not built, the layout follows the window already. |
 | ST-O1 | Galactic speed, auto-resolve | Disabled: the galactic game is not part of this build. |
-| ST-O1 | Scroll speed, absolute scroll, right-button scroll, rotate with both buttons, alternate mouse | Disabled: the camera takes its controls from the project's bindings. |
-| ST-O1 | Delayed tooltips, faction colours, ability autofire | Disabled: not selectable yet. |
+| ST-G4 | Scroll speed, absolute scrolling, right-button scroll, both buttons rotate (legacy EAWR-9031) | Live. Scroll speed is the profile scale (stop 0..9 over 0..3, floored at 0.1, WGUI-140) on the battle camera's key, edge and push scroll; the galaxy map already took it. Absolute scrolling (default on) moves the map with the pointer in a battle scroll drag; off it is a push: a speed from the pointer's distance from the press beyond a dead region of 5 x `Tactical_Edge_Scroll_Region`, full at `Tactical_Offscreen_Scroll_Region` further, with `Push_Scroll_Speed_Modifier` (WGUI-140, WGUI-141; the speed curve is ours). Right-button scroll (default off): a battle right drag scrolls the map instead of giving the compass facing (WGUI-139); a right click still orders. Both buttons rotate (default off): left and right held together turn the battle camera as Ctrl plus the middle drag does, and cancel the selection box and the order. On the galaxy overview, the default mouse mapping scrolls on a right drag only when right-button scroll is on; the saved alternate mapping scrolls on a right drag regardless (WGUI-139). The other galaxy switch behavior is unverified. A right click orders the fleet at release; a drag or a second button never orders, see docs/behaviour/tactical-camera-input.md. Save impact: the four existing `gameplay.*` settings keys, nothing else. |
+| ST-O1 | Alternate mouse controls | Disabled: the alternate button layout is not known from the original game yet (U-04), so there is nothing to apply it to. |
+| ST-G5 | Simplified faction colours | Selectable and saved in the existing gameplay setting. The galactic planet tooltip uses authored local and enemy colours under WGUI-187; trade routes and hero icons use their own WGP-11 and WGSI-3 rules. Changes apply when accepted. Other surfaces remain unproven (legacy EAWR-9305). |
+| ST-O1 | Delayed tooltips, ability autofire | Disabled: not selectable yet. |
 | ST-N2 | Network page | The main Options hub adds a clearly labeled Network entry immediately before Back, with a column spaced from the live skin sizes and bounded by the viewport. Retail has no main-hub Network button: this is the owner-approved online-service addition (legacy EAWR-3675). Loaded mod entries and button styles remain in use. The page configures the online service host, port, certificate trust and relay-only preference. An empty host leaves Online unconfigured. Accept validates and saves; Cancel discards changes. All authored retail Network controls retain their positions and existing behavior; the service fields occupy an added column beside them. |
-| ST-K1, ST-K2 | Keyboard pages 1 to 5 | Read-only. The edit boxes show the key the project's battle input binds to the command (guard, attack, move, stop, attack-move, select all, groups 0 to 9, tactical overview) and are blank otherwise. Rebinding is a follow-up: the battle input's keys are code, not a table. The retail key map (153 entries, index to command and default), the binding, Accept/Back/Restore and import rules are in [keyboard map](keyboard-map.md) (KM-*); the rebinding work follows them. Restore resets retail-command keys only: the project keys (SH-01 selection keys, build tray, console) and the camera preset keep their own reset (KM-M2). |
+| ST-K1, ST-K2 | Keyboard pages 1 to 5 | Each key row whose command has a consumer that reads the key map (the ability rows, the order rows, select all, the ten group-select rows, the tactical overview) is editable: click it, or focus it and press Enter (the pad's A), then press the new key; Esc (the pad's B) cancels, a modifier alone waits, a click elsewhere or any button ends the capture without a binding. A row without a consumer (not used by this build yet) and the four camera scroll rows (they follow the camera bindings) are disabled with that reason and show no key unless they hold an override. A chord another command with a consumer already holds is allowed with a warning on both rows (retail's editor does the same, KM-I6; the lower index answers in battle, KM-S5); a chord a project key holds (SH-01, build tray, console) or the camera preset pans on is refused with a message. SH-01, the build tray and the console refuse a chord a retail row answers to now. The retail key map (153 entries, index to command and default), the binding, Accept/Back/Restore and import rules are in [keyboard map](keyboard-map.md) (KM-*). **Restore** (`IDC_RESTORE_DEFAULTS`) drops every retail-command override from the draft, on all five pages; the project keys (SH-01 selection keys, build tray, console: their own **Reset selection keys**) and the camera preset (a preset, not a binding) are left alone (KM-M2, a project decision). Nothing is saved until Accept; Back saves and leaves, as before PR 3 (retail's Back drops the draft; changing it is a later decision, KM-M5). |
 
 The retail difficulty radios appear only in a campaign game (debug build); this build has no
 campaign, so they are hidden.
@@ -167,14 +169,10 @@ centred, with the network page); the pages are centred dialogs. It is a modal la
 - Full-screen resolution is not applied (ST-V2); the window system keeps the display's.
 - The disabled reasons and the render-profile mapping are project-authored English strings and
   choices, not text-database keys.
-- Rebinding keys (ST-K1), camera scroll speed and mouse options, tooltip delay, faction colours and
+- Rebinding keys (ST-K1), camera scroll speed and mouse options, tooltip delay and
   ability autofire, the detail levels and gamma each need their own feature.
-- `TEXT_MODS_OPTIONS` and `TEXT_SELECT_MOD_TITLE` are not in the text database. The retail executable
-  registers "Mods" and "Select Mod" for them when the key is missing (debug build, observed in the
-  retail captures); `TextLookup` carries the same two defaults. The hub shows the Mods button with
-  that caption, disabled until the mods page (legacy EAWR-2945) exists, and hides it only when a mod removes
-  `IDD_SELECT_MOD_DIALOG`.
-- The keyboard pages' Apply stays disabled until the camera preset changes; arbitrary key rebinding remains a follow-up (ST-K1) under the [keyboard map](keyboard-map.md) rules (all rows confirmed against the debug build, 2026-12-01).
+- The options hub omits the retail Mods button: the owner decided on 12-01 that there will be no in-game Mods page.
+- The keyboard pages' Accept (`IDC_APPLY`) stays disabled until the draft differs from the saved keys or camera preset (ST-K1, ST-K3), and disables itself again after it saves. The import button follows in a later change under the [keyboard map](keyboard-map.md) rules (all rows confirmed against the debug build, 2026-12-01).
 - The in-game menu (legacy EAWR-3925) is a page of this screen: `Page::game_menu` (`--eawr-options-page game` with
   `--eawr-options-context game`) is `IDD_GAME_OPTIONS_DIALOG`. Its Options button opens the in-game hub, whose
   Back returns to it; Resume (and Esc) closes the screen; Quit Game asks `TEXT_QUIT_SURE` first and closes
@@ -259,7 +257,9 @@ override is discarded once and an installed XML enable default of No migrates to
 persists an ON override so the old XML cannot turn it off again after restarting. This also resets genuine
 old opt-outs once; choices made after migration, including OFF, survive subsequent loads.
 These feature rows persist through Apply/Accept; Cancel discards changes and Reset selection keys restores
-the active XML defaults (Ctrl+Q/Q without a layer override). The general retail keyboard editor remains read-only. See
+the active XML defaults (Ctrl+Q/Q without a layer override). The retail rows above them are editable too (ST-K1); a
+capture here also refuses a chord a retail row answers to at its current binding, so a row the player moved counts at its
+new chord and not at its old one. See
 [SH-01](../behaviour/performance-deviations.md#sh-01-optional-selection-hotkeys) for admission.
 
 ### Revised game-data layer (SH-02, SH-03)

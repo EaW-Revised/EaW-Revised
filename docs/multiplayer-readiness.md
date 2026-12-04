@@ -804,3 +804,25 @@ gameplay APIs and the Lua HUD bridge owns the presentation bridge.
 | M6 | per-tick detection and first-divergence diagnostics (legacy EAWR-249) |
 | M6 | restorable checkpoints, resync, join and reconnect (legacy EAWR-250) |
 | M6 | transport/session boundary and lobby integration (legacy EAWR-251) |
+
+## Child-battle readiness gate (legacy EAWR-8449)
+
+Project policy, no retail counterpart. In a multiplayer room, the child battle waits at tick zero for the active human seats that control a battle side to report their loaded scenes with `BattleViewReady` (session opcode 21), or until the agreed deadline. Join choices determine the roster on the same session tick on every peer; stay-out seats and spectators are never required, and spectators attach when their views are ready. An AI-only battle has no readiness wait. The roster and reports are hashed, checkpointed and replayed.
+
+- **Where it sits:** the join choice (D11) resolves first; the readiness gate opens with the conflict and is decided once the roles
+  are resolved. A battle between two human sides has no join and only the gate.
+- **What a peer sends:** its viewer reports when the battle scene has loaded, at the point where single player marks its local
+  battle ready. A stale conflict, a second report, or a seat without a row changes nothing (a recorded rejection).
+- **Deadline (one named constant, `battle_ready_timeout_ticks`, 10 minutes of session ticks):** a project choice. Slow
+  loaders (a battle load can take minutes) must not stall a room for ever, and the wait must not be silent. When the deadline
+  passes the battle **starts without the seats that have not reported**: those seats keep their sides (nothing is handed to the AI),
+  and a viewer that finishes loading after the battle already ended leaves the battle view and returns to the galaxy.
+- **Departure:** a seat that left or turned inactive has nothing to report and never holds the others.
+- **Test hook:** the viewer option `--eawr-galactic-battle-ready-delay-ms <ms>` (at most 600000) makes a viewer wait that long after its
+  battle scene has loaded before it reports, to prove the gate with a slow loader. Test only: it has no effect unless passed, there is
+  no setting, menu or room option for it, and it never changes the agreed state (only when this peer reports).
+- **Unchanged:** single player, rooms without voting and sessions with fewer than two active human seats have no gate (the local
+  viewer wait stays).
+
+Replay and checkpoint format: galaxy section version 63, state encoding 26 (the seat-control record gains the readiness
+deadline, the resolved flag and the rows); older project formats are refused, corpus fixtures are regenerated.

@@ -284,6 +284,10 @@ struct LiveBattleJoin {
     std::uint64_t started_tick{}, deadline_tick{};
     bool resolved{};
     std::vector<sim::galactic::SeatId> pending{};
+    // #8449: the all-peers-ready gate. `unready` lists the active human seats whose viewer has not reported its battle scene
+    // loaded; both are empty/true once the gate is decided or when the room has none.
+    bool ready_resolved{true};
+    std::vector<sim::galactic::SeatId> unready{};
 };
 
 struct LiveGameFrame {
@@ -334,6 +338,10 @@ struct LiveGameFrame {
 // The same, for any choice: a side, or `stay_out` (the seat keeps the galaxy and has no battle player).
 [[nodiscard]] std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame&, sim::galactic::SeatId,
     sim::EntityId conflict, sim::galactic::BattleJoinSide side);
+
+// #8449: the command that reports the issuing seat's battle scene loaded (the all-peers-ready gate); nullopt when the
+// battle has no open gate, or when the seat has already reported or has no row. The session boundary stays the authority.
+[[nodiscard]] std::optional<LiveGameOrder> battle_ready_order(const LiveGameFrame&, sim::galactic::SeatId, sim::EntityId conflict);
 
 // #8821: whether the join choice of the active battle is still open. While it is, no seat (fighters included) enters or
 // loads the battle: everyone does so together on the agreed resolve tick. False when no battle is active, when no seat had
@@ -573,7 +581,7 @@ public:
     [[nodiscard]] std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech() const;
     // Returns a conflict-scoped feed. Stale feeds cannot start or command a later child.
     // Readiness belongs to the live pacer; it never enters GameSession's state or replay.
-    [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat);
+    [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat, bool watching = false);
     void battle_ready(sim::EntityId conflict);
     // Optional live startup barrier for a validated restored first frame/HUD.
     void presentation_ready();

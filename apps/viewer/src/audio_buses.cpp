@@ -1,5 +1,6 @@
 #include "audio_buses.hpp"
 
+#include <godot_cpp/classes/audio_effect_amplify.hpp>
 #include <godot_cpp/classes/audio_effect_hard_limiter.hpp>
 #include <godot_cpp/classes/audio_server.hpp>
 
@@ -10,6 +11,16 @@ namespace eawr::presentation::godot_backend::audio_buses {
 
 float decibels(const double linear) {
     return linear <= 1.0e-4 ? -80.0F : static_cast<float>(20.0 * std::log10(linear));
+}
+
+void set_voice_gain_db(const double db) {
+    godot::AudioServer* server = godot::AudioServer::get_singleton();
+    if (server == nullptr) return;
+    const std::int32_t index = server->get_bus_index(names[sfx]);
+    if (index < 0 || server->get_bus_effect_count(index) < 1) return;
+    // The amplify is the SFX bus's first effect by construction (open); no static Ref is held past the audio server.
+    const godot::Ref<godot::AudioEffectAmplify> effect = server->get_bus_effect(index, 0);
+    if (effect.is_valid()) effect->set_volume_db(static_cast<float>(db));
 }
 
 std::array<std::int32_t, count> open(std::array<godot::Ref<godot::AudioEffectCapture>, count>* captures) {
@@ -28,6 +39,13 @@ std::array<std::int32_t, count> open(std::array<godot::Ref<godot::AudioEffectCap
         server->set_bus_send(index, send);
         server->set_bus_volume_db(index, decibels(audio::default_volume_slider));
         while (server->get_bus_effect_count(index) > 0) server->remove_bus_effect(index, 0);
+        if (which == sfx) {
+            // BA-94: the voice-count gain, first on the SFX bus (before the report's capture); 0 dB until a battle sets it.
+            godot::Ref<godot::AudioEffectAmplify> gain;
+            gain.instantiate();
+            gain->set_volume_db(0.0F);
+            server->add_bus_effect(index, gain);
+        }
         if (limit) {
             // A viewer choice, not FoC's (BA-45): a hard limiter just under full scale keeps the
             // rare peaks of many shots over loud music from clipping the output.

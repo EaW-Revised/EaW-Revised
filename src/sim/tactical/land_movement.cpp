@@ -137,38 +137,6 @@ void settle_routeless(LandMovingSquad& s) {
 }
 } // namespace
 
-// Validate every crossed cell rectangle, including diagonal corner cells. This is conservative at
-// corners, like L4's no-corner-cut rule; it never tunnels through a blocked cell on a long step.
-bool land_segment_admitted(const LandOccupancy& grid, Vec2 from, Vec2 to, Fixed radius, std::uint32_t mask) {
-    const auto pitch = grid.terrain().spacing();
-    const auto footprint = land_footprint(radius, pitch);
-    auto x = land_cell_of(from.x, pitch, grid.terrain().width());
-    auto y = land_cell_of(from.y, pitch, grid.terrain().height());
-    const auto ex = land_cell_of(to.x, pitch, grid.terrain().width());
-    const auto ey = land_cell_of(to.y, pitch, grid.terrain().height());
-    if (!x || !y || !ex || !ey) return false;
-    Arithmetic a;
-    const auto delta = a.sub(to, from);
-    const auto extent = std::max(absolute(delta.x), absolute(delta.y));
-    const auto count = std::max<std::int64_t>(1, a.div(extent, Fixed::from_raw(pitch.raw() / 2)).ceil_to_integer());
-    if (!a.valid) return false;
-    for (std::int64_t i = 0; i <= count; ++i) {
-        const auto fraction = Fixed::from_ratio(i, count).value();
-        const auto p = a.add(from, a.mul(delta, fraction));
-        const auto cx = land_cell_of(p.x, pitch, grid.terrain().width());
-        const auto cy = land_cell_of(p.y, pitch, grid.terrain().height());
-        if (!cx || !cy) return false;
-        const auto lo_x = static_cast<std::int64_t>(std::min(*x, *cx)) + footprint.low;
-        const auto lo_y = static_cast<std::int64_t>(std::min(*y, *cy)) + footprint.low;
-        const auto hi_x = static_cast<std::int64_t>(std::max(*x, *cx)) + footprint.high;
-        const auto hi_y = static_cast<std::int64_t>(std::max(*y, *cy)) + footprint.high;
-        if (lo_x < 0 || lo_y < 0 || hi_x >= grid.terrain().width() || hi_y >= grid.terrain().height()
-            || !grid.admits_footprint(static_cast<std::uint32_t>(lo_x), static_cast<std::uint32_t>(lo_y),
-                static_cast<std::uint32_t>(hi_x), static_cast<std::uint32_t>(hi_y), mask)) return false;
-        x = cx; y = cy;
-    }
-    return a.valid;
-}
 namespace {
 bool active(LandMoveOrder order) { return order == LandMoveOrder::following || order == LandMoveOrder::recovering; }
 // WLPA-85: the members of a reached non-generic squad keep finishing passive slot recovery after the container's move ended.
@@ -1253,6 +1221,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             }
             const auto error = a.sub(target, m.position);
             const auto distance = a.length(error);
+            const bool passive_slot = s.order == LandMoveOrder::reached && s.has_formation && !s.generic_team;
             auto direction = axis;
             // LR3-15 lateral correction, capped at 0.5. At parent stop, finish passive slot recovery.
             if ((s.generic_team || parent.speed == zero) && distance > zero) direction = a.mul(error, a.div(one, distance));
@@ -1266,7 +1235,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             const std::vector<std::size_t>* peers = nullptr;
             {
                 const auto body = s.generic_team ? body_of_member_[i] : body_of_squad_[m.squad];
-                if (straggler_repulsion_ && body != no_body && distance > zero) peers = &body_peers_[body];
+                if (!passive_slot && straggler_repulsion_ && body != no_body && distance > zero) peers = &body_peers_[body];
             }
             static const std::vector<std::size_t> no_peers;
             const auto& repulsion_peers = peers ? *peers : no_peers;
@@ -1322,7 +1291,11 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             const auto turn = a.mul(m.profile.turn_rate, context.seconds);
             // WLPA-79: members mirror the squad turning state; the avoidance-swung heading steers
             // facing through the rate clamp but never zeroes speed.
-            const bool turning = !s.generic_team && parent.turning;
+            // WLPA-58/85: after arrival a soldier turns toward its own slot at zero walk speed.
+            // Walking on the old heading while turning can put the slot inside a permanent circle.
+            const bool recovery_turn = passive_slot && distance > zero && turn > zero
+                && absolute(yaw) > Fixed::from_raw(turn.raw() / 2);
+            const bool turning = (!s.generic_team && parent.turning) || recovery_turn;
             p.facing = math::wrap_turn(a.add(m.facing, std::clamp(yaw, a.sub(zero, turn), turn)));
             p.motion_input.heading_error = yaw;
             p.motion_input.valid = true;
@@ -1373,7 +1346,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             if ((!allowed || desired == zero) && (p.state == LandWalkState::moving || p.state == LandWalkState::turning)) {
                 p.state = LandWalkState::stopping; p.stop_velocity = m.speed;
             }
-            p.speed = approach(a, m.speed, desired, m.profile, context.seconds);
+            p.speed = recovery_turn && allowed ? zero : approach(a, m.speed, desired, m.profile, context.seconds);
             p.assigned_speed = desired;
             if (turning && allowed) p.state = LandWalkState::turning;
             else if (desired > zero && p.state != LandWalkState::starting) p.state = LandWalkState::moving;

@@ -45,6 +45,12 @@ std::string first(const data::ui::CommandBarComponent& component, data::ui::Fiel
 }
 
 Ref<Texture2D> GalacticMode::State::fleet_faction_texture(const galactic_view::PlayerId owner, const bool galaxy_overview, const bool hover) {
+    const auto name = fleet_faction_icon_name(owner, galaxy_overview, hover);
+    return name.empty() ? Ref<Texture2D>{} : command_texture(name);
+}
+
+// The texture name of a player's faction emblem: the one table both the fleet buttons and the income panel read.
+std::string GalacticMode::State::fleet_faction_icon_name(const galactic_view::PlayerId owner, const bool galaxy_overview, const bool hover) const {
     const auto player = std::find_if(metadata.players.begin(), metadata.players.end(),
         [owner](const auto& row) { return row.id == owner; });
     if (player == metadata.players.end()) return {};
@@ -64,7 +70,7 @@ Ref<Texture2D> GalacticMode::State::fleet_faction_texture(const galactic_view::P
     // q4's aggregate reuses q1's table; q4_fleet has the same authored entries
     // at indices 0..2 (Rebel/Empire/pirates), without q1's fourth raid entry.
     if (galaxy_overview && *faction == presentation::ui::HudFaction::underworld) index = 3;
-    return index < icons.size() ? command_texture(icons[index]) : Ref<Texture2D>{};
+    return index < icons.size() ? icons[index] : std::string{};
 }
 
 GalacticMode::State::FleetDragSource GalacticMode::State::pathfinder_source(const std::size_t panel) const {
@@ -496,7 +502,7 @@ void GalacticMode::State::build_fleet_stack_popup() {
     setup.space = [this] { return command_bar->space(); };
     fleet_popup = memnew(EawrUnitCards);
     fleet_popup->set_name("FleetStackEncyclopedia");
-    fleet_popup->set_z_index(9);
+    fleet_popup->set_z_index(galactic_view::hud_layer::hover_card);
     hud->add_child(fleet_popup);
     fleet_popup->setup(std::move(setup));
 }
@@ -695,6 +701,7 @@ void GalacticMode::State::rebuild_ground_badges() {
                 label->second.placed = false;
         }
         badge.ground_planet = planet.id; badge.owner = icon->owner; badge.shown = true; badge.hidden = false;
+        badge.allied = icon->allied;
         badge.texture = icon->texture; badge.contents = icon->contents;
         const auto hover = style->list(data::ui::Field::mouse_over_texture_name);
         badge.ground_lit = lit;
@@ -1299,8 +1306,6 @@ void GalacticMode::State::update_fleet_badges(const galactic_view::ObjectId plan
     const auto side = style->vec2(data::ui::Field::default_offset).value_or(data::ui::Vec2{});
     const auto middle = style->vec2(data::ui::Field::offset).value_or(data::ui::Vec2{});
     const float layer = middle.x;
-    const auto icon_size = style->vec2(data::ui::Field::size).value_or(data::ui::Vec2{1.0F, 0.0F});
-    const float icon_scale = icon_size.x > 0 ? icon_size.x : 1.0F;
     const auto place = [&](TextureButton* button, const std::uint8_t icon) {
         const auto texture = button->get_texture_normal();
         const auto size = texture.is_valid() ? texture->get_size() * galactic_view::command_bar_component_scale(*style, scale) : Vector2{};
@@ -1378,11 +1383,13 @@ void GalacticMode::State::update_fleet_badges(const galactic_view::ObjectId plan
             button->set_position(anchor - Vector2(0, offset.y) * scale - size * 0.5F);
             button->set_size(size); static_cast<EawrHudButton*>(button)->set_hit_rect({{}, size});
             if (badge.ship->get_texture().is_valid()) {
-                const auto image = badge.ship->get_texture()->get_size()
-                    * ground_style->vec2(data::ui::Field::size).value_or(data::ui::Vec2{1, 0}).x
-                    * galactic_view::command_bar_component_scale(*ground_style, scale);
-                badge.ship->set_position((size - image) * 0.5F - Vector2(0, offset.x * static_cast<float>(badge.texture) * scale));
-                badge.ship->set_size(image);
+                // The original sets the landed-transport picture through the same routine as the fleet picture
+                // (Set_Fleet_Icon: Size X is the icon scale), so the stack Scale is not applied a second time.
+                const auto texture_size = badge.ship->get_texture()->get_size();
+                const auto picture = galactic_view::stack_picture(*ground_style, scale, size.x, size.y, texture_size.x, texture_size.y,
+                    offset.x, badge.texture);
+                badge.ship->set_position({picture.x, picture.y});
+                badge.ship->set_size({picture.width, picture.height});
             }
             button->set_modulate(Color(1, 1, 1, alpha));
             button->set_visible(alpha > 0 && texture.is_valid());
@@ -1391,16 +1398,18 @@ void GalacticMode::State::update_fleet_badges(const galactic_view::ObjectId plan
         }
         const auto size = place(button, found->first.second);
         if (badge.ship->get_texture().is_valid()) {
-            const auto image = badge.ship->get_texture()->get_size() * icon_scale * galactic_view::command_bar_component_scale(*style, scale);
+            const auto texture_size = badge.ship->get_texture()->get_size();
             // GHUDL-16: each stack layer lifts the ship by Offset X (sign partial).
-            badge.ship->set_position((size - image) * 0.5F - Vector2(0, layer * static_cast<float>(badge.texture) * scale));
-            badge.ship->set_size(image);
+            const auto picture = galactic_view::stack_picture(*style, scale, size.x, size.y, texture_size.x, texture_size.y, layer, badge.texture);
+            badge.ship->set_position({picture.x, picture.y});
+            badge.ship->set_size({picture.width, picture.height});
         }
         if (badge.stealth_overlay->get_texture().is_valid()) {
             // The overlay sits over the ship image on the stack, at the same scale and lift.
-            const auto image = badge.stealth_overlay->get_texture()->get_size() * icon_scale * galactic_view::command_bar_component_scale(*style, scale);
-            badge.stealth_overlay->set_position((size - image) * 0.5F - Vector2(0, layer * static_cast<float>(badge.texture) * scale));
-            badge.stealth_overlay->set_size(image);
+            const auto texture_size = badge.stealth_overlay->get_texture()->get_size();
+            const auto picture = galactic_view::stack_picture(*style, scale, size.x, size.y, texture_size.x, texture_size.y, layer, badge.texture);
+            badge.stealth_overlay->set_position({picture.x, picture.y});
+            badge.stealth_overlay->set_size({picture.width, picture.height});
             badge.stealth_overlay->show();
         } else badge.stealth_overlay->hide();
         button->set_modulate(Color(1, 1, 1, alpha)); button->set_visible(alpha > 0 && button->get_texture_normal().is_valid());
@@ -1483,6 +1492,14 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
             << ", \"icon\": " << static_cast<int>(key.second) << ", \"stack_texture\": " << badge.texture
             << ", \"fleet\": " << (badge.fleet ? std::to_string(*badge.fleet) : "null")
             << ", \"ship\": " << (badge.ship->get_texture().is_valid() ? "true" : "false")
+            << ", \"ship_size\": [" << badge.ship->get_size().x << ", " << badge.ship->get_size().y << "]"
+            << ", \"ship_texture_size\": [" << (badge.ship->get_texture().is_valid() ? badge.ship->get_texture()->get_size().x : 0.0F)
+            << ", " << (badge.ship->get_texture().is_valid() ? badge.ship->get_texture()->get_size().y : 0.0F) << "]"
+            << ", \"ship_scale\": " << ([&] {
+                // The picture's expected scale from the component and the viewport alone (the rule, not the drawn rect).
+                const auto* style = command_catalog.find(badge.ground_planet ? "g_planet_land_forces" : "g_planet_fleet");
+                const float ui_scale = std::min(static_cast<float>(camera.width) / 1024.0F, static_cast<float>(camera.height) / 768.0F);
+                return style ? galactic_view::fleet_ship_image_scale(*style, ui_scale) : 0.0F; }())
             << ", \"display_type\": " << (badge.best ? std::to_string(*badge.best) : "null")
             << ", \"name\": " << json(galactic_detail::utf8(badge.button->get_name()))
             << ", \"visible\": " << (badge.button->is_visible_in_tree() ? "true" : "false")

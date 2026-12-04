@@ -17,6 +17,7 @@
 #include "eawr/units/unit_tables.hpp"
 
 #include "viewer_path.hpp"
+#include "presentation_constants.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/os.hpp>
@@ -57,13 +58,20 @@ namespace {
     return parse_double(text).value_or(fallback);
 }
 
-// The object type a destroyed unit of this type becomes (its Death_Clone entries, UA-P1).
-[[nodiscard]] std::optional<std::string> death_clone_of(const data::EffectiveObject& object) {
+[[nodiscard]] bool land_infantry(const data::EffectiveObject& object, bool land) {
+    return land && (iequal(object.type_name, "GroundInfantry")
+        || iequal(tag_text(object, "MovementClass"), "Infantry"));
+}
+
+// UA-07/UA-P1: ordinary land infantry fall using their own model when no ordinary clone is authored.
+[[nodiscard]] std::optional<std::string> death_clone_of(const data::EffectiveObject& object, bool infantry) {
     std::vector<std::string> entries;
     for (const data::EffectiveValue& value : object.values) {
         if (iequal(value.value.name, "Death_Clone")) entries.push_back(value.value.raw_text);
     }
-    return animation::death_clone_type(entries);
+    if (auto clone = animation::death_clone_type(entries)) return clone;
+    if (infantry) return object.object_id;
+    return std::nullopt;
 }
 
 // The clip types #81 selects from tactical state, for the report.
@@ -74,6 +82,15 @@ constexpr std::array<std::size_t, 8> reported_clip_types{
 } // namespace
 
 void LiveSessionView::prepare_clips(const vfs::Vfs& filesystem, const data::Catalog& catalog) {
+    infantry_death_persistence_.reset();
+    if (options_.land) {
+        if (const auto constants = data::load_document(filesystem, "data/xml/gameconstants.xml")) {
+            if (const auto* tag = presentation_constants::last_child(&constants.value(), "Override_Death_Persistence_Duration")) {
+                data::tag_trace::used(*tag);
+                infantry_death_persistence_ = presentation_constants::number<double>(tag->raw_text);
+            }
+        }
+    }
     const auto exists = [&](const std::string& path) { return static_cast<bool>(filesystem.stat(path)); };
     const auto clip_counts = [&](const std::string& model, const std::string& anim_override) {
         std::string counts = "{";
@@ -101,7 +118,7 @@ void LiveSessionView::prepare_clips(const vfs::Vfs& filesystem, const data::Cata
             std::string row = "{\"type\": " + json(type) + ", \"model\": " + json(model) + ", \"clips\": "
                 + (model.empty() ? std::string("null")
                                  : clip_counts(model, tag_text(object.value(), options_.land ? "Land_Model_Anim_Override_Name" : "Space_Model_Anim_Override_Name")));
-            const auto clone_type = death_clone_of(object.value());
+            const auto clone_type = death_clone_of(object.value(), land_infantry(object.value(), options_.land));
             row += ", \"death_clone\": " + (clone_type ? json(*clone_type) : std::string("null"));
             if (clone_type) {
                 if (auto clone = catalog.resolve(*clone_type, data::Category::game_object)) {
@@ -128,9 +145,10 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
     // Its type by the Death_Clone rule, its Specific_Death_Anim_Type clip (UA-08).
     auto object = catalog.resolve(unit_type, data::Category::game_object);
     if (!object) return std::nullopt;
-    const auto clone_type = death_clone_of(object.value());
+    const bool infantry = land_infantry(object.value(), options_.land);
+    const auto clone_type = death_clone_of(object.value(), infantry);
     if (!clone_type) return std::nullopt;
-    auto clone = catalog.resolve(*clone_type, data::Category::game_object);
+    auto clone = *clone_type == unit_type ? std::move(object) : catalog.resolve(*clone_type, data::Category::game_object);
     std::string status = "ready";
     std::string clip_type(animation::clip_type_names[animation::clip_types::die]);
     bool removed = false;
@@ -175,8 +193,9 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
         }
         death.playback.blend_ticks = static_cast<std::uint32_t>(
             animation::seconds_to_ticks(0.5, tactical::logical_frames_per_second).value_or(0U));
+        const double type_persistence = seconds_tag(clone.value(), "Death_Persistence_Duration", -1.0);
         const double persistence = options_.death_persistence.value_or(
-            seconds_tag(clone.value(), "Death_Persistence_Duration", -1.0));
+            infantry ? infantry_death_persistence_.value_or(type_persistence) : type_persistence);
         if (persistence >= 0.0) {
             death.playback.persistence_ticks = animation::seconds_to_ticks(persistence, tactical::logical_frames_per_second);
         }

@@ -210,7 +210,15 @@ void fragment() { ALBEDO = vec3(1.0, 0.0, 0.0); }
     constexpr std::string_view alpha_tested = R"GODOT(
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_opaque;
-void fragment() { ALBEDO = vec3(0.0, 1.0, 0.0); ALPHA = 1.0; ALPHA_SCISSOR_THRESHOLD = 0.5; }
+// The form a translated alpha-tested material takes: the exact comparison is the discard and the scissor write keeps
+// the material in the opaque pass, so its survivors write colour and depth.
+void fragment() {
+    vec4 stage = vec4(0.0, 1.0, 0.0, 1.0);
+    ALBEDO = stage.rgb;
+    ALPHA = stage.a;
+    ALPHA_SCISSOR_THRESHOLD = 0.0;
+    if (!(stage.a > 128.0 / 255.0)) discard;
+}
 )GODOT";
     constexpr std::string_view transparent = R"GODOT(
 shader_type spatial;
@@ -325,7 +333,7 @@ void fragment() {
     const std::vector<sim::RenderInstance> full{
         {101, 1, runtime_transform(-440)},
         {102, 1, runtime_transform(-220)}, {103, 2, runtime_transform(-220, 2)},
-        {104, 3, runtime_transform(0)},
+        {104, 3, runtime_transform(0)}, {109, 2, runtime_transform(0, 4)},
         {105, 1, runtime_transform(220)}, {106, 3, runtime_transform(220, 2)},
         {107, 1, runtime_transform(440)}, {108, 4, runtime_transform(440, 2)},
     };
@@ -342,7 +350,7 @@ void fragment() {
         std::make_shared<const sim::RenderSnapshot>(4, std::move(replaced)));
     runtime_lifecycle_snapshots_.push_back(snapshots_.front());
     const std::string runtime_identity =
-        "eawr-renderer-overlap-v2:opaque,alpha-tested,transparent,post:lifecycle-v1";
+        "eawr-renderer-overlap-v3:opaque,alpha-tested,transparent,post:lifecycle-v1";
     scene_hash_ = hash_bytes(std::as_bytes(std::span(runtime_identity)));
     return true;
 }
@@ -376,8 +384,12 @@ bool ViewerHost::verify_runtime_capture(const CaptureResult& capture) {
             if (pixel.r > 0.55F && pixel.b > 0.55F && pixel.g < 0.30F) ++lane_colours[lane][4];
         }
     }
+    // Lane 2 draws a transparent blue quad behind an alpha-tested green one: the tested survivors write depth, so the
+    // blue behind them is rejected and the lane shows green only. The perspective offset between the two quads leaves a
+    // thin blue sliver along their edges, so blue must stay under a twentieth of the green samples; a tested material
+    // that did not write depth would blend blue over the whole quad.
     const bool distinct = lane_colours[0][0] >= 4 && lane_colours[1][1] >= 4
-        && lane_colours[2][2] >= 4;
+        && lane_colours[2][1] >= 4 && lane_colours[2][2] * 20 < lane_colours[2][1];
     runtime_overlap_verified_ = lane_colours[3][3] >= 4;
     runtime_post_dependency_verified_ = lane_colours[4][4] >= 4
         && lane_colours[4][0] >= 4;

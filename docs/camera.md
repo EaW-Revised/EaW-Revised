@@ -32,7 +32,8 @@ distance. Each frame the live distance approaches the target with
 to `Distance_Min/Max`. A nonpositive smooth time snaps. The live distance is
 mapped back through the distance curve before evaluating `Pitch_Spline` or the
 `Pitch_Per_Zoom_Unit`, `Pitch_When_Zoomed_In`, and `Pitch_Zoom_Begin_Fraction`
-rule. The same live distance sets pan speed between `Tactical_Min/Max_Scroll_Speed`.
+rule. The same live distance sets the held-key pan rate: `Tactical_Max_Scroll_Speed` x 0.03 x distance / 100 per second
+(the original's scroll law, [pan rate](behaviour/tactical-camera-input.md#pan-rate-the-originals-scroll-law-debug-build)).
 
 Keyboard and edge pan share a velocity in screen axes. Held input requests the
 authored pan speed; its velocity approaches that request with the same
@@ -55,8 +56,8 @@ formulas are project policy because the original game's easing curve is unknown.
 A binding table may carry `pan_speed_scale`, a project gain on the requested pan
 speed of held keys, edge scroll and push scroll. Ramp and release times do not change,
 so travel and coast scale by the same factor at any frame rate. The committed land map
-table sets 0.5 after the owner's feel check (2026-09-25: land panning was twice too
-fast); the space table leaves it out, which is 1. The Alt drag is a displacement and
+table no longer sets one (it was 0.5 after the owner's 2026-09-25 feel check, a correction for
+the earlier distance-interpolated rule; the retail rate replaced it) (legacy EAWR-9386); absent is 1. The Alt drag is a displacement and
 keeps its screen-matched scale. The XML values themselves are not edited.
 
 The map cameras follow the FoC middle-button law (PI-9, runtime check RO-7 for rotate-drag fidelity).

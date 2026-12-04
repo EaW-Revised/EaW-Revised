@@ -56,9 +56,16 @@ template <> struct Fields<::eawr::sim::galactic::BattleJoin> {
     }
 };
 
+template <> struct Fields<::eawr::sim::galactic::BattleReady> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.seat, v.ready);
+    }
+};
+
 template <> struct Fields<::eawr::sim::galactic::BattleRoleChoice> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.conflict, v.first_player, v.second_player, v.started_tick, v.deadline_tick, v.resolved, v.joins);
+        a(v.conflict, v.first_player, v.second_player, v.started_tick, v.deadline_tick, v.resolved, v.joins,
+          v.ready_deadline_tick, v.ready_resolved, v.ready);
     }
 };
 

@@ -4,6 +4,7 @@
 
 #include "eawr/presentation/render_thread_request.hpp"
 #include "eawr/presentation/ui/settings.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
 #include "eawr/presentation/ui/text_file.hpp"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -358,7 +360,7 @@ void test_selection_hotkeys() {
     {
         // #9031 KM-B3: E (RETREAT) has no consumer in this build, so it reserves nothing.
         auto freed = settings;
-        expect(ui::selection_chord_usable("E") && ui::selection_chord_usable("F") && ui::selection_chord_usable("B")
+        expect(ui::selection_chord_usable("E") && ui::selection_chord_usable("F") && !ui::selection_chord_usable("B")
             && ui::set_selection_key(freed, 0, "E"), "rows without a consumer reserve nothing");
     }
     expect(!ui::set_selection_key(settings, 0, "Q"), "duplicate binding rejected");
@@ -803,9 +805,12 @@ void test_camera_keys() {
     const auto old = ui::parse_settings("eawr-settings 1\nvideo.vsync=0\naudio.master=81\n");
     expect(!old.settings.camera_wasd && !old.settings.video.vsync && old.settings.audio.master_percent == 81,
            "ST-K3: missing preset adds only its default");
-    expect(ui::project_key_for("IDC_EDIT_ATTACK", true) == "X"
-        && ui::project_key_for("IDC_EDIT_STOP", true) == "V"
-        && ui::project_key_for("IDC_EDIT_WAYPOINT", true) == "U", "ST-K3: keyboard help uses moved keys");
+    {
+        ui::PlayerSettings preset;
+        preset.camera_wasd = true;
+        expect(ui::effective_key_text(preset, "ATTACK") == "X" && ui::effective_key_text(preset, "STOP") == "V"
+            && ui::effective_key_text(preset, "WAYPOINT") == "U", "ST-K3: keyboard help uses moved keys");
+    }
     for (const auto& move : ui::camera_key_moves) {
         expect(ui::camera_command_key(move.retail, false) == move.retail
             && ui::camera_command_key(move.retail, true) == '\0'
@@ -931,7 +936,7 @@ void test_round_trip() {
                && ui::battle_audio_voice_pool(4) == 256 && ui::battle_audio_voice_pool(0) == ui::battle_audio_default_voices
                && ui::battle_audio_voice_pool(-1) == ui::battle_audio_default_voices && ui::battle_audio_voice_pool(9) == ui::battle_audio_default_voices,
            "the battle sound channel choices map to 32/64/128/256 and the default");
-    for (const auto [old_value, expected] : {std::pair{5, 3}, std::pair{6, 4}}) {
+    for (const auto& [old_value, expected] : {std::pair{5, 3}, std::pair{6, 4}}) {
         const auto loaded_old = ui::parse_settings("eawr-settings 1\ngameplay.battle_audio_voices=" + std::to_string(old_value) + "\n");
         expect(loaded_old.settings.gameplay.battle_audio_voices == expected
                    && ui::battle_audio_voice_pool(old_value) == ui::battle_audio_voice_pool(expected),
@@ -1095,13 +1100,70 @@ void test_option_status() {
     }
     const ui::OptionStatus* gamma = ui::find_option_status("IDC_GAMMA_SLIDER");
     expect(gamma != nullptr && !gamma->honoured, "an unbuilt option is refused");
+    // #9031 PR 3 (KM-B3, KM-B1): a key row is editable when its command has a consumer that reads the map; the rest say why not.
     const ui::OptionStatus* key = ui::find_option_status("IDC_EDIT_SELECT_ALL");
-    expect(key != nullptr && !key->honoured, "ST-K1: key edit boxes are read-only");
+    expect(key != nullptr && key->honoured && key->reason.empty(), "ST-K1: a key row with a consumer is editable");
+    for (const char* editable : {"IDC_EDIT_GUARD", "IDC_EDIT_DEPLOY", "IDC_EDIT_WEAKEN", "IDC_EDIT_TACTICAL_OVERVIEW", "IDC_EDIT_TOGGLE_INTERFACE"}) {
+        const ui::OptionStatus* status = ui::find_option_status(editable);
+        expect(status != nullptr && status->honoured, std::string("editable row: ") + editable);
+    }
+    for (const char* refused : {"IDC_EDIT_SELECT_LIKE", "IDC_EDIT_SCROLL_UP", "IDC_EDIT_RETREAT", "IDC_EDIT_IP", "IDC_EDIT_NOPE"}) {
+        const ui::OptionStatus* status = ui::find_option_status(refused);
+        expect(status != nullptr && !status->honoured && !status->reason.empty(), std::string("refused row with a reason: ") + refused);
+    }
+    expect(ui::find_option_status("IDC_EDIT_SCROLL_UP")->reason == ui::key_row_reason_camera
+        && ui::find_option_status("IDC_EDIT_SELECT_LIKE")->reason == ui::key_row_reason_unused, "the reason names the cause");
+    const ui::OptionStatus* restore = ui::find_option_status("IDC_RESTORE_DEFAULTS");
+    expect(restore != nullptr && restore->honoured, "KM-M4: Restore (IDC_RESTORE_DEFAULTS) works");
     expect(ui::find_option_status("IDC_OK") == nullptr && ui::find_option_status("IDC_STATIC") == nullptr,
            "buttons and labels have no status");
-    expect(ui::project_key_for("IDC_EDIT_SELECT_ALL") == "Ctrl+A" && ui::project_key_for("IDC_EDIT_GROUP_7_SELECT") == "7"
-               && ui::project_key_for("IDC_EDIT_STOP") == "S" && ui::project_key_for("IDC_EDIT_SPRINT").empty(),
-           "ST-K2: the keyboard page shows the project's keys, blank where there is none");
+    {
+        // ST-K2: the page shows the effective key of each command, from the key map (the retired key_facts list is gone).
+        const ui::PlayerSettings none;
+        expect(ui::effective_key_text(none, "SELECT_ALL") == "Ctrl+A" && ui::effective_key_text(none, "GROUP_7_SELECT") == "7"
+                   && ui::effective_key_text(none, "STOP") == "S" && ui::effective_key_text(none, "SPRINT") == "Ctrl+N"
+                   && ui::effective_key_text(none, "SELECT_LIKE").empty() && ui::effective_key_text(none, "NOPE").empty(),
+               "ST-K2: the keyboard page shows the keys a row with a consumer answers to, blank for one without");
+    }
+}
+
+void test_camera_mouse_settings() {
+    const ui::OptionStatus* simplified = ui::find_option_status("IDC_SIMPLIFIED_FACTION_COLORS");
+    expect(simplified && simplified->honoured, "#9031: simplified faction colours are selectable");
+    ui::PlayerSettings colours;
+    colours.gameplay.simplified_faction_colours = true;
+    expect(ui::parse_settings(ui::serialize_settings(colours)).settings.gameplay.simplified_faction_colours,
+           "#9031: simplified faction colours persist");
+    // #9031: four of the five camera mouse controls are honoured; alternate mouse says why it is not.
+    for (const char* control : {"IDC_SCROLL_SPEED_SLIDER", "IDC_ABSOLUTE_SCROLLING", "IDC_RIGHT_BUTTON_SCROLL",
+                                "IDC_BOTH_MOUSE_BUTTONS_ROTATE"}) {
+        const ui::OptionStatus* status = ui::find_option_status(control);
+        expect(status != nullptr && status->honoured && status->reason.empty(), std::string("#9031: honoured: ") + control);
+    }
+    const ui::OptionStatus* alternate = ui::find_option_status("IDC_ALTERNATE_MOUSE_CONTROLS");
+    expect(alternate != nullptr && !alternate->honoured && alternate->reason.find("alternate") != std::string_view::npos,
+           "#9031: alternate mouse stays disabled with its own reason");
+    // The retail defaults (ST-G1, debug build): absolute on, the others off; scroll 1.0 at the middle stop.
+    const ui::GameplaySettings defaults;
+    expect(defaults.absolute_scrolling && !defaults.right_button_scroll && !defaults.both_buttons_rotate
+               && !defaults.alternate_mouse && defaults.scroll_speed() == 1.0,
+           "#9031: the retail defaults of the camera mouse options");
+    // Every stop maps to its scale and each choice round-trips through the settings file (the keys are the only save impact).
+    for (int stop = 0; stop < ui::scroll_stop_count; ++stop) {
+        ui::PlayerSettings changed;
+        changed.gameplay.scroll_stop = stop;
+        changed.gameplay.absolute_scrolling = stop % 2 == 0;
+        changed.gameplay.right_button_scroll = stop % 3 == 0;
+        changed.gameplay.both_buttons_rotate = stop % 4 == 0;
+        const ui::SettingsLoad loaded = ui::parse_settings(ui::serialize_settings(changed));
+        expect(loaded.settings.gameplay.scroll_stop == stop
+                   && loaded.settings.gameplay.absolute_scrolling == (stop % 2 == 0)
+                   && loaded.settings.gameplay.right_button_scroll == (stop % 3 == 0)
+                   && loaded.settings.gameplay.both_buttons_rotate == (stop % 4 == 0),
+               "#9031: the camera mouse choices round-trip at stop " + std::to_string(stop));
+        expect(std::abs(changed.gameplay.scroll_speed() - stop * ui::scroll_speed_maximum / (ui::scroll_stop_count - 1)) < 1e-12,
+               "#9031: stop " + std::to_string(stop) + " maps to its scale");
+    }
 }
 
 void test_galactic_speed_setting() {
@@ -1461,6 +1523,7 @@ int main() {
     test_clamping();
     test_option_status();
     test_galactic_speed_setting();
+    test_camera_mouse_settings();
     test_particle_detail_setting();
     test_resolution_choices();
     test_window_placement();

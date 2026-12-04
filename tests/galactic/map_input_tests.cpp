@@ -1,8 +1,10 @@
 #include "galactic/map_input.hpp"
+#include "galactic/galactic_surface_lod.hpp"
 #include "galactic/space_proof_route.hpp"
 #include "galactic/fleet_panels.hpp"
 #include "galactic/fleet_traits.hpp"
 #include "galactic/hero_map_bar.hpp"
+#include "galactic/hud_layers.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/sim/galactic/session.hpp"
@@ -845,6 +847,15 @@ void published_discovery_is_player_specific() {
     assert(observer_discovery(*snapshot, 99, 101) == std::optional(false));
 }
 // WGUI-05/60/62: the per-planet alternate and the per-surface draw decision.
+void galactic_upload_selects_lod_and_preserves_alternates() {
+    assert(surface_uploaded("Always", 1));
+    assert(!surface_uploaded("Planet_ALT0_LOD0", 1));
+    assert(surface_uploaded("Planet_ALT0_LOD1", 1));
+    assert(surface_uploaded("Planet_ALT1_LOD1", 1));
+    assert(surface_uploaded("Planet_LOD1_ALT2", 1));
+    assert(!surface_uploaded("Planet_ALT2_LOD2", 1));
+}
+
 void undiscovered_planets_show_only_the_grid_shell() {
     PlanetShellInput art;
     art.galaxy_planet = true; art.has_shell = true; art.world_layer = true;
@@ -1154,6 +1165,30 @@ void hero_strip_shows_every_hero_in_rows() {
         assert(std::abs(first.y - 29.9 * space.scale) < space.scale);
     }
 }
+// #9375: the galaxy hero bar draws the frame art of the variant for the icons of its first row; the art has one
+// variant per count up to the last authored, and a data set without frame art draws none.
+void hero_bar_frame_art_variant_follows_the_count() {
+    namespace ui = eawr::presentation::ui;
+    ui::HudHeroFrame frame = two_row_hero_frame();
+    assert(ui::hero_frame_variant(frame, 5) == 0); // no art: variant 0, nothing to draw
+    frame.meshes.resize(6);
+    for (auto& variant : frame.meshes) variant.push_back({});
+    assert(ui::hero_frame_variant(frame, 0) == 0);
+    for (std::size_t count = 1; count <= 6; ++count) assert(ui::hero_frame_variant(frame, count) == count - 1);
+    // Past the last authored variant the art stays at it (the rows below the first have no art of their own).
+    for (const std::size_t count : {7U, 8U, 11U, 12U, 50U}) assert(ui::hero_frame_variant(frame, count) == 5);
+    // A mod whose frame carries fewer variants clamps to its own last.
+    frame.meshes.resize(3);
+    assert(ui::hero_frame_variant(frame, 8) == 2 && ui::hero_frame_variant(frame, 2) == 1);
+}
+// #9387: the droid's notification bubble sits below every hover card and tooltip of the galaxy HUD, whatever order the
+// nodes were added in (one layer table, hud_layers.hpp).
+void galaxy_overlay_layers_put_tooltips_above_the_advisor() {
+    namespace layer = eawr::viewer::galactic::hud_layer;
+    assert(layer::advisor_popup < layer::hover_card);
+    assert(layer::advisor_popup < layer::tooltip);
+    assert(layer::hover_card < layer::tooltip);
+}
 void scheduled_hero_map_uses_published_frames() {
     namespace gc = eawr::sim::galactic;
     struct Look { bool named_hero{}; std::string icon; bool hero{named_hero}; std::int64_t hero_rank{25}; };
@@ -1335,10 +1370,13 @@ int main() {
     hero_map_collection_is_local_stable_and_live();
     hero_map_order_follows_retail_slots();
     hero_strip_shows_every_hero_in_rows();
+    hero_bar_frame_art_variant_follows_the_count();
+    galaxy_overlay_layers_put_tooltips_above_the_advisor();
     selection_and_caller_gates(); deferred_revalidation(); navigation_and_heroes();
     rectangle_and_widget_drop_order(); wheel_radar_and_typed_commands();
     inward_refocus_immediately_focuses();
     published_discovery_is_player_specific();
+    galactic_upload_selects_lod_and_preserves_alternates();
     undiscovered_planets_show_only_the_grid_shell();
     shell_decisions_follow_models_and_discovery();
     fleet_panels_follow_the_retail_layouts();

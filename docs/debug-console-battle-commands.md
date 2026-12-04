@@ -10,14 +10,27 @@ commands (replay header tag 21); a single-player skirmish permits them from the 
 | Command | Aliases | Arguments | Effect |
 |---|---|---|---|
 | `money` | `cash` | `<amount> [faction=me]` | Adds credits to a faction's ledger. The amount is a whole number above zero (a credit grant has no negative form). |
-| `spawn` | `su` | `<type> [count=1] [faction=me] [x y / cursor / camera]` | Creates units at a point, the cursor by default. At most 50 per command; the objects stand in a centred grid, 250 world units apart. Space battles only. Only types the factory can create are offered. |
+| `spawn` | `su` | `<type> [count=1] [faction=me] [x y / cursor / camera]` | Creates units at a point, the cursor by default. At most 50 per command; the objects stand in a centred grid, 250 world units apart. Space battles only. Only types the factory can create are offered, whatever the faction: a Rebel player can spawn an Imperial ship and the other way round. |
 | `kill` | `destroy` | `[sel / id=sel] [-silent]` | Destroys the selected or named unit: damage far beyond any hull, so it dies as in combat. `-silent` removes it with no death. |
-| `reveal` | `fow` | `[faction=me]` | Reveals the whole map to a faction for the rest of the battle. Land battles take it too. |
+| `reveal` | `fow` | `[on / off] [faction=me]` | `on` (the default; also `true`, `1`) reveals the whole map to a faction. `off` (also `false`, `0`) puts the faction's own fog back: every cell its own units hold shows and no other does, with no extra revealed cell; a cell of a lost unit that was still fading is fogged at once. `reveal` again re-reveals. The word may stand before or after the faction. Land battles take it too. |
 | `speed` | `sp` | `<factor>` | Sets the battle speed: 0.33, 0.67, 1, 1.5, 2 or 4 times. Presentation only; nothing is queued. |
 
 Names come from the loaded content: factions as `me`, `p<N>` or the faction's own name; types by their name; units by the
 numeric id of a unit the local player can see (`sel` is the current selection). `spawn` and `kill` accept a unit the
 selection holds only while it is visible.
+
+A spawned unit is simulated, selectable, controllable and drawn like any other, for any owner and any type: no faction
+or purchase-row gate sits on the spawn or draw path. Cross-faction spawn is allowed: an Imperial type for a Rebel player and the reverse, in any mod chain. Each created entity
+(a squadron's craft included) carries the console's own script reference in the journalled order, and every peer's viewer
+reads it from the snapshot and gives that entity a model in the frame it first appears, outside the per-frame arrival budget; godot.log carries one
+`console spawn drawn` line per model slot grown for it. A type the loaded content has no model for still spawns, and the
+console says so on the `Sent to the battle` line (`No model for this type in the loaded content, so it is simulated but
+not drawn`). The demand belongs to the spawned entity alone, so a later purchase of the same type from a build menu is gated
+as usual (purchase row and arrival budget). Because the mark rides in the journalled order, a spawn typed by one peer of a LAN
+battle is drawn on every peer, and a replay of the journal draws it too.
+
+`reveal` and `reveal off` are one replay command (opcode 21, mode word 0 or 1, [replay format](replay-format.md)), recorded and
+replayed like the other debug commands; a battle inside a campaign takes them through the same console once it is attached.
 
 A command that cannot run says why with the console's error keys; a creation the factory cannot make (a type that is not
 spawnable, a faction with no ledger) is rejected in the battle log and never ends the battle.

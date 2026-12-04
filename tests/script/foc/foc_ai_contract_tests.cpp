@@ -203,6 +203,19 @@ std::shared_ptr<Host> make_tactical_host() {
         goal.id = goal_id;
         return engine.select_units(player, goal, potential);
     }
+    bool EngineContractAccess::selection_on_object(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
+        sim::EntityId object) {
+        player.sync.set_seed(seed);
+        Target target;
+        target.id = 77;
+        target.object = object;
+        target.name = "OBJECT_" + std::to_string(object);
+        engine.targets_[target.id] = target;
+        Goal goal;
+        goal.id = 1;
+        goal.target = target.id;
+        return engine.select_units(player, goal, potential);
+    }
     const PlayerAi& EngineContractAccess::checked_player(const Engine& engine, tactical::PlayerId id) {
         const auto* player = engine.player_ai(id);
         if (!player) throw std::runtime_error("synthetic AI player missing");
@@ -2407,6 +2420,7 @@ int main(int argc, char** argv) {
     object_presentation_calls();
     special_weapon_attachment();
     selection_team_starts();
+    selection_escort_team_needs();
     threat_grid();
     unit_ai_grid_admission();
     shared_view_prepass();

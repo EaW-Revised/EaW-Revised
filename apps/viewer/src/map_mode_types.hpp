@@ -9,11 +9,15 @@
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/sim/tactical/retreat.hpp"
 #include "attract_camera.hpp"
+#include "battlecam_auto_fov.hpp"
 #include "battlecam_chase.hpp"
+#include "battlecam_lag.hpp"
+#include "battlecam_pose_guard.hpp"
 #include "battlecam_rotation_filter.hpp"
 #include "battlecam_selection.hpp"
 #include "battlecam_shots.hpp"
 #include "battlecam_tec.hpp"
+#include "interface_switch.hpp"
 #include "land_battle_scene.hpp"
 #include "land_overlay_view.hpp"
 #include "land_deploy_zone_view.hpp"
@@ -52,6 +56,7 @@ struct MapMode::State final {
     ~State();
 
     Options options;
+    float mesh_detail{1.0F};
     godot::Node3D* pointer_host{};
     bool pointer_blocked{};
     struct ReadyLoad;
@@ -77,12 +82,14 @@ struct MapMode::State final {
     std::unique_ptr<LandDeployZoneView> land_deploy_zones; // #7190: the legal ground while a company is dragged
     std::vector<sim::RenderInstance> land_static_instances;
     std::vector<std::string> land_pose_trace;
+    std::vector<std::string> land_pad_trace; // #7192: structure and capture-point owner/drawn rows
     std::uint64_t land_deploy_zone_frames{}; // #7190: frames a company drag drew the legal ground, and the most rings drawn
     std::size_t land_deploy_zone_rings{};
     std::vector<LandDeployZoneView::Ring> land_deploy_cache; // the rings of the drag in progress, rebuilt at its start and once a second
     bool land_deploy_dragging{};
     std::uint64_t land_deploy_cache_tick{};
     std::optional<std::uint64_t> land_trace_tick;
+    std::optional<std::uint64_t> land_pad_trace_tick;
     // Report counters (#5835 PR2): member-ticks that showed the ATTACK / ATTACKIDLE clip, counted once per presented tick.
     std::uint64_t land_attack_samples{}, land_attack_idle_samples{};
     std::optional<std::uint64_t> land_clip_tick;
@@ -117,6 +124,9 @@ struct MapMode::State final {
     // #82: the local player's selection and orders on the live session; declared after the
     // session, the population and the space view, so it goes first.
     std::unique_ptr<BattleInput> battle;
+    // The multiplayer roster's detail panel: toggled by each new TOGGLE_PLAYER_LIST press (display only, never saved).
+    bool roster_panel_open{};
+    std::uint64_t roster_presses_seen{};
     bool story_controls_locked{};
     // #80: the live battle's shots, hits and explosions; released with the population, declared
     // after the session it reads.
@@ -242,6 +252,13 @@ struct MapMode::State final {
     std::map<sim::EntityId, AttractSample> attract_baseline;
     bool hud_faction_given{};
     std::unique_ptr<TacticalHud> hud;
+    // TOGGLE_INTERFACE: follows the process-wide switch into hud; reset before hud (~State).
+    struct HudInterfaceFollower final : InterfaceFollower {
+        explicit HudInterfaceFollower(State& owner) : owner_(owner) {}
+        void follow_interface(bool hidden) override;
+        State& owner_;
+    } hud_interface_follower{*this};
+    InterfaceSwitch::Subscription interface_follow;
     // The in-game menu (MNU-19): built on first use under the battle's host, as a game_menu page of
     // the options screen. The pointer is only trusted while its instance id is valid.
     EawrOptionsScreen* game_menu{};
@@ -316,7 +333,7 @@ struct MapMode::State final {
     // #425, #454, #530: the command bar's card slots (the selection's unit cards, or the station's
     // build buttons while it is the production object, PU-60) and the ability bar.
     void sync_cards();
-    std::optional<bool> hud_shortcut_wasd;
+    std::optional<std::string> hud_shortcut_keys; // the order shortcuts the command bar shows (#9031: the effective keys)
     // The unit tables' type names by session type ID (filled once).
     void fill_type_names();
     // #530 (PU-63 to PU-68): the build queue, credits, pool pane and population from the local
@@ -343,6 +360,7 @@ struct MapMode::State final {
     [[nodiscard]] bool begin_movie_shot(const LiveSessionView::VisibleUnit& subject);
     [[nodiscard]] std::optional<AttractCameraPose> movie_pose(const LiveSessionView::VisibleUnit& subject) const;
     [[nodiscard]] std::optional<float> movie_fov() const;
+    [[nodiscard]] std::optional<float> movie_roll() const; // BCAM-29: authored roll, radians
     void enter_unit_preview();
     void set_movie_mode(bool on, bool immediate = false);
     void advance_movie(double delta);
@@ -360,12 +378,21 @@ struct MapMode::State final {
     struct MovieHardpoint final { std::uint32_t fire_bone{}, attachment_bone{}; sim::EntityId target{}; };
     std::optional<MovieHardpoint> movie_hardpoint;
     sim::EntityId movie_frigate_target{};
+    // BCAM-30: the hardpoint shot's automatic field of view. `movie_base_fov` is the game's field of view when the shot began;
+    // the hardpoint view (distance, target box half-extent length) is written by each pose and read by the fov of that frame.
+    mutable BattlecamAutoFov movie_auto_fov;
+    float movie_base_fov{BattlecamAutoFov::fallback_degrees};
+    mutable float movie_hardpoint_distance{}, movie_hardpoint_extent{};
     std::array<std::array<float, 3>, 3> movie_tec_rotation{};
     std::array<float, 3> movie_anchor{};
     double movie_elapsed{};
+    std::uint32_t movie_shake_seed{}; // BCAM-25: drawn from movie_random (presentation only) at each shot start
     // #6563: the battlecam's low-passed subject rotation (battlecam_rotation_filter.hpp). `mutable`: movie_pose is a pure
     // read of the frame's poses; the filter is the camera's own frame-to-frame state, committed once per frame.
     mutable BattlecamRotationFilter movie_rotation_filter;
+    BattlecamPoseGuard movie_pose_guard; // K1204b: the last good pose of the shot (battlecam_pose_guard.hpp)
+    mutable BattlecamLag movie_lag; // BCAM-24: smoothed camera position of the current shot; reset at each shot start
+    mutable BattlecamOvershoot movie_overshoot; // BCAM-27: look-ahead history of the aim point; reset at each shot start
     mutable sim::EntityId movie_rotation_subject{};
     double movie_rotation_dt{}; // this frame's presentation step for the filter; 0 while the battle is paused
     bool movie_key_down{}, movie_tab_down{};

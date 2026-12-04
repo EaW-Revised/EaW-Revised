@@ -46,6 +46,14 @@ not retail shader source):
 | CEM-12E | Gamma transforms use absolute RGB before the power. Filmic output first subtracts 0.004 and floors at zero, then maps each component x with `x * (6.2*x + 0.5) / (x * (6.2*x + 1.7) + 0.06)`. Output is stored-value RGB. The standard stored-ALBEDO writer marker remains so the renderer can apply its established Compatibility-backend transfer compensation. |
 | CEM-12F | Unauthored defaults: gamma 2.2, pi 3.1415, light/ambient/fill factors 20/3/5, luminance weights (0.299,0.587,0.114), saturation 0.3, cloud rate 0.0025, atmosphere (0,0,0,1), power 4.5 and city RGB (1,1,1). Named normal/cloud/cloud-normal bindings are required; unread Emissive, Diffuse, Specular and base alpha do not add terms. |
 
+CEM-12 alias (legacy EAWR-9493): the engine loads the mounted compiled effect for the name a model carries. A mod that ships its
+own compiled `Planet` effect as a byte-identical copy of its `Planet_Deathstar` effect therefore draws every model that
+names `Planet.fx` with this family (the Remake 4.0 skirmish map Korriban places a `Planet.fx` planet whose parameters
+include CloudNormalTexture, Atmosphere and CityColor, and both mod effects are the same file). The environment compares
+the two mounted effects by content hash (`scene::compiled_effect_alias`) and routes a `Planet.fx` backdrop surface as
+`Planet_Deathstar.fx` only when they are equal. Stock content has no `Planet_Deathstar` effect and keeps the `Planet.fx`
+route (CEM-13). No model, map, planet or mod name is read; the decision is the mounted content's.
+
 The generic selector also admits this qualified family for explicit unit previews
 and ordinary props. Background placements remain environment-owned, and the
 existing catalog marker exclusion still applies. Clock admission stays in the

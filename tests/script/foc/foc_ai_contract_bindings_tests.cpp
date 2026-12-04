@@ -4313,6 +4313,7 @@ void ai_difficulty_levels() {
 void battle_object_bindings() {
     namespace math = eawr::sim::math;
     World world;
+    world.host->setup.sfx_event_names = std::make_shared<const std::set<std::string>>(std::set<std::string>{"GUI_TEXT_HINT_SFX"});
     foc::AiType capture; capture.type_id = 2; capture.name = "CAPTURE"; capture.capture_point = true;
     foc::AiType spawner; spawner.type_id = 3; spawner.name = "SPAWNER"; spawner.spawns_squadrons = true;
     world.host->setup.content.types.push_back(capture);
@@ -4345,8 +4346,8 @@ void battle_object_bindings() {
         function BoneTwo(boned) boned.Get_Bone_Position('root', 'x') end
         function BoneDead(dead) bone_dead = dead.Get_Bone_Position('root') == nil end
         function Valid(ship, cap, spawn)
-            sfx_one = ship.Play_SFX_Event('Some_Event') == nil
-            sfx_two = ship.Play_SFX_Event('Some_Event', 2.5) == nil
+            sfx_one = ship.Play_SFX_Event('GUI_Text_Hint_SFX') == nil
+            sfx_two = ship.Play_SFX_Event('GUI_Text_Hint_SFX', 2.5) == nil
             done = true
         end
         function Dead(dead)
@@ -4356,6 +4357,7 @@ void battle_object_bindings() {
             done = true
         end
         function Planet(ship) ship.Get_Planet_Location() end
+        function SfxMissing(ship) ship.Play_SFX_Event('Revised_Only') end
         function SfxNone(ship) ship.Play_SFX_Event() end
         function SfxThree(ship) ship.Play_SFX_Event('A', 1, 2) end
         function SfxName(ship) ship.Play_SFX_Event(7) end
@@ -4386,7 +4388,7 @@ void battle_object_bindings() {
     const auto cap = auth::Value{auth::Handle{foc::handle_game_object, 11}};
     const auto spawn = auth::Value{auth::Handle{foc::handle_game_object, 12}};
     const auto dead = auth::Value{auth::Handle{foc::handle_game_object, 9999}};
-    struct Outcome { std::uint64_t instance{}; std::vector<auth::ScriptDiagnostic> diagnostics; std::vector<std::string> verbs; };
+    struct Outcome { std::uint64_t instance{}; std::vector<auth::ScriptDiagnostic> diagnostics; std::vector<std::string> verbs; std::vector<auth::ScriptCommand> presentation; };
     const auto call = [&](const char* name, auth::ValueList arguments) {
         Outcome outcome; outcome.instance = next_instance++;
         expect(scripts.value().create_instance(outcome.instance, "BATTLE.LUA").has_value(), "TL-04: call instance");
@@ -4398,6 +4400,8 @@ void battle_object_bindings() {
         if (auto report = scripts.value().service(executor)) {
             outcome.diagnostics = report.value().diagnostics;
             for (const auto& command : report.value().commands) outcome.verbs.push_back(command.verb);
+            for (const auto& command : report.value().presentation) outcome.verbs.push_back(command.verb);
+            outcome.presentation = report.value().presentation;
         } else expect(false, "TL-04: the call is serviced");
         return outcome;
     };
@@ -4416,8 +4420,25 @@ void battle_object_bindings() {
     const auto valid = call("Valid", {ship, cap, spawn});
     expect(valid.diagnostics.empty() && flag(valid, "sfx_one") && flag(valid, "sfx_two") && flag(valid, "done"),
         "TL-05: Play_SFX_Event takes a name and an optional number, answers nothing and notes nothing");
+    expect(valid.verbs == std::vector<std::string>{std::string(foc::verb_presentation_call), std::string(foc::verb_presentation_call)},
+        "TL-05: valid calls stage presentation requests");
+    if (valid.presentation.size() == 2) {
+        const auto& first = valid.presentation[0].arguments;
+        const auto& second = valid.presentation[1].arguments;
+        expect(first.size() == 6 && second.size() == 7
+            && std::get<std::string>(first[1].data) == "GUI_Text_Hint_SFX"
+            && std::get<std::string>(first[5].data) == "10"
+            && std::get<std::string>(second[6].data) == std::to_string(std::uint64_t{0x4004000000000000ULL}),
+            "TL-05: presentation request retains event, source and optional volume");
+    }
+    const auto missing1 = call("SfxMissing", {ship});
+    const auto missing2 = call("SfxMissing", {ship});
+    expect(missing1.diagnostics.size() == 1 && missing2.diagnostics.size() == 1
+        && missing1.diagnostics.front().message == missing2.diagnostics.front().message
+        && missing1.diagnostics.front().message.find("unknown sound event") != std::string::npos
+        && missing1.verbs.empty() && missing2.verbs.empty(), "TL-05: an event excluded from identity raises the same error twice");
     const auto dead_call = call("Dead", {dead});
-    expect(flag(dead_call, "dead_all") && flag(dead_call, "done"),
+    expect(dead_call.verbs.empty() && flag(dead_call, "dead_all") && flag(dead_call, "done"),
         "TL-04..08: a dead object answers nothing for every battle method");
     bad("Planet", ship, "Get_Planet_Location", "TL-04: Get_Planet_Location is a script error in a battle");
     bad("SfxNone", ship, "Play_SFX_Event", "TL-05: no argument is a script error");

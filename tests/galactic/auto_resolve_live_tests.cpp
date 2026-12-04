@@ -153,6 +153,46 @@ void journal_selection() {
         game.clear_auto_resolve_history(); expect(!game.latest_auto_resolve_outcome(), "dismissal clears retained outcome");
     }
 }
+// #9365: a named hero lost in an auto-resolved battle starts his respawn like a played battle's loss: one timer on the
+// hero's owner, the object gone, equal on 1/2/4/8 workers.
+void hero_lost_in_auto_resolve() {
+    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    for (auto& fleet : setup.fleets) fleet.orbit = setup.planets[0].id;
+    cp::ConflictRecord conflict; conflict.id = 100; conflict.planet = setup.planets[0].id; conflict.invader = 1; conflict.defender = 2;
+    conflict.tactical.first_free_entity_id = 101;
+    conflict.tactical.content_identity = setup.content_identity;
+    for (const auto& fleet : setup.fleets) for (const auto& member : fleet.members) conflict.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+    std::sort(conflict.forces.begin(), conflict.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    for (auto& force : conflict.forces) force.hero = force.owner == 2;
+    std::optional<std::string> hash;
+    for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(count); auto game = take(cp::GameSession::create(setup));
+        game.set_conflict_service([](const auto&, const auto&, auto) { return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({}); }, unused_tactical_content(), {}, eawr::campaign::ScriptRequirement::none);
+        game.set_hero_defeat_resolver([](const auto& record, const auto& force, const auto& result, const auto&) {
+            gc::HeroDefeat defeat; defeat.id = force.id; defeat.type = defeat.respawn_type = force.type; defeat.owner = force.owner;
+            defeat.killer = result.final_blow_player; defeat.planet = record.planet; defeat.named = true; defeat.default_seconds = f(60);
+            return eawr::core::Result<std::optional<gc::HeroDefeat>>::success(std::move(defeat));
+        });
+        game.set_auto_resolver([&](const auto& record, const auto&, const auto&, const auto&) {
+            cp::AutoResolveOutcomeApplication a; a.planet = record.planet; a.planet_type = "FixturePlanet"; a.invader = 1; a.defender = 2;
+            a.result.conflict = record.id; a.result.winner = 1;
+            for (const auto& force : record.forces) {
+                cp::ForceResult row; row.id = force.id; row.final_blow_player = force.owner == 2 ? 1 : 0;
+                row.disposition = force.owner == 2 ? cp::ForceDisposition::destroyed : cp::ForceDisposition::survived;
+                row.hero_defeated = force.owner == 2 && force.hero; a.result.forces.push_back(row);
+                if (force.owner == 2) a.destroyed.push_back(force.id);
+            }
+            return eawr::core::Result<std::optional<cp::AutoResolveOutcomeApplication>>::success(std::move(a));
+        });
+        check(game.queue_conflict(conflict, {cp::ConflictRoute::instant_auto}));
+        (void)take(game.step(executor)); const auto completed = take(game.step(executor));
+        expect(completed.result && game.latest_auto_resolve_outcome(), "the auto-resolved battle completes");
+        expect(game.return_state().heroes.size() == 1 && game.return_state().heroes[0].owner == 2
+            && game.return_state().heroes[0].deadline == game.return_state().heroes[0].start_frame + 1800,
+            "a hero lost in auto-resolve starts his respawn timer (default hero absence, 30 frames/s)");
+        if (!hash) hash = completed.state_sha256; else expect(*hash == completed.state_sha256, "hero loss in auto-resolve equal on 1/2/4/8");
+    }
+}
 void retreat_return() {
     gc::GalacticSetup setup; setup.players = {{1, 1, 0}, {2, 2, 0}};
     setup.seats = {{gc::SeatId{1}, 1, gc::SeatKind::human, 0, true, 1}, {gc::SeatId{2}, 2, gc::SeatKind::ai, 1, true, 0}};
@@ -1150,7 +1190,7 @@ void withdrawal_command() {
 
 }
 int case_galactic_auto_resolve_live_tests(int argc, char**) {
-    try { if (argc > 1) { installed(); bounty_installed(); } else { roster_publication(); learning_type_contracts(); withdrawal_command(); raid_manifest(); journal_selection(); retreat_return(); damage_handler_qualification(); } }
+    try { if (argc > 1) { installed(); bounty_installed(); } else { roster_publication(); learning_type_contracts(); withdrawal_command(); raid_manifest(); journal_selection(); hero_lost_in_auto_resolve(); retreat_return(); damage_handler_qualification(); } }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

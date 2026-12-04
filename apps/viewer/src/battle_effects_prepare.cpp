@@ -269,6 +269,11 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
     }
     for (const units::UnitType& type : tables.units) {
         TypeLooks looks;
+        if (land_muzzle_lookup_) {
+            // The simulation skips unresolved positions when building its muzzle list.
+            for (const auto& muzzle : type.muzzle_bones)
+                if (muzzle.position) looks.land_muzzle_bones.push_back(muzzle.owner_bone_index);
+        }
         // ABG-18: heal events index the runtime team handlers, not the purchase template.
         looks.healing = type.kind == units::UnitKind::squadron ? type.team_special_abilities : type.special_abilities;
         for (const auto& handler : looks.healing) {

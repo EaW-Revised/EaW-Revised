@@ -270,6 +270,11 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
   single-player only: a LAN battle, a multi-human campaign and a LAN campaign refuse it with a message on the setup
   screen instead of dropping it silently (a map hack would otherwise show one seat what the others hide).
 
+- `--eawr-skip-intros` (a bare flag; the launcher's "skip intro movies" launch option): with `--eawr-front-end` the startup
+  movies (Logo1 to Logo3 or a mod's declared ones) do not play and the main menu shows at once, as if each had been skipped
+  (FES-17 in [front-end shell](../../docs/behaviour/front-end-shell.md)). Loading screens, the credits and menu, HUD and
+  in-game movies are unaffected. Absent, the startup movies play as before. Not a settings key.
+
 - `--eawr-live-order <tick>:<move|face>:<unit>@<x>,<y>,<z>`, `<tick>:stop:<unit>`,
   `<tick>:damage:<unit>@<amount>[,<hardpoint>]`, `<tick>:attack:<unit>@<target unit>` or
   `<tick>:<attack_move|guard>:<unit>@<x>,<y>,<z>` / `@<unit>` (a point or the unit to
@@ -556,8 +561,9 @@ without a capture pins it too when it activates: the tactical camera, atlas and
 runtime exercises, the exploratory Hull preview, map runs (including fog paint
 evidence and map-camera terminal and unlocked probes), and effect and unit modes.
 Only an interactive run and an unlocked map-camera self-test, whose subject is
-following real resizes, draw at the window size. Map and effect modes capture at their fixed
-camera (1280x720, or the `--eawr-space-camera` size). Unit and frozen-scene
+following real resizes, draw at the window size. Map modes capture at the requested window size,
+except an explicit `--eawr-space-camera` keeps its own size. Effect modes capture at their fixed
+camera. Unit and frozen-scene
 modes capture at the window size at start-up (`--resolution`). In a report,
 `capture_identity.viewport` is the requested size and `capture_identity.png` is
 the size of the PNG actually read back (for unit mode, `strip.png` is the strip).
@@ -660,7 +666,7 @@ hovering a card names its type after 750 ms (where FoC opens its encyclopedia). 
 drives a card by slot, and the report's `hud.unit_cards` and `battle_input.unit_cards` list what
 was drawn and clicked.
 
-Map captures are 1280×720. `--eawr-ui-gallery --eawr-ui-hud <faction>` draws the same HUD
+Map captures use the requested window size. `--eawr-ui-gallery --eawr-ui-hud <faction>` draws the same HUD
 over the gallery backdrop at the window size (`--resolution`), with `--eawr-ui-rules` and
 `--eawr-mod-root` as for the gallery; `--eawr-ui-hud-map` names the map whose planet is shown
 (default `_mp_space_coruscant`); `--eawr-ui-hud-cards <type>[*<count>][:<ABILITY>][@<health>][~<shield>],...`

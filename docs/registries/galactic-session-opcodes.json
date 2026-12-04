@@ -83,6 +83,10 @@
       "constant": "debug_console"
     },
     {
+      "opcode": 21,
+      "constant": "battle_view_ready"
+    },
+    {
       "opcode": 62,
       "constant": "debug_set_planet_owner"
     },
@@ -96,7 +100,7 @@
     }
   ],
   "reserved": {
-    "first": 21,
+    "first": 22,
     "last": 61
   }
 }

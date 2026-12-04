@@ -8,8 +8,8 @@ namespace eawr::viewer::galactic {
 // #8182 / D11: what the battle child of `frame` is to one seat. A seat bound to a battle player enters it and commands:
 // its own faction, or the side it joined (owner rules D11-D13, legacy #8082). Every other seat (no battle player, so a
 // join that is still open included) does not enter: it stays on the galaxy, where the join dialog is shown. While any join is
-// open (#8821) no seat enters, the fighters included, and they see the waiting variant of the dialog. The view-only
-// battle view is kept for the later spectate mode (D13); no seat gets it today.
+// open (#8821) no seat enters, the fighters included, and they see the waiting variant of the dialog. A stay-out seat may
+// choose the view-only battle view locally once the join resolves.
 struct BattleSeatView {
     bool enter{};
     // The battle player whose perspective the view follows.
@@ -19,13 +19,32 @@ struct BattleSeatView {
     friend constexpr bool operator==(const BattleSeatView&, const BattleSeatView&) noexcept = default;
 };
 
-[[nodiscard]] inline BattleSeatView battle_seat_view(const platform::LiveGameFrame& frame, const sim::SeatId seat) {
+[[nodiscard]] inline bool battle_can_watch(const platform::LiveGameFrame& frame, const sim::SeatId seat) {
+    if (!frame.conflict || !frame.latest || !frame.battle_join || !frame.battle_join->resolved || !frame.battle_join->first_player ||
+        frame.battle_join->conflict != frame.conflict->id) return false;
+    if (std::none_of(frame.latest->seats().begin(), frame.latest->seats().end(), [&](const auto& row) {
+        return row.seat_id == seat && row.active && row.kind == sim::SeatKind::human;
+    })) return false;
+    const auto& control = frame.latest->seat_control();
+    if (!control || !control->battle || control->battle->conflict != frame.conflict->id) return false;
+    const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
+        [&](const auto& row) { return row.seat == seat; });
+    return binding != frame.conflict->seats.end() && binding->player == 0 &&
+        std::any_of(control->battle->joins.begin(), control->battle->joins.end(), [&](const auto& row) {
+            return row.seat == seat && row.side == sim::galactic::BattleJoinSide::stay_out;
+        });
+}
+
+[[nodiscard]] inline BattleSeatView battle_seat_view(const platform::LiveGameFrame& frame, const sim::SeatId seat,
+    const bool watching = false) {
     if (!frame.conflict) return {};
     // #8821: while a join is open nobody enters, fighters included; every seat enters together once it is decided.
     if (platform::battle_join_open(frame)) return {};
     const auto binding = std::find_if(frame.conflict->seats.begin(), frame.conflict->seats.end(),
         [&](const auto& row) { return row.seat == seat; });
-    if (binding == frame.conflict->seats.end() || binding->player == 0) return {};
+    if (binding == frame.conflict->seats.end()) return {};
+    if (binding->player == 0)
+        return watching && battle_can_watch(frame, seat) ? BattleSeatView{true, frame.battle_join->first_player, false} : BattleSeatView{};
     return {true, binding->player, true};
 }
 

@@ -135,8 +135,8 @@ enum class SpaceRole : std::uint8_t {
 };
 [[nodiscard]] std::string_view to_string(SpaceRole role) noexcept;
 
-// MeshShadowVolume.fx surfaces are stencil-shadow geometry, never drawn in
-// colour; the renderer's shadow map stands in for them.
+// MeshShadowVolume and RSkinShadowVolume (.fx or .fxo) surfaces are stencil-shadow
+// geometry, never drawn in colour; the renderer's shadow map stands in for them.
 [[nodiscard]] bool is_shadow_volume_shader(std::string_view shader) noexcept;
 
 struct SpacePlacementDecision final {
@@ -155,6 +155,7 @@ struct SpacePlacementDecision final {
     struct DecalSurface final {
         std::size_t surface{};
         std::size_t hardpoint{};
+        bool selected_lod{true}; // Named lookup remains available even when its LOD is not drawn.
     };
     std::vector<DecalSurface> damage_decals;
     // The object's hardpoints (role drawn only), for the attached models.
@@ -169,7 +170,7 @@ struct SpacePlacementDecision final {
 // In_Background. Map environment ownership never participates in this decision.
 [[nodiscard]] SpacePlacementDecision classify_live_unit(
     const Placement& placement, const std::optional<LiveUnitTags>& tags,
-    bool ability_proxy_owner = false);
+    bool ability_proxy_owner = false, float mesh_detail = 1.0F);
 
 // One decision per scene placement, in scene order. `tags_of` returns the
 // catalog facts of an object id, or nullopt when it has none. WAB-75: only
@@ -177,6 +178,6 @@ struct SpacePlacementDecision final {
 [[nodiscard]] std::vector<SpacePlacementDecision> classify_space_placements(
     const Scene& scene,
     const std::function<std::optional<SpaceObjectTags>(std::string_view object_id)>& tags_of,
-    bool ability_proxy_owner = false);
+    bool ability_proxy_owner = false, float mesh_detail = 1.0F);
 
 } // namespace eawr::scene

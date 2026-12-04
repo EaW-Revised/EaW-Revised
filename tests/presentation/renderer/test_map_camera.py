@@ -57,9 +57,9 @@ class MapCameraStructure(unittest.TestCase):
         self.assertEqual(table["provenance"], "project-authored")
         self.assertEqual({entry["context"] for entry in table["bindings"]}, {"land"})
         self.assertNotIn("free_toggle", {entry["action"] for entry in table["bindings"]})
-        # Owner feel check 2026-09-25: land pan at half speed. FoC middle-button
+        # No table scale on the pan (the retail rate, #9386). FoC middle-button
         # law (RO-7, #295): a plain drag translates at x4, Ctrl rotates at x1.
-        self.assertEqual(table["pan_speed_scale"], 0.5)
+        self.assertNotIn("pan_speed_scale", table)
         self.assertIs(table["click_reset"], True)
         self.assertIs(table["screen_mouse_units"], True)
         self.assertEqual({(entry["action"], entry["device"], entry["control"], entry["scale"])
@@ -177,7 +177,7 @@ class MapCameraGraphical(unittest.TestCase):
             self.assertEqual(camera["final"]["orbit_pitch_per_mouse_unit"], -1.5)
             self.assertEqual(camera["final"]["orbit_pitch_offset_degrees"], 0)
             self.assertEqual(camera["view_resets"], 1)
-            self.assertEqual(camera["input_defaults"]["pan_speed_scale"], 0.5)
+            self.assertEqual(camera["input_defaults"]["pan_speed_scale"], 1)
 
     def test_fixed_capture_isolated_from_hostile_input(self):
         with tempfile.TemporaryDirectory(prefix="eawr-map-camera-lock-") as directory:

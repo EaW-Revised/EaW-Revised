@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 namespace eawr::presentation::godot_backend {
 
@@ -253,7 +254,18 @@ private:
     std::size_t healing_blobs_drawn_{};
     std::vector<TypeUi::HealingBlob> healing_blobs_last_;
     std::vector<godot::RID> healing_blob_instances_;
-    std::vector<godot::RID> circles_;  // RenderingServer instances of ring_mesh_
+    std::vector<std::pair<std::array<float, 3>, float>> circle_scratch_;
+    std::vector<godot::RID> circles_;  // RenderingServer instances of ring_mesh_ (or of a draped mesh)
+    // #7191: a land circle is a mesh draped on the ground, rebuilt when its unit or size changes.
+    godot::Ref<godot::ImageTexture> land_ring_;
+    godot::Ref<godot::StandardMaterial3D> land_ring_material_;
+    struct DrapedCircleSlot final {
+        godot::RID mesh;
+        bool draped{};
+        ui::DrapedSampleCache samples;
+        float height_span{}; // highest minus lowest vertex of the draped mesh
+    };
+    std::vector<DrapedCircleSlot> draped_circles_; // parallel to circles_
     godot::Ref<godot::ImageTexture> atlas_;
     std::map<std::string, godot::Rect2> atlas_regions_;
     std::map<std::string, godot::Ref<godot::ImageTexture>> component_textures_;
@@ -365,6 +377,7 @@ private:
     std::size_t max_grid_icons_{};
     std::vector<std::string> unresolved_;
     std::string ring_source_;
+    std::string land_ring_source_, land_ring_texture_;
     // Report evidence: what the last frame drew, and the most at once.
     std::size_t circles_drawn_{};
     std::size_t health_bars_{};

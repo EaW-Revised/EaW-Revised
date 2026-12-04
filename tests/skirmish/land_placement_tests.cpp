@@ -174,9 +174,55 @@ void placement() {
     buried.desired = centre(15, 8);
     expect(land_find_open_position(closed.occupancy, buried).status == LandPlacementStatus::none, "a destination deeper than the rings reach has no position");
 }
+
+void ground_zone_destination() {
+    auto field = make_field({".....", "..#..", "..#..", ".....", "....."});
+    const auto zones = LandZones::build(field.occupancy, walker);
+    const auto from = centre(2, 0);
+    expect(land_nearest_zone_position(field.occupancy, zones, from, centre(1, 0)) == centre(1, 0),
+        "WLPA-100: a destination in the source zone stays exact");
+    const auto chosen = land_nearest_zone_position(field.occupancy, zones, from, centre(2, 2));
+    expect(chosen == centre(3, 1), "WLPA-100: first equal-distance candidate in the first eligible ring wins");
+    auto isolated = make_field({"..#..", "..#..", "..#.."});
+    const auto isolated_zones = LandZones::build(isolated.occupancy, walker);
+    const auto near_side = land_nearest_zone_position(isolated.occupancy, isolated_zones, centre(0, 1), centre(4, 1));
+    expect(near_side == centre(1, 1), "a disconnected destination adjusts to the source side");
+    auto building = make_field({".....", ".....", ".....", ".....", "....."});
+    sim::InlineExecutor executor;
+    const std::vector<LandOccupation> occupation{{42, wall, 0, {12}, {}}};
+    expect(bool(building.occupancy.commit(occupation, executor)), "building occupation committed");
+    const auto building_zones = LandZones::build(building.occupancy, walker);
+    const auto building_end = land_nearest_zone_position(building.occupancy, building_zones, centre(2, 0), centre(2, 2));
+    expect(building_end == centre(2, 1), "a structure-occupied destination adjusts outside its footprint");
+    std::vector<std::string> deep_rows(65, std::string(65, '#'));
+    deep_rows[0][0] = '.';
+    auto deep = make_field(deep_rows);
+    const auto deep_zones = LandZones::build(deep.occupancy, walker);
+    expect(!land_nearest_zone_position(deep.occupancy, deep_zones, centre(0, 0), centre(40, 40)),
+        "no source-zone cell in the bounded rings returns no position");
+
+    auto edge = make_field({"###", "#.#", "###"});
+    const auto edge_zones = LandZones::build(edge.occupancy, walker);
+    expect(land_nearest_zone_position(edge.occupancy, edge_zones, centre(1, 1), centre(1, 2)) == centre(1, 1),
+        "the valid opposite horizontal edge is considered when its partner is outside the map");
+    expect(land_nearest_zone_position(edge.occupancy, edge_zones, centre(1, 1), centre(2, 1)) == centre(1, 1),
+        "the valid opposite vertical edge is considered when its partner is outside the map");
+
+    LandTerrainInput bounded;
+    bounded.width = bounded.height = 5; bounded.spacing = whole(20);
+    bounded.heights.resize(25); bounded.surfaces.resize(25); bounded.passability.assign(25, wall);
+    bounded.passability[7] = clear;
+    bounded.movement_masks = {{"walker", walker}};
+    bounded.map_bounds = LandBounds{whole(0), whole(0), whole(80), whole(60)};
+    auto terrain = std::make_shared<const LandTerrain>(LandTerrain::build(std::move(bounded)).value());
+    auto occupancy = LandOccupancy::create(terrain, clear).value();
+    const auto bounded_zones = LandZones::build(occupancy, walker);
+    expect(land_nearest_zone_position(occupancy, bounded_zones, centre(2, 1), centre(2, 2)) == centre(2, 1),
+        "the valid opposite edge is considered when its partner is outside playable bounds");
+}
 } // namespace
 
 int main() {
-    common_class(); zones(); padding_and_width(); placement();
+    common_class(); zones(); padding_and_width(); placement(); ground_zone_destination();
     return checks.finish();
 }

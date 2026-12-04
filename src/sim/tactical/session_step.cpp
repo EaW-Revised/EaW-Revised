@@ -44,6 +44,7 @@ namespace eawr::sim::tactical {
 session_detail::Tick::Tick(TacticalSession& session, Impl* impl, const PartitionExecutor& executor_source)
     : session_(session), impl_(impl), executor(executor_source), tick(impl->completed_tick),
       pending_starbases_(impl->starbases), pending_outcome_(impl->outcome),
+      objects_off_(impl->scan_debug_use().objects_off), cease_fire_(impl->scan_debug_use().cease_fire),
       pending_retreat_(impl->retreat_state), pending_midbattle_solve_(impl->midbattle_solve),
       pending_rng_(impl->rng_state),
       manual_clocks_(impl->manual_clocks), special_weapons_(impl->special_weapons),

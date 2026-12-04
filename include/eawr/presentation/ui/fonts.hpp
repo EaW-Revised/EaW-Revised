@@ -134,4 +134,19 @@ struct TextCell final {
 // This is the rule the kit's text uses; the galactic command bar shares it.
 [[nodiscard]] double centred_cell_baseline(double box_top, double box_height, TextCell cell) noexcept;
 
+// One draw pass of a retail-style text line: the glyphs drawn `dx`, `dy` pixels from the line's own position, in the
+// outline colour or in the ink.
+struct TextPass final {
+    std::int32_t dx{};
+    std::int32_t dy{};
+    bool outline{};
+    [[nodiscard]] bool operator==(const TextPass&) const noexcept = default;
+};
+
+// How a text button line is built, as draw passes in drawing order (GHUD-S66). A bold request on a lighter face
+// (`smear`) draws the ink twice, one pixel apart: the glyphs gain stem weight and nothing in height. An authored outline
+// (`outline`) puts the outline colour under the ink on every offset within one pixel of an ink pass, as the original's
+// outline mask does with the largest coverage of the eight neighbouring texels; the ink passes themselves stay ink.
+[[nodiscard]] std::vector<TextPass> text_passes(bool outline, bool smear);
+
 } // namespace eawr::presentation::ui

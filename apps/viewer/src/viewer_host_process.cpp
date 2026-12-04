@@ -398,6 +398,10 @@ void ViewerHost::_process(const double delta) {
             + ", viewport " + std::to_string(static_cast<int>(viewport.x)) + "x"
             + std::to_string(static_cast<int>(viewport.y))).c_str()));
     }
+    if (shader_probe_mode_) {
+        if (const std::optional<int> exit_code = shader_probe_mode_->process()) stop(*exit_code);
+        return;
+    }
     if (unit_mode_) {
         if (const std::optional<int> exit_code = unit_mode_->process()) stop(*exit_code);
         return;
@@ -586,6 +590,7 @@ void ViewerHost::process_battle_setup_frame() {
             campaign_options.game_root = options_->game_root;
             campaign_options.mod_root = options_->mod_root;
             campaign_options.save_directory = GalacticMode::from_command_line().save_directory;
+            campaign_options.battle_ready_delay_ms = GalacticMode::from_command_line().battle_ready_delay_ms; // #8449 test only
             // A lobby campaign is multiplayer: --eawr-no-fog is carried only so the start refuses it with its message.
             campaign_options.no_fog = viewer::no_fog_requested(viewer_profile_options().arguments);
             campaign_options.galactic_reveal = campaign_options.no_fog;

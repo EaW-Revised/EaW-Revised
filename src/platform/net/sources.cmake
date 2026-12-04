@@ -7,6 +7,7 @@ set(EAWR_PLATFORM_NET_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_drive_rejoin.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_drive_session.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_drive_submit.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/lan_match_chat.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_launch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_lifecycle.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/lan_match_lobby.cpp"

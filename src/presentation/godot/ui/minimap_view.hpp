@@ -11,6 +11,7 @@
 //   handler. Only the radar mesh takes the pointer.
 
 #include "eawr/presentation/ui/layout.hpp"
+#include "eawr/presentation/ui/flash_wave.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include <godot_cpp/classes/canvas_item_material.hpp>
@@ -29,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -64,6 +66,10 @@ public:
     void prepare_orders(const vfs::Vfs& filesystem);
     void move_feedback(presentation::ui::MinimapPoint centre, presentation::ui::OrderMode mode, bool double_click);
     void order_frame(double seconds);
+    void event_feedback(const vfs::Vfs& filesystem, std::string_view event, presentation::ui::MinimapPoint centre, double age);
+    void retain_beacons(std::span<const std::uint32_t> players);
+    void beacon_feedback(const vfs::Vfs& filesystem, std::string_view event, presentation::ui::MinimapPoint centre,
+        std::uint32_t player, std::uint64_t tick, std::uint64_t sequence, double age);
     // The fog layer's shown texels (MinimapFog::texels); re-uploaded when a pass completed.
     void set_fog(std::span<const std::uint8_t> texels, std::uint32_t width, std::uint32_t height, std::uint64_t pass);
     void set_hazards(std::span<const presentation::ui::MinimapHazard> hazards,
@@ -97,7 +103,7 @@ private:
             godot::PackedInt32Array indices;
         };
         std::string name, model;
-        double duration{}, scale{};
+        double duration{}, scale{}, cycle{};
         bool singleton{};
         godot::Ref<godot::Texture2D> texture;
         std::vector<Sample> samples; // OF-04: baked at load, never allocated while drawing
@@ -108,13 +114,19 @@ private:
         double born{};
         std::size_t art{}, sample{};
         bool active{};
+        std::optional<std::uint32_t> beacon_player;
     };
-    std::array<OrderArt, 3> order_art_;
+    void prepare_art(OrderArt& art, const vfs::Vfs& filesystem);
+    std::size_t event_art(const vfs::Vfs& filesystem, std::string_view event);
+    std::vector<OrderArt> order_art_{3};
     std::array<OrderMarker, 32> order_markers_;
     godot::Ref<godot::CanvasItemMaterial> order_material_;
     godot::PackedInt32Array order_empty_bones_;
     godot::PackedFloat32Array order_empty_weights_;
-    godot::RID order_layer_;
+    godot::RID order_layer_, beacon_ring_layer_;
+    presentation::ui::FlashWave flash_wave_;
+    struct BeaconStamp { std::uint64_t tick{}, sequence{}; presentation::ui::MinimapPoint centre; };
+    std::map<std::uint32_t, BeaconStamp> beacon_sequences_;
     double order_seconds_{};
     bool order_events_enabled_{};
     std::uint64_t orders_shown_{}, orders_expired_{}, orders_replaced_{};
@@ -143,6 +155,7 @@ private:
     bool right_double_click_{};
     godot::Vector2 laid_out_{-1.0F, -1.0F};
     std::uint64_t frames_{};
+    std::uint64_t beacon_rings_drawn_{};
     std::uint64_t looks_{};
     std::uint64_t drags_{};
     std::uint64_t moves_{};

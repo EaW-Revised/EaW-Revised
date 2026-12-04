@@ -241,6 +241,14 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
         source_effect = std::move(produced.effect);
     } else return {{}, {}, {issue(report::FailureStage::selection, report::Reason::missing_effect)}};
     const auto& effect = source_effect ? source_effect->view() : *compiled_effect;
+    if (refusal_log_.size() < 8192U) {
+        // Evidence only (the #3824 probe, preshader facts): stage programs of this effect and how many carry a preshader.
+        std::size_t with_preshader{};
+        for (const auto& program : effect.programs) if (!program.preshaders.empty()) ++with_preshader;
+        refusal_log_.push_back({input.effect, "FACT", std::string(source_effect ? "form=source" : "form=compiled")
+            + " techniques=" + std::to_string(effect.techniques.size()) + " programs=" + std::to_string(effect.programs.size())
+            + " preshader_programs=" + std::to_string(with_preshader)});
+    }
     if (effect.techniques.size() > 1024U || effect.programs.size() > 4096U)
         return {{}, {}, {issue(report::FailureStage::technique_admission, report::Reason::budget_exceeded)}};
     std::vector<std::optional<runtime::StageArtifact>> stages(effect.programs.size());
@@ -252,8 +260,16 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
     for (std::size_t t = 0U; t < effect.techniques.size(); ++t) {
         if (cancellation.cancelled()) return {{}, {}, {issue(report::FailureStage::technique_admission, report::Reason::cancelled)}};
         const auto flow = shader_techniques::make_pass_flow(effect, t, {.depth_attachment = true});
-        if (!flow || flow.value().requires_cleanup_qualification || flow.value().passes.size() != 1U) continue;
-        const auto& pass = flow.value().passes.front();
+        if (!flow) continue;
+        const auto& passes = flow.value().passes;
+        // One draw pass, or one draw plus the trailing AlamoCleanup boundary. That boundary draws nothing and only restores
+        // render state (the effects that blend reset AlphaBlendEnable there); an admitted material carries its own state in
+        // its render mode, so there is no device state left to restore. A cleanup that assigns a texture is not understood.
+        const bool trailing_cleanup = flow.value().requires_cleanup_qualification && passes.size() == 2U && passes[1].cleanup
+            && passes[1].assignments.texture_states.empty();
+        if (passes.size() != 1U && !trailing_cleanup) continue;
+        if (passes.size() == 1U && flow.value().requires_cleanup_qualification) continue;
+        const auto& pass = passes.front();
         if (!pass.vertex || !pass.pixel || !pass.vertex->descriptor || !pass.pixel->descriptor) continue;
         const auto v = *pass.vertex->descriptor, f = *pass.pixel->descriptor;
         if (v >= stages.size() || f >= stages.size()) continue;
@@ -272,6 +288,32 @@ activation::Prepared Compiler::prepare(const activation::Input& input, const act
         auto result = assemble(effect, *stages[v], *stages[f], pass);
         if (!result) {
             wrapper_refusal_ = result.error();
+            if (refusal_log_.size() < 8192U) {
+                std::string text = result.error().message;
+                if (capture_glsl_ && captured_glsl_ < 40U) {
+                    ++captured_glsl_;
+                    const auto reflected = [](const runtime::StageArtifact& artifact) {
+                        std::string rows;
+                        for (const auto& item : artifact.reflection.interfaces) {
+                            rows += std::string(item.direction == runtime::InterfaceDirection::input ? "in " : "out ") + item.emitted_name
+                                + " src=" + item.source_name + " loc=" + (item.location ? std::to_string(*item.location) : "-")
+                                + " comp=" + (item.component ? std::to_string(*item.component) : "-")
+                                + " mask=" + (item.declared_component_mask ? std::to_string(*item.declared_component_mask) : "-")
+                                + (item.builtin ? " builtin" : "");
+                            if (item.source.availability == runtime::AssociationAvailability::public_backend_metadata) {
+                                if (item.source.semantic) rows += " semantic=" + item.source.semantic->name + "/" + std::to_string(item.source.semantic->usage)
+                                    + "/" + std::to_string(item.source.semantic->index);
+                                if (item.source.source_register) rows += " register=" + std::to_string(item.source.source_register->register_class) + "/" + std::to_string(item.source.source_register->index);
+                            } else rows += " association=unavailable";
+                            rows += "\n";
+                        }
+                        return rows;
+                    };
+                    text += "\n--- vertex reflection ---\n" + reflected(*stages[v]) + "--- fragment reflection ---\n" + reflected(*stages[f]);
+                    text += "\n--- vertex glsl ---\n" + stages[v]->glsl.substr(0U, 8192U) + "\n--- fragment glsl ---\n" + stages[f]->glsl.substr(0U, 8192U);
+                }
+                refusal_log_.push_back({input.effect, std::string(result.error().code), std::move(text)});
+            }
             const auto& code = result.error().code;
             const auto reason = code == diagnostic_codes::semantic ? report::Reason::unsupported_semantic
                 : code == diagnostic_codes::state ? report::Reason::unsupported_state
@@ -335,6 +377,15 @@ activation::Admitted Compiler::admit(const activation::Input&, const activation:
     if (!device || cancellation.cancelled()) return {};
     ++work_.prewarms;
     auto resident = std::make_shared<Resident>();
+    if (program->second.blend_state) {
+        // Both materials of a parameter-set blend switch must be admitted before either can be selected at draw.
+        Program blended = program->second;
+        blended.material.pass = blended.blend_on_pass; blended.material.program = blended.blend_on_program;
+        blended.blend_state.reset(); blended.blend_on_program.clear();
+        resident->device_blend_on = prewarm_(blended);
+        if (!resident->device_blend_on || cancellation.cancelled()) return {};
+        ++work_.prewarms;
+    }
     resident->program = program->second; resident->device = std::move(device); resident->charge = std::move(charge);
     return {std::move(resident), {}};
 }

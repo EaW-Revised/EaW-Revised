@@ -26,6 +26,10 @@ inline constexpr std::int64_t land_width_tolerance_raw = math::Fixed::scale / 10
 // distance (a code constant). A caller selects the branch with its collision class and passes it as
 // LandPathRequest::detour_ratio; it is no universal path length limit.
 inline constexpr std::int64_t land_giant_detour_ratio_raw = math::Fixed::scale * 9 / 5;
+// The width-constrained pass of a formation's centre search may spend this much work. A goal the formation's width
+// cannot reach would otherwise flood the whole reachable ground (hundreds of ticks of idle members); the search then
+// ends width_rejected and the caller asks again without a width. A fixed constant: no clock, no worker count.
+inline constexpr std::uint64_t land_wide_pass_work_limit = 262144;
 
 // Cell coordinates (LR3-16): a cell's centre is (i * spacing, j * spacing) with no half-cell shift; the
 // inverse adds half a pitch before the integer division. nullopt outside the grid.
@@ -40,6 +44,12 @@ struct LandFootprint {
     friend constexpr bool operator==(const LandFootprint&, const LandFootprint&) noexcept = default;
 };
 [[nodiscard]] LandFootprint land_footprint(math::Fixed radius, math::Fixed spacing) noexcept;
+
+// WLPA-36, WLPA-99: the one segment test for land terrain (see land_path.cpp). A step from one point to another is
+// admitted when every cell rectangle between consecutive half-pitch samples, widened by the footprint of the radius,
+// admits the mask.
+[[nodiscard]] bool land_segment_admitted(const LandOccupancy& grid, math::Vec2 from, math::Vec2 to, math::Fixed radius,
+    std::uint32_t mask);
 
 struct LandPathRequest {
     EntityId entity{};
@@ -162,6 +172,10 @@ public:
     void defer() noexcept;
 
 private:
+    friend struct LandPathBackend;
+    // Only the synchronous contact search borrows this sorted list, for the duration of plan().
+    LandSearch(const LandOccupancy& occupancy, LandPathArena& arena, const LandPathRequest& request,
+        std::span<const std::uint32_t> blocked_centres);
     struct State;
     std::unique_ptr<State> state_;
 };
@@ -199,7 +213,8 @@ struct LandPathBackend final {
     }
     // The whole search in one call: what a synchronous caller (the original's static search) gets.
     [[nodiscard]] static LandPath plan(const LandOccupancy& occupancy, LandPathArena& arena,
-        const LandPathRequest& request, LandPathStats* stats = nullptr);
+        const LandPathRequest& request, LandPathStats* stats = nullptr,
+        std::span<const std::uint32_t> blocked_centres = {});
     // The search given up once its work reaches `budget` (nullopt then).
     [[nodiscard]] static std::optional<LandPath> plan_within(const LandOccupancy& occupancy, LandPathArena& arena,
         const LandPathRequest& request, std::uint64_t budget, LandPathStats* stats = nullptr);

@@ -20,6 +20,8 @@ DriverResult TcpLanMatch::drive_session(const tactical::TacticalSetup& setup, pl
             else set_failure(pumped.error());
             return DriverResult::failure(pumped.error());
         }
+        // Chat (#9181): queued presentation posts leave, the catch-up retry runs, the window's snapshot refreshes. Out of sim.
+        if (chat_) { chat_refresh(context); chat_->pump(now); }
         // Say once which input-delay mode this match runs, then every agreed change and every vote that outlived its deadline.
         if (const auto delay = session.input_delay(); delay != logged_delay_) {
             diagnostics_->emit(logged_delay_ == 0 ? "timing-mode" : "input-delay-change", session.adaptive_timing_enabled() ? "adaptive" : "fixed",
@@ -142,6 +144,25 @@ DriverResult TcpLanMatch::drive_session(const tactical::TacticalSetup& setup, pl
                     projected.input_tick_ms = diagnostics_->input_tick_ms(peer, session.received_through(peer), now);
                     LanDiagnostics::receipts(projected, session, peer);
                 }
+            {
+                // Per-seat roster for the in-match strip: names/choices from the room lobby, link state from the loop above.
+                const auto& offered = setup_result().offer().seats;
+                view_.roster.clear();
+                for (net::PeerIndex peer = 0; peer < offered.size(); ++peer) {
+                    LanRosterSeat row;
+                    row.player = offered[peer].player;
+                    row.local = peer == view_.seat;
+                    row.departed = std::find(departed_seats_.begin(), departed_seats_.end(), offered[peer].seat) != departed_seats_.end();
+                    if (lobby_) for (const auto& lobby_row : lobby_->snapshot().seats)
+                        if (lobby_row.peer == offered[peer].peer) {
+                            row.name = lobby_row.selection.name; row.faction = lobby_row.selection.faction;
+                            row.colour = lobby_row.selection.colour; row.team = lobby_row.selection.team;
+                        }
+                    for (const auto& link : view_.net_peers)
+                        if (link.peer == peer && link.measured) row.rtt_ms = link.rtt_ms;
+                    view_.roster.push_back(std::move(row));
+                }
+            }
             if (view_.phase != LanPhase::ended) {
                 view_.message.clear(); view_.diagnostic_code.clear();
                 const auto reconnect = session.reconnect_status();
@@ -242,6 +263,11 @@ DriverResult TcpLanMatch::drive_session(const tactical::TacticalSetup& setup, pl
                         set_failure(retired.error()); return DriverResult::failure(retired.error());
                     }
                 }
+            { const std::lock_guard lock(mutex_);
+              if (std::find(departed_seats_.begin(), departed_seats_.end(), event.key.seat) == departed_seats_.end())
+                  departed_seats_.push_back(event.key.seat); }
+            for (net::PeerIndex peer = 0; peer < setup_result().offer().seats.size(); ++peer)
+                if (setup_result().offer().seats[peer].seat == event.key.seat) chat_departed(peer);
             const auto* bound = adapter_->binding(event.key.seat);
             if (!bound) continue;
             net::DepartureOutcome departure{event, bound->player, bound->player, net::DepartureState::continues};

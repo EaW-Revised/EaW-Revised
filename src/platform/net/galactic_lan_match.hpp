@@ -1,6 +1,7 @@
 #pragma once
 #include "eawr/net/desync_monitor.hpp"
 #include "eawr/net/lockstep_session.hpp"
+#include "eawr/net/match_chat_hub.hpp"
 #include "eawr/net/galactic_recovery.hpp"
 #include "eawr/net/galactic_clock_policy.hpp"
 #include "eawr/net/transport.hpp"
@@ -21,7 +22,7 @@
 // plugs into LiveGameSession::Options::step_driver. The setup offer, lobby and viewer screens belong to GCMP-07/08
 // (#3768); this driver starts from an already agreed roster, so a 2-peer match can run headless.
 namespace eawr::net { class LobbyResult; class DesyncMonitor; class GalacticSessionAdapter; }
-namespace eawr::campaign { class GameSession; }
+namespace eawr::campaign { class GameSession; struct GameTick; }
 namespace eawr::platform { class LiveGameStepDriver; }
 
 namespace eawr::presentation::godot_backend {
@@ -122,6 +123,9 @@ struct GalacticLanOptions {
     // How a peer's link is carried (direct or relayed), read from the transport on the simulation thread; empty
     // reports unknown. Diagnostics only.
     std::function<presentation::ui::NetRouteInfo(net::PeerIndex)> link_route;
+    // Chat (#9181): name and lobby colour index per transport peer, for the match chat window. Display only; a peer with
+    // no entry shows as "Player N".
+    std::vector<net::ChatSeatLabel> chat_labels;
 };
 
 // Optional loading-barrier capture. Failure disables recovery without failing launch.
@@ -151,6 +155,8 @@ public:
     // the view mutex. An unchanged revision lets the child HUD keep its cached text without locking or copying.
     [[nodiscard]] std::uint64_t pause_notice_revision() const noexcept;
     [[nodiscard]] sim::SeatId local_seat() const;
+    // The match chat hub (null until the match chat starts), for the window and for tests. Safe from any thread.
+    [[nodiscard]] std::shared_ptr<net::MatchChatHub> chat_hub() const;
     // Call before handing the driver to the live thread. Empty paths leave the ordinary path untouched.
     void configure_recovery_restore(net::GalacticRecoveryWorker::Restore); // before live handover only
     // `difficulty` is the agreed room difficulty entry and `difficulty_level` the level it stands for in the campaign
@@ -178,5 +184,12 @@ public:
 private:
     std::shared_ptr<State> state_;
 };
+
+// Chat wiring (the match chat window): pure functions of agreed data, so every peer builds the same tables and tests can
+// drive them without a match. A seat that stays out of (or only watches) a battle is a bystander; in a battle the battle
+// relation alone decides, in the galaxy the galaxy relation does, and neutral or unknown players ally with nobody.
+[[nodiscard]] bool chat_stays_out(const campaign::GameTick& tick, sim::SeatId seat) noexcept;
+[[nodiscard]] std::vector<net::ChatRole> galactic_chat_roles(const std::vector<net::PeerSeat>& seats, const campaign::GameTick* tick);
+[[nodiscard]] net::ChatAllianceTable galactic_chat_alliance(const std::vector<net::PeerSeat>& peers, const campaign::GameTick& tick);
 
 } // namespace eawr::presentation::godot_backend

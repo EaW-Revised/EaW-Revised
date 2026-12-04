@@ -5,6 +5,7 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/json_text.hpp"
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 #include "eawr/scene/scene.hpp"
 #include "eawr/assets/asset_names.hpp"
 #include "eawr/core/text.hpp"
@@ -125,6 +126,8 @@ core::Result<void> ShaderActivationOwner::begin(bool enabled, const vfs::Vfs& mo
         shader_cache::Limits{256U * 1024U * 1024U, 32U * 1024U * 1024U, 4096U, 8192U});
     compiler_ = std::make_unique<shader_material::Compiler>(std::move(session), std::move(cache),
         [this, renderer](const shader_material::Program& program) -> std::shared_ptr<const shader_activation::Artifact> {
+            if (trace_) godot::UtilityFunctions::printerr(godot::String::utf8(("EAWR-PREWARM " + std::to_string(++prewarm_count_) + " pass="
+                + std::to_string(static_cast<int>(program.material.pass)) + "\n" + program.material.program).c_str()));
             auto warmed = renderer->prewarm_shader_material(program.material);
             if (!warmed) {
                 append_prewarm_refusal(prewarm_refusals_, warmed.error());
@@ -132,8 +135,29 @@ core::Result<void> ShaderActivationOwner::begin(bool enabled, const vfs::Vfs& mo
             }
             return std::move(warmed).value();
         }, selection_);
+    compiler_->set_capture_glsl(trace_);
+    auto operations = compiler_->operations();
+    if (trace_) {
+        // Evidence only (the #3824 probe): stderr lines around each prepare and admission, so a crash names its effect.
+        const auto say = [](const std::string& text) { godot::UtilityFunctions::printerr(godot::String::utf8(text.c_str())); };
+        operations.prepare = [say, inner = std::move(operations.prepare)](const shader_activation::Input& input,
+                                 const shader_activation::Cancellation& cancellation) {
+            say("EAWR-OP prepare " + input.effect);
+            auto result = inner(input, cancellation);
+            say("EAWR-OP prepared " + input.effect + " variants=" + std::to_string(result.variants.size()));
+            return result;
+        };
+        operations.admit = [say, inner = std::move(operations.admit)](const shader_activation::Input& input,
+                               const shader_activation::Prepared& prepared, shader_activation::Variant variant,
+                               const shader_activation::Cancellation& cancellation) {
+            say("EAWR-OP admit " + input.effect + " technique=" + std::to_string(variant.technique));
+            auto result = inner(input, prepared, variant, cancellation);
+            say("EAWR-OP admitted " + input.effect + " diagnostics=" + std::to_string(result.diagnostics.size()));
+            return result;
+        };
+    }
     job_ = std::make_unique<shader_activation::Job>(id_, std::move(snapshot.value().chain_identity),
-        std::move(snapshot.value().inputs), compiler_->operations());
+        std::move(snapshot.value().inputs), std::move(operations));
     return core::Result<void>::success();
 }
 bool ShaderActivationOwner::step(std::size_t budget) {
@@ -156,6 +180,7 @@ bool ShaderActivationOwner::step(std::size_t budget) {
                 godot::Time::get_singleton()->get_ticks_usec() - started_us_, report_->details});
         }
     }
+    if (compiler_) refusal_log_ = compiler_->refusal_log();
     // Drop callback borrows before the compiler, its DLLs and prewarm renderer.
     job_.reset(); compiler_.reset(); return true;
 }

@@ -26,6 +26,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         bindings_json_tests.cpp
         bindings_main.cpp
         camera_binding_event_tests.cpp
+        mouse_options_tests.cpp
         "${EAWR_ROOT}/apps/viewer/src/camera_binding_config.cpp"
     "${EAWR_ROOT}/apps/viewer/src/camera_binding_tokens.cpp"
     "${EAWR_ROOT}/apps/viewer/src/camera_binding_values.cpp"
@@ -108,6 +109,7 @@ else()
         bindings_json_tests.cpp
         bindings_main.cpp
         camera_binding_event_tests.cpp
+        mouse_options_tests.cpp
         "${EAWR_ROOT}/apps/viewer/src/camera_binding_config.cpp"
     "${EAWR_ROOT}/apps/viewer/src/camera_binding_tokens.cpp"
     "${EAWR_ROOT}/apps/viewer/src/camera_binding_values.cpp"

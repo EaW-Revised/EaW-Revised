@@ -354,8 +354,22 @@ bool process_gone(unsigned pid, const std::optional<std::string>& start_time) {
     CloseHandle(process);
     return dead;
 }
+
+std::optional<std::string> process_image_name(unsigned pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+    wchar_t buffer[32768];
+    DWORD size = static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0]));
+    const bool ok = QueryFullProcessImageNameW(process, 0, buffer, &size) != 0;
+    CloseHandle(process);
+    if (!ok) return {};
+    std::string name = path_to_utf8(fs::path(std::wstring(buffer, size)).filename());
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name;
+}
 #else
 ProcessIdentity current_process_identity() { return {}; }
+std::optional<std::string> process_image_name(unsigned) { return std::nullopt; }
 std::optional<std::string> process_start_time(unsigned) { return std::nullopt; }
 bool process_gone(unsigned, const std::optional<std::string>&) { return false; }
 #endif

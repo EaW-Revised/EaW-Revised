@@ -228,7 +228,7 @@ bool GalacticMode::State::ground_stack_drop(const Vector2 point, const bool subm
     const auto command = map_input.command(*intent, planets);
     if (!command) return false;
     if (!submit) return true;
-    game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
+    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
     ++submitted_orders; ++ground_hud.launch_orders; ground_stack_accepted = true;
     ground_hud.last_launch_units = dragged_ground_units; ground_hud.last_launch_target = target;
     ground_hud.last_launch_slot = source_slot; ground_hud.last_launch_path = intent->path;
@@ -368,6 +368,11 @@ void GalacticMode::State::fleet_drag_hover(const Vector2 point) {
     if (destruction_hud.slot && destruction_hud.slot->is_visible_in_tree()
         && destruction_hud.slot->get_global_rect().has_point(point) && destruction_hud.drop)
         planet = destruction_hud.drop->planet;
+    // Action slots can sit outside the planet pick area.
+    for (const auto* slots : {&destruction_hud.ability_slots, &destruction_hud.raid_slots})
+        for (const auto& [owner, slot] : *slots)
+            if (!planet && slot.button && slot.button->is_visible_in_tree() && slot.button->get_global_rect().has_point(point))
+                planet = owner;
     for (std::size_t icon = 0; icon < fleet_empty_slots.size() && !planet; ++icon)
         if (fleet_empty_shown[icon] && fleet_empty_slots[icon]->is_visible_in_tree()
             && fleet_empty_slots[icon]->get_global_rect().has_point(point)) planet = fleet_drag_planet;
@@ -387,29 +392,55 @@ void GalacticMode::State::fleet_drag_hover(const Vector2 point) {
 // GFDH-01: the hovered map icon (a shown empty slot or a fleet stack) draws the g_planet_fleet
 // Mouse_Over_Texture_Name quad additively over its art: the third entry for an empty slot, the
 // first for a fleet. The hover admits the source planet or a planet a hyperspace path reaches.
+// GFDH-04: the planet's action slot (g_special_ability, its first entry) and a ground control that takes the drop
+// (g_planet_land_forces, its second entry) draw their own quad the same way.
 void GalacticMode::State::show_fleet_drag_highlight(const Vector2 point, const galactic_view::ObjectId planet) {
     if (fleet_drag_highlight) fleet_drag_highlight->hide();
     if (!planet || !fleet_drag_held()) return;
+    const auto under = [&](TextureButton* button) {
+        return button && button->is_visible_in_tree() && button->get_global_rect().has_point(point);
+    };
     TextureButton* target = nullptr;
-    bool empty_target = false;
-    if (planet == fleet_drag_planet)
-        for (std::size_t icon = 0; icon < fleet_empty_slots.size() && !target; ++icon)
-            if (fleet_empty_shown[icon] && fleet_empty_slots[icon]->is_visible_in_tree()
-                && fleet_empty_slots[icon]->get_global_rect().has_point(point)) {
-                target = fleet_empty_slots[icon]; empty_target = true;
-            }
+    const char* component = "g_planet_fleet";
+    std::size_t texture_index = 0;
+    // The action slot takes any held icon (GFDH-04).
+    for (auto* slots : {&destruction_hud.ability_slots, &destruction_hud.raid_slots}) {
+        const auto found = slots->find(static_cast<sim::galactic::PlanetId>(planet));
+        if (!target && found != slots->end() && under(found->second.button)) target = found->second.button;
+    }
+    if (!target && destruction_hud.drop && destruction_hud.drop->planet == planet && under(destruction_hud.slot))
+        target = destruction_hud.slot;
+    if (target) component = "g_special_ability";
+    // A ground control takes a held fleet at its own planet, on an allied surface or as a raid; held ground units on another
+    // allied surface (GFDH-04).
     for (const auto& [key, badge] : fleet_badges) {
         if (target) break;
-        if (key.first == planet && !badge.ground_planet && badge.shown && badge.button->is_visible_in_tree()
-            && badge.button->get_global_rect().has_point(point)) target = badge.button;
+        if (key.first != planet || !badge.ground_planet || !badge.shown || !under(badge.button)) continue;
+        const bool raid = std::any_of(destruction_hud.raids.begin(), destruction_hud.raids.end(),
+            [&](const auto& row) { return row.planet == planet; });
+        const bool admitted = dragged_fleet ? planet == fleet_reach_origin || badge.allied || raid
+                                            : badge.allied && planet != fleet_reach_origin
+                                                && std::binary_search(fleet_reach_planets.begin(), fleet_reach_planets.end(), planet);
+        if (!admitted) return;
+        target = badge.button; component = "g_planet_land_forces"; texture_index = 1;
     }
-    // A held ground stack admits only its source planet; a held fleet any planet it can reach.
-    if (!target || (dragged_fleet ? !std::binary_search(fleet_reach_planets.begin(), fleet_reach_planets.end(), planet)
-                                  : planet != fleet_reach_origin)) return;
-    const auto* style = command_catalog.find("g_planet_fleet");
+    if (!target) {
+        bool empty_target = false;
+        if (planet == fleet_drag_planet)
+            for (std::size_t icon = 0; icon < fleet_empty_slots.size() && !target; ++icon)
+                if (fleet_empty_shown[icon] && under(fleet_empty_slots[icon])) { target = fleet_empty_slots[icon]; empty_target = true; }
+        for (const auto& [key, badge] : fleet_badges) {
+            if (target) break;
+            if (key.first == planet && !badge.ground_planet && badge.shown && under(badge.button)) target = badge.button;
+        }
+        // A held ground stack admits only its source planet; a held fleet any planet it can reach.
+        if (!target || (dragged_fleet ? !std::binary_search(fleet_reach_planets.begin(), fleet_reach_planets.end(), planet)
+                                      : planet != fleet_reach_origin)) return;
+        texture_index = empty_target ? 2 : 0;
+    }
+    const auto* style = command_catalog.find(component);
     if (!style) return;
     const auto textures = style->list(data::ui::Field::mouse_over_texture_name);
-    const std::size_t texture_index = empty_target ? 2 : 0;
     if (texture_index >= textures.size()) return;
     auto texture = command_texture(textures[texture_index]);
     const auto normal = target->get_texture_normal();
@@ -428,14 +459,14 @@ void GalacticMode::State::show_fleet_drag_highlight(const Vector2 point, const g
         if (fleet_drag_highlight->get_parent()) fleet_drag_highlight->get_parent()->remove_child(fleet_drag_highlight);
         target->add_child(fleet_drag_highlight);
     }
-    if (fleet_drag_highlight_index != texture_index) {
+    if (fleet_drag_highlight_texture != textures[texture_index]) {
         // The quad adds its authored RGB independently of its stored alpha (GFDH-01).
         if (auto image = texture->get_image(); image.is_valid()) {
             image->convert(Image::FORMAT_RGB8);
             texture = ImageTexture::create_from_image(image);
         }
         fleet_drag_highlight->set_texture(texture);
-        fleet_drag_highlight_index = texture_index;
+        fleet_drag_highlight_texture = textures[texture_index];
     }
     const auto size = fleet_drag_highlight->get_texture()->get_size() * (target->get_size().x / normal->get_width());
     fleet_drag_highlight->set_position((target->get_size() - size) * 0.5F);
@@ -452,7 +483,7 @@ bool GalacticMode::State::submit_fleet_stack(const galactic_view::DropIntent& in
         [this](const auto fleet, const auto planet) { return hero_ability_drop(fleet, planet); });
     if (!commands) return false;
     for (auto& command : *commands) {
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, std::move(command), {}});
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, std::move(command), {}});
         ++submitted_orders;
     }
     return true;
@@ -467,7 +498,7 @@ bool GalacticMode::State::request_pathfinder(const sim::galactic::FleetId fleet,
     const auto order = presentation::ui::fleet_pathfinder_order(*frame.latest, sim::SeatId{galaxy->local.seat}, fleet, member, hold, pending);
     if (!order) return false;
     if (submit) {
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *order, {}});
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *order, {}});
         ++submitted_orders; ++fleet_drag_orders;
         if (audio) audio->ui_sound("GUI_Drop_Fleet");
     }
@@ -595,7 +626,7 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
                     const auto fleet = target && target->fleet ? *target->fleet : 0;
                     if (fleet && !local_fleet(*this, fleet)) return false;
                     if (!submit) return true;
-                    game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+                    submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                         sim::galactic::TransferFleetMembers{dragged_members, fleet,
                             fleet ? std::uint8_t{} : orbit_slot}, {}});
                     ++submitted_orders; ++fleet_drag_orders;

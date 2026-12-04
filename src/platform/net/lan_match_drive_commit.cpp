@@ -38,6 +38,7 @@ std::optional<DriverResult> TcpLanMatch::drive_commit(const tactical::TacticalSe
             io_->room_lifetime = lobby_result_; io_->application_stream = lobby_stream_;
             { const std::lock_guard lock(mutex_); view_.phase = LanPhase::running; view_.input_delay = monitor_delay_; }
             attach_stage_observer();
+            attach_chat(context, now);
             if (setup.departure_policy) core_session().enable_departures([this](sim::SeatCommandKey key) {
                 const auto* bound = static_cast<const LiveAdapter&>(core_session().active_adapter()).binding(key.seat);
                 if (!bound) return fail<Bytes>("Unbound departure seat.");
@@ -68,6 +69,7 @@ std::optional<DriverResult> TcpLanMatch::drive_commit(const tactical::TacticalSe
                 view_.phase = LanPhase::running; view_.input_delay = monitor_delay_;
             }
             attach_stage_observer();
+            attach_chat(context, now);
             if (setup.departure_policy) core_session().enable_departures([this](sim::SeatCommandKey key) {
                 const auto* bound = static_cast<const LiveAdapter&>(core_session().active_adapter()).binding(key.seat);
                 if (!bound) return fail<Bytes>("Unbound departure seat.");

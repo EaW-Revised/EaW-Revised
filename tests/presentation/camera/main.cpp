@@ -209,32 +209,32 @@ void test_three_zoom_levels_per_mode() {
     // Land, EaW: the distance spline is (0,170) (0.3,220) (1,460), so the
     // midpoint lies on the second segment: 220 + 240 * (0.2/0.7).
     check_curve(eaw_land(), "eaw land", {{
-        {0.0F, 170.0F, 17.0F, 1000.0F},
-        {0.5F, 288.571429F, 47.307692F, 2226.600983F},
-        {1.0F, 460.0F, 55.0F, 4000.0F},
+        {0.0F, 170.0F, 17.0F, 204.0F},
+        {0.5F, 288.571429F, 47.307692F, 346.285715F},
+        {1.0F, 460.0F, 55.0F, 552.0F},
     }});
     // FoC land shares the distance spline and differs only at zoom 0.
     check_curve(foc_land(), "foc land", {{
-        {0.0F, 170.0F, 27.0F, 1000.0F},
-        {0.5F, 288.571429F, 47.307692F, 2226.600983F},
-        {1.0F, 460.0F, 55.0F, 4000.0F},
+        {0.0F, 170.0F, 27.0F, 204.0F},
+        {0.5F, 288.571429F, 47.307692F, 346.285715F},
+        {1.0F, 460.0F, 55.0F, 552.0F},
     }});
     // Space is linear in distance and holds Pitch_Default, because
     // Pitch_Per_Zoom_Unit is 0 and Pitch_Zoom_Begin_Fraction is disabled.
     check_curve(eaw_space(), "eaw/foc space", {{
-        {0.0F, 200.0F, 50.0F, 1000.0F},
-        {0.5F, 1050.0F, 50.0F, 2500.0F},
-        {1.0F, 1900.0F, 50.0F, 4000.0F},
+        {0.0F, 200.0F, 50.0F, 240.0F},
+        {0.5F, 1050.0F, 50.0F, 1260.0F},
+        {1.0F, 1900.0F, 50.0F, 2280.0F},
     }});
     check_curve(remake_land(), "remake land", {{
-        {0.0F, 200.0F, 50.0F, 1000.0F},
-        {0.5F, 625.0F, 50.0F, 2500.0F},
-        {1.0F, 1050.0F, 50.0F, 4000.0F},
+        {0.0F, 200.0F, 50.0F, 240.0F},
+        {0.5F, 625.0F, 50.0F, 750.0F},
+        {1.0F, 1050.0F, 50.0F, 1260.0F},
     }});
     check_curve(remake_space(), "remake space", {{
-        {0.0F, 1000.0F, 60.0F, 1000.0F},
-        {0.5F, 1500.0F, 60.0F, 2500.0F},
-        {1.0F, 2000.0F, 60.0F, 4000.0F},
+        {0.0F, 1000.0F, 60.0F, 1200.0F},
+        {0.5F, 1500.0F, 60.0F, 1800.0F},
+        {1.0F, 2000.0F, 60.0F, 2400.0F},
     }});
 }
 
@@ -263,10 +263,9 @@ void test_zoom_limits_and_clamping() {
             expect(state && state.value().distance >= constants.distance_min - 1e-3F
                        && state.value().distance <= constants.distance_max + 1e-3F,
                    "distance stays inside the authored range");
-            expect(state && state.value().pan_speed >= constants.tactical_min_scroll_speed - 0.05F
-                       && state.value().pan_speed
-                              <= constants.tactical_max_scroll_speed + 0.05F,
-                   "pan speed stays inside the authored scroll range");
+            expect(state && close(state.value().pan_speed,
+                                  camera::pan_speed_at_distance(constants, state.value().distance), 0.05F),
+                   "pan speed is the original's held-key rate at the live distance");
         }
     }
 }
@@ -352,22 +351,25 @@ void test_pan_input_mapping() {
     expect(zoomed_in && zoomed_out, "land solves at both zoom limits");
 
     auto slow = camera::apply_pan(land, zoomed_in.value(), {1.0F, 0.0F, false}, 0.5F);
-    expect_close(slow.value().x, 500.0F, "pan at minimum zoom is Tactical_Min_Scroll_Speed * dt");
+    expect_close(slow.value().x, 102.0F, "pan at minimum zoom is Tactical_Max_Scroll_Speed * 0.03 * distance / 100 * dt");
     expect_close(slow.value().y, 0.0F, "a pure x input produces no y displacement");
     auto fast = camera::apply_pan(land, zoomed_out.value(), {1.0F, 0.0F, false}, 0.5F);
-    expect_close(fast.value().x, 2000.0F,
-                 "pan at maximum zoom is Tactical_Max_Scroll_Speed * dt");
+    expect_close(fast.value().x, 276.0F,
+                 "pan at maximum zoom is Tactical_Max_Scroll_Speed * 0.03 * distance / 100 * dt");
     expect(fast.value().x > slow.value().x, "panning is faster when zoomed out");
 
     auto pushed = camera::apply_pan(land, zoomed_in.value(), {1.0F, 0.0F, true}, 0.5F);
-    expect_close(pushed.value().x, 500.0F * land.push_scroll_speed_modifier,
+    expect_close(pushed.value().x, 102.0F * land.push_scroll_speed_modifier,
                  "push scrolling applies Push_Scroll_Speed_Modifier");
 
     // A diagonal input must not exceed the authored speed.
     auto diagonal = camera::apply_pan(land, zoomed_out.value(), {1.0F, 1.0F, false}, 1.0F);
     const float length = std::sqrt(diagonal.value().x * diagonal.value().x
         + diagonal.value().y * diagonal.value().y);
-    expect_close(length, 4000.0F, "a diagonal pan is normalised to the authored speed", 0.05F);
+    expect_close(length, 552.0F, "a diagonal pan is normalised to the authored speed", 0.05F);
+    // A fractional request keeps its size (a penetration-weighted edge); only a request beyond one is brought back to one.
+    auto half = camera::apply_pan(land, zoomed_out.value(), {0.5F, 0.0F, false}, 1.0F);
+    expect_close(half.value().x, 276.0F, "a half request pans half the speed", 0.05F);
 
     auto idle = camera::apply_pan(land, zoomed_out.value(), {0.0F, 0.0F, false}, 1.0F);
     expect(idle && idle.value() == camera::PanDisplacement{},
@@ -512,6 +514,49 @@ void test_edge_scroll_regions() {
            "a cursor beyond the offscreen region stops scrolling");
     expect(!camera::edge_scroll(land, 0.0F, 0.0F, 0.0F, height),
            "a zero viewport extent is rejected");
+}
+
+// The original's held-key rate (debug-build scroll law): authored maximum x 0.03 x distance / 100 per second, whatever
+// the authored minimum or the distance range. A stock row and an AAW-like row (maximum 17250) at two distances.
+void test_retail_pan_rate_stock_and_aaw_like_rows() {
+    camera::Constants stock = eaw_space();
+    camera::Constants aaw = eaw_space();
+    aaw.tactical_max_scroll_speed = 17250.0F;
+    aaw.distance_default = 1100.0F;
+    aaw.distance_max = 2100.0F;
+    expect_close(camera::pan_speed_at_distance(stock, 1200.0F), 1440.0F, "stock rate at the opening distance", 0.01F);
+    expect_close(camera::pan_speed_at_distance(stock, 1900.0F), 2280.0F, "stock rate zoomed out", 0.01F);
+    expect_close(camera::pan_speed_at_distance(aaw, 1320.0F), 6831.0F, "AAW-like rate at the opening distance", 0.01F);
+    expect_close(camera::pan_speed_at_distance(aaw, 2100.0F), 10867.5F, "AAW-like rate zoomed out", 0.01F);
+    auto solved = camera::solve(aaw, 1.0F);
+    expect(solved && close(solved.value().pan_speed, 10867.5F, 0.05F), "solve reports the same rate");
+    // The minimum speed does not enter the held-key rate.
+    camera::Constants raised_minimum = stock;
+    raised_minimum.tactical_min_scroll_speed = 3000.0F;
+    expect_close(camera::pan_speed_at_distance(raised_minimum, 1200.0F), 1440.0F, "the minimum is not part of the key rate", 0.01F);
+}
+
+// Edge scroll request (windowed): minimum + (maximum - minimum) x penetration / off-screen region, as a fraction of the
+// maximum; fullscreen the midpoint; a held key is full penetration.
+void test_edge_scroll_speed_penetration() {
+    const camera::Constants land = eaw_land();
+    const float width = 1280.0F;
+    const float height = 720.0F;
+    auto none = camera::edge_scroll_speed(land, 640.0F, 360.0F, width, height, false);
+    expect(none && none.value().x == 0.0F && none.value().y == 0.0F, "the centre requests nothing");
+    auto last = camera::edge_scroll_speed(land, width - 1.0F, 360.0F, width, height, false);
+    // penetration 2 of 50: (1000 + 3000 * 2 / 50) / 4000
+    expect(last && close(last.value().x, 0.28F, 1e-4F), "the last pixel is minimum plus 4 percent of the range");
+    auto left = camera::edge_scroll_speed(land, 0.0F, 360.0F, width, height, false);
+    expect(left && close(left.value().x, -0.28F, 1e-4F), "the left pixel scrolls left at the same weight");
+    auto beyond = camera::edge_scroll_speed(land, width - 1.0F + 48.0F, 360.0F, width, height, false);
+    expect(beyond && close(beyond.value().x, 1.0F, 1e-4F), "a pointer 50 pixels beyond the region requests the maximum");
+    auto full = camera::edge_scroll_speed(land, width - 1.0F, 360.0F, width, height, true);
+    expect(full && close(full.value().x, 0.625F, 1e-4F), "fullscreen requests the midpoint of the two speeds");
+    expect_close(camera::held_key_speed_fraction(land, false), 1.0F, "a held key requests the maximum in a window", 1e-4F);
+    expect_close(camera::held_key_speed_fraction(land, true), 0.625F, "a held key requests the midpoint in fullscreen", 1e-4F);
+    auto far = camera::edge_scroll_speed(land, -200.0F, 360.0F, width, height, false);
+    expect(far && far.value().x == 0.0F, "a pointer beyond the off-screen region has left the window");
 }
 
 void test_rotate_and_pitch_input_mapping() {
@@ -724,21 +769,23 @@ void test_strategic_smoothing_is_per_frame() {
         auto input = strategic_input(delta, 1, 0);
         camera::StrategicScrollState state;
         int to_full = 0;
-        const double wanted = 400.0 * delta; // the stock maximum for one call
+        const double wanted = 0.9 * 400.0 * delta; // nine tenths of the stock maximum for one call: each call reads whole milliseconds (WGUI-141)
         while (to_full < 100 && camera::strategic_scroll_step(constants, input, state).right < wanted - 1e-9) ++to_full;
-        expect(to_full == 12, "the stock 0.08 factor reaches full speed on the 13th call at any frame rate (frame " + std::to_string(fps) + ")");
+        expect(to_full >= 10 && to_full <= 13, "the stock 0.08 factor reaches about full speed in about 13 calls at any frame rate (frame " + std::to_string(fps) + ")");
         const auto idle = strategic_input(delta);
         int to_stop = 0;
         while (to_stop < 100 && camera::strategic_scroll_step(constants, idle, state).right != 0.0) ++to_stop;
         // from `wanted` the retained vector falls by 1.5 per call until it is under 0.1 (the stop), so the coast is a few calls
-        expect(to_stop >= 1 && to_stop < 30, "the release clears the retained vector after a bounded number of calls");
+        // The stock 1.5 factor and the 0.1 stop: calls with a nonzero pan after the release, pinned per frame rate.
+        const int expected_stop = fps == 300 ? 6 : (fps == 144 ? 8 : 10);
+        expect(to_stop == expected_stop, "the release clears the retained vector after the stock number of calls (frame " + std::to_string(fps) + ")");
         expect(to_stop * delta < 0.4, "the coast is short in seconds");
     }
     // At the retail frame rate (about 300 per second) the ramp is 13 frames and the stop under 10: about 0.04 and 0.03 s.
     camera::StrategicScrollState state;
     const auto retail_rate = strategic_input(1.0 / 300.0, 1, 0);
     int frames = 0;
-    while (frames < 100 && camera::strategic_scroll_step(constants, retail_rate, state).right < 400.0 / 300.0 - 1e-9) ++frames;
+    while (frames < 100 && camera::strategic_scroll_step(constants, retail_rate, state).right < 0.9 * 400.0 / 300.0 - 1e-9) ++frames;
     expect(static_cast<double>(frames + 1) / 300.0 < 0.05, "at 300 frames per second a held key reaches full speed in under 0.05 s");
 }
 
@@ -783,6 +830,32 @@ void test_strategic_scroll_travel_and_smoothing() {
     expect(after.right == 0.0 && after.forward == 0.0, "the retained vector clears once both axes are below the stop");
 }
 
+// #9386 runtime observation (WGUI-141): the original steps the law once per service call, and the calls of one 30 Hz logic period
+// were uneven (a long first call, then short ones). The retained vector is clamped to the CURRENT call's request, so it rides the
+// short calls and the pan is less than speed times elapsed. This pins that dependence: same law, same mean frame time, a smooth
+// cadence gives the full speed and the observed uneven cadence gives about three quarters of it.
+void test_strategic_scroll_depends_on_service_cadence() {
+    const auto constants = strategic_stock();
+    const auto travel_ratio = [&](const std::vector<double>& cycle_ms) {
+        camera::StrategicScrollState state;
+        double travel = 0.0, elapsed = 0.0;
+        for (int call = 0; call < 4000; ++call) {
+            const double delta = cycle_ms[static_cast<std::size_t>(call) % cycle_ms.size()] / 1000.0;
+            travel += camera::strategic_scroll_step(constants, strategic_input(delta, 1, 0), state).right;
+            elapsed += delta;
+        }
+        return travel / (400.0 * elapsed);
+    };
+    const double smooth = travel_ratio({8.25});
+    const double uneven = travel_ratio({14.0, 7.0, 7.0, 5.0}); // the observed 33 ms period, mean 8.25 ms
+    expect(smooth > 0.99 && smooth <= 1.0, "a smooth call cadence pans the full requested speed");
+    expect(uneven > 0.70 && uneven < 0.80, "the observed uneven call cadence pans about three quarters of it");
+    // The elapsed of each call is a whole number of milliseconds (the original reads a millisecond clock), so an even 240 Hz
+    // cadence alternates 4 and 5 ms and the retained vector rides the 4 ms calls: a little under the full speed.
+    const double fast = travel_ratio({1000.0 / 240.0});
+    expect(fast > 0.96 && fast < 0.99, "an even 240 Hz cadence reads whole milliseconds and pans just under the full speed");
+}
+
 } // namespace
 
 int main() {
@@ -801,6 +874,8 @@ int main() {
     test_input_focus_loss_requires_fresh_press();
     test_input_capture_lock_cancels_and_invalid_events_are_atomic();
     test_edge_scroll_regions();
+    test_retail_pan_rate_stock_and_aaw_like_rows();
+    test_edge_scroll_speed_penetration();
     test_rotate_and_pitch_input_mapping();
     test_smoothing_is_deterministic();
     test_eye_position_geometry();
@@ -810,6 +885,7 @@ int main() {
     test_strategic_pointer_far_outside_feeds_nothing();
     test_strategic_smoothing_is_per_frame();
     test_strategic_scroll_travel_and_smoothing();
+    test_strategic_scroll_depends_on_service_cadence();
     if (failures != 0) {
         std::cerr << failures << " camera contract failure(s)\n";
         return EXIT_FAILURE;

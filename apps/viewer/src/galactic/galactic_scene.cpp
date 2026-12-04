@@ -14,10 +14,13 @@
 #include "galactic_texture_chain.hpp"
 #include "galactic_texture_name.hpp"
 #include "galactic_surface_note.hpp"
+#include "galactic_surface_lod.hpp"
 #include "galaxy_asset_ahead.hpp"
 #include "texture_volumes.hpp"
 #include "viewer_path.hpp"
 #include "model_preview.hpp"
+#include "mesh_detail_setting.hpp"
+#include "settings_store.hpp"
 #include "planet_thumbnail_model.hpp"
 
 #include "eawr/core/sha256.hpp"
@@ -584,6 +587,12 @@ bool GalacticMode::State::load_camera_constants() {
 }
 
 bool GalacticMode::State::upload_models() {
+    if (filesystem) {
+        const auto* saved = ActiveSettings::get();
+        const auto selected = eawr::viewer::mesh_detail_setting(*filesystem, saved ? saved->video.detail_level : 3);
+        if (selected) mesh_detail = *selected;
+        else UtilityFunctions::printerr("EAWR load note: MeshDetail unavailable; project fallback uses the most detailed level");
+    }
     // Detail timers (presentation only, nothing saved or hashed): the summed wall time of each kind of work the loader's thread
     // does in this phase, written as one span each when the phase ends. The kinds do not overlap.
     struct Detail final {
@@ -713,7 +722,7 @@ bool GalacticMode::State::upload_models() {
         }
         ++detail.models;
         const assets::Model& model = loaded.value();
-        const auto levels = eawr::viewer::model_preview::unit_levels(model);
+        const auto levels = eawr::viewer::model_preview::unit_levels(model, std::nullopt, mesh_detail);
         const auto surfaces = eawr::viewer::model_preview::unit_surfaces(model, levels);
         auto bind_player = animation::Player::create(model);
         if (bind_player) {
@@ -774,6 +783,7 @@ bool GalacticMode::State::upload_models() {
             synchronize_zoom_rotation(*idle_clip);
         }
         for (const space::SceneSurface& surface : space::scene_surfaces(model)) {
+            if (!viewer::galactic::surface_uploaded(surface.mesh_name, levels.lod)) continue;
             ModelUpload::Surface item;
             item.mesh = surface.mesh_name;
             item.bone = surface.mesh_bone;
@@ -1267,13 +1277,13 @@ namespace galactic_detail {
 // PS-08: the search pictures decode a planet model by the galaxy upload's rules above (material plan, texture chain, idle clip
 // and its zoom-rotation sync), without its read-ahead, census or load notes; a refusal is the model's cause instead.
 PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, const std::string& logical_path, const int alternate,
-                                                   const presentation::lighting::Environment& environment) {
+                                                   const presentation::lighting::Environment& environment, const float mesh_detail) {
     PreparedPlanetModel result;
     result.path = logical_path;
     auto taken = scene::read_hash_decode_model(filesystem, logical_path);
     if (!taken.model) { result.cause = core::format_diagnostic(taken.model.error()); return result; }
     const assets::Model& model = taken.model.value();
-    auto levels = eawr::viewer::model_preview::unit_levels(model);
+    auto levels = eawr::viewer::model_preview::unit_levels(model, std::nullopt, mesh_detail);
     levels.alt = alternate; // PS-08: frame the same close-up or hidden-shell surfaces the row draws.
     const auto chosen = eawr::viewer::model_preview::unit_surfaces(model, levels);
     if (auto bind_player = animation::Player::create(model)) {

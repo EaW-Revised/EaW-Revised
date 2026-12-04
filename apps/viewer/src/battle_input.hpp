@@ -11,10 +11,12 @@
 
 #include "eawr/presentation/camera/controller.hpp"
 #include "eawr/presentation/ui/ability_buttons.hpp"
+#include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/presentation/ui/hero_tray.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/overview_ui.hpp"
+#include "eawr/presentation/ui/ping_arrow.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 #include "eawr/presentation/ui/special_weapon.hpp"
@@ -63,6 +65,7 @@ public:
     BattleInput& operator=(const BattleInput&) = delete;
 
     // An event for the world layer. True when the battle took it; the camera sees the rest.
+    [[nodiscard]] bool ping_input(const godot::Ref<godot::InputEvent>& event, BattleCamera& space);
     [[nodiscard]] bool input(const godot::Ref<godot::InputEvent>& event, LiveSessionView& live,
                              const BattleScene& population, BattleCamera& space);
     // After the view drew a frame: refreshes the pickable units, drops destroyed ones from the
@@ -118,9 +121,12 @@ public:
     bool beacon_click(LiveSessionView& live);
     [[nodiscard]] bool gift_enabled(const LiveSessionView& live) const;
     bool gift_click(sim::SeatId recipient, LiveSessionView& live);
-    [[nodiscard]] bool beacon_targeting() const noexcept { return beacon_targeting_; }
+    [[nodiscard]] bool beacon_targeting() const noexcept { return beacon_gate_.armed; }
+    [[nodiscard]] double beacon_cooldown() const noexcept { return beacon_gate_.remaining; }
+    // How many times TOGGLE_PLAYER_LIST (P by default) was pressed; the host toggles the roster panel on each new press.
+    [[nodiscard]] std::uint64_t player_list_presses() const noexcept { return player_list_presses_; }
     [[nodiscard]] bool beacon_enabled(const LiveSessionView& live) const noexcept {
-        return beacon_delay_.has_value() && live.beacon_available() && (beacon_targeting_ || beacon_remaining_ <= 0);
+        return beacon_gate_.enabled(live.beacon_available());
     }
 
     // #425: the selection as the command bar's unit cards (unit_cards.hpp), rebuilt every frame and
@@ -166,6 +172,7 @@ public:
     [[nodiscard]] std::optional<sim::tactical::TypeId> placing() const noexcept { return placing_; }
     // Where a scripted `card=N` gesture points: the HUD's card centre in viewport pixels.
     // #459, #453: where a named HUD control's centre is (scripted hud=<name> gestures).
+    void set_ping_view(std::function<ui::PixelRect()> view) { ping_view_ = std::move(view); }
     void set_hud_point(std::function<std::optional<std::array<float, 2>>(const std::string&)> point) {
         hud_point_ = std::move(point);
     }
@@ -227,6 +234,7 @@ private:
     void refresh(LiveSessionView& live, const BattleScene& population, const BattleCamera& space);
     [[nodiscard]] std::optional<ui::PickRay> ray(float x, float y) const;
     [[nodiscard]] std::optional<std::array<float, 2>> project(const ui::Vec3f& source) const;
+    [[nodiscard]] std::optional<std::array<float, 2>> project_ping(const ui::Vec3f& source) const;
     [[nodiscard]] ui::ScreenRect viewport_rect() const;
     // WSU-38: the craft type of the leader of the local player's squadron `squadron` (its first
     // live craft in roster order, else the squadron's own type), or nothing for another player's.
@@ -252,6 +260,9 @@ private:
     void draw();
     void compass_frame(const LiveSessionView& live);
     void hide_compass() noexcept;
+    // #9031: Options > Game's right-button scroll and both-buttons rotate, read from the saved settings.
+    [[nodiscard]] bool saved_both_buttons_rotate() const noexcept;
+    [[nodiscard]] bool saved_right_button_scroll() const noexcept;
     void note(std::string text);
     // #424: the unit or craft under the pointer, unless the pointer is over a squadron icon.
     void update_hover();
@@ -317,6 +328,11 @@ private:
     std::uint64_t placements_cancelled_{};
     std::function<std::optional<std::array<float, 2>>(std::size_t)> card_point_;
     std::function<std::optional<std::array<float, 2>>(const std::string&)> hud_point_;
+    std::function<ui::PixelRect()> ping_view_;
+    std::vector<ui::PingArrowHit> ping_hits_;
+    ui::PingArrowFades ping_fades_;
+    double ping_last_seconds_{};
+    ui::PingArrowClick ping_click_;
     std::function<std::optional<std::array<float, 2>>(double, double)> minimap_point_;
     // #454: the ability bar and its stand-ins until #76.
     struct NoteCommands final : ui::AbilityCommands {
@@ -332,6 +348,8 @@ private:
     ui::AbilityBar ability_bar_;
     std::uint64_t ability_requests_{};
     std::uint64_t ability_hotkeys_{};
+    std::uint64_t player_list_presses_{};
+    std::uint64_t interface_toggles_{}; // TOGGLE_INTERFACE presses
     // #561 (foc-ability-buttons AB-11): a targeted activation waiting for its target. A left click
     // on an enemy unit sends it with that target; a right click, Esc, or a left click on empty
     // space or an own unit cancels it.
@@ -410,9 +428,7 @@ private:
     void record_pick_candidates(const ui::PickRay& pick_ray);
     std::unique_ptr<WorldUiView> world_ui_;
     bool ignore_left_release_{};
-    bool beacon_targeting_{};
-    std::optional<double> beacon_delay_;
-    double beacon_remaining_{};
+    ui::BeaconPlacementGate beacon_gate_;
     std::size_t next_scripted_{};
     // --eawr-live-follow-group: the eased camera focus (source x, y) and the tick it was last moved at.
     std::optional<std::array<double, 2>> follow_;

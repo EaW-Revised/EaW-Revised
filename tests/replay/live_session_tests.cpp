@@ -1773,6 +1773,40 @@ void test_on_demand_state_hash_policy(const std::filesystem::path& fixtures) {
 }
 
 // The scripted session keeps its world hashing unless the authoritative hash is off, as the live session sets it.
+void test_sound_queue_preserves_other_calls() {
+    namespace auth = eawr::script::authoritative;
+    auto scripts = std::make_shared<eawr::platform::LiveScripts>();
+    scripts->wrap = [](tactical::TacticalSession world) -> eawr::core::Result<auth::ScriptedTacticalSession> {
+        using Result = eawr::core::Result<auth::ScriptedTacticalSession>;
+        auth::ModuleManifest manifest;
+        if (auto added = manifest.add("Sound.lua", "function Main() Emit('Other') for i=1,300 do Emit('Play_SFX_Event') end coroutine.yield(true) end Create_Thread('Main')"); !added)
+            return Result::failure(added.error());
+        auto scheduler = auth::ScriptScheduler::create({}, std::move(manifest));
+        if (!scheduler) return Result::failure(scheduler.error());
+        if (auto bound = scheduler.value().register_binding("Emit", [](auth::BindingContext& context, const auth::ValueList& words) {
+            context.issue_presentation("foc.presentation_call", words);
+            return eawr::core::Result<auth::ValueList>::success({});
+        }); !bound) return Result::failure(bound.error());
+        if (auto made = scheduler.value().create_instance(1, "Sound.lua"); !made) return Result::failure(made.error());
+        auto battle = auth::ScriptedTacticalSession::create(std::move(world), std::move(scheduler).value());
+        if (!battle) return battle;
+        if (auto registered = battle.value().register_presentation_verb("foc.presentation_call"); !registered)
+            return Result::failure(registered.error());
+        return battle;
+    };
+    tactical::TacticalSetup setup; setup.players = {{1, 0, 1, tactical::player_flag_commandable}};
+    LiveSession::Options options; options.pacing = LiveSession::Pacing::driven; options.scripts = scripts;
+    auto live = LiveSession::start(setup, {}, {}, {}, {}, options);
+    expect(bool(live), "presentation queue fixture starts"); if (!live) return;
+    live.value()->advance_to(1);
+    expect(live.value()->wait_for(1, std::chrono::seconds(10)), "presentation queue fixture advances");
+    const auto sounds = live.value()->take_presentation_calls_named("Play_SFX_Event");
+    const auto other = live.value()->take_presentation_calls();
+    expect(sounds.size() == 255 && other.size() == 1 && other.front().name == "Other",
+        "sound overflow preserves unrelated queued calls");
+    live.value()->stop();
+}
+
 void test_scripted_on_demand_state_hash_policy() {
     namespace auth = eawr::script::authoritative;
     tactical::TacticalSetup setup;
@@ -1973,6 +2007,7 @@ int main(const int argc, const char* const argv[]) {
     test_driver_digest_reuses_completed_world();
     test_realtime_driver_services_between_ticks();
     test_on_demand_state_hash_policy(argv[1]);
+    test_sound_queue_preserves_other_calls();
     test_scripted_on_demand_state_hash_policy();
     test_admission_driver_holds_and_publishes_once();
     test_recovery_staging_and_publication();

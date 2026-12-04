@@ -15,6 +15,7 @@
 
 #include "settings_store.hpp"
 
+#include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/settings.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -87,6 +88,9 @@ public:
         double value{};      // slider value, check/radio 0/1, list or combo index
         std::string text;    // caption, edit text or the selected item's text
         std::string reason;  // why it is disabled, when it is
+        bool focused{};      // the control has the keyboard (or pad) focus
+        bool armed{};        // a keyboard-page row waiting for its key (#9031 PR 3)
+        std::string warning; // a keyboard-page row sharing its chord with another command (KM-I6)
     };
 
     EawrOptionsScreen();
@@ -131,9 +135,15 @@ public:
     [[nodiscard]] bool set_text_control(const std::string& id, const std::string& value);
     // Presses a button as a click would. False when it is missing or disabled.
     [[nodiscard]] bool press(const std::string& id);
-    // Delivers a physical key chord ("Q", "Ctrl+Y") to a waiting binding capture as a key press would.
-    // Mouse chords also deliver a mouse-button event to the real capture path.
+    // Delivers a physical key chord ("Q", "Ctrl+Y", "Escape", a bare "Ctrl") as a key press through the viewport's input
+    // path, the one a real key takes (#9031 PR 3: no direct call into the capture). "Mouse 4" chords send a mouse button.
     [[nodiscard]] bool press_key(const std::string& chord);
+    // The same for the other input a player has: a left click on a control's centre, keyboard focus, a focus-walk action
+    // ("up", "down", "left", "right": the controller's D-pad and stick), and a pad button ("A", "B", "Up"...).
+    [[nodiscard]] bool click(const std::string& id);
+    [[nodiscard]] bool focus(const std::string& id);
+    [[nodiscard]] bool navigate(const std::string& direction);
+    [[nodiscard]] bool press_pad(const std::string& button);
 
     // The controls of the page as the player sees them.
     [[nodiscard]] std::vector<ControlState> control_states() const;
@@ -146,7 +156,6 @@ public:
     [[nodiscard]] std::string settings_file() const;
 
     void _input(const godot::Ref<godot::InputEvent>& event) override;
-    void _process(double delta) override;
 
 protected:
     static void _bind_methods();
@@ -172,8 +181,6 @@ private:
     void on_toggled(bool pressed, godot::String id);
     void on_value_changed(double value, godot::String id);
     void on_item_selected(int64_t index, godot::String id);
-    void on_battle_audio_choice_focused(int64_t index);
-    void on_battle_audio_popup_closed();
     void on_focus_changed(godot::String id, bool focused);
     // #5856: the viewport changed size while the screen is up; re-centre by rebuilding the page.
     void on_viewport_resized();
@@ -183,6 +190,19 @@ private:
     void begin_capture(std::size_t action);
     void end_capture();
     void capture_chord(const std::string& chord);
+    // #9031 PR 3: the keyboard pages' rows. A row with a consumer arms on a click, Enter or the pad's A; the next chord is
+    // its binding (docs/ui/keyboard-map.md). Rows are refreshed in place, never rebuilt, so a click that ends a capture
+    // still reaches the button under it.
+    void begin_row_capture(const std::string& command);
+    void cancel_row_capture();
+    void capture_row_chord(const presentation::ui::KeyChord& chord);
+    void sync_key_rows();
+    void restore_keys();
+    [[nodiscard]] bool capture_active() const noexcept { return capturing_.has_value() || !row_capture_.empty(); }
+    // The key row under a viewport point, or whose control has the keyboard focus: its command (empty when none).
+    [[nodiscard]] std::string key_row_at(godot::Vector2 point) const;
+    [[nodiscard]] std::string key_row_focused() const;
+    [[nodiscard]] bool handle_row_input(const godot::Ref<godot::InputEvent>& event);
     void commit_page(bool leave);
     void cancel_page();
     void defaults_page();
@@ -222,6 +242,8 @@ private:
     }
     std::optional<std::size_t> capturing_;
     std::string selection_message_;        // the Controls page's binding status line
+    std::string row_capture_;              // the key-map command whose row waits for a key (empty: none)
+    std::string pending_focus_;            // a gadget to focus once the page is rebuilt
     int performance_scroll_{};
     bool file_existed_{};
     bool shown_{};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include "scene_content.hpp"
 #include "eawr/data/xml.hpp"
 
@@ -64,6 +65,24 @@ inline constexpr float route_spark_size = 3.5F;
 inline constexpr float route_spark_rate = 10.0F;
 inline constexpr float route_spark_colour_scale = 0.7F;
 [[nodiscard]] float spark_position(float signed_position, std::uint64_t services) noexcept;
+// One route has one line, put in the line list of each endpoint planet; every listing planet's service pass advances
+// every spark of the line one frame. A line's step count per update is therefore the number of its endpoint planets
+// that exist (and so list it), read from the galaxy data, not a constant.
+[[nodiscard]] constexpr std::uint64_t spark_services_per_update(bool from_lists_line, bool to_lists_line) noexcept {
+    return (from_lists_line ? 1U : 0U) + (to_lists_line ? 1U : 0U);
+}
+template <class Planets>
+[[nodiscard]] std::uint64_t route_line_listings(const Planets& planets, std::uint64_t from, std::uint64_t to) noexcept {
+    const auto lists = [&](std::uint64_t id) {
+        return std::any_of(planets.begin(), planets.end(), [&](const auto& planet) { return planet.id == id; });
+    };
+    return spark_services_per_update(lists(from), lists(to));
+}
+// The production advance of one line's spark counter: nothing unless the animation clock was serviced this update.
+[[nodiscard]] constexpr std::uint64_t advance_spark_services(std::uint64_t count, bool update_serviced,
+                                                            std::uint64_t listings) noexcept {
+    return update_serviced ? count + listings : count;
+}
 
 struct FleetLine final { Vec3 a, b; Rgb colour; float length{}; };
 // WGP-17: extent is the destination model box's X extent, not its pick sphere.

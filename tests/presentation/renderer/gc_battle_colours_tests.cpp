@@ -229,6 +229,188 @@ int main() {
             "a side with no faction look has no table");
     }
 
+    // (g) Mates past a faction's co-op list take FREE colours of the data's multiplayer lobby palette (`MP_Color_*`): at least
+    // gc_mate_min_delta_e from every colour in play, then the nearest in hue to the side's #1 colour, never within
+    // gc_enemy_min_delta_e of an enemy's look while another colour qualifies; shades only when the palette has nothing left.
+    {
+        namespace d = ui::detail;
+        const std::array<ui::BattleRgb, 9> lobby{{{78, 150, 237}, {237, 78, 78}, {119, 237, 78}, {237, 149, 78}, {111, 217, 224},
+            {224, 111, 209}, {224, 215, 111}, {109, 75, 5}, {65, 129, 42}}};
+        // Stock faction looks and the lobby palette exercise the match-wide ranking.
+        {
+            const std::vector<Seat> pair{human(1, 1, 0), human(2, 1, 1)};
+            const auto pick = [&](const ui::BattleRgb first, const std::vector<ui::BattleRgb>& enemies) {
+                std::map<PlayerId, ui::GcSideLook> match{{1, {first, first, {}}}};
+                PlayerId id = 2;
+                for (const auto& enemy : enemies) match.emplace(id++, ui::GcSideLook{enemy, enemy, {}});
+                return ui::gc_match_colours(pair, match, lobby).at({2});
+            };
+            const ui::BattleRgb rebel{185, 40, 39}, empire{54, 134, 242}, underworld{247, 201, 13};
+            const ui::BattleRgb rebel_plain{199, 105, 59}, empire_plain{255, 255, 255}, underworld_plain{231, 221, 67};
+            expect(pick(rebel, {empire_plain, underworld_plain}) == lobby[5], "stock Rebel mate prefers purple to brown");
+            expect(pick(empire, {rebel_plain, underworld_plain}) == lobby[5], "stock Empire mate retains purple");
+            expect(pick(underworld, {rebel_plain, empire_plain}) == lobby[2], "stock Underworld mate prefers green");
+            expect(pick({252, 1, 1}, {{7, 134, 252}}) == lobby[3], "RaW Republic mate retains orange");
+            const std::array<ui::BattleRgb, 1> dark{{lobby[7]}};
+            expect(ui::detail::gc_pick_mate(dark, rebel, {rebel, empire_plain, underworld_plain},
+                       {empire_plain, underworld_plain}) == lobby[7], "a sole eligible dark colour remains available");
+        }
+        const ui::BattleRgb pure_red{252, 1, 1};     // Republic at War's Republic: Color = No_Colorization_Color
+        const ui::BattleRgb enemy_blue{7, 134, 252}; // the opponent's look
+        const auto sides_of = [&](const std::size_t humans) {
+            std::vector<Seat> seats;
+            std::vector<tactical::ControllerBinding> bindings;
+            for (unsigned i = 0; i < humans; ++i) { seats.push_back(human(i + 1, 1, i)); bindings.push_back(bind(i + 1, 1)); }
+            seats.push_back(human(50, 2, 0));
+            bindings.push_back(bind(50, 2));
+            return std::pair{seats, policy_of(bindings, {1, 2})};
+        };
+        const auto table_of = [&](const std::size_t humans, const std::map<PlayerId, ui::GcSideLook>& side_looks,
+                                  const std::span<const ui::BattleRgb> palette, const std::map<PlayerId, tactical::TeamId>& team_map) {
+            const auto sides = sides_of(humans);
+            return ui::gc_side_colours(sides.first, sides.second, 1, side_looks, team_map, false, palette);
+        };
+        const std::map<PlayerId, ui::GcSideLook> republic{{1, {pure_red, pure_red, {}}}, {2, {enemy_blue, enemy_blue, {}}}};
+        const std::map<PlayerId, tactical::TeamId> versus{{1, 1}, {2, 2}};
+
+        // 2, 3, 4 humans against one enemy: #1 stays the faction red; the mates are orange, brown, yellow (palette entries), never
+        // the palette's own pale red (deltaE 36.8 from the pure red) and never a shade (30.9, the owner's "subtle change").
+        for (const std::size_t humans : {2U, 3U, 4U}) {
+            const auto table = table_of(humans, republic, lobby, versus);
+            expect(table.seats.size() == humans && table.seats.at({1}) == pure_red && table.seats.at({2}) == lobby[3]
+                    && (humans < 3 || table.seats.at({3}) == lobby[7]) && (humans < 4 || table.seats.at({4}) == lobby[6]),
+                "orange, then brown, then yellow beside the Republic red");
+            for (const auto& first : table.seats)
+                for (const auto& second : table.seats)
+                    if (first.first.value != second.first.value)
+                        expect(d::gc_delta_e(first.second, second.second) >= ui::gc_mate_min_delta_e, "every pair of mates is clearly apart");
+        }
+        expect(d::gc_delta_e(d::gc_shade(pure_red, 1), pure_red) < ui::gc_mate_min_delta_e
+                && d::gc_delta_e(lobby[1], pure_red) < ui::gc_mate_min_delta_e && d::gc_delta_e(lobby[3], pure_red) >= ui::gc_mate_min_delta_e,
+            "the old shade and the palette's pale red are too close, the orange is not");
+        // Same table whatever the seat order; the opponent side has one human and stays plain.
+        auto sides4 = sides_of(4);
+        const auto table4 = ui::gc_side_colours(sides4.first, sides4.second, 1, republic, versus, false, lobby);
+        std::reverse(sides4.first.begin(), sides4.first.end());
+        expect(ui::gc_side_colours(sides4.first, sides4.second, 1, republic, versus, false, lobby) == table4,
+            "palette table independent of the seat order");
+        expect(ui::gc_side_colours(sides4.first, sides4.second, 2, republic, versus, false, lobby).seats.empty(), "the opponent stays plain");
+
+        // Football rule: an enemy near orange takes orange away (deltaE < gc_enemy_min_delta_e), the next colour in hue follows.
+        const ui::BattleRgb enemy_red{240, 60, 40};
+        const std::map<PlayerId, ui::GcSideLook> red_vs_red{{1, {pure_red, pure_red, {}}}, {2, {enemy_red, enemy_red, {}}}};
+        const auto red_table = table_of(3, red_vs_red, lobby, versus);
+        expect(red_table.seats.at({2}) == lobby[7] && red_table.seats.at({3}) == lobby[6]
+                && d::gc_delta_e(lobby[3], enemy_red) < ui::gc_enemy_min_delta_e,
+            "a mate is not offered a colour that is near the enemy's look");
+        // 2 against 2 with similar faction colours: from the enemy's own seats the roles are mirrored.
+        {
+            const std::vector<Seat> two{human(1, 2, 0), human(2, 2, 1), human(3, 1, 0), human(4, 1, 1)};
+            const auto policy = policy_of({bind(1, 2), bind(2, 2), bind(3, 1), bind(4, 1)}, {1, 2});
+            const auto theirs = ui::gc_side_colours(two, policy, 2, red_vs_red, versus, false, lobby);
+            const auto ours = ui::gc_side_colours(two, policy, 1, red_vs_red, versus, false, lobby);
+            expect(theirs.seats.at({1}) == enemy_red && theirs.seats.at({2}) == lobby[3] && ours.seats.at({3}) == pure_red
+                    && ours.seats.at({4}) == lobby[7],
+                "two against two: each side's second player is clearly apart from its first and from the enemy");
+        }
+        // An ALLY's look counts like an enemy's (every other faction of the match does): the mate stays clear of orange, brown and
+        // yellow too, which sit near it, and takes purple.
+        {
+            const ui::BattleRgb ally_orange{237, 149, 78};
+            const std::map<PlayerId, ui::GcSideLook> with_ally{{1, {pure_red, pure_red, {}}}, {3, {ally_orange, ally_orange, {}}},
+                {2, {enemy_blue, enemy_blue, {}}}};
+            const std::vector<Seat> seats{human(1, 1, 0), human(2, 1, 1), human(50, 2, 0), human(60, 3, 0)};
+            const auto policy = policy_of({bind(1, 1), bind(2, 1), bind(50, 2), bind(60, 3)}, {1, 2, 3});
+            const auto allied = ui::gc_side_colours(seats, policy, 1, with_ally, {{1, 1}, {3, 1}, {2, 2}}, false, lobby);
+            expect(allied.seats.at({2}) == lobby[5], "an ally's look is avoided like an enemy's");
+        }
+        // A palette with fewer free colours than players: the palette first, then the shade of the faction colour.
+        const std::array<ui::BattleRgb, 2> small{{lobby[0], lobby[2]}};
+        const auto short_table = table_of(4, republic, small, versus);
+        expect(short_table.seats.at({2}) == lobby[2] && short_table.seats.at({3}) == d::gc_shade(pure_red, 2)
+                && short_table.seats.at({4}) == d::gc_shade(pure_red, 3),
+            "the one colour that is free (green: blue is the enemy's), then shades");
+        // A mod with another palette: its colours, by the same rule.
+        const std::array<ui::BattleRgb, 2> modded_palette{{{200, 200, 10}, {10, 200, 200}}};
+        const auto modded = table_of(3, republic, modded_palette, versus);
+        expect(modded.seats.at({2}) == modded_palette[0] && modded.seats.at({3}) == modded_palette[1], "a mod's own palette decides");
+        // A faction's co-op list comes first, the palette follows it.
+        const std::map<PlayerId, ui::GcSideLook> listed{{1, {pure_red, pure_red, {ui::BattleRgb{60, 200, 60}}}},
+            {2, {enemy_blue, enemy_blue, {}}}};
+        const auto with_list = table_of(3, listed, lobby, versus);
+        expect(with_list.seats.at({2}) == ui::BattleRgb{60, 200, 60} && with_list.seats.at({3}) == lobby[3], "co-op list, then the palette");
+        // AI keeps the old shade even when a free palette entry exists.
+        {
+            const std::vector<Seat> mixed{human(1, 1, 0), human(2, 1, 1), ai(3, 1)};
+            const auto policy = policy_of({bind(1, 1), bind(2, 1), bind(3, 1, sim::SeatKind::ai)}, {1});
+            const auto result = ui::gc_side_colours(mixed, policy, 1, republic, versus, false, lobby);
+            expect(result.seats.at({3}) == d::gc_shade(pure_red, 2), "AI retains the original shade");
+        }
+        {
+            const std::array<ui::BattleRgb, 2> tied{{lobby[3], lobby[2]}};
+            expect(d::gc_pick_mate(tied, std::nullopt, {}, {}) == tied[1], "without a reference the lighter eligible colour wins");
+            const std::array<ui::BattleRgb, 2> equal{{lobby[3], lobby[3]}};
+            expect(d::gc_pick_mate(equal, std::nullopt, {}, {}) == equal[0], "equal candidates retain palette order");
+            expect(d::gc_nearest_distance_sq(pure_red, {pure_red}) == 0, "fixed distance is exactly zero");
+            const ui::BattleRgb black{0, 0, 0};
+            expect(d::gc_distance_sq(black, {94, 94, 94}) < 40000LL * 40000
+                    && d::gc_distance_sq(black, {95, 95, 95}) >= 40000LL * 40000,
+                "fixed distance straddles the mate threshold");
+            expect(d::gc_distance_sq(black, {118, 118, 118}) < 50000LL * 50000
+                    && d::gc_distance_sq(black, {119, 119, 119}) >= 50000LL * 50000,
+                "fixed distance straddles the enemy threshold");
+        }
+        // No palette read: the shades of before.
+        expect(table_of(2, republic, {}, versus).seats.at({2}) == d::gc_shade(pure_red, 1), "no palette read: shades");
+    }
+
+    // (h) One colour per player for the whole match: gc_match_colours counts EVERY faction of the match (an AI faction nobody fights
+    // included) as the enemy, and a battle (here: only factions 1 and 2 fight, faction 3 sits out) hands the humans the same colours.
+    {
+        const std::array<ui::BattleRgb, 9> lobby{{{78, 150, 237}, {237, 78, 78}, {119, 237, 78}, {237, 149, 78}, {111, 217, 224},
+            {224, 111, 209}, {224, 215, 111}, {109, 75, 5}, {65, 129, 42}}};
+        const ui::BattleRgb red{252, 1, 1}, blue{7, 134, 252}, orange{237, 149, 78};
+        const std::map<PlayerId, ui::GcSideLook> match_looks{{1, {red, red, {}}}, {2, {blue, blue, {}}}, {3, {orange, orange, {}}}};
+        std::vector<Seat> seats{human(1, 1, 0), human(2, 1, 1), human(3, 2, 0), human(4, 2, 1), ai(5, 3), human(6, 0, 9)};
+        auto battle_looks = match_looks;
+        battle_looks.at(1).main = blue;
+        expect(ui::gc_match_colours(seats, match_looks, lobby).at({1}) == red
+                && ui::gc_match_colours(seats, battle_looks, lobby).at({1}) == blue,
+            "a different battle look would change the match table; galaxy looks are authoritative");
+        const auto match = ui::gc_match_colours(seats, match_looks, lobby);
+        // Faction 1: the red first, then purple (orange is faction 3's look and a lookalike of it is not free). Faction 2: its blue,
+        // then cyan. Nobody else has a colour: the AI faction and the lone-human case stay plain.
+        expect(match.size() == 4 && match.at({1}) == red && match.at({2}) == lobby[5] && match.at({3}) == blue && match.at({4}) == lobby[4],
+            "the match gives each faction's humans their colours");
+        expect(ui::detail::gc_delta_e(match.at({2}), orange) >= ui::gc_mate_min_delta_e
+                && ui::detail::gc_delta_e(match.at({4}), match.at({2})) >= ui::gc_mate_min_delta_e,
+            "a mate is clear of the other factions and of the other factions' mates");
+        // The same table in the other seat order, and with a departed first player (the second takes the main colour at once).
+        std::reverse(seats.begin(), seats.end());
+        expect(ui::gc_match_colours(seats, match_looks, lobby) == match, "match table independent of the seat order");
+        const auto policy = policy_of({bind(1, 1), bind(2, 1), bind(3, 2), bind(4, 2)}, {1, 2});
+        const auto battle1 = ui::gc_side_colours(seats, policy, 1, match_looks, teams, false, lobby, match);
+        const auto battle2 = ui::gc_side_colours(seats, policy, 2, match_looks, teams, false, lobby, match);
+        expect(battle1.seats.size() == 2 && battle1.seats.at({1}) == match.at({1}) && battle1.seats.at({2}) == match.at({2})
+                && battle2.seats.at({3}) == match.at({3}) && battle2.seats.at({4}) == match.at({4}),
+            "the battle draws every human in its match colour, from either side");
+        // Without the match's looks of the other factions a battle would pick differently: that is why the looks travel with the match.
+        const std::map<PlayerId, ui::GcSideLook> fighters_only{{1, {red, red, {}}}, {2, {blue, blue, {}}}};
+        expect(ui::gc_match_colours(seats, fighters_only, lobby).at({2}) != match.at({2}), "the outsider's look changes the pick");
+        seats[std::find_if(seats.begin(), seats.end(), [](const auto& row) { return row.seat_id.value == 1; }) - seats.begin()].active = false;
+        const auto after = ui::gc_match_colours(seats, match_looks, lobby);
+        expect(!after.contains({1}) && !after.contains({2}) && after.at({3}) == match.at({3}),
+            "a faction with one human left is plain again, the other faction keeps its colours");
+        // A joiner (seat 6, faction 0 here stands for a human whose faction is not in the battle) never reads a match entry.
+        const std::vector<Seat> with_joiner{human(1, 1, 0), human(2, 1, 1), human(7, 3, 5)};
+        const auto join_policy = policy_of({bind(1, 1), bind(2, 1), bind(7, 1)}, {1});
+        const auto joined = ui::gc_side_colours(with_joiner, join_policy, 1, match_looks, teams, false, lobby,
+            ui::gc_match_colours(with_joiner, match_looks, lobby));
+        expect(joined.seats.at({1}) == red && joined.seats.at({2}) == lobby[5] && joined.seats.at({7}) != joined.seats.at({2})
+                && joined.seats.at({7}) != orange,
+            "a joiner takes the next free colour of the joined side, after its humans");
+    }
+
     // AI seats on a split side follow the humans in the same palette order: the allied AI of another faction on the same team.
     // An AI seat of the enemy team never joins.
     {

@@ -55,6 +55,13 @@ public:
 
     // Chooses a result as a click on its button does: emits `result_chosen`, then frees the box.
     void choose(int64_t result);
+    // What the box answered, readable until it is freed at the end of the frame that chose (the front end polls it).
+    [[nodiscard]] bool chosen() const noexcept { return chosen_; }
+    // choose() also stores the result here, before the box frees itself: a caller that cannot hold a Godot slot
+    // (the front end's plain state) takes the answer from its own storage, however its frame order falls. The
+    // storage must outlive the box until the box has answered.
+    void set_result_sink(int64_t* sink) noexcept { result_sink_ = sink; }
+    [[nodiscard]] int64_t result() const noexcept { return result_; }
 
     void _input(const godot::Ref<godot::InputEvent>& event) override;
 
@@ -67,6 +74,8 @@ private:
     EawrUiModalLayer* modal_{};
     std::string failure_;
     bool chosen_{};
+    int64_t* result_sink_{};
+    int64_t result_{};
 };
 
 void register_message_box_classes();

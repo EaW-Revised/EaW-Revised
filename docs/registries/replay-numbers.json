@@ -160,6 +160,12 @@
     "constant": "replay_extension_debug_permitted",
     "name": "debug permitted",
     "documented": true
+   },
+   {
+    "tag": 22,
+    "constant": "replay_extension_garrison_marked",
+    "name": "escort objects marked as garrison units",
+    "documented": true
    }
   ],
   "opcodes": [
@@ -497,6 +503,12 @@
     "value": 56,
     "constant": "opcode_script_garrison_spawn",
     "name": "script garrison spawn",
+    "documented": true
+   },
+   {
+    "value": 57,
+    "constant": "opcode_battle_cheat",
+    "name": "battle cheat",
     "documented": true
    }
   ]

@@ -46,6 +46,7 @@ set(EAWR_SIM_GALACTIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/story_adapters.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/story_engine.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/story_goals.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/story_order.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/victory.cpp"
 )
 

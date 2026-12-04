@@ -1470,7 +1470,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_change_owner(const 
 
 core::Result<void> session_detail::Tick::PlanLanes::apply_reveal(const PlayerCommand& command, const RevealAllPayload* reveal, const PlayerId issuer) {
     auto& events = phase.impacts_.value().events.value();
-    phase.pending_reveals_.push_back(reveal->player);
+    phase.pending_reveals_.push_back({reveal->player, reveal->restore});
     events.push_back(Event{phase.tick, EventKind::order_accepted, issuer, command.key.sequence,
         invalid_entity_id, OrderKind::reveal_all});
     return core::Result<void>::success();

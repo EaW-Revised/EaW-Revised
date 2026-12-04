@@ -319,7 +319,7 @@ bool SpacePopulation::classify_arrival(ComposeContext& context, const std::size_
     // BP-75: backdrop reporting is separate from the unit draw policy. The
     // background-scene pass, depth clear and far plane remain unimplemented.
     backdrop_ships_[ship_index] = scene::space_object_tags(effective.value()).background;
-    auto decision = classify_composed_unit(scene_->placements.back(), effective.value(), resolve, ship.ability_proxy_owner);
+    auto decision = classify_composed_unit(scene_->placements.back(), effective.value(), resolve, ship.ability_proxy_owner, options_.mesh_detail);
     decision.scene_ordinal = scene_->placements.size() - 1;
     if (decision.role != scene::SpaceRole::drawn) {
         if (live) {
@@ -712,6 +712,7 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
     // Each Damage_Decal surface is uploaded as well and drawn once its
     // hardpoint is destroyed.
     for (const auto& decal : decision.damage_decals) {
+        if (!decal.selected_lod) continue;
         prewarm_unit(decal.surface);
         plan->units.emplace_back([=] {
             add_surface(decal.surface, HardpointGate{decision_index, decal.hardpoint, HardpointGate::Art::damage_decal, std::nullopt});
@@ -2006,7 +2007,7 @@ std::uint64_t SpacePopulation::arrival_ahead_begin(const vfs::Vfs& filesystem, c
     // Everything the worker reads is copied here: it runs while the main thread keeps composing and posing.
     auto job = [filesystem = &filesystem, catalog = options_.catalog, source = compose_source_,
                 land = domain() == sim::tactical::BattleDomain::land, sha = options_.map_sha256,
-                first_record = map_placements_,
+                first_record = map_placements_, mesh_detail = options_.mesh_detail,
                 ships = std::vector<Options::PlacedShip>(placed.begin(), placed.end())]() -> AheadPlan {
         const auto started = std::chrono::steady_clock::now();
         AheadPlan plan;
@@ -2050,12 +2051,13 @@ std::uint64_t SpacePopulation::arrival_ahead_begin(const vfs::Vfs& filesystem, c
                 if (ship.construction) placed_unit.surfaces = scene::construction_surfaces(cache.access(), placed_unit.model_path);
                 placed_unit.scene_ordinal = 0;
                 placed_unit.entity_id = 1;
-                const auto decision = classify_composed_unit(placed_unit, effective.value(), resolve, ship.ability_proxy_owner);
+                const auto decision = classify_composed_unit(placed_unit, effective.value(), resolve, ship.ability_proxy_owner, mesh_detail);
                 if (decision.role != scene::SpaceRole::drawn) continue;
                 plan.drawn = true;
                 // The surfaces the append draws, in its order: drawn surfaces, then the hidden damage decals.
                 std::vector<std::size_t> surfaces = decision.drawn_surfaces;
-                for (const auto& decal : decision.damage_decals) surfaces.push_back(decal.surface);
+                for (const auto& decal : decision.damage_decals)
+                    if (decal.selected_lod) surfaces.push_back(decal.surface);
                 for (const std::size_t index : surfaces) {
                     if (index >= placed_unit.surfaces.size()) continue;
                     const scene::Surface& surface = placed_unit.surfaces[index];

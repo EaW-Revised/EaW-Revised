@@ -470,10 +470,10 @@ class FinishManifestTests(unittest.TestCase):
                 self.assertEqual(finish_kit.refused_patterns([pattern]), [])
 
     def test_name_specific_patterns_cannot_hide_protected_files(self):
-        names = {'EAWR.exe', 'EAWR Mods.exe', 'eawr_mods_service.exe', 'Revised/Data/Audio/a.wav', 'godot/g.exe',
+        names = {'EAWR.exe', 'Revised Launcher.exe', 'eawr_mods_service.exe', 'Revised/Data/Audio/a.wav', 'godot/g.exe',
                  'launcher/project.godot', 'project/bin/viewer.dll', 'project/data.pck', 'README.md',
                  'EAWR (Instanced hulls).lnk', 'LICENSE'}
-        for pattern in ('EAWR.exe', 'eawr_*.exe', '*Mods.exe', 'Revised/*', 'EAWR*', 'project/bin/viewer.dll',
+        for pattern in ('EAWR.exe', 'eawr_*.exe', '*Launcher.exe', 'Revised/*', 'EAWR*', 'project/bin/viewer.dll',
                         'launcher/project.godot', '*.pck'):
             with self.subTest(pattern=pattern):
                 self.assertEqual(finish_kit.refused_by_name([pattern], names), [pattern])
@@ -492,12 +492,12 @@ class FinishManifestTests(unittest.TestCase):
             root = pathlib.Path(temporary)
             (root / 'project/common').mkdir(parents=True)
             (root / 'EAWR.exe').write_bytes(b'MZ launcher without any identity')
-            (root / 'EAWR Mods.exe').write_bytes(b'MZ 0.3.3c+' + b'a' * 40 + b' stub')
+            (root / 'Revised Launcher.exe').write_bytes(b'MZ 0.3.3c+' + b'a' * 40 + b' stub')
             (root / 'other.exe').write_bytes(b'not listed')
             found = finish_kit.describe_identityless(root)
-            self.assertEqual(sorted(found), ['EAWR Mods.exe', 'EAWR.exe'])
+            self.assertEqual(sorted(found), ['EAWR.exe', 'Revised Launcher.exe'])
             self.assertEqual(found['EAWR.exe']['embedded_identities'], [])
-            self.assertEqual(found['EAWR Mods.exe']['embedded_identities'], ['a' * 40])
+            self.assertEqual(found['Revised Launcher.exe']['embedded_identities'], ['a' * 40])
             self.assertEqual(found['EAWR.exe']['sha256'], hashlib.sha256(b'MZ launcher without any identity').hexdigest())
 
     def test_launcher_folder_must_equal_the_pinned_artifact(self):
@@ -656,6 +656,7 @@ class FinishManifestTests(unittest.TestCase):
             payload = root / 'payload'
             (payload / 'tools/release').mkdir(parents=True)
             (payload / 'tools/release/kit-readme.template.md').write_text('@CHANGES@\n', encoding='utf-8')
+            (payload / 'tools/release/revised-layer-manifest.json').write_text(json.dumps({'files': {'a': {}}}), encoding='utf-8')
             layer = root / 'layer'
             layer.mkdir()
             reference = root / 'reference'
@@ -679,7 +680,7 @@ class FinishManifestTests(unittest.TestCase):
                  patch.object(finish_kit, 'repo_layer_table', return_value={}), \
                  patch.object(finish_kit, 'check_layer', return_value={'mode': 'reviewed', 'problems': []}), \
                  patch.object(finish_kit, 'compare_layout', return_value={'reference': 'reference', 'reference_files': 0,
-                     'added': [], 'removed': [], 'allowed_differences': [], 'changed_content': [], 'changed_binaries': [],
+                     'added': [], 'added_by_manifest': [], 'removed': [], 'allowed_differences': [], 'changed_content': [], 'changed_binaries': [],
                      'reference_unlisted': [], 'reference_missing': [], 'pinned_binaries_changed': []}), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 (work / 'pkg.json').write_text(json.dumps({'local_inputs': {'launcher_artifact': 'unused'}}))

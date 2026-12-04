@@ -180,6 +180,15 @@ public:
             instance_.tick, instance_.id, instance_.command_sequence++, ::std::move(verb), ::std::move(arguments)});
     }
 
+    void issue_presentation(::std::string verb, ValueList arguments) override {
+        // Order beside authoritative commands without consuming their saved sequence. Stable sorting preserves
+        // the order of presentation requests that share a sequence, including across turn and barrier services.
+        if (instance_.staging.presentation.size() >= instance_.shared->config.quotas.staged_commands) return;
+        const auto sequence = instance_.command_sequence;
+        instance_.staging.presentation.push_back(ScriptCommand{
+            instance_.tick, instance_.id, sequence, ::std::move(verb), ::std::move(arguments)});
+    }
+
     [[nodiscard]] ::std::span<const ScriptCommand> staged_commands() const noexcept override {
         return instance_.staging.commands;
     }

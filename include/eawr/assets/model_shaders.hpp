@@ -18,6 +18,8 @@ struct MeshShaderName final {
     std::string shader;
     // The mesh's stored visibility flag (a visible mesh is one a renderer draws, before any bone or variant gating).
     bool visible{};
+    // The mesh's name (its `_LODn` / `_ALTn` tags select what is drawn).
+    std::string name;
 };
 
 // Fills `out` with the bytes at `offset` and returns true, or returns false when the range cannot be read.

@@ -70,6 +70,12 @@ struct FogFlash {
     math::Fixed radius{};
 };
 
+// One whole-map reveal command of the tick (V-20): the recipient, and whether it restores the player's own fog.
+struct FogRevealChange {
+    PlayerId player{};
+    bool restore{};
+};
+
 // Per-player cell grids, the value copy retail keeps per player, plus each revealer's
 // last marked circle. Copies share immutable row buffers; advance stages only rows that
 // change, then commits them after every partition succeeds.
@@ -95,6 +101,12 @@ public:
     // V-20: holds the entire grid for this player across ordinary refresh. Transactional,
     // with row assignments partitioned; retained snapshots keep their previous rows.
     [[nodiscard]] core::Result<void> reveal_all(PlayerId player, const PartitionExecutor& executor);
+    // The undo of reveal_all: the player's grid goes back to what its own revealers hold (a held cell shows, every other cell is
+    // fogged; the holds were kept up to date while the map was revealed), and ordinary refresh resumes. A player with no whole-map
+    // reveal is left as it is. Same transaction rules as reveal_all.
+    [[nodiscard]] core::Result<void> restore_fog(PlayerId player, const PartitionExecutor& executor);
+    // One reveal command, in command order: reveal_all, or restore_fog when `change.restore`.
+    [[nodiscard]] core::Result<void> apply_reveal(const FogRevealChange& change, const PartitionExecutor& executor);
 
     // Whether a unit at `position` is unfogged for the player_index-th player: its cell is in
     // the grid and its value is above zero.

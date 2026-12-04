@@ -430,7 +430,7 @@
     "chord": "B"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "HCB-12a",
    "evidence": [
     "registry",
     "rc",
@@ -1313,7 +1313,7 @@
     "chord": "Enter"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "MPC-01 chat",
    "evidence": [
     "registry",
     "rc",
@@ -1787,7 +1787,7 @@
     "chord": "I"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "interface toggle",
    "evidence": [
     "registry",
     "rc",
@@ -1811,7 +1811,7 @@
     "chord": "P"
    },
    "ab10": null,
-   "consumer": null,
+   "consumer": "player list",
    "evidence": [
     "registry",
     "rc",

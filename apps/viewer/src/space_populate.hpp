@@ -72,6 +72,7 @@ public:
         };
         std::string map_sha256;
         const data::Catalog* catalog{};
+        float mesh_detail{1.0F};
         lighting::Policy policy{lighting::Policy::off};
         bool shadows{};
         lighting::Environment environment{lighting::alo_viewer_default_environment()};
@@ -269,7 +270,7 @@ public:
     // PS-02: the same posed bone and model transform as the drawn hull.
     // `retiring` lists ships whose retirement is still owed this frame: they answer nullopt like retired ones.
     [[nodiscard]] std::optional<LiveBoneFrame> live_bone_frame(sim::EntityId entity, std::uint32_t bone,
-        std::span<const std::size_t> retiring = {}) const;
+        std::span<const std::size_t> retiring = {}, const LivePose* root_pose = nullptr) const;
     // #427: the entities of a live ship's own model surfaces (hull, engine and damage-decal
     // surfaces), without its hardpoints' attached models and its shield shell: what its
     // light scale reaches (BP-21).
@@ -350,7 +351,7 @@ public:
     // The report's "populate" and "lighting" members, each followed by ",\n".
     [[nodiscard]] diagnostics::MemoryCapacity memory_capacity() const override;
     void owner_census(diagnostics::OwnerCensus& output) const override;
-    void write_report(std::ostream& output) const;
+    void write_report(std::ostream& output, std::string_view key = "populate") const;
 
 private:
     struct ComposeContext;

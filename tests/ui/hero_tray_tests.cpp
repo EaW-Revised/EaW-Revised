@@ -361,18 +361,30 @@ void test_coop_squadron_heroes_share_one_icon() {
 }
 
 void test_automatic_highlight() {
+    // WHE-46 (#9412): the highlight follows the authored automatic activation style of a live, uncancelled special
+    // ability (the session publishes it as automatic_special_ability), never the autofire toggle.
     Fixture f;
-    auto hero = instance(2, vader, me);
+    auto toggled = instance(2, vader, me);
     tactical::AbilityStatus ability;
     ability.supports_autofire = true;
-    hero.abilities = {ability};
-    f.instances = {hero};
-    f.visible = {2};
+    ability.autofire = true;
+    toggled.abilities = {ability};
+    auto automatic = instance(4, vader, me);
+    automatic.automatic_special_ability = true;
+    f.instances = {toggled, automatic};
+    f.visible = {2, 4};
     f.collect();
-    expect(!f.roster.friendly[0].automatic, "an ability that is not on autofire does not highlight");
-    f.instances[0].abilities[0].autofire = true;
+    expect(f.roster.friendly.size() == 2, "both heroes show");
+    bool toggled_lit = false, automatic_lit = false;
+    for (const auto& entry : f.roster.friendly) {
+        if (entry.hero == 2) toggled_lit = entry.automatic;
+        if (entry.hero == 4) automatic_lit = entry.automatic;
+    }
+    expect(!toggled_lit, "an ability that is only on autofire does not highlight");
+    expect(automatic_lit, "WHE-46: an automatic activation style highlights the hero");
+    f.instances[1].automatic_special_ability = false;
     f.collect();
-    expect(f.roster.friendly[0].automatic, "WHE-46: an automatic ability highlights the hero");
+    for (const auto& entry : f.roster.friendly) expect(!entry.automatic, "a cancelled or absent automatic ability leaves the slot plain");
 }
 
 void test_steady_state_is_stable() {

@@ -53,6 +53,7 @@ core::Result<void> parse_units(
     TacticalReplay& replay,
     const std::uint64_t unit_count,
     std::vector<EntityId>& disabled_garrisons,
+    std::vector<EntityId>& marked_garrisons,
     std::vector<UnitState>& carriers) {
     using Parsed = void;
     if (unit_count > reader.remaining() / detail::unit_record_size) {
@@ -103,6 +104,16 @@ core::Result<void> parse_units(
     }
     if (disabled != disabled_garrisons.end()) {
         return fail<Parsed>(diagnostic_codes::malformed, "GSPN references an absent initial entity", logical_path);
+    }
+    auto marked = marked_garrisons.begin();
+    for (auto& unit : replay.setup.units) {
+        if (marked != marked_garrisons.end() && unit.entity_id == *marked) {
+            unit.garrison_unit = true;
+            ++marked;
+        }
+    }
+    if (marked != marked_garrisons.end()) {
+        return fail<Parsed>(diagnostic_codes::malformed, "escort-mark extension references an absent initial entity", logical_path);
     }
     return core::Result<void>::success();
 }

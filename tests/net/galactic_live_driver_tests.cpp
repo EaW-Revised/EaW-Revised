@@ -220,6 +220,24 @@ private:
     net::PeerIndex self_;
 };
 
+// #8449: a battle with two or more human seats stays at tick zero until each seat has reported its battle view. These headless
+// peers have no viewer, so the run loops report for every seat that has a row, once per conflict, as a viewer would.
+template <class Lives>
+void report_battles_ready(const Lives& lives, const std::vector<eawr::sim::SeatId>& humans, std::vector<eawr::sim::EntityId>& sent) {
+    sent.resize(lives.size());
+    for (std::size_t peer = 0; peer < lives.size(); ++peer) {
+        if (!lives[peer]) continue;
+        const auto frame = lives[peer]->frame();
+        if (!frame.conflict || !frame.battle_join || sent[peer] == frame.conflict->id) continue;
+        const auto view = eawr::viewer::galactic::battle_seat_view(frame, humans[peer]);
+        if (!view.enter || !view.commandable) continue;
+        if (auto order = eawr::platform::battle_ready_order(frame, humans[peer], frame.conflict->id)) {
+            lives[peer]->submit(std::move(*order));
+            sent[peer] = frame.conflict->id;
+        }
+    }
+}
+
 // Two peers over one setup. Transports and matches are declared first: they must outlive the live sessions.
 struct Pair {
     Pair(galactic::GalacticSetup initial, const std::array<std::size_t, 2> workers,
@@ -260,11 +278,17 @@ struct Pair {
     }
     // Driven pacing: both peers target `tick` and must reach it.
     bool run_to(const std::uint64_t tick) {
-        for (auto& live : lives) live->advance_to(tick);
         bool reached = true;
-        for (auto& live : lives) reached = live->wait_for(tick, 30s) && reached;
+        auto cursor = lives[0]->completed_tick();
+        do {
+            cursor = std::min<std::uint64_t>(tick, cursor + 20);
+            report_battles_ready(lives, humans, ready_sent);
+            for (auto& live : lives) live->advance_to(cursor);
+            for (auto& live : lives) reached = live->wait_for(cursor, 30s) && reached;
+        } while (cursor < tick && reached && !lives[0]->failure() && !lives[1]->failure());
         return reached && !lives[0]->failure() && !lives[1]->failure();
     }
+    std::vector<eawr::sim::EntityId> ready_sent;
     [[nodiscard]] math::Fixed speed(const net::PeerIndex peer) const {
         return lives[peer]->frame().latest->clock().strategic_speed;
     }
@@ -607,9 +631,31 @@ void invasion_accept_is_agreed(const std::array<std::size_t, 2> workers) {
         "the agreed invasion acceptance replays identically");
 }
 
+// The match chat's side of a departure, through the driver: a request frame from a seated peer is stamped and shown by the
+// host; after that peer's committed departure the driver marks the seat departed, so the same peer's request is refused and
+// never relayed. Fails if the driver's chat_departed call is removed.
+bool chat_spoken(const viewer::GalacticLanMatch& match, const net::PeerIndex sender, const std::string& text) {
+    const auto hub = match.chat_hub();
+    const auto snapshot = hub ? hub->snapshot() : nullptr;
+    if (!snapshot) return false;
+    return std::any_of(snapshot->lines.begin(), snapshot->lines.end(), [&](const auto& line) {
+        return !line.system && line.sender == sender && line.text == text;
+    });
+}
+void chat_request_from(Pipes& pipes, const net::PeerIndex from, const net::PeerIndex to, const std::string& text) {
+    std::vector<std::uint8_t> frame{net::match_chat_request_kind, 0, static_cast<std::uint8_t>(text.size()), 0};
+    frame.insert(frame.end(), text.begin(), text.end());
+    const std::lock_guard lock(pipes.mutex);
+    pipes.inbox_[to].push_back({from, std::move(frame)});
+}
+
 void departure_continues_alone() {
     Pair pair(policy_setup(), {1, 4});
     expect(pair.run_to(20), "departure fixture runs");
+    expect(until([&] { return pair.matches[0]->chat_hub() != nullptr; }, 10s), "the host's driver started the match chat");
+    chat_request_from(pair.pipes, 1, 0, "before the leave");
+    expect(until([&] { return chat_spoken(*pair.matches[0], 1, "before the leave"); }, 10s),
+        "a request from a seated peer is stamped and shown by the host");
     pair.order(1, galactic::SeatLeave{});
     // The leaver's pacer stops once its seat departed, so only the survivor is held to the target.
     for (auto& live : pair.lives) live->advance_to(32);
@@ -629,6 +675,15 @@ void departure_continues_alone() {
     expect(pair.matches[0]->view().phase == viewer::GalacticLanPhase::departed
         && viewer::galactic_lan_gameplay_enabled(pair.matches[0]->view()),
         "a departed seat's connecting edge does not turn the match back into connecting");
+    // The committed departure reached the chat: the same peer's request is refused (counted) and never shown or relayed.
+    const auto refused_before = pair.matches[0]->chat_hub()->snapshot()->refused_frames;
+    chat_request_from(pair.pipes, 1, 0, "after the leave");
+    pair.lives[0]->advance_to(60);
+    expect(pair.lives[0]->wait_for(60, 30s), "the survivor runs on with the departed peer's request queued");
+    expect(until([&] { return pair.matches[0]->chat_hub()->snapshot()->refused_frames > refused_before; }, 10s),
+        "the driver marked the seat departed: its chat request is refused");
+    expect(!chat_spoken(*pair.matches[0], 1, "after the leave"), "a departed seat's request is not shown by the host");
+    expect(chat_spoken(*pair.matches[0], 1, "before the leave"), "what the seat said before it left stays");
     pair.order(1, galactic::PauseGalaxy{});
     expect(until([&] { return !pair.lives[1]->rejected_orders().empty(); }, 5s),
         "orders after local_left reach rejected_orders");
@@ -820,19 +875,22 @@ bool conflict_human(const galactic::GalacticSetup& initial, const eawr::campaign
 // Synthetic assets use production session arbitration and the real tactical AI host.
 std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
     const galactic::GalacticSetup& initial, const bool automatic, const bool multiplayer_votes = false,
-    const std::uint64_t timeout_ticks = 450, const bool tactical_ai = false, const bool timed_votes = true) {
+    const std::uint64_t timeout_ticks = 450, const bool tactical_ai = false, const bool timed_votes = true,
+    const bool stage_direct = false) {
     namespace cp = eawr::campaign;
     namespace tactical = eawr::sim::tactical;
     auto services = std::make_shared<eawr::platform::CampaignServiceConfiguration>();
-    const auto content = [initial, tactical_ai](const cp::ConflictRecord& entry) {
+    const auto content = [initial, tactical_ai, stage_direct](const cp::ConflictRecord& entry) {
         auto rules = child_content(entry);
+        // Keep the directly staged AI-only child alive while its readiness transition is observed.
+        if (stage_direct) for (auto& profile : rules.combat.profiles) profile.weapons.clear();
         if (tactical_ai) std::erase_if(rules.victory.humans, [&](auto player) {
             return !conflict_human(initial, entry, player);
         });
         return eawr::core::Result<tactical::TacticalContent>::success(std::move(rules));
     };
     services->restore.content = content;
-    services->configure = [initial, automatic, multiplayer_votes, timeout_ticks, tactical_ai, timed_votes, content](cp::GameSession& game) {
+    services->configure = [initial, automatic, multiplayer_votes, timeout_ticks, tactical_ai, timed_votes, content, stage_direct](cp::GameSession& game) {
         cp::ConflictRecord entry;
         entry.id = game.galaxy().next_entity_id();
         entry.planet = initial.planets.front().id; entry.invader = 1; entry.defender = 2;
@@ -920,6 +978,11 @@ std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
             cp::AutoResolveOutcomeServices outcomes;
             outcomes.control = [](auto&, const auto&) { return eawr::core::Result<void>::success(); };
             game.set_auto_resolve_outcome_services(std::move(outcomes));
+        }
+        if (stage_direct) {
+            auto rules = content(entry);
+            if (!rules) return eawr::core::Result<void>::failure(rules.error());
+            return game.stage_battle(entry, rules.value(), cp::ScriptRequirement::none);
         }
         return game.queue_conflict(entry, {automatic ? cp::ConflictRoute::instant_auto : cp::ConflictRoute::pending_tactical});
     };
@@ -1304,12 +1367,25 @@ void multiplayer_vote_departure() {
             }), "the actual active fallback seat binds the AI side");
             const auto feed = pair.lives[0]->battle_feed(frame.conflict->id, pair.humans[0]);
             bool ai_attack{};
+            bool advanced_before_deadline{}, survivor_ready_sent{};
+            const auto deadline = frame.latest->seat_control()->battle->ready_deadline_tick;
+            const auto& ready_rows = frame.latest->seat_control()->battle->ready;
+            expect(std::none_of(ready_rows.begin(), ready_rows.end(), [&](const auto& row) { return row.seat == pair.humans[1]; }),
+                "the departed human has no readiness row after AI takes over");
             for (std::uint64_t tick = 41; tick <= 100; ++tick) {
+                const auto current = pair.lives[0]->frame();
+                if (!survivor_ready_sent) if (auto order = eawr::platform::battle_ready_order(current, pair.humans[0], frame.conflict->id)) {
+                    pair.lives[0]->submit(std::move(*order));
+                    survivor_ready_sent = true;
+                }
                 pair.lives[0]->advance_to(tick);
                 expect(pair.lives[0]->wait_for(tick, 30s), "the departed opponent's tactical AI continues alone");
+                const auto stepped = pair.lives[0]->frame();
+                advanced_before_deadline = advanced_before_deadline || (tick < deadline && stepped.battle && stepped.battle->completed_tick() > 0);
                 if (feed) for (const auto& command : feed->record().commands)
                     ai_attack = ai_attack || (command.key.player_id == 2 && std::holds_alternative<tactical::AttackPayload>(command.payload));
             }
+            expect(advanced_before_deadline, "the child advances before the deadline without the departed human's readiness report");
             const auto returned = pair.lives[0]->frame();
             expect(ai_attack && !returned.conflict && returned.result && returned.result->winner == 2
                 && pair.galaxy_frame(0) > frozen, "the fallback AI fights, returns and releases strategic time");
@@ -1507,7 +1583,8 @@ void multiplayer_coop_side_vote(const CoopVote mode) {
                 "both co-op seats are bound to the side's tactical player");
             expect(bound(owners[0], 2, 2) && !bound(owners[0], 3, 3) && !bound(owners[0], 3, 0),
                 "the AI defender is bound and the uninvolved AI faction is not");
-            expect(!owners[0].galaxy().seat_control()->battle, "a co-op side has no teammate waiting on or spectating a role");
+            const auto& role = owners[0].galaxy().seat_control()->battle;
+            expect(role && role->joins.empty(), "a co-op side has no teammate waiting on or spectating a role");
             for (const std::uint32_t seat : {1U, 4U}) {
                 const auto view = owners[0].battle_view({seat});
                 expect(view && view.value().commandable && view.value().perspective == 1,
@@ -1515,7 +1592,12 @@ void multiplayer_coop_side_vote(const CoopVote mode) {
             }
             expect(owners[0].battle_controller(1) == galactic::FactionControl::human,
                 "the co-op faction is human-controlled in the battle");
-            for (auto& owner : owners) require(owner.submit({{owner.completed_tick(), {4}, 2}, galactic::SeatLeave{}}));
+            for (auto& owner : owners) {
+                const auto conflict = owner.conflict()->id;
+                require(owner.submit({{owner.completed_tick(), {1}, 2}, galactic::BattleViewReady{conflict}}));
+                require(owner.submit({{owner.completed_tick(), {4}, 2}, galactic::BattleViewReady{conflict}}));
+                require(owner.submit({{owner.completed_tick(), {4}, 3}, galactic::SeatLeave{}}));
+            }
         } else if (opened && !left && !owners[0].galaxy().seats().empty() && !owners[0].galaxy().seats()[3].active) {
             left = true;
             expect(owners[0].battle() && bound(owners[0], 1, 1) && !bound(owners[0], 4, 1),
@@ -3341,12 +3423,18 @@ struct Peers {
         lives[peer]->submit(LiveGameOrder{humans[peer], std::move(payload), {}});
     }
     bool run_to(const std::uint64_t tick) {
-        for (auto& live : lives) live->advance_to(tick);
         bool reached = true;
-        for (auto& live : lives) reached = live->wait_for(tick, 30s) && reached;
-        for (const auto& live : lives) reached = reached && !live->failure();
+        auto cursor = lives[0]->completed_tick();
+        do {
+            cursor = std::min<std::uint64_t>(tick, cursor + 20);
+            report_battles_ready(lives, humans, ready_sent);
+            for (auto& live : lives) live->advance_to(cursor);
+            for (auto& live : lives) reached = live->wait_for(cursor, 30s) && reached;
+            for (const auto& live : lives) reached = reached && !live->failure();
+        } while (cursor < tick && reached);
         return reached;
     }
+    std::vector<eawr::sim::EntityId> ready_sent;
     [[nodiscard]] std::uint64_t galaxy_frame(const net::PeerIndex peer) const {
         return static_cast<std::uint64_t>(lives[peer]->frame().latest->clock().galactic_frame);
     }
@@ -3359,6 +3447,68 @@ struct Peers {
     std::vector<std::unique_ptr<LiveGameSession>> lives;
 };
 
+// AI-only child staged in an MP room: neither uninvolved human reports a battle view.
+void multiplayer_ai_only_child_ready() {
+    auto initial = multiplayer_child_setup(4);
+    for (auto& seat : initial.seats) {
+        if (seat.seat_id.value == 1) seat.player = 3;
+        else if (seat.seat_id.value == 2) seat.player = 4;
+        else if (seat.seat_id.value == 3) seat.player = 1;
+        else if (seat.seat_id.value == 4) seat.player = 2;
+    }
+    initial.observer->human_observers = {3, 4};
+    for (auto& player : initial.observer->players) player.ai = player.player <= 2;
+    for (auto& player : initial.victory->context.players) { player.human = player.player > 2; player.ai = !player.human; }
+    initial.seat_control.emplace();
+    initial.seat_control->teams = {{1, {1}, false}, {2, {2}, false}};
+    for (const auto& player : initial.players)
+        initial.seat_control->controllers.push_back({player.player_id,
+            player.player_id > 2 ? galactic::FactionControl::human : galactic::FactionControl::ai,
+            galactic::FactionControl::ai, {}, {}});
+    Peers peers(initial, {1, 4});
+    const auto services = child_services(initial, false, true, 450, true, true, true);
+    for (net::PeerIndex peer = 0; peer < 2; ++peer)
+        peers.start(peer, [services](auto& options) { options.services = services; });
+    // Step explicitly, without the fixture's automatic ready-report helper.
+    const auto step_to = [&](std::uint64_t tick) {
+        for (auto& live : peers.lives) live->advance_to(tick);
+        bool reached = true;
+        for (auto& live : peers.lives) reached = live->wait_for(tick, 30s) && reached && !live->failure();
+        return reached;
+    };
+    expect(step_to(10), "AI-only peers reach the join");
+    const auto opened = peers.lives[0]->frame();
+    expect(opened.conflict && opened.battle_join && !opened.battle_join->resolved
+        && opened.latest->seat_control() && opened.latest->seat_control()->battle, "AI-only child opens the join");
+    if (!opened.conflict || !opened.battle_join || !opened.latest->seat_control() || !opened.latest->seat_control()->battle) return;
+    const auto conflict = opened.conflict->id;
+    const auto deadline = opened.latest->seat_control()->battle->ready_deadline_tick;
+    for (net::PeerIndex peer = 0; peer < 2; ++peer)
+        peers.order(peer, galactic::JoinBattleSide{conflict, galactic::BattleJoinSide::stay_out});
+    expect(step_to(30), "AI-only peers agree to stay out");
+    for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+        const auto frame = peers.lives[peer]->frame(peers.humans[peer]);
+        expect(frame.session_tick < deadline, "AI-only check precedes the readiness deadline");
+        expect(bool(frame.battle_join), "AI-only join remains published");
+        if (frame.battle_join) {
+            expect(frame.battle_join->resolved, "AI-only join resolves on each peer");
+            expect(frame.battle_join->ready_resolved, "AI-only ready gate resolves on each peer");
+            expect(frame.battle_join->unready.empty(), "AI-only child has no unready humans");
+        }
+        expect(frame.battle && frame.battle->completed_tick() > 0,
+            "AI-only child advances on each peer without reports");
+        expect(!eawr::platform::battle_ready_order(frame, peers.humans[peer], conflict),
+            "staying out cannot produce a ready report");
+    }
+    for (auto& live : peers.lives) {
+        live->stop();
+        const auto commands = live->record().commands;
+        expect(std::none_of(commands.begin(), commands.end(), [](const auto& command) {
+            return std::holds_alternative<galactic::BattleViewReady>(command.payload);
+        }), "no ready reports were submitted");
+    }
+}
+
 // D11-D13 (legacy #8082): two teammates of one faction fight an AI faction while a third human, of another faction, is in
 // neither fighting faction. That player must join a side before the battle starts. Until it has, its dialog is published
 // on the galaxy (no battle view, no feed) and the child waits at tick zero on every peer; its choice, or the default at the
@@ -3366,7 +3516,12 @@ struct Peers {
 // same tick, or leaves it with no battle player when it stays out; the three peers keep equal digests and the bystander seat
 // never issues a battle command of its own. A seat that stays out keeps the galaxy: its own order applies on every peer.
 enum class BystanderJoin { player_team, stay_out, deadline };
-void multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> workers, const BystanderJoin mode) {
+struct BystanderRun {
+    std::vector<std::string> session_hashes, battle_hashes;
+    galactic::GalacticReplay replay;
+};
+BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> workers, const BystanderJoin mode,
+    const bool switch_watch = true) {
     const bool choose = mode != BystanderJoin::deadline;
     // The battle player the bystander ends on (0: none, it stays on the galaxy).
     const eawr::sim::galactic::PlayerId expected_player = mode == BystanderJoin::player_team ? 1
@@ -3391,6 +3546,16 @@ void multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> worker
     for (const auto& player : initial.players)
         initial.seat_control->controllers.push_back({player.player_id,
             player.player_id != 2 ? galactic::FactionControl::human : galactic::FactionControl::ai, galactic::FactionControl::ai, {}, {}});
+    // #8956: the room's paused-galaxy policy; a stay-out seat's orders follow what a paused galaxy admits (#9283).
+    if (!initial.fleet_control) {
+        initial.rules.maximum_fleet_movement_distance = math::Fixed::from_integer(5000).value();
+        initial.fleet_control.emplace();
+        for (const auto& fleet : initial.fleets) for (const auto& member : fleet.members)
+            if (std::none_of(initial.fleet_control->types.begin(), initial.fleet_control->types.end(), [&](const auto& row) { return row.type == member.type; }))
+                initial.fleet_control->types.push_back({member.type, false, true, false});
+        std::sort(initial.fleet_control->types.begin(), initial.fleet_control->types.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
+    }
+    initial.fleet_control->pause = galactic::PausePolicy::admit_all();
     Peers peers(initial, std::vector<std::size_t>(workers.begin(), workers.end()));
     const auto services = child_services(initial, false, true, 450, true);
     // #8821: a loading presentation, so loading() has facts to withhold while the join is open.
@@ -3404,7 +3569,7 @@ void multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> worker
     const auto pending = peers.lives[0]->frame().pending_conflict;
     expect(pending && peers.lives[1]->frame().pending_conflict && peers.lives[2]->frame().pending_conflict,
         label + "the team's conflict with the AI is pending on all three peers");
-    if (!pending) return;
+    if (!pending) return {};
     const auto conflict = pending->conflict.id;
     const auto bystander = peers.humans[2];
     peers.order(0, galactic::BattleChoice{conflict, true});
@@ -3443,6 +3608,9 @@ void multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> worker
         expect(eawr::viewer::galactic::battle_mount_awaited(peers.lives[peer]->frame(peers.humans[peer]), peers.humans[peer]),
             label + "a load of the open join waits for the battle on every seat");
     expect(!peers.lives[2]->battle_feed(conflict, bystander), label + "no battle feed before the seat has joined a side");
+    expect(!peers.lives[2]->battle_feed(conflict, bystander, true)
+        && !eawr::viewer::galactic::battle_can_watch(bystander_frame, bystander),
+        label + "an undecided seat cannot obtain a spectator feed");
     expect(eawr::platform::battle_join_order(bystander_frame, bystander, conflict, true)
         && eawr::platform::battle_join_order(bystander_frame, bystander, conflict, false)
         && !eawr::platform::battle_join_order(player_frame, peers.humans[0], conflict, true)
@@ -3486,6 +3654,39 @@ void multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> worker
             label + "the bystander is bound as it chose (or as the default says) on every peer");
     }
     const bool bystander_mounts = expected_player != 0;
+    if (!bystander_mounts) {
+        expect(peers.run_to(peers.lives[0]->frame().session_tick + 20), label + "fighters report after the join resolves");
+        const auto frame = peers.lives[2]->frame(bystander);
+        expect(frame.battle && frame.battle->completed_tick() > 0 && frame.battle_join->ready_resolved
+            && !eawr::platform::battle_ready_order(frame, bystander, conflict),
+            label + "fighters start without a stay-out report");
+        expect(eawr::viewer::galactic::battle_can_watch(frame, bystander)
+            && !eawr::viewer::galactic::battle_can_watch(frame, peers.humans[0]),
+            label + "only the stay-out seat can watch");
+        for (int visit = 0; visit < 3; ++visit) {
+            if (!switch_watch) {
+                expect(peers.run_to(peers.lives[0]->frame().session_tick + 1), label + "the unwatched battle advances");
+                continue;
+            }
+            const auto view = peers.lives[2]->frame(bystander);
+            expect(eawr::viewer::galactic::battle_seat_view(view, bystander, true)
+                == eawr::viewer::galactic::BattleSeatView({true, view.battle_join ? view.battle_join->first_player : 0, false}),
+                label + "watching is a view-only perspective");
+            auto feed = peers.lives[2]->battle_feed(conflict, bystander, true);
+            expect(bool(feed), label + "a stay-out seat can borrow a spectator feed");
+            if (feed) {
+                const auto before = feed->agreed_pacing();
+                feed->set_paused(true);
+                feed->set_target_rate(1);
+                const auto after = feed->agreed_pacing();
+                expect(before && after && before->paused == after->paused && before->target_rate == after->target_rate,
+                    label + "the spectator feed cannot change shared pacing");
+            }
+            expect(eawr::viewer::galactic::battle_seat_view(view, bystander) == eawr::viewer::galactic::BattleSeatView{},
+                label + "leaving the spectator view returns to the galaxy");
+            expect(peers.run_to(peers.lives[0]->frame().session_tick + 1), label + "the watched battle advances");
+        }
+    }
     // The same load, after the join resolved: only a seat with a battle player is still awaited. The stay-out bystander
     // must leave the loading state (it never mounts, so it never signals readiness).
     for (net::PeerIndex peer = 0; peer < 3; ++peer) {
@@ -3512,8 +3713,54 @@ void multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> worker
     std::uint64_t tick = peers.lives[0]->frame().session_tick;
     // Step 1: a seat that stays out keeps the galaxy HUD, so its own galactic order (a speed change) is still agreed and applied.
     if (!bystander_mounts) peers.order(2, galactic::SetSpeed{false, double_speed});
-    for (const auto limit = tick + 300; peers.lives[0]->frame().conflict && tick < limit;)
+    // #9283: the same seat also gives an independent galaxy order while the battle runs. It applies at once on every peer (the galaxy
+    // stays frozen for its clock), peers inside and outside the battle keep equal digests, and the returned galaxy has it.
+    std::optional<std::pair<eawr::sim::EntityId, std::uint8_t>> stay_out_slot;
+    std::uint64_t stay_out_frozen{};
+    bool stay_out_checked = false;
+    unsigned stay_out_waits{};
+    // The chosen stay-out only: the deadline default ends its battle within a few ticks of the join, too soon to observe an order.
+    if (!bystander_mounts && mode == BystanderJoin::stay_out) {
+        const auto fleets = peers.lives[2]->frame().latest->fleets();
+        const auto own = std::find_if(fleets.begin(), fleets.end(), [](const auto& fleet) { return fleet.owner == 3; });
+        expect(own != fleets.end(), label + "the stay-out seat's faction has a fleet to order");
+        if (own != fleets.end()) {
+            const auto slot = static_cast<std::uint8_t>((own->orbit_slot + 1) % 3);
+            stay_out_frozen = peers.lives[0]->frame().latest->completed_tick();
+            peers.order(2, galactic::SetFleetOrbitSlot{own->id, slot});
+            stay_out_slot = std::pair{own->id, slot};
+        }
+    }
+    auto fighter_feed = peers.lives[0]->battle_feed(conflict, peers.humans[0]);
+    auto other_fighter_feed = peers.lives[1]->battle_feed(conflict, peers.humans[1]);
+    std::vector<std::string> battle_hashes;
+    bool compared_battle_hashes = false;
+    for (const auto limit = tick + 300; peers.lives[0]->frame().conflict && tick < limit;) {
+        if (fighter_feed) battle_hashes = fighter_feed->tick_hashes();
+        if (!bystander_mounts && switch_watch && !battle_hashes.empty()) {
+            if (const auto spectator_feed = peers.lives[2]->battle_feed(conflict, bystander, true)) {
+                expect(other_fighter_feed && other_fighter_feed->tick_hashes() == battle_hashes
+                    && spectator_feed->tick_hashes() == battle_hashes,
+                    label + "all three peers have equal battle hashes");
+                compared_battle_hashes = true;
+            }
+        }
         expect(peers.run_to(++tick), label + "the battle advances through agreed ticks");
+        if (stay_out_slot && !stay_out_checked && ++stay_out_waits >= 4) {
+            // The order was agreed on its stamped tick: it is in every peer's galaxy while the battle still runs, the clock frozen.
+            stay_out_checked = true;
+            for (net::PeerIndex peer = 0; peer < 3; ++peer) {
+                const auto frame = peers.lives[peer]->frame();
+                const auto now = frame.latest->fleets();
+                const auto moved = std::find_if(now.begin(), now.end(), [&](const auto& fleet) { return fleet.id == stay_out_slot->first; });
+                expect(frame.conflict && moved != now.end() && moved->orbit_slot == stay_out_slot->second
+                    && frame.latest->completed_tick() == stay_out_frozen,
+                    label + "the stay-out order applied during the battle on every peer, the galaxy clock frozen");
+            }
+        }
+    }
+    if (stay_out_slot) expect(stay_out_checked, label + "the stay-out order was checked while the battle ran");
+    if (!bystander_mounts && switch_watch) expect(compared_battle_hashes, label + "compared nonempty battle hashes");
     expect(!peers.lives[0]->frame().conflict && !peers.lives[1]->frame().conflict && !peers.lives[2]->frame().conflict,
         label + "all three peers return from the battle");
     expect(peers.run_to(tick + 30) && peers.galaxy_frame(0) == peers.galaxy_frame(1) && peers.galaxy_frame(1) == peers.galaxy_frame(2),
@@ -3522,15 +3769,24 @@ void multiplayer_battle_join_three_peers(const std::array<std::size_t, 3> worker
         for (net::PeerIndex peer = 0; peer < 3; ++peer)
             expect(peers.lives[peer]->frame().latest->clock().strategic_speed == double_speed,
                 label + "the stay-out seat's own galactic order applied on every peer");
+    if (stay_out_slot)
+        for (net::PeerIndex peer = 0; peer < 3; ++peer) {
+            const auto fleets = peers.lives[peer]->frame().latest->fleets();
+            const auto kept = std::find_if(fleets.begin(), fleets.end(), [&](const auto& fleet) { return fleet.id == stay_out_slot->first; });
+            expect(kept != fleets.end() && kept->orbit_slot == stay_out_slot->second, label + "the order given during the battle survives the return");
+        }
     for (auto& live : peers.lives) live->stop();
     expect(!peers.lives[0]->failure() && !peers.lives[1]->failure() && !peers.lives[2]->failure(),
         label + "a joining bystander never fails a peer");
     expect(peers.lives[0]->tick_hashes() == peers.lives[1]->tick_hashes() && peers.lives[1]->tick_hashes() == peers.lives[2]->tick_hashes(),
         label + "the bystander compares equal digests every tick");
+    expect(peers.lives[0]->record() == peers.lives[1]->record() && peers.lives[1]->record() == peers.lives[2]->record(),
+        label + "watched and unwatched peers record identical replays");
     const auto commands = peers.lives[2]->record().commands;
     expect(std::none_of(commands.begin(), commands.end(), [&](const auto& command) {
         return command.key.seat == bystander && std::holds_alternative<galactic::TacticalLayerCommand>(command.payload);
     }), label + "the bystander issued no battle command");
+    return {peers.lives[0]->tick_hashes(), std::move(battle_hashes), peers.lives[0]->record()};
 }
 
 // #8821: an Auto-Resolve result never opens a join: the same three humans (a team of two, a bystander faction) against the AI,
@@ -3932,15 +4188,18 @@ void multiplayer_ai_vote_human_leaves() {
 struct RecoveryPeers {
     RecoveryPeers(std::uint32_t count, std::size_t workers, std::size_t log_limit = 8U * 1024U * 1024U,
         std::uint64_t timeout = 30'000, bool loading_barrier = true,
-        std::optional<std::uint64_t> returning_timeout = {}, bool adaptive = false, std::uint64_t every = 10, bool deferred = false)
+        std::optional<std::uint64_t> returning_timeout = {}, bool adaptive = false, std::uint64_t every = 10, bool deferred = false,
+        bool opposing_last = false)
         : setup(policy_setup()), pipes(count) {
         setup.seats.clear();
         for (std::uint32_t seat = 1; seat <= count; ++seat)
-            setup.seats.push_back({{seat}, 1, eawr::sim::SeatKind::human, seat - 1, true, 1});
+            setup.seats.push_back({{seat}, opposing_last && seat == count ? 2U : 1U, eawr::sim::SeatKind::human,
+                seat - 1, true, opposing_last && seat == count ? 2U : 1U});
         for (std::uint32_t player = 1; player <= 3; ++player)
-            setup.seats.push_back({{count + player}, player, eawr::sim::SeatKind::ai, 0, player != 1, 0});
+            setup.seats.push_back({{count + player}, player, eawr::sim::SeatKind::ai, 0, player != 1 && !(opposing_last && player == 2), 0});
         setup.seat_control->teams = {{1, {1}, false}};
-        setup.seat_control->controllers[1].kind = galactic::FactionControl::ai;
+        if (opposing_last) setup.seat_control->teams.push_back({2, {count}, false});
+        if (!opposing_last) setup.seat_control->controllers[1].kind = galactic::FactionControl::ai;
         net::GalacticSetupPayload payload;
         payload.roster.campaign = "RecoveryFixture"; payload.roster.difficulty = "FixtureDifficulty";
         payload.roster.seats = setup.seats; payload.roster.teams = setup.seat_control->teams;
@@ -3948,7 +4207,7 @@ struct RecoveryPeers {
         for (std::uint32_t player = 1; player <= 3; ++player) {
             galactic::MpRosterPlayer row; row.player = player; row.faction_id = player;
             row.faction = "FixtureFaction" + std::to_string(player);
-            if (player != 1) row.ai_configuration = {1};
+            if (player != 1 && !(opposing_last && player == 2)) row.ai_configuration = {1};
             payload.roster.players.push_back(std::move(row));
         }
         net::SetupOffer offer; offer.domain = std::string(net::galactic_setup_domain);
@@ -3957,7 +4216,8 @@ struct RecoveryPeers {
         eawr::sim::MatchIdentity identity;
         identity.domains.push_back({std::string(net::galactic_tick_zero_domain), 1, payload.roster.tick_zero});
         offer.identity.content = eawr::sim::compute_match_identity(std::move(identity));
-        for (std::uint32_t peer = 0; peer < count; ++peer) offer.seats.push_back({peer, {peer + 1}, 1});
+        for (std::uint32_t peer = 0; peer < count; ++peer)
+            offer.seats.push_back({peer, {peer + 1}, opposing_last && peer + 1 == count ? 2U : 1U});
         require(net::encode_setup_offer(offer));
         for (std::uint32_t peer = 0; peer < count; ++peer) {
             games.push_back(std::make_shared<eawr::campaign::GameSession>(require(eawr::campaign::GameSession::create(setup))));
@@ -4010,15 +4270,18 @@ struct RecoveryPeers {
     }
     ~RecoveryPeers() { for (auto& driver : drivers) driver->session_ended(); }
     void step(std::uint32_t peer, bool advance, std::span<const LiveGameOrder> orders = {}) {
+        const auto previous_publications = publications[peer];
         eawr::platform::LiveGameStepContext context{*games[peer], *pools[peer], advance, {},
             [&](auto error) { rejected[peer].push_back(std::move(error)); }};
         context.reject_order = [&](const LiveGameOrder& order, eawr::core::Diagnostic) { refused[peer].push_back(order); };
         context.adopt_recovered_owner = [&](eawr::platform::RecoveredGameOwner owner) {
             expect(owner.session && owner.completed_tick == owner.session->completed_tick(), "live recovery publishes a complete private owner");
+            if (before_adopt) before_adopt(peer);
             games[peer] = std::move(owner.session); ++publications[peer];
             return eawr::core::Result<void>::success();
         };
         require(drivers[peer]->step(context, orders, ++now));
+        if (after_swap && publications[peer] != previous_publications) after_swap(peer);
     }
     void run(std::uint64_t target, bool include_last = true) {
         const auto count = static_cast<std::uint32_t>(games.size()) - (include_last ? 0U : 1U);
@@ -4060,8 +4323,46 @@ struct RecoveryPeers {
     std::vector<std::vector<eawr::core::Diagnostic>> rejected;
     std::vector<std::vector<LiveGameOrder>> refused; // orders a driver refused by name (the session settles a save request on it)
     std::vector<std::string> logs; // diagnostic lines of every peer, in step order (one thread)
+    std::function<void(std::uint32_t)> before_adopt;
+    std::function<void(std::uint32_t)> after_swap;
     std::uint64_t now{};
 };
+
+// #9237: inspect the driver boundary itself, then put a chat request in the
+// replacement core's first incoming batch. The deliberately stale table stands
+// for the old session's view; the recovered game has peers 0 and 1 together.
+void recovery_chat_rebind_before_first_pump() {
+    RecoveryPeers rig(3, 1, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, true);
+    rig.run(20);
+    // Keep the stream open and stall the host before D5: a committed leave
+    // would correctly make its old seat's chat permanently unavailable.
+    for (unsigned stall = 0; stall < 12; ++stall) { rig.step(1, true); rig.step(2, true); }
+    bool observed_swap = false;
+    rig.before_adopt = [&](std::uint32_t peer) {
+        if (peer != 0) return;
+        auto hub = rig.matches[0]->chat_hub();
+        net::ChatAllianceTable old_alliance(3); old_alliance.set(0, 2, true);
+        hub->set_alliance(std::move(old_alliance));
+        hub->set_roles({net::ChatRole::bystander, net::ChatRole::bystander, net::ChatRole::bystander});
+    };
+    rig.after_swap = [&](std::uint32_t peer) {
+        if (peer != 0) return;
+        observed_swap = true;
+        auto hub = rig.matches[0]->chat_hub();
+        expect(hub->snapshot()->attached && hub->snapshot()->self_role == net::ChatRole::player,
+            "recovered chat has refreshed the host role before the replacement pumps");
+        expect(hub->submit("after recovery", net::ChatChannel::allies), "post queued immediately after swap");
+        std::vector<std::uint8_t> frame{net::match_chat_request_kind, 1, 7, 0, 'r', 'e', 'b', 'o', 'u', 'n', 'd'};
+        const std::lock_guard lock(rig.pipes.mutex);
+        rig.pipes.inbox_[0].push_front({1, std::move(frame)});
+    };
+    expect(rig.recover(1, 200, 0) == net::GalacticRecoveryRefusal::none && observed_swap,
+        "host recovery publishes the replacement session");
+    for (unsigned round = 0; round < 50; ++round) for (std::uint32_t peer = 0; peer < 3; ++peer) rig.step(peer, false);
+    expect(chat_spoken(*rig.matches[0], 1, "rebound"), "replacement session delivers its first chat request to the rebound hub");
+    expect(chat_spoken(*rig.matches[1], 0, "after recovery"), "the recovered alliance delivers the line to the new ally");
+    expect(!chat_spoken(*rig.matches[2], 0, "after recovery"), "the old ally does not see the line");
+}
 // #7853: three peers, the host drops; both survivors derive the same barrier leader, one saves and the file loads.
 void three_peer_survivor_saves_after_host_drop() {
     RecoveryPeers rig(3, 1);
@@ -4789,6 +5090,7 @@ void deferred_gc_recovery_contracts() {
 }
 
 void live_recovery_protocol_contracts() {
+    recovery_chat_rebind_before_first_pump();
     recovery_release_interleaving_contracts();
     recovery_voted_refusal_interleaving_contracts();
     {
@@ -5009,7 +5311,15 @@ int main(int argc, char** argv) {
             multiplayer_coop_battle();
             const std::array<std::array<std::size_t, 3>, 2> bystander_workers{{{1, 4, 2}, {8, 1, 4}}};
             // D11: a human outside the battle joins a side: by its choice, or by the default at the deadline.
-            for (const auto& workers : bystander_workers) for (const auto mode : {BystanderJoin::player_team, BystanderJoin::stay_out, BystanderJoin::deadline}) multiplayer_battle_join_three_peers(workers, mode);
+            for (const auto& workers : bystander_workers) {
+                for (const auto mode : {BystanderJoin::player_team, BystanderJoin::stay_out, BystanderJoin::deadline})
+                    (void)multiplayer_battle_join_three_peers(workers, mode);
+            }
+            for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+                const std::array<std::size_t, 3> workers{count, count, count};
+                (void)multiplayer_battle_join_three_peers(workers, BystanderJoin::stay_out, true);
+            }
+            multiplayer_ai_only_child_ready();
             multiplayer_auto_resolve_opens_no_join();
             // #8820: more humans than human factions: two human sides and a co-op mate (workers differ per peer in this one run).
             for (const auto& workers : bystander_workers) multiplayer_versus_with_coop_pair(workers);

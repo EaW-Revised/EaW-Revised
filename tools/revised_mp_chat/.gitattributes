@@ -1,0 +1,2 @@
+# The shipped chat window layer file keeps LF on every host: its SHA-256 is pinned in tools/release/revised-layer-manifest.json.
+*.xml text eol=lf

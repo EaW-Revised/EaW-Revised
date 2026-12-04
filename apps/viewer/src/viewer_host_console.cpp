@@ -1,6 +1,7 @@
 #include "viewer_host_internal.hpp"
 
 #include "console_overlay.hpp"
+#include "interface_switch.hpp"
 #include "settings_store.hpp"
 
 #include "eawr/presentation/ui/settings.hpp"
@@ -30,6 +31,8 @@ bool ViewerHost::console_toggle_pressed(const Ref<InputEvent>& event) {
     const godot::Key physical = key->get_physical_keycode();
     const std::int64_t code = static_cast<std::int64_t>(physical != KEY_NONE ? physical : key->get_keycode());
     if (code != console_key_code_) return false;
+    // TOGGLE_INTERFACE (owner 12-02): the console follows the hidden interface; its key does nothing meanwhile.
+    if (InterfaceSwitch::instance().hidden()) return false;
     // An open console took the key in its own _input, which runs first.
     if (console_ != nullptr && console_->is_open()) return false;
     console::KeyState state;

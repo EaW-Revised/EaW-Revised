@@ -1,10 +1,11 @@
 # Validation tiers
 
 Before a PR merges, it runs the gate for its **tier**, not the whole three-compiler CI matrix every
-time. The owner chose this on 2026-10-02. The compilers a tier leaves out still run every night
-on `main` (`.github/workflows/ci.yml`, 01:00 UTC). Pushes to `main` do not start CI;
+time. The owner chose this on 2026-10-02. Windows x64 / clang-cl runs every night on `main`
+(`.github/workflows/ci.yml`, 01:00 UTC); Linux x64 GCC 14 and Clang 18 run in the release batch (a
+`workflow_dispatch` with scope `full`) before every release. Pushes to `main` do not start CI;
 the coordinator also runs batch checks on merged changes. A red nightly
-opens an issue labelled `ci-nightly`. The nightly covers the three x64 compiler targets only: macOS and
+opens an issue labelled `ci-nightly`. The nightly covers Windows x64 / clang-cl only (see Nightly coverage); macOS and
 arm64 run in the public repository's cloud CI (`tools/oss/public/.github/workflows/ci.yml`).
 In this repository, native Linux arm64 runs only when someone dispatches the CI workflow by hand
 with `arm64` set (a GitHub-hosted runner); no pull request, push or nightly runs it.
@@ -147,8 +148,13 @@ Record their results with the line.
 
 ## Nightly coverage
 
-GitHub nightly CI runs three x64 compiler targets (clang-cl, GCC 14, Clang 18) with CTest and the
-warnings probe. It also runs the determinism comparators, the Linux software-render viewer, and
+GitHub nightly CI runs one compiler target, Windows x64 / clang-cl, with CTest and the warnings probe.
+Linux x64 GCC 14 and Clang 18 are out of the scheduled run until the release (owner rule 11-30, applied
+12-03): they run in the release batch, a `workflow_dispatch` of `ci.yml` with scope `full`, which plans all
+three x64 targets. Run that batch before every release. `Required CI result` and `Full qualification`
+check the targets each run planned (a nightly expects `windows-clang` evidence only; a dispatch or a
+ready-for-review run expects all three), so a nightly without Linux targets does not fail on missing
+Linux evidence. It also runs the determinism comparators, the Linux software-render viewer, and
 the Windows viewer extension (built in the clang-cl job of every full run). Everything runs on the
 self-hosted guests; GitHub-hosted minutes stay at zero, and ARM64 runs only when a dispatch asks
 for it. The build jobs run CTest without FoC game data, so the game-data CTest stays in the per-PR gate of

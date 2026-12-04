@@ -69,13 +69,14 @@ records what the engine runs today and the decisions it makes while rules are op
 - **State.** The triggered state, the clocks and the flag table are saved in the campaign owner blob and are part of the session
   digest (see [checkpoint format](checkpoint-format.md)). Sessions without plots hash as before.
 
-## Interim rule: event order (WST-U01, an open owner question) (legacy EAWR-4344)
+## Event order (WST-99..101)
 
-The original walks same-type events and dependants in a hashed container's order, which is not recovered. Until a debug-build
-trace settles it, **every ordered walk uses document order**: events of one type inside a sub-plot, dependants of an event,
-sub-plots of a story (plot order, then file order) and members of a branch. The rule is the single constant
-`story::interim_event_order` in `include/eawr/sim/galactic/story_engine.hpp`; flipping it means changing the container walk
-that fills the per-event dependant lists and the sub-plot order the loader appends.
+Every ordered walk follows the original's table order (WST-99..101, settling WST-U01): events of one type inside a sub-plot,
+the inactivity and flag polls, dependants of an event, members of a branch, and the sub-plots of a story (one table for every
+player's sub-plots, keyed by file name as written). `src/sim/galactic/story_order.cpp` computes the walk from the names; the
+engine keeps its definitions and saved state in document order and visits them in walk order, so the checkpoint layout does not
+change. `story::event_order` in `include/eawr/sim/galactic/story_engine.hpp` names the rule; `EventOrder::document` is the
+earlier interim order.
 
 ## Story speech (WST-108..111)
 
@@ -177,9 +178,14 @@ to be an agreed tick. So the story keeps its own lines and the presentation repo
   listed in `Engine::unavailable()` as "no evaluator yet".
 - **Lua.** `Lua_Script` names are stored with their sub-plot; the `Story_Event_Trigger` callback of WST-20 step 3 and the
   story Lua service of WST-54 belong to the Lua story host.
-- **Unverified choices** (least visible behaviour, to confirm with a debug-build capture): an absent switch parameter of
-  `DISABLE_BRANCH`/`DISABLE_STORY_EVENT` disables, an absent `INCREMENT_FLAG` delta is 1, a sub-plot activated by
-  `STORY_ELEMENT` restarts the clocks of its waiting elapsed events, and a reset event without prerequisites is active again.
+- **Graph rewards (WST-102..106).** `SET_FLAG`, `INCREMENT_FLAG`, `DISABLE_STORY_EVENT` and `DISABLE_BRANCH` without their
+  second parameter, and `TRIGGER_EVENT` or `RESET_BRANCH` without their first, do nothing (one diagnostic each); numbers read
+  like `atoi`. `TRIGGER_EVENT` fires the event in every sub-plot that holds it, in walk order. `RESET_EVENT` also resets the
+  events of `Reward_Param_List`. Branch names match exactly, case included. A prerequisite group whose names all failed to
+  resolve counts as met when a branch reset checks the event. A reset event without prerequisites stays active.
+- **Deviation (WST-107).** A sub-plot activated by `STORY_ELEMENT` or Lua `Activate` restarts the clocks of its waiting elapsed
+  events; the original touches no clock, which is the same for an event that had not started and differs for one that started
+  while its sub-plot was suspended (not reached by stock data).
 - **Not implemented, to confirm against the debug build.**
   - WST-13 queueing: while a tactical child is active, notices go straight into the parent's engine instead of being queued
     for the next eligible service.

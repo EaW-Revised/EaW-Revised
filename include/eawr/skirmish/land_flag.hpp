@@ -10,4 +10,10 @@ namespace eawr::skirmish {
 
 inline constexpr bool land_skirmish_enabled = EAWR_LAND_SKIRMISH != 0;
 
+// Borrowed campaign battles have their own admission policy. All standalone live
+// land sessions, including saved games and recordings, use this gate.
+[[nodiscard]] inline constexpr bool land_session_allowed(bool borrowed_campaign, bool enabled = land_skirmish_enabled) noexcept {
+    return borrowed_campaign || enabled;
+}
+
 } // namespace eawr::skirmish

@@ -684,8 +684,8 @@ Rules:
   and recursive dependant activation in the same transaction (WST-20/21). Story flags and
   graph effects share state, so this orchestration is bounded serial work; pure match
   preparation may be partitioned, but committed event order cannot depend on workers.
-  Proposed same-type/dependant order is ascending authored event name, versioned as a project
-  rule pending WST-U01; never claim original hashed-container order is verified. Paused
+  Same-type/dependant order is the original's table order (WST-99..101 in the gc-story walk),
+  computed from the event and sub-plot names; it does not depend on workers. Paused
   service uses a recorded session command barrier without advancing galactic time; arbitrary
   presentation frame rate cannot drive it. Host random keys include session tick, host and
   invocation sequence, so several paused services cannot reuse a draw.
@@ -855,6 +855,6 @@ never in a PR; a PR that moves them writes "GC pins stale" with one line per mov
 - WGM-U02: how speed settings reach the simulation (pacing only until then).
 - WGM-U07, WGM-82 and WGT-U04: whether anything of a unit's battle state returns to the galaxy
   (entry is fresh per WGT-24; no health in the result record until then).
-- All four wave-3 walks are folded into this note and the plan. Story order WST-U01,
+- All four wave-3 walks are folded into this note and the plan. Story order is settled (WST-99..101);
   flag lifecycle WST-U04 and non-stock argument layouts WST-U09 remain implementation gates;
   WST-U03 is resolved: service only the active child story.

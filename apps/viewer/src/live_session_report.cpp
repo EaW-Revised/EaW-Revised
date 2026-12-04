@@ -1019,6 +1019,12 @@ void LiveSessionView::write_report_pads(std::ostream& output) const {
                     output << ", \"capture_rgb\": [" << int((*rgb)[0]) << ", " << int((*rgb)[1]) << ", " << int((*rgb)[2]) << "]";
                 }
             }
+            // #9390: the colour and fill the capture point's hologram was last given (absent until a capture began there).
+            if (const auto fill = pad_hologram_fills_.find(pad.entity); fill != pad_hologram_fills_.end()) {
+                if (const auto* tint = pad_tint(pad.entity))
+                    output << ", \"hologram\": {\"rgb\": [" << (*tint)[0] << ", " << (*tint)[1] << ", " << (*tint)[2]
+                        << "], \"fill\": " << fill->second << "}";
+            }
             if (pad.construction) {
                 output << ", \"start_frame\": " << pad.construction->start_frame
                     << ", \"finish_frame\": " << pad.construction->finish_frame

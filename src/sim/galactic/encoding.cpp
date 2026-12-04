@@ -323,6 +323,10 @@ void encode_seat_control_state(std::vector<std::uint8_t>& bytes, const SeatContr
     put_u64(bytes, battle.started_tick); put_u64(bytes, battle.deadline_tick); put_u8(bytes, battle.resolved ? 1 : 0);
     put_u32(bytes, static_cast<std::uint32_t>(battle.joins.size()));
     for (const auto& join : battle.joins) { put_u32(bytes, join.seat.value); put_u8(bytes, static_cast<std::uint8_t>(join.side)); }
+    // #8449: the readiness gate.
+    put_u64(bytes, battle.ready_deadline_tick); put_u8(bytes, battle.ready_resolved ? 1 : 0);
+    put_u32(bytes, static_cast<std::uint32_t>(battle.ready.size()));
+    for (const auto& row : battle.ready) { put_u32(bytes, row.seat.value); put_u8(bytes, row.ready ? 1 : 0); }
 }
 
 core::Diagnostic diagnostic(const std::string_view code, std::string message) {

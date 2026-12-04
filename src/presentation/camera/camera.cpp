@@ -271,14 +271,7 @@ core::Result<State> solve(const Constants& constants, const float zoom) {
     state.yaw_degrees = std::clamp(constants.yaw_default, constants.yaw_min, constants.yaw_max);
     state.fov_degrees = std::clamp(constants.fov_default, constants.fov_min, constants.fov_max);
 
-    // Pan speed follows the normalised distance rather than the raw zoom, so
-    // the spline land mode accelerates along the curve the camera actually
-    // flies. For the linear modes the two are identical.
-    const float span = constants.distance_max - constants.distance_min;
-    const float normalized_distance =
-        std::clamp((state.distance - constants.distance_min) / span, 0.0F, 1.0F);
-    state.pan_speed = lerp(constants.tactical_min_scroll_speed,
-        constants.tactical_max_scroll_speed, normalized_distance);
+    state.pan_speed = pan_speed_at_distance(constants, state.distance);
     return core::Result<State>::success(state);
 }
 
@@ -318,7 +311,7 @@ core::Result<PanDisplacement> apply_pan(
     // than the authored speed along one axis.
     const float length = std::sqrt(input.x * input.x + input.y * input.y);
     if (!(length > 0.0F)) return core::Result<PanDisplacement>::success(PanDisplacement{});
-    const float inverse = scale / length;
+    const float inverse = scale / std::max(length, 1.0F);
     return core::Result<PanDisplacement>::success(
         PanDisplacement{input.x * inverse, input.y * inverse});
 }
@@ -375,6 +368,49 @@ core::Result<EdgeScroll> edge_scroll(
     };
     return core::Result<EdgeScroll>::success(
         EdgeScroll{axis(cursor_x, extent_x), axis(cursor_y, extent_y)});
+}
+
+namespace {
+
+// One direction's request as a fraction of the maximum speed, for a penetration in pixels (zero or less: none).
+float direction_fraction(const Constants& constants, const float penetration, const bool fullscreen) {
+    const float low = constants.tactical_min_scroll_speed;
+    const float high = constants.tactical_max_scroll_speed;
+    if (!(penetration > 0.0F) || !(high > 0.0F)) return 0.0F;
+    const float offscreen = std::max(constants.tactical_offscreen_scroll_region, 1.0e-6F);
+    const float speed = fullscreen ? low + (high - low) * 0.5F
+                                   : low + (high - low) * std::min(penetration, offscreen) / offscreen;
+    return speed / high;
+}
+
+} // namespace
+
+float held_key_speed_fraction(const Constants& constants, const bool fullscreen) noexcept {
+    return direction_fraction(constants, std::max(constants.tactical_offscreen_scroll_region, 1.0F), fullscreen);
+}
+
+core::Result<EdgeScrollSpeed> edge_scroll_speed(
+    const Constants& constants, const float cursor_x, const float cursor_y,
+    const float extent_x, const float extent_y, const bool fullscreen) {
+    if (auto valid = validate(constants); !valid) {
+        return core::Result<EdgeScrollSpeed>::failure(valid.error());
+    }
+    if (!finite(cursor_x) || !finite(cursor_y) || !finite(extent_x) || !finite(extent_y)
+        || !(extent_x > 0.0F) || !(extent_y > 0.0F)) {
+        return core::Result<EdgeScrollSpeed>::failure(failure(diagnostic_codes::invalid_request,
+            "edge scroll needs a finite cursor and a positive viewport extent"));
+    }
+    const float edge = constants.tactical_edge_scroll_region;
+    const float offscreen = constants.tactical_offscreen_scroll_region;
+    // A pointer further outside the window than the off-screen region has left it and feeds no scroll on that axis.
+    const auto axis = [&](const float cursor, const float extent) {
+        if (cursor < -offscreen || cursor > extent + offscreen) return 0.0F;
+        const float low = direction_fraction(constants, edge - cursor, fullscreen);
+        const float high = direction_fraction(constants, cursor - (extent - 1.0F - edge), fullscreen);
+        return high - low;
+    };
+    return core::Result<EdgeScrollSpeed>::success(
+        EdgeScrollSpeed{axis(cursor_x, extent_x), axis(cursor_y, extent_y)});
 }
 
 core::Result<float> apply_rotate(

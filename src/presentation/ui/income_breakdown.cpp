@@ -97,11 +97,12 @@ Parsed parse(const data::XmlDocument& document) {
             (core::iequals(tag, "Enabled") ? definition.enabled
                 : core::iequals(tag, "Hide_Zero_Rows") ? definition.hide_zero_rows : definition.merge_same_type) = *flag;
         } else if (core::iequals(tag, "Header") || core::iequals(tag, "Total") || core::iequals(tag, "Multiplier")
-            || core::iequals(tag, "Siphon")) {
+            || core::iequals(tag, "Siphon") || core::iequals(tag, "Corruption") || core::iequals(tag, "Adjustment")) {
             auto key = text_of(node);
             if (!is_key(key)) return fail(tag + " needs one text key");
             (core::iequals(tag, "Header") ? definition.header : core::iequals(tag, "Total") ? definition.total
-                : core::iequals(tag, "Multiplier") ? definition.multiplier : definition.siphon) = std::move(key);
+                : core::iequals(tag, "Multiplier") ? definition.multiplier : core::iequals(tag, "Siphon") ? definition.siphon
+                : core::iequals(tag, "Corruption") ? definition.corruption : definition.adjustment) = std::move(key);
         } else if (core::iequals(tag, "Decimals")) {
             const auto value = core::trim_view(node.raw_text, core::xml_whitespace);
             std::uint32_t parsed{};
@@ -224,7 +225,7 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
         for (const auto& line : lines) {
             if (line.kind != kind) continue;
             auto caption = caption_of(line.source_type);
-            auto at = per_object && definition.merge_same_type
+            auto at = (per_object && definition.merge_same_type) || inputs.sum_same_label
                 ? std::find_if(merged.begin(), merged.end(), [&](const auto& row) { return row.caption == caption; })
                 : merged.end();
             Fixed sum;
@@ -236,17 +237,47 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
         }
         for (auto& row : merged) {
             if (definition.hide_zero_rows && row.income.raw() == 0 && kind != Kind::blocked) continue;
-            if (row.count > 1) row.caption += " x" + std::to_string(row.count);
+            if (row.count > 1 && !inputs.sum_same_label) row.caption += " x" + std::to_string(row.count);
             out.rows.push_back({std::move(row.caption), format_amount(row.income, definition.decimals, true)});
         }
     }
-    out.total = {label(definition.total), format_amount(inputs.planet->actual.value_or(Fixed{}), definition.decimals, false)};
+    // The faction panel's total is what the economy pays; the planets' rows, the corruption row and the adjustment row
+    // (the positive multiplier and the credit cap) add up to it.
+    Fixed explained = inputs.planet->actual.value_or(Fixed{});
+    if (inputs.corruption && inputs.corruption->raw() != 0 && sim::math::try_add(explained, *inputs.corruption, explained))
+        out.rows.push_back({label(definition.corruption), format_amount(*inputs.corruption, definition.decimals, true)});
+    Fixed total = explained;
+    if (inputs.applied) {
+        total = *inputs.applied;
+        Fixed rest;
+        if (total.raw() != explained.raw() && sim::math::try_subtract(total, explained, rest))
+            out.rows.push_back({label(definition.adjustment), format_amount(rest, definition.decimals, true)});
+    }
+    out.total = {label(definition.total), format_amount(total, definition.decimals, true)};
     // GIB-07: the view player's multiplier applies to the faction's positive net, not to this planet alone.
     if (inputs.credit_multiplier && inputs.credit_multiplier->raw() != Fixed::scale)
         out.footer.push_back({label(definition.multiplier), "x" + format_amount(*inputs.credit_multiplier, 2, false)});
     if (inputs.planet->siphoned && inputs.planet->siphoned->raw())
         out.footer.push_back({label(definition.siphon), format_amount(*inputs.planet->siphoned, definition.decimals, false)});
     return out;
+}
+
+std::optional<sim::galactic::PlanetIncomeForecast> aggregate_planets(
+    const std::span<const sim::galactic::PlanetIncomeForecast> planets,
+    const std::vector<sim::galactic::PlanetId>* owned) {
+    sim::galactic::PlanetIncomeForecast sum;
+    sum.breakdown.emplace();
+    Fixed total;
+    bool any = false;
+    for (const auto& planet : planets) {
+        if (!planet.breakdown || (owned && std::find(owned->begin(), owned->end(), planet.planet) == owned->end())) continue;
+        any = true;
+        sum.breakdown->insert(sum.breakdown->end(), planet.breakdown->begin(), planet.breakdown->end());
+        if (!sim::math::try_add(total, planet.actual.value_or(Fixed{}), total)) return std::nullopt;
+    }
+    if (!any) return std::nullopt;
+    sum.actual = total;
+    return sum;
 }
 
 std::string tooltip_text(const Tooltip& tooltip) {

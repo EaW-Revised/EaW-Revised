@@ -21,6 +21,8 @@
 #include <godot_cpp/variant/vector3.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -81,6 +83,30 @@ constexpr std::uint32_t natural_end_frames = 2;
 }
 } // namespace
 
+void BattleAudio::script_sound(const platform::LivePresentationCall& call) {
+    if (call.arguments.size() < 5 || call.arguments.size() > 6) return;
+    const auto parse = [](const std::string& text, auto& value) {
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+        return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+    };
+    std::int64_t x{}, y{}, z{};
+    sim::EntityId entity{};
+    if (!parse(call.arguments[1], x) || !parse(call.arguments[2], y) || !parse(call.arguments[3], z)
+        || !parse(call.arguments[4], entity)) return;
+    double volume = 1.0;
+    if (call.arguments.size() == 6) {
+        std::uint64_t bits{};
+        if (!parse(call.arguments[5], bits)) return;
+        volume = std::bit_cast<double>(bits);
+        if (!std::isfinite(volume)) return;
+        volume = std::max(0.0, volume);
+    }
+    const audio::Vec3 position{to_double(sim::math::Fixed::from_raw(x)), to_double(sim::math::Fixed::from_raw(y)),
+        to_double(sim::math::Fixed::from_raw(z))};
+    if (const auto handle = play(registry_.find(call.arguments[0]), position, false, "script_sfx", sim::invalid_entity_id, entity))
+        event_states_.at(*handle).volume_multiplier = volume;
+}
+
 std::optional<audio::EventQueue::Handle> BattleAudio::play(const audio::SfxEvent* sfx,
     const std::optional<audio::Vec3> position, const bool hidden, const std::string& reason,
     const sim::EntityId loop_child, const sim::EntityId attached, const bool engine_loop) {
@@ -139,7 +165,7 @@ std::optional<audio::EventQueue::Handle> BattleAudio::play(const audio::SfxEvent
     ++results_[reason][std::string(audio::to_string(accepted.result))];
     if (accepted.handle) {
         // PA-01: the project data marks the events that carry the distance-gain floor; no call site names one.
-        event_states_[*accepted.handle] = {reason, attached, loop_child, engine_loop, hidden, sfx, project_audio_.floor_for(sfx->name)};
+        event_states_[*accepted.handle] = {reason, attached, loop_child, engine_loop, hidden, sfx, project_audio_.floor_for(sfx->name), 1.0};
         if (loop_child != sim::invalid_entity_id) pad_loops_[loop_child] = *accepted.handle;
     }
     return accepted.handle;
@@ -212,6 +238,7 @@ audio::Start BattleAudio::start_sample(const audio::EventQueue::Sample& cue) {
     request.started_at = clock_;
     ++allocation.samples_requested;
     auto start = voices_.allocate(request, listener, cue.values);
+    start.volume *= metadata.volume_multiplier;
     if (trace_) {
         audio_trace::Digest& log = digest(audio_trace::Stream::voice);
         log.add_u64(cue.handle);
@@ -270,7 +297,7 @@ audio::Start BattleAudio::start_sample(const audio::EventQueue::Sample& cue) {
         && attached && hidden ? 0.0
         : audio::speech_sfx_gain(start.volume, speech_stream_.active(), gui_dialog_);
     if (gain < start.volume) ++ducked_starts_;
-    if ((reason == "authored_chain" || reason.starts_with("ability_") || reason.starts_with("battle_") || reason.starts_with("economy_") || reason.starts_with("tsw_")
+    if ((reason == "script_sfx" || reason == "authored_chain" || reason.starts_with("ability_") || reason.starts_with("battle_") || reason.starts_with("economy_") || reason.starts_with("tsw_")
          || reason == "hyperspace_arrival" || reason == "response_attack_hardpoint" || reason == "lifetime_detonation"
          || reason == "health_warning" || reason == "response_stop" || reason == "response_guard" || reason == "ambient_moving" || reason == "base_under_attack"
          || reason.starts_with("selection_") || reason.starts_with("reinforcement_") || reason.starts_with("engine_") || reason.starts_with("sighting_") || reason.starts_with("command_") || reason.starts_with("response_") || reason == "negative_feedback") && start_rows_.size() < log_limit) {
@@ -2251,6 +2278,7 @@ bool BattleAudio::frame_before_combat(const LiveSessionView& live, std::vector<B
     }
     update_music(delta);
     lap(audio_trace::Lap::music);
+    update_voice_gain();
     meter_buses();
     lap(audio_trace::Lap::meter);
     // BLD-17: retail runs no logical frame before Begin, and everything the battle sounds (music, ambient and engine

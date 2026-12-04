@@ -436,10 +436,10 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
         if (text != "on" && text != "off") error = "--eawr-land-vehicles-only expects on or off";
         options.land_vehicles_only = text == "on";
     } else if (name == "--eawr-live-lan-test") {
-        if (text != "waiting" && text != "paused" && text != "desync" && text != "result" && text != "result_join" && text != "loss"
+        if (text != "waiting" && text != "paused" && text != "roster_left" && text != "desync" && text != "result" && text != "result_join" && text != "loss"
             && text != "barrier" && text != "peer_left" && text != "failed_peer" && text != "reconnecting" && text != "resyncing" && text != "held" && text != "catching_up" && text != "proving"
             && text != "desync_paused" && text != "recovered" && text != "recovery_failed" && text != "rejoin_failed" && text != "recovery_barrier" && text != "recovery_disabled") {
-            error = "--eawr-live-lan-test expects waiting, paused, desync, result, result_join, loss, barrier, peer_left, failed_peer, reconnecting or resyncing";
+            error = "--eawr-live-lan-test expects waiting, paused, roster_left, desync, result, result_join, loss, barrier, peer_left, failed_peer, reconnecting, resyncing, held, catching_up, proving, desync_paused, recovered, recovery_failed, rejoin_failed, recovery_barrier or recovery_disabled";
         } else { options.lan = make_fake_lan_match(text); options.begin_barrier = false; }
     } else if (name == "--eawr-skirmish-map") {
         options.skirmish.map = lower_path(text);
@@ -464,9 +464,11 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
         if (!ids) error = ids.error().message;
         else {
             std::vector<skirmish::LobbySlot> slots;
+            options.skirmish_fixture_fleets.reset();
             for (const auto id : ids.value()) {
                 skirmish::LobbySlot slot = slots.empty() ? skirmish::m2_fixture().slots[0] : skirmish::m2_fixture().slots[1];
                 slot.slot = id; slots.push_back(std::move(slot));
+                options.skirmish_fixture_fleets.inherit(id);
             }
             options.skirmish.slots = std::move(slots);
         }
@@ -476,7 +478,10 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
         if (colon == std::string::npos || !slot || *slot < 1 || *slot > tactical::max_players) {
             error = std::string(name) + " expects a player slot followed by a colon";
         } else {
-            if (!options.skirmish.slots) options.skirmish.slots = skirmish::m2_fixture().slots;
+            if (!options.skirmish.slots) {
+                options.skirmish.slots = skirmish::m2_fixture().slots;
+                for (const auto& entry : *options.skirmish.slots) options.skirmish_fixture_fleets.inherit(entry.slot);
+            }
             const auto found = std::find_if(options.skirmish.slots->begin(), options.skirmish.slots->end(),
                 [&](const auto& entry) { return entry.slot == *slot; });
             if (found == options.skirmish.slots->end()) {
@@ -487,6 +492,7 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
             const auto body = text.substr(colon + 1);
             if (name == "--eawr-skirmish-fleet") {
                 entry.fleet.clear();
+                options.skirmish_fixture_fleets.authored(entry.slot);
                 if (body != "none") {
                     std::istringstream names(body);
                     std::string unit;
@@ -677,6 +683,11 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
     } else if (name == "--eawr-live-lan-acceptance") {
         if (text != "on" && text != "off") error = "--eawr-live-lan-acceptance expects on or off";
         else options.lan_acceptance = text == "on";
+    } else if (name == "--eawr-live-roster-out") {
+        // Test seam: marks these players "Out" in the multiplayer roster (presentation only; the fixture has no way to defeat one).
+        const auto player = parse_u64(text);
+        if (!player) error = "--eawr-live-roster-out expects a player id";
+        else options.roster_fixture_out.push_back(static_cast<tactical::PlayerId>(*player));
     } else if (name == "--eawr-live-lan-quit-tick") {
         const auto tick = parse_u64(text);
         if (!tick || *tick > tactical::max_ticks) error = "--eawr-live-lan-quit-tick expects a tick count";

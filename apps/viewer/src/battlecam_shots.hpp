@@ -1,6 +1,9 @@
 #pragma once
 
 #include "battlecam_chase.hpp"
+#include "battlecam_overshoot.hpp"
+#include "battlecam_shake.hpp"
+#include "battlecam_spiral.hpp"
 
 #include <algorithm>
 #include <array>
@@ -80,11 +83,71 @@ struct PreviewZoom final {
     return (std::cos(angle) * dx + std::sin(angle) * dy) / distance >= std::cos(std::numbers::pi_v<float> / 6.0F);
 }
 
+// BCAM-24 shot table: the camera lag of each shot kind (retail sets it in each shot initializer). Floating and any kind
+// without an entry use 0; the hardpoint shot (not a BattlecamShotKind) uses battlecam_hardpoint_lag.
+inline constexpr float battlecam_hardpoint_lag = 0.9F;
+[[nodiscard]] inline float battlecam_shot_lag(BattlecamShotKind kind) noexcept {
+    switch (kind) {
+    case BattlecamShotKind::chase: return 0.99F;
+    case BattlecamShotKind::circle:
+    case BattlecamShotKind::flyby:
+    case BattlecamShotKind::belly:
+    case BattlecamShotKind::frigate: return 0.9F;
+    case BattlecamShotKind::floating: break;
+    }
+    return 0.0F;
+}
+
+// BCAM-25 shot table: the shake of each shot kind (chase, floating, frigate x2; the hardpoint shot x2 below). Others: none.
+[[nodiscard]] inline std::optional<BattlecamShake> battlecam_shot_shake(BattlecamShotKind kind) noexcept {
+    switch (kind) {
+    case BattlecamShotKind::chase:
+    case BattlecamShotKind::floating: return BattlecamShake{};
+    case BattlecamShotKind::frigate: return BattlecamShake{.length_scale = 2.0F};
+    case BattlecamShotKind::circle:
+    case BattlecamShotKind::flyby:
+    case BattlecamShotKind::belly: break;
+    }
+    return std::nullopt;
+}
+[[nodiscard]] inline BattlecamShake battlecam_hardpoint_shake() noexcept { return BattlecamShake{.length_scale = 2.0F}; }
+
+// BCAM-28 unit preview (C key): retail starts the same drift effect with a length of 0x3fffffff frames (the ease-out is never
+// reached) and sets the camera lag to 0.9, so the C camera is never still.
+inline constexpr float battlecam_preview_lag = 0.9F;
+inline constexpr float battlecam_preview_shake_seconds = 1073741823.0F / BattlecamShake::logical_rate;
+[[nodiscard]] inline BattlecamShake battlecam_preview_shake() noexcept { return BattlecamShake{}; }
+
+// BCAM-27 shot table: the shots that look ahead of a moving aim point (retail: flyby, belly, frigate; its infantry and flying
+// shots also, which this build does not have). Chase, circle, floating and the hardpoint aim at the exact target.
+[[nodiscard]] inline std::optional<BattlecamOvershootSettings> battlecam_shot_overshoot(BattlecamShotKind kind) noexcept {
+    switch (kind) {
+    case BattlecamShotKind::flyby:
+    case BattlecamShotKind::belly:
+    case BattlecamShotKind::frigate: return BattlecamOvershootSettings{};
+    case BattlecamShotKind::chase:
+    case BattlecamShotKind::circle:
+    case BattlecamShotKind::floating: break;
+    }
+    return std::nullopt;
+}
+
+// BCAM-26 shot table: only the chase has the spiral.
+[[nodiscard]] inline std::optional<BattlecamSpiral> battlecam_shot_spiral(BattlecamShotKind kind) noexcept {
+    if (kind == BattlecamShotKind::chase) return BattlecamSpiral{};
+    return std::nullopt;
+}
+
 struct BattlecamShot final {
     BattlecamShotKind kind{BattlecamShotKind::chase};
     BattlecamChase chase{};
     std::array<float, 3> start{}, middle{}, end{}, target{};
     float duration{}, radius{}, height{}, direction{};
+    float subject_radius{}; // R of BCAM-10: the subject box half-extent length (the spiral's amplitude unit)
+    [[nodiscard]] float lag() const noexcept { return battlecam_shot_lag(kind); }
+    [[nodiscard]] std::optional<BattlecamShake> shake() const noexcept { return battlecam_shot_shake(kind); }
+    [[nodiscard]] std::optional<BattlecamOvershootSettings> overshoot() const noexcept { return battlecam_shot_overshoot(kind); }
+    [[nodiscard]] std::optional<BattlecamSpiral> spiral() const noexcept { return battlecam_shot_spiral(kind); }
 
     [[nodiscard]] std::array<float, 3> at(float elapsed) const noexcept {
         if (kind == BattlecamShotKind::chase) return chase.at(elapsed);
@@ -110,6 +173,7 @@ struct BattlecamShot final {
         BattlecamShot shot;
         shot.kind = BattlecamShotKind::chase;
         shot.chase = BattlecamChase::make(r, random);
+        shot.subject_radius = r;
         shot.duration = shot.chase.duration;
         return shot;
     };

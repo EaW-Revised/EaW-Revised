@@ -192,7 +192,8 @@ class GalacticHeroBarRuntime(unittest.TestCase):
             command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
                        "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
                        "--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-game-root", GAME_ROOT,
-                       "--eawr-galactic-paused", "yes", "--eawr-galactic-hud-verify", "yes", "--eawr-environment", "map",
+                       "--eawr-galactic-paused", "yes", "--eawr-galactic-dismiss-story", "yes",
+                       "--eawr-galactic-hud-verify", "yes", "--eawr-environment", "map",
                        "--eawr-lighting", "sh", "--eawr-shadows", "on", "--eawr-report", str(report)]
             result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
             (run / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
@@ -288,6 +289,76 @@ class GalacticHeroBarRuntime(unittest.TestCase):
                     shutil.copyfile(run / "strip.png", pathlib.Path(extra) /
                                     ("2026-11-21-%dx%d-%02d-heroes.png" % (width, height, count)))
         print("HERO-STRIP-DIRECTORY", directory)
+
+    def _run_strip(self, run, width, height, count):
+        run.mkdir()
+        mod = strip_overlay(run, count)
+        driver, report = run / "input.gd", run / "report.json"
+        driver.write_text(STRIP_DRIVER % {"directory": json.dumps(run.as_posix())}, encoding="utf-8")
+        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%dx%d" % (width, height),
+                   "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                   "--eawr-galactic", "Sandbox_Equal_Footing_Empire", "--eawr-game-root", GAME_ROOT,
+                   "--eawr-mod-root", str(mod), "--eawr-galactic-paused", "yes",
+                   "--eawr-galactic-dismiss-story", "yes", "--eawr-galactic-hud-verify", "yes",
+                   "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "on",
+                   "--eawr-report", str(report)]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
+        (run / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertTrue(report.is_file(), result.stdout + result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(result.returncode, 0, data.get("failure") or result.stdout + result.stderr)
+        return data["hero_map_bar"]
+
+    def test_frame_art_backs_the_portraits_and_follows_the_first_row(self):
+        """#9375: the hero frame's art (the metallic header the authored model carries) is drawn behind the
+        galaxy hero bar; its variant follows the heroes of the first row (clamped to the last authored variant) and
+        it spans the first row's portraits."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-hero-art-"))
+        extra = os.environ.get(STRIP_CAPTURE_DIRECTORY)
+        for width, height in ((1600, 900), (1680, 720)):
+            widths = {}
+            for count in (4, 6, 8):
+                label = "%dx%d heroes=%d" % (width, height, count)
+                bar = self._run_strip(directory / ("%dx%d-%d" % (width, height, count)), width, height, count)
+                self.assertTrue(bar["visible"], label)
+                art = bar["frame_art"]
+                self.assertTrue(art["drawn"], label + " the frame art is drawn")
+                self.assertEqual(art["variant"], min(count, art["variants"]) - 1, label)
+                x, y, w, h = art["rect"]
+                self.assertGreater(w, 0, label)
+                self.assertGreater(h, 0, label)
+                self.assertGreaterEqual(x, 0, label)
+                self.assertLessEqual(x + w, width, label)
+                self.assertGreaterEqual(y, -1, label + " the art hangs from the top edge")
+                first_row = [row["rect"] for row in bar["entries"] if abs(row["rect"][1] - bar["entries"][0]["rect"][1]) < 1]
+                self.assertEqual(len(first_row), min(count, 6), label + " one row of at most six")
+                # The art spans the first row's portraits left to right and sits above their tops' lower edge.
+                self.assertLessEqual(x, min(r[0] for r in first_row) + 1, label)
+                self.assertGreaterEqual(x + w, max(r[0] + r[2] for r in first_row) - 1, label)
+                self.assertLessEqual(y, first_row[0][1] + first_row[0][3] / 2, label)
+                widths[count] = w
+            # The art grows with the first row (4 -> 6 heroes) and stops there (6 -> 8: a second row adds none).
+            self.assertGreater(widths[6], widths[4], "%dx%d the art grows with the first row" % (width, height))
+            self.assertAlmostEqual(widths[8], widths[6], delta=1.0, msg="%dx%d no art past six" % (width, height))
+        print("HERO-ART-DIRECTORY", directory)
+
+    def test_frame_art_for_one_hero(self):
+        """#9375: one hero draws the first variant of the art."""
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-hero-art-one-"))
+        report, capture = directory / "report.json", directory / "capture.png"
+        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1600x900",
+                   "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-galactic", "synthetic",
+                   "--eawr-game-root", GAME_ROOT, "--eawr-galactic-hud-fixture", "hero-map-respawn",
+                   "--eawr-galactic-ticks", "75", "--eawr-galactic-hud-verify", "yes",
+                   "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "on",
+                   "--eawr-report", str(report), "--eawr-capture", str(capture)]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
+        self.assertTrue(report.is_file(), result.stdout + result.stderr)
+        bar = json.loads(report.read_text(encoding="utf-8"))["hero_map_bar"]
+        self.assertEqual(len(bar["entries"]), 1)
+        self.assertTrue(bar["frame_art"]["drawn"])
+        self.assertEqual(bar["frame_art"]["variant"], 0)
+        print("HERO-ART-ONE-DIRECTORY", directory)
 
 
 if __name__ == "__main__":

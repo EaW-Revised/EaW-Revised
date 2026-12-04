@@ -53,7 +53,7 @@ test/gate runs exit with code 7.
    `--no-fog` (or a mod profile's `launch.no_fog`) is forwarded as `--eawr-no-fog`, "Fog of war: off", an owner convenience
    that is not retail and is refused in multiplayer; `--safe-render-thread` adds Godot's `--render-thread safe` right after `--path` (the opt-out; the player zip's `EAWR (Safe render thread).cmd` uses it). Anything after `--` (and unknown
    options) goes to the viewer, `--godot-quit-after <n>` becomes Godot's `--quit-after`. To record frame diagnostics on your
-   own settings from the EAWR Mods window, start it from a shortcut `"<kit folder>\EAWR.exe" -- --eawr-frame-diag` (optionally
+   own settings from the Revised Launcher window, start it from a shortcut `"<kit folder>\EAWR.exe" -- --eawr-frame-diag` (optionally
    `--eawr-frame-diag-csv <path>`): EAWR.exe forwards the arguments after `--` to every game it starts, and these two
    switches keep the start a player start (saved settings apply). `--eawr-frame-diag-calibrate` does not: it stalls the render
    thread and stays an evidence run.
@@ -103,7 +103,7 @@ Fixtures are empty folders and made-up bytes; no retail data.
 The Performance **Render thread (restart)** setting persists in Godot's `user://eawr-settings.cfg` and applies at the next launcher start. For the bundled project this is `%APPDATA%\Godot\app_userdata\EAWR Viewer\eawr-settings.cfg` on Windows, or `$XDG_DATA_HOME/godot/app_userdata/EAWR Viewer/eawr-settings.cfg` on Linux (defaulting to `~/.local/share` for `$XDG_DATA_HOME`). The launcher reads that same file even when `--user-data` puts its own state and logs elsewhere. `--render-thread safe|separate` (or `--safe-render-thread`) overrides the saved choice. With no saved choice or flag, the project default applies. An explicit `--eawr-settings-file` forwarded to the viewer selects the same settings file for startup. Relative overrides resolve from the launcher folder, matching Godot's working directory; an empty final override restores the default user:// file. Direct engine launches use their explicit engine flag or project default; they do not read this startup preference themselves. Shipped Safe start files and the owner comparison kit deliberately select a mode explicitly.
 For manager-selected profiles, render-thread precedence is explicit CLI mode > profile mode > saved Performance setting > project default. Both explicit Safe and explicit Separate override a profile. A plain EAWR start remains CLI > saved Performance setting > project default.
 
-With a bundled manager, `EAWR.exe --mods` starts EAWR Mods and passes
+With a bundled manager, `EAWR.exe --mods` starts Revised Launcher and passes
 `--eawr-launch-loop <user-data>/launcher/next-action.json`. The launcher never tells the game where to open:
 the game and the manager each keep only their own window place. A successful child exit
 may request `{"action":"launch-profile","profile":"<id>"}`. The game never asks for the manager: mods are
@@ -126,9 +126,9 @@ The engine remains responsible for loading and validating the full profile.
 starts the profile service with its default user-data folder. Use the default
 folder for manager launches until the manager forwards this option to the service.
 
-Manager-equipped kits include `EAWR Mods.exe`, a native GUI program with a static C runtime.
+Manager-equipped kits include `Revised Launcher.exe`, a native GUI program with a static C runtime.
 Double-click it to start `EAWR.exe --mods` from the stub's own folder without a console.
-Run `"EAWR Mods.exe" --create-shortcut` to create an **EAWR Mods** desktop shortcut pointing
+Run `"Revised Launcher.exe" --create-shortcut` to create an **Revised Launcher** desktop shortcut pointing
 at the stub. It checks for an incomplete kit and asks before replacing an existing shortcut,
 with **No** selected by default. The start executable keeps working when the kit moves;
 recreate the desktop shortcut after moving the kit. No script host is required.
@@ -220,7 +220,7 @@ PID reuse, concurrent claims, golden flag set, flow with a fake runner) and `lau
 
 The mod manager is a Godot window that draws on the graphics card. After a graphics driver reset it can wait on the driver
 for good, so its window stops answering. EAWR.exe watches it from a thread of its own (a plain Win32 window, no GPU, not
-blocked by anything on the launch loop): when the manager's window has not answered a no-op message for 15 s, "EAWR Mods
+blocked by anything on the launch loop): when the manager's window has not answered a no-op message for 15 s, "Revised Launcher
 is busy" comes up as a topmost window with a taskbar button that flashes. It takes the focus only when no game runs (a
 running game, fullscreen or not, keeps its focus; the button flashes instead). **Force close** ends only the mod manager's
 job object (the manager and its helpers, never a game) and EAWR starts the manager again. A manager that is still frozen

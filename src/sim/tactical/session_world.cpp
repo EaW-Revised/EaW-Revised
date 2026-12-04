@@ -140,6 +140,7 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
     const std::vector<std::pair<EntityId, math::Vec3>>& starts, const std::uint64_t frame,
     const PartitionExecutor& executor) const {
         detail::CombatWorld world;
+        const bool cease_fire = scan_debug_use().cease_fire; // the console's CeaseFire: every weapon is held, as Prevent_All_Fire holds one
         world.players = setup.players;
         world.relationships = snapshot_players;
         world.table = &combat;
@@ -227,7 +228,7 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                 }
                 entry.weapon_delay = ability_factor(unit, AbilityModifier::weapon_delay);
                 entry.fire_rate = ion_fire_rate(unit.ion_stun, world.frame); // IS-06
-                entry.hold_fire = unit.hold_fire;
+                entry.hold_fire = unit.hold_fire || cease_fire;
                 // WTA-21: a Set_Targeting_Priorities index the table does not hold (a hand-edited checkpoint) is ignored.
                 if (unit.script_view && unit.script_view->targeting_set && *unit.script_view->targeting_set < combat.priority_sets.size())
                     entry.priority_override = unit.script_view->targeting_set;

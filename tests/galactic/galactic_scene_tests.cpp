@@ -235,7 +235,7 @@ void campaign_art_is_data_driven() {
     write(root, "Data/XML/FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
     write(root, "Data/XML/Factions.xml", R"XML(<Factions><Faction Name="Test">
       <Faction_Leader>Modded_Ship</Faction_Leader><Tech_Tree_Dialog_Name>IDD_TECH_TREE_FOURTH</Tech_Tree_Dialog_Name>
-      <Color>64,128,192,255</Color><Display_Font_Color>32,96,160,255</Display_Font_Color><Icon_Name>icon.tga</Icon_Name>
+      <Color>64,128,192,255</Color><Display_Font_Color>32,96,160,255</Display_Font_Color><Icon_Name>icon.tga</Icon_Name><Is_Playable>Yes</Is_Playable>
     </Faction><Faction Name="Neutral"><Color>100,100,100,255</Color></Faction>
       <Faction Name="Other"><Color>192,64,128,255</Color></Faction></Factions>)XML");
     write(root, "Data/XML/CampaignFiles.xml", "<Campaign_Files><File>Campaigns.xml</File></Campaign_Files>");
@@ -247,6 +247,7 @@ void campaign_art_is_data_driven() {
     write(root, "Data/XML/AbilityFiles.xml", "<AbilityFiles/>");
     write(root, "Data/XML/TradeRouteFiles.xml", "<Trade_Route_Files/>");
     write(root, "Data/XML/GameConstants.xml", R"XML(<GameConstants>
+      <Player_Color>10,20,30,255</Player_Color><Enemy_Color>40,50,60,255</Enemy_Color>
       <Galactic_Zoom_Out_Light_Angle>999,120,30</Galactic_Zoom_Out_Light_Angle>
       <Particle_Brightness_Per_Corruption_Level>0.2,1.4,99</Particle_Brightness_Per_Corruption_Level>
       <Particle_Scale_Per_Corruption_Level>2,4</Particle_Scale_Per_Corruption_Level>
@@ -279,6 +280,9 @@ void campaign_art_is_data_driven() {
     auto content = load_scene_content(filesystem.value(), catalog.value().catalog, tables.value(), "Art");
     if (!content) std::cerr << core::format_diagnostic(content.error()) << std::endl;
     assert(content);
+    assert(content.value().player_colour == (Rgb{10.0F/255,20.0F/255,30.0F/255}));
+    assert(content.value().enemy_colour == (Rgb{40.0F/255,50.0F/255,60.0F/255}));
+    assert(affiliation_for_owner(content.value(), 1)->playable);
     assert(content.value().art.at(2).ground_capacity == 8 && content.value().art.at(2).space_capacity == 4);
     assert(content.value().art.at(3).ground_capacity == 8 && content.value().art.at(3).space_capacity == 4);
     assert(!content.value().art.at(1).ground_capacity && !content.value().art.at(1).space_capacity);
@@ -600,4 +604,21 @@ int main(int argc, char** argv) {
     assert(current.primary == apparent.primary && current.icon == "icon" && current.present);
     update_affiliation(current, &apparent, true);
     assert((current.secondary == Rgb{1,1,1}));
+    SceneContent palette;
+    palette.player_colour = Rgb{0.1F, 0.2F, 0.3F};
+    palette.enemy_colour = Rgb{0.7F, 0.8F, 0.9F};
+    Affiliation local; local.faction = "Local"; local.primary = {0.4F, 0.4F, 0.4F}; local.playable = true;
+    Affiliation enemy; enemy.faction = "Other"; enemy.primary = {0.5F, 0.5F, 0.5F}; enemy.playable = true;
+    Affiliation neutral; neutral.faction = "Neutral"; neutral.primary = {0.6F, 0.6F, 0.6F}; neutral.playable = true;
+    Affiliation nonplayable = enemy; nonplayable.playable = false;
+    assert(resolved_faction_colour(palette, local, &local, false) == local.primary);
+    assert(resolved_faction_colour(palette, local, nullptr, true) == local.primary);
+    assert(resolved_faction_colour(palette, local, &local, true) == *palette.player_colour);
+    assert(resolved_faction_colour(palette, enemy, &local, true) == *palette.enemy_colour);
+    assert(resolved_faction_colour(palette, neutral, &local, true) == neutral.primary);
+    assert(resolved_faction_colour(palette, nonplayable, &local, true) == nonplayable.primary);
+    palette.tutorial = true;
+    assert(resolved_faction_colour(palette, enemy, &local, false) == *palette.enemy_colour);
+    palette.enemy_colour.reset();
+    assert(resolved_faction_colour(palette, enemy, &local, true) == enemy.primary);
 }

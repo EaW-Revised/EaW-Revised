@@ -36,6 +36,6 @@ struct PreparedPlanetModel final {
 // `alternate` is the surface alternate the map draws for the object (WGUI-05: 2 for an undiscovered planet's
 // grid shell, 1 for the pictured system's close-up, 0 for decorations); untagged surfaces always draw.
 [[nodiscard]] PreparedPlanetModel prepare_planet_thumbnail_model(const vfs::Vfs& filesystem, const std::string& logical_path,
-    int alternate, const presentation::lighting::Environment& environment);
+    int alternate, const presentation::lighting::Environment& environment, float mesh_detail = 1.0F);
 
 } // namespace eawr::presentation::godot_backend::galactic_detail

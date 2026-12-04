@@ -104,6 +104,13 @@ std::optional<std::vector<LandFormationPlan>> plan_land_group_move(const LandSes
             obstacles.push_back(obstacle);
         }
     }
+    // WLPA-66 / LMF-05: only occupied build pads have bodies; empty pads remain open.
+    for (const auto& pad : land.movement.pads()) {
+        LandFormationObstacle obstacle;
+        obstacle.position = pad.position; obstacle.axis = forward_of(pad.facing);
+        obstacle.half_forward = pad.half_x; obstacle.half_side = pad.half_y;
+        obstacles.push_back(obstacle);
+    }
     if (objects.size() != squads.size()) return std::nullopt;
     return land_plan_formations(land.occupancy, settings, objects, obstacles, click);
 }
@@ -248,7 +255,11 @@ core::Result<void> prepare_land_formation_speeds(LandSession& land, const Partit
                 const auto at = std::find_if(context.squads.begin(), context.squads.end(),
                     [&](const auto& row) { return row.object == member.slot.id; });
                 if (at == context.squads.end() || at->order == LandMoveOrder::reached || at->order == LandMoveOrder::dropped
-                    || at->order == LandMoveOrder::idle) finished.push_back(member.slot.id);
+                    || at->order == LandMoveOrder::idle) { finished.push_back(member.slot.id); continue; }
+                // A member whose own path no longer is the route built along the shared one (a contact or another order
+                // replaced it) is out of the formation: its speed is no longer coupled to the others.
+                if (member.centre_segments.empty() || member.centre_segments.size() != at->path.nodes.size())
+                    finished.push_back(member.slot.id);
             }
         }
     });

@@ -204,13 +204,14 @@ void test_viewport_generations() {
     expect(step(adapter).empty(), "restoring the viewport does not restore held movement");
 
     send(adapter, motion(1.0F, 360.0F, 0.0F, 0.0F), "pointer at left edge");
-    expect_close(step(adapter).pan_x, -1.0F, "left edge pans left");
+    // Fixture scroll constants 600/2400, region 3, off-screen 40: the request is (600 + 1800 x penetration / 40) / 2400.
+    expect_close(step(adapter).pan_x, -0.2875F, "left edge pans left at the penetration weight");
     send(adapter, motion(640.0F, 0.0F, 0.0F, 0.0F), "pointer at top edge");
-    expect_close(step(adapter).pan_y, 1.0F, "top edge pans up the screen");
+    expect_close(step(adapter).pan_y, 0.30625F, "top edge pans up the screen at the penetration weight");
     expect(adapter.set_viewport(1024.0F, 768.0F).has_value(), "resize publishes");
     expect(step(adapter).empty(), "resize invalidates the pointer sample");
     send(adapter, motion(1023.0F, 400.0F, 0.0F, 0.0F), "pointer at right edge");
-    expect_close(step(adapter).pan_x, 1.0F, "right edge pans right in the new generation");
+    expect_close(step(adapter).pan_x, 0.30625F, "right edge pans right in the new generation");
     adapter.pointer_left();
     expect(step(adapter).empty(), "leaving the window stops edge scrolling");
 }
@@ -731,7 +732,7 @@ void test_pointer_hold() {
         send(adapter, press_at(1.0F, 360.0F, 0U, true), "press at the left edge, no warp platform");
         expect(!adapter.pointer_hold(), "no hold where the host cannot warp");
         send(adapter, motion(1.0F, 360.0F, 0.0F, 0.0F), "motion at the left edge");
-        expect_close(step(adapter).pan_x, -1.0F, "edge scrolling stays on without a hold");
+        expect_close(step(adapter).pan_x, -0.2875F, "edge scrolling stays on without a hold");
         return;
     }
 
@@ -799,7 +800,7 @@ void test_pointer_hold() {
     expect_close(step(adapter).pan_x, 0.0F, "a held pointer at the edge does not edge-scroll");
     send(adapter, press_at(1.0F, 360.0F, 0U, false), "release at the edge");
     send(adapter, motion(1.0F, 360.0F, 0.0F, 0.0F), "motion at the edge after release");
-    expect_close(step(adapter).pan_x, -1.0F, "the edge scrolls again after release");
+    expect_close(step(adapter).pan_x, -0.2875F, "the edge scrolls again after release");
 
     // Every other exit ends the hold.
     const auto held = [&] {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/data/ui/command_bar.hpp"
+#include "eawr/presentation/ui/layout.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,41 @@ inline constexpr std::string_view tooltip_text_component = "gui_dialog_tooltip";
 inline constexpr float tooltip_reference_height = 768.0F;
 inline constexpr float tooltip_edge_reference_pixels = 1.0F;
 inline constexpr float tooltip_padding_reference_pixels = 4.0F;
+
+// Hover text size (owner presentation choice, 2026-12-02, K1202: "the font size should be reduced by quite a bit, 20-30%";
+// 0.75 is the middle of that range). NOT a retail value and not a player option. Every hover tooltip takes its text size
+// through the helpers below, so the factor is applied in this one place, and only to a natural size: the font face and
+// point size still come from the mod data, and the helpers read points (never a pixel size an earlier call already
+// shrank), so a tooltip nested in another one cannot be shrunk twice.
+inline constexpr double tooltip_text_factor = 0.75;
+
+// A natural pixel length (a font height, a line gap or a margin) scaled by the factor, rounded, never below 1 for a
+// positive input. Call it on a natural length only, never on a result of these helpers.
+[[nodiscard]] inline std::int32_t tooltip_scaled_pixels(const std::int32_t natural) noexcept {
+    if (natural <= 0) return natural;
+    return std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(static_cast<double>(natural) * tooltip_text_factor)));
+}
+
+// The same for a fractional length (viewer-drawn padding).
+[[nodiscard]] inline float tooltip_scaled_length(const float natural) noexcept {
+    return natural * static_cast<float>(tooltip_text_factor);
+}
+
+// UI-F1 for a hover tooltip: the authored point size at this screen height, then the factor.
+[[nodiscard]] inline std::int32_t tooltip_font_pixel_height(const std::int32_t point_size, const std::uint32_t screen_height,
+    const bool static_size = false) noexcept {
+    return tooltip_scaled_pixels(font_pixel_height(point_size, screen_height, static_size));
+}
+
+// UI-F1/UI-F2 for a hover tooltip: the em height, the glyph height and the kept glyph width all follow the factor, so the
+// Stretch_Factor ratio of the face is unchanged.
+[[nodiscard]] inline FontPixels tooltip_font_pixels(const FontSpec& font, const std::uint32_t screen_height) noexcept {
+    FontPixels result = font_pixels(font, screen_height);
+    result.em_height = tooltip_scaled_pixels(result.em_height);
+    result.glyph_height = tooltip_scaled_pixels(result.glyph_height);
+    result.width_em = tooltip_scaled_pixels(result.width_em);
+    return result;
+}
 
 // The texture names the panel is cut from; either is empty when the component does not name one.
 struct TooltipPanelArt final {
@@ -79,8 +115,9 @@ struct TooltipPanelStyle final {
     style.fill = fill;
     style.edge = edge ? std::optional<data::ui::Rgba8>(flatten_edge(*edge, fill)) : std::nullopt;
     style.edge_pixels = edge ? pixels(tooltip_edge_reference_pixels) : 0;
-    // The text sits inside the edge: the padding is measured from the edge's inner side.
-    style.padding_pixels = pixels(tooltip_padding_reference_pixels) + style.edge_pixels;
+    // The text sits inside the edge: the padding is measured from the edge's inner side. Retail's 4 px sit around retail's
+    // text size; the panel shrinks with the text, so the padding takes the same factor (the 1 px edge stays one pixel).
+    style.padding_pixels = pixels(tooltip_scaled_length(tooltip_padding_reference_pixels)) + style.edge_pixels;
     return style;
 }
 

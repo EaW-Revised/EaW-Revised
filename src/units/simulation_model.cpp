@@ -41,11 +41,13 @@ std::uint64_t window_bytes() {
 struct SharedModelPreparation::State final {
     explicit State(const vfs::Vfs& filesystem) : cache(filesystem) {}
     scene::VfsAssetCache cache;
+    std::optional<bool> hash_cache_before; // set once the preparation changed the mount's file hash cache setting
     std::unique_ptr<scene::VfsAssetCache::ModelPreparationScope> window;
     Stats stats;
     using Identity = scene::VfsAssetCache::ModelIdentity;
     std::map<Identity, assets::Model> projected;
-    std::map<Identity, std::string> digests;
+    struct Digest final { std::string value; bool from_store{}; };
+    std::map<Identity, Digest> digests;
     std::map<Identity, std::string> first_request;
     std::set<Identity> failed;
     mutable std::map<std::string, Identity, std::less<>> identities;
@@ -93,7 +95,10 @@ SharedModelPreparation::SharedModelPreparation(const vfs::Vfs& filesystem, const
     state_->stats.protected_initial_bytes = state_->window->initial_bytes();
 }
 
-SharedModelPreparation::~SharedModelPreparation() = default;
+SharedModelPreparation::~SharedModelPreparation() {
+    // The setting belongs to the mount's model store: give it back, so a later single-player load on the mount uses the cache.
+    if (state_ && state_->hash_cache_before) state_->cache.set_file_hash_cache_enabled(*state_->hash_cache_before);
+}
 
 const assets::Model* SharedModelPreparation::model(const std::string_view logical_path) {
     ++state_->stats.requests;
@@ -111,9 +116,10 @@ const assets::Model* SharedModelPreparation::model(const std::string_view logica
     if (!state_->stats.bounded || !state_->window->active())
         return state_->cache.model(logical_path, state_->window.get());
     std::string digest;
-    auto full = state_->cache.shared_model(logical_path, digest, state_->window.get());
+    bool from_store = false;
+    auto full = state_->cache.shared_model(logical_path, digest, state_->window.get(), &from_store);
     // An initial entry decoded during gameplay has no stored hash; preserve the legacy lazy hash read for it.
-    if (!digest.empty()) state_->digests.emplace(identity, std::move(digest));
+    if (!digest.empty()) state_->digests.emplace(identity, State::Digest{std::move(digest), from_store});
     if (!full) { state_->failed.insert(identity); return nullptr; }
     core::load_profile::Scope projection_scope(core::load_profile::Phase::model_projection);
     auto projected = units::simulation_projection(*full.value());
@@ -132,7 +138,14 @@ void SharedModelPreparation::hint(scene::ModelPrefetch& ahead, const std::string
 std::string SharedModelPreparation::sha256(const std::string_view logical_path) {
     const auto& identity = state_->identity(logical_path);
     const auto found = state_->digests.find(identity);
-    return found != state_->digests.end() ? found->second : state_->cache.sha256(logical_path);
+    if (found != state_->digests.end() && !(found->second.from_store && state_->cache.identity_hashes()))
+        return found->second.value;
+    return state_->cache.sha256(logical_path);
+}
+
+void SharedModelPreparation::set_file_hash_cache_enabled(const bool enabled) {
+    if (!state_->hash_cache_before) state_->hash_cache_before = state_->cache.file_hash_cache_enabled();
+    state_->cache.set_file_hash_cache_enabled(enabled);
 }
 
 SharedModelPreparation::Stats SharedModelPreparation::stats() const {

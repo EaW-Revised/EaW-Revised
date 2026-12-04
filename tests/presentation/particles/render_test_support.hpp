@@ -10,6 +10,7 @@
 #include "eawr/presentation/particles/proxy_binding.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -255,6 +256,7 @@ void test_lazy_packing_keeps_merged_groups_current();
 void test_lazy_packing_keeps_merged_groups_current_after_failures();
 void test_pipelined_failure_keeps_a_prefix_and_recovers();
 void test_catchup_screen_space_decision();
+void test_hero_glow();
 
 inline std::vector<std::uint64_t> run(RecordingBackend& backend, const std::uint32_t seed, const int frames) {
     particles::EffectRegistry registry(backend);

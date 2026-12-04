@@ -130,6 +130,70 @@ struct WorldAbilityRect final {
 // Select_Box_Scale x Scale_Factor world units; none when Select_Box_Scale is not positive.
 [[nodiscard]] std::optional<float> selection_circle_side(float select_box_scale, float scale_factor) noexcept;
 
+// #7191: on land the flat circle is cut by ground that rises above its plane, and the cut changes
+// with the camera. The land circle is the same square blob draped on the ground instead: a
+// segments x segments grid of quads around the unit, every vertex lifted `lift` above the ground
+// height `ground` reports at that source (x, y) (a point off the sampled ground uses the unit's own
+// height). `centre` is the unit's source position (x, y, z). Output positions are in the render
+// basis (x, height, -y) in absolute world units; uv spans 0..1 over the square, the same mapping
+// the flat quad had.
+struct DrapedCircle final {
+    std::vector<std::array<float, 3>> positions;
+    std::vector<std::array<float, 2>> uvs;
+    std::vector<std::uint32_t> indices; // clockwise seen from above (+render y): Godot's front face
+};
+// `ground(x, y)` returns std::optional<float>.
+template <class GroundHeight>
+[[nodiscard]] DrapedCircle draped_selection_circle(const std::array<float, 3> centre, const float side,
+    const std::size_t segments, const GroundHeight& ground, const float lift) {
+    DrapedCircle circle;
+    const std::size_t cells = segments < 1 ? 1 : segments;
+    const std::size_t stride = cells + 1;
+    circle.positions.reserve(stride * stride);
+    circle.uvs.reserve(stride * stride);
+    circle.indices.reserve(cells * cells * 6);
+    for (std::size_t row = 0; row <= cells; ++row) {
+        // v runs along source y, from the far edge (v 0) to the near edge (v 1), like the flat quad's.
+        const float v = static_cast<float>(row) / static_cast<float>(cells);
+        const float y = centre[1] + (0.5F - v) * side;
+        for (std::size_t column = 0; column <= cells; ++column) {
+            const float u = static_cast<float>(column) / static_cast<float>(cells);
+            const float x = centre[0] + (u - 0.5F) * side;
+            const std::optional<float> height = ground(x, y);
+            circle.positions.push_back({x, height.value_or(centre[2]) + lift, -y});
+            circle.uvs.push_back({u, v});
+        }
+    }
+    for (std::size_t row = 0; row < cells; ++row) {
+        for (std::size_t column = 0; column < cells; ++column) {
+            const auto a = static_cast<std::uint32_t>(row * stride + column);
+            const auto b = a + 1;
+            const auto c = static_cast<std::uint32_t>((row + 1) * stride + column);
+            const auto d = c + 1;
+            // Render x grows with the column and render z (= -source y) with the row, so a, b, c
+            // is clockwise seen from above: the front face for Godot, facing up.
+            circle.indices.insert(circle.indices.end(), {a, b, c, b, d, c});
+        }
+    }
+    return circle;
+}
+// The grid resolution for a circle of `side` over ground sampled every `spacing`: two segments per
+// ground cell, within [4, 64].
+[[nodiscard]] std::size_t draped_circle_segments(float side, float spacing) noexcept;
+
+// A reusable terrain sample anchor: motion within half a terrain cell only translates the mesh.
+[[nodiscard]] std::array<float, 2> draped_sample_anchor(float x, float y, float spacing) noexcept;
+struct DrapedSampleCache final {
+    std::array<float, 2> anchor{};
+    float side{};
+    bool valid{};
+    [[nodiscard]] bool update(float x, float y, float side, float spacing) noexcept;
+    void reset() noexcept { valid = false; }
+};
+// Resolve the visible second texture of a named ShadowBlobMaterials material through the VFS.
+[[nodiscard]] std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, std::string_view material);
+
+
 // --- Shield and health bars (WU-10 to WU-19) -----------------------------------------------------
 
 // WU-11: the bar set a unit gets. GUI_Bracket_Size (0, 1, 2) wins;

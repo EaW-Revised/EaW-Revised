@@ -204,7 +204,7 @@ std::string tag_text(int, const char*) { return {}; }
 
 struct SpacePopulation { struct Options { struct PlacedShip {
     std::string object_id; std::array<float, 3> position{}; float yaw_degrees = 0; sim::EntityId live_entity = 0;
-    bool death_clone = false;
+    bool death_clone = false, land_motion = false;
     bool launch_slot = false, ability_proxy_owner = false, construction = false, placement_preview = false;
     std::string clip, alternate_clip; bool defend_shell = false, stealth_shell = false;
     std::optional<std::array<std::uint8_t, 3>> team_colour;
@@ -263,6 +263,7 @@ struct LiveSessionView {
     const tactical::CombatTable* combat() const { return combat_ ? &*combat_ : nullptr; }
     void prepare_survivor_slots(const vfs::Vfs&, const data::Catalog&);
     std::set<std::pair<tactical::PlayerId, tactical::TypeId>> survivor_demand_;
+    std::set<sim::EntityId> console_spawned_;
     std::optional<skirmish::SkirmishStart> start_;
     std::optional<units::UnitTables> tables_;
     tactical::EconomyRules economy_;
@@ -326,6 +327,7 @@ struct LiveSessionView {
     std::optional<std::size_t> ship_of(sim::EntityId entity, tactical::TypeId type, tactical::PlayerId owner);
     std::set<tactical::TypeId> launch_slot_types_;
     std::set<tactical::TypeId> land_structure_types_;
+    std::set<tactical::TypeId> land_member_types_;
     std::set<std::pair<tactical::PlayerId, tactical::TypeId>> launch_demand_;
     bool launch_demand_valid_{};
     bool launch_demanded(tactical::PlayerId owner, tactical::TypeId type);
@@ -483,6 +485,9 @@ int main() {
         if (!ship || land.arrival_slots_.grown != 1 || !land.arrival_slots_.undrawn.empty()) return 30;
         if (land.ship_of(700, skirmish::type_id("Land_Barracks"), 1) != ship) return 31; // the entity keeps its slot
         if (land.ship_of(701, skirmish::type_id("Land_Prop"), 1)) return 32;
+        land.land_member_types_.insert(skirmish::type_id("Land_Prop"));
+        const auto member = land.ship_of(703, skirmish::type_id("Land_Prop"), 1);
+        if (!member || !land.placed_ships_[*member].land_motion) return 34;
         auto space = make(false);
         if (space.ship_of(702, skirmish::type_id("Land_Barracks"), 1)) return 33;
     }
@@ -708,6 +713,27 @@ int main() {
     if (skirmish_battle.slotless_report_rows() != sk_slotless) return 25;
     skirmish_battle.arrivals_.emplace(9000, 1); // No purchase demand for TIE: provenance alone is insufficient.
     if (skirmish_battle.ship_of(9000, skirmish::type_id("TIE"), 2)) return 21;
+    // #9156: a console spawn is demand of its own: a type outside the owner's purchase rows (here the other faction's TIE)
+    // is grown a slot in the frame it appears, with no arrival provenance and with the per-frame arrival budget spent.
+    skirmish_battle.arrival_slots_.remaining = 0;
+    skirmish_battle.console_spawned_.insert(9000);
+    skirmish_battle.arrivals_.erase(9000);
+    if (!skirmish_battle.ship_of(9000, skirmish::type_id("TIE"), 2) || skirmish_battle.arrival_slots_.grown != 2) return 107;
+    if (skirmish_battle.arrival_slots_.remaining != 0) return 108; // unbudgeted: the spend of the frame is untouched
+    // The demand is the spawned entity's own: the same type for the other owner and an undemanded type stay slotless, and a
+    // later purchase of the same (owner, type) is gated as before (no purchase demand for TIE, even with arrival provenance).
+    if (skirmish_battle.ship_of(9001, skirmish::type_id("TIE"), 1)) return 109;
+    if (skirmish_battle.ship_of(9002, skirmish::type_id("Carrier"), 2)) return 110;
+    skirmish_battle.arrivals_.emplace(9003, 1);
+    if (skirmish_battle.ship_of(9003, skirmish::type_id("TIE"), 2) || skirmish_battle.arrival_slots_.grown != 2) return 111;
+    // A purchasable type: the console-spawned entity grows with the budget spent, the next purchase of the type waits for it.
+    skirmish_battle.console_spawned_.insert(9300);
+    if (!skirmish_battle.ship_of(9300, skirmish::type_id("Nebulon_B"), 1) || skirmish_battle.arrival_slots_.grown != 3) return 112;
+    skirmish_battle.arrivals_.emplace(9301, 1);
+    if (skirmish_battle.ship_of(9301, skirmish::type_id("Nebulon_B"), 1) || skirmish_battle.arrival_slots_.grown != 3) return 113;
+    skirmish_battle.arrival_slots_.remaining = 1;
+    if (!skirmish_battle.ship_of(9301, skirmish::type_id("Nebulon_B"), 1) || skirmish_battle.arrival_slots_.grown != 4) return 114;
+    skirmish_battle.arrival_slots_.remaining = 0;
     // Full demand above 64 (including hull launches) retains bounded warm capacity.
     auto launch = session(false);
     launch.start_->launches = {{100, 1, "XWing_Squadron", 65}, {100, 1, "Carrier", 1}};

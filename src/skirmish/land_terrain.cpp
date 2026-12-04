@@ -80,9 +80,12 @@ core::Result<sim::tactical::LandTerrain> load_land_terrain(const assets::Map& ma
             return Result::failure(invalid("land material slot is outside the map table"));
         const auto height = Fixed::from_raw(static_cast<std::int64_t>(sample.height_sample) * 25 * (Fixed::scale / 512));
         input.heights.push_back(height); input.surfaces.push_back(materials[sample.material_slot]);
+        // WLPA-101: the file enumerates columns first, while the simulation grid indexes rows first.
+        const auto column = i % source.width, row = i / source.width;
+        const auto plane_index = column * source.height + row;
         std::uint32_t bits = 0;
         for (unsigned byte = 0; byte < 4; ++byte)
-            bits |= std::to_integer<std::uint32_t>(map.raw_passability[4 * i + byte]) << (8U * byte);
+            bits |= std::to_integer<std::uint32_t>(map.raw_passability[4 * plane_index + byte]) << (8U * byte);
         input.passability.push_back(bits);
     }
     for (const auto& record : map.water_records) if (record.chunk_path == "1/257/0") {

@@ -1,4 +1,5 @@
 #include "eawr/scene/shader_routes.hpp"
+#include "eawr/scene/mesh_levels.hpp"
 
 #include "eawr/assets/environment_shaders.hpp"
 #include "eawr/assets/model_listing.hpp"
@@ -76,7 +77,8 @@ ShaderRoute shader_route(const std::string_view shader, const bool effect_missin
     return ShaderRoute::unhandled;
 }
 
-ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(std::string_view), const bool collect_routes) {
+ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(std::string_view), const bool collect_routes,
+                               const float mesh_detail) {
     ShaderAudit audit;
     const AssetAccess access{
         .exists = [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); },
@@ -104,8 +106,12 @@ ShaderAudit audit_model_shaders(const vfs::Vfs& filesystem, bool (*translated)(s
         std::optional<std::set<std::tuple<std::string, std::string, ShaderRoute>>> routes_in_model;
         if (collect_routes) routes_in_model.emplace();
         std::map<std::string, std::uint64_t> in_model; // folded shader -> visible meshes in this model
+        int highest_lod = -1;
+        for (const assets::MeshShaderName& mesh : scan.meshes) highest_lod = std::max(highest_lod, mesh_levels(mesh.name).lod);
+        const int selected_lod = mesh_detail < 0.0F ? -1 : selected_mesh_lod(highest_lod, mesh_detail);
         for (const assets::MeshShaderName& mesh : scan.meshes) {
             if (!mesh.visible) continue;
+            if (mesh_detail >= 0.0F && !mesh_lod_selected(mesh_levels(mesh.name), selected_lod)) continue;
             ++audit.visible_meshes;
             const std::string key = folded(mesh.shader);
             auto missing = missing_cache.find(key);

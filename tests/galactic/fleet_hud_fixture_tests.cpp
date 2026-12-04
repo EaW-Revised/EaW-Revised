@@ -9,6 +9,7 @@
 #include "galactic/fleet_projection_cache.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -331,6 +332,43 @@ int main() {
         structures[1].id = 11; structures[1].type = 11; structures[1].name = "Reserved"; structures[1].remembered = 1;
         structures[2].id = 12; structures[2].type = 12; structures[2].name = "Tower";
         std::vector<view::DetailUnit> units{{20, 20, {}}, {21, 21, 4}};
+        // #9398: the bar follows the clock bone's own row (Remake: 20.5 units under the text; stock: on the text row).
+        galactic_test::expect(std::abs(view::day_bar_bottom(100.0F, 305.699F, 285.146F, -1.0F) - (100.0F - 20.553F - 1.0F)) < 0.01F
+            && std::abs(view::day_bar_bottom(100.0F, -163.0F, -163.0F, -1.0F) - 99.0F) < 0.01F,
+            "the day bar sits on the day clock bone's row, not the day text's");
+        // #9398: reinforcement points, bunkers and skirmish pads reach the layout as display-only groups, and base
+        // markers beyond the shell's base pads are not kept (they would take a reinforcement pad's component).
+        auto grouped = markers;
+        grouped.push_back(marker(6, UiMarkerKind::reinforcement)); grouped.push_back(marker(7, UiMarkerKind::bunker));
+        grouped.push_back(marker(8, UiMarkerKind::build_pad));
+        const auto groups = view::planet_detail_layout(grouped, structures, units, 2);
+        galactic_test::expect(groups.posts.size() == 1 && groups.posts[0].record == 6 && groups.strongpoints.size() == 2
+            && groups.strongpoints[0].kind == UiMarkerKind::bunker && groups.strongpoints[1].kind == UiMarkerKind::build_pad
+            && groups.builds.size() == 2 && groups.units.size() == 2, "marker groups: posts, strongpoints, base cap");
+        // #9398: groups with gaps and interleaving keep their component indices; the plate's blend decides black vs scene;
+        // a pad draws only its structure's own picture; a marker picture is centred at its own size.
+        {
+            const auto sorted = view::detail_pad_groups({0, -1, 1, 0, 2, 1, 0, 2, -1, 0});
+            galactic_test::expect(sorted.base == std::vector<std::size_t>{0, 3, 6, 9}
+                && sorted.posts == std::vector<std::size_t>{2, 5} && sorted.strongpoints == std::vector<std::size_t>{4, 7},
+                "pad groups keep their component indices (interleaved, with gaps)");
+            using eawr::presentation::ui::HudShellMesh; using eawr::presentation::ui::ShellBlend;
+            const auto quad = [](float w, ShellBlend blend) {
+                HudShellMesh mesh; mesh.blend = blend; eawr::data::ui::ShellTriangle t;
+                t.vertices[1].position.x = w; t.vertices[2].position.y = w; mesh.triangles.push_back(t); return mesh;
+            };
+            galactic_test::expect(view::shell_plate_opaque({quad(10, ShellBlend::alpha), quad(100, ShellBlend::opaque)})
+                && !view::shell_plate_opaque({quad(100, ShellBlend::alpha), quad(10, ShellBlend::opaque)})
+                && !view::shell_plate_opaque({}), "an opaque plate is black around it, a blending plate shows the scene");
+            view::DetailPad own; own.object = 1; own.type = 7; own.specific_type = "Generator";
+            view::DetailPad companion; companion.object = 1; companion.type = 0; companion.specific_type = "Companion";
+            galactic_test::expect(view::detail_pad_icon_type(own) == std::optional<eawr::sim::galactic::TypeId>{7}
+                && !view::detail_pad_icon_type(companion) && !view::detail_pad_icon_type({}),
+                "a pad shows its structure's own picture, a companion pad none");
+            const auto box = view::centred_icon_box(100.0F, 50.0F, 20.0F, 10.0F);
+            galactic_test::expect(box.x == 90.0F && box.y == 45.0F && box.width == 20.0F && box.height == 10.0F,
+                "a marker picture is centred at its own size");
+        }
         const auto detail = view::planet_detail_layout(markers, structures, units);
         galactic_test::expect(detail.builds[0].object == 11 && detail.builds[1].object == 10
             && detail.builds[2].object == 12 && detail.builds[2].fixed, "remembered, fallback and fixed specific placement");

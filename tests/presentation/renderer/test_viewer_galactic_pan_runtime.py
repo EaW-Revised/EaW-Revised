@@ -156,10 +156,11 @@ class GalacticPanRuntime(unittest.TestCase):
         self.assertLess(idle_travel, 1.0, "the host pointer (wherever the machine left it, in or outside the window) must not run the map away")
         self.assertGreater(key_speed, 5.0, "a held arrow key pans the map")
         # The stock factors apply once per rendered frame (WGUI-141): the ramp is 13 frames and the coast about 7, under half a second even at 30 frames per second.
-        if timing["press_to_full_speed_seconds"] is not None:
-            self.assertLess(timing["press_to_full_speed_seconds"], 0.5, "a held key reaches full speed in a few frames")
-        if timing["release_to_stop_seconds"] is not None:
-            self.assertLess(timing["release_to_stop_seconds"], 0.5, "the pan stops in a few frames after the release")
+        # A missing value means the case recorded nothing to time: that fails, it does not skip.
+        self.assertIsNotNone(timing["press_to_full_speed_seconds"], "the held key produced no measurable ramp")
+        self.assertLess(timing["press_to_full_speed_seconds"], 0.5, "a held key reaches full speed in a few frames")
+        self.assertIsNotNone(timing["release_to_stop_seconds"], "the release produced no measurable stop")
+        self.assertLess(timing["release_to_stop_seconds"], 0.5, "the pan stops in a few frames after the release")
         # The edge speed is recorded, not asserted: the edge feed needs the window to be focused (galactic_pointer_feed_allowed), and
         # the rig's private desktop window is not, so a pointer on the edge feeds nothing there. The edge arithmetic is the
         # camera_contracts case (strategic_scroll_*).

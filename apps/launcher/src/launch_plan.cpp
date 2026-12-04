@@ -74,6 +74,7 @@ std::vector<std::wstring> godot_arguments(const LaunchInputs& inputs) {
     if (player_start_requested(inputs.extra)) args.push_back(L"--eawr-launcher-start");
     if (inputs.allow_unknown_build) args.push_back(L"--eawr-allow-unknown-build");
     if (inputs.engine_unverified) args.push_back(L"--eawr-engine-unverified");
+    if (inputs.skip_intros) args.push_back(L"--eawr-skip-intros");
     if (inputs.no_fog) args.push_back(L"--eawr-no-fog");
     args.insert(args.end(), {L"--eawr-report", inputs.report.wstring()});
     if (inputs.depth_prepass_off) args.insert(args.end(), {L"--eawr-depth-prepass", L"off"});

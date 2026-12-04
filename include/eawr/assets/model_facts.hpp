@@ -8,6 +8,7 @@
 
 #include "eawr/assets/assets.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -33,8 +34,19 @@ struct DecodedModelFacts final {
 [[nodiscard]] std::optional<DecodedModelFacts> decode_model_facts(std::span<const std::uint8_t> body, Source source);
 
 inline constexpr std::uint8_t model_facts_kind = 1;
+// Kind 3: the SHA-256 of one file's bytes (the model receipt hash), keyed like a model record. Body: the 32 raw digest bytes.
+inline constexpr std::uint8_t file_hash_kind = 3;
+inline constexpr std::size_t file_hash_body_bytes = 32;
+// A kind 3 record also carries a content check of the bytes it was recorded for (8 bytes, little endian after the digest): the
+// stamp is metadata only, and a same-size replacement that keeps the modification time must not be served the old digest.
+inline constexpr std::size_t file_hash_check_bytes = 8;
+inline constexpr std::size_t file_hash_record_bytes = file_hash_body_bytes + file_hash_check_bytes;
+// A cheap (not cryptographic) check of file bytes: the size, the first and the last 64 KiB and 16 evenly spaced 4 KiB samples in
+// between (a file under 132 KiB is covered whole). It reads memory the decode already holds and costs a small fraction of the SHA-256.
+[[nodiscard]] std::uint64_t file_content_check(std::span<const std::byte> bytes) noexcept;
 // The store-wide facts format (the segment header carries it): bump it when a record layout changes, or when its meaning
 // changes outside the directories hashed by cmake/EawrFactsCodeId.cmake. Older formats are refused rather than decoded.
-inline constexpr std::uint32_t model_facts_format = 2;
+// 3: adds the file hash record (kind 3).
+inline constexpr std::uint32_t model_facts_format = 3;
 
 } // namespace eawr::assets

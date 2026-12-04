@@ -1,3 +1,4 @@
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "tactical_hud_internal.hpp"
 #include "ui/load_game_view.hpp"
 
@@ -383,6 +384,16 @@ void build_hero_tray(HudState& state, const vfs::Vfs& filesystem, const data::ui
     tray.texture = [&state](const std::string& name) { return state.command_texture(name, "hero tray"); };
     tray.icon = [&state](const std::string& type) { return state.card_type(type).first; };
     tray.space = [hud] { return hud->space(); };
+    // WHE-46/74: the highlight's particle model. The debug build loads this one file for every faction's tray; a
+    // data set without it keeps the slots plain.
+    if (const std::string path = assets::resolve_model(filesystem, presentation::particles::hero_glow_model_name, "hero tray glow");
+        !path.empty()) {
+        if (const auto bytes = filesystem.open(path)) {
+            if (auto glow = presentation::particles::load_alo(bytes.value(), path); glow && !glow.value().emitters.empty()) {
+                tray.glow = std::move(glow.value());
+            }
+        }
+    }
     state.heroes = memnew(EawrHeroTray);
     state.heroes->set_name("EawrHeroTray");
     state.hud->add_child(state.heroes);
@@ -442,6 +453,14 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
         if (!state.fonts) state.fonts = std::make_shared<FontProvider>(std::move(state.options.font_cache));
         const model::ResolvedFont face = state.fonts->resolve({"EmpireAtWar-Medium", 6}, state.options.language);
         production.font = state.fonts->font(face);
+        if (production.credits) {
+            const auto& label = production.credits->text;
+            const auto credits_face = state.fonts->resolve({label.face, label.point_size}, state.options.language);
+            production.credits_font = state.fonts->font(credits_face);
+            production.credits_cell = [fonts = state.fonts, credits_face](const std::int32_t height) {
+                return model::gdi_text_cell(fonts->cache(), credits_face, height);
+            };
+        }
         if (production.population) {
             const auto& label = production.population->text;
             const auto population_face = state.fonts->resolve({label.face, label.point_size}, state.options.language);
@@ -476,6 +495,32 @@ void build_production_panel(HudState& state, const vfs::Vfs& filesystem, const d
         state.hud->add_child(state.production);
         state.production->setup(std::move(production));
     }
+}
+
+template <typename HudState>
+void build_objective_panel(HudState& state, const data::ui::CommandBarCatalog& catalog, EawrTacticalHud* hud) {
+    // #9404: the campaign battle's Mission Objectives panel from the three authored objective components.
+    const auto style = model::objective_style(catalog);
+    if (!style) return;
+    EawrObjectivePanel::Setup setup;
+    setup.style = *style;
+    if (!state.fonts) state.fonts = std::make_shared<FontProvider>(std::move(state.options.font_cache));
+    const auto header_face = state.fonts->resolve({style->header.face, style->header.point_size}, state.options.language);
+    const auto line_face = state.fonts->resolve({style->line.face, style->line.point_size}, state.options.language);
+    setup.header_font = state.fonts->font(header_face);
+    setup.line_font = state.fonts->font(line_face);
+    setup.header_cell = [fonts = state.fonts, header_face](const std::int32_t height) {
+        return model::gdi_text_cell(fonts->cache(), header_face, height);
+    };
+    setup.line_cell = [fonts = state.fonts, line_face](const std::int32_t height) {
+        return model::gdi_text_cell(fonts->cache(), line_face, height);
+    };
+    setup.texture = [&state](const std::string& name) { return state.command_texture(name, "objectives", true, TacticalAssetRequirement::optional); };
+    setup.space = [hud] { return hud->space(); };
+    state.objectives = memnew(EawrObjectivePanel);
+    state.objectives->set_name("EawrObjectivePanel");
+    state.hud->add_child(state.objectives);
+    state.objectives->setup(std::move(setup));
 }
 
 template <typename HudState>
@@ -633,6 +678,10 @@ void build_battle_overlay(HudState& state, const vfs::Vfs& filesystem, const dat
             // bar's mesh textures alone do not supply their frame/button slots.
             // These notices lay out in a 1280x720 canvas and scale as a whole.
             hud->set_theme(build_theme(theme_for(Vector2(1280, 720)), *textures, *state.fonts));
+            // #9260: the Gift control's push button and recipient rows draw from this kit at the real viewport size.
+            state.kit_theme = [theme_for, textures, fonts = state.fonts](const Vector2 size) {
+                return build_theme(theme_for(size), *textures, *fonts);
+            };
             overlay.results_dialog = [&state, skin, textures, fonts = state.fonts, theme_for](const Vector2 size) {
                 const auto* dialog = skin->script.find("IDD_BATTLE_END_DIALOG");
                 if (dialog == nullptr) {
@@ -911,9 +960,11 @@ bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects
 
     build_unit_cards(state, filesystem, catalog, hud);
     state.build_team_dock(catalog);
+    state.build_mp_roster(catalog, filesystem);
     build_ability_buttons(state, hud);
     build_hero_tray(state, filesystem, catalog, hud);
     build_production_panel(state, filesystem, catalog, hud, text_database);
+    build_objective_panel(state, catalog, hud);
     build_minimap(state, filesystem, catalog, hud);
     build_battle_overlay(state, filesystem, catalog, hud, layer, text_database);
     build_deathstar_readout(state, layer, button_texture);
@@ -929,8 +980,10 @@ void register_tactical_hud_classes() {
     GDREGISTER_CLASS(EawrSpecialWeaponDial);
     GDREGISTER_CLASS(EawrUnitCards);
     GDREGISTER_CLASS(EawrHeroTray);
+    GDREGISTER_CLASS(EawrHeroFrameArt);
     GDREGISTER_CLASS(EawrEncyclopediaPopup);
     GDREGISTER_CLASS(EawrProductionPanel);
+    GDREGISTER_CLASS(EawrObjectivePanel);
     GDREGISTER_CLASS(EawrMinimap);
     GDREGISTER_CLASS(EawrAbilityButtons);
     GDREGISTER_CLASS(EawrBattleOverlay);

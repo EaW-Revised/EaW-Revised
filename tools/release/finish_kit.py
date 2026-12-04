@@ -25,11 +25,16 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/common"))
+import hidden_console
+hidden_console.install()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kit_manifest  # noqa: E402  (this file's own copy only reads and writes the manifest)
@@ -48,7 +53,7 @@ BINARY_PROBES = ("a.exe", "dir/a.exe", "a.dll", "project/bin/a.dll", "a.pck", "a
 ID_RE = re.compile(rb"\d+\.\d+\.\d+[0-9A-Za-z.-]*\+([0-9a-f]{40})")
 # Linked without a PDB link in every kit so far (0.3.2n loadcheck too): reported, not a failure. Everything else must link one.
 # Rebuilt for every kit but embed no build identity (the launcher stubs and the Bink helper), so only their names can be pinned.
-IDENTITYLESS = {"EAWR.exe", "EAWR Mods.exe", "project/common/eawr_bink_helper.exe"}
+IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", "project/common/eawr_bink_helper.exe"}
 PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", "project/common/eawr_bink_helper.exe"}
 
 
@@ -173,7 +178,7 @@ def pinned_binary(name):
     return name.startswith(PINNED_DIRS) or name.endswith(PINNED_SUFFIXES)
 
 
-def compare_layout(top, ref, allow, binary_allow=()):
+def compare_layout(top, ref, allow, binary_allow=(), manifest_files=()):
     """Names and bytes of a finished kit against one reference player folder."""
     top, ref = Path(top), Path(ref)
     mine = tree(top)
@@ -184,14 +189,15 @@ def compare_layout(top, ref, allow, binary_allow=()):
     def allowed(name):
         return any(fnmatch.fnmatchcase(name, g) for g in patterns)
 
-    added = sorted(f for f in mine - theirs if not allowed(f))
+    manifest_added = sorted(f for f in mine - theirs if f in manifest_files)
+    added = sorted(f for f in mine - theirs if not allowed(f) and f not in manifest_files)
     removed = sorted(f for f in theirs - mine if not allowed(f))
     hidden = sorted(f for f in mine ^ theirs if allowed(f))
     changed = sorted(f for f in mine & theirs if f not in missing and sha256_file(top / f) != sha256_file(ref / f))
     pinned = sorted(f for f in changed if pinned_binary(f) and not any(fnmatch.fnmatchcase(f, g) for g in binary_allow))
     return {"reference": ref.name, "reference_files": len(theirs),
             "reference_list_sha256": kit_manifest.sha256_bytes("\n".join(sorted(theirs)).encode("utf-8")),
-            "added": added, "removed": removed, "allowed_differences": hidden, "changed_content": changed,
+            "added": added, "added_by_manifest": manifest_added, "removed": removed, "allowed_differences": hidden, "changed_content": changed,
             "reference_unlisted": unlisted, "reference_missing": missing,
             "changed_binaries": [f for f in changed if f.lower().endswith((".exe", ".dll"))],
             "pinned_binaries_changed": pinned}
@@ -326,6 +332,7 @@ def main():
                     help="release only: this checkout's finish_kit.py and kit_manifest.py come from this LATER commit (a reviewed "
                          "tool fix made after the tag) instead of the tagged commit; it must be the commit the cut recorded as its "
                          "orchestrating checkout and must descend from the tagged commit; recorded in the finish section")
+    ap.add_argument("--kit-tooling-commit", help="kit only: use a later committed tool fix descended from the cut base")
     ap.add_argument("--repo", default=str(ROOT))
     a = ap.parse_args()
     meta = json.loads((a.work / "cut.json").read_text(encoding="utf-8"))
@@ -356,6 +363,10 @@ def main():
         say(f"{len(problems)} problem(s); nothing extracted or delivered. Report: {a.work / 'finish-report.txt'}")
         return 4
     if release:
+        try:
+            kit_manifest.check_release_land_disabled((manifest.get("host") or {}).get("receipt"))
+        except ValueError as error:
+            fail(str(error))
         for flag, given in (("--layer", a.layer), ("--allow-unreviewed-layer", a.allow_unreviewed_layer),
                             ("--allow-diff", a.allow_diff), ("--allow-binary-diff", a.allow_binary_diff)):
             if given:
@@ -380,6 +391,19 @@ def main():
                 finish_tool["tooling_commit"] = {"commit": tooling}
             except kit_manifest.ManifestError as error:
                 fail(f"tool: cannot read the tooling commit's files: {error}")
+    if a.kit_tooling_commit:
+        if release or a.tooling_commit:
+            fail("--kit-tooling-commit is for kits only and cannot be combined with --tooling-commit")
+        else:
+            try:
+                tooling = kit_manifest.git(repo, "rev-parse", a.kit_tooling_commit + "^{commit}").decode().strip()
+                if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", base_sha, tooling]).returncode:
+                    fail("tool: kit tooling commit does not descend from the cut base")
+                committed = {name: kit_manifest.git(repo, "rev-parse", f"{tooling}:tools/release/{name}").decode().strip()
+                             for name in ("finish_kit.py", "kit_manifest.py")}
+                finish_tool["kit_tooling_commit"] = {"commit": tooling}
+            except kit_manifest.ManifestError as error:
+                fail(f"tool: cannot read the kit tooling commit: {error}")
     for name in ("finish_kit.py", "kit_manifest.py"):
         blob = kit_manifest.blob_id_of_file(repo, "tools/release/" + name, Path(__file__).with_name(name))
         finish_tool[name] = {"git_blob": blob}
@@ -555,15 +579,17 @@ def main():
 
     # layout diff
     allow = BUILTIN_ALLOW + a.allow_diff
+    reviewed_files = json.loads((payload / "tools/release/revised-layer-manifest.json").read_text(encoding="utf-8"))["files"]
+    manifest_files = {"Revised/" + name for name in reviewed_files}
     layouts = []
     for ref in a.reference:
         if not ref.is_dir():
             fail(f"layout: reference {ref} missing")
             continue
-        layout = compare_layout(top, ref, allow, a.allow_binary_diff)
+        layout = compare_layout(top, ref, allow, a.allow_binary_diff, manifest_files)
         layouts.append(layout)
         say(f"layout vs {ref.name}: {len(tree(top))} vs {layout['reference_files']} files; unexpected added {layout['added']}, "
-            f"unexpected removed {layout['removed']}; {len(layout['allowed_differences'])} name difference(s) hidden by allow "
+            f"unexpected removed {layout['removed']}; added by manifest {layout['added_by_manifest']}; {len(layout['allowed_differences'])} name difference(s) hidden by allow "
             f"patterns, {len(layout['changed_content'])} file(s) with other bytes "
             f"({len(layout['changed_binaries'])} exe/dll, rebuilt for every kit)")
         if layout["reference_unlisted"]:

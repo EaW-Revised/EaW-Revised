@@ -103,7 +103,7 @@ own loader anyway, because only our catalog knows the registry include order, th
 ### Processes
 
 ```text
-desktop shortcuts: "EAWR" (play last profile)  "EAWR Mods" (open manager)
+desktop shortcuts: "EAWR" (play last profile)  "Revised Launcher" (open manager)
         |                                         |
         v                                         v
 EAWR.exe (apps/launcher, native, no console) -----+
@@ -137,7 +137,7 @@ EAWR.exe (apps/launcher, native, no console) -----+
 |---|---|---|
 | `eawr_mods` core | `src/mods/` (new engine-free library, `sources.cmake`) | discovery, records, chain resolution, profile read/write, fingerprints, conflict model, chain code and shader translation policy (`src/mods/shader_translation.cpp`); portable C++20, no Godot |
 | shared text formats | move `apps/launcher/src/text_formats.*`, `paths.*` and the Steam library part of `install_discovery.*` into `src/mods/steam/` | the launcher already parses `libraryfolders.vdf` and `.acf`; one parser, two users |
-| launcher | `apps/launcher` | manager/launch loop, `next-action.json`, desktop shortcut for "EAWR Mods", `--render-thread` |
+| launcher | `apps/launcher` | manager/launch loop, `next-action.json`, desktop shortcut for "Revised Launcher", `--render-thread` |
 | manager UI | launcher repository Godot project: typed GDScript and scenes | screens in section 6, in typed GDScript (section 4); since the repository split (section 5) this row lives in the launcher repository and talks to `eawr_mods_service` |
 | engine side | viewer host config + `sim_headless` | `--eawr-mod-profile`; no in-game Mods page |
 
@@ -621,7 +621,7 @@ icon.
 
 ```text
 +-------------------------------------------------------------------+
-| EAWR Mods                                                         |
+| Revised Launcher                                                         |
 |  Forces of Corruption: found (Steam)              [Change folder] |
 |  Looking for mods... Workshop 8 items, Mods folder 1, manual 0    |
 |                                                                   |
@@ -774,7 +774,7 @@ analogue: they are small infrastructure fixes, not screens.
 | MM-1 | **game repo**: `src/mods`: records, Steam library + Workshop + Mods-folder discovery, fingerprints; move the launcher's VDF/JSON parsers into it | model |
 | MM-2 | **game repo**: chain resolution: `modinfo.json` reader, launcher-supplied `known-chains.json` hints, launch-script hints, missing-parent and update states | model |
 | MM-3 | **game repo**: profile format with the explicit load order + engine `--eawr-mod-profile` (viewer and `sim_headless`), settings overlay, re-resolve by key | model |
-| MM-4 | **game repo**: launcher: manager/launch loop, `next-action.json`, "EAWR Mods" shortcut, `--render-thread`, last profile | launcher |
+| MM-4 | **game repo**: launcher: manager/launch loop, `next-action.json`, "Revised Launcher" shortcut, `--render-thread`, last profile | launcher |
 | MM-5 | **launcher repo**: manager mode: first run, profile list, load-order editing (drag, keys, controller, separators, dependency warnings), launch settings, PLAY; Workshop W1 (`steam://` open page, `.acf` watch for new or updated items) | UI |
 | MM-6 | **both**: load check runner in the service (game repo) + details view (launcher repo) (diagnostics, requirement checks, profile content code) | UI |
 

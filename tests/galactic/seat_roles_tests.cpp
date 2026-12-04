@@ -1,6 +1,7 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
 #include "game_session_loopback.hpp"
+#include "eawr/campaign/stayout_orders.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/mp_roster.hpp"
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -485,6 +487,130 @@ void stay_out_choice() {
             else expect(hash == reference[index], "stay-out: the same bytes on 1/2/4/8 workers");
             ++index;
         }
+    }
+}
+void stay_out_clock_admission() {
+    using Side = galactic::BattleJoinSide;
+    const eawr::sim::InlineExecutor executor;
+    auto config = setup(false, 4); config.networked_transport = true;
+    auto record = conflict(config, 3, true);
+    auto game = take(campaign::GameSession::create(config));
+    check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+    (void)take(game.step(executor));
+    check(game.submit({{game.completed_tick(), {5}, 1}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
+    for (std::uint32_t seat = 6; seat <= 8; ++seat)
+        check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::JoinBattleSide{record.id, Side::first}}));
+    (void)take(game.step(executor));
+    expect(game.conflict() && game.galaxy().seat_control()->battle->resolved, "the stay-out battle starts");
+    const auto pause = game.child_paused();
+    const auto speed = game.galaxy().clock().tactical_speed;
+    check(game.submit({{game.completed_tick(), {5}, 2}, galactic::PauseGalaxy{}}));
+    check(game.submit({{game.completed_tick(), {5}, 3}, galactic::ResumeGalaxy{}}));
+    check(game.submit({{game.completed_tick(), {5}, 4}, galactic::SetSpeed{true, math::Fixed::from_integer(2).value()}}));
+    const auto refused = take(game.step(executor));
+    expect(refused.diagnostics.size() >= 3, "the shared pause, resume and tactical speed commands are refused");
+    expect(game.child_paused() == pause, "the spectator does not change the child pause");
+    expect(game.galaxy().clock().tactical_speed == speed, "the spectator does not change tactical speed");
+    const auto faster = math::Fixed::from_integer(2).value();
+    check(game.submit({{game.completed_tick(), {1}, 1}, galactic::SetSpeed{true, faster}}));
+    (void)take(game.step(executor));
+    expect(game.galaxy().clock().tactical_speed == faster, "a fighting seat can still change tactical speed");
+}
+// #9283: the money of a faction that has a ledger in the battle is the battle's until it returns. A held order of such a faction is
+// refused whatever it is; an uninvolved faction spends its own balance and the return leaves that balance as the order left it.
+void stay_out_treasury_belongs_to_the_battle() {
+    const auto config = setup(false, 4);
+    campaign::ConflictRecord record = conflict(config, 3, true);
+    record.tactical.campaign.emplace();
+    for (const std::uint32_t player : {1U, 3U}) {
+        tactical::EconomyPlayer account; account.player = player; account.credits = math::Fixed::from_integer(100).value();
+        record.tactical.campaign->players.push_back(account);
+    }
+    const auto galaxy = take(galactic::GalacticSession::create(config));
+    const auto snapshot = galaxy.snapshot();
+    const galactic::CommandPayload order = galactic::SetFleetOrbitSlot{snapshot->fleets().front().id, 2};
+    const auto ledger_faction = campaign::stayout_order_verdict(order, record, *snapshot, 1);
+    expect(ledger_faction.kind_allowed && ledger_faction.refusal == std::string(campaign::stayout_treasury_reason),
+        "a faction with a ledger in the battle gives no galaxy order while it runs: two owners of one treasury never exist");
+    const auto other = campaign::stayout_order_verdict(order, record, *snapshot, 2);
+    expect(other.kind_allowed && (!other.refusal || *other.refusal != std::string(campaign::stayout_treasury_reason)),
+        "an uninvolved faction is not held by the treasury rule");
+    expect(!campaign::stayout_treasury_locked(record, 2) && campaign::stayout_treasury_locked(record, 3) && !campaign::stayout_treasury_locked(record, 0),
+        "only the players with a battle ledger are locked");
+}
+// #9283: a seat that stays out of the battle gives independent paused-galaxy orders while the child runs. The order commits at
+// once on every peer; the galaxy clock stays frozen; the new fleet's identity comes from the block the child never reaches;
+// orders that touch the battle are refused with a visible reason; a seat inside the battle cannot use the galaxy; a checkpoint
+// mid-battle restores the ordered state; the bytes are equal on 1/2/4/8 workers.
+void stay_out_orders_during_battle() {
+    using Side = galactic::BattleJoinSide;
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto config = setup(false, 4); config.networked_transport = true;
+        config.rules.maximum_fleet_movement_distance = math::Fixed::from_integer(5000).value();
+        config.fleet_control.emplace(); // the room's paused-galaxy policy (#8956): the same orders a paused galaxy admits
+        for (const auto& fleet : config.fleets) for (const auto& member : fleet.members)
+            if (std::none_of(config.fleet_control->types.begin(), config.fleet_control->types.end(), [&](const auto& row) { return row.type == member.type; }))
+                config.fleet_control->types.push_back({member.type, false, true, false});
+        std::sort(config.fleet_control->types.begin(), config.fleet_control->types.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
+        config.fleet_control->pause = galactic::PausePolicy::admit_all();
+        auto record = conflict(config, 3, true);
+        auto game = take(campaign::GameSession::create(config));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        std::vector<std::string> parent_hashes{take(game.step(executor)).state_hash.get()};
+        check(game.submit({{game.completed_tick(), {5}, 1}, galactic::JoinBattleSide{record.id, Side::stay_out}}));
+        for (std::uint32_t seat = 6; seat <= 8; ++seat)
+            check(game.submit({{game.completed_tick(), {seat}, 1}, galactic::JoinBattleSide{record.id, Side::first}}));
+        parent_hashes.push_back(take(game.step(executor)).state_hash.get());
+        expect(game.conflict() && game.galaxy().seat_control()->battle->resolved, "the stay-out battle starts");
+        const auto next_id = game.galaxy().next_entity_id();
+        const auto child_first = *game.conflict()->tactical.first_free_entity_id;
+        expect(child_first >= next_id + galactic::galactic_stayout_entity_block, "the child allocates above the block the galaxy keeps");
+        const auto frozen = game.galaxy().completed_tick();
+        const auto snapshot = game.galaxy().snapshot();
+        const auto own = std::find_if(snapshot->fleets().begin(), snapshot->fleets().end(), [](const auto& fleet) { return fleet.owner == 2; });
+        expect(own != snapshot->fleets().end() && own->members.size() >= 2, "the staying seat's faction has a fleet to order");
+        const auto fleets_before = snapshot->fleets().size();
+        const auto own_id = own->id; const auto first_member = own->members[0].id; const auto second_member = own->members[1].id;
+        const auto has_reason = [](const auto& tick, const std::string_view text) {
+            return std::any_of(tick.diagnostics.begin(), tick.diagnostics.end(), [&](const auto& row) { return row.message.find(text) != std::string::npos; });
+        };
+        // Allowed: split two members into a new fleet (allocates an identity).
+        check(game.submit({{game.completed_tick(), {5}, 2}, galactic::TransferFleetMembers{{{own_id, first_member}, {own_id, second_member}}, 0, 1}}));
+        auto applied = take(game.step(executor));
+        parent_hashes.push_back(applied.state_hash.get());
+        expect(!has_reason(applied, "unavailable") && !has_reason(applied, "battle is in progress"), "a stay-out order is admitted during the battle");
+        const auto after = game.galaxy().snapshot();
+        std::string why;
+        for (const auto& event : after->events())
+            if (event.kind == galactic::GalacticEventKind::command_rejected) why += " reject " + std::to_string(static_cast<int>(event.reason));
+        expect(after->fleets().size() == fleets_before + 1, "the order took effect at once" + why);
+        expect(game.galaxy().completed_tick() == frozen, "the galaxy clock did not advance");
+        expect(game.galaxy().next_entity_id() >= next_id && game.galaxy().next_entity_id() < child_first, "the new identity lies below the child's range");
+        // Refused: the battle's own fleet.
+        const auto contested = record.forces.front().parent;
+        const auto fleets_now = after->fleets().size();
+        check(game.submit({{game.completed_tick(), {5}, 3}, galactic::SetFleetOrbitSlot{contested, 2}}));
+        auto locked = take(game.step(executor));
+        parent_hashes.push_back(locked.state_hash.get());
+        expect(has_reason(locked, "a battle is in progress"), "an order on a fleet in the battle is refused with a visible reason");
+        expect(game.galaxy().snapshot()->fleets().size() == fleets_now, "a refused order changes nothing");
+        // Refused: a seat inside the battle has no galaxy.
+        check(game.submit({{game.completed_tick(), {6}, 2}, galactic::SetFleetOrbitSlot{own_id, 2}}));
+        auto inside = take(game.step(executor));
+        parent_hashes.push_back(inside.state_hash.get());
+        expect(has_reason(inside, "unavailable while a child is active"), "a seat inside the battle cannot give galaxy orders");
+        // Replay: the recorded session reproduces every parent step, orders during the battle included.
+        auto replayed = take(campaign::GameSession::from_recording(game.recording(), [&](const auto&) {
+            return eawr::core::Result<tactical::TacticalContent>::success(content(record));
+        }, {}, eawr::campaign::ScriptRequirement::none));
+        for (const auto& hash : parent_hashes)
+            expect(take(replayed.step(executor)).state_hash.get() == hash, "stay-out orders reproduce from the parent recording");
+        roundtrip(game, executor);
+        const auto hash = game.state_sha256();
+        if (workers == 1) reference.push_back(hash);
+        else expect(hash == reference.front(), "stay-out orders: the same bytes on 1/2/4/8 workers");
     }
 }
 // #8182 note: players of other factions count when the co-op split is enabled. Neither fighting faction has two humans
@@ -1401,6 +1527,122 @@ void rejoin_ends_fast_forward() {
         && replayed.clock().tactical_speed.raw() == galactic::multiplayer_speed_max_raw,
         "the reset replays to the same state hash");
 }
+// #8449 (project policy, no retail counterpart): in a multiplayer room (votes configured) a battle with two or more active human
+// seats stays at tick zero until every active human fighter has reported its battle view loaded (BattleViewReady) or the agreed
+// deadline has passed. A seat that stays out or leaves does not hold the others.
+void battle_ready_gate() {
+    using Side = galactic::BattleJoinSide;
+    // The command's replay bytes.
+    const galactic::CommandPayload report = galactic::BattleViewReady{11};
+    auto wire = galactic::encode_payload(report);
+    expect(galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_view_ready, wire) == report,
+        "the readiness report has canonical replay bytes");
+    wire.push_back(1);
+    expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_view_ready, wire), "extra bytes are refused");
+    expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::battle_view_ready,
+        galactic::encode_payload(galactic::BattleViewReady{0})), "a report names a conflict");
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        // Two human sides fight each other (seats 1 and 2): no join, only the gate.
+        auto config = n_sides_setup(2, true); config.networked_transport = true;
+        const auto record = conflict(config, 2);
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        const auto opened = *game.galaxy().seat_control()->battle;
+        expect(opened.resolved && opened.joins.empty() && !opened.ready_resolved && opened.ready.size() == 2
+            && opened.ready_deadline_tick - opened.started_tick == galactic::battle_ready_timeout_ticks
+            && opened.ready.front() == galactic::BattleReady{{1}, false} && opened.ready.back() == galactic::BattleReady{{2}, false},
+            "two human fighters: one open readiness row each and the 10 minute project deadline");
+        for (int i = 0; i < 5; ++i) (void)take(game.step(executor));
+        expect(game.battle()->completed_tick() == 0 && game.galaxy().seat_control()->battle->ready_resolved == false, "the child waits at tick zero");
+        check(game.submit({{game.completed_tick(), {1}, 1}, galactic::BattleViewReady{record.id + 1}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::unknown_subject
+            && !game.galaxy().seat_control()->battle->ready.front().ready, "a stale conflict id reports nothing");
+        check(game.submit({{game.completed_tick(), {1}, 2}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->ready.front().ready && game.battle()->completed_tick() == 0, "one seat ready does not start the battle");
+        check(game.submit({{game.completed_tick(), {1}, 3}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().snapshot()->events().front().reason == galactic::GalacticRejectReason::not_authorized, "a seat reports once");
+        check(game.submit({{game.completed_tick(), {3}, 1}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        expect(!game.galaxy().seat_control()->battle->ready_resolved, "a seat without a row decides nothing");
+        roundtrip(game, executor);
+        check(game.submit({{game.completed_tick(), {2}, 1}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->ready_resolved && game.battle()->completed_tick() >= 1,
+            "the last report starts the battle on the same tick on every peer");
+        const auto hash = game.state_sha256();
+        if (workers == 1) reference = hash; else expect(hash == reference, "the gate releases identically on 1/2/4/8 workers");
+    }
+    {   // A battle against the AI with one uninvolved human seat: the join first, then the gate (both human seats).
+        const eawr::sim::InlineExecutor executor;
+        auto config = n_sides_setup(2, true, 3); config.networked_transport = true;
+        auto record = conflict(config, 3, true); campaign_accounts(record);
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        expect(!game.galaxy().seat_control()->battle->resolved && game.galaxy().seat_control()->battle->ready.size() == 1, "join and gate are both open");
+        check(game.submit({{game.completed_tick(), {2}, 1}, galactic::JoinBattleSide{record.id, Side::second}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->resolved && game.battle()->completed_tick() == 0, "decided joins do not start a battle that is still loading");
+        for (const std::uint32_t seat : {1U, 2U}) check(game.submit({{game.completed_tick(), {seat}, 2}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        expect(game.battle()->completed_tick() >= 1, "both views loaded: the battle starts");
+    }
+    {   // Both fighting factions are AI: the stay-out decisions leave no required reports.
+        auto world = take(galactic::GalacticSession::create(setup()));
+        check(world.begin_battle_roles(42, 3, 4, 0, 100, 1000));
+        expect(world.seat_control()->battle->ready.empty(), "AI-only battle starts with no human fighters");
+        expect(world.resolve_battle_roles(100, Side::stay_out), "uninvolved humans stay out");
+        expect(world.battle_ready_pending() && world.resolve_battle_ready(100), "empty fighter roster releases immediately");
+        expect(world.seat_control()->battle->ready.empty() && world.seat_control()->battle->ready_resolved,
+            "AI-only battle requires no view reports");
+    }
+    {   // The deadline starts the battle without the seats that never reported.
+        const eawr::sim::InlineExecutor executor;
+        auto config = n_sides_setup(2, true); config.networked_transport = true;
+        const auto record = conflict(config, 2);
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        const auto deadline = game.galaxy().seat_control()->battle->ready_deadline_tick;
+        std::uint64_t guard{};
+        while (!game.galaxy().seat_control()->battle->ready_resolved && ++guard < deadline + 10) {
+            expect(game.battle()->completed_tick() == 0, "the child waits for the readiness report");
+            (void)take(game.step(executor));
+        }
+        expect(game.galaxy().seat_control()->battle->ready_resolved && game.completed_tick() == deadline + 1, "the deadline decides on the agreed tick");
+        (void)take(game.step(executor));
+        expect(game.battle()->completed_tick() >= 1, "the battle then starts without the seats that never reported");
+    }
+    {   // A seat that left does not hold the others.
+        const eawr::sim::InlineExecutor executor;
+        auto config = n_sides_setup(2, true); config.networked_transport = true;
+        const auto record = conflict(config, 2);
+        auto game = take(campaign::GameSession::create(config)); check(game.configure_multiplayer_votes(30));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        check(game.submit({{game.completed_tick(), {2}, 1}, galactic::SeatLeave{}}));
+        (void)take(game.step(executor));
+        check(game.submit({{game.completed_tick(), {1}, 1}, galactic::BattleViewReady{record.id}}));
+        (void)take(game.step(executor));
+        expect(game.galaxy().seat_control()->battle->ready_resolved, "the remaining seat's report is enough once the other seat left");
+    }
+    {   // No votes configured (not a multiplayer room): no gate, the battle starts as before.
+        const eawr::sim::InlineExecutor executor;
+        auto config = n_sides_setup(2, true);
+        const auto record = conflict(config, 2);
+        auto game = take(campaign::GameSession::create(config));
+        check(game.stage_battle(record, content(record), eawr::campaign::ScriptRequirement::none));
+        for (int i = 0; i < 5; ++i) (void)take(game.step(executor));
+        expect(!game.galaxy().seat_control()->battle, "a room without votes opens no readiness gate");
+        expect(game.battle()->completed_tick() >= 1, "and its battle starts as before");
+    }
+}
 } // namespace
 int case_galactic_seat_roles_tests() {
     std::string running;
@@ -1417,6 +1659,9 @@ int case_galactic_seat_roles_tests() {
         running = "join_default_at_deadline"; join_default_at_deadline();
         running = "deadline_default_both_values"; deadline_default_both_values();
         running = "stay_out_choice"; stay_out_choice();
+        running = "stay_out_clock_admission"; stay_out_clock_admission();
+        running = "stay_out_treasury_belongs_to_the_battle"; stay_out_treasury_belongs_to_the_battle();
+        running = "stay_out_orders_during_battle"; stay_out_orders_during_battle();
         running = "joiners_enable_the_split"; joiners_enable_the_split();
         running = "single_joiner_takes_the_ai_side"; single_joiner_takes_the_ai_side();
         running = "join_leave_and_return_with_policy"; join_leave_and_return_with_policy();
@@ -1429,6 +1674,7 @@ int case_galactic_seat_roles_tests() {
         running = "all_peers_lockstep"; all_peers_lockstep();
         running = "generated_controller_orders"; generated_controller_orders();
         running = "rejoin_ends_fast_forward"; rejoin_ends_fast_forward();
+        running = "battle_ready_gate"; battle_ready_gate();
     }
     catch (const std::exception& error) { std::cerr << running << ": " << error.what() << '\n'; return 1; }
     return failures == 0 ? 0 : 1;

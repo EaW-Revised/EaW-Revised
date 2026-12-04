@@ -17,7 +17,8 @@
 
 namespace eawr::presentation::console {
 
-// The commands `money spawn kill reveal speed` (verbs 100-103 of docs/registries/console-verbs.json; `speed` is local).
+// The commands `money spawn kill reveal damage ceasefire victory endbattle remove speed selected` (verbs 100-108 of
+// docs/registries/console-verbs.json; `speed` and `selected` are local).
 [[nodiscard]] const std::vector<Command>& battle_commands();
 
 // One spawn command creates at most this many objects (the design's cap; a larger count is refused, not clamped).
@@ -25,6 +26,12 @@ inline constexpr std::int64_t spawn_count_cap = 50;
 // A creation's script reference (DC-4): the console owns the highest instance of the reference namespace, so it never meets a
 // Lua host's reference; the issuer's command sequence picks the block, which is why a sequence must stay below 2^20.
 inline constexpr std::uint64_t spawn_reference_instance = (std::uint64_t{1} << 37) - 1;
+// Whether a script reference was minted by a console spawn (its instance bits are the console's own); a unit carrying one is
+// a debug creation on every peer, because the reference travels in the journalled order.
+[[nodiscard]] constexpr bool is_console_spawn_identity(const std::uint64_t identity) noexcept {
+    return (identity & sim::tactical::script_creation_namespace) != 0
+        && ((identity & ~sim::tactical::script_creation_namespace) >> (20 + sim::tactical::script_reference_member_bits)) == spawn_reference_instance;
+}
 inline constexpr std::uint64_t spawn_sequence_limit = std::uint64_t{1} << 20;
 // The distance between two objects of one spawn, in world units.
 inline constexpr std::int64_t spawn_spacing_units = 250;
@@ -33,15 +40,21 @@ struct BattlePlayer {
     sim::tactical::PlayerId id{};
     std::string faction; // the faction's own name; may be empty
     bool commandable{};
+    std::string display{}; // the faction's name as the active mod's text database shows it; empty when it has none
 };
 struct BattleType {
     sim::tactical::TypeId id{};
     std::string name;
     bool spawnable{}; // an object the factory can create for a player (the host filters this; the sim refuses the rest)
+    bool drawable{true}; // the content holds a model for it; false: a spawn still runs but the console says it cannot be drawn
+    std::string display{}; // the type's name as the active mod's text database shows it (Text_ID); empty when it has none
 };
 struct BattleUnit {
     sim::EntityId id{};
-    std::string type_name; // shown beside the numeric id; the id is what the console takes
+    std::string type_name; // the type's own id, shown beside the numeric id; the id is what the console takes
+    std::string display{};   // the type's name as the active mod's text database shows it; empty when it has none
+    sim::tactical::PlayerId owner{};
+    int health_percent{-1}; // hull as a percentage of its maximum; -1 when the unit has no hull figure
 };
 
 // The next command sequence of an issuer: strictly increasing per issuer, as the session requires (the host's command sink owns it).
@@ -58,6 +71,7 @@ public:
 struct BattleFacts {
     sim::tactical::PlayerId me{};
     std::vector<BattlePlayer> players;
+    std::string unnamed_label; // the host's localised label for a slot that names no faction
     std::vector<BattleType> types;
     std::vector<BattleUnit> units;
     std::vector<sim::EntityId> selection;
@@ -82,6 +96,7 @@ private:
 struct BattleResult {
     std::string key;  // a TEXT_EAWR_CONSOLE_* key: the command's help key on success, an error key otherwise
     std::string text; // extra output (suggestions, a count)
+    std::string listing; // `selected`: one line per selected unit (local, nothing is sent)
     std::vector<sim::tactical::PlayerCommand> commands; // debug commands to submit, in order
     std::optional<std::uint32_t> speed_rate; // `speed`: the requested logical frames per second (local, no command)
     bool refused{};

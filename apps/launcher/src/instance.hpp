@@ -45,6 +45,8 @@ struct ProcessIdentity {
 [[nodiscard]] std::optional<std::string> process_start_time(unsigned pid);
 // True only when the process is known to be gone (no such PID, already exited, or another process owns the PID now).
 [[nodiscard]] bool process_gone(unsigned pid, const std::optional<std::string>& start_time);
+// The lower-case file name of the program a live process runs (e.g. "eawr.exe"); empty when it cannot be read.
+[[nodiscard]] std::optional<std::string> process_image_name(unsigned pid);
 // Injectable so tests can name live and dead owners without real processes.
 using ProcessGoneFn = bool (*)(unsigned pid, const std::optional<std::string>& start_time);
 

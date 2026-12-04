@@ -169,6 +169,10 @@ GodotRenderer::Impl::~Impl() {
         if (instance.rid.is_valid()) rendering->free_rid(instance.rid);
         if (instance.skeleton.is_valid() && !instance.shared_idle_skeleton) rendering->free_rid(instance.skeleton);
     }
+    if (beacon_fill_material_.is_valid()) rendering->free_rid(beacon_fill_material_);
+    if (beacon_fill_shader_.is_valid()) rendering->free_rid(beacon_fill_shader_);
+    if (beacon_outline_material_.is_valid()) rendering->free_rid(beacon_outline_material_);
+    if (beacon_outline_shader_.is_valid()) rendering->free_rid(beacon_outline_shader_);
     for (const auto& [asset, resource] : resources_) {
         static_cast<void>(asset);
         free_resource(*rendering, resource);
@@ -709,8 +713,20 @@ void GodotRenderer::set_unit_colorization(const sim::EntityId entity_id, const s
     impl_->set_unit_colorization(entity_id, rgb);
 }
 
+void GodotRenderer::set_unit_hologram(const sim::EntityId entity_id, const std::array<float, 3>& rgb, const float fill) {
+    impl_->set_unit_hologram(entity_id, rgb, fill);
+}
+
+void GodotRenderer::clear_unit_hologram(const sim::EntityId entity_id) {
+    impl_->clear_unit_hologram(entity_id);
+}
+
 void GodotRenderer::clear_unit_colorization(const sim::EntityId entity_id) {
     impl_->clear_unit_colorization(entity_id);
+}
+
+void GodotRenderer::set_beacon_style(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
+    impl_->set_beacon_style(entity_id, rgb);
 }
 
 void GodotRenderer::set_unit_opacity(const sim::EntityId entity_id, const float alpha) {

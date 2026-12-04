@@ -1,4 +1,5 @@
 #include "revised_layer.hpp"
+#include "settings_store.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/platform/setup_map_facts.hpp"
 #include "viewer_load_notes.hpp"
@@ -415,7 +416,7 @@ bool SkirmishSetupMode::State::mount() {
 void SkirmishSetupMode::State::apply_tooltip_delay() const {
     const std::int32_t delay_ms = startup_constants ? model::tooltip_delay_ms(startup_constants->root) : model::tooltip_delay_reset_ms;
     auto* settings = ProjectSettings::get_singleton();
-    settings->set_setting("gui/timers/tooltip_delay_sec", model::tooltip_delay_seconds(delay_ms));
+    set_authored_tooltip_delay(delay_ms);
     const double applied = settings->get_setting("gui/timers/tooltip_delay_sec");
     UtilityFunctions::print("EAWR tooltip delay: Tooltip_Delay ", delay_ms, " ms, gui/timers/tooltip_delay_sec ", applied);
 }

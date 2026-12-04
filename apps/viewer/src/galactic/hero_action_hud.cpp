@@ -118,7 +118,7 @@ void GalacticMode::State::close_hero_action() {
     if (!hero_menu.blocker || !hero_menu.blocker->is_visible_in_tree()) return;
     static_cast<void>(map_input.hud_event());
     if (!hero_menu.fixture && game && hero_menu.facts && hero_menu.facts->preparation)
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
             sim::galactic::CancelGalacticAbility{hero_menu.facts->actor, hero_menu.facts->preparation}, {}});
     hero_menu.closed = true; ++hero_menu.closes; hero_menu.blocker->hide();
 }
@@ -140,7 +140,7 @@ void GalacticMode::State::choose_hero_action(std::size_t index) {
         if (!hero_menu.fixture) {
             const auto& choice = facts.theft->at(index);
             if (!game || !choice.live_prepared) return;
-            game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                 sim::galactic::ExecutePreparedAbility{*choice.live_prepared}, {}});
         }
     } else if (hero_menu.sabotage) {
@@ -150,7 +150,7 @@ void GalacticMode::State::choose_hero_action(std::size_t index) {
         if (!hero_menu.fixture) {
             const auto& choice = facts.sabotage->at(index);
             if (!game || !choice.live_prepared) return;
-            game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                 sim::galactic::ExecutePreparedAbility{*choice.live_prepared}, {}});
         }
     } else {
@@ -161,7 +161,7 @@ void GalacticMode::State::choose_hero_action(std::size_t index) {
         if (!hero_menu.fixture) {
             const auto& choice = facts.neutralization->at(index);
             if (!game || !choice.live_prepared) return;
-            game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
                 sim::galactic::ExecutePreparedAbility{*choice.live_prepared}, {}});
         }
     }

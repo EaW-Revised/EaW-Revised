@@ -1193,7 +1193,7 @@ void test_human_seat_admission() {
             std::variant_alternative_t<Index, tactical::CommandPayload>{}}) == tactical::PayloadAuthority::engine_only), ...);
         return engine_count;
     };
-    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 24U,
+    expect(classify(std::make_index_sequence<std::variant_size_v<tactical::CommandPayload>>{}) == 25U,
         "CP-1: every payload is classified, including script invulnerability, script despawn and change-owner as engine-only");
     tactical::SeatBinding binding{{1}, 2};
     tactical::SeatCommand intent{{0, {1}, 0}, 2, {10}, tactical::StopPayload{}};
@@ -1231,7 +1231,7 @@ void test_human_seat_admission() {
         tactical::CommandPayload{tactical::ScriptMaxSpeedOverridePayload{}},
         tactical::CommandPayload{tactical::ScriptCaptureDisablePayload{}},
         tactical::CommandPayload{tactical::ScriptTargetingSetPayload{}},
-        tactical::CommandPayload{tactical::ScriptCancelHyperspacePayload{}},
+        tactical::CommandPayload{tactical::ScriptCancelHyperspacePayload{}}, tactical::CommandPayload{tactical::BattleCheatPayload{}},
         tactical::CommandPayload{tactical::BuyPayload{1, true}},
         tactical::CommandPayload{tactical::ReinforcePayload{1, {}, 99}},
         tactical::CommandPayload{tactical::SpecialFirePayload{10, tactical::SpecialFireAdmission::ai_object}},

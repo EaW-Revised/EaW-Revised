@@ -30,8 +30,13 @@ The following choices remain unqualified retail questions. Their named constants
 - Q4: death frees movement/contact and occupancy state immediately. Surviving slots
   retain their offsets. Empty squad roots, requests and pending searches are removed.
   Corpse/death-clone selection and persistence belong to the presentation follow-up.
-- Q5: object-weapon muzzles use the member origin until animated land bone poses exist;
-  authored target Z adjustment, range, pulse timing, scatter and damage remain effective.
+- Q5, land bolt launch presentation deviation (WWP-47). Ordinary object weapons
+  launch in the simulation from the authored bind-pose muzzle in the member transform.
+  On the firing frame the land viewer draws the bolt at the selected barrel's animated muzzle.
+  Over the first flight segment it interpolates to the next simulated position. In the stock
+  stormtrooper trial the animated rifle differed from the bind point by 10.9 to 15.2 world units.
+  The simulation uses its original launch, travel time and hit tests. Without a resolved pose
+  the bolt follows the simulated path throughout. Contained shooters retain LC-103's host origin.
 - Q6: terrain/water queries retain the explicit unqualified boundary policies in L1.
 - Q7: no cover/surface/high-ground combat modifiers, fog, LOS, crush, garrison, abilities,
   reinforcement, victory/retreat, AI or hardpoint-vehicle combat are added here.

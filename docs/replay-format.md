@@ -364,7 +364,7 @@ reserved (zero) and unit_count uint64 entity IDs, nonzero and strictly increasin
 | 17 | Area ability (WAD-38) | uint32 ability (6 BARRAGE), uint32 reserved (zero), three int64 point raw values; listed source units | 64 + 8n |
 | 19 | Reinforce reserved purchase (SAE-11) | uint64 type ID, three int64 point raw values, nonzero uint64 pool token; no unit | 72 |
 | 20 | Move through hazards (WHZ-08a) | three int64 destination raw values; listed units | 56 + 8n |
-| 21 | Reveal all (V-20) | uint32 player ID, uint32 reserved (zero); no unit | 40 |
+| 21 | Reveal all (V-20) | uint32 player ID, uint32 mode (0 reveal the map, 1 restore the player's own fog; above 1 is refused); no unit | 40 |
 | 22 | Cancel entry (PU-17, PU-63, WPR-31) | uint32 queue (0 units, 1 upgrades), uint32 reserved (zero), nonzero uint64 entry identity; no unit | 48 |
 | 23 | AI reservation debit (WAS-25) | positive int64 Q24 credit amount; no unit | 40 |
 | 24 | Prepaid AI buy (WAS-26) | uint64 type ID; one station unit | 48 |
@@ -392,8 +392,9 @@ reserved (zero) and unit_count uint64 entity IDs, nonzero and strictly increasin
 | 52 | Script max speed override (Lua Override_Max_Speed; OrderKind 45) | uint32 set (0 clears, 1 sets), uint32 reserved (zero), int64 speed in fixed-point units (zero when clearing); one or more listed units, no squadron fan-out; the override replaces the type's Max_Speed before every other speed factor when the unit next plans a move; script host only | 48 + 8n |
 | 53 | Script capture disable (Lua Disable_Capture; OrderKind 46) | uint32 disable (1 adds one to the point's disable counter, 0 takes one off, never below zero), uint32 reserved (zero); one or more listed units, no squadron fan-out; a point with a counter above zero runs no capture service; script host only | 40 + 8n |
 | 54 | Script targeting set (Lua Set_Targeting_Priorities; OrderKind 47) | uint32 set (an index in the combat table's priority sets), uint32 reserved (zero); one or more listed units, a squadron also covering its members; each takes the set as a runtime override of its type's Targeting_Priority_Set in every later target choice and best-hardpoint rank; an index the table lacks is skipped; script host only | 40 + 8n |
-| 55 | Debug (OrderKind 55) | the common header's flags byte carries the inner opcode, one of 4, 14, 21, 34, 39, 40, 41, 43, 44, followed by that inner opcode's own payload and unit list unchanged; any other inner opcode is refused; applied through the inner payload's own path only when the battle permits debug commands (header tag 21), refused otherwise | inner size |
+| 55 | Debug (OrderKind 55) | the common header's flags byte carries the inner opcode, one of 4, 14, 21, 34, 39, 40, 41, 43, 44, 57, followed by that inner opcode's own payload and unit list unchanged; any other inner opcode is refused; applied through the inner payload's own path only when the battle permits debug commands (header tag 21), refused otherwise | inner size |
 | 56 | Script garrison spawn (Lua Set_Garrison_Spawn; OrderKind 48) | uint32 enabled (0 or 1), uint32 reserved (zero); one or more listed units; sets each listed object's garrison-spawn flag (FL-13, the GSPN state); script host only | 40 + 8n |
+| 57 | Battle console command (OrderKind 49) | uint32 kind (0 ObjectsDamaged, 1 CeaseFire, 2 Victory, 3 end the battle, 4 remove an object by type), uint32 value (0 or 1 for the two toggles, 2 to flip the session's own state in command order; the winning player for kinds 2 and 3, a commandable declared player; zero for kind 4), uint64 object type (nonzero for kind 4, zero otherwise); no units; only inside the debug wrapper (opcode 55), space battles only (a land session refuses it); the session picks its own targets in ascending unit id: kind 4 removes the first object of the type whatever its owner, with no death (matched on the original type; a squadron goes with all its craft and a loaded carrier with its passengers), kind 2 removes every object of a player hostile to the winner the same way and decides the battle for the winner at once, kind 3 only decides it | 48 |
 
 The explicit-facing reinforcement command is an EAWR extension. Its facing drives both the arrival-lane placement sweep and the spawned unit's rotation and flight direction. Each drop carries the local player's chosen value; absence of a wheel choice retains opcodes 11/19 and the player's authored FoC facing, including their existing bytes. A present zero yaw is an explicit choice. Negative yaw and yaw at or above 360 degrees are rejected during command validation.
 
@@ -1305,14 +1306,19 @@ no such clips, and one that has not switched, adds nothing, so battles without o
 # Persistent whole-map reveal
 
 Coordinator-reserved opcode **21** records `RevealAllPayload` (V-20): a uint32 recipient
-player ID followed by a uint32 zero reserved word, with no units. The command key retains
-the script issuer independently of the recipient. The recipient must be a declared player;
-it need not be commandable. Nonzero reserved words and nonempty unit lists are rejected.
+player ID followed by a uint32 mode word, with no units. The mode word is 0 to reveal the map
+and 1 to restore the recipient's own fog (the debug console's `reveal off`): a restore sets the
+player's grid back to the cells its own revealers hold, drops the persistent hold below and lets
+ordinary refresh resume; it does nothing for a player that holds no whole-map reveal, and a later
+reveal holds the map again. The command key retains the script issuer independently of the
+recipient. The recipient must be a declared player; it need not be commandable. A mode word above
+1 and nonempty unit lists are rejected; a build that predates the restore refuses a replay that
+holds one.
 
 After `FOGC`'s existing cell bytes, the optional coordinator-reserved `FREV` block records
 a uint64 count followed by ascending uint32 player IDs whose grids are held fully revealed.
-It appears only when a whole-map reveal has occurred, so previous replay commands and
-canonical state bytes stay unchanged. The holds survive normal refresh and replay without Lua.
+It appears only while a whole-map reveal is held (a restore removes the player's entry, and the block with the last one),
+so previous replay commands and canonical state bytes stay unchanged. The holds survive normal refresh and replay without Lua.
 
 # Hero command sources
 
@@ -1531,6 +1537,13 @@ writes no tag 20 and keeps every other byte.
 Tag 21 (`replay_extension_debug_permitted`, `debug permitted`) is optional, has a 4-byte body (uint32 version 1) and says the battle permits
 debug commands (opcode 55). Absent means off: a battle without the tag is refused every opcode 55 and writes the same bytes
 as before the tag existed. Whether a battle used a debug command is never stored; it is read off the recorded commands.
+The same holds for the console's two battle switches: ObjectsDamaged (off means nothing takes damage, scripted damage and the console's `kill` included)
+and CeaseFire (on means every weapon is held, as Prevent_All_Fire holds one) are read off the recorded opcode 57 commands in order,
+so saves, replays and every peer agree and no state block or hash changes.
+
+## Initial escort marks
+
+Tag 22 (`replay_extension_garrison_marked`, `escort objects marked as garrison units`) is optional. Its body is a u32 version 1 and then the u64 entity IDs, strictly increasing, of the initial units that carry the garrison mark (the escort objects a campaign space entry creates). Every ID must name an initial unit. Absent means no initial unit is marked, and a battle without the tag (every skirmish and LAN battle) writes the same bytes as before the tag existed. The mark is the object mark of WU-37; the session keeps it in its garrison state block.
 
 ## Cooperative battle controllers
 

@@ -141,6 +141,8 @@ std::shared_ptr<GalacticLaunch> TcpLanMatch::take_galactic_launch() {
     };
     options.final_output_drained = [this] { return !io_->transport.tcp->has_pending_output(); };
     for (const auto& seat : offer.seats) options.seats.push_back({seat.seat, true});
+    // Chat (#9181): the staged roster's names and lobby colours, by peer position.
+    for (const auto& row : launch->roster.seats) options.chat_labels.push_back({row.selection.name, row.selection.colour});
     if (lobby_stream_->self() >= offer.seats.size()) {
         set_failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice, "The local campaign seat is absent.")); return {};
     }

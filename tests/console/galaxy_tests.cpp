@@ -93,7 +93,7 @@ int main(const int argc, const char* const argv[]) {
     check(execute_galaxy_line("TechLevel 3", world).commands == execute_galaxy_line("tech 3", world).commands, "RCC-100 tech alias");
     auto revealed = world; revealed.reveal = true;
     check(execute_galaxy_line("RevealAll", revealed).reveal == true, "RCC-111 one-way reveal alias");
-    check(execute_galaxy_line("viewall", revealed).reveal == false, "RCC-096 toggle alias");
+    check(execute_galaxy_line("viewall", revealed).refused, "RCC-096 distinct diagnostic view is unavailable");
     check(execute_galaxy_line("RevealAll off", world).refused, "RCC-111 takes no arguments");
     check(execute_galaxy_line("$", world).refused, "RCC-014 missing amount difference");
     check(execute_galaxy_line("techleve 3", world).refused, "RCC-M03 unknown prefix refused");

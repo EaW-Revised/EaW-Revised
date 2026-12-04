@@ -734,11 +734,18 @@ void foc_formation_deceleration(eawr::units::LoadInput input) {
         "WMV-44: standalone Falcon retains its own scaled 0.3 deceleration");
     if (!profile || !craft) return;
     const auto number = [](Fixed value) { return static_cast<double>(value.raw()) / Fixed::scale; };
+    for (const auto* name : {"Millennium_Falcon", "X-Wing", "Slave_I"}) {
+        const auto* member = motion.value().squadrons.find_squadron(eawr::assets::object_type_crc(name));
+        if (member && member->formation_merge_max_speed)
+            std::cout << "FORMATION_MERGE " << name << " min=" << number(member->formation_min_speed)
+                << " max=" << number(*member->formation_merge_max_speed) << '\n';
+    }
     for (const bool ships : {false, true}) {
         t::TacticalReplay replay;
         replay.setup.players = {{1, 1, 1, t::player_flag_commandable}};
+        // WMV-48/49: use compatible member types so this tests group upkeep rather than merge refusal.
         const std::vector<std::string> names = ships ? std::vector<std::string>{"Corellian_Corvette", "Nebulon_B_Frigate"}
-                                                   : std::vector<std::string>{"Millennium_Falcon", "X-Wing", "Slave_I"};
+                                                   : std::vector<std::string>{"Millennium_Falcon", "Millennium_Falcon", "Millennium_Falcon"};
         for (std::size_t i = 0; i < names.size(); ++i) {
             replay.setup.units.push_back({static_cast<eawr::sim::EntityId>(i + 1),
                 eawr::assets::object_type_crc(names[i]), 1,

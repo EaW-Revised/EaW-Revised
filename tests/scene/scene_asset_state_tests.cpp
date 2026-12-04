@@ -957,6 +957,17 @@ void static_mesh_state_contracts() {
     }), "the damaged construction state survives scene preparation");
     expect(!eawr::scene::mesh_alternate("Trim") && !eawr::scene::mesh_alternate("Body_ALTx"),
         "unmarked and malformed surfaces do not invent alternates");
+    eawr::assets::Model tagged;
+    eawr::assets::Mesh intact;
+    intact.name = "Hull_ALT0_LOD2";
+    intact.visible = true;
+    eawr::assets::Mesh damaged = intact;
+    damaged.name = "Hull_LOD2_ALT1";
+    tagged.meshes = {intact, damaged};
+    expect(eawr::scene::static_mesh_visible(tagged, tagged.meshes[0])
+               && !eawr::scene::static_mesh_visible(tagged, tagged.meshes[1])
+               && eawr::scene::mesh_alternate(tagged.meshes[1].name) == 1U,
+           "combined ALT and LOD tags retain the intended alternate in either order");
     construction.meshes.erase(std::find_if(construction.meshes.begin(), construction.meshes.end(),
         [](const eawr::assets::Mesh& mesh) { return mesh.name == "Body_ALT0"; }));
     expect(eawr::scene::static_mesh_visible(construction, named("girder1x06")),

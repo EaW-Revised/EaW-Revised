@@ -266,6 +266,65 @@ class LanPanelGpu(unittest.TestCase):
         self.assertEqual(rates[-4:], [60, 30, 60, 30], "2x by the host, 1x by the joiner, 2x and 1x by the host")
         self.assertLess(tracks[0][-1][0], 620, "the host's own 1x applies promptly, not after the speed window")
 
+    def _two_viewer_menu_quit(self, name, quitter):
+        """Owner 12-02 (kit K1202): one seat leaves a running multiplayer skirmish through the in-game menu's Quit Game.
+        Neither the quitter nor the peer may report a connection loss, a failed simulation or a failure replay."""
+        import json
+        import socket
+        import time
+        temporary = tempfile.mkdtemp(prefix="lan-mquit-")
+        output = Path(os.environ.get("EAWR_LAN_EYECHECK", temporary)).resolve() / name
+        output.mkdir(parents=True, exist_ok=True)
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        processes, logs = [], []
+        try:
+            for side in ("host", "join"):
+                log = (output / (side + ".log")).open("w", encoding="utf-8")
+                logs.append(log)
+                command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720", "--max-fps", "30",
+                    "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-skirmish-setup",
+                    "--eawr-lan-smoke", "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
+                    "--eawr-report", str(output / (side + ".json")),
+                    "--eawr-capture", str(output / (side + ".png")),
+                    "--eawr-live-workers", "2", "--eawr-audio", "off",
+                    "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on",
+                    "--eawr-live-lan-quit-tick", "0"]
+                if side == quitter:
+                    for frame, gesture in ((900, "options"), (920, "menu_quit"), (940, "menu_yes")):
+                        command += ["--eawr-live-input", "f%d:click:hud=%s" % (frame, gesture)]
+                command += ["--eawr-lan-host", str(port)] if side == "host" else ["--eawr-lan-join", "127.0.0.1:" + str(port)]
+                processes.append(subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT))
+                if side == "host":
+                    ready = time.monotonic() + 180
+                    while not (output / "host.png").exists():
+                        self.assertIsNone(processes[0].poll(), "host exited before its setup capture")
+                        self.assertLess(time.monotonic(), ready, "host setup/listener readiness deadline")
+                        time.sleep(0.1)
+            for process in processes: process.wait(timeout=900)
+        finally:
+            for process in processes:
+                if process.poll() is None: process.kill(); process.wait(timeout=30)
+            for log in logs: log.close()
+        for index, side in enumerate(("host", "join")):
+            text = (output / (side + ".log")).read_text(encoding="utf-8")
+            self.assertEqual(processes[index].returncode, 0, text[-10000:])
+            live = json.loads((output / (side + ".json")).read_text(encoding="utf-8"))["live_session"]
+            self.assertFalse(live.get("error"), side + " shows a simulation failure")
+            self.assertNotIn("Connection lost", live.get("lan_message", ""), side)
+            self.assertNotIn("the failure replay is", text, side + " wrote a failure replay")
+            self.assertNotIn("reason=connection-loss", text, side)
+            if side != quitter:  # the staying peer gets the 'left' notice and the win; the quitter simply exits
+                self.assertIn("left", live["lan_message"], side)
+                self.assertEqual(live["outcome"]["local_result"], "victory", side)
+
+    def test_two_viewer_menu_quit_by_host(self):
+        self._two_viewer_menu_quit("menu-quit-host", "host")
+
+    def test_two_viewer_menu_quit_by_joiner(self):
+        self._two_viewer_menu_quit("menu-quit-join", "join")
+
     def test_two_viewer_loopback_with_ai(self):
         import csv
         import hashlib

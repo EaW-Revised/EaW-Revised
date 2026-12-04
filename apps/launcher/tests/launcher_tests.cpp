@@ -14,6 +14,7 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@
 #include <map>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <sstream>
 #include <thread>
 
@@ -1067,7 +1069,12 @@ void test_flow_stay_open() {
             CHECK(!fs::exists(running));
             CHECK(!fs::exists(request));
         } else {
+            // Picked up, not yet spawned: the pending file names EAWR.exe itself and the requested profile.
+            const std::string pending_text = read_file(f.user_data / "launcher/launch-pending.json");
+            CHECK_CONTAINS(pending_text, R"("profile":"sample")");
+            CHECK_CONTAINS(pending_text, "\"pid\":" + std::to_string(GetCurrentProcessId()));
             CHECK(started && started(1234));
+            CHECK(!fs::exists(f.user_data / "launcher/launch-pending.json"));
             std::ifstream stream(running);
             const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
             CHECK_CONTAINS(text, R"("profile":"sample")");
@@ -1075,16 +1082,382 @@ void test_flow_stay_open() {
             CHECK(std::find(f.runner.args.begin(), f.runner.args.end(), L"--eawr-mod-profile") != f.runner.args.end());
         }
     };
+    write_file(f.user_data / "launcher/launch-pending.json", R"({"profile":"stale","pid":1})");
     CHECK(f.run(options) == kExitOk);
     CHECK(f.runner.calls == 2);
     CHECK(!fs::exists(running));
+    CHECK(!fs::exists(f.user_data / "launcher/launch-pending.json"));   // removed once game-running.json was written
     std::ifstream result(f.user_data / "launcher/launch-result.json");
     const std::string text((std::istreambuf_iterator<char>(result)), std::istreambuf_iterator<char>());
     CHECK_CONTAINS(text, R"("status":"finished")");
 }
 
+// The pending file names the profile and the pid it is given (written_utc is an ISO time).
+void test_launch_pending_json() {
+    const std::string text = launch_pending_json("sample", 1234);
+    CHECK_CONTAINS(text, R"("profile":"sample")");
+    CHECK_CONTAINS(text, R"("pid":1234)");
+    CHECK_CONTAINS(text, R"("written_utc":")");
+    const auto parsed = parse_json(text);
+    CHECK(parsed.has_value());
+    const auto* written = parsed ? parsed->string_member("written_utc") : nullptr;
+    CHECK(written && written->size() == 20 && written->back() == 'Z');
+}
+
+const char* const kPendingProfile = R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":"safe"}})";
+
+// Every pickup path writes launch-pending.json before the game is spawned and removes it afterwards: the default instance's
+// --profile launch, and a (non-stay-open) manager launch that ends the manager and starts the game itself.
+void test_launch_pending_default_instance_paths() {
+    {   // --profile on the default instance
+        FlowFixture f;
+        auto options = f.options();
+        options.game_root = f.game;
+        options.profile = "sample";
+        write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+        const auto pending = f.user_data / "launcher/launch-pending.json";
+        int seen = 0;
+        f.runner.on_run = [&] {
+            const std::string text = read_file(pending);
+            CHECK_CONTAINS(text, R"("profile":"sample")");
+            CHECK_CONTAINS(text, "\"pid\":" + std::to_string(GetCurrentProcessId()));
+            ++seen;
+        };
+        CHECK(f.run(options) == kExitOk);
+        CHECK(seen == 1);
+        CHECK(!fs::exists(pending));
+    }
+    {   // a manager launch that is not stay-open: the manager exits with the request, the game is the second child
+        FlowFixture f;
+        auto options = f.options();
+        options.game_root = f.game;
+        options.mods = true;
+        write_file(f.package / "launcher/project.godot", "manager");
+        write_file(f.package / "eawr_mods_service.exe", "service");
+        write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+        const auto request = f.user_data / "launcher/next-action.json";
+        const auto pending = f.user_data / "launcher/launch-pending.json";
+        int seen = 0;
+        f.runner.on_run = [&] {
+            if (f.runner.calls == 1) {
+                CHECK(!fs::exists(pending));   // the manager is not a game launch
+                write_file(request, R"({"action":"launch-profile","profile":"sample"})");
+            } else {
+                CHECK_CONTAINS(read_file(pending), R"("profile":"sample")");
+                ++seen;
+            }
+        };
+        CHECK(f.run(options) == kExitOk);
+        CHECK(f.runner.calls == 2);
+        CHECK(seen == 1);
+        CHECK(!fs::exists(pending));
+    }
+}
+
+// An exception out of the spawn leaves no launch-pending.json behind, on the --profile path and on the stay-open path.
+void test_launch_pending_removed_on_exception() {
+    {
+        FlowFixture f;
+        auto options = f.options();
+        options.game_root = f.game;
+        options.profile = "sample";
+        write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+        f.runner.on_run = [&] { throw std::runtime_error("spawn exploded"); };
+        bool thrown = false;
+        try { (void)f.run(options); } catch (const std::runtime_error&) { thrown = true; }
+        CHECK(thrown);
+        CHECK(!fs::exists(f.user_data / "launcher/launch-pending.json"));
+    }
+    {
+        FlowFixture f;
+        auto options = f.options();
+        options.game_root = f.game;
+        options.mods = true;
+        write_file(f.package / "launcher/project.godot", "manager");
+        write_file(f.package / "eawr_mods_service.exe", "service");
+        write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+        const auto request = f.user_data / "launcher/next-action.json";
+        f.runner.on_monitored = [&](const auto& poll, const auto&) {
+            if (poll) {
+                write_file(request, R"({"action":"launch-profile","profile":"sample","stay_open":true})");
+                poll();
+            } else {
+                CHECK(fs::exists(f.user_data / "launcher/launch-pending.json"));
+                throw std::runtime_error("spawn exploded");
+            }
+        };
+        bool thrown = false;
+        try { (void)f.run(options); } catch (const std::runtime_error&) { thrown = true; }
+        CHECK(thrown);
+        CHECK(!fs::exists(f.user_data / "launcher/launch-pending.json"));
+    }
+}
+
+// The default instance's launches (--profile, and a non-stay-open manager launch) hand over like every other path: the marker
+// is there at the spawn, and the moment game-running.json is written it is gone, so a reader shows "running", not "starting".
+void test_launch_pending_default_path_transition() {
+    const auto check_game = [](FlowFixture& f, const fs::path& pending, const fs::path& running, int& seen) {
+        const std::string text = read_file(pending);
+        CHECK_CONTAINS(text, R"("profile":"sample")");
+        CHECK_CONTAINS(text, "\"pid\":" + std::to_string(GetCurrentProcessId()));
+        CHECK_CONTAINS(text, R"("launch_id":")");
+        CHECK(!fs::exists(running));
+        CHECK(f.runner.on_monitored != nullptr);
+        ++seen;
+    };
+    {   // --profile
+        FlowFixture f;
+        auto options = f.options();
+        options.game_root = f.game;
+        options.profile = "sample";
+        write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+        const auto pending = f.user_data / "launcher/launch-pending.json";
+        const auto running = f.user_data / "launcher/game-running.json";
+        int seen = 0;
+        f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+            CHECK(!poll);
+            check_game(f, pending, running, seen);
+            CHECK(started && started(1234));
+            CHECK(!fs::exists(pending));   // gone the moment game-running.json is written
+            const std::string state = read_file(running);
+            CHECK_CONTAINS(state, R"("profile":"sample")");
+            CHECK_CONTAINS(state, R"("pid":1234)");
+        };
+        CHECK(f.run(options) == kExitOk);
+        CHECK(seen == 1);
+        CHECK(!fs::exists(pending));
+        CHECK(!fs::exists(running));   // the game ended: its running state is cleared again
+    }
+    {   // a non-stay-open manager launch: the game is the second child
+        FlowFixture f;
+        auto options = f.options();
+        options.game_root = f.game;
+        options.mods = true;
+        write_file(f.package / "launcher/project.godot", "manager");
+        write_file(f.package / "eawr_mods_service.exe", "service");
+        write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+        const auto request = f.user_data / "launcher/next-action.json";
+        const auto pending = f.user_data / "launcher/launch-pending.json";
+        const auto running = f.user_data / "launcher/game-running.json";
+        int seen = 0;
+        f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+            if (poll) {
+                CHECK(!fs::exists(pending));   // the manager is not a game launch
+                write_file(request, R"({"action":"launch-profile","profile":"sample"})");
+                return;
+            }
+            check_game(f, pending, running, seen);
+            CHECK(started && started(4321));
+            CHECK(!fs::exists(pending));
+            CHECK_CONTAINS(read_file(running), R"("pid":4321)");
+        };
+        CHECK(f.run(options) == kExitOk);
+        CHECK(f.runner.calls == 2);
+        CHECK(seen == 1);
+        CHECK(!fs::exists(pending));
+        CHECK(!fs::exists(running));
+    }
+}
+
+// The marker file is shared by every instance-1 supervisor. A supervisor removes only a marker that carries its own pid AND
+// its own launch id: a later marker of another supervisor (other pid) or of this process's next launch (same pid, other launch
+// id) survives its release, whether the release is the hand-over to game-running.json or the end of the launch, and an
+// explicit release followed by the destructor never removes twice.
+void test_launch_pending_ownership() {
+    const auto pending_name = [](FlowFixture& f) { return f.user_data / "launcher/launch-pending.json"; };
+    const std::string own_pid = std::to_string(GetCurrentProcessId());
+    const std::string other_supervisor = R"({"profile":"other","pid":4242,"launch_id":"4242-1-0","written_utc":"2026-12-02T10:00:00Z"})";
+    const std::string same_pid_next = "{\"profile\":\"later\",\"pid\":" + own_pid + ",\"launch_id\":\"" + own_pid + "-9-9\"}";
+    for (const std::string& foreign : {other_supervisor, same_pid_next}) {
+        {   // default path, overwritten while the game runs: neither the hand-over nor the end of the launch removes it
+            FlowFixture f;
+            auto options = f.options();
+            options.game_root = f.game;
+            options.profile = "sample";
+            write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+            f.runner.on_monitored = [&](const auto&, const auto& started) {
+                write_file(pending_name(f), foreign);   // the other supervisor's marker replaces ours
+                CHECK(started && started(1234));        // our hand-over to game-running.json
+                CHECK(read_file(pending_name(f)) == foreign);
+            };
+            CHECK(f.run(options) == kExitOk);
+            CHECK(read_file(pending_name(f)) == foreign);
+        }
+        {   // marker written AFTER our hand-over (the second removal is the destructor / end-of-launch one)
+            FlowFixture f;
+            auto options = f.options();
+            options.game_root = f.game;
+            options.profile = "sample";
+            write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+            f.runner.on_monitored = [&](const auto&, const auto& started) {
+                CHECK(started && started(1234));
+                CHECK(!fs::exists(pending_name(f)));
+                write_file(pending_name(f), foreign);
+            };
+            CHECK(f.run(options) == kExitOk);
+            CHECK(read_file(pending_name(f)) == foreign);
+        }
+        {   // stay-open path: replaced before the hand-over, and a failed spawn
+            for (int scenario = 0; scenario < 2; ++scenario) {
+                FlowFixture f;
+                auto options = f.options();
+                options.game_root = f.game;
+                options.mods = true;
+                write_file(f.package / "launcher/project.godot", "manager");
+                write_file(f.package / "eawr_mods_service.exe", "service");
+                write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+                const auto request = f.user_data / "launcher/next-action.json";
+                f.runner.on_monitored = [&](const auto& poll, const auto& started) {
+                    if (poll) {
+                        write_file(request, R"({"action":"launch-profile","profile":"sample","stay_open":true})");
+                        poll();
+                        f.runner.result = {};
+                        return;
+                    }
+                    write_file(pending_name(f), foreign);
+                    if (scenario == 0) CHECK(started && started(1234));
+                    else f.runner.result.error = "spawn failed";
+                };
+                (void)f.run(options);
+                CHECK(read_file(pending_name(f)) == foreign);
+            }
+        }
+    }
+    {   // two overlapping instance-1 supervisors: B starts while A's game is pending, and each ends with its own marker only
+        FlowFixture a;
+        auto options = a.options();
+        options.game_root = a.game;
+        options.profile = "sample";
+        write_file(a.user_data / "mods/profiles/sample.json", kPendingProfile);
+        std::string a_marker;
+        a.runner.on_monitored = [&](const auto&, const auto& started) {
+            a_marker = read_file(pending_name(a));
+            CHECK_CONTAINS(a_marker, R"("launch_id":")");
+            // B: a second supervisor on the same user data, started while A's marker is live (A's pid is alive and is
+            // EAWR.exe, so B's start-up leaves it) and finishing first.
+            FakeRegistry registry;
+            FakeUi ui;
+            FakeRunner runner_b;
+            Log log_b{a.user_data / "launcher" / "launcher-b.log"};
+            std::string b_marker;
+            runner_b.on_monitored = [&](const auto&, const auto& started_b) {
+                b_marker = read_file(pending_name(a));
+                CHECK(b_marker != a_marker);   // B replaced A's marker with its own
+                CHECK(started_b && started_b(777));
+            };
+            CHECK(run_launcher(options, registry, ui, runner_b, log_b) == kExitOk);
+            CHECK(!b_marker.empty());
+            // A now carries on: its hand-over finds either nothing or B's marker, never removes B's.
+            write_file(pending_name(a), b_marker);
+            CHECK(started && started(1234));
+            CHECK(read_file(pending_name(a)) == b_marker);
+        };
+        CHECK(a.run(options) == kExitOk);
+        CHECK(read_file(pending_name(a)).find("\"launch_id\"") != std::string::npos);
+    }
+}
+
+// Every writer has its own temp name: with the old shared "launch-pending.json.tmp" occupied (here by a directory, which makes
+// any write through that name fail), two supervisors' markers are still written, each beside its own temp file.
+void test_launch_pending_writers_use_own_temp_names() {
+    FlowFixture f;
+    auto options = f.options();
+    options.game_root = f.game;
+    options.profile = "sample";
+    write_file(f.user_data / "mods/profiles/sample.json", kPendingProfile);
+    const auto pending = f.user_data / "launcher/launch-pending.json";
+    std::error_code error;
+    fs::create_directories(f.user_data / "launcher/launch-pending.json.tmp", error);
+    std::string a_marker;
+    f.runner.on_monitored = [&](const auto&, const auto& started) {
+        a_marker = read_file(pending);
+        CHECK_CONTAINS(a_marker, R"("launch_id":")");
+        FakeRegistry registry;
+        FakeUi ui;
+        FakeRunner runner_b;
+        Log log_b{f.user_data / "launcher" / "launcher-b.log"};
+        std::string b_marker;
+        runner_b.on_monitored = [&](const auto&, const auto&) { b_marker = read_file(pending); };
+        CHECK(run_launcher(options, registry, ui, runner_b, log_b) == kExitOk);
+        CHECK_CONTAINS(b_marker, R"("launch_id":")");
+        CHECK(b_marker != a_marker);
+        CHECK(started && started(1234));
+    };
+    CHECK(f.run(options) == kExitOk);
+    CHECK(fs::is_directory(f.user_data / "launcher/launch-pending.json.tmp", error));   // untouched
+}
+
+// A live process that is not EAWR.exe, so its pid can stand in for a reused one.
+struct SpawnedProcess {
+    PROCESS_INFORMATION info{};
+    bool ok = false;
+    SpawnedProcess() {
+        std::wstring command = L"ping.exe -n 60 127.0.0.1";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &info) != 0;
+    }
+    SpawnedProcess(const SpawnedProcess&) = delete;
+    SpawnedProcess& operator=(const SpawnedProcess&) = delete;
+    ~SpawnedProcess() {
+        if (!ok) return;
+        TerminateProcess(info.hProcess, 0);
+        CloseHandle(info.hProcess);
+        CloseHandle(info.hThread);
+    }
+};
+
+// A launch-pending.json left by a crash is cleared at the next start when its pid is gone or belongs to another program;
+// one that names a live EAWR.exe (here: this very test process, the same image) stays.
+void test_stale_launch_pending_at_start() {
+    FlowFixture f;
+    auto options = f.options();
+    options.game_root = f.game;
+    const auto pending = f.user_data / "launcher/launch-pending.json";
+    // The game launch of each run rewrites and removes the file itself, so the verdict is the start-up log line.
+    const auto cleared = [&](const std::string& content) {
+        const auto count = [&] {
+            std::size_t n = 0;
+            const std::string text = f.log_text();
+            for (auto at = text.find("removed stale launch-pending state"); at != std::string::npos;
+                 at = text.find("removed stale launch-pending state", at + 1)) ++n;
+            return n;
+        };
+        const auto before = count();
+        write_file(pending, content);
+        CHECK(f.run(options) == kExitOk);
+        CHECK(!fs::exists(pending));
+        return count() > before;
+    };
+
+    CHECK(cleared(R"({"profile":"old","pid":4294967295,"written_utc":"2026-12-02T10:00:00Z"})"));
+    // A live EAWR.exe (here this test process, the same image) is not stale.
+    CHECK(!cleared("{\"profile\":\"live\",\"pid\":" + std::to_string(GetCurrentProcessId()) + "}"));
+
+    {   // a live pid that runs another program (ping.exe stands in for whatever reused the pid): never skipped
+        SpawnedProcess other;
+        CHECK(other.ok);
+        const auto other_image = other.ok ? process_image_name(other.info.dwProcessId) : std::nullopt;
+        const auto own_image = process_image_name(GetCurrentProcessId());
+        CHECK(other_image && own_image && *other_image != *own_image);
+        if (other.ok) CHECK(cleared("{\"profile\":\"reused\",\"pid\":" + std::to_string(other.info.dwProcessId) + "}"));
+    }
+
+    // An unreadable pid is not a live launch either.
+    write_file(pending, R"({"profile":"old","pid":"x"})");
+    CHECK(f.run(options) == kExitOk);
+    CHECK_CONTAINS(f.log_text(), "removed unreadable launch-pending state");
+
+    // Content that does not parse at all is a leftover too (the file is always written whole).
+    write_file(pending, "{malformed");
+    CHECK(f.run(options) == kExitOk);
+    const std::string log_after = f.log_text();
+    const auto first = log_after.find("removed unreadable launch-pending state");
+    CHECK(first != std::string::npos && log_after.find("removed unreadable launch-pending state", first + 1) != std::string::npos);
+}
+
 void test_flow_stay_open_failures() {
-    for (int scenario = 0; scenario < 3; ++scenario) {
+    for (int scenario = 0; scenario < 4; ++scenario) {
         FlowFixture f;
         auto options = f.options();
         options.game_root = f.game;
@@ -1094,6 +1467,7 @@ void test_flow_stay_open_failures() {
         const auto request = f.user_data / "launcher/next-action.json";
         const auto running = f.user_data / "launcher/game-running.json";
         const auto result = f.user_data / "launcher/launch-result.json";
+        const auto pending = f.user_data / "launcher/launch-pending.json";
         write_file(f.user_data / "mods/profiles/sample.json",
                    R"({"format":"eawr-mod-profile","version":1,"id":"sample","launch":{"render_thread":"safe"}})");
         f.runner.on_monitored = [&](const auto& poll, const auto& started) {
@@ -1115,14 +1489,18 @@ void test_flow_stay_open_failures() {
                 }
                 f.runner.result = {};
             } else if (scenario == 1) {
+                CHECK(fs::exists(pending));
                 CHECK(!started(1234));
                 f.runner.result.error = "publish failed";
+            } else if (scenario == 3) {
+                f.runner.result.error = "spawn failed";   // the game never started: no pid, nothing to publish
             } else {
                 CHECK(started(1234));
                 f.runner.result.exit_code = 9;
             }
         };
         CHECK(f.run(options) == (scenario == 0 ? kExitError : kExitOk));
+        CHECK(!fs::exists(pending));                      // gone on every way out of the launch, never left behind
         std::ifstream stream(result);
         const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
         CHECK_CONTAINS(text, R"("status":"failed")");
@@ -1646,6 +2024,20 @@ void test_flow_no_fog_option() {
     }
 }
 
+void test_flow_skip_intros() {
+    for (const char* field : {"", ",\"skip_intros\":false", ",\"skip_intros\":true"}) {
+        FlowFixture f;
+        Options options = f.options();
+        options.game_root = f.game;
+        options.profile = "sample";
+        write_file(f.user_data / "mods/profiles/sample.json", std::string("{\"format\":\"eawr-mod-profile\",\"version\":1,\"id\":\"sample\",\"launch\":{\"render_thread\":\"separate\"") + field + "}}");
+        CHECK(f.run(options) == kExitOk);
+        const auto flag = std::find(f.runner.args.begin(), f.runner.args.end(), L"--eawr-skip-intros");
+        CHECK((flag != f.runner.args.end()) == (std::string(field).find("true") != std::string::npos));
+        if (flag != f.runner.args.end()) CHECK(flag > std::find(f.runner.args.begin(), f.runner.args.end(), L"--"));
+    }
+}
+
 void test_flow_unwritable_user_data_and_bad_command_line() {
     FlowFixture f;
     Options options = f.options();
@@ -1709,6 +2101,42 @@ void test_file_sha256_streams() {
 }
 
 std::string engine_file_text(const char* tag) { return std::string("engine ") + tag; }
+
+void test_engine_hash_cache() {
+    FlowFixture f;
+    const auto engine = f.package / "godot" / kGodotExecutableName;
+    const auto cache = f.user_data / "launcher" / "engine-hash.json";
+    fs::create_directories(cache.parent_path());
+    auto first = choose_engine(f.package, std::nullopt, cache);
+    CHECK(first && first->verified && !first->cached);
+    auto second = choose_engine(f.package, std::nullopt, cache);
+    CHECK(second && second->verified && second->cached && second->actual == first->actual);
+
+    const auto old_time = fs::last_write_time(engine);
+    write_file(engine, "changed engine, different size");
+    fs::last_write_time(engine, old_time);
+    auto resized = choose_engine(f.package, std::nullopt, cache);
+    CHECK(resized && !resized->cached && !resized->verified && resized->actual == sha_of("changed engine, different size"));
+    write_file(engine, "godot stand-in");
+    fs::last_write_time(engine, old_time + std::chrono::seconds(5));
+    auto retimed = choose_engine(f.package, std::nullopt, cache);
+    CHECK(retimed && !retimed->cached && retimed->verified);
+    write_file(engine, "other stand-in"); // same size, changed mtime
+    fs::last_write_time(engine, old_time + std::chrono::seconds(10));
+    auto modified = choose_engine(f.package, std::nullopt, cache);
+    CHECK(modified && !modified->cached && !modified->verified && modified->actual == sha_of("other stand-in"));
+    const auto other = f.scratch.path() / "other.exe";
+    write_file(other, "godot stand-in");
+    fs::last_write_time(other, fs::last_write_time(engine));
+    auto moved = choose_engine(f.package, other, cache);
+    CHECK(moved && !moved->cached && moved->verified);
+    write_runtime_json(f.package, sha_of("another engine"));
+    auto changed_manifest = choose_engine(f.package, other, cache);
+    CHECK(changed_manifest && changed_manifest->cached && !changed_manifest->verified);
+    write_file(cache, "invalid cache");
+    auto corrupt = choose_engine(f.package, other, cache);
+    CHECK(corrupt && !corrupt->cached && !corrupt->verified);
+}
 
 void test_engine_match_has_no_flag() {
     FlowFixture f;
@@ -2419,10 +2847,11 @@ int main(int argc, char** argv) {
     CHECK(mods_start_mode(shortcut) == ModsStartMode::create_shortcut);
     CHECK(mods_start_mode(bad) == ModsStartMode::invalid);
     CHECK(mods_start_mode(extra) == ModsStartMode::invalid);
-    CHECK(mods_launcher_path(L"X:/portable kit/EAWR Mods.exe") == fs::path(L"X:/portable kit/EAWR.exe"));
-    CHECK(mods_launcher_path(L"Y:/moved kit/EAWR Mods.exe") == fs::path(L"Y:/moved kit/EAWR.exe"));
+    CHECK(mods_launcher_path(L"X:/portable kit/Revised Launcher.exe") == fs::path(L"X:/portable kit/EAWR.exe"));
+    CHECK(mods_launcher_path(L"Y:/moved kit/Revised Launcher.exe") == fs::path(L"Y:/moved kit/EAWR.exe"));
 
     test_validation();
+    test_engine_hash_cache();
     test_steam_modern_and_legacy();
     test_steam_manifest_name_must_be_one_folder();
     test_steam_without_manifest_scans_common();
@@ -2448,6 +2877,13 @@ int main(int argc, char** argv) {
     test_flow_launch_loop();
     test_stale_running_state_at_start();
     test_flow_stay_open();
+    test_launch_pending_json();
+    test_launch_pending_default_instance_paths();
+    test_launch_pending_removed_on_exception();
+    test_launch_pending_default_path_transition();
+    test_launch_pending_ownership();
+    test_launch_pending_writers_use_own_temp_names();
+    test_stale_launch_pending_at_start();
     test_flow_stay_open_failures();
     test_gpu_reset_and_update_handoff();
     test_flow_launch_loop_invalid();
@@ -2466,6 +2902,7 @@ int main(int argc, char** argv) {
     test_flow_unknown_build_flag_and_the_viewers_explanation();
     test_flow_unwritable_user_data_and_bad_command_line();
     test_flow_no_fog_option();
+    test_flow_skip_intros();
     test_command_line_parsing();
     test_instance_ids_paths_ports();
     test_environment_block();

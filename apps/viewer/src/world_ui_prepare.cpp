@@ -14,6 +14,7 @@
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/scene/scene.hpp"
+#include "eawr/scene/space_population.hpp"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/os.hpp>
@@ -247,10 +248,12 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     // tinted by the faction's Selection_Blob_RGBA.
     const std::string faction = live.local_faction();
     std::string material = "Selection_Rebel_Space";
+    std::string land_material; // #7191: a land battle names its own material (Land_Mode_)
     if (auto object = catalog.resolve(faction, data::Category::faction)) {
         if (const std::string named = tag(object.value(), "Space_Mode_Selection_Blob_Material_Name"); !named.empty()) {
             material = named;
         }
+        land_material = tag(object.value(), "Land_Mode_Selection_Blob_Material_Name");
         if (const auto tint = rgba(tag(object.value(), "Selection_Blob_RGBA"))) ring_tint_ = *tint;
     } else if (lower(faction) == "empire") {
         material = "Selection_Empire_Space";
@@ -269,6 +272,33 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         ring_mesh_.instantiate();
         ring_mesh_->set_size(Vector2(1.0F, 1.0F));
         ring_mesh_->set_material(ring_material_);
+    }
+    // #7191: the land ring's own art (the material's ring texture), drawn draped on the ground. A
+    // faction that names no land material, or art that does not resolve, uses the space ring.
+    land_ring_.unref();
+    land_ring_material_.unref();
+    land_ring_source_ = land_material;
+    land_ring_texture_.clear();
+    const auto land_texture = ui::selection_blob_texture(filesystem, land_material);
+    if (land_texture) {
+        std::string stem = *land_texture;
+        const auto dot = stem.find_last_of('.');
+        if (dot != std::string::npos) stem.resize(dot);
+        land_ring_ = standalone(filesystem, stem);
+        if (land_ring_.is_valid()) {
+            land_ring_texture_ = *land_texture;
+            land_ring_material_.instantiate();
+            land_ring_material_->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+            land_ring_material_->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+            land_ring_material_->set_cull_mode(BaseMaterial3D::CULL_DISABLED);
+            land_ring_material_->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, land_ring_);
+            land_ring_material_->set_albedo(colour(ring_tint_));
+            land_ring_material_->set_flag(BaseMaterial3D::FLAG_DISABLE_FOG, true);
+        }
+    }
+    if (!land_ring_.is_valid()) {
+        unresolved_.push_back("land selection material " + (land_material.empty() ? std::string("missing") : land_material)
+            + " or its texture did not resolve; space ring used");
     }
 
     // The target-area overlay uses the local faction's named material and its own scale and tint.
@@ -511,7 +541,7 @@ void WorldUiView::prepare_waypoints(const vfs::Vfs& filesystem, const std::share
     waypoint_renderer_ = std::make_unique<GodotRenderer>(*host_, shaders, false);
     const auto& model = loaded.value();
     for (const auto& mesh : model.meshes) for (const auto& submesh : mesh.submeshes) {
-        if (!mesh.visible || lower(submesh.shader) == "meshshadowvolume.fx") continue;
+        if (!mesh.visible || scene::is_shadow_volume_shader(submesh.shader)) continue;
         const scene::AssetAccess effect_access{
             .exists = [&filesystem](const std::string_view path) { return static_cast<bool>(filesystem.stat(path)); },
          .model = {}, .sha256 = {}, .particle_system = {}};

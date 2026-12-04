@@ -141,10 +141,13 @@ struct SceneSurface final {
 };
 
 // Every submesh of every visible mesh, in mesh-then-submesh order. Hidden
-// meshes are skipped.
+// meshes are skipped. `effect_alias` names the program a model's shader really is in the mounted content (a mod that
+// ships its own compiled Planet.fxo as a copy of its Planet_Deathstar.fxo): a non-empty answer replaces the surface's
+// shader name before the route is chosen, so the surface takes that program's ordinary route (CEM-12).
 [[nodiscard]] std::vector<SceneSurface> scene_surfaces(const assets::Model& model,
     const std::function<bool(std::string_view)>& effect_missing = {},
-    const std::function<bool(const assets::Submesh&)>& native = {});
+    const std::function<bool(const assets::Submesh&)>& native = {},
+    const std::function<std::string(std::string_view)>& effect_alias = {});
 // The largest distance from the model origin of a drawable non-billboard
 // vertex; 0 when there is none.
 [[nodiscard]] float surface_radius(std::span<const SceneSurface> surfaces) noexcept;
@@ -218,6 +221,8 @@ inline constexpr float environment_sky_reach = environment_far_plane * 0.95F;
 // Move a sky or sky-owned sun instance by the eye displacement without changing
 // its authored orientation, scale or local geometry.
 [[nodiscard]] Affine camera_relative_sky_transform(const Affine& original,
+    const assets::Vec3f& original_eye, const assets::Vec3f& current_eye) noexcept;
+[[nodiscard]] std::optional<Affine> safe_camera_relative_sky_transform(const Affine& original,
     const assets::Vec3f& original_eye, const assets::Vec3f& current_eye) noexcept;
 
 // The Space_Mode camera values the default view reads.

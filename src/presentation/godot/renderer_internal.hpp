@@ -518,8 +518,13 @@ public:
     void apply_light_scale(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void set_unit_colorization(sim::EntityId entity_id, const std::array<float, 3>& rgb);
     void clear_unit_colorization(sim::EntityId entity_id);
+    void set_unit_hologram(sim::EntityId entity_id, const std::array<float, 3>& rgb, float fill);
+    void clear_unit_hologram(sim::EntityId entity_id);
+    void apply_unit_hologram(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void apply_unit_colorization(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void set_unit_opacity(sim::EntityId entity_id, float alpha);
+    void set_beacon_style(sim::EntityId entity_id, const std::array<float, 3>& rgb);
+    void apply_beacon_style(RenderingServer& rendering, sim::EntityId entity_id, Instance& instance);
     void copy_instance_pose(sim::EntityId source, sim::EntityId target, float light_factor);
     void forget_instance_pose(sim::EntityId entity_id);
     [[nodiscard]] std::vector<std::uint8_t> skin_geometry_bones(sim::AssetId asset_id) const;
@@ -833,9 +838,18 @@ private:
     std::unordered_map<sim::EntityId, std::array<float, 3>> light_scales_;
     // Allocated once per coloured piece, retained while capture progress changes.
     std::unordered_map<sim::EntityId, std::array<float, 3>> colorizations_;
+    // #9390: capture hologram colour and fill (set_unit_hologram); absent means the authored values.
+    struct Hologram {
+        std::array<float, 3> rgb{};
+        float fill{-1.0F};
+        friend bool operator==(const Hologram&, const Hologram&) = default;
+    };
+    std::unordered_map<sim::EntityId, Hologram> holograms_;
     // Per-entity opacity (set_unit_opacity); absent means 1. Geometry transparency shares the
     // smooth blend across every material (space-fog-presentation.md FW-18, FW-19).
     std::unordered_map<sim::EntityId, float> opacities_;
+    std::unordered_map<sim::EntityId, std::array<float, 3>> beacon_colours_;
+    RID beacon_fill_shader_, beacon_fill_material_, beacon_outline_shader_, beacon_outline_material_;
     detail::MissingAssetWaits missing_waits_;
     std::vector<GodotRenderer::SubmissionEvidence> submission_evidence_;
     // #888: the submission state kept between frames. The order's resource

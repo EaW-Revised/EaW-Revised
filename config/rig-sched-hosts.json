@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "_comment": "Which scheduler host (tools/sched, its /v1/state hosts) each GPU host of config/gpu-hosts.json is, for the quiet-host holds of a rig-queue measurement lease (tools/rig/rig_sched_hold.py, docs/scheduler.md 'Host holds'). Keys are the canonical GPU host names; aliases (rig, msi, ...) resolve through the GPU host table first. A host that is not listed, or whose scheduler name the live scheduler does not know and configure, FAILS CLOSED: no quiet lease is granted there. A host the scheduler never places jobs on says so with {\"outside_scheduler\": \"<why>\"} instead of {\"scheduler\": ...}; only that declaration lets a measurement run there without a hold. These names were checked against the checked-in tables only; run `python tools/rig/rig_sched_hold.py verify` against the live scheduler before enabling measurements. A machine whose scheduler names differ puts a whole table in a file named by RIG_SCHED_HOSTS (do not edit for one machine).",
+  "hosts": {}
+}

@@ -114,13 +114,13 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
 enum class Counter : std::size_t {
     bone_lookups, bone_scan_steps, unit_index_scans, unit_index_steps, projectile_index_scans, projectile_index_steps,
     priority_set_steps, definition_scan_steps, resolve_chain_layers, queue_initial, queue_final, sha_bytes, model_read_bytes, sha_reused_bytes,
-    texture_read_bytes, texture_files, facts_hits, facts_misses, facts_puts, facts_hints_skipped, count
+    texture_read_bytes, texture_files, facts_hits, facts_misses, facts_puts, facts_hints_skipped, file_hash_hits, file_hash_puts, count
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Counter::count)> counter_names{
     "bone_lookups", "bone_scan_steps", "unit_index_scans", "unit_index_steps", "projectile_index_scans",
     "projectile_index_steps", "priority_set_steps", "definition_scan_steps", "resolve_chain_layers", "queue_initial",
     "queue_final", "sha_bytes", "model_read_bytes", "sha_reused_bytes", "texture_read_bytes", "texture_files", "facts_hits", "facts_misses", "facts_puts",
-    "facts_hints_skipped"};
+    "facts_hints_skipped", "file_hash_hits", "file_hash_puts"};
 struct Cost final { double exclusive_ms{}, inclusive_ms{}; std::uint64_t calls{}; double max_ms{}; };
 // One mounted layer's share of the load: the loose-tree walk and MEG header parse of the mount, and the XML parsed
 // from it (registry files with their definitions, then the physical inventory pass).

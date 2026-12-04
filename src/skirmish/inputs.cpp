@@ -400,6 +400,55 @@ void purchase_policy_facts(StartInputs& inputs, const data::Catalog& catalog) {
 
 } // namespace
 
+namespace {
+
+// The record the data-identity digest hashes for a path: a Revised presentation file is replaced by its lower layer,
+// or omitted when none exists. The sound-name set reads exactly these bytes, registries and their includes alike.
+[[nodiscard]] std::optional<vfs::AssetRecord> digest_selected_record(const vfs::Vfs& filesystem, const std::string_view path) {
+    auto selected = filesystem.stat(path);
+    if (!selected) return std::nullopt;
+    if (selected.value().layer_id == vfs::revised_layer_id
+        && std::find(vfs::revised_presentation_xml.begin(), vfs::revised_presentation_xml.end(), selected.value().canonical_path)
+            != vfs::revised_presentation_xml.end()) {
+        auto candidates = filesystem.candidates(selected.value().canonical_path);
+        if (!candidates) return std::nullopt;
+        const auto lower = std::find_if(candidates.value().begin(), candidates.value().end(), [](const auto& item) {
+            return item.layer_id != vfs::revised_layer_id;
+        });
+        if (lower == candidates.value().end()) return std::nullopt;
+        return *lower;
+    }
+    return selected.value();
+}
+
+} // namespace
+
+std::set<std::string> identity_sfx_event_names(const vfs::Vfs& filesystem) {
+    std::set<std::string> names;
+    for (const std::string_view path : {"data/xml/sfxeventfiles.xml", "data/xml/sfxeventfilesadditions.xml"}) {
+        const auto selected = digest_selected_record(filesystem, path);
+        if (!selected) continue;
+        auto registry = data::load_document(filesystem, *selected);
+        if (!registry || !core::iequals(registry.value().root.name, "SFXEvent_Files")) continue;
+        for (const auto& entry : registry.value().root.children) {
+            if (!core::iequals(entry.name, "File")) continue;
+            const auto include = data::registry_include_path(path, entry.raw_text);
+            const auto included = digest_selected_record(filesystem, include);
+            if (!included) continue;
+            auto document = data::load_document(filesystem, *included);
+            if (!document) continue;
+            for (const auto& event : document.value().root.children) {
+                for (const auto& attribute : event.attributes) {
+                    if (core::iequals(attribute.name, "Name") && !core::trim_view(attribute.value).empty())
+                        names.insert(core::to_upper(core::trim_view(attribute.value)));
+                }
+            }
+        }
+    }
+    return names;
+}
+
+
 core::Result<MatchOptions> read_match_defaults(const vfs::Vfs& filesystem) {
     auto constants = data::load_document(filesystem, constants_path);
     if (!constants) return core::Result<MatchOptions>::failure(constants.error());
@@ -643,6 +692,7 @@ core::Result<void> read_start_rules(StartInputs& inputs, const std::span<const L
     if (!defaults) return Result::failure(defaults.error());
     inputs.match_defaults = std::move(defaults).value();
     catalog_type_names(inputs, catalog);
+    inputs.sfx_event_names = std::make_shared<const std::set<std::string>>(identity_sfx_event_names(filesystem));
     purchase_policy_facts(inputs, catalog);
     for (const auto& child : constants.value().root.children) {
         if (detail::iequals(child.name, "MP_Default_Land_Tactical_Win_Condition")) {

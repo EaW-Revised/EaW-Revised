@@ -41,6 +41,20 @@ class LanRecoveryWiring(unittest.TestCase):
         self.assertIn("OrderInput>(input_sink_ ? *input_sink_ : *scheduler_)", prepare)
         self.assertIn("producer->present_result(sequence)", function_body(prepare, "set_discard_observer("))
 
+    def test_local_quit_never_reports_a_failure_or_writes_a_failure_replay(self):
+        """Owner 12-02: the seat that pressed Quit must leave cleanly; a real failure elsewhere keeps its popup + replay."""
+        frame = source_text("apps/viewer/src/live_session_frame.cpp")
+        self.assertIn("local_quit_issued_ = true;", function_body(frame, "LiveSessionView::quit()"))
+        frame_body = function_body(frame, "LiveSessionView::frame(")
+        stopped = frame_body[frame_body.index("const auto stopped"):frame_body.index("if (!session_) return fail")]
+        guard = stopped.index("local_quit_issued_")
+        self.assertLess(guard, stopped.index("save_failure_replay()"), "the local-quit exit precedes the failure replay")
+        self.assertLess(guard, stopped.index("update.error"), "the local-quit exit precedes the error text")
+        self.assertIn("update.quit = true;", stopped[guard:stopped.index("simulation_error_ =")])
+        finish = function_body(frame, "LiveSessionView::finish()")
+        self.assertIn("!(options_.lan && local_quit_issued_)", finish)
+        self.assertIn("save_failure_replay()", finish, "a real failure still saves its replay")
+
     def test_only_outcome_and_summary_audio_bypass_recovery(self):
         source = (ROOT / "apps/viewer/src/battle_audio_events.cpp").read_text(encoding="utf-8")
         body = function_body(source, "BattleAudio::frame_before_combat(")

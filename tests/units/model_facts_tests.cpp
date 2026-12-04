@@ -10,6 +10,7 @@
 #include "eawr/units/simulation_model.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/sim/replay.hpp"
 #include "../support/env.hpp"
 #include "unit_tables_support.hpp"
 
@@ -1176,6 +1177,7 @@ GcArm gc_arm(const eawr::vfs::Vfs& files, const eawr::data::Catalog& catalog, co
              const std::vector<std::string>& paths) {
     GcArm arm;
     units::SharedModelPreparation preparation(files, catalog, 0);
+    if (!use_store) preparation.set_file_hash_cache_enabled(false); // as prepare_stock_space_entry does for a multiplayer plan
     platform::ModelFactsScope scope(files, [&](const std::string_view path) { return preparation.model(path); }, use_store);
     arm.active = scope.active();
     units::LoadInput input;
@@ -1262,6 +1264,354 @@ void gc_preparation_path_store_on_and_off() {
     platform::shutdown_model_facts_cache();
 }
 
+// ---- G6: the model receipt hash (kind 3) -------------------------------------------------------------------------------------
+
+std::string direct_sha256(const eawr::vfs::Vfs& filesystem, const std::string& path) {
+    auto bytes = filesystem.open(path);
+    if (!bytes) return {};
+    return eawr::sim::sha256_hex(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size()));
+}
+
+// What the scene asks for: the digest that comes with a decode, and the memoised hash (sha256()).
+struct HashPair final { std::string digest, memo; };
+HashPair receipt_hashes(const eawr::vfs::Vfs& filesystem, const std::string& path) {
+    eawr::scene::VfsAssetCache cache(filesystem);
+    HashPair pair;
+    const auto model = cache.shared_model(path, pair.digest);
+    expect(model.has_value(), "the hashed model decodes: " + path);
+    pair.memo = cache.sha256(path);
+    return pair;
+}
+
+std::uint64_t kind_records(const platform::DerivedStoreStats& stats, const std::uint8_t kind) {
+    for (const auto& entry : stats.kinds) if (entry.kind == kind) return entry.records;
+    return 0;
+}
+
+void file_hash_cache_equals_the_computed_hash() {
+    TempTree tree;
+    write_fixture(tree.root, units_xml("200", "Select_Test"));
+    const auto bytes = bone_alo();
+    for (const auto* name : {"a.alo", "b.alo"}) write_model(tree.root, name, bytes);
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    const auto remount = [&] { return eawr::vfs::Vfs::mount(mounts); };
+    TempFolder folder;
+    const std::string a = "data/art/models/a.alo", b = "data/art/models/b.alo";
+
+    // No store configured: the hashes are the file's SHA-256, as before.
+    platform::shutdown_model_facts_cache();
+    expect(eawr::scene::file_hash_cache() == nullptr, "no store, no file hash cache");
+    auto plain = remount();
+    expect(plain.has_value(), "the tree mounts");
+    if (!plain) return;
+    const auto computed_a = direct_sha256(plain.value(), a), computed_b = direct_sha256(plain.value(), b);
+    expect(computed_a.size() == 64 && computed_a == computed_b, "the direct hashes are real and equal (same bytes)");
+    const auto off = receipt_hashes(plain.value(), a);
+    expect(off.digest == computed_a && off.memo == computed_a, "without a cache the receipt hash is the file's SHA-256");
+
+    // Empty store: computed and recorded (kind 3), values unchanged.
+    platform::configure_model_facts_cache(folder.path.generic_string());
+    expect(eawr::scene::file_hash_cache() != nullptr, "a configured store installs the file hash cache");
+    {
+        auto mounted = remount();
+        expect(mounted.has_value(), "the tree mounts again");
+        if (!mounted) return;
+        const auto cold_a = receipt_hashes(mounted.value(), a);
+        const auto cold_b = receipt_hashes(mounted.value(), b);
+        expect(cold_a.digest == computed_a && cold_a.memo == computed_a && cold_b.digest == computed_b, "an empty store gives the computed hash");
+    }
+    platform::model_facts_store()->flush();
+    expect(kind_records(platform::model_facts_store()->stats(), assets::file_hash_kind) == 2, "both receipt hashes were recorded");
+    expect(kind_records(platform::model_facts_store()->stats(), assets::model_facts_kind) == 0, "and no unit-table record was written");
+
+    // Warm store (a new process: the store is opened again): the hash comes from the record and is the same.
+    platform::configure_model_facts_cache(folder.path.generic_string());
+    {
+        auto mounted = remount();
+        if (!mounted) return;
+        const auto before = platform::model_facts_store()->stats();
+        const auto warm_a = receipt_hashes(mounted.value(), a);
+        const auto warm_b = receipt_hashes(mounted.value(), b);
+        const auto after = platform::model_facts_store()->stats();
+        expect(warm_a.digest == computed_a && warm_a.memo == computed_a && warm_b.digest == computed_b, "a warm store gives the computed hash");
+        expect(after.hits >= before.hits + 2 && after.puts == before.puts, "from records, with nothing written");
+    }
+
+    // A damaged store (every bit flip and truncation of the real segment) never changes a hash.
+    platform::shutdown_model_facts_cache();
+    const auto files = segments_in(folder.path);
+    expect(files.size() == 1, "one segment holds the hashes");
+    if (files.size() == 1) {
+        const auto original = read_file(files[0]);
+        std::size_t cases = 0;
+        const auto check = [&](const std::vector<std::uint8_t>& damaged, const std::string& label) {
+            TempFolder copy;
+            write_file(copy.path / files[0].filename(), damaged);
+            platform::configure_model_facts_cache(copy.path.generic_string());
+            auto mounted = remount();
+            if (!mounted) return;
+            const auto pair = receipt_hashes(mounted.value(), a);
+            expect(pair.digest == computed_a && pair.memo == computed_a, "a damaged store changed a receipt hash: " + label);
+            platform::shutdown_model_facts_cache();
+            ++cases;
+        };
+        for (std::size_t at = 48; at < original.size(); ++at) {
+            auto damaged = original;
+            damaged[at] ^= 0x01;
+            check(damaged, "bit flip at " + std::to_string(at));
+        }
+        for (std::size_t length = 0; length < original.size(); length += 7)
+            check(std::vector<std::uint8_t>(original.begin(), original.begin() + static_cast<std::ptrdiff_t>(length)), "truncated to " + std::to_string(length));
+        expect(cases > 50, "the damage sweep ran");
+    }
+
+    // An edited model is a different source: the old record is not used and the new hash is the new bytes' hash.
+    platform::configure_model_facts_cache(folder.path.generic_string());
+    // Same size, another byte (the root bone's name), and a later modification time: a different stamp, so a different source.
+    auto edited_bytes = bytes;
+    for (auto& value : edited_bytes) if (value == std::byte{'R'}) { value = std::byte{'Q'}; break; }
+    write_model(tree.root, "a.alo", edited_bytes);
+    fs::last_write_time(tree.root / "art" / "models" / "a.alo", fs::last_write_time(tree.root / "art" / "models" / "b.alo") + std::chrono::seconds(30));
+    {
+        auto mounted = remount();
+        if (!mounted) return;
+        const auto fresh = direct_sha256(mounted.value(), a);
+        expect(fresh != computed_a, "the edit changes the file hash");
+        const auto pair = receipt_hashes(mounted.value(), a);
+        expect(pair.digest == fresh && pair.memo == fresh, "an edited model gets its own hash, not the recorded one");
+        const auto untouched = receipt_hashes(mounted.value(), b);
+        expect(untouched.digest == computed_b, "the untouched model keeps its hash");
+    }
+    platform::shutdown_model_facts_cache();
+}
+
+void file_hash_cache_multiplayer_and_contract_bypass() {
+    TempTree tree;
+    write_fixture(tree.root, units_xml("200", "Select_Test"));
+    const auto bytes = bone_alo();
+    write_model(tree.root, "a.alo", bytes);
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(mounted.has_value(), "the tree mounts");
+    if (!mounted) return;
+    const std::string a = "data/art/models/a.alo";
+    TempFolder folder;
+    platform::shutdown_model_facts_cache();
+    platform::configure_model_facts_cache(folder.path.generic_string());
+    const auto computed = direct_sha256(mounted.value(), a);
+    const auto same = [](const platform::DerivedStoreStats& x, const platform::DerivedStoreStats& y) {
+        return x.lookups == y.lookups && x.hits == y.hits && x.puts == y.puts && x.puts_refused == y.puts_refused;
+    };
+    // A multiplayer table load (use_store false) neither looks up nor records a receipt hash, and still gets the right value.
+    const auto untouched = platform::model_facts_store()->stats();
+    {
+        eawr::scene::VfsAssetCache cache(mounted.value());
+        platform::ModelFactsScope scope(mounted.value(), cache, false);
+        std::string digest;
+        expect(cache.shared_model(a, digest).has_value() && digest == computed, "the multiplayer decode hashes the bytes");
+        expect(!cache.file_hash_cache_enabled(), "the multiplayer scope turned the cache's file hash use off");
+    }
+    expect(same(platform::model_facts_store()->stats(), untouched), "a multiplayer load leaves the store untouched (receipt hashes included)");
+    {
+        eawr::scene::VfsAssetCache cache(mounted.value());
+        { platform::ModelFactsScope scope(mounted.value(), cache, false); }
+        expect(cache.file_hash_cache_enabled(), "the scope gives the setting back");
+    }
+    // A preparation view (a content contract) never uses the cache either, even with a record for the file.
+    {
+        auto plain = eawr::vfs::Vfs::mount(mounts);
+        if (!plain) return;
+        const auto pair = receipt_hashes(plain.value(), a);
+        expect(pair.digest == computed, "single player records the hash");
+    }
+    platform::model_facts_store()->flush();
+    expect(kind_records(platform::model_facts_store()->stats(), assets::file_hash_kind) == 1, "a record exists for the file");
+    const auto warm = platform::model_facts_store()->stats();
+    auto source = std::make_shared<const eawr::vfs::Vfs>(std::move(mounted).value());
+    auto view = eawr::vfs::Vfs::preparation_view(source, {});
+    expect(view.has_value(), "the preparation view opens");
+    if (view) {
+        eawr::scene::VfsAssetCache cache(view.value());
+        std::string digest;
+        expect(cache.shared_model(a, digest).has_value(), "the view decodes the model");
+        (void)cache.sha256(a);
+        expect(same(platform::model_facts_store()->stats(), warm), "and neither looks up nor records a receipt hash");
+    }
+    platform::shutdown_model_facts_cache();
+}
+
+// The store's stamp is metadata only: a replacement of the same size that keeps the modification time must not be served the
+// recorded digest (the record carries a content check of the bytes), and a damaged check is a miss.
+void file_hash_cache_content_check_rejects_same_stamp_replacement() {
+    TempTree tree;
+    write_fixture(tree.root, units_xml("200", "Select_Test"));
+    const auto bytes = bone_alo();
+    write_model(tree.root, "a.alo", bytes);
+    write_model(tree.root, "b.alo", bytes);
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    TempFolder folder;
+    const std::string a = "data/art/models/a.alo", b = "data/art/models/b.alo";
+    platform::shutdown_model_facts_cache();
+    platform::configure_model_facts_cache(folder.path.generic_string());
+    std::string original_sha;
+    {
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        if (!mounted) return;
+        original_sha = direct_sha256(mounted.value(), a);
+        const auto cold = receipt_hashes(mounted.value(), a);
+        expect(cold.digest == original_sha && cold.memo == original_sha, "the first load computes and records the hash");
+        (void)receipt_hashes(mounted.value(), b);
+    }
+    platform::model_facts_store()->flush();
+    platform::shutdown_model_facts_cache();
+
+    // A new process: replace a.alo by a same-size file with another byte and put its modification time back.
+    const auto path = tree.root / "art" / "models" / "a.alo";
+    const auto stamp = fs::last_write_time(path);
+    auto edited = bytes;
+    for (auto& value : edited) if (value == std::byte{'R'}) { value = std::byte{'Q'}; break; }
+    expect(edited != bytes && edited.size() == bytes.size(), "the replacement differs and has the same length");
+    write_model(tree.root, "a.alo", edited);
+    fs::last_write_time(path, stamp);
+    platform::configure_model_facts_cache(folder.path.generic_string());
+    {
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        if (!mounted) return;
+        const auto fresh = direct_sha256(mounted.value(), a);
+        expect(fresh != original_sha, "the replacement changes the file hash");
+        const auto pair = receipt_hashes(mounted.value(), a);
+        expect(pair.digest == fresh && pair.memo == fresh, "a same-size, same-time replacement is hashed again, not served the old digest");
+        const auto kept = receipt_hashes(mounted.value(), b);
+        expect(kept.digest == original_sha && kept.memo == original_sha, "the untouched file keeps its hash");
+    }
+    // The cache API: the check belongs to the recorded bytes.
+    {
+        auto mounted = eawr::vfs::Vfs::mount(mounts);
+        const auto cache = eawr::scene::file_hash_cache();
+        expect(mounted.has_value() && cache != nullptr, "the cache is installed");
+        if (!mounted || !cache) return;
+        auto real = mounted.value().open(b);
+        expect(real.has_value(), "b.alo opens");
+        if (!real) return;
+        const std::span<const std::byte> real_bytes(real.value().data(), real.value().size());
+        const std::string sha = direct_sha256(mounted.value(), b);
+        auto other = real.value();
+        other.back() = static_cast<std::byte>(~static_cast<unsigned>(other.back()));
+        cache->record(mounted.value(), b, std::span<const std::byte>(other.data(), other.size()), sha); // a record with a foreign check
+        expect(cache->lookup(mounted.value(), b, real_bytes).empty(), "a record whose check belongs to other bytes is a miss");
+        cache->record(mounted.value(), b, real_bytes, sha);
+        expect(cache->lookup(mounted.value(), b, real_bytes) == sha, "a record for these bytes is served");
+        expect(cache->lookup(mounted.value(), b, real_bytes.first(real_bytes.size() - 1)).empty(), "bytes of another length are a miss");
+        auto flipped = real.value();
+        flipped[flipped.size() / 2] = static_cast<std::byte>(~static_cast<unsigned>(flipped[flipped.size() / 2]));
+        expect(cache->lookup(mounted.value(), b, std::span<const std::byte>(flipped.data(), flipped.size())).empty(),
+            "a changed byte of the same length is a miss");
+    }
+    platform::shutdown_model_facts_cache();
+    // The check itself: size, edges and interior samples of a large buffer all matter.
+    std::vector<std::byte> large(1U << 20U);
+    for (std::size_t i = 0; i < large.size(); ++i) large[i] = static_cast<std::byte>((i * 2654435761U) >> 13U);
+    const auto base = assets::file_content_check(large);
+    // The interior samples start at 64 KiB + k * ((size - 128 KiB - 4 KiB) / 17) (the sampling is by design: not every byte counts).
+    const std::size_t first_sample = 65536U + (large.size() - 2U * 65536U - 4096U) / 17U;
+    for (const auto at : {std::size_t{0}, std::size_t{65535}, large.size() - 1, large.size() - 65536, first_sample, first_sample * 8U - 65536U * 7U + 17U}) {
+        auto changed = large;
+        changed[at] = static_cast<std::byte>(~static_cast<unsigned>(changed[at]));
+        expect(assets::file_content_check(changed) != base, "a changed byte at " + std::to_string(at) + " changes the check");
+    }
+    expect(assets::file_content_check(std::span<const std::byte>(large).first(large.size() - 1)) != base, "a shorter file changes the check");
+    // Every size around the whole-file / sampled boundary reads inside the buffer (checked under the sanitizer builds) and sees a change anywhere.
+    for (const std::size_t size : {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{65536}, std::size_t{131072}, std::size_t{131073},
+                                   std::size_t{135167}, std::size_t{135168}, std::size_t{135169}, std::size_t{140000}, std::size_t{200000}}) {
+        std::vector<std::byte> buffer(size, std::byte{0x5a});
+        const auto reference = assets::file_content_check(buffer);
+        if (size == 0) continue;
+        for (const auto at : {std::size_t{0}, size - 1}) {
+            auto changed = buffer;
+            changed[at] = std::byte{0x11};
+            expect(assets::file_content_check(changed) != reference, "size " + std::to_string(size) + ": a changed byte at " + std::to_string(at) + " changes the check");
+        }
+    }
+}
+
+// A digest the cache supplied (single-player load) is never reused by an identity request: a multiplayer load on the same
+// mount, or a preparation view with a content contract, hashes the bytes. The cache here answers a wrong digest on purpose.
+class PoisonedHashCache final : public eawr::scene::FileHashCache {
+public:
+    static std::string poison() { return std::string(64, 'a'); }
+    std::string lookup(const eawr::vfs::Vfs&, std::string_view, std::span<const std::byte>) override { ++lookups; return poison(); }
+    void record(const eawr::vfs::Vfs&, std::string_view, std::span<const std::byte>, std::string_view) override { ++records; }
+    std::atomic<int> lookups{}, records{};
+};
+
+void identity_requests_never_reuse_a_store_derived_digest() {
+    TempTree tree;
+    write_fixture(tree.root, units_xml("200", "Select_Test"));
+    const auto bytes = bone_alo();
+    write_model(tree.root, "a.alo", bytes);
+    write_model(tree.root, "b.alo", bytes);
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(mounted.has_value(), "the tree mounts");
+    if (!mounted) return;
+    const std::string a = "data/art/models/a.alo", b = "data/art/models/b.alo";
+    const auto real = direct_sha256(mounted.value(), a);
+    const auto poison = PoisonedHashCache::poison();
+    expect(real.size() == 64 && real != poison, "the real digest is not the poisoned one");
+    platform::shutdown_model_facts_cache();
+    const auto fake = std::make_shared<PoisonedHashCache>();
+    eawr::scene::set_file_hash_cache(fake);
+
+    auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    expect(catalog.has_value(), "the preparation fixture catalog loads");
+    if (!catalog) { eawr::scene::set_file_hash_cache(nullptr); return; }
+    for (const bool other_wrapper : {false, true}) {
+        auto fresh_mount = eawr::vfs::Vfs::mount(mounts);
+        expect(fresh_mount.has_value(), "the preparation tree mounts");
+        if (!fresh_mount) continue;
+        units::SharedModelPreparation preparation(fresh_mount.value(), catalog.value().catalog, 0);
+        expect(preparation.stats().bounded, "the preparation uses the bounded path");
+        expect(preparation.model(a) != nullptr && preparation.sha256(a) == poison, "bounded preparation memoizes the store digest");
+        eawr::scene::VfsAssetCache other(fresh_mount.value());
+        if (other_wrapper) other.set_file_hash_cache_enabled(false);
+        else preparation.set_file_hash_cache_enabled(false);
+        expect(preparation.sha256(a) == real, "bounded preparation rejects the store digest after cache disable");
+        if (other_wrapper) other.set_file_hash_cache_enabled(true);
+    }
+
+    // Single player: the cache supplies the digest (the decode and sha256()), and the entries stay retained on the mount.
+    eawr::scene::VfsAssetCache single(mounted.value());
+    std::string sp_digest;
+    expect(single.shared_model(a, sp_digest).has_value() && sp_digest == poison, "a single-player decode takes the cache's digest");
+    expect(single.sha256(b) == poison, "a single-player sha256 takes the cache's digest");
+    expect(single.sha256(a) == poison, "and the same for the decoded file's memo");
+
+    // A multiplayer table load on the same mount (file hash use off): the bytes are hashed, from the retained entry too.
+    {
+        eawr::scene::VfsAssetCache multi(mounted.value());
+        platform::ModelFactsScope scope(mounted.value(), multi, false);
+        std::string digest;
+        expect(multi.shared_model(a, digest).has_value(), "the multiplayer load decodes the retained model");
+        expect(digest == real, "a retained single-player decode is not reused for a multiplayer digest");
+        expect(multi.sha256(a) == real, "the multiplayer memo of that file is the real hash");
+        expect(multi.sha256(b) == real, "a mount-wide memo entry from single player is not reused by multiplayer");
+        expect(multi.model(a) != nullptr && multi.sha256(a) == real, "model() then sha256() stays real");
+    }
+    // A preparation view (a content contract) shares the mount's model store: it hashes the bytes it reads.
+    auto source = std::make_shared<const eawr::vfs::Vfs>(std::move(mounted).value());
+    auto view = eawr::vfs::Vfs::preparation_view(source, {});
+    expect(view.has_value(), "the preparation view opens");
+    if (view) {
+        eawr::scene::VfsAssetCache cache(view.value());
+        std::string digest;
+        expect(cache.shared_model(a, digest).has_value(), "the view decodes the model");
+        expect(digest == real, "a view with a content contract never takes a store-derived digest of a retained entry");
+        expect(cache.sha256(b) == real, "nor from the mount-wide memo");
+    }
+    eawr::scene::set_file_hash_cache(nullptr);
+}
+
 // ---- installed content (stock, or a mod chain through EAWR_REMAKE_MOD_ROOT) --------------------------------------------------------
 
 int installed(const fs::path& game_root, const fs::path& mod_root = {}) {
@@ -1323,6 +1673,48 @@ int installed(const fs::path& game_root, const fs::path& mod_root = {}) {
                   << result.records_refused << " store bytes " << store->stats().bytes_written << '\n';
         return result;
     };
+    // G6: the receipt hash of every model the tables request (capped by stride on a big mod chain): computed from the bytes,
+    // recorded by a cold store, then served from a warm store. The three must be byte-equal and equal to a direct SHA-256.
+    {
+        std::vector<std::string> requested;
+        auto probe = input;
+        probe.model = [&](const std::string_view path) { requested.emplace_back(path); return baseline_cache.access().model(path); };
+        (void)units::load_unit_tables(probe);
+        std::sort(requested.begin(), requested.end());
+        requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
+        std::vector<std::string> sample;
+        const std::size_t stride = requested.size() > 800 ? requested.size() / 800 : 1;
+        for (std::size_t i = 0; i < requested.size(); i += stride) sample.push_back(requested[i]);
+        TempFolder hashes;
+        platform::shutdown_model_facts_cache();
+        std::vector<std::string> direct;
+        for (const auto& path : sample) direct.push_back(direct_sha256(filesystem.value(), path));
+        std::size_t compared = 0;
+        for (const char* label : {"cold", "warm"}) {
+            platform::configure_model_facts_cache(hashes.path.generic_string());
+            // A fresh mount: the baseline decodes above are memoised per mount, and would answer without the cache.
+            auto fresh = eawr::vfs::Vfs::mount(specs);
+            expect(fresh.has_value(), "the content mounts again for the receipt hash pass");
+            if (!fresh) break;
+            eawr::scene::VfsAssetCache cache(fresh.value());
+            for (std::size_t i = 0; i < sample.size(); ++i) {
+                if (direct[i].empty()) continue;
+                std::string digest;
+                const auto model = cache.shared_model(sample[i], digest);
+                if (!model) continue;
+                ++compared;
+                expect(digest == direct[i] && cache.sha256(sample[i]) == direct[i], std::string("installed receipt hash differs (") + label + "): " + sample[i]);
+            }
+            platform::model_facts_store()->flush();
+            const auto stats = platform::model_facts_store()->stats();
+            if (std::string_view(label) == "cold") expect(stats.puts > 0, "the cold pass recorded receipt hashes");
+            else expect(stats.hits > 0 && stats.puts == 0, "the warm pass took receipt hashes from records and recorded none");
+        }
+        std::cout << "installed receipt hashes compared: " << compared << " (sample " << sample.size() << " of " << requested.size()
+                  << " models), recorded " << kind_records(platform::model_facts_store()->stats(), assets::file_hash_kind) << '\n';
+        expect(compared > 0, "installed receipt hashes were compared");
+        platform::shutdown_model_facts_cache();
+    }
     const auto cold = run(folder.path, "cold");
     const auto warm = run(folder.path, "warm");
     expect(cold.provider.misses > 0, "installed content has models");
@@ -1388,5 +1780,9 @@ int main(const int argc, char** argv) {
     preparation_view_never_touches_the_store();
     gc_preparation_path_store_on_and_off();
     skirmish_scope_multiplayer_never_touches_the_store();
+    file_hash_cache_equals_the_computed_hash();
+    file_hash_cache_multiplayer_and_contract_bypass();
+    file_hash_cache_content_check_rejects_same_stamp_replacement();
+    identity_requests_never_reuse_a_store_derived_digest();
     return failures == 0 ? 0 : 1;
 }

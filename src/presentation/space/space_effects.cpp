@@ -233,8 +233,8 @@ std::string_view environment_effect_shader(const std::string_view route_id, cons
     // Each vertex colour is clamped to [0, 1] as oD0 is; the output alpha is
     // unused by the additive blend.
     static const std::string planet_body = R"GODOT(
-uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
-uniform sampler2D CloudTexture : filter_linear_mipmap, repeat_enable;
+uniform sampler2D BaseTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D CloudTexture : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec3 Emissive;
 uniform vec3 Diffuse;
 uniform vec3 Specular;

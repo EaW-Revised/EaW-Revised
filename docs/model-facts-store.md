@@ -84,6 +84,32 @@ payload) and the payload (kind, 16-byte key, stamp, body). A process writes the 
 
 The folder is always safe to delete. Other kinds of derived per-file facts can share the store (the kind byte of a record).
 
+## Model receipt hash (kind 3)
+
+The scene decode of a model reads the file, parses it and hashes the bytes (the model receipt SHA-256 that the scene and its
+identity checks use). With the store configured, that hash is kept as a record of its own (kind 3, format 3): key and stamp are
+those of a model record (canonical path, origin, layer, source, container; container size and time, entry offset and size), the body
+is the 32 digest bytes followed by an 8-byte content check of the bytes the digest was computed from (`assets::file_content_check`:
+the size, the first and last 64 KiB and 16 evenly spaced 4 KiB samples, a fast non-cryptographic hash over memory the decode already
+holds; a file under 132 KiB is covered whole). `scene::FileHashCache` is the interface the asset cache sees (`scene::set_file_hash_cache`;
+the platform layer installs `StoreFileHashCache` over the process store when it configures it and removes it at shutdown). A load-phase
+decode asks it, passing the bytes it just read, before hashing: a record for the current stamp whose check equals the check of those
+bytes supplies the hash and the hashing thread is not started; otherwise the bytes are hashed as before and the value is recorded.
+The file is still read and parsed (the renderer needs the model); only the SHA-256 work is saved. `sha256()` (a file hashed outside a
+decode) reads the file and uses the same record.
+
+The value is the same SHA-256 either way (the hash is cached, not replaced), so no fixture or pin moves. A body of the wrong length,
+a damaged frame, a stale stamp or a content check that differs is a miss and the bytes are hashed.
+
+Identity paths never use a cached digest. A digest that came from the store is tagged as such wherever it is retained (the asset cache's
+model entries, the mount-wide memo, each wrapper's memo) and an identity request recomputes it from the bytes: a view with a content
+contract (the multiplayer preparation and sealed views) never looks anything up, and neither does any request on a mount whose file hash
+cache is off (`ModelFactsScope` with `use_store` false: every multiplayer skirmish entry; `SharedModelPreparation::set_file_hash_cache_enabled(false)`:
+a multiplayer campaign). Such a request also refuses a store-derived digest retained by an earlier single-player load of the same mount
+(it decodes the model again and hashes the bytes). Residual risk, single player only: a change confined to the interior of a file
+of 132 KiB or more that keeps its size and modification time and misses all 16 sampled blocks can remain undetected across later launches because the persistent key and stamp do not change.
+Counters: `file_hash_hits` and `file_hash_puts` in the load profile; `kind3_records` in the stats line.
+
 ## Setup map list facts (kind 2)
 
 The skirmish setup list (`skirmish::setup_maps`, `land_setup_maps`; the screens reach it through `SetupMapCache`) decodes every

@@ -73,7 +73,7 @@ bool UiGalleryMode::State::write_report() const {
     output << "{\n  \"mode\": \"ui_gallery\",\n  \"status\": " << json(status) << ",\n  \"failure\": " << json(failure)
            << ",\n  \"page\": " << json(!options.hud.empty() ? "hud" : !options.message_box.empty() ? "message_box"
                                        : !options.load_game.empty() ? "load_game"
-                                       : !options.credits.empty() ? "credits" : options.dialog.empty() ? "controls" : options.dialog)
+                                       : !options.credits.empty() ? "credits" : !options.match_chat.empty() ? "match_chat" : options.dialog.empty() ? "controls" : options.dialog)
            << ",\n  \"mod\": "
            << (options.mod_root.empty() ? "false" : "true") << ",\n  \"rules\": "
            << json(options.rules) << ",\n  \"backend\": {\"engine\": " << json(backend.engine)
@@ -96,6 +96,7 @@ bool UiGalleryMode::State::write_report() const {
                << ", \"playing\": " << (movie_player && movie_player->is_playing() ? "true" : "false") << "}";
     }
     if (hud) output << ",\n  \"hud\": " << hud->report_json();
+    if (!chat_report.empty()) output << ",\n  \"match_chat\": " << chat_report;
     if (flytext && flytext_style) {
         const auto& shown = flytext->presented;
         const auto& rect = flytext->readout.text_rect;

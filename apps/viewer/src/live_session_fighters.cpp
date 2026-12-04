@@ -828,7 +828,9 @@ void LiveSessionView::note_spawned(const tactical::TypeId type) const {
 // so these are the only trace of a unit the simulation holds without a model slot.
 void LiveSessionView::note_slotless(const sim::EntityId entity, const tactical::TypeId type, const tactical::PlayerId owner) {
     const auto named = presentation_types_.find(type);
-    const std::string name = named != presentation_types_.end() ? named->second->id : "type " + std::to_string(type);
+    const auto object = land_object_names_.find(type);
+    const std::string name = named != presentation_types_.end() ? named->second->id
+        : object != land_object_names_.end() ? object->second : "type " + std::to_string(type);
     note_undrawn(name, UndrawnRow::no_slot, entity, arrival_slots_.failed.contains({owner, type}) ? arrival_slots_.failure : std::string());
 }
 
@@ -933,15 +935,22 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
         || (team && squadron_launched(team->container));
     // #6992: a structure a land pad completes into appears after tick zero without a planned slot. Like a launch it is
     // drawn in the frame it appears (a pad's owner is looking at it); only the load-time recipe note below stays launch-only.
-    const bool structure = options_.land && land_structure_types_.contains(type);
+    // #7251: a member of a company that lands after tick zero (a bought reinforcement) is the same: the player is looking at the
+    // landing point, so its slot is composed in the frame the members appear. Start-roster members are bound at load and never
+    // reach this function; the squad root of a company is a container and gets no slot.
+    const bool landed_member = options_.land && land_member_types_.contains(type);
+    const bool structure = options_.land && (land_structure_types_.contains(type) || landed_member);
     const bool survivor = !options_.land && survivor_demand_.contains({owner, type});
+    // #9156: an entity a console spawn created (on any peer) is drawn in the frame it appears, for any owner and any type: the
+    // owner's build menu and the arrival budget do not decide a debug creation. The demand is this entity's alone.
+    const bool debug_spawn = !options_.land && entity != 0 && console_spawned_.contains(entity);
     // A launched craft must be drawn in the frame it launches: planned launches are exempt from the per-frame
     // arrival budget (their count is bounded by the plan's simultaneous maximum; warm_launches sets how many are
     // composed at load). Only purchases and reinforcement pools wait for the budget.
     if (!arrival_slots_.population || !arrival_slots_.renderer || !arrival_slots_.filesystem || !arrival_slots_.catalog
-        || (!launch && !structure && !survivor && !arrival_slots_.remaining) || arrival_slots_.failed.contains({owner, type}) || !tables_ || !start_)
+        || (!launch && !structure && !survivor && !debug_spawn && !arrival_slots_.remaining) || arrival_slots_.failed.contains({owner, type}) || !tables_ || !start_)
         return std::nullopt;
-    if (!(setup_ && setup_->campaign) && !structure && !survivor
+    if (!(setup_ && setup_->campaign) && !structure && !survivor && !debug_spawn
         && !launch && (!arrival_slots_.purchases.contains({owner, type}) || !arrivals_.contains(entity))) return std::nullopt;
     const units::UnitType* named = nullptr;
     if (const auto indexed = presentation_types_.find(type); indexed != presentation_types_.end()) named = indexed->second;
@@ -972,7 +981,7 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     FrameTimer growth_timer(trace_frames_ ? &arrival_slots_.growth_ms : nullptr, true);
     std::optional<core::load_profile::DetailScope> slot_phase; // detail only: which part of this step the time goes to
     slot_phase.emplace(core::load_profile::Phase::slot_prologue);
-    if (!launch && !structure && !survivor) --arrival_slots_.remaining; // deterministic work budget, independent of elapsed frame time
+    if (!launch && !structure && !survivor && !debug_spawn) --arrival_slots_.remaining; // deterministic work budget, independent of elapsed frame time
     // Projectile pools append model slots independently. Keep this metadata indexed by
     // the population's actual slots before adding a hull and its death clone.
     const auto composed = arrival_slots_.population->placed_units();
@@ -1001,7 +1010,7 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
         colour != start_->players.end() ? colour->colour : std::optional<battle::LobbyColour>{}, 0, proxy_owner,
         source_label(survivor ? battle::ArrivalSource::destruction_survivor
             : launch ? battle::ArrivalSource::launch : battle::ArrivalSource::purchase));
-    core::load_profile::slot_grown(survivor ? "destruction_survivor" : launch ? "launch" : "purchase");
+    core::load_profile::slot_grown(survivor ? "destruction_survivor" : launch ? "launch" : debug_spawn ? "console_spawn" : "purchase");
     const auto slot_index = launch_slots_.size() - 1;
     slot_phase.emplace(core::load_profile::Phase::slot_death_clone);
     if (auto clone = prepare_death_clone(*arrival_slots_.filesystem, *arrival_slots_.catalog, first_ship, entity)) {
@@ -1017,6 +1026,7 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
             return std::any_of(model->abilities.begin(), model->abilities.end(),
                 [&](const auto& row) { return row.type == ability; });
         };
+        ship.land_motion = landed_member; // #7251: the clips a land member plays (move, turn, attack) are composed with its slot
         ship.defend_shell = has("DEFEND");
         ship.stealth_shell = has("STEALTH");
         if (!ship.clip.empty() || !has("SPOILER_LOCK")) continue;
@@ -1060,6 +1070,10 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
     slot_phase.reset();
     ++arrival_slots_.grown;
     ++arrival_slots_.frame_grown;
+    // #9156: the one trace of a console spawn getting its model (a player's run writes no report).
+    if (debug_spawn && !launch && !survivor)
+        godot::UtilityFunctions::print("EAWR console spawn drawn: owner=", static_cast<std::int64_t>(owner), " type=",
+            godot::String::utf8(named->id.c_str()), " entity=", static_cast<std::int64_t>(entity));
     if (launch && trace_frames_) {
         // Every launch growth, not only the first of a type: planned capacity against the slots that exist and hold a
         // craft now, what the growth cost and read. Only with the trace on: this path is already a hitch.
@@ -1081,6 +1095,20 @@ std::optional<std::size_t> LiveSessionView::grow_launch_slot(const sim::EntityId
             " bytes=", static_cast<std::int64_t>(core::load_profile::asset_read_bytes - reads.before));
     }
     return first_ship;
+}
+
+// #9156: the console's "no model" test: the type names a space model the data holds, or a squadron's craft do.
+bool LiveSessionView::has_space_model(const units::UnitType& type) const {
+    if (!arrival_slots_.filesystem || !arrival_slots_.catalog) return true; // not bound yet: no claim either way
+    const auto modelled = [&](const std::string& object_name) {
+        const auto object = arrival_slots_.catalog->resolve(object_name, data::Category::game_object);
+        if (!object) return false;
+        const auto path = space_model_path(object.value());
+        return !path.empty() && static_cast<bool>(arrival_slots_.filesystem->stat(path));
+    };
+    if (modelled(type.id)) return true;
+    for (const auto& member : type.members) if (modelled(member.craft)) return true;
+    return false;
 }
 
 const tactical::Squadron* LiveSessionView::squadron_of(const sim::EntityId craft) const noexcept {

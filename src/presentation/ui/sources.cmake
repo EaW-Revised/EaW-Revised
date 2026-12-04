@@ -5,6 +5,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../platform/sources.cmake")
 
 set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/team_dock.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/mp_roster.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/layout.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/command_bar_placement.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/fonts.cpp"
@@ -13,6 +14,7 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/fleet_pathfinder.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hud.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hud_shell.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/hud_shell_animation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/shell_alpha.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/theme.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/named_picture.cpp"
@@ -39,6 +41,7 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_model.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_geometry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/build_tray_files.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/match_chat_window.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/income_breakdown.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hero_tray.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/unit_cards.cpp"

@@ -67,6 +67,9 @@ struct EngineContractAccess {
     static bool completed_pad_contrast(Engine& engine, PlayerAi& player);
     static bool selection(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
         std::uint64_t goal_id = 1);
+    // A selection for a goal that targets the unit `object` (contrast applies; #9407).
+    static bool selection_on_object(Engine& engine, PlayerAi& player, PotentialPlan& potential, std::uint32_t seed,
+        sim::EntityId object);
     static const PlayerAi& checked_player(const Engine& engine, tactical::PlayerId id);
     static PlayerAi& checked_player(Engine& engine, tactical::PlayerId id);
     static std::uint32_t selection_seed(const Engine& engine, tactical::PlayerId player);
@@ -356,6 +359,7 @@ void active_tactical_desire();
 void active_tactical_preference();
 void initial_goal_budget();
 void selection_team_starts();
+void selection_escort_team_needs();
 void station_barrier_expiry();
 void shared_station_perception();
 void campaign_defender_fallback();

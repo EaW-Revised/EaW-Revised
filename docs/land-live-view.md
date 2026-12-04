@@ -115,7 +115,9 @@ release to drop.
 - The legal ground is drawn as one plain ring per allied reinforcement point at its enabling radius, only while a company is
   being dragged. **Zone drawing not captured from retail:** the ring is a project presentation (a green line loop that reads
   through models); how the retail game marks the legal ground, and how it draws the dragged company, were not captured.
-  A ghost company at the cursor is not drawn on land.
+  The dragged company uses private member-model clones and the shared good/bad colours from GameConstants.
+  Project choice, retail capture pending (legacy EAWR-7210): member layout uses authored formation geometry, each clone
+  stands at its terrain height, rotation follows the shared space preview and an illegal spot uses the bad colour.
 - Releasing always sends the Reinforce command: the simulation alone admits or refuses a land drop. A refusal comes back as the
   simulation's own reason (`invalid_position`, `no_population_room`, `not_in_pool`, `cannot_produce`, `battle_decided`) and the
   open pane shows a plain label of that reason under the population for four seconds. An accepted drop takes the company out of

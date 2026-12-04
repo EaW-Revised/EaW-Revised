@@ -55,6 +55,7 @@ int main() {
 #ifdef EAWR_LANE_CONTRACTS
     test_particle_lane_contracts();
 #endif
+    test_hero_glow();
     test_catchup_defer_predicate();
     test_batch_matches_serial();
     test_attachment_batch_matches_serial();

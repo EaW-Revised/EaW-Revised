@@ -79,6 +79,19 @@ int main(int argc, char* argv[]) {
         CHECK(cap_roundtrip.profile && cap_roundtrip.profile->launch.frame_rate_limit == cap);
         CHECK(create.profile->launch.frame_rate_limit.value_or(cap) == cap);
     }
+    // Old profiles default off; explicit true and false survive serialization.
+    CHECK(create.profile && !create.profile->launch.skip_intros);
+    for (bool enabled : {false, true}) {
+        auto value = *create.profile;
+        value.launch.skip_intros = enabled;
+        const auto json = profile_to_json(value);
+        const auto parsed = profile_from_json(json);
+        CHECK(parsed.profile && *parsed.profile == value);
+        CHECK((json.find("\"skip_intros\":true") != std::string::npos) == enabled);
+    }
+    const auto skip_false = profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"skip_intros":false}})");
+    CHECK(skip_false.profile && !skip_false.profile->launch.skip_intros);
+    CHECK(code(profile_from_json(R"({"id":"x","name":"x","layers":[],"launch":{"skip_intros":1}})"), codes::profile_launch));
     // launch.no_fog (the launcher's "Fog of war: off"): off when absent, written only when on, strictly boolean.
     CHECK(create.profile && !create.profile->launch.no_fog);
     CHECK(profile_to_json(*create.profile).find("no_fog") == std::string::npos);

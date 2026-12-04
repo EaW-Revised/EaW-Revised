@@ -335,6 +335,7 @@ void resolve_object(Placement& placement, const assets::Placement& source,
         if (hangs_attached_models(object, catalog)) placement.attachment_owner = true;
         else add_issue(placement, Cause::model_has_no_surface, path);
     }
+    placement.highest_lod = facts.highest_lod;
     placement.surfaces = facts.surfaces;
     placement.effects = facts.effects;
     for (const Surface& surface : facts.surfaces) {

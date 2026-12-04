@@ -43,7 +43,7 @@ def main():
         root = Path(temporary)
         kit = root / "portable kit ü"
         kit.mkdir()
-        shutil.copyfile(stub, kit / "EAWR Mods.exe")
+        shutil.copyfile(stub, kit / "Revised Launcher.exe")
         shutil.copyfile(fake, kit / "EAWR.exe")
         for folder in (kit, root / "moved kit ü"):
             if folder != kit:
@@ -51,7 +51,7 @@ def main():
             record = root / "record.json"
             record.unlink(missing_ok=True)
             env = dict(os.environ, EAWR_FAKE_GODOT_RECORD=str(record))
-            subprocess.run([str(folder / "EAWR Mods.exe")], cwd=root, env=env, check=True, timeout=30,
+            subprocess.run([str(folder / "Revised Launcher.exe")], cwd=root, env=env, check=True, timeout=30,
                            creationflags=subprocess.CREATE_NO_WINDOW)
             deadline = time.monotonic() + 30
             data = None

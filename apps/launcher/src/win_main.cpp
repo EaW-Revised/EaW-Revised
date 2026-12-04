@@ -58,7 +58,7 @@ const char* const kUsage =
     "  --allow-unknown-build   let the game start on a Forces of Corruption build EAWR has not verified\n"
     "  --render-thread MODE    safe or separate; overrides the saved Performance setting\n"
     "  --no-fog                single player only: draw every unit and the whole galaxy (not retail; a mod profile's launch option does the same)\n"
-    "  --mods                  open EAWR Mods\n"
+    "  --mods                  open Revised Launcher\n"
     "  --instance <n|auto>     run as game instance n (1-8); auto takes the lowest free one from 2. Instance 1 is the normal layout\n"
     "  --profile <id>          start this mod profile directly (no manager)\n"
     "  --safe-render-thread    start the game with the Safe render thread instead of the default Separate one\n"

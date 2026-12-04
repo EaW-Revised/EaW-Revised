@@ -465,6 +465,7 @@ core::Result<void> SpaceEntryPreparation::deploy_initial_forces() {
                 if (!escort) return fail<void>("missing escort type binding");
                 const auto escort_id = allocate(); if (!escort_id) return fail<void>("escort allocator exhausted");
                 append(*escort, owner, marker, *escort_id, true);
+                plan.placements.back().escort_object = true;
             }
         }
     }

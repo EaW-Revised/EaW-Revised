@@ -1,6 +1,7 @@
 #include "battle_dialog.hpp"
 #include "galactic_mode_internal.hpp"
 #include "ui/hud_icon_text.hpp"
+#include "ui/tactical_hud_internal.hpp"
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
@@ -53,6 +54,19 @@ BattleDialog::~BattleDialog() {
     if (root_) memdelete(root_);
 }
 bool BattleDialog::visible() const { return view_.phase != viewer::galactic::BattleDialogPhase::hidden; }
+std::optional<presentation::ui::PixelRect> BattleDialog::watch_rect() const {
+    const auto find = [](const BuiltPendingBattleHud& hud) -> std::optional<presentation::ui::PixelRect> {
+        for (const auto& gadget : hud.gadgets)
+            if (gadget.id == "fight" || gadget.id == "auto") return gadget.rect;
+        return {};
+    };
+    if (pending_ && size_ == root_->get_size()) if (auto rect = find(*pending_)) return rect;
+    if (!style_.pending) return {};
+    auto temporary = style_.pending(root_->get_size(), false, false, false);
+    const auto rect = find(temporary);
+    if (temporary.frame) memdelete(temporary.frame);
+    return rect;
+}
 bool BattleDialog::blocks_world(Vector2 point) const {
     if (!visible() || !root_->is_visible_in_tree()) return false;
     if (view_.phase != viewer::galactic::BattleDialogPhase::choice) return true;
@@ -209,33 +223,6 @@ void BattleDialog::scroll(std::size_t side, double value) {
     scroll_[side] = next; summary_rows_dirty_ = true;
     refresh();
 }
-// Third button of the join prompt: "Spectate" (stays on the galaxy). The pending shell has art for two buttons only, so this one is the
-// plain push button of the UI kit (Button_* normal, mouse-over, pressed and disabled sets), centred under the two shell
-// buttons. It exists only while this seat's join is open; a seat that is waiting for the others has nothing to choose.
-void BattleDialog::add_stay_out_button() {
-    using namespace viewer::galactic;
-    if (!pending_ || !view_.join || view_.join_waiting) return;
-    const BuiltGadget* left = nullptr; const BuiltGadget* right = nullptr;
-    for (const auto& gadget : pending_->gadgets) {
-        if (gadget.id == "fight") left = &gadget;
-        else if (gadget.id == "auto") right = &gadget;
-    }
-    if (!left || !right) return;
-    const double bottom = std::max(left->rect.y + left->rect.height, right->rect.y + right->rect.height);
-    const double centre = (left->rect.x + left->rect.width / 2.0 + right->rect.x + right->rect.width / 2.0) / 2.0;
-    const double width = std::max(left->rect.width, right->rect.width), height = std::max(left->rect.height, right->rect.height);
-    auto* button = memnew(EawrUiButton);
-    button->set_name("stay_out");
-    button->set_fit_to_rect(true);
-    button->set_focus_mode(Control::FOCUS_NONE);
-    button->set_text(String::utf8(battle_stay_out_caption(style_.text).c_str()));
-    const presentation::ui::PixelRect rect{centre - width / 2.0, bottom + height * 0.15, width, height * 0.6};
-    button->set_position(Vector2(static_cast<float>(rect.x), static_cast<float>(rect.y)));
-    button->set_size(Vector2(static_cast<float>(rect.width), static_cast<float>(rect.height)));
-    button->set_meta("battle_caption", button->get_text());
-    pending_->frame->add_child(button);
-    pending_->gadgets.push_back({"stay_out", "stay_out", "", "button", "", "", button, rect});
-}
 void BattleDialog::rebuild() {
     summary_rows_dirty_ = true;
     graph_state_.clear(); // the graph controls are rebuilt
@@ -250,10 +237,9 @@ void BattleDialog::rebuild() {
 
     relays_.clear(); dialog_.reset(); pending_.reset(); hero_counts_ = {}; size_ = root_->get_size();
     if (view_.phase == BattleDialogPhase::choice) {
-        auto built = style_.pending ? style_.pending(size_, view_.single_button, view_.passive) : BuiltPendingBattleHud{};
+        auto built = style_.pending ? style_.pending(size_, view_.single_button, view_.passive, view_.join && !view_.join_waiting) : BuiltPendingBattleHud{};
         if (!built.frame) return;
         pending_ = std::move(built); root_->add_child(pending_->frame);
-        add_stay_out_button();
     } else {
         const auto resource = view_.phase == BattleDialogPhase::summary ? "IDD_BATTLE_END_DIALOG"
             : advanced_ ? "IDD_AUTO_RESOLVE_DIALOG" : "IDD_AUTO_RESOLVE_DIALOG_LITE";
@@ -389,7 +375,10 @@ void BattleDialog::refresh() {
         if (id == "IDC_WITHDRAW_BUTTON" || id == "retreat") control->set_visible(view_.involved);
         if (id == "stay_out") {
             control->set_visible(view_.join && !view_.join_waiting);
-            if (auto* button = Object::cast_to<BaseButton>(control)) button->set_disabled(!battle_join_enabled(view_, submitted_));
+            if (auto* button = Object::cast_to<EawrHudButton>(control)) {
+                button->set_special_disabled(!battle_join_enabled(view_, submitted_));
+                button->set_kit_text(String::utf8(battle_stay_out_caption(style_.text).c_str()));
+            }
             continue;
         }
         if (id == "fight" || id == "fight_caption") control->show();

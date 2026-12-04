@@ -112,7 +112,7 @@ RUNTIME_REPORT_OPTIONAL_KEYS = frozenset({"render_profile"})
 BACKEND_KEYS = frozenset({"engine", "rendering_method", "adapter_vendor", "adapter_name", "driver_api"})
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # viewer_host.cpp hashes this fixed identity as the runtime exercise's scene.
-RUNTIME_SCENE_IDENTITY = "eawr-renderer-overlap-v2:opaque,alpha-tested,transparent,post:lifecycle-v1"
+RUNTIME_SCENE_IDENTITY = "eawr-renderer-overlap-v3:opaque,alpha-tested,transparent,post:lifecycle-v1"
 RUNTIME_SCENE_SHA256 = hashlib.sha256(RUNTIME_SCENE_IDENTITY.encode("ascii")).hexdigest()
 # Stdout markers printed by the exercise. The first proves the live unknown
 # route/pass rejections ran (their report field predates them); the second

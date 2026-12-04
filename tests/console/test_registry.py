@@ -44,12 +44,15 @@ class ConsoleRegistryTests(unittest.TestCase):
         rows = re.findall(r'\{"([^" ]+)", "([^" ]+)", "[^"]*", (\d+)\}', source)
         table = {(alias, name, int(mask)) for alias, name, mask in rows}
         expected = set()
-        for alias, name in [("?", "help"), ("$", "money"), ("TechLevel", "tech"), ("RevealAll", "reveal"), ("viewall", "reveal")]:
+        for alias in registry["retail_aliases"]:
+            matches = [row for row in registry["commands"] if alias in row["aliases"]]
+            self.assertTrue(matches, f"retail alias {alias} has no command")
+            names = {row["name"] for row in matches}
+            self.assertEqual(len(names), 1, f"retail alias {alias} targets different commands")
             mask = 0
-            for command in registry["commands"]:
-                if command["name"] == name and alias in command["aliases"]:
-                    mask |= {"core": 15, "galactic": 4, "battle": 10}[command["scope"]]
-            expected.add((alias, name, mask))
+            for row in matches:
+                mask |= {"core": 15, "galactic": 4, "battle": 10}[row["scope"]]
+            expected.add((alias, names.pop(), mask))
         self.assertEqual(table, expected)
 
     def test_player_guide_matches_the_registry(self):

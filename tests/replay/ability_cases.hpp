@@ -31,6 +31,7 @@ void test_script_hold_fire();
 void test_script_layering();
 void test_script_hide_arrival_show();
 void test_script_creation_reference();
+void test_console_spawn_identity();
 void test_script_change_owner();
 void test_script_change_owner_edges();
 void test_script_hold_fire_beam();
