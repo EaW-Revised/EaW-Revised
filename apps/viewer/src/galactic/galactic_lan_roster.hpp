@@ -1,11 +1,14 @@
 #pragma once
 
 #include "galactic_lan_hud.hpp"
+#include "eawr/presentation/ui/gc_battle_colours.hpp"
+#include "eawr/presentation/ui/roster_groups.hpp"
 #include "eawr/sim/galactic/types.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,7 +44,9 @@ struct LanRosterRow {
     sim::galactic::PlayerId player{};
     std::string name;     // the lobby name; the word for the computer on an AI row
     std::string faction;  // the faction as the map names it
-    std::array<std::uint8_t, 3> colour{255, 255, 255};
+    std::array<std::uint8_t, 3> colour{255, 255, 255};         // the chip of a row drawn on its own, or of a viewer's-own-side member
+    std::array<std::uint8_t, 3> faction_colour{255, 255, 255}; // the faction's own colour: the chip of a grouped faction line
+    bool match_colour{};                                       // `colour` is the player's match colour (viewer's own faction only)
     bool human{};
     bool you{};
     bool host{};
@@ -53,15 +58,13 @@ struct LanRosterRow {
 // mounted language or mod table overrides them): the original's string table has no such words (its lobby rows are lines of the
 // lobby dialog). The model holds the keys, the viewer resolves them once; no wording lives in the drawing code.
 struct LanRosterWords {
-    std::string button;       // the closed button
-    std::string button_open;  // the button while the list is open
     std::string you, host, waiting, left_quit, left_lost, left, ai;
     std::string computer;     // the name of an AI row
     std::string player;       // "Player" + " N": a seat the lobby did not name, a faction the map cannot name
 };
 
-inline constexpr std::array<std::string_view, 11> lan_roster_word_keys{
-    "TEXT_EAWR_ROSTER_BUTTON", "TEXT_EAWR_ROSTER_BUTTON_OPEN", "TEXT_EAWR_ROSTER_YOU", "TEXT_EAWR_ROSTER_HOST",
+inline constexpr std::array<std::string_view, 9> lan_roster_word_keys{
+    "TEXT_EAWR_ROSTER_YOU", "TEXT_EAWR_ROSTER_HOST",
     "TEXT_EAWR_ROSTER_WAITING", "TEXT_EAWR_ROSTER_LEFT_QUIT", "TEXT_EAWR_ROSTER_LEFT_LOST", "TEXT_EAWR_ROSTER_LEFT",
     "TEXT_EAWR_ROSTER_AI", "TEXT_EAWR_ROSTER_COMPUTER", "TEXT_EAWR_ROSTER_PLAYER"};
 
@@ -69,7 +72,7 @@ inline constexpr std::array<std::string_view, 11> lan_roster_word_keys{
 template <class Text>
 [[nodiscard]] inline LanRosterWords lan_roster_words(const Text& text) {
     LanRosterWords words;
-    std::string* const fields[]{&words.button, &words.button_open, &words.you, &words.host, &words.waiting, &words.left_quit,
+    std::string* const fields[]{&words.you, &words.host, &words.waiting, &words.left_quit,
         &words.left_lost, &words.left, &words.ai, &words.computer, &words.player};
     for (std::size_t index = 0; index < lan_roster_word_keys.size(); ++index) {
         std::string value = text(lan_roster_word_keys[index]);
@@ -113,13 +116,33 @@ template <class Seats, class View>
     return hash;
 }
 
+// The chip colour of every human who shares its faction with another human: the colour its units wear in a battle, one colour per
+// player for the whole match (`gc_match_colours`: every faction of the match counts as an enemy of the away-kit rule, the departed
+// seats are out). Every other row keeps its faction's colour. `look_of(player)` is that faction's look (`Color`,
+// `No_Colorization_Color`, co-op list); `palette` the lobby palette.
+template <class LookOf>
+[[nodiscard]] inline std::map<sim::SeatId, std::array<std::uint8_t, 3>> lan_roster_seat_colours(
+        std::vector<sim::galactic::Seat> seats, const std::vector<sim::SeatId>& departed, const LookOf& look_of,
+        const std::span<const std::array<std::uint8_t, 3>> palette) {
+    using Look = presentation::ui::GcSideLook;
+    std::map<sim::galactic::PlayerId, Look> looks;
+    for (auto& seat : seats) {
+        if (std::find(departed.begin(), departed.end(), seat.seat_id) != departed.end()) seat.active = false;
+        if (seat.player != 0 && !looks.contains(seat.player))
+            if (const std::optional<Look> look = look_of(seat.player)) looks.emplace(seat.player, *look);
+    }
+    return presentation::ui::gc_match_colours(seats, looks, palette);
+}
+
 // One row per human seat (a co-op faction lists each of its humans) in lobby order, then one row per AI seat, skipping the
 // neutral player and system (script) seats. `faction_of` names a faction and its colour (the owner colour the map draws its
-// planets in); an unknown player gets "Player N" and white.
+// planets in); an unknown player gets "Player N" and white. `seat_colours` replaces the faction colour of the seats in it (the
+// chips of a side shared by several humans, `lan_roster_seat_colours`).
 template <class FactionOf>
 [[nodiscard]] inline std::vector<LanRosterRow> lan_roster_rows(const std::span<const sim::galactic::Seat> seats,
         const std::span<const LanPlayer> players, const presentation::godot_backend::GalacticLanView& view,
-        const sim::SeatId local, const FactionOf& faction_of, const LanRosterWords& words) {
+        const sim::SeatId local, const FactionOf& faction_of, const LanRosterWords& words,
+        const std::map<sim::SeatId, std::array<std::uint8_t, 3>>& seat_colours = {}) {
     using sim::SeatKind;
     std::vector<const sim::galactic::Seat*> humans, computers;
     for (const auto& seat : seats) {
@@ -140,6 +163,13 @@ template <class FactionOf>
         const std::optional<LanRosterFaction> faction = faction_of(seat.player);
         row.faction = faction ? faction->name : words.player + " " + std::to_string(seat.player);
         if (faction) row.colour = faction->colour;
+        row.faction_colour = row.colour;
+        const auto viewer = std::find_if(seats.begin(), seats.end(), [&](const auto& entry) { return entry.seat_id == local; });
+        if (viewer != seats.end() && viewer->player == seat.player)
+            if (const auto own = seat_colours.find(seat.seat_id); own != seat_colours.end()) {
+                row.colour = own->second;
+                row.match_colour = true;
+            }
     };
     for (const auto* seat : humans) {
         LanRosterRow row;
@@ -166,6 +196,15 @@ template <class FactionOf>
     return rows;
 }
 
+// The lines the list draws (owner 12-03): the rows grouped by faction (`presentation::ui::roster_group_lines`, keyed by the faction's
+// player): a faction held by several rows is one faction line (name and chip once) with its players listed under it by name.
+[[nodiscard]] inline std::vector<presentation::ui::RosterLine> lan_roster_lines(const std::vector<LanRosterRow>& rows) {
+    std::vector<sim::galactic::PlayerId> keys;
+    keys.reserve(rows.size());
+    for (const auto& row : rows) keys.push_back(row.player);
+    return presentation::ui::roster_group_lines(keys);
+}
+
 // The capture fixture of the list (`--eawr-galactic-roster-fixture N`, N = 1..8): made-up players for the eye sheet of the full
 // roster (long names, every state). Never a session fact; the real list reads the match roster only.
 [[nodiscard]] inline std::vector<LanRosterRow> lan_roster_fixture_rows(const std::size_t count, const LanRosterWords& words) {
@@ -185,8 +224,45 @@ template <class FactionOf>
         row.seat = sim::SeatId{static_cast<std::uint32_t>(index + 1)};
         row.player = static_cast<sim::galactic::PlayerId>(index + 2);
         row.name = samples[index].state == LanRosterState::ai ? words.computer : samples[index].name; row.faction = samples[index].faction; row.colour = samples[index].colour;
+        row.faction_colour = row.colour;
         row.state = samples[index].state; row.you = samples[index].you; row.host = samples[index].host;
         row.human = row.state != LanRosterState::ai;
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+// The named capture fixtures of the grouped list (`--eawr-galactic-roster-fixture-set NAME`), for the eye sheets of co-op
+// grouping. `coop`: the owner's K1203 list (two Rebel humans listed around an Empire human, and an AI faction). `three`: three
+// factions with several humans each, the viewer's own faction with match colours, one waiting, one gone. Never a session fact.
+[[nodiscard]] inline std::vector<LanRosterRow> lan_roster_fixture_set_rows(const std::string_view set, const LanRosterWords& words) {
+    using Rgb = std::array<std::uint8_t, 3>;
+    struct Sample { const char* name; const char* faction; sim::galactic::PlayerId player; Rgb colour; LanRosterState state; bool you, host, own; };
+    const Rgb empire{20, 130, 255}, rebel{200, 40, 40}, underworld{250, 200, 20}, hutt{150, 70, 200};
+    std::vector<Sample> samples;
+    if (set == "coop") {
+        samples = {{"Fordo #2", "Rebel", 3, rebel, LanRosterState::present, false, true, false},
+            {"Fordo #3", "Empire", 2, empire, LanRosterState::present, true, false, false},
+            {"Fordo", "Rebel", 3, rebel, LanRosterState::present, false, false, false},
+            {"Computer", "Underworld", 4, underworld, LanRosterState::ai, false, false, false}};
+    } else if (set == "three") {
+        samples = {{"Commander Whitaker", "Empire", 2, {200, 215, 235}, LanRosterState::present, true, true, true},
+            {"Admiral Bridgewater-Longname-The-Third", "Empire", 2, {255, 120, 60}, LanRosterState::present, false, false, true},
+            {"Guest Pilot", "Rebel", 3, rebel, LanRosterState::waiting, false, false, false},
+            {"Quitter", "Rebel", 3, rebel, LanRosterState::left_quit, false, false, false},
+            {"Dropped Link", "Rebel", 3, rebel, LanRosterState::left_lost, false, false, false},
+            {"Wheeler Dealer", "Underworld", 4, underworld, LanRosterState::present, false, false, false},
+            {"Computer", "Hutt Cartel", 5, hutt, LanRosterState::ai, false, false, false}};
+    }
+    std::vector<LanRosterRow> rows;
+    std::uint32_t seat = 0;
+    for (const auto& sample : samples) {
+        LanRosterRow row;
+        row.seat = sim::SeatId{++seat}; row.player = sample.player;
+        row.name = sample.state == LanRosterState::ai ? words.computer : sample.name;
+        row.faction = sample.faction; row.colour = sample.colour; row.state = sample.state;
+        row.faction_colour = sample.own ? Rgb{20, 130, 255} : sample.colour; row.match_colour = sample.own;
+        row.you = sample.you; row.host = sample.host; row.human = sample.state != LanRosterState::ai;
         rows.push_back(std::move(row));
     }
     return rows;

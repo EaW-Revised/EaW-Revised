@@ -13,17 +13,123 @@
 #include "eawr/platform/ui_files.hpp"
 #ifdef _WIN32
 #include "win_platform.hpp"
+#include <windows.h>
+#include <winternl.h>
 #endif
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace eawr::mods_service {
+#ifdef _WIN32
+namespace {
+struct FolderHandles {
+    std::vector<HANDLE> values;
+    ~FolderHandles() { for (auto handle : values) CloseHandle(handle); }
+};
+
+// Test synchronization only: the named events exist only in the contract test's process.
+void folder_test_pause() {
+    wchar_t name[256]{};
+    const auto n = GetEnvironmentVariableW(L"EAWR_TEST_FOLDER_EVENT", name, 256);
+    if (!n || n >= 256) return;
+    const std::wstring prefix(name, n);
+    const HANDLE reached = OpenEventW(EVENT_MODIFY_STATE, FALSE, (prefix + L"-reached").c_str());
+    const HANDLE resume = OpenEventW(SYNCHRONIZE, FALSE, (prefix + L"-resume").c_str());
+    if (reached && resume) { SetEvent(reached); WaitForSingleObject(resume, 30000); }
+    if (reached) CloseHandle(reached);
+    if (resume) CloseHandle(resume);
+}
+}
+#endif
+std::filesystem::path user_data_folder(const std::filesystem::path& root,
+                                               std::initializer_list<const char*> parts) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (root.empty()) return {};
+    if (!fs::is_directory(root, ec)) {
+        ec.clear();
+        fs::create_directories(root, ec);
+        if (ec || !fs::is_directory(root, ec) || ec) return {};
+    }
+#ifdef _WIN32
+    // Holding every parent without delete sharing prevents it being moved out of the root while a child is created.
+    FolderHandles handles;
+    const auto base = CreateFileW(root.c_str(), FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (base == INVALID_HANDLE_VALUE) return {};
+    handles.values.push_back(base);
+    const auto length = GetFinalPathNameByHandleW(base, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!length) return {};
+    std::wstring resolved(length, L'\0');
+    const auto written = GetFinalPathNameByHandleW(base, resolved.data(), length, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!written || written >= length) return {};
+    resolved.resize(written);
+    auto folder = fs::canonical(fs::path(resolved), ec);
+    if (ec) return {};
+    using NtCreate = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+        PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    const auto create = reinterpret_cast<NtCreate>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile")));
+    if (!create) return {};
+    for (const auto* part : parts) {
+        const auto component = fs::path(part).wstring();
+        UNICODE_STRING name{};
+        name.Buffer = const_cast<PWSTR>(component.c_str());
+        name.Length = static_cast<USHORT>(component.size() * sizeof(wchar_t));
+        name.MaximumLength = name.Length;
+        OBJECT_ATTRIBUTES attributes{};
+        attributes.Length = sizeof(attributes);
+        attributes.RootDirectory = handles.values.back();
+        attributes.ObjectName = &name;
+        attributes.Attributes = OBJ_CASE_INSENSITIVE;
+        IO_STATUS_BLOCK result{};
+        HANDLE child{};
+        constexpr ULONG open_if = 3;
+        constexpr ULONG directory_file = 0x00000001;
+        constexpr ULONG synchronous = 0x00000020;
+        constexpr ULONG open_reparse_point = 0x00200000;
+        if (create(&child, FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   &attributes, &result, nullptr, FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                   open_if, directory_file | synchronous | open_reparse_point, nullptr, 0) < 0) return {};
+        handles.values.push_back(child);
+        FILE_ATTRIBUTE_TAG_INFO info{};
+        if (!GetFileInformationByHandleEx(child, FileAttributeTagInfo, &info, sizeof(info))
+            || (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return {};
+        folder = fs::canonical(folder / part, ec);
+        if (ec) return {};
+        folder_test_pause();
+    }
+#else
+    auto folder = fs::canonical(root, ec);
+    if (ec) return {};
+    for (const auto* part : parts) {
+        const auto child = folder / part;
+        auto status = fs::symlink_status(child, ec);
+        if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found) {
+            ec.clear();
+            fs::create_directory(child, ec);
+            if (ec) return {};
+            status = fs::symlink_status(child, ec);
+        }
+        if (ec || fs::is_symlink(status) || !fs::is_directory(status)) return {};
+        const auto resolved = fs::canonical(child, ec);
+        if (ec || resolved.parent_path() != folder) return {};
+        folder = resolved;
+    }
+#endif
+    return folder;
+}
 namespace {
 using mods::steam::JsonValue;
 using mods::steam::json_quote;
@@ -116,6 +222,124 @@ void refresh(ModelState& m) {
     m.catalog = mods::discover(m.discovery);   // discover() already reads the modinfo files
     m.discovered = true;
 }
+
+// The startup cache is an entire last-completed walk, keyed by every discovery input. A partial
+// walk is never persisted or published over a usable prior catalog.
+std::string startup_key(const mods::DiscoveryInput& input) {
+    std::string key;
+    const auto add = [&](const fs::path& path) {
+        const auto text = path_to_utf8(path.lexically_normal());
+        key += std::to_string(text.size()) + ':' + text;
+    };
+    const auto list = [&](const std::vector<fs::path>& paths) {
+        key += std::to_string(paths.size()) + ';';
+        for (const auto& path : paths) add(path);
+    };
+    list(input.steam_roots);
+    list(input.steam_libraries);
+    key += input.mods_folder ? '1' : '0';
+    if (input.mods_folder) add(*input.mods_folder);
+    list(input.manual_folders);
+    key += std::to_string(input.tree_entry_cap);
+    return key;
+}
+
+fs::path startup_cache_file(const ModelState& m) {
+    const auto folder = content_cache_folder(m.user_data);
+    if (folder.empty()) return {};
+    const auto file = folder.parent_path() / "startup-catalog.json";
+    std::error_code ec;
+    const auto status = fs::symlink_status(file, ec);
+    if (!ec && fs::is_symlink(status)) return {};
+    return file;
+}
+
+bool complete_catalog(const mods::Catalog& catalog) {
+    const auto incomplete = [](const mods::Warning& warning) {
+        return warning.code == mods::codes::workshop_manifest_unreadable || warning.code == mods::codes::tree_walk_incomplete;
+    };
+    if (std::any_of(catalog.warnings.begin(), catalog.warnings.end(), incomplete)) return false;
+    for (const auto& record : catalog.records) {
+        if (std::any_of(record.warnings.begin(), record.warnings.end(), incomplete)) return false;
+        if ((record.state == mods::ModState::installed || record.state == mods::ModState::needs_update)
+            && record.fingerprint.tree.empty()) return false;
+    }
+    return true;
+}
+
+std::optional<mods::Catalog> load_startup_catalog(const ModelState& m, const std::string& key) {
+    const auto file = startup_cache_file(m);
+    if (file.empty()) return std::nullopt;
+    std::error_code ec;
+    const auto size = fs::file_size(file, ec);
+    if (ec || size > 32u * 1024u * 1024u) return std::nullopt;
+    std::ifstream input(file, std::ios::binary);
+    if (!input) return std::nullopt;
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const auto parsed = mods::steam::parse_json(text);
+    if (!parsed || parsed->kind != J::Kind::object) return std::nullopt;
+    const auto* stored_key = parsed->string_member("key");
+    const auto* value = parsed->member("catalog");
+    if (!stored_key || *stored_key != key || !value || value->kind != J::Kind::object) return std::nullopt;
+    auto catalog = mods::catalog_from_json(encode(*value));
+    if (!catalog || !complete_catalog(*catalog)) return std::nullopt;
+    return catalog;
+}
+
+void save_startup_catalog(const ModelState& m, const std::string& key, const mods::Catalog& catalog) try {
+    if (!complete_catalog(catalog)) return;
+    const auto file = startup_cache_file(m);
+    if (file.empty()) return;
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+    if (ec || startup_cache_file(m) != file) return;
+    auto temporary = file;
+    temporary += "." + std::to_string(std::random_device{}()) + ".tmp";
+    if (fs::exists(temporary, ec) || ec) return;
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out << "{\"key\":" << json_quote(key) << ",\"catalog\":" << mods::catalog_to_json(catalog) << '}';
+        out.close();
+        if (!out) { fs::remove(temporary, ec); return; }
+    }
+#ifdef _WIN32
+    const bool replaced = MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    fs::rename(temporary, file, ec);
+    const bool replaced = !ec;
+#endif
+    if (!replaced) fs::remove(temporary, ec);
+} catch (...) { /* A cache write must never make discovery fail. */ }
+
+void discard_startup_refresh(ModelState& m) {
+    if (m.startup_refresh.valid()) {
+        try { (void)m.startup_refresh.get(); } catch (...) { }
+    }
+    m.startup_update_ready = false;
+    m.startup_paging = false;
+    m.startup_needs_fresh = false;
+}
+
+void commit_startup_catalog(ModelState& m, mods::Catalog catalog) {
+        auto previous = m.catalog;
+        for (auto& record : previous.records) record.content = {};
+        const bool changed = mods::catalog_to_json(previous) != mods::catalog_to_json(catalog);
+        m.catalog = std::move(catalog);
+        m.discovered = true;
+        m.startup_needs_fresh = false;
+        save_startup_catalog(m, m.startup_cache_key, m.catalog);
+        m.startup_update_ready = m.startup_update_ready || changed;
+}
+void publish_startup_refresh(ModelState& m) {
+    // Keep an in-flight startup listing on one complete generation, including its cursor pages.
+    if (m.startup_paging) return;
+    if (!m.startup_refresh.valid() || m.startup_refresh.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+        auto catalog = m.startup_refresh.get();
+        if (complete_catalog(catalog)) commit_startup_catalog(m, std::move(catalog));
+    } catch (...) { /* Keep the last complete catalog on a failed refresh. */ }
+}
 const mods::ModRecord* record(const ModelState& m, std::string_view key) {
     const auto it = std::find_if(m.catalog.records.begin(), m.catalog.records.end(), [&](const auto& r) {return r.key == key;});
     return it == m.catalog.records.end() ? nullptr : &*it;
@@ -162,14 +386,8 @@ std::optional<fs::path> profile_path(ModelState& m, const std::string& id) {
     mods::Profile p; p.id = id; p.name = "validation";
     if (mods::validate_profile(p) || m.user_data.empty()) return {};
     std::error_code ec;
-    auto base = fs::weakly_canonical(m.user_data, ec);
-    if (ec) return {};
-    auto folder = base;
-    for (const auto* part : {"mods", "profiles"}) {
-        folder /= part;
-        const auto canonical = fs::weakly_canonical(folder, ec);
-        if (ec || canonical != folder) return {};
-    }
+    const auto folder = user_data_folder(m.user_data, {"mods", "profiles"});
+    if (folder.empty()) return {};
     const auto target = folder / (id + ".json");
     const auto status = fs::symlink_status(target, ec);
     if (!ec && fs::is_symlink(status)) return {};
@@ -268,6 +486,29 @@ std::string profile_rows(const ModelState& m, const mods::Profile& p, bool& ok) 
 ModelState::ModelState() : user_data(launcher::default_user_data_dir()) {
     discovery.steam_roots = mods::native_profile_steam_reader().roots();
 }
+std::optional<Reply> require_fresh_catalog(Service& service) {
+    auto& m = service.model;
+    if (!m.startup_needs_fresh) return std::nullopt;
+    // Publishing during pagination would invalidate its cursor; never authorize with the old page instead.
+    if (m.startup_paging) return Reply::fail(kInvalidParams, "finish the startup catalog listing before validating a launch");
+    try {
+        if (m.startup_refresh.valid()) {
+            try {
+                auto catalog = m.startup_refresh.get(); // Launch decisions wait; display requests do not.
+                if (complete_catalog(catalog)) {
+                    commit_startup_catalog(m, std::move(catalog));
+                    return std::nullopt;
+                }
+            } catch (...) { /* Retry synchronously below. */ }
+        }
+        auto catalog = mods::discover(m.discovery);
+        if (complete_catalog(catalog)) {
+            commit_startup_catalog(m, std::move(catalog));
+            return std::nullopt;
+        }
+    } catch (...) { }
+    return Reply::fail(kInternalError, "a complete mod scan is required before validating a launch");
+}
 namespace {
 std::string install_kind(const fs::path& root) {
     // The shared install search treats validated steamapps/common children as Steam candidates.
@@ -362,6 +603,8 @@ Reply method_game_find(Service& service, const J& params) {
 #endif
         if (root.empty()) diagnostics.push_back({"EAWR-MODS-SVC-0012", "No Forces of Corruption installation found"});
     }
+    discard_startup_refresh(m);
+    m.startup_catalog_active = false;
     service.records().stop();
     m.game_root = root;
     m.discovery.mods_folder.reset();
@@ -378,11 +621,15 @@ Reply method_mods_changes(Service& service, const J& params) {
     const auto* previous = params.member("previous");
     if (previous && previous->kind != J::Kind::string)
         return invalid("previous must be a string");
+    publish_startup_refresh(service.model);
     const auto snapshot = mods::workshop_snapshot(service.model.discovery);
     const bool changed = snapshot.complete && previous && previous->string != snapshot.revision;
     return Reply::ok("{\"revision\":" + json_quote(snapshot.revision)
         + ",\"changed\":" + (changed ? "true" : "false")
-        + ",\"complete\":" + (snapshot.complete ? "true" : "false") + '}');
+        + ",\"complete\":" + (snapshot.complete ? "true" : "false")
+        + (service.model.startup_catalog_active ? std::string(",\"startup_refreshing\":")
+            + (service.model.startup_refresh.valid() ? "true" : "false") : "")
+        + (service.model.startup_update_ready ? ",\"startup_update\":true" : "") + '}');
 }
 Reply method_mods_discover(Service& service, const J& params) {
     auto& m = service.model;
@@ -394,18 +641,81 @@ Reply method_mods_discover(Service& service, const J& params) {
         if (v->kind != J::Kind::boolean) return invalid("walk_trees must be boolean");
         input.walk_trees = v->boolean;
     }
+    discard_startup_refresh(m);
+    m.startup_catalog_active = false;
     m.discovery = std::move(input);
     refresh(m);
+    if (m.discovery.walk_trees) save_startup_catalog(m, startup_key(m.discovery), m.catalog);
     std::vector<std::string> rows;
     // Cache hits only: asking for the discovered records never starts a hashing job (chain.resolve does).
     for (auto& r : m.catalog.records) content_digests(m).apply(r, false);
     for (const auto& r : m.catalog.records) rows.push_back(mods::record_to_json(r));
     return page(m, params, "mods.discover", "records", rows, ",\"warnings\":" + warnings(m.catalog.warnings));
 }
+
+Reply method_mods_startup(Service& service, const J& params) {
+    auto& m = service.model;
+    const auto* start = params.member("start");
+    if (start && start->kind != J::Kind::boolean) return invalid("start must be boolean");
+    if (start && start->boolean) {
+        auto input = m.discovery;
+        input.walk_trees = true;
+        if (!paths(params, "steam_roots", input.steam_roots) || !paths(params, "steam_libraries", input.steam_libraries)
+            || !paths(params, "manual_folders", input.manual_folders)) return invalid("discovery folders must be arrays of absolute paths");
+        discard_startup_refresh(m);
+        m.discovery = std::move(input);
+        m.startup_cache_key = startup_key(m.discovery);
+        auto cached = load_startup_catalog(m, m.startup_cache_key);
+        if (cached) {
+            m.catalog = std::move(*cached);
+            m.discovered = true;
+            m.startup_needs_fresh = true;
+            const auto background_input = m.discovery;
+            const auto test_gate = m.startup_test_gate;
+            try {
+                m.startup_refresh = std::async(std::launch::async, [background_input, test_gate] {
+#ifdef _WIN32
+                    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+                    if (!test_gate.empty()) {
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                        std::error_code ec;
+                        while (fs::exists(test_gate, ec) && !ec && std::chrono::steady_clock::now() < deadline)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    return mods::discover(background_input);
+                });
+            } catch (const std::system_error&) {
+                refresh(m);
+                m.startup_needs_fresh = !complete_catalog(m.catalog);
+                save_startup_catalog(m, m.startup_cache_key, m.catalog);
+            }
+        } else {
+            refresh(m);
+            m.startup_needs_fresh = !complete_catalog(m.catalog);
+            save_startup_catalog(m, m.startup_cache_key, m.catalog);
+        }
+        m.startup_catalog_active = true;
+    }
+    if (!m.discovered || !m.startup_catalog_active) return invalid("startup catalog is not available");
+    std::vector<std::string> rows;
+    for (auto& r : m.catalog.records) {
+        if (m.startup_needs_fresh) r.content = {};
+        else content_digests(m).apply(r, false);
+    }
+    for (const auto& r : m.catalog.records) rows.push_back(mods::record_to_json(r));
+    auto result = page(m, params, "mods.startup", "records", rows, ",\"warnings\":" + warnings(m.catalog.warnings));
+    if (result.error_code.empty())
+        m.startup_paging = result.result.find("\"next_cursor\":null") == std::string::npos;
+    if (!(start && start->boolean) && result.error_code.empty() && result.result.find("\"next_cursor\":null") != std::string::npos)
+        m.startup_update_ready = false;
+    return result;
+}
 Reply method_chain_resolve(Service& service, const J& params) {
     auto& m = service.model;
     const auto* leaf = params.string_member("leaf");
     if (!leaf || leaf->empty()) return invalid("leaf is required");
+    if (auto error = require_fresh_catalog(service)) return *error;
     if (!m.discovered) refresh(m);
     mods::KnownChains known;
     if (const auto* k = params.member("known_chains")) {
@@ -460,6 +770,7 @@ Reply method_chain_resolve(Service& service, const J& params) {
 Reply method_chain_check(Service& service, const J& params) {
     const auto* input = params.member("layers");
     if (!input || input->kind != J::Kind::array) return invalid("layers must be an array of key objects");
+    if (auto error = require_fresh_catalog(service)) return *error;
     std::vector<std::string> layers, accepted;
     for (const auto& layer : input->array) {
         const auto* key = layer.string_member("key");
@@ -539,6 +850,7 @@ Reply method_profile_save(Service& service, const J& params) {
                 return invalid("built-in layers cannot be saved in profiles");
     const auto parsed = mods::profile_from_json(encode(*value));
     if (parsed.error) return failure(*parsed.error);
+    if (!profile_path(service.model, parsed.profile->id)) return invalid("invalid profile id or unsafe profile folder");
     if (const auto locked = refuse_if_locked(service.model, parsed.profile->id)) return *locked;
     service.records().forget_profile(parsed.profile->id);
     if (const auto error = mods::save_profile(service.model.user_data, *parsed.profile)) return failure(*error);
@@ -580,6 +892,7 @@ Reply method_profile_delete(Service& service, const J& params) {
     return Reply::ok("{\"deleted\":true}");
 }
 std::optional<mods::Profile> records_profile(Service& s, const J& params, Reply& error) {
+    if (auto fresh = require_fresh_catalog(s)) { error = std::move(*fresh); return {}; }
     const auto* id = params.string_member("profile");
     if (!id) { error = invalid("profile must be an id"); return {}; }
     J args; args.kind = J::Kind::object; args.keys = {"id"};

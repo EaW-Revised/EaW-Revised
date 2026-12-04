@@ -307,6 +307,9 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
             };
             append_cells(occupation.primary_cells); append_cells(occupation.secondary_cells);
         }
+        // These are forbidden actor centres, already expanded by the actor radius. Ordinary blocked_cells are
+        // physical occupations that the search expands by the moving footprint.
+        std::vector<std::uint32_t> blocked_centres;
         // The planner searches around the blocker's whole body, not just its soldiers' cells (the pair sweep holds at the
         // summed box radii): every cell whose centre lies within the summed radii of the blocker is closed, which is where
         // a body centred on that cell would be held. The actor's own start cell stays open (the planner exempts it).
@@ -324,7 +327,7 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
                         col <= std::min<std::int64_t>(columns - 1, static_cast<std::int64_t>(*cx) + span); ++col) {
                         const Vec2 centre{Fixed::from_raw(col * pitch.raw()), Fixed::from_raw(row * pitch.raw())};
                         if (geo.length(geo.sub(centre, other.position)) < reach)
-                            request.blocked_cells.push_back(static_cast<std::uint32_t>(row * columns + col));
+                            blocked_centres.push_back(static_cast<std::uint32_t>(row * columns + col));
                     }
                 if (!geo.valid) { c.search = LandContactSearch::no_route; return false; }
             }
@@ -336,7 +339,8 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
             const auto goal_x = land_cell_of(request.end.x, pitch, columns);
             const auto goal_y = land_cell_of(request.end.y, pitch, rows);
             const auto goal = goal_x && goal_y ? *goal_y * columns + *goal_x : std::numeric_limits<std::uint32_t>::max();
-            if (std::find(request.blocked_cells.begin(), request.blocked_cells.end(), goal) != request.blocked_cells.end()) {
+            if (std::find(request.blocked_cells.begin(), request.blocked_cells.end(), goal) != request.blocked_cells.end()
+                || std::binary_search(blocked_centres.begin(), blocked_centres.end(), goal)) {
                 // An idle blocker on the destination is not walked round (the base order would only return to the same goal
                 // and circle it): the search fails so that the push runs. A moving blocker gets a side goal.
                 if (!bodies_[blocker].moving) { c.search = LandContactSearch::no_route; return false; }
@@ -371,11 +375,16 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         };
         if (!contact_arena_) contact_arena_ = std::make_unique<LandPathArena>();
         LandPath route;
+        // Try the wider clearance first, as it keeps a route away from a stopped vehicle when space allows.
+        // On the relaxed pass a centre may approach to exactly the summed radii; dynamic occupations stay hard.
+        const auto physical_cells = request.blocked_cells.size();
+        request.blocked_cells.insert(request.blocked_cells.end(), blocked_centres.begin(), blocked_centres.end());
         for (int pass = 0; pass < 2; ++pass) {
+            if (pass != 0) request.blocked_cells.resize(physical_cells);
             charge();
             if (body.maximum_speed <= zero || (!squad.generic_team && squad.maximum_speed <= zero)) continue;
             request.allow_collision_edges = pass != 0;
-            route = LandPathService::plan(grid, *contact_arena_, request);
+            route = LandPathService::plan(grid, *contact_arena_, request, nullptr, blocked_centres);
             if (route.status == LandPathStatus::found && route.nodes.size() > 1) break;
         }
         if (route.status != LandPathStatus::found || route.nodes.size() <= 1) {

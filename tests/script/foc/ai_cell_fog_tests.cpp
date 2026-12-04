@@ -16,6 +16,7 @@
 #include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/sim/tactical/land_session.hpp"
 #include "eawr/skirmish/land_fog.hpp"
+#include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/session.hpp"
 #include "../../skirmish/land_test_support.hpp"
 
@@ -25,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -534,6 +536,123 @@ std::vector<std::int64_t> run_land(const std::size_t workers) {
 
 } // namespace
 
+
+// #9157: a whole-map reveal can be undone. `reveal` at tick 10 and `restore` at tick 20 (the console's `reveal` and `reveal off`)
+// leave the player's own fog: every cell that its revealers hold shows and nothing else does. The scout of unit 1 may be killed
+// at tick 1, which leaves a released cell fading in the run that never revealed.
+struct FogRun {
+    std::vector<std::vector<std::uint8_t>> grids; // the rebel grid after each step
+    std::vector<std::string> hashes;
+    std::vector<std::uint8_t> state; // the fog's canonical bytes after the last step
+    tactical::TacticalReplay replay;
+};
+
+FogRun fog_run(const std::size_t workers, const bool kill_scout, const bool reveal_and_restore) {
+    FogRun out;
+    auto made = tactical::TacticalSession::create(setup(), sensors(), durability(), {}, fog_rules());
+    expect(made.has_value(), "the restore fixture starts");
+    if (!made) return out;
+    auto session = std::make_unique<tactical::TacticalSession>(std::move(made).value());
+    std::uint64_t sequence = 0;
+    if (kill_scout)
+        expect(session->submit(tactical::PlayerCommand{{1, rebel, ++sequence}, {1}, tactical::DamagePayload{units(1000)}}).has_value(),
+            "the kill command submits");
+    if (reveal_and_restore) {
+        expect(session->submit(tactical::PlayerCommand{{10, rebel, ++sequence}, {}, tactical::RevealAllPayload{rebel, false}}).has_value(),
+            "the reveal submits");
+        expect(session->submit(tactical::PlayerCommand{{20, rebel, ++sequence}, {}, tactical::RevealAllPayload{rebel, true}}).has_value(),
+            "the restore submits");
+    }
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    for (int tick = 0; tick < 400; ++tick) {
+        const auto stepped = session->step(executor);
+        expect(stepped.has_value(), "the restore fixture steps");
+        if (!stepped) return out;
+        const auto values = session->fog_cells()->values(0);
+        out.grids.emplace_back(values.begin(), values.end());
+        out.hashes.push_back(stepped.value().state_sha256);
+    }
+    session->fog_cells()->append_state(out.state);
+    out.replay = session->record();
+    return out;
+}
+
+void restore_fog_contracts() {
+    std::vector<std::string> reference_hashes;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const auto never = fog_run(workers, false, false);
+        const auto cycled = fog_run(workers, false, true);
+        const auto killed_never = fog_run(workers, true, false);
+        const auto killed_cycled = fog_run(workers, true, true);
+        if (never.grids.size() != 400 || cycled.grids.size() != 400 || killed_never.grids.size() != 400
+            || killed_cycled.grids.size() != 400) { expect(false, "#9157: the four fog runs complete"); return; }
+        const auto all = [](const std::vector<std::uint8_t>& grid, const std::uint8_t value) {
+            return std::all_of(grid.begin(), grid.end(), [&](const std::uint8_t cell) { return cell == value; });
+        };
+        const auto count = [](const std::vector<std::uint8_t>& grid) {
+            return static_cast<std::size_t>(std::count_if(grid.begin(), grid.end(), [](const std::uint8_t cell) { return cell != 0U; }));
+        };
+        expect(count(never.grids[30]) == 2, "#9157: two scouts hold two cells when nothing is revealed");
+        // Before the reveal the two runs are one world.
+        for (std::size_t tick = 0; tick < 9; ++tick) expect(cycled.grids[tick] == never.grids[tick], "#9157: before the reveal the fog is the ordinary fog");
+        for (std::size_t tick = 13; tick < 20; ++tick) expect(all(cycled.grids[tick], 255), "#9157: the revealed map holds every cell");
+        // The restore leaves what the player's own revealers hold, the same tick: the run that never revealed shows the same fog.
+        for (std::size_t tick = 22; tick < 400; ++tick)
+            expect(cycled.grids[tick] == never.grids[tick], "#9157: a restored fog equals the fog of a run that never revealed");
+        expect(cycled.state == never.state, "#9157: a restored fog's canonical bytes have no reveal block left");
+        // A cell that is still fading in the ordinary run (a killed scout's) is fogged at once: never a cell more than the ordinary fog.
+        for (std::size_t tick = 22; tick < 400; ++tick)
+            for (std::size_t cell = 0; cell < killed_cycled.grids[tick].size(); ++cell)
+                if (killed_cycled.grids[tick][cell] != 0U && killed_never.grids[tick][cell] == 0U) {
+                    expect(false, "#9157: a restore never shows a cell the ordinary fog does not");
+                    break;
+                }
+        expect(killed_cycled.grids[399] == killed_never.grids[399] && count(killed_never.grids[399]) == 1,
+            "#9157: once the fade ends the two runs agree and the surviving scout holds one cell");
+        expect(count(killed_cycled.grids[22]) <= count(killed_never.grids[22]), "#9157: the restore does not add cells");
+        // The restore is a command of the record: it replays byte for byte and a reserved word beyond 0 and 1 is refused.
+        expect(cycled.replay.commands.size() == 2
+            && std::get<tactical::RevealAllPayload>(cycled.replay.commands[1].payload).restore
+            && !std::get<tactical::RevealAllPayload>(cycled.replay.commands[0].payload).restore, "#9157: reveal and restore are recorded");
+        const auto encoded = tactical::write_replay(cycled.replay);
+        expect(encoded.has_value(), "#9157: the restore replay encodes");
+        if (!encoded) return;
+        const auto parsed = tactical::parse_replay(encoded.value());
+        expect(parsed.has_value() && parsed.value().commands == cycled.replay.commands, "#9157: the replay keeps the restore flag");
+        if (!parsed) return;
+        auto replayed = tactical::TacticalSession::from_replay(parsed.value(), sensors(), durability(), {}, fog_rules());
+        expect(replayed.has_value(), "#9157: the restore replay starts");
+        if (!replayed) return;
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        for (std::size_t tick = 0; tick < cycled.hashes.size(); ++tick) {
+            const auto stepped = replayed.value().step(executor);
+            expect(stepped && stepped.value().state_sha256 == cycled.hashes[tick], "#9157: the replay reproduces every world hash");
+        }
+        // The opcode-21 mode word: the one byte that differs between the record with and without the restore flag is the mode word's
+        // low byte (found by encoding both, so no offset is assumed); 0 and 1 parse as reveal and restore, 2 is refused.
+        auto without_restore = cycled.replay;
+        std::get<tactical::RevealAllPayload>(without_restore.commands[1].payload).restore = false;
+        const auto plain = tactical::write_replay(without_restore);
+        expect(plain.has_value() && plain.value().size() == encoded.value().size(), "#9157: the reveal replay encodes at the same size");
+        if (!plain || plain.value().size() != encoded.value().size()) return;
+        std::vector<std::size_t> differing;
+        for (std::size_t index = 0; index < plain.value().size(); ++index)
+            if (plain.value()[index] != encoded.value()[index]) differing.push_back(index);
+        expect(differing.size() == 1 && plain.value()[differing[0]] == 0 && encoded.value()[differing[0]] == 1,
+            "#9157: reveal and restore differ in the mode word only");
+        if (differing.size() != 1) return;
+        auto malformed = encoded.value();
+        malformed[differing[0]] = 2;
+        expect(!tactical::parse_replay(malformed), "#9157: an opcode-21 mode word of 2 is refused");
+        malformed[differing[0]] = 0;
+        const auto as_reveal = tactical::parse_replay(malformed);
+        expect(as_reveal.has_value() && !std::get<tactical::RevealAllPayload>(as_reveal.value().commands[1].payload).restore,
+            "#9157: an opcode-21 mode word of 0 parses as a reveal");
+        if (reference_hashes.empty()) reference_hashes = cycled.hashes;
+        else expect(cycled.hashes == reference_hashes, "#9157: reveal and restore agree on 1/2/4/8 workers");
+    }
+}
+
 int main() {
     std::vector<std::int64_t> land_reference;
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -547,6 +666,7 @@ int main() {
         if (reference.empty()) reference = observed;
         expect(!observed.empty() && observed == reference, "PE-25: the ages are equal on 1, 2, 4 and 8 workers");
     }
+    restore_fog_contracts();
     restart_mid_game();
     for (const std::size_t workers : {1U, 4U}) campaign_setup_station(workers);
     std::cout << "AI cell fog tests: " << failures << " failures\n";

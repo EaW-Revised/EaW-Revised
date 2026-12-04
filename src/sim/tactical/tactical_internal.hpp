@@ -79,7 +79,8 @@ inline constexpr std::uint8_t opcode_script_capture_disable = 53; // Lua Disable
 inline constexpr std::uint8_t opcode_script_targeting_set = 54; // Lua Set_Targeting_Priorities: set index and zero reserved word
 inline constexpr std::uint8_t opcode_debug = 55; // DC-4 #8372: allow-listed engine-only payload under the debug permission (51-54 are Lua batch A)
 inline constexpr std::uint8_t opcode_script_garrison_spawn = 56; // Lua Set_Garrison_Spawn: flag and zero reserved word (51-54 are Lua batch A)
-inline constexpr std::uint8_t max_command_opcode = opcode_script_garrison_spawn;
+inline constexpr std::uint8_t opcode_battle_cheat = 57; // debug console battle verbs: kind, value and type (debug wrapper only)
+inline constexpr std::uint8_t max_command_opcode = opcode_battle_cheat;
 
 [[nodiscard]] core::Diagnostic diagnostic(
     std::string_view code,
@@ -97,7 +98,7 @@ inline constexpr std::uint8_t max_command_opcode = opcode_script_garrison_spawn;
 [[nodiscard]] constexpr bool debug_inner_opcode(const std::uint8_t opcode) noexcept {
     return opcode == 4 || opcode == opcode_credit_grant || opcode == opcode_reveal_all || opcode == opcode_script_invulnerable
         || opcode == opcode_script_create_object || opcode == opcode_script_despawn || opcode == opcode_script_teleport
-        || opcode == opcode_script_change_owner || opcode == opcode_script_teleport_position;
+        || opcode == opcode_script_change_owner || opcode == opcode_script_teleport_position || opcode == opcode_battle_cheat;
 }
 [[nodiscard]] std::size_t command_body_size(const PlayerCommand& command) noexcept;
 

@@ -39,6 +39,14 @@ void test_environment_effect_routes() {
                && planet.material.pass == eawr::presentation::RenderPass::opaque
                && planet.fields.size() == 6,
            "Planet t0 binds two textures and three authored colors under explicit lighting");
+    for (const bool alpha : {false, true}) {
+        const auto shader = space::environment_effect_shader(space::planet_route_id, alpha);
+        for (const std::string_view name : {"BaseTexture", "CloudTexture"}) {
+            expect(shader.find(std::string("uniform sampler2D ") + std::string(name)
+                       + " : filter_linear_mipmap_anisotropic, repeat_enable;") != std::string::npos,
+                   "Planet samplers use viewport-controlled anisotropy in both passes");
+        }
+    }
     expect(std::any_of(planet.fields.begin(), planet.fields.end(), [](const auto& field) {
         return field.name == "CloudScrollRate" && field.disposition == "recorded_not_consumed";
     }), "Planet t0 records its unused cloud scroll field");

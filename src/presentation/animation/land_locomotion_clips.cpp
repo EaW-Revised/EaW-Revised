@@ -11,6 +11,13 @@ float movement_rate(const LandClipInputs& i, float authored) noexcept {
     return std::max(fraction, i.turn_fraction) * multiplier;
 }
 }
+void LandClipInputs::set_linear_speeds(const float world_speed, const float world_maximum, const float land_multiplier,
+    const std::uint32_t logical_fps) noexcept {
+    const float world_units_per_authored_speed = land_multiplier * static_cast<float>(logical_fps);
+    speed = world_speed / world_units_per_authored_speed;
+    maximum_speed = world_maximum / world_units_per_authored_speed;
+}
+
 LandClipChoice select_land_clip(const LandClipInputs& i) noexcept {
     LandClipChoice result;
     if (i.bike) {
@@ -21,8 +28,8 @@ LandClipChoice select_land_clip(const LandClipInputs& i) noexcept {
             return {LandClip::stop, 1, 0.5F, LandStartFrame::zero, false};
         if (i.motion != LandMotion::moving && i.motion != LandMotion::stopping && i.motion != LandMotion::turning) return {};
         const float threshold = i.motion == LandMotion::turning ? 0.0F : 10.0F;
-        const auto desired = i.heading_degrees < -threshold ? LandClip::turn_left :
-            i.heading_degrees > threshold ? LandClip::turn_right :
+        const auto desired = i.heading_degrees > threshold ? LandClip::turn_left :
+            i.heading_degrees < -threshold ? LandClip::turn_right :
             i.motion == LandMotion::turning ? i.active : LandClip::move;
         result.kind = (desired == LandClip::turn_left && i.active == LandClip::turn_right) ||
             (desired == LandClip::turn_right && i.active == LandClip::turn_left) ? LandClip::move : desired;
@@ -55,18 +62,22 @@ LandClipChoice select_land_clip(const LandClipInputs& i) noexcept {
         }
         return {clip, 1, std::min(i.infantry_turn_blend, i.turn_duration), LandStartFrame::zero, false};
     }
+    // LR13-18: the stop clip normally finishes before the standing stance. Until the
+    // sim publishes that gate, settle when neither translation nor turning supplies stride.
+    const bool standing = i.motion == LandMotion::stopped || (i.walk_transition && i.motion == LandMotion::stopping
+        && i.speed <= 0.0F && i.turn_fraction <= 0.0F);
     // UA-04: a member standing still that fired lately plays ATTACK once per shot (0.1 s blend from an attack clip) and
     // otherwise holds ATTACKIDLE (looped); a model without ATTACKIDLE returns to idle when ATTACK has ended.
-    if (i.motion == LandMotion::stopped && i.ticks_since_shot <= land_attack_hold_ticks) {
+    if (standing && i.ticks_since_shot <= land_attack_hold_ticks) {
         const bool in_attack = i.active == LandClip::attack, in_stance = i.active == LandClip::attack_idle;
         if (i.has_attack && (i.ticks_since_shot == 0 || (in_attack && !i.attack_finished)))
             return {LandClip::attack, 1, in_attack || in_stance ? 0.1F : i.attack_blend, LandStartFrame::zero, false};
         if (i.has_attack_idle)
             return {LandClip::attack_idle, 1, in_attack ? 0.1F : i.attack_idle_blend, LandStartFrame::random, true};
     }
-    if (i.motion == LandMotion::stopped && (i.active == LandClip::attack || i.active == LandClip::attack_idle))
+    if (standing && (i.active == LandClip::attack || i.active == LandClip::attack_idle))
         result.blend_seconds = i.attack_idle_blend; // the stance ends: back to idle over the stance blend
-    if (i.motion != LandMotion::moving && i.motion != LandMotion::stopping) return result;
+    if (standing || (i.motion != LandMotion::moving && i.motion != LandMotion::stopping)) return result;
     if (!i.walk_transition && i.speed <= 0 && i.turn_fraction <= 0) return result;
     result.kind = !i.walk_transition && i.spread_out && i.has_crouch ? LandClip::crouch :
         (!i.walk_transition && i.has_walk && i.speed < i.maximum_speed * i.cutoff ? LandClip::walk : LandClip::move);

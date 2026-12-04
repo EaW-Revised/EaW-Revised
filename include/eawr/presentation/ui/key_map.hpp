@@ -43,6 +43,22 @@ inline constexpr KeyMapCommand key_map_table[] = {
 #include "eawr/presentation/ui/key_map_table.inc"
 };
 
+// KM-B3 (#9031 PR 3): whether a row's consumer reads the player's key map, so the row may be edited. The camera scroll
+// rows (69..72) still follow the camera bindings; rows without a consumer are not used by this build. A row the table
+// does not know is not a row (KM-B1).
+inline constexpr std::string_view camera_scroll_consumer = "ST-K3 camera";
+inline constexpr std::string_view key_row_reason_unused = "Not used by this build yet.";
+inline constexpr std::string_view key_row_reason_camera = "The camera scroll keys follow the camera bindings.";
+inline constexpr std::string_view key_row_reason_unknown = "This game has no such key.";
+[[nodiscard]] constexpr bool key_row_editable(const KeyMapCommand& row) noexcept {
+    return row.has_row() && row.has_consumer() && row.consumer != camera_scroll_consumer;
+}
+// Why a row cannot be edited; empty when it can.
+[[nodiscard]] constexpr std::string_view key_row_reason(const KeyMapCommand& row) noexcept {
+    if (key_row_editable(row)) return {};
+    return row.has_consumer() ? key_row_reason_camera : key_row_reason_unused;
+}
+
 [[nodiscard]] std::span<const KeyMapCommand> key_map_commands() noexcept;
 [[nodiscard]] const KeyMapCommand* find_key_command(std::string_view command) noexcept;
 // By editor gadget (`IDC_EDIT_GUARD`); null for IDC_EDIT_IP and any gadget the table does not know (KM-T3, KM-B1).
@@ -111,6 +127,9 @@ enum class BattleKeyAction : std::uint8_t {
     guard,
     waypoint,
     overview,               // TACTICAL_OVERVIEW
+    place_beacon,           // PLACE_BEACON (HCB-12a)
+    toggle_interface,       // TOGGLE_INTERFACE: the command bar and the radar (interface_visibility.hpp)
+    player_list,            // TOGGLE_PLAYER_LIST: the multiplayer roster panel (mp_roster.hpp)
 };
 struct BattleKey final {
     BattleKeyAction action{};
@@ -134,11 +153,23 @@ struct KeyChordCheck final {
     std::string_view holder; // the command that holds the chord (project_key, duplicate)
 };
 // Whether `command` may take `chord` (generalises selection_chord_status). `none` (unbinding) is always ok. Rows without a consumer reserve
-// nothing, so they never cause a duplicate (KM-B3, KM-T6). Taking the chord the command already has is ok.
+// nothing, so they never cause a duplicate (KM-B3, KM-T6). Taking the chord the command already has is ok. `duplicate` is a
+// warning, not a refusal (KM-I6: retail's editor lets two commands share a chord, the lower index fires, KM-S5); the other
+// statuses refuse.
 [[nodiscard]] KeyChordCheck chord_status(const PlayerSettings&, std::string_view command, std::string_view chord) noexcept;
-// Stores `chord` as the command's override after chord_status says ok; an override equal to the project
+// Stores `chord` as the command's override when chord_status says ok or duplicate (KM-I6); an override equal to the project
 // default is erased instead, and `none` stores the unbound override. False (and nothing changed) otherwise.
 bool set_command_key(PlayerSettings&, std::string_view command, std::string_view chord);
+
+// KM-I6: the other command (a table row with a consumer) that answers to the same effective chord as `command`, the lowest
+// index first; empty when none does, or when `command` has no consumer, is unbound or unknown. The page marks both rows.
+[[nodiscard]] std::string_view shared_chord_holder(const PlayerSettings&, std::string_view command) noexcept;
+// The command (a table row with a consumer) whose effective chord is `chord`, the lowest index first; empty when none.
+// SH-01, the build tray and the console use it so a capture never takes a chord a rebound retail row answers to.
+[[nodiscard]] std::string_view retail_holder_of(const PlayerSettings&, const KeyChord& chord) noexcept;
+// The text of a command's effective chord for display; empty for an unbound command, an unknown one, or a row without a
+// consumer that has no override (the page does not advertise a key that does nothing, KM-B3).
+[[nodiscard]] std::string effective_key_text(const PlayerSettings&, std::string_view command);
 
 // KM-M2: drops every retail-command override from `draft` (all pages). Project keys (SELECT_OWN_*, the build
 // tray, the console) and the camera preset stay. Returns how many overrides were dropped.

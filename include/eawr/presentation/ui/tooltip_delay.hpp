@@ -45,6 +45,10 @@ inline constexpr std::int32_t tooltip_delay_reset_ms = 500;
     return delay_ms > 0 ? static_cast<std::uint64_t>(delay_ms) : 0U;
 }
 
+[[nodiscard]] constexpr std::int32_t selected_tooltip_delay_ms(const std::int32_t authored_ms, const bool enabled) noexcept {
+    return enabled ? authored_ms : 0;
+}
+
 // The Godot `gui/timers/tooltip_delay_sec` value.
 [[nodiscard]] constexpr double tooltip_delay_seconds(const std::int32_t delay_ms) noexcept {
     return static_cast<double>(tooltip_delay_gate_ms(delay_ms)) / 1000.0;

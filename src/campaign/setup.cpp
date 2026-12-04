@@ -460,7 +460,7 @@ core::Result<gc::FleetTypeTraits> CampaignSetupPlan::resolve_fleet_type(gc::Type
 namespace {
 
 core::Result<void> plan_fiscal_setup(const data::galactic::GalacticData& data, const CampaignSetupOptions& options, const auto* campaign,
-    auto& model, auto& fiscal_setup) {
+    auto& model, auto& fiscal_setup, core::LoadNoteBuffer& notes) {
     const auto* cap = data.constant("Credit_Cap_Per_Planet");
     if (!cap || !cap->number) return invalid<void>("missing Credit_Cap_Per_Planet", campaign->file);
     fiscal_setup = gc::FiscalSetup{*cap->number, *options.fiscal_players, {}};
@@ -481,8 +481,14 @@ core::Result<void> plan_fiscal_setup(const data::galactic::GalacticData& data, c
     if (maximum_bonus || maximum_penalty || curve) {
         if (!maximum_bonus || !maximum_bonus->number || !maximum_penalty || !maximum_penalty->number || !curve)
             return invalid<void>("incomplete WGEP-07/63 income constants", campaign->file);
-        auto points = gc::parse_income_curve(curve->text);
+        auto points = gc::parse_income_curve(curve->text, true);
         if (!points) return core::Result<void>::failure(points.error());
+        if (std::adjacent_find(points.value().begin(), points.value().end(),
+            [](const auto& a, const auto& b) { return a.x == b.x; }) != points.value().end()) {
+            campaign_load_note(&notes, "EAWR-LOAD-1238", nullptr, "GameConstants", "Political_Income_Curve",
+                "stable authored-order ties (project fallback)", "tie order unverified (WGEP-63/U-03)",
+                core::LoadCategory::unknown_degrade, core::LoadAction::accepted);
+        }
         auto& rules = fiscal_setup->contributions.emplace();
         rules.maximum_alignment_bonus = *maximum_bonus->number;
         rules.maximum_alignment_penalty = *maximum_penalty->number;
@@ -952,7 +958,7 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
             return invalid<CampaignSetupPlan>("galaxy model has missing or duplicate planet names", campaign->file);
     }
     if (options.fiscal_players) {
-        if (auto phase = plan_fiscal_setup(data, options, campaign, model, plan.fiscal_); !phase)
+        if (auto phase = plan_fiscal_setup(data, options, campaign, model, plan.fiscal_, load_buffer); !phase)
             return core::Result<CampaignSetupPlan>::failure(phase.error());
         normalize_campaign_fiscal(*plan.fiscal_, plan.galaxy_.planets.size(), load_buffer, campaign->name);
     }

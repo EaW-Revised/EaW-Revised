@@ -42,6 +42,8 @@
 // pure function of its inputs. Loading rules are in docs/unit-data.md.
 namespace eawr::units {
 
+struct ScriptTypeNames;
+
 // The #64 scan list in its unit-table order: stations, ships, the squadrons
 // the lobby or the fleet places, then the SK-23 spawned squadrons. Craft are
 // reached through squadron composition.
@@ -504,9 +506,10 @@ struct LoadInput final {
     std::string space_map; // WHZ-01: load effective profiles for this map's actual placed types
     // SSU-09: also load the declared game object types the mounted scripts name to Find_Object_Type (after the closure).
     bool script_named_types{true};
-    // SSU-09: the scan's names (script_type_names) when the caller has already scanned the same mounted corpus; null = the
-    // loader scans. The space-entry campaign load keeps the names for its battles (#8454).
-    const std::vector<std::string>* scanned_script_names{};
+    // SSU-09: the scan (script_type_names) when the caller has already scanned the same mounted corpus; null = the loader
+    // scans. The space-entry campaign load keeps the names for its battles (#8454). The loader loads `names`, then (#9138)
+    // the `candidates` the catalog declares as game object types.
+    const ScriptTypeNames* scanned_script_names{};
 };
 
 // Fails only when an input is missing (no catalog or filesystem); every data

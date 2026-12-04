@@ -772,6 +772,10 @@ HudHeroFrame hero_frame(const data::ui::ShellAnchors& shell, const data::ui::Com
     return out;
 }
 
+std::size_t hero_frame_variant(const HudHeroFrame& frame, const std::size_t count) noexcept {
+    return frame.meshes.empty() || count == 0 ? 0 : std::min(count - 1, frame.meshes.size() - 1);
+}
+
 ShellPlacement hero_frame_placement(const ReferenceSpace& space, const HudHeroFrame& frame, const double edge_inset,
                                     const double top_inset, const bool left_edge) {
     // The frame is a manual shell around its centred origin: its caller supplies the translation.

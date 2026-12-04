@@ -214,7 +214,7 @@ def generate(game_root: Path, mod_roots: list[Path], output: Path) -> dict[str, 
     profiles = [collect_profile(corpus, profile) for profile in PROFILES]
     payload: dict[str, Any] = {
         "derivation": {
-            "pan_speed": "lerp(Tactical_Min_Scroll_Speed, Tactical_Max_Scroll_Speed) on the normalised distance; derived, pending timed original measurement",
+            "pan_speed": "Tactical_Max_Scroll_Speed x 0.03 x distance / 100 per second for a held key (debug-build scroll law); the minimum enters only the edge penetration weighting",
             "pitch_no_spline": "below Pitch_Zoom_Begin_Fraction blend Pitch_When_Zoomed_In to Pitch_Default, otherwise Pitch_Default + Pitch_Per_Zoom_Unit * (t - max(begin, 0)), clamped to [Pitch_Min, Pitch_Max]",
             "pitch_spline": "Use_Splines=yes evaluates Pitch_Spline piecewise-linearly and supersedes Pitch_Min/Pitch_Max; derived, pending original capture",
             "spline_format": "flat numeric sequence read two at a time as (zoom fraction, value); ',' and ' ' separators are interchangeable",

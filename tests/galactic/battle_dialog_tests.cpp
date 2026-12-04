@@ -9,6 +9,17 @@
 using namespace eawr;
 int main() {
     using namespace viewer::galactic;
+    {
+        using presentation::ui::PixelRect;
+        const PixelRect left{10, 10, 20, 10}, right{50, 10, 20, 10};
+        const auto inside = spectate_button_rect(left, right, left, {0, 0, 80, 60}, 5);
+        assert(inside.x == 30 && inside.y == 25 && inside.width == 20 && inside.height == 10);
+        const auto outside = spectate_button_rect(left, right, left, {0, 0, 80, 25}, 0);
+        assert(outside.x == 30 && outside.y == 27.5 && outside.width == 20 && outside.height == 10);
+        const PixelRect fallback{50, 10, 12, 8};
+        const auto from_auto = spectate_button_rect(left, fallback, fallback, {0, 0, 80, 60}, 0);
+        assert(from_auto.width == 12 && from_auto.height == 8 && from_auto.x == 32);
+    }
     BattleDialogView view; view.involved = view.choice_ready = view.auto_allowed = true;
     view.planet = "Example";
     const auto pending_text = [](std::string_view key) {
@@ -35,7 +46,7 @@ int main() {
         assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_PENDING 12");
         assert(battle_join_caption(join, 0, join_text) == "TEXT_EAWR_BATTLE_JOIN Alpha");
         assert(battle_join_caption(join, 1, join_text) == "TEXT_EAWR_BATTLE_JOIN Beta");
-        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_BATTLE_STAY_OUT"); // the third join button (owner 12-01: "Spectate")
+        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_SPECTATE"); // the third join button (owner 12-01: "Spectate")
         assert(battle_join_enabled(join, false) && !battle_join_enabled(join, true));
         join.join_allowed = false; assert(!battle_join_enabled(join, false));
         join.join_allowed = true; join.phase = BattleDialogPhase::progress; assert(!battle_join_enabled(join, false));

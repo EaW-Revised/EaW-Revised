@@ -272,11 +272,7 @@ core::Result<void> BoundedTacticalController::advance(const TacticalStep& step) 
     auto state = solve(constants_, live_zoom.value());
     if (!state) return core::Result<void>::failure(state.error());
     state.value().distance = distance.value();
-    const float fraction = (distance.value() - constants_.distance_min)
-        / (constants_.distance_max - constants_.distance_min);
-    state.value().pan_speed = constants_.tactical_min_scroll_speed
-        + (constants_.tactical_max_scroll_speed - constants_.tactical_min_scroll_speed)
-            * fraction;
+    state.value().pan_speed = pan_speed_at_distance(constants_, distance.value());
     auto yaw = apply_rotate(constants_, yaw_degrees_, step.yaw_mouse_units);
     if (!yaw || !std::isfinite(yaw.value())) return invalid();
     state.value().yaw_degrees = yaw.value();
@@ -301,18 +297,17 @@ core::Result<void> BoundedTacticalController::advance(const TacticalStep& step) 
     const float modifier = step.pan_speed_scale
         * (step.pan.push_scroll ? constants_.push_scroll_speed_modifier : 1.0F);
     const float start_scale = state_.pan_speed * modifier;
-    const float goal_fraction = (goal.value().distance - constants_.distance_min)
-        / (constants_.distance_max - constants_.distance_min);
-    const float goal_speed = constants_.tactical_min_scroll_speed
-        + (constants_.tactical_max_scroll_speed - constants_.tactical_min_scroll_speed)
-            * goal_fraction;
+    const float goal_speed = pan_speed_at_distance(constants_, goal.value().distance);
     const float goal_scale = goal_speed * modifier;
     if (!std::isfinite(start_scale) || !std::isfinite(goal_scale)) return invalid();
+    // A request is a fraction of the maximum speed (a penetration-weighted edge): it keeps its size up to one, and only a
+    // diagonal beyond one is brought back to one so two keys never pan faster than one along an axis.
+    const float unit = std::max(length, 1.0F);
     const PanDisplacement desired_start = length > 0.0F
-        ? PanDisplacement{step.pan.x * start_scale / length, step.pan.y * start_scale / length}
+        ? PanDisplacement{step.pan.x * start_scale / unit, step.pan.y * start_scale / unit}
         : PanDisplacement{};
     const PanDisplacement desired_goal = length > 0.0F
-        ? PanDisplacement{step.pan.x * goal_scale / length, step.pan.y * goal_scale / length}
+        ? PanDisplacement{step.pan.x * goal_scale / unit, step.pan.y * goal_scale / unit}
         : PanDisplacement{};
     // CAMIN-REL-1: the deceleration factor is a per-frame divisor, not seconds
     // of coast; the release time comes from it at the reference frame time.

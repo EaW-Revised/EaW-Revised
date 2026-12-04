@@ -67,7 +67,7 @@ void BattleInput::begin_placement(const sim::tactical::TypeId type, LiveSessionV
     if (!live.reinforcement_allowed() || !ledger
         || std::find(ledger->pool.begin(), ledger->pool.end(), type) == ledger->pool.end()) return;
     cancel_special_target("reinforcement placement");
-    beacon_targeting_ = false;
+    beacon_gate_.cancel();
     cancel_ability_target("reinforcement placement");
     if (auto* orders = live.order_input()) orders->cancel_mode();
     placing_ = type;

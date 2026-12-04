@@ -587,6 +587,20 @@ multiplies base RGB by this colour only under base-texture alpha. Normal-texture
 alpha is a separate specular mask. Noncolourising shell, girders and glow
 materials retain their authored appearance.
 
+**Capture hologram (debug build)** (legacy EAWR-9390): besides the model colourisation, the capture service
+(and the relationship-change callback) writes the same capture
+colour, with alpha 1.0, into the `Color` parameter of every sub-mesh whose shader name starts with
+`MeshAdditive` (prefix compare; each object's hologram shaders are made unique at init), and, for
+sub-meshes whose shader starts with `MeshAdditiveOffset`, `UVOffset` = (0, fill / 2, 0, 0). The fill is
+the transition toward the target owner, one minus it toward neutral; the last service of a transition
+writes it with the transition back at zero, so a point that ended owned shows 0 and one that ended neutral
+shows 1. Both are written only while a transition runs (and the colour when relationships change), so a
+point nobody has touched keeps its authored hologram. The shader and parameter names are the engine's
+constants, not XML tags: the BFC satellite pad `Turret_Space_Buildpad.ALO` has `Glow`, `Light` and `Holo`
+sub-meshes on `MeshAdditive.fx`, which is why its emblem takes the capturing faction's colour. Viewer:
+`GodotRenderer::set_unit_hologram` feeds the existing capture colour and
+`ui::capture_hologram_fill` to the `MeshAdditive*` family's per-instance uniforms.
+
 **Bar tints (debug build):** the tactical bracket service (the world health and shield
 bars) sets every bar's colour to opaque white in every game mode and takes their hue from the
 bar textures; no owner or player colour reaches it, so our health and shield bars stay

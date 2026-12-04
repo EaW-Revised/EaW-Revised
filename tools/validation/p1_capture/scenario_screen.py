@@ -7,7 +7,8 @@
 check matches named screens (template crops in a manifest.json directory, the format
 foc_capture.py's menu templates use) against an Airtest response's client image and prints
 one JSON line; exit 0 only when every expected screen matches and no refused screen does.
-cut records a new template from a verified response; templates hold game pixels, so the
+cut records a new template from a verified response; rect uses the 1280x720 reference
+coordinates, while the manifest records the source client size. Templates hold game pixels, so the
 directory must be an ignored one (refused inside a tracked folder by the caller's -Templates
 rule, and never committed). sheet tiles the frames of an interval capture with their time
 labels for an eye check.
@@ -24,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from foc_capture import client_image, read, stage_fraction  # noqa: E402
+from foc_capture import client_image, read, reference_client_size, stage_fraction  # noqa: E402
 
 
 def match(response: Path, templates: Path, names: list[str]) -> dict:
@@ -50,13 +51,19 @@ def image_scores(image: Path, templates: Path, names: list[str]) -> dict:
     scores = {}
     with Image.open(image) as frame:
         screen = frame.convert("RGB")
-    if screen.size != (1280, 720):
-        raise ValueError(f"frame {image} is {screen.size}, not the 1280x720 client")
+    expected_size = screen.size
+    from foc_capture import CLIENT_SIZES
+    if expected_size not in CLIENT_SIZES:
+        raise ValueError(f"unsupported FoC client size {expected_size}")
+    if screen.size != expected_size:
+        raise ValueError(f"frame {image} is {screen.size}, not the {expected_size} client")
+    if expected_size != (1280, 720):
+        screen = screen.resize((1280, 720), Image.Resampling.LANCZOS)
     for name in names:
         if name.startswith("_") or name not in manifest:
             raise ValueError(f"screen {name!r} has no template in {templates / 'manifest.json'}")
         entry = manifest[name]
-        x, y, width, height = template_rect(manifest, entry)
+        x, y, width, height = template_rect(manifest, entry, expected_size)
         with Image.open(templates / entry["file"]) as template:
             expected = np.asarray(template.convert("RGB"), dtype=np.int16)
         area = np.asarray(screen.crop((x, y, x + width, y + height)), dtype=np.int16)
@@ -80,10 +87,14 @@ def cut(response: Path, templates: Path, name: str, rect: list[int], threshold: 
         raise ValueError("rect must lie inside the 1280x720 client")
     templates.mkdir(parents=True, exist_ok=True)
     manifest_path = templates / "manifest.json"
+    source_size = reference_client_size(response)
     manifest = read(manifest_path) if manifest_path.exists() else {
-        "_geometry": {"coordinate_space": "client", "size": [1280, 720]}}
+        "_geometry": {"coordinate_space": "client", "size": [1280, 720],
+                      "source_size": list(source_size)}}
     if manifest.get("_geometry", {}).get("coordinate_space") != "client":
         raise ValueError("cut writes only client-geometry template manifests")
+    if tuple(manifest["_geometry"].get("source_size", [1280, 720])) != source_size:
+        raise ValueError("template source size differs from observed client size")
     with client_image(response) as screen:
         crop = screen.crop((x, y, x + width, y + height))
         crop.save(templates / f"{name}.png")

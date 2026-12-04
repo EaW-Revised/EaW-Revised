@@ -48,6 +48,12 @@ using replay_detail::Reader;
     std::vector<EntityId>& disabled_garrisons,
     const std::uint16_t length);
 
+core::Result<void> parse_extension_garrison_marked(
+    Reader& reader,
+    const std::string_view logical_path,
+    std::vector<EntityId>& marked_garrisons,
+    const std::uint16_t length);
+
 [[nodiscard]] core::Result<void> parse_extension_free_garrison(
     Reader& reader,
     const std::string_view logical_path,
@@ -121,6 +127,7 @@ using replay_detail::Reader;
     const std::uint32_t header_size,
     const bool extensions,
     std::vector<EntityId>& disabled_garrisons,
+    std::vector<EntityId>& marked_garrisons,
     std::vector<UnitState>& carriers,
     std::uint32_t& object_turn_count);
 
@@ -145,6 +152,7 @@ using replay_detail::Reader;
     TacticalReplay& replay,
     const std::uint64_t unit_count,
     std::vector<EntityId>& disabled_garrisons,
+    std::vector<EntityId>& marked_garrisons,
     std::vector<UnitState>& carriers);
 
 [[nodiscard]] core::Result<void> parse_squadrons(

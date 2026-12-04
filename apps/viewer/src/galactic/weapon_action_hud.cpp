@@ -93,7 +93,7 @@ void GalacticMode::State::close_weapon_action() {
     // A live menu retracts through its queued typed cancellation, never a local-only close (WGCH-148 keeps
     // the submitted command distinct: closing never withdraws one already queued).
     if (!weapon_menu.fixture && game && weapon_menu.facts && weapon_menu.facts->preparation) {
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
             sim::galactic::CancelGalacticAbility{weapon_menu.facts->actor, weapon_menu.facts->preparation}, {}});
         ++submitted_orders;
     }
@@ -106,7 +106,7 @@ void GalacticMode::State::choose_weapon_action(std::size_t index) {
         // Live acceptance queues the host's exact prepared capability; execution re-resolves everything.
         const auto& live = weapon_menu.facts->hack->live_prepared;
         if (!game || !live) return;
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::ExecutePreparedAbility{*live}, {}});
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::ExecutePreparedAbility{*live}, {}});
         ++submitted_orders;
     }
     // WGCH-66/148: controlled acceptance records prepared actor/planet/price,

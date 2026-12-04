@@ -28,7 +28,7 @@ const GalaxyPlayer* player_row(const GalaxyFacts& facts, const gc::PlayerId id) 
 }
 std::string player_name(const GalaxyFacts& facts, const gc::PlayerId id) {
     const auto* row = player_row(facts, id);
-    return row != nullptr && !row->faction.empty() ? row->faction : "p" + std::to_string(id);
+    return faction_echo({id, row != nullptr && !row->faction.empty() ? row->faction : facts.empty_faction_label});
 }
 std::string planet_name(const GalaxyFacts& facts, const gc::PlanetId id) {
     const auto found = std::find_if(facts.planets.begin(), facts.planets.end(), [id](const auto& row) { return row.id == id; });
@@ -86,7 +86,7 @@ GalaxyResult run_owner(const ParseResult& parsed, const GalaxyFacts& facts) {
     const auto planet = static_cast<gc::PlanetId>(*parsed.values[0].id);
     const auto player = static_cast<gc::PlayerId>(*parsed.values[1].id);
     if (player_row(facts, player) == nullptr) return bad_argument();
-    return queued("TEXT_EAWR_CONSOLE_GC_OWNER", "owner " + planet_name(facts, planet) + " " + player_name(facts, player),
+    return queued("TEXT_EAWR_CONSOLE_GC_OWNER", "owner " + planet_name(facts, planet) + " -> " + player_name(facts, player),
         {gc::encode_debug_verb(gc::DebugPlanetOwnerArgs{planet, player})});
 }
 
@@ -151,11 +151,8 @@ std::vector<Name> GalaxyNames::names(const ArgumentType type) const {
     switch (type) {
     case ArgumentType::faction:
         names.push_back({"me", "me", facts_.me});
-        for (const auto& player : facts_.players) {
-            names.push_back({"p" + std::to_string(player.id), "p" + std::to_string(player.id), player.id});
-            names.push_back({std::to_string(player.id), std::to_string(player.id), player.id});
-            if (!player.faction.empty()) names.push_back({player.faction, player.faction, player.id});
-        }
+        for (const auto& player : facts_.players)
+            names.push_back(faction_hints({{player.id, player.faction.empty() ? facts_.empty_faction_label : player.faction}}).front());
         break;
     case ArgumentType::planet:
         if (facts_.here) names.push_back({"here", planet_name(facts_, *facts_.here), *facts_.here});
@@ -194,7 +191,7 @@ GalaxyResult execute_galaxy_line(const std::string_view line, const GalaxyFacts&
     const auto parsed = parse_arguments(*command, args, names);
     if (!parsed.error.empty()) {
         std::string suggestions;
-        for (const auto& suggestion : parsed.suggestions) { if (!suggestions.empty()) suggestions += ' '; suggestions += suggestion.name; }
+        for (const auto& suggestion : parsed.suggestions) { if (!suggestions.empty()) suggestions += ' '; suggestions += suggestion.faction_hint ? suggestion.display : suggestion.name; }
         return refuse(parsed.error, std::move(suggestions));
     }
     if (command->name == "money") return run_money(parsed, facts);

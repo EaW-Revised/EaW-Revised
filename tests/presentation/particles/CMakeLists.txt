@@ -20,6 +20,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         render_proxy_tests.cpp
         render_stream_tests.cpp
         render_submission_tests.cpp
+        hero_glow_tests.cpp
         "${EAWR_ROOT}/src/core/diagnostic.cpp"
         "${EAWR_ROOT}/src/presentation/animation/animation.cpp"
         "${EAWR_ROOT}/src/presentation/particles/alo_particles.cpp"
@@ -29,6 +30,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "${EAWR_ROOT}/src/presentation/particles/render_plan.cpp"
         "${EAWR_ROOT}/src/presentation/particles/render_stream.cpp"
         "${EAWR_ROOT}/src/presentation/particles/effect_registry.cpp"
+        "${EAWR_ROOT}/src/presentation/particles/hero_glow.cpp"
     )
     add_executable(
         map_attachment_owner_tests
@@ -88,6 +90,7 @@ else()
         render_proxy_tests.cpp
         render_stream_tests.cpp
         render_submission_tests.cpp
+        hero_glow_tests.cpp
         # L1.3: the viewer's engine-free lane parts (the parked thread, its guard window and the exit-code contracts).
         "${PROJECT_SOURCE_DIR}/apps/viewer/src/particle_lane.cpp"
         "${PROJECT_SOURCE_DIR}/apps/viewer/src/particle_workers.cpp")

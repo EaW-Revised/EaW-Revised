@@ -62,6 +62,9 @@ class PlanetHudRuntime(unittest.TestCase):
             x, y, w, h = label["rect"]
             if not label["visible"] or x < 0 or y < 0 or x + w >= width or y + h >= height:
                 continue
+            # The opaque Game Paused banner and Resume button cover the top rows: a name under them shows no glyph.
+            if y + h < 72:
+                continue
             rgb = label["colour"]
             pixels = [pixel for row in rows[int(y):int(y + h + 1)]
                       for pixel in row[int(x):int(x + w + 1)]]
@@ -137,28 +140,41 @@ class PlanetHudRuntime(unittest.TestCase):
                     self.assertEqual(planet["faction"], "Rebel")
                     self.assertEqual(retail_facts[identity]["owner"], planet["owner"])
 
-    def test_optional_planet_name_backing_changes_the_name_pixels(self):
+    def test_name_glyphs_have_the_originals_solid_one_pixel_outline(self):
+        # GHUD-S66 / WGUI-96: the text builder puts the largest coverage of the eight neighbouring texels around every
+        # glyph pixel, so a name over a bright backdrop is ringed in solid black, not a soft, partly covered edge.
         from tests.presentation.renderer.space_map_test_support import decode_png
-        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-name-backing-"))
-        settings = directory / "settings.cfg"
-        images = []
-        for enabled in (0, 1):
-            settings.write_text(f"eawr-settings 1\ngameplay.planet_name_backing={enabled}\n", encoding="utf-8")
-            data, capture = self.capture("Sandbox_Equal_Footing_Empire", "--eawr-settings-file", str(settings))
-            images.append((data, decode_png(capture.read_bytes())[2]))
-        plain, backed = images
-        labels = [row for row in plain[0]["hud"]["labels"] if row["visible"] and row["rect"][0] > 0
-                  and row["rect"][1] > 0 and row["rect"][0] + row["rect"][2] < 1280
-                  and row["rect"][1] + row["rect"][3] < 720]
-        self.assertTrue(labels)
-        changed = 0
-        for label in labels:
+        data, capture = self.capture("Sandbox_Equal_Footing_Empire")
+        width, height, rows = decode_png(capture.read_bytes())
+        luma = lambda pixel: 0.299 * pixel[0] + 0.587 * pixel[1] + 0.114 * pixel[2]
+        checked = 0
+        ratios = []
+        for label in data["hud"]["labels"]:
             x, y, w, h = map(int, label["rect"])
-            for py in range(y, y + h):
-                for px in range(x, x + w):
-                    if sum(backed[1][py][px][:3]) + 15 < sum(plain[1][py][px][:3]):
-                        changed += 1
-        self.assertGreater(changed, 20, "the opt-in must visibly darken the name backdrop")
+            x0, y0, x1, y1 = x - 3, y - 3, x + w + 4, y + h + 4
+            if not label["visible"] or x0 < 0 or y0 < 0 or x1 >= width or y1 >= height:
+                continue
+            rgb = label["colour"]
+            ink = {(px, py) for py in range(y0, y1) for px in range(x0, x1)
+                   if all(abs(rows[py][px][channel] - rgb[channel]) <= 16 for channel in range(3))}
+            if len(ink) < 20:
+                continue
+            near = {(px + dx, py + dy) for px, py in ink for dx in (-1, 0, 1) for dy in (-1, 0, 1)} - ink
+            ring = [rows[py][px] for px, py in near if x0 <= px < x1 and y0 <= py < y1]
+            far = [rows[py][px] for py in range(y0, y1) for px in range(x0, x1)
+                   if (px, py) not in ink and (px, py) not in near]
+            ink_luma = luma(rgb)
+            # Over a dark backdrop a missing outline cannot be told apart: only brighter surroundings count.
+            if not far or sum(map(luma, far)) / len(far) < 0.3 * ink_luma:
+                continue
+            # The same measure on the main-branch build is 0.00 here (a soft edge at 0.3 to 0.6 of the ink), on the
+            # retail frames 0.7 to 0.8 (glyph edges that are only partly covered keep some of the ring grey). A name under
+            # an opaque HUD panel shows no ring, so the middle name decides, not each one.
+            ratios.append(sum(luma(pixel) <= 0.25 * ink_luma for pixel in ring) / len(ring))
+            checked += 1
+        ratios.sort()
+        self.assertGreaterEqual(checked, 1, "no name over a bright backdrop to check")
+        self.assertGreaterEqual(ratios[len(ratios) // 2], 0.45, f"the outline is not solid black: {ratios}")
 
     def test_name_sits_right_of_the_planet_on_its_centre_row(self):
         # GHUDL-15 / WGUI-96: the name is left justified at one authored X
@@ -210,6 +226,20 @@ class PlanetHudRuntime(unittest.TestCase):
                 self.assertLessEqual(hero[0]["rect"][0], other["rect"][0], f"hero icons lead the row: {icons}")
         self.assertFalse(any(icon["visible"] and icon["kind"] in ("effect_6", "effect_7")
                              for icon in data["hud"]["status_icons"]))
+
+    def test_name_draws_over_the_status_icons_of_its_planet(self):
+        # The original draws a planet's name over its hero medal (the medal sits under the last letters of a centred name).
+        # Overlays draw in sibling order, so the name label must come after every effect icon of the same planet.
+        data, _ = self.capture("Sandbox_Equal_Footing_Empire")
+        labels = {label["planet"]: label for label in data["hud"]["labels"]}
+        checked = 0
+        for icon in data["hud"]["status_icons"]:
+            if "sibling_index" not in icon or icon["planet"] not in labels or not icon["visible"]:
+                continue
+            checked += 1
+            self.assertGreater(labels[icon["planet"]]["sibling_index"], icon["sibling_index"],
+                               f"the name is drawn over the status icon: {icon}")
+        self.assertGreater(checked, 0, "at least the home planet's hero icon is checked")
 
     def test_weather_icons_follow_the_third_map_filter(self):
         # #2987 / WGFI-1: every planet's weather icon shows only while the third filter bit is on, below-left of the

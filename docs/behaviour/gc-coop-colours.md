@@ -25,7 +25,7 @@
   policy applied, so a seat that leaves the battle turns inactive on every peer at the same tick.
 - Input: the battle's controller policy (a seat's `binding.player` is the battle side it fights for), the faction look of each side
   (`Color`, `No_Colorization_Color`, the co-op list) and the battle teams.
-- Output: the hull tint, unit icon frame and minimap blip colour of each human seat (and allied AI seat) of the VIEWER's own battle
+- Output: the chip colour of each human seat in the galaxy map's Players list (the viewer's own side shows the same colours as its battle; every other row keeps the faction colour), and the hull tint, unit icon frame and minimap blip colour of each human seat (and allied AI seat) of the VIEWER's own battle
   side (`gc_side_colours`) (legacy EAWR-8355) (legacy EAWR-8359) (legacy EAWR-8822).
 
 ## Rules
@@ -44,7 +44,7 @@ GCC-01). The side's colours come from the side faction's data; a joiner's home f
 | GCC-01 | Every enemy keeps its faction's own colour-off look, whatever the list says, on hull, icon frame and minimap. The main player of the viewer's side (GCC-08) takes the faction's COLOURED main team colour, the Factions.xml `Color` (Rebels: red), never a list entry; a faction without `Color` keeps the colour-off look. Only the other humans on the viewer's side (mates and joiners) take a list entry. | project (legacy EAWR-8355), owner correction 11-25 (legacy EAWR-8359) |
 | GCC-02 | The list of the side's faction applies (a joiner draws from the joined faction's list). Entry n is the n-th mate: the faction's own human mates in slot order (GCC-08), then joiners by seat ID, then the side's AI seats, then allied AI of other factions on its team. | project (legacy EAWR-8359) |
 | GCC-08 | The main player is the player at position 1 in the faction's lobby slot: the faction's active human seats ordered by lobby slot (the lobby's seat order, sealed into the roster), then seat ID (a co-op seat admitted mid-campaign joins behind the faction's players). Never the host and never the local seat, so every peer shows the same main player. Positions 2, 3... are the mates of GCC-02. When the first player leaves (its seat turns inactive), the next player becomes the first and takes the main colour; the rest move up one mate rank. A unit with no recorded controller counts as the main player's. | owner decision 11-25 (legacy EAWR-8359) |
-| GCC-03 | Absent list, empty list, or a mate past the end of a shorter list: that mate takes the built-in shade family of the faction's colour-off colour (`No_Colorization_Color`) (legacy EAWR-8355), as before this tag existed. | project (legacy EAWR-8359) |
+| GCC-03 | Absent list, empty list, or a mate past the end of a shorter list: that mate takes a FREE colour of the multiplayer lobby palette (the GameConstants `MP_Color_*` colours retail gives each lobby player): at least a minimum CIELAB distance from every colour in play (the look of every other faction of the match, the faction's first colour, earlier mates), the one nearest in hue to the faction's first colour, not near another faction's look; the colour farthest from them when all are; then, with no free colour or no palette to read, the built-in shade family of the faction's colour-off colour (`No_Colorization_Color`) (legacy EAWR-8355). It is one colour per player for the whole match, the same in the galaxy Players list and in every battle: docs/ui/gc-mate-colours.md. | project (legacy EAWR-8359), owner rule 12-02 |
 | GCC-07 | A unit follows its controlling seat: a gift re-tints it by GCC-01..03 and GCC-08 to the receiver's colour (main: team colour; mate: its entry or shade; enemy: colour-off look); a change of main player (GCC-08) re-tints the same way. | project (legacy EAWR-8355) (legacy EAWR-8359) |
 | GCC-04 | Each entry is 3 or 4 integers 0-255 (R G B [A]); the alpha is ignored. | project (legacy EAWR-8359) |
 | GCC-05 | Load check: a list is rejected whole when an entry is not a colour, when there are more than 7 entries, when two entries repeat the same RGB, or when an entry equals the faction's own `Color` or `No_Colorization_Color`. The diagnostic (`EAWR-UI-0331`) names the faction and the file, and that faction then uses GCC-03. Other factions are unaffected. | project (legacy EAWR-8359) |
@@ -59,6 +59,7 @@ GCC-01). The side's colours come from the side faction's data; a joiner's home f
   host in the 1st mate's colour.
 - GCC-C5: the first player leaves mid-battle: on every peer the second turns to the faction's `Color`, the third to the 1st mate's colour, and their units with
   them.
+- GCC-C6: a red faction with no list (Republic at War, `Color` 252 1 1) against a blue faction: the second human wears orange (237 149 78), the third brown, the fourth yellow, from the palette; before this the second was a pale red (253 77 77) that could not be told from the first player's red (docs/ui/gc-mate-colours.md).
 - GCC-C2: a list of `5 5 5` and `5 5 5 255` is rejected (GCC-05); the faction's mates take shades.
 
 ## Unknowns

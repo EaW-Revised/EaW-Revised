@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/data/retail_values.hpp"
+#include "eawr/presentation/ui/layout.hpp"
 
 #include <array>
 #include <cstdint>
@@ -15,6 +16,20 @@
 #include <optional>
 
 namespace eawr::viewer::galactic {
+
+// Position the extra join choice using the authored join and backdrop rectangles.
+// When the shell has no authored stacked gap, one quarter of the button height is our fallback.
+[[nodiscard]] inline presentation::ui::PixelRect spectate_button_rect(const presentation::ui::PixelRect& left,
+    const presentation::ui::PixelRect& right, const presentation::ui::PixelRect& source,
+    const presentation::ui::PixelRect& back, const double authored_gap) {
+    const auto gap = authored_gap > 0 ? authored_gap : source.height * 0.25;
+    const auto centre = ((left.x + left.width / 2) + (right.x + right.width / 2)) / 2;
+    const auto bottom = std::max(left.y + left.height, right.y + right.height);
+    presentation::ui::PixelRect result{centre - source.width / 2, bottom + gap, source.width, source.height};
+    if (result.y + result.height > back.y + back.height || result.x < back.x || result.x + result.width > back.x + back.width)
+        result.y = back.y + back.height + gap;
+    return result;
+}
 
 enum class BattleDialogPhase { hidden, choice, progress, summary };
 // join_first / join_second: the local seat joins the player team (the default side) or the other side (D11). stay_out: the
@@ -212,7 +227,7 @@ inline std::string battle_join_caption(const BattleDialogView& view, std::size_t
 }
 // The caption of the third join button.
 inline std::string battle_stay_out_caption(const std::function<std::string(std::string_view)>& text) {
-    return text("TEXT_EAWR_BATTLE_STAY_OUT");
+    return text("TEXT_EAWR_SPECTATE");
 }
 // D11: a join button is live while the seat's join is open and nothing was sent yet.
 inline bool battle_join_enabled(const BattleDialogView& view, bool submitted) {

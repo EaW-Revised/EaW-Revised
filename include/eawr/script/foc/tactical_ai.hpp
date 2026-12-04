@@ -29,6 +29,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <set>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -491,10 +492,24 @@ struct AiHintObject {
     sim::math::Quat rotation{sim::math::identity_quat()};
 };
 
+// L-55 (#8532): a campaign battle's GlobalValue registry continues the campaign's, one store per game. The campaign owner
+// implements this link; the battle's AI host reads the seed at a fresh start and publishes its registry whenever it can
+// have changed (after the start, after a restore, after a service that wrote it); the owner writes the last published
+// registry back into the campaign's at the child-ending barrier.
+class CampaignGlobals {
+public:
+    using Values = std::map<std::string, authoritative::Value>;
+    virtual ~CampaignGlobals() = default;
+    // The campaign's registry as the battle starts fresh (a restored battle has its own saved registry).
+    [[nodiscard]] virtual Values seed() const = 0;
+    virtual void publish(Values battle) = 0;
+};
+
 struct AiSetup {
     // #3780: selects the goal mode, plan directory, templates and freestore tag; space is the default.
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space};
     AiContent content;
+    std::shared_ptr<const std::set<std::string>> sfx_event_names;
     std::vector<AiPlayer> players; // every session player
     AiPerception perception;
     std::uint64_t seed{};
@@ -520,6 +535,8 @@ struct AiSetup {
     std::function<std::optional<numeric::LuaNumber>(std::string_view, sim::tactical::PlayerId)> evaluate_in_galactic_context;
     // FD-71: owned authoritative scoring, distinct from the derived results view.
     std::shared_ptr<authoritative::TacticalScoring> scoring;
+    // L-55 (#8532): set for a campaign battle; never saved, never part of the closure hash or a replay input.
+    std::shared_ptr<CampaignGlobals> campaign_globals;
     // Optional fixture/controller admission boundary in completed simulation ticks.
     // Omitted players run immediately; admitted control never changes the world clock.
     std::map<sim::tactical::PlayerId, std::uint64_t> player_ai_start_ticks;

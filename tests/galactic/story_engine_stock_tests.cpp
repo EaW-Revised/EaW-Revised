@@ -133,17 +133,19 @@ void plots_per_faction(const Installed& installed) {
         "the Underworld plot starts after one second (its intro goal record), then Tyber, Bossk, Urai Fen, IG-88 and Silri");
     st::EconomyNotice tech;
     tech.kind = st::Economy::tech_level; tech.value = 3;
+    // Events released by one tech level fire in the sub-plot's walk order (WST-99/100), not in file order.
     must(engine.notify(rebel, tech));
-    expect_granted(engine.take_triggered(), (Names{"Han_Solo_Team", "Sundered_Heart", "Obi_Wan_Team", "Rogue_Squadron_Space",
-        "Home_One", "Yoda_Team"}), "Rebel tech 3 releases Han and the Sundered Heart, Obi-Wan and Rogue Squadron, Home One and Yoda");
+    // Order expectations are regression pins from WST-99, not observed retail vectors.
+    expect_granted(engine.take_triggered(), (Names{"Sundered_Heart", "Han_Solo_Team", "Obi_Wan_Team", "Rogue_Squadron_Space",
+        "Home_One", "Yoda_Team"}), "Rebel tech 3 releases the Sundered Heart and Han, Obi-Wan and Rogue Squadron, Home One and Yoda");
     must(engine.notify(empire, tech));
-    expect_granted(engine.take_triggered(), (Names{"Boba_Fett_Team", "General_Veers_Team", "Accuser_Star_Destroyer"}),
-        "Empire tech 3 releases Boba Fett, Veers and the Accuser");
+    expect_granted(engine.take_triggered(), (Names{"General_Veers_Team", "Boba_Fett_Team", "Accuser_Star_Destroyer"}),
+        "Empire tech 3 releases Veers, Boba Fett and the Accuser");
     tech.value = 5;
     must(engine.notify(empire, tech));
     expect_granted(engine.take_triggered(), (Names{"Arc_Hammer", "Admonitor_Star_Destroyer"}), "Empire tech 5 releases the Arc Hammer and the Admonitor");
     must(engine.notify(rebel, tech));
-    expect_granted(engine.take_triggered(), (Names{"Garm_Bel_Iblis_Team", "Luke_Skywalker_Jedi_Team"}), "Rebel tech 5 releases Garm and Luke");
+    expect_granted(engine.take_triggered(), (Names{"Luke_Skywalker_Jedi_Team", "Garm_Bel_Iblis_Team"}), "Rebel tech 5 releases Luke and Garm");
     must(engine.notify(underworld, tech));
     expect(engine.take_triggered().empty(), "the Underworld plot has no tech events");
 }

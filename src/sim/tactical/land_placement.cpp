@@ -158,6 +158,50 @@ LandPlacement land_find_open_position(const LandOccupancy& occupancy, const Land
     return placement;
 }
 
+std::optional<math::Vec2> land_nearest_zone_position(const LandOccupancy& occupancy,
+    const LandZones& zones, const math::Vec2 from, const math::Vec2 desired) {
+    const auto& terrain = occupancy.terrain();
+    const auto spacing = terrain.spacing();
+    const auto width = terrain.width(), height = terrain.height();
+    const auto fx = land_cell_of(from.x, spacing, width), fy = land_cell_of(from.y, spacing, height);
+    const auto gx = land_cell_of(desired.x, spacing, width), gy = land_cell_of(desired.y, spacing, height);
+    if (!fx || !fy || !gx || !gy) return std::nullopt;
+    const auto origin = zones.zone_of(*fy * width + *fx);
+    if (origin == 0) return std::nullopt;
+    if (zones.zone_of(*gy * width + *gx) == origin) return desired;
+
+    // WLPA-100: the debug build visits the two horizontal edges in opposite pairs, then the vertical edges.
+    // Its strict distance comparison keeps the first of equally distant candidates.
+    for (std::int64_t ring = 1; ring < 30; ++ring) {
+        std::optional<math::Vec2> best;
+        Fixed best_distance;
+        const auto candidate = [&](const std::int64_t x, const std::int64_t y) {
+            if (x < 0 || y < 0 || x >= width || y >= height) return false;
+            const math::Vec2 point{land_cell_centre(static_cast<std::uint32_t>(x), spacing),
+                land_cell_centre(static_cast<std::uint32_t>(y), spacing)};
+            if (const auto playable = terrain.playable_centre(point.x, point.y); playable && !*playable) return false;
+            if (zones.zone_of(static_cast<std::uint32_t>(y) * width + static_cast<std::uint32_t>(x)) == origin) {
+                Fixed dx, dy, distance;
+                if (math::try_subtract(point.x, from.x, dx) && math::try_subtract(point.y, from.y, dy)
+                    && math::try_length({dx, dy}, distance) && (!best || distance < best_distance)) {
+                    best = point; best_distance = distance;
+                }
+            }
+            return true;
+        };
+        for (auto offset = -ring; offset <= ring; ++offset) {
+            static_cast<void>(candidate(static_cast<std::int64_t>(*gx) + offset, static_cast<std::int64_t>(*gy) + ring));
+            static_cast<void>(candidate(static_cast<std::int64_t>(*gx) - offset, static_cast<std::int64_t>(*gy) - ring));
+        }
+        for (auto offset = -ring + 1; offset < ring; ++offset) {
+            static_cast<void>(candidate(static_cast<std::int64_t>(*gx) + ring, static_cast<std::int64_t>(*gy) + offset));
+            static_cast<void>(candidate(static_cast<std::int64_t>(*gx) - ring, static_cast<std::int64_t>(*gy) - offset));
+        }
+        if (best) return best;
+    }
+    return std::nullopt;
+}
+
 Fixed land_formation_width(const std::uint32_t count, const Fixed largest_extent, const Fixed area_sum) noexcept {
     if (count == 0) return {};
     if (count == 1) return largest_extent;

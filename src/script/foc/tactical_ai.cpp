@@ -225,8 +225,21 @@ public:
         host_->view = build_view(world, *world.snapshot(), nullptr, hint_rows_);
         host_->world = &world;
         host_->snapshot = world.snapshot();
-        // L-55: the scorer's start writes are in the registry before the first object script runs.
+        // L-55: a campaign battle starts from the campaign's registry (#8532); the scorer's start writes follow. Both are
+        // in the registry before the first object script runs.
+        if (host_->setup.campaign_globals) {
+            std::vector<authoritative::ScriptCommand> seeded;
+            for (auto& [key, value] : host_->setup.campaign_globals->seed()) {
+                authoritative::ScriptCommand write;
+                write.sequence = seeded.size();
+                write.verb = std::string(authoritative::global_value_command);
+                write.arguments = {Value::text(key), std::move(value)};
+                seeded.push_back(std::move(write));
+            }
+            commit_scoring_globals(std::move(seeded), world.completed_tick());
+        }
         commit_scoring_globals(std::exchange(scoring_seed_, {}), world.completed_tick());
+        publish_campaign_globals();
         std::uint64_t sequence = 0;
         const sim::InlineExecutor executor;
         auto prepared = service_objects(executor, host_, scripts, sequence,
@@ -295,6 +308,7 @@ public:
         if (goals_) {
             const std::vector<std::uint8_t> state(native.begin(), native.end());
             if (auto restored = goals_->restore_tactical_native(state, content, scripts); !restored) return restored;
+            publish_campaign_globals(); // #8532: the campaign owner keeps the restored battle registry
         }
         if (host_->setup.scoring) {
             if (auto restored = host_->setup.scoring->load(scoring); !restored) return restored;
@@ -309,6 +323,8 @@ public:
         host_->script_service_active.store(false, std::memory_order_relaxed);
         report.commands.insert(report.commands.end(), std::make_move_iterator(turn_report_.commands.begin()),
             std::make_move_iterator(turn_report_.commands.end()));
+        report.presentation.insert(report.presentation.begin(), std::make_move_iterator(turn_report_.presentation.begin()),
+            std::make_move_iterator(turn_report_.presentation.end()));
         report.diagnostics.insert(report.diagnostics.end(), std::make_move_iterator(turn_report_.diagnostics.begin()),
             std::make_move_iterator(turn_report_.diagnostics.end()));
         report.loads.insert(report.loads.end(), turn_report_.loads.begin(), turn_report_.loads.end());
@@ -343,6 +359,9 @@ public:
         object_diagnostics_.clear();
         if (goals_) {
             if (auto serviced = goals_->after_service(report); !serviced) return serviced;
+            // #8532: the registry changed in this tick (a scorer or script write): the campaign owner keeps the new one.
+            // The write log is only read here in a battle, so taking it also keeps it from growing.
+            if (!goals_->take_global_writes().empty()) publish_campaign_globals();
         }
         if (host_->setup.journal && !host_->setup.journal->costs.empty()) {
             auto& cost = host_->setup.journal->costs.back();
@@ -612,6 +631,14 @@ private:
         goals_->commit_global_values(report);
         scoring_notes_.insert(scoring_notes_.end(), std::make_move_iterator(report.load_notes.begin()),
             std::make_move_iterator(report.load_notes.end()));
+    }
+
+    // L-55 (#8532): hands a campaign battle's registry to the campaign owner, which writes it back when the battle ends.
+    void publish_campaign_globals() {
+        if (!goals_ || !host_->setup.campaign_globals) return;
+        CampaignGlobals::Values values;
+        for (const auto& [key, scalar] : goals_->globals()) values.emplace(key, ai::Engine::global_value_of(scalar));
+        host_->setup.campaign_globals->publish(std::move(values));
     }
 
     HostPtr host_;

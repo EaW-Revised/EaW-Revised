@@ -7,6 +7,7 @@
 #include <optional>
 #include <string_view>
 #include <variant>
+#include <string>
 #include <vector>
 
 // S-19: activation-time normalization only. A successful plan is not proof
@@ -65,6 +66,10 @@ struct DefaultState final { Field field; Literal literal; };
 // Canonical initial device baselines, never an implicit reset between passes.
 // The caller composes ordered passes/cleanup with the established baseline.
 [[nodiscard]] std::vector<DefaultState> render_defaults(bool depth_attachment);
+// The field's stable lowercase name, for diagnostics and evidence.
+[[nodiscard]] std::string_view field_name(Field field) noexcept;
+// A literal as short text (enum names, true/false, numbers), for diagnostics and evidence.
+[[nodiscard]] std::string literal_text(const Literal& literal);
 [[nodiscard]] std::vector<DefaultState> sampler_defaults();
 
 // Descriptor indices remain borrowed identities; retain the EffectView and its

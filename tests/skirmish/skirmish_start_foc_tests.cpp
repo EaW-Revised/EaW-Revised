@@ -901,6 +901,8 @@ void foc_start(const std::filesystem::path& fixtures) {
         std::cerr << eawr::core::format_diagnostic(inputs.error()) << '\n';
         return;
     }
+    expect(inputs.value().sfx_event_names && inputs.value().sfx_event_names->contains("GUI_TEXT_HINT_SFX"),
+        "TL-05 installed: the stock GUI text hint sound is in the frozen identity set");
     foc_difficulty_binding(inputs.value(), tables.value());
     foc_hint_objects(filesystem.value(), catalog.value().catalog, tables.value());
     expect(inputs.value().placements.size() == 58, "SK-01: 58 placement records");

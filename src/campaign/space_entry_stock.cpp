@@ -247,6 +247,7 @@ void mark_script_lookup_types(units::UnitTables& raw, const std::optional<units:
     if (!scanned) return;
     std::set<std::string> wanted;
     for (const auto& name : scanned->names) wanted.insert(key(name));
+    for (const auto& name : scanned->candidates) wanted.insert(key(name)); // #9138: the loader loaded the declared ones
     raw.script_named.clear();
     for (const auto& unit : raw.units) if (wanted.contains(key(unit.id))) raw.script_named.push_back(unit.id);
     std::sort(raw.script_named.begin(), raw.script_named.end());
@@ -480,7 +481,7 @@ core::Result<platform::PreparedCampaignBattle> load_standalone_space_replay(
     scene::VfsAssetCache cache(filesystem);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
     const auto scanned = script_lookup_scan(filesystem, load);
-    if (scanned) load.scanned_script_names = &scanned->names;
+    if (scanned) load.scanned_script_names = &*scanned;
     load.model = cache.access().model; load.types = metadata.source_types; load.obstacles = metadata.source_obstacles;
     auto raw = units::load_unit_tables(load);
     if (!raw) return Result::failure(raw.error());
@@ -850,7 +851,7 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     scene::VfsAssetCache cache(filesystem);
     units::LoadInput load; load.campaign_scene = true; load.catalog = &catalog; load.filesystem = &filesystem;
     const auto scanned = script_lookup_scan(filesystem, load);
-    if (scanned) load.scanned_script_names = &scanned->names;
+    if (scanned) load.scanned_script_names = &*scanned;
     load.types.assign(load_types.begin(), load_types.end());
     load.obstacles.assign(obstacles.begin(), obstacles.end());
     impl->replay_source.types = load.types; impl->replay_source.obstacles = load.obstacles;
@@ -883,6 +884,8 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
     // Model facts store (G1): a model the store knows is answered from its record (bones, collision meshes) and is neither
     // read, hashed nor decoded; any other model goes through the preparation exactly as before and is recorded for the next
     // Start. A multiplayer content contract never reads or writes the store: those models are decoded from verified bytes.
+    // The model file hashes (the same store, kind 3) follow the same rule.
+    if (plan.mode() == CampaignSetupMode::multiplayer) preparation_models->set_file_hash_cache_enabled(false);
     platform::ModelFactsScope facts(filesystem, [&](const std::string_view path) { return preparation_models->model(path); },
         plan.mode() != CampaignSetupMode::multiplayer);
     const auto facts_lookup = facts.lookup();
@@ -1570,7 +1573,7 @@ core::Result<void> StockSpaceEntry::decorate_result(const ConflictRecord& record
     return core::Result<void>::success();
 }
 core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const ConflictRecord& record, GalacticParentQuery parent_query,
-    std::shared_ptr<script::foc::AiJournal> journal) const {
+    std::shared_ptr<script::foc::AiJournal> journal, std::shared_ptr<script::foc::CampaignGlobals> globals) const {
     if (!record.tactical.skirmish) return fail<script::foc::PreparedAiSession>("unresolved AI scene");
     const auto map = impl_->maps.find(record.tactical.skirmish->map);
     if (map == impl_->maps.end()) return fail<script::foc::PreparedAiSession>("AI map was not prepared");
@@ -1600,6 +1603,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     setup.journal = std::move(journal);
     setup.xml = impl_->ai_xml;
     setup.evaluate_in_galactic_context = std::move(parent_query);
+    setup.campaign_globals = std::move(globals); // L-55 (#8532): the battle continues the campaign's registry
     setup.galactic_planets.assign(impl_->planets.begin(), impl_->planets.end());
     std::sort(setup.galactic_planets.begin(), setup.galactic_planets.end());
     configure_space_ai(setup, record);
@@ -1626,12 +1630,14 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
     return script::foc::prepare_session(setup, modules.value());
 }
 SpaceEntryScriptServices space_entry_script_services(std::shared_ptr<const StockSpaceEntry> provider, GalacticParentQueryFactory parent_query,
-    std::shared_ptr<script::foc::AiJournal> journal) {
+    std::shared_ptr<script::foc::AiJournal> journal, std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals) {
     struct State { GameSession::ChildConfigurator bind; };
     auto state = std::make_shared<State>();
     SpaceEntryScriptServices services;
-    services.scripts = [provider = std::move(provider), state, parent_query = std::move(parent_query), journal = std::move(journal)](const ConflictRecord& record) {
-        auto prepared = provider->prepare_ai(record, parent_query ? parent_query(record) : GalacticParentQuery{}, journal);
+    services.scripts = [provider = std::move(provider), state, parent_query = std::move(parent_query), journal = std::move(journal),
+        globals = std::move(globals)](const ConflictRecord& record) {
+        auto prepared = provider->prepare_ai(record, parent_query ? parent_query(record) : GalacticParentQuery{}, journal,
+            globals ? globals() : std::shared_ptr<script::foc::CampaignGlobals>{});
         if (!prepared) return core::Result<script::authoritative::ScriptScheduler>::failure(prepared.error());
         state->bind = std::move(prepared.value().bind);
         return core::Result<script::authoritative::ScriptScheduler>::success(std::move(prepared.value().scripts));

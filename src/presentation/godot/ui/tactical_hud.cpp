@@ -1,5 +1,8 @@
 #include "tactical_hud_internal.hpp"
+#include "eawr/presentation/ui/ping_arrow.hpp"
+#include <limits>
 
+#include "eawr/presentation/ui/interface_visibility.hpp"
 #include "eawr/presentation/ui/movie_letterbox.hpp"
 
 namespace eawr::presentation::godot_backend {
@@ -88,15 +91,37 @@ void TacticalHud::set_gift(const bool policy, const bool enabled, const std::vec
         return;
     }
     const auto& look = definition->second;
-    if (look.stock_art && state.shell.order_buttons.empty()) {
+    // #9260: the stock Gift control draws as the active mod's kit push button (Button_Left/Middle/Right and the Push_Button
+    // font role, the set the dialog buttons use). Authored EawrHud.xml art stays the mod's own override. A mod without the
+    // kit skin falls back to the command-bar blank, with one EAWR-UI-0791.
+    const auto kit_ready = [&](const Vector2 size) {
+        if (!look.stock_art || !state.kit_theme) return false;
+        if (state.gift_theme.is_null() || state.gift_theme_size != size) {
+            state.gift_theme = state.kit_theme(size);
+            state.gift_theme_size = size;
+            if (state.gift_button) state.gift_button->set_theme(state.gift_theme);
+            if (state.gift_scroll) state.gift_scroll->set_theme(state.gift_theme);
+        }
+        return state.gift_theme.is_valid() && state.gift_theme->has_icon("Button_Middle", "EawrUi");
+    };
+    if (!state.gift_button) {
+        const bool kit = kit_ready(state.hud->get_size());
+        if (look.stock_art && !kit && !state.gift_kit_warning) {
+            state.warn("EAWR-UI-0791", "gift control: the mod has no kit push-button art; using the command-bar blank");
+            state.gift_kit_warning = true;
+        }
+        state.gift_look = kit ? "kit" : look.stock_art ? "stock" : "authored";
+    } else if (std::string_view(state.gift_look) == "kit") kit_ready(state.hud->get_size());
+    const bool kit_look = std::string_view(state.gift_look) == "kit";
+    if (!kit_look && look.stock_art && state.shell.order_buttons.empty()) {
         if (!state.gift_dock_warning) state.warn("EAWR-UI-0790", "gift control stock art is unavailable");
         state.gift_dock_warning = true;
         if (state.gift_button) state.gift_button->hide();
         if (state.gift_scroll) state.gift_scroll->hide();
         return;
     }
-    const auto& normal_name = look.stock_art ? state.shell.order_buttons.front().blank : look.normal;
-    if (state.command_texture(normal_name, "gift normal", true).is_null()) {
+    const auto& normal_name = look.stock_art ? (state.shell.order_buttons.empty() ? look.normal : state.shell.order_buttons.front().blank) : look.normal;
+    if (!kit_look && state.command_texture(normal_name, "gift normal", true).is_null()) {
         if (!state.gift_dock_warning) state.warn("EAWR-UI-0790", "gift control normal texture is unavailable", normal_name);
         state.gift_dock_warning = true;
         state.gift_open = false;
@@ -110,6 +135,11 @@ void TacticalHud::set_gift(const bool policy, const bool enabled, const std::vec
     state.gift_viewport = state.hud->get_size();
     const auto make_button = [&](Control* parent) {
         auto* button = memnew(EawrHudButton);
+        if (kit_look) {
+            button->set_kit_face(memnew(EawrUiButton));
+            parent->add_child(button);
+            return State::GiftCell{button, nullptr, {}};
+        }
         if (look.stock_art && !state.shell.order_buttons.empty()) {
             const auto& stock = state.shell.order_buttons.front();
             const auto blank = state.command_texture(stock.blank, "gift command blank");
@@ -129,12 +159,20 @@ void TacticalHud::set_gift(const bool policy, const bool enabled, const std::vec
         label->set_horizontal_alignment(HORIZONTAL_ALIGNMENT_CENTER);
         label->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
         label->set_clip_text(true);
-        label->add_theme_color_override("font_color", Color(1, 1, 1));
-        label->add_theme_color_override("font_outline_color", Color(0, 0, 0));
-        label->add_theme_constant_override("outline_size", 2);
-        if (state.fonts) label->add_theme_font_override("font", state.fonts->font(state.card_face));
+        // The kit's push-button text style (font, size, colour, outline) when the hud carries the skin; no colour of our own.
+        const auto style = kit_text_style(*state.hud, "Push_Button");
+        if (style.font.is_valid()) {
+            label->add_theme_font_override("font", style.font);
+            if (style.size > 0) label->add_theme_font_size_override("font_size", style.size);
+            label->add_theme_color_override("font_color", style.top);
+            label->add_theme_constant_override("outline_size", style.outline ? static_cast<int>(style.outline_pixels) : 0);
+        } else if (state.fonts) label->add_theme_font_override("font", state.fonts->font(state.card_face));
         button->add_child(label);
         return State::GiftCell{button, label, {}};
+    };
+    const auto set_caption = [](State::GiftCell& cell, const String& value) {
+        if (cell.label) { if (cell.label->get_text() != value) cell.label->set_text(value); }
+        else cell.button->set_kit_text(value);
     };
     if (!state.gift_button) {
         auto cell = make_button(state.hud);
@@ -142,7 +180,8 @@ void TacticalHud::set_gift(const bool policy, const bool enabled, const std::vec
         state.gift_button->set_name("gift");
         const data::ui::TextDatabase empty;
         data::ui::TextLookup lookup(state.text_database ? *state.text_database : empty);
-        cell.label->set_text(text(data::ui::to_utf8(lookup.text(look.caption))));
+        set_caption(cell, text(data::ui::to_utf8(lookup.text(look.caption))));
+        if (kit_look) state.gift_button->set_theme(state.gift_theme);
         state.gift_button->set_tooltip_text(text(data::ui::to_utf8(lookup.text(look.tooltip))));
         state.gift_button->set_action([this] {
             auto& current = *state_;
@@ -154,6 +193,7 @@ void TacticalHud::set_gift(const bool policy, const bool enabled, const std::vec
         state.gift_scroll = memnew(ScrollContainer);
         state.gift_scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
         state.gift_scroll->set_z_index(1);
+        if (kit_look) state.gift_scroll->set_theme(state.gift_theme);
         state.hud->add_child(state.gift_scroll);
         state.gift_list = memnew(Control);
         state.gift_list->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
@@ -233,7 +273,9 @@ void TacticalHud::set_gift(const bool policy, const bool enabled, const std::vec
     state.gift_button->set_hit_rect({{}, size});
     if (look.stock_art) state.gift_button->set_special_disabled(!state.gift_enabled);
     else state.gift_button->set_disabled(!state.gift_enabled);
-    state.gift_button->set_modulate(state.gift_enabled ? Color(1, 1, 1) : Color(0.5F, 0.5F, 0.5F));
+    state.gift_button->sync_kit_face();
+    // The kit's disabled art and caption already dim the button; the other looks darken it.
+    state.gift_button->set_modulate(state.gift_enabled || kit_look ? Color(1, 1, 1) : Color(0.5F, 0.5F, 0.5F));
     state.gift_button->show();
     const Vector2 recipient_size(static_cast<float>(look.list_width) * scale, static_cast<float>(look.row_height) * scale);
     // The dock check guarantees the whole list (rows and gap) fits above the button, so it needs no height clamp.
@@ -264,7 +306,7 @@ void TacticalHud::set_gift(const bool policy, const bool enabled, const std::vec
         auto& cell = state.gift_cells[i];
         cell.seat = state.gift_recipients[i].seat;
         const String name = text(state.gift_recipients[i].name);
-        if (cell.label->get_text() != name) cell.label->set_text(name);
+        set_caption(cell, name);
         cell.button->set_tooltip_text(name);
         cell.button->set_name(String("gift_to_") + String::num_uint64(cell.seat.value));
         cell.button->set_position({0, static_cast<float>(i) * row_pitch});
@@ -305,10 +347,11 @@ void TacticalHud::refresh_gift_layout() {
     if (!watch.commit()) return;
     set_gift(state.gift_policy, state.gift_enabled, state.gift_recipients);
 }
-void TacticalHud::set_beacon(const bool enabled, const bool targeting) {
+void TacticalHud::set_beacon(const bool enabled, const bool targeting, const double cooldown) {
     if (auto* button = state_->beacon_button) {
         button->set_special_disabled(!enabled);
         button->set_order_selected(targeting);
+        button->set_cooldown(cooldown);
     }
 }
 void TacticalHud::set_movie_mode(const bool on, const bool immediate) {
@@ -353,7 +396,7 @@ void TacticalHud::advance_script_fade(const double delta) {
 void TacticalHud::refresh_cinematic() {
     auto& state = *state_;
     const bool cinematic = state.bands.wanted() || state.story_gui_hidden;
-    if (state.mask) state.mask->set_visible(!state.overview && !cinematic);
+    apply_shell_visibility();
     if (state.movie_bands) {
         // CanvasLayer supplies no parent Control rectangle for full-rect anchors.
         // Keep the band's parent at the current viewport size, including resizes.
@@ -379,7 +422,7 @@ void TacticalHud::set_view_only(const bool on) {
     for (const auto& entry : state.order_buttons) entry.second->hide();
     for (Control* control : std::initializer_list<Control*>{state.special_button, state.retreat_button, state.sl_button,
             state.sl_card, state.ds_button, state.beacon_button, state.gift_button, state.gift_scroll,
-            state.heroes, state.abilities, state.production})
+            state.heroes, state.abilities, state.production, state.pause_button, state.fast_forward_button})
         if (control) control->hide();
     for (auto& cell : state.gift_cells) cell.button->hide();
     state.gift_open = false;
@@ -533,8 +576,23 @@ void TacticalHud::set_overview(const bool on) {
     if (state.overview == on) return;
     state.overview = on;
     // V-5b: the hit mask carries the shell and everything placed on it; hidden, it takes no input.
-    if (state.mask != nullptr) state.mask->set_visible(!on && !state.bands.wanted());
+    apply_shell_visibility();
     if (state.overlay != nullptr) state.overlay->show_paused(state.time_view.paused && !on);
+}
+
+void TacticalHud::set_interface_hidden(const bool hidden) {
+    State& state = *state_;
+    if (state.interface_hidden == hidden) return;
+    state.interface_hidden = hidden;
+    apply_shell_visibility();
+}
+
+// One place decides whether the shell draws: every reason that hides it is read here (ui/interface_visibility.hpp).
+void TacticalHud::apply_shell_visibility() {
+    State& state = *state_;
+    if (state.mask == nullptr) return;
+    state.mask->set_visible(model::command_shell_visible({state.overview, state.bands.wanted() || state.story_gui_hidden,
+                                                          state.interface_hidden}));
 }
 
 bool TacticalHud::shell_shown() const { return state_->mask != nullptr && state_->mask->is_visible(); }
@@ -611,6 +669,23 @@ Ref<Font> TacticalHud::world_group_font(const bool squadron) const { return stat
 
 EawrProductionPanel* TacticalHud::production() const noexcept { return state_->production; }
 
+EawrObjectivePanel* TacticalHud::objectives() const noexcept { return state_->objectives; }
+
+void TacticalHud::set_objective(const std::string_view text_key) {
+    if (state_->objectives == nullptr) return;
+    if (text_key.empty()) {
+        state_->objectives->show_objectives({}, {});
+        return;
+    }
+    // Rebuild_Objectives: the localized header, then "<n>. <text>" for each objective (the primary one here).
+    const std::string text = localized_text(text_key, "");
+    if (text.empty()) {
+        state_->objectives->show_objectives({}, {});
+        return;
+    }
+    state_->objectives->show_objectives(localized_text(presentation::ui::objective_header_key, ""), {"1. " + text});
+}
+
 std::optional<std::int64_t> TacticalHud::listed_build_cost(const std::string& type) const {
     return model::unit_card_looks(type, state_->objects, nullptr).build_cost;
 }
@@ -621,6 +696,29 @@ EawrAbilityButtons* TacticalHud::ability_buttons() const noexcept { return state
 
 void TacticalHud::set_ability_bar(const model::AbilityBar& bar) {
     if (state_->abilities != nullptr) state_->abilities->show(bar);
+}
+
+presentation::ui::PixelRect TacticalHud::ping_free_view() const {
+    const auto& state = *state_;
+    if (!state.hud) return {};
+    const auto size = state.hud->get_size();
+    std::vector<model::PixelRect> occupied;
+    const auto add = [&](const data::ui::ReferenceRect& rect) {
+        occupied.push_back(model::shell_to_screen(rect, state.hud->placement()));
+    };
+    if (state.shell.minimap) add(*state.shell.minimap);
+    for (const auto& mesh : state.shell.meshes) {
+        float left = std::numeric_limits<float>::max(), right = std::numeric_limits<float>::lowest();
+        float bottom = std::numeric_limits<float>::max(), top = std::numeric_limits<float>::lowest();
+        for (const auto& triangle : mesh.triangles) for (const auto& vertex : triangle.vertices) {
+            left = std::min(left, vertex.position.x); right = std::max(right, vertex.position.x);
+            bottom = std::min(bottom, vertex.position.y); top = std::max(top, vertex.position.y);
+        }
+        if (right > left && top > bottom) add({left, bottom, right - left, top - bottom});
+    }
+    for (const auto& component : state.project_hud_anchors)
+        if (component.visible) add(component.rect);
+    return model::ping_free_view({0, 0, size.x, size.y}, occupied);
 }
 
 void TacticalHud::set_minimap(const MinimapView& view) {

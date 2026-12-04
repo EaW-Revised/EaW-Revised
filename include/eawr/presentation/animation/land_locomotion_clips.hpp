@@ -16,6 +16,8 @@ inline constexpr std::uint32_t land_no_shot = 0xFFFFFFFFu;
 // retail stance ends with the target, which the land snapshot does not publish.
 inline constexpr std::uint32_t land_attack_hold_ticks = 90;
 struct LandClipInputs {
+    // WLAN-01 and LSL-02: the rates below compare XML speeds in authored units per frame.
+    void set_linear_speeds(float world_speed, float world_maximum, float land_multiplier, std::uint32_t logical_fps) noexcept;
     LandMotion motion{LandMotion::stopped};
     LandClip active{LandClip::idle};
     LandTurnPhase turn_phase{LandTurnPhase::main};

@@ -18,8 +18,7 @@ namespace tactical = sim::tactical;
 
 // WHE-46: an automatic ability on; the highlight needs the live ability, not just the authored type.
 [[nodiscard]] bool automatic_of(const tactical::TacticalInstance& instance) noexcept {
-    return std::any_of(instance.abilities.begin(), instance.abilities.end(),
-        [](const tactical::AbilityStatus& ability) { return ability.supports_autofire && ability.autofire; });
+    return instance.automatic_special_ability;
 }
 
 [[nodiscard]] bool listed(const HeroTypeFlags* flags) noexcept {

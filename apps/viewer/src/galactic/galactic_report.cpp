@@ -377,7 +377,14 @@ void GalacticMode::State::write_report_production(std::ostringstream& output) co
 
 void GalacticMode::State::write_report_command_bar(std::ostringstream& output) const {
     output << ",\n  \"command_bar\": {\"faction\": " << json(presentation::ui::to_string(command_faction))
-           << ", \"meshes\": " << command_meshes << ", \"cycle\": " << json(player_hud.cycle)
+           << ", \"meshes\": " << command_meshes
+           << ", \"shell_clip\": " << (shell_clip ? "{\"path\": " + json(shell_clip->clip_path())
+                  + ", \"requests\": " + std::to_string(shell_clip->playback().requests())
+                  + ", \"completed\": " + std::to_string(shell_clip->playback().completed())
+                  + ", \"active\": " + (shell_clip->playback().active() ? "true" : "false")
+                  + ", \"time\": " + std::to_string(shell_clip->playback().time())
+                  + ", \"duration\": " + std::to_string(shell_clip->playback().duration()) + "}" : std::string("null"))
+           << ", \"cycle\": " << json(player_hud.cycle)
            << ", \"account\": " << json(account_text)
            << ", \"income\": " << json(player_hud.next_income)
            << ", \"population\": " << json(player_hud.population)
@@ -415,8 +422,28 @@ void GalacticMode::State::write_report_command_bar(std::ostringstream& output) c
             << ", \"tooltip\": " << json(utf8(label->get_tooltip_text()))
             << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]}";
     }
+    // #9399: every readout label's native tooltip beside whether it opens the shared hover panel, and the
+    // panel on screen.
+    output << "], \"hover_labels\": [";
+    std::size_t hover_written{};
+    for (const auto& [name, label] : command_labels)
+        output << (hover_written++ ? ", " : "") << "{\"name\": " << json(name)
+            << ", \"panel\": " << (hover_panel_keys.contains(name) ? "true" : "false")
+            << ", \"tooltip\": " << json(utf8(label->get_tooltip_text())) << "}";
+    output << "], \"hover_panel\": ";
+    if (encyclopedia_panel && encyclopedia_panel->is_visible() && !hover_panel_shown.empty()) {
+        const auto& content = encyclopedia_panel->get_content();
+        const auto rect = encyclopedia_panel->get_popup_rect();
+        output << "{\"name\": " << json(hover_panel_shown) << ", \"title\": " << json(content.name)
+            << ", \"icon\": " << json(content.icon) << ", \"description\": " << json(content.description)
+            << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "], \"rows\": [";
+        for (std::size_t index = 0; index < content.rows.size(); ++index)
+            output << (index ? ", " : "") << "[" << json(content.rows[index].label) << ", " << json(content.rows[index].amount)
+                << ", " << static_cast<int>(content.rows[index].indent) << ", " << (content.rows[index].gap_before ? "true" : "false") << "]";
+        output << "]}";
+    } else output << "null";
     // GHUD-S63/S64: the planet block's rows as drawn (text rect, tint, alignment, and each icon's rect).
-    output << "], \"planet_block\": [";
+    output << ", \"planet_block\": [";
     std::size_t block_written{};
     for (const auto& [name, label] : command_labels) {
         const auto rect = label->get_global_rect();
@@ -806,7 +833,8 @@ void GalacticMode::State::write_report_planet_hud(std::ostringstream& output) co
                << ", \"global_rect\": [" << global_rect.position.x << ", " << global_rect.position.y
                << ", " << global_rect.size.x << ", " << global_rect.size.y << "]"
                << ", \"colour\": [" << byte(colour.r) << ", " << byte(colour.g) << ", " << byte(colour.b) << "]"
-               << ", \"alpha\": " << label->get_modulate().a;
+               << ", \"alpha\": " << label->get_modulate().a
+               << ", \"sibling_index\": " << label->get_index();
         if (const auto anchor = hud_planet_anchors.find(id); anchor != hud_planet_anchors.end())
             output << ", \"anchor\": [" << anchor->second.x << ", " << anchor->second.y << "]";
         output << "}";
@@ -829,7 +857,8 @@ void GalacticMode::State::write_report_planet_hud(std::ostringstream& output) co
         const auto rect = image->get_global_rect();
         output << (status_written++ ? ", " : "") << "{\"planet\": " << key.first << ", \"kind\": \"effect_" << static_cast<unsigned>(key.second)
                << "\", \"visible\": " << (image->is_visible() ? "true" : "false")
-               << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]}";
+               << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]"
+               << ", \"sibling_index\": " << image->get_index() << "}";
     }
     for (const auto& [id, label] : planet_corruption_labels) {
         output << (status_written++ ? ", " : "") << "{\"planet\": " << id << ", \"kind\": \"corruption_text\""

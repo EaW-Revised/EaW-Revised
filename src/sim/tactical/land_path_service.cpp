@@ -47,8 +47,8 @@ std::size_t LandPathArena::pooled_bytes() const {
 }
 
 LandPath LandPathBackend::plan(const LandOccupancy& occupancy, LandPathArena& arena, const LandPathRequest& request,
-    LandPathStats* stats) {
-    LandSearch search(occupancy, arena, request);
+    LandPathStats* stats, const std::span<const std::uint32_t> blocked_centres) {
+    LandSearch search(occupancy, arena, request, blocked_centres);
     search.run(std::numeric_limits<std::uint64_t>::max(), stats);
     return search.result();
 }

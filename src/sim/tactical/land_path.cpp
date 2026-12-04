@@ -60,6 +60,55 @@ LandFootprint land_footprint(const Fixed radius, const Fixed spacing) noexcept {
     return {static_cast<std::int32_t>(floor_div(half - reach, pitch)), static_cast<std::int32_t>(floor_div(half + reach, pitch))};
 }
 
+// WLPA-36 / WLPA-99: the one segment test for land terrain. A step from `from` to `to` is admitted when every cell rectangle
+// between consecutive half-pitch samples, widened by the footprint of `radius`, admits `mask` (diagonal corner cells
+// included). The walker's step, the terrain contact's recheck, the contact routes' legs and the finished path's first and
+// last segment all use it, so nobody calls a segment clear that the next step refuses.
+bool land_segment_admitted(const LandOccupancy& grid, const math::Vec2 from, const math::Vec2 to, const Fixed radius,
+    const std::uint32_t mask) {
+    const auto pitch = grid.terrain().spacing();
+    const auto footprint = land_footprint(radius, pitch);
+    auto x = land_cell_of(from.x, pitch, grid.terrain().width());
+    auto y = land_cell_of(from.y, pitch, grid.terrain().height());
+    const auto ex = land_cell_of(to.x, pitch, grid.terrain().width());
+    const auto ey = land_cell_of(to.y, pitch, grid.terrain().height());
+    if (!x || !y || !ex || !ey) return false;
+    bool valid = true;
+    const auto absolute = [](const Fixed value) {
+        return Fixed::from_raw(value.raw() == std::numeric_limits<std::int64_t>::min()
+            ? std::numeric_limits<std::int64_t>::max() : value.raw() < 0 ? -value.raw() : value.raw());
+    };
+    math::Vec2 delta;
+    valid &= math::try_subtract(to.x, from.x, delta.x);
+    valid &= math::try_subtract(to.y, from.y, delta.y);
+    if (!valid) return false;
+    const auto extent = std::max(absolute(delta.x), absolute(delta.y));
+    Fixed quotient;
+    valid &= math::try_divide(extent, Fixed::from_raw(pitch.raw() / 2), quotient);
+    if (!valid) return false;
+    const auto count = std::max<std::int64_t>(1, quotient.ceil_to_integer());
+    for (std::int64_t i = 0; i <= count; ++i) {
+        const auto fraction = Fixed::from_ratio(i, count).value();
+        Fixed step_x_, step_y_, px, py;
+        valid &= math::try_multiply(delta.x, fraction, step_x_);
+        valid &= math::try_multiply(delta.y, fraction, step_y_);
+        valid &= math::try_add(from.x, step_x_, px);
+        valid &= math::try_add(from.y, step_y_, py);
+        if (!valid) return false;
+        const auto cx = land_cell_of(px, pitch, grid.terrain().width());
+        const auto cy = land_cell_of(py, pitch, grid.terrain().height());
+        if (!cx || !cy) return false;
+        const auto lo_x = static_cast<std::int64_t>(std::min(*x, *cx)) + footprint.low;
+        const auto lo_y = static_cast<std::int64_t>(std::min(*y, *cy)) + footprint.low;
+        const auto hi_x = static_cast<std::int64_t>(std::max(*x, *cx)) + footprint.high;
+        const auto hi_y = static_cast<std::int64_t>(std::max(*y, *cy)) + footprint.high;
+        if (lo_x < 0 || lo_y < 0 || hi_x >= grid.terrain().width() || hi_y >= grid.terrain().height()
+            || !grid.admits_footprint(static_cast<std::uint32_t>(lo_x), static_cast<std::uint32_t>(lo_y),
+                static_cast<std::uint32_t>(hi_x), static_cast<std::uint32_t>(hi_y), mask)) return false;
+        x = cx; y = cy;
+    }
+    return valid;
+}
 LandPathStats& LandPathStats::operator+=(const LandPathStats& other) noexcept {
     work += other.work; pops += other.pops; expansions += other.expansions; pushes += other.pushes;
     evaluations += other.evaluations; width_cells += other.width_cells; sight_cells += other.sight_cells;
@@ -129,6 +178,8 @@ bool LandSearch::State::wide_enough(const std::int64_t x, const std::int64_t y) 
 
 bool LandSearch::State::admissible(const std::int64_t x, const std::int64_t y, const bool with_width) {
     if (!footprint_open(x, y)) return false;
+    if (!blocked_centres.empty()
+        && std::binary_search(blocked_centres.begin(), blocked_centres.end(), static_cast<std::uint32_t>(y * columns + x))) return false;
     if (!with_width || need <= 1) return true;
     // The start (a unit may stand in a narrow place) and the end (the destination's own legality is the
     // placement query's) are exempt from the width test.
@@ -173,6 +224,7 @@ void LandSearch::State::release_scratch() {
 void LandSearch::State::begin_pass() {
     auto& s = *scratch;
     begun = true;
+    pass_work_base = totals.work;
     if (++s.epoch == 0) {
         for (auto& slot : s.slots) slot = {};
         s.epoch = 1;
@@ -232,6 +284,10 @@ void LandSearch::State::step_search() {
     auto& s = *scratch;
     if (s.heap.empty()) {
         end(pass == 0 ? LandPathStatus::no_route : LandPathStatus::width_rejected);
+        return;
+    }
+    if (pass == 1 && totals.work - pass_work_base > land_wide_pass_work_limit) {
+        end(LandPathStatus::width_rejected);
         return;
     }
     std::pop_heap(s.heap.begin(), s.heap.end(), heap_less);
@@ -390,6 +446,17 @@ void LandSearch::State::step_finish() {
         nodes.push_back({land_cell_centre(cell % columns, spacing), land_cell_centre(cell / columns, spacing)});
     }
     nodes.push_back(request.end);
+    // WLPA-99: the route was smoothed between cell centres, but its first and last segment run from the exact start and
+    // to the exact end, which lie off the centre. Where the walker's own segment test refuses such a segment, the path
+    // goes through the end cell's centre (the segment the smoothing did validate) first or last.
+    if (nodes.size() >= 2 && !land_segment_admitted(*occupancy, nodes[0], nodes[1], request.radius, request.mask)) {
+        const math::Vec2 centre{land_cell_centre(start_cell % columns, spacing), land_cell_centre(start_cell / columns, spacing)};
+        if (centre != nodes[0] && centre != nodes[1]) nodes.insert(nodes.begin() + 1, centre);
+    }
+    if (nodes.size() >= 2 && !land_segment_admitted(*occupancy, nodes[nodes.size() - 2], nodes.back(), request.radius, request.mask)) {
+        const math::Vec2 centre{land_cell_centre(goal_cell % columns, spacing), land_cell_centre(goal_cell / columns, spacing)};
+        if (centre != nodes.back() && centre != nodes[nodes.size() - 2]) nodes.insert(nodes.end() - 1, centre);
+    }
     Fixed length;
     for (std::size_t i = 1; i < nodes.size(); ++i) {
         math::Vec2 delta;
@@ -418,11 +485,16 @@ void LandSearch::State::step_finish() {
 // --- LandSearch --------------------------------------------------------------------------------------
 
 LandSearch::LandSearch(const LandOccupancy& occupancy, LandPathArena& arena, const LandPathRequest& request)
+    : LandSearch(occupancy, arena, request, {}) {}
+
+LandSearch::LandSearch(const LandOccupancy& occupancy, LandPathArena& arena, const LandPathRequest& request,
+    const std::span<const std::uint32_t> blocked_centres)
     : state_(std::make_unique<State>()) {
     auto& s = *state_;
     s.occupancy = &occupancy;
     s.arena = &arena;
     s.request = request;
+    s.blocked_centres = blocked_centres;
     std::sort(s.request.blocked_cells.begin(), s.request.blocked_cells.end());
     std::sort(s.request.collision_cells.begin(), s.request.collision_cells.end());
     s.totals.entity = request.entity;
@@ -436,6 +508,9 @@ LandSearch::LandSearch(const LandOccupancy& occupancy, LandPathArena& arena, con
     if (!to_x || !to_y) { s.end(LandPathStatus::destination_blocked); return; }
     s.start_cell = *from_y * s.columns + *from_x;
     s.goal_cell = *to_y * s.columns + *to_x;
+    if (std::binary_search(blocked_centres.begin(), blocked_centres.end(), s.goal_cell)) {
+        s.end(LandPathStatus::destination_blocked); return;
+    }
     const auto finish_direct = [&] {
         s.result.nodes = {request.start, request.end};
         math::Vec2 delta;

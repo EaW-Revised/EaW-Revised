@@ -252,6 +252,8 @@ public:
     }
     [[nodiscard]] core::Result<void> handle(const camera_input::RawEvent& event);
     [[nodiscard]] core::Result<void> set_camera_keys(bool wasd) { return adapter_.set_camera_keys(wasd); }
+    // #9031: the Options > Game mouse choices (scroll speed, absolute scrolling, right-button scroll, both-buttons rotate).
+    void set_mouse_options(const camera_input::MouseOptions& options) noexcept { adapter_.set_mouse_options(options); }
     // #82: the tactical camera looks at render (x, z) (a control group's focus).
     [[nodiscard]] core::Result<void> focus(const float x, const float z) {
         if (!controller_) return core::Result<void>::success();

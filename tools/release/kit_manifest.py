@@ -441,6 +441,16 @@ def land_skirmish_built(receipt) -> bool:
             and all(type(counted.get(tree)) is int and counted[tree] > 0 for tree in ("root", "viewer")))
 
 
+def check_release_land_disabled(receipt):
+    """A release needs evidence that neither build tree contains the land define."""
+    counted = receipt.get("land_skirmish") if isinstance(receipt, dict) else None
+    if not isinstance(counted, dict) or any(type(counted.get(tree)) is not int or counted[tree] < 0
+                                            for tree in ("root", "viewer")):
+        raise ValueError("owner rule: releases require land skirmish disabled; host receipt has missing or invalid land_skirmish counts")
+    if any(counted[tree] > 0 for tree in ("root", "viewer")):
+        raise ValueError(f"owner rule: releases require land skirmish disabled; host counted land skirmish defines {counted!r}")
+
+
 def receipt_problems(manifest: dict, host: dict) -> list[str]:
     """The host receipt (host_package.py) agrees with the plan and with the outputs the host section lists."""
     receipt = host.get("receipt")

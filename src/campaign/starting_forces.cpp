@@ -195,6 +195,18 @@ core::Result<MovementInputs> prepare_initial_movement_inputs(const StartingForce
     return build_movement_inputs(inputs.types, data, bindings, players, notes);
 }
 
+// WGM-153: a fleet linked to orbit with no previous slot (a fresh one) takes the first of slots 1, 2, 0 that no fleet of the
+// same owner holds at that planet (a fleet in transit holds none); with all three held it takes 0. The same helper serves the
+// campaign start and live creation (story rewards, AI placement): a live fresh fleet also has no previous slot.
+static std::uint8_t open_start_orbit_slot(const std::vector<gc::Fleet>& fleets, const gc::PlayerId owner, const gc::PlanetId planet) {
+    for (const std::uint8_t candidate : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{0}})
+        if (std::none_of(fleets.begin(), fleets.end(), [&](const gc::Fleet& other) {
+                // A departed fleet keeps its source orbit while it travels (motion.transit set) and holds no slot.
+                return other.orbit == planet && other.owner == owner && !other.motion.transit && other.orbit_slot == candidate; }))
+            return candidate;
+    return 0;
+}
+
 static core::Result<StartingForcePlacement> place_starting_force_once(const StartingForceInputs& inputs,
     const StartingForceRequest& request, sim::EntityId first_free, const gc::GalacticSetup& setup,
     const CampaignPlacementContext& context, const std::function<core::Result<bool>(const gc::Fleet&)>& combat_skip) {
@@ -289,7 +301,7 @@ static core::Result<StartingForcePlacement> place_starting_force_once(const Star
         out.primary = behaves(*type, "DUMMY_GROUND_COMPANY") ? first_free : out.fleets.front().id;
     } else if (behaves(*type, "DUMMY_STARSHIP")) {
         const auto outer = allocate(); const gc::FleetMember ship{allocate(), request.type};
-        fleet(ship, outer); metadata(ship, request.type, outer);
+        fleet(ship, outer, open_start_orbit_slot(setup.fleets, request.owner, request.planet)); metadata(ship, request.type, outer);
         out.primary = outer;
     } else return refuse<StartingForcePlacement>("unimplemented original behaviour for " + request.original_type);
     if (!original(inputs, inputs.fleet_type) && !out.fleets.empty())

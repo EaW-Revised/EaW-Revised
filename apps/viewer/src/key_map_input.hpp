@@ -71,6 +71,19 @@ namespace eawr::presentation::godot_backend {
     }
 }
 
+// The Godot key code of a key-map key name (the inverse of key_map_name); 0 for a name the map has none for. The scripted
+// `key:` step builds its key events with it, so the options screen's tests go through the real input path (#9031 PR 3).
+[[nodiscard]] inline std::int64_t key_map_code_of(const std::string_view name) noexcept {
+    using namespace godot;
+    if (name.empty()) return 0;
+    const auto special = static_cast<std::int64_t>(KEY_SPECIAL);
+    for (std::int64_t code = 0; code < 0x200; ++code) {
+        if (key_map_name(code) == name) return code;
+        if (key_map_name(special + code) == name) return special + code;
+    }
+    return 0;
+}
+
 // The physical key (the layout-independent position, KM-B2), else the logical one for an event without it.
 [[nodiscard]] inline std::int64_t key_map_code(const godot::InputEventKey& event) {
     const auto physical = event.get_physical_keycode();

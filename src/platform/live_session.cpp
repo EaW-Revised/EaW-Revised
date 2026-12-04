@@ -404,10 +404,6 @@ public:
             });
         }
         options_.event_history = std::max(options_.event_history, options_.history);
-        if (const auto* movement = world().land_movement()) {
-            for (const auto& member : movement->members())
-                land_roster_.emplace_back(member.object, movement->squads()[member.squad].object);
-        }
         const auto zero = world().snapshot();
         history_.push_front(zero);
         if (auto motion = capture_land_motion()) land_motion_history_.push_front(std::move(*motion));
@@ -538,7 +534,16 @@ public:
         }) && frame_.latest->completed_tick() >= tick;
     }
 
-    std::span<const std::pair<sim::EntityId, sim::EntityId>> land_roster() const noexcept { return land_roster_; }
+    // #7251: the land members and their squad roots as of the newest published motion frame. A company that lands after tick
+    // zero is part of it from the frame its members exist (a start-time list left it out).
+    std::vector<std::pair<sim::EntityId, sim::EntityId>> land_roster() const {
+        const std::lock_guard lock(mutex_);
+        std::vector<std::pair<sim::EntityId, sim::EntityId>> roster;
+        if (land_motion_history_.empty()) return roster;
+        roster.reserve(land_motion_history_.front().members.size());
+        for (const auto& member : land_motion_history_.front().members) roster.emplace_back(member.entity, member.squad_object);
+        return roster;
+    }
 
     // Caller holds session_mutex_ or is constructing before the thread starts.
     std::optional<LiveLandMotion> capture_land_motion() const {
@@ -567,7 +572,7 @@ public:
             result.members.push_back({member.object, member.state, member.speed, member.profile.maximum_speed,
                 member.profile.turn_rate, member.facing, member.transition_frame, member.position, target,
                 has_target, turning, false, false, input.heading_error, input.turn_fraction, input.valid, input.turn_fraction_valid,
-                team_speed, has_squad});
+                team_speed, has_squad, has_squad ? movement->squads()[member.squad].object : sim::EntityId{}});
         }
         return result;
     }
@@ -760,6 +765,16 @@ public:
     std::vector<LivePresentationCall> take_presentation_calls() {
         const std::lock_guard lock(story_presentation_mutex_);
         return std::exchange(presentation_calls_, {});
+    }
+
+    std::vector<LivePresentationCall> take_presentation_calls_named(const std::string_view name) {
+        const std::lock_guard lock(story_presentation_mutex_);
+        std::vector<LivePresentationCall> selected;
+        auto first = std::stable_partition(presentation_calls_.begin(), presentation_calls_.end(),
+            [name](const auto& call) { return call.name != name; });
+        selected.assign(std::make_move_iterator(first), std::make_move_iterator(presentation_calls_.end()));
+        presentation_calls_.erase(first, presentation_calls_.end());
+        return selected;
     }
 
 private:
@@ -1539,16 +1554,22 @@ private:
         }
         if (made.empty()) return;
         const std::lock_guard lock(story_presentation_mutex_);
-        presentation_calls_.insert(presentation_calls_.end(), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
-        // A viewer that never takes them (headless runs) cannot grow the list without bound: the newest are the ones that count.
+        // Preserve other pending verbs when sound requests fill the bounded queue; #8688 will consume those separately.
         constexpr std::size_t keep = 256;
-        if (presentation_calls_.size() > keep)
-            presentation_calls_.erase(presentation_calls_.begin(), presentation_calls_.end() - static_cast<std::ptrdiff_t>(keep));
+        for (auto& call : made) {
+            if (presentation_calls_.size() == keep) {
+                const auto sound = std::find_if(presentation_calls_.begin(), presentation_calls_.end(),
+                    [](const auto& pending) { return pending.name == "Play_SFX_Event"; });
+                if (sound != presentation_calls_.end()) presentation_calls_.erase(sound);
+                else if (call.name == "Play_SFX_Event") continue;
+                else presentation_calls_.erase(presentation_calls_.begin());
+            }
+            presentation_calls_.push_back(std::move(call));
+        }
     }
 
     std::unique_lock<std::mutex>* active_driver_lock_{};
     std::vector<tactical::PlayerCommand> driver_input_;
-    std::vector<std::pair<sim::EntityId, sim::EntityId>> land_roster_;
     std::deque<LiveLandMotion> land_motion_history_;
     std::optional<tactical::TacticalSession> session_;
     std::unique_ptr<script::authoritative::ScriptedTacticalSession> scripted_;
@@ -1844,7 +1865,7 @@ bool LiveSession::wait_for(const std::uint64_t tick, const std::chrono::millisec
 }
 LiveFrame LiveSession::frame() const { return impl_->frame(); }
 std::shared_ptr<const sim::tactical::LandOverlayData> LiveSession::land_overlay() const { return impl_->land_overlay(); }
-std::span<const std::pair<sim::EntityId, sim::EntityId>> LiveSession::land_roster() const noexcept { return impl_->land_roster(); }
+std::vector<std::pair<sim::EntityId, sim::EntityId>> LiveSession::land_roster() const { return impl_->land_roster(); }
 std::optional<LiveLandMotion> LiveSession::land_motion() const { return impl_->land_motion(); }
 std::vector<LiveLandMotion> LiveSession::land_motion_after(const std::uint64_t tick) const { return impl_->land_motion_after(tick); }
 std::size_t LiveSession::land_motion_through(const std::uint64_t after, const std::uint64_t through, std::vector<LiveLandMotion>& output) const { return impl_->land_motion_through(after, through, output); }
@@ -1890,6 +1911,7 @@ std::vector<LiveStoryRequest> LiveSession::take_story_requests() { return impl_-
 
 std::vector<LiveStoryPresentationRequest> LiveSession::take_story_presentation_requests() { return impl_->take_story_presentation_requests(); }
 std::vector<LivePresentationCall> LiveSession::take_presentation_calls() { return impl_->take_presentation_calls(); }
+std::vector<LivePresentationCall> LiveSession::take_presentation_calls_named(std::string_view name) { return impl_->take_presentation_calls_named(name); }
 void LiveSession::stop() { impl_->stop(); }
 std::vector<std::string> LiveSession::tick_hashes() const { return impl_->tick_hashes(); }
 void LiveSession::require_tick_hashes() { impl_->require_tick_hashes(); }

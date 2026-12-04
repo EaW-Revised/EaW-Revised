@@ -571,7 +571,9 @@ def main(argv=None):
             else:
                 assets = None
                 target, digest, receipt = extract_cross_player(build / 'package.tar.gz', args.work / 'fetched')
-            if land:
+            if release:
+                kit_manifest.check_release_land_disabled(receipt)
+            elif land:
                 check_land_built(receipt)
             record_host(manifest, manifest_path, summary.get('hostName') or args.cross_host, 'package.tar.gz', target, digest,
                         receipt, attested=bool(summary.get('hostName')), assets=assets)
@@ -605,7 +607,9 @@ def main(argv=None):
         target = downloaded[players[0][0]]
         digest = players[0][2]
         receipt = parse_receipt(build / 'release-package.log')
-        if land:
+        if release:
+            kit_manifest.check_release_land_disabled(receipt)
+        elif land:
             check_land_built(receipt)
         record_host(manifest, manifest_path, hosts[0].name, 'release-package.log', target, digest,
                     receipt, assets=list(downloaded.values()) if release else None)

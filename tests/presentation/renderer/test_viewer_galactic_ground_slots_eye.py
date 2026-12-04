@@ -118,8 +118,156 @@ func _process(_delta):
 '''
 
 
+REMAKE_DRIVER = '''extends SceneTree
+var frame = 0
+var viewport: SubViewport
+var directory = %(directory)s
+var source = Vector2.ZERO
+var rows = []
+var targets = [["corulag", 37], ["carida", 31], ["brentaal", 96], ["aargau", 75], ["teta", 50]]
+func _initialize():
+    var instance = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()
+    viewport = SubViewport.new()
+    viewport.size = Vector2i(1280, 720)
+    viewport.handle_input_locally = true
+    viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+    root.add_child(viewport)
+    viewport.add_child(instance)
+    viewport.notify_mouse_entered()
+    current_scene = viewport
+func motion(point, held):
+    var event = InputEventMouseMotion.new()
+    event.position = point
+    event.global_position = point
+    event.relative = Vector2(8, 0)
+    event.button_mask = MOUSE_BUTTON_MASK_LEFT if held else 0
+    viewport.push_input(event, true)
+func mouse(point, down):
+    var event = InputEventMouseButton.new()
+    event.button_index = MOUSE_BUTTON_LEFT
+    event.pressed = down
+    event.position = point
+    event.global_position = point
+    viewport.push_input(event, true)
+func note(tag):
+    var slots = []
+    for node in viewport.find_children("ground_presence_*", "TextureButton", true, false):
+        if node.is_visible_in_tree():
+            slots.append({"name": str(node.name), "alpha": node.self_modulate.a8, "rect": [node.get_global_rect().position.x, node.get_global_rect().position.y, node.size.x, node.size.y]})
+    var highlight = viewport.find_child("fleet_drag_highlight", true, false)
+    rows.append({"tag": tag, "dragging": viewport.gui_is_dragging(), "slots": slots,
+        "highlight": str(highlight.get_parent().name) if highlight and highlight.is_visible_in_tree() else ""})
+    viewport.get_texture().get_image().save_png(directory + "/" + tag + ".png")
+func target_point(id):
+    var ground = viewport.find_child("ground_presence_" + str(id), true, false)
+    if ground and ground.is_visible_in_tree(): return ground.get_global_rect().get_center()
+    var name = viewport.find_child("planet_name_" + str(id), true, false)
+    assert(name != null and name.is_visible_in_tree())
+    # The Remake component's text offset is 0,-15 reference units; the HUD uses a 720/768 scale.
+    return name.get_global_rect().get_center() - Vector2(0, 15.0 * 720.0 / 768.0)
+func _process(_delta):
+    frame += 1
+    if frame == 400:
+        var ground = viewport.find_child("ground_presence_35", true, false)
+        assert(ground != null and ground.is_visible_in_tree())
+        source = ground.get_global_rect().get_center()
+        viewport.get_texture().get_image().save_png(directory + "/idle.png")
+    elif frame == 420: motion(source, false)
+    elif frame == 424: mouse(source, true)
+    elif frame >= 428 and frame < 440: motion(source + Vector2(4 * (frame - 427), 0), true)
+    elif frame == 460: note("held-away")
+    elif frame >= 480 and frame < 680:
+        var index = int((frame - 480) / 40)
+        var phase = (frame - 480) %% 40
+        if phase == 0: motion(target_point(targets[index][1]), true)
+        elif phase == 30: note(targets[index][0])
+    elif frame == 700:
+        var file = FileAccess.open(directory + "/rows.json", FileAccess.WRITE)
+        file.store_string(JSON.stringify(rows))
+        file.close()
+        current_scene.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+        quit()
+    return false
+'''
+
+
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
 class GalacticGroundSlotsEye(unittest.TestCase):
+    def test_remake_grand_ground_hover_eye(self):
+        """Keep the same Grand campaign and source as the retail observations for visual comparison."""
+        self._remake_grand_ground_hover_eye(False)
+
+    def test_remake_staged_ground_hover_eye(self):
+        """Stage full, neutral and allied planets for comparison with the retail debug captures."""
+        self._remake_grand_ground_hover_eye(True)
+
+    def _remake_grand_ground_hover_eye(self, staged):
+        remake = os.environ.get("EAWR_REMAKE_MOD_ROOT")
+        if not remake:
+            self.skipTest("requires the Remake stack")
+        base = pathlib.Path(remake)
+        chain = [base.parent / "3229239424", base.parent / "2794270450", base]
+        if not all(path.is_dir() for path in chain):
+            self.skipTest("requires French Fried Taters, Holdouts and Remake")
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-remake-ground-eye-"))
+        if staged:
+            campaign_file = "Campaigns_Imperial_Web_Way_4Grand.xml"
+            source = next((path / "Data" / "XML" / campaign_file for path in chain
+                           if (path / "Data" / "XML" / campaign_file).is_file()), None)
+            self.assertIsNotNone(source, "Grand campaign XML must be loose in the Remake chain")
+            tree = ET.parse(source)
+            campaign = next(node for node in tree.getroot() if node.get("Name") == "GC_Full_Web_Way_Imperial")
+            for row in list(campaign.findall("Starting_Forces")):
+                if len(row.text.split(",")) >= 2 and row.text.split(",")[1].strip().lower() == "aargau_ww":
+                    campaign.remove(row)
+            for _ in range(3):
+                ET.SubElement(campaign, "Starting_Forces").text = "Empire, Corulag_WW, Trooper_Walker_Regiment"
+            overlay = directory / "staged-mod"
+            xml = overlay / "Data" / "XML"
+            xml.mkdir(parents=True)
+            (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
+            tree.write(xml / campaign_file, encoding="utf-8", xml_declaration=True)
+            faction_file = "FACTIONS.XML"
+            faction_source = next((path / "Data" / "XML" / faction_file for path in chain
+                                   if (path / "Data" / "XML" / faction_file).is_file()), None)
+            self.assertIsNotNone(faction_source, faction_file)
+            factions = ET.parse(faction_source)
+            for faction_name, ally in [("Empire", "Republic"), ("Republic", "Empire")]:
+                faction = next(node for node in factions.getroot() if node.get("Name") == faction_name)
+                enemies = faction.find("Enemies")
+                if enemies is not None and enemies.text:
+                    enemies.text = ", ".join(name.strip() for name in enemies.text.split(",")
+                                             if name.strip().lower() != ally.lower())
+                allies = faction.find("Allies")
+                if allies is None:
+                    allies = ET.SubElement(faction, "Allies")
+                allies.text = ", ".join(filter(None, [(allies.text or "").strip(), ally]))
+            factions.write(xml / faction_file, encoding="utf-8", xml_declaration=True)
+            chain.insert(0, overlay)
+        report, driver = directory / "report.json", directory / "driver.gd"
+        driver.write_text(REMAKE_DRIVER % {"directory": json.dumps(directory.as_posix())}, encoding="utf-8")
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+            "--eawr-galactic", "GC_Full_Web_Way_Imperial", "--eawr-galactic-paused", "yes",
+            "--eawr-galactic-dismiss-story", "yes", "--eawr-mod-root", ";".join(map(str, chain)),
+            "--eawr-game-root", support.GAME_ROOT, "--eawr-report", str(report)],
+            cwd=support.ROOT, capture_output=True, text=True, timeout=600, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        print("REMAKE-GROUND-EYE", directory, flush=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = json.loads((directory / "rows.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(rows), 6, rows)
+        self.assertTrue(all(row["dragging"] for row in rows), rows)
+        by_tag = {row["tag"]: row for row in rows}
+        self.assertEqual(by_tag["corulag"]["highlight"], "ground_presence_37", by_tag["corulag"])
+        self.assertEqual(by_tag["teta"]["highlight"], "ground_presence_50", by_tag["teta"])
+        if staged:
+            corulag = next(slot for slot in by_tag["corulag"]["slots"] if slot["name"] == "ground_presence_37")
+            self.assertEqual(corulag["alpha"], 255, corulag)
+            self.assertEqual(by_tag["carida"]["highlight"], "ground_presence_31", by_tag["carida"])
+            planets = {row["name"]: row for row in json.loads(report.read_text(encoding="utf-8"))["planets"]}
+            self.assertEqual(planets["Aargau_WW"]["faction"], "Neutral")
+
     def test_held_ground_stack_shows_slots_on_a_real_galaxy(self):
         directory = pathlib.Path(os.environ.get("EAWR_EYE_OUT") or tempfile.mkdtemp(prefix="eawr-ground-slots-eye-"))
         directory.mkdir(parents=True, exist_ok=True)

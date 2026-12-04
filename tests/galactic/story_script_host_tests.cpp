@@ -352,6 +352,7 @@ void host(const std::filesystem::path& root) {
     write(data / "scripts" / "story" / "Free_Script.lua", "require(\"StoryProbe\")\nfunction main() GameRandom.Free_Random(1, 2) end\n");
     write(data / "scripts" / "story" / "Dist_Script.lua", "require(\"StoryProbe\")\nfunction main() DiscreteDistribution.Create().Insert(1, 1) end\n");
     write(data / "scripts" / "story" / "Fault_Script.lua", "require(\"StoryProbe\")\nfunction main() Find_Hint(\"Empire\") end\n");
+    write(data / "scripts" / "story" / "Sound_Script.lua", "function Base_Definitions() end\nfunction main() EmitSound() end\n");
     write(data / "xml" / "unrelated.xml", "<Unrelated/>");
     eawr::vfs::MountSpec mount; mount.layer_id = "story-host"; mount.data_root = data;
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
@@ -369,12 +370,35 @@ void host(const std::filesystem::path& root) {
     expect(a && a->instance == cpn::first_story_script_instance + 1 && !a->module.empty(), "an entry is bound to its Story module and the sub-plot's table position");
     expect(c && c->module.empty() && content->notes().size() == 1 && content->notes()[0].find("Missing_Script") != std::string::npos,
         "a script that names no Story module runs no Lua and is listed in the notes");
-    expect(content->modules().size() == 6 && !content->modules().contains("data/xml/unrelated.xml"), "only Library and Story modules are pinned");
+    expect(content->modules().size() == 7 && !content->modules().contains("data/xml/unrelated.xml"), "only Library and Story modules are pinned");
     expect(content->fingerprint().size() == 64 && content->fingerprint() == take(cpn::GalacticStoryScripts::load(files, subs))->fingerprint(),
         "the content identity is stable");
 
     auth::SessionConfig config;
     config.seed = 77; config.galactic_clock = true; config.tick_duration = {1, 30};
+    {
+        const auto sound = take(cpn::GalacticStoryScripts::load(files, std::vector<st::SubPlotDef>{sub("Sound.xml", "Sound_Script", {})}));
+        const auto make_sound = [&](const bool enabled) {
+            auto scripts = take(cpn::create_galactic_story_scheduler(*sound, config));
+            take(scripts.register_binding("EmitSound", [enabled](auth::BindingContext& context, const auth::ValueList&) {
+                if (enabled) context.issue_presentation("test.presentation", {auth::Value::text("GUI_Text_Hint_SFX")});
+                return eawr::core::Result<auth::ValueList>::success({});
+            }));
+            std::vector<std::string> notes;
+            take(cpn::start_galactic_story_scripts(scripts, *sound, notes));
+            expect(notes.empty(), "story sound fixture starts");
+            return scripts;
+        };
+        auto quiet = make_sound(false); auto sounding = make_sound(true);
+        const eawr::sim::InlineExecutor inline_executor;
+        auth::ServiceOptions time; time.time_tick = 1;
+        const auto a = take(quiet.service(inline_executor, time));
+        const auto b = take(sounding.service(inline_executor, time));
+        expect(a.presentation.empty() && b.presentation.size() == 1, "story presentation stages only in the enabled run");
+        expect(take(quiet.state_hash()) == take(sounding.state_hash()) && take(quiet.sync_hash()) == take(sounding.sync_hash())
+            && take(quiet.save()) == take(sounding.save()), "story presentation leaves script hashes and save unchanged");
+    }
+
     const auto make = [&] {
         auto scripts = take(cpn::create_galactic_story_scheduler(*content, config));
         std::vector<std::string> notes;

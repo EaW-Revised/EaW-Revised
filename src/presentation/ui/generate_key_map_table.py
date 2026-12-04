@@ -3,21 +3,24 @@
 
 The JSON is the one source of the retail key-map table (docs/ui/keyboard-map.md, KM-T1..KM-T6). The C++
 model compiles the generated rows; nobody edits the .inc by hand. `--check` exits 1 when the checked-in
-file differs from what the JSON gives (the ui_key_map_table_fresh ctest runs it).
+file differs from what the JSON gives (the ui_key_map_table_fresh ctest runs it). `--check` also compares the index table in
+docs/ui/keyboard-map.md (section 2) with the JSON, row by row, so the doc and the generated rows cannot drift apart.
 
-Usage: python src/presentation/ui/generate_key_map_table.py [--check] [--json PATH] [--output PATH]
+Usage: python src/presentation/ui/generate_key_map_table.py [--check] [--json PATH] [--output PATH] [--doc PATH]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_JSON = ROOT / "docs" / "ui" / "keyboard-map-table.json"
 DEFAULT_OUTPUT = ROOT / "include" / "eawr" / "presentation" / "ui" / "key_map_table.inc"
+DEFAULT_DOC = ROOT / "docs" / "ui" / "keyboard-map.md"
 MODIFIER_PREFIX = {0: "", 1: "Shift+", 2: "Ctrl+", 3: "Alt+"}
 
 
@@ -97,11 +100,35 @@ def render(table: dict, json_rel: str) -> str:
     return "\n".join(header + rows(table)) + "\n"
 
 
+def doc_row(entry: dict) -> str:
+    """The doc table row of a key row (index, default, row, page, our command, evidence), as docs/ui/keyboard-map.md prints it."""
+    if entry["ab10"]:
+        ours = "AB-10 " + entry["ab10"]
+    else:
+        ours = entry["consumer"] or "none yet"
+    cells = [str(entry["index"]), entry["default"]["chord"], entry["command"], str(entry["page"]), ours, ", ".join(entry["evidence"])]
+    return "| " + " | ".join(cells) + " |"
+
+
+def check_doc(table: dict, doc: Path) -> list[str]:
+    """Differences between the doc's index table and the JSON: the rows 0..122 that have an editor row, in order."""
+    expected = [doc_row(entry) for entry in table["foc"] if entry["gadget"]]
+    found = [line.rstrip() for line in doc.read_text(encoding="utf-8").splitlines() if re.match(r"\| \d+ \| ", line)]
+    problems = []
+    for position in range(max(len(expected), len(found))):
+        want = expected[position] if position < len(expected) else "<missing>"
+        have = found[position] if position < len(found) else "<missing>"
+        if want != have:
+            problems.append(f"{doc}: row {position}: the JSON gives {want!r}, the doc has {have!r}")
+    return problems
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--json", type=Path, default=DEFAULT_JSON)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--check", action="store_true", help="exit 1 when the output file is stale")
+    parser.add_argument("--doc", type=Path, default=DEFAULT_DOC)
+    parser.add_argument("--check", action="store_true", help="exit 1 when the output file or the doc's index table is stale")
     args = parser.parse_args(argv)
     table = json.loads(args.json.read_text(encoding="utf-8"))
     try:
@@ -114,7 +141,13 @@ def main(argv: list[str]) -> int:
         if current.replace("\r\n", "\n") != text:
             print(f"{args.output} is stale; run: python src/presentation/ui/generate_key_map_table.py", file=sys.stderr)
             return 1
-        print("key map table: fresh")
+        problems = check_doc(table, args.doc)
+        if problems:
+            print("the index table in the doc differs from the JSON:", file=sys.stderr)
+            for problem in problems:
+                print(problem, file=sys.stderr)
+            return 1
+        print("key map table: fresh (generated rows and doc table)")
         return 0
     args.output.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {args.output} ({len(table['foc'])} rows)")

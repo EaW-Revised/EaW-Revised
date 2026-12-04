@@ -59,6 +59,7 @@ class GalacticPlanetDetailRuntime(unittest.TestCase):
         # is not rendered while it is open; closing the map brings both back.
         opened, _ = self.capture_map()
         black = opened["ground_hud"]["detail"]["black"]
+        self.assertTrue(black["plate_opaque"], "the stock plate draws opaque")
         self.assertTrue(black["visible"], "the galaxy shows beside the opened map")
         x, y, width, height = black["rect"]
         self.assertEqual((x, y, width, height), (0, 0, 1280, 720), "the black rect does not cover the window")

@@ -281,7 +281,7 @@ void WindowsWatchdog::show(bool prompt) {
         RegisterClassW(&type);
         // Topmost, so a frozen launcher or a game never hides it, and a normal application window (WS_EX_APPWINDOW),
         // so it has a taskbar button that can flash.
-        window_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW, type.lpszClassName, L"EAWR Mods is busy",
+        window_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW, type.lpszClassName, L"Revised Launcher is busy",
                                   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
                                   470, 215, nullptr, nullptr, type.hInstance, this);
         if (window_) {

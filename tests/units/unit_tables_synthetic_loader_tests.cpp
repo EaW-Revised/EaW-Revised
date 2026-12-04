@@ -3252,6 +3252,8 @@ local l = [[ Find_Object_Type("Long_String_Type") ]]
 local d = Find_Object_Type(prefix .. "_Built")
 local e = Find_Object_Type("Joined" .. suffix)
 local f = My_Find_Object_Type("Not_The_Lookup")
+local fragment = "Joined" .. suffix
+local tail = prefix .. 'Tail_Fragment'
 local g = Find_Object_Type
 local h = Create_Generic_Object("Doctrine_One", Object.Get_Position(), Object.Get_Owner())
 local i = Create_Generic_Object ( 'doctrine_two' , pos, owner )
@@ -3265,6 +3267,38 @@ local m = My_Create_Generic_Object("Not_The_Creation", pos, owner)
             "SSU-09/SSU-10: only literal type arguments are collected, upper-cased (SSU-10: the first argument of a creation call)");
         expect(scan.literal_calls == 5 && scan.other_calls == 4,
             "SSU-09/SSU-10: calls with a built name are counted, not guessed");
+        // #9138: a chunk with a built lookup offers its other whole string literals as candidates (the loader keeps the
+        // declared ones); the literals of comments, long strings, escaped strings, the lookups themselves and the first part
+        // of a concatenated name (any operand of "..", also outside the lookup) are not taken.
+        std::sort(scan.candidates.begin(), scan.candidates.end());
+        expect(scan.candidates == std::vector<std::string>{"NOT_THE_CREATION", "NOT_THE_LOOKUP"}
+                && scan.candidate_chunks == 1,
+            "#9138: the string literals of a chunk with a built lookup are candidate names");
+    }
+    {
+        // #9138 (Thrawn's Revenge MultiLayer): the names sit in a table the lookup indexes at run time.
+        eawr::units::ScriptTypeNames scan;
+        eawr::units::scan_script_type_names(R"lua(
+function MultiLayer:new()
+    local heights = {"Layer_Medium"}
+    if Object.Is_Category("Capital") then table.insert(heights, "Layer_Low") else table.insert(heights, 'Layer_High') end
+    local heightType = Find_Object_Type(heights[GameRandom(1, table.getn(heights))])
+    local list = Spawn_Unit(heightType, Object.Get_Position(), Object.Get_Owner())
+end
+)lua", scan);
+        std::sort(scan.candidates.begin(), scan.candidates.end());
+        expect(scan.names.empty() && scan.other_calls == 1 && scan.candidate_chunks == 1
+                && scan.candidates == std::vector<std::string>{"CAPITAL", "LAYER_HIGH", "LAYER_LOW", "LAYER_MEDIUM"},
+            "#9138: the names a table holds for a run-time lookup are candidates");
+        // A chunk that only spawns (Spawn_Unit takes a type object) offers its literals too; a chunk with neither offers none.
+        eawr::units::ScriptTypeNames spawn;
+        eawr::units::scan_script_type_names("local t = {\"Spawned_Type\"}\nSpawn_Unit(types[t[1]], p, o)\n", spawn);
+        expect(spawn.candidates == std::vector<std::string>{"SPAWNED_TYPE"} && spawn.candidate_chunks == 1,
+            "#9138: a spawning chunk's literals are candidates");
+        eawr::units::ScriptTypeNames plain;
+        eawr::units::scan_script_type_names("local t = {\"Plain_Type\"}\nlocal x = Find_Object_Type(\"Literal_Type\")\n", plain);
+        expect(plain.candidates.empty() && plain.candidate_chunks == 0 && plain.names == std::vector<std::string>{"LITERAL_TYPE"},
+            "#9138: a chunk whose lookups are all literal offers no candidates");
     }
     // A type declared in the game object files that no XML references and only a script names.
     auto xml = units_xml("3600", "Unit_Select_Test");
@@ -3293,6 +3327,18 @@ local m = My_Create_Generic_Object("Not_The_Creation", pos, owner)
 <SpaceUnit Name="Created_Dummy">
   <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
 </SpaceUnit>
+<DummyStructure Name="Table_Layer_Medium">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</DummyStructure>
+<DummyStructure Name="Table_Layer_Low">
+  <Variant_Of_Existing_Type>Table_Layer_Medium</Variant_Of_Existing_Type>
+</DummyStructure>
+<SpaceUnit Name="Joined">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</SpaceUnit>
+<SpaceUnit Name="Plain_String_Dummy">
+  <Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+</SpaceUnit>
 )xml");
     const auto run = [&](const bool scripts, const bool scan) {
         TempTree tree;
@@ -3306,6 +3352,17 @@ local m = My_Create_Generic_Object("Not_The_Creation", pos, owner)
             // SSU-10: a station doctrine script names the type it creates as the first literal argument of Create_Generic_Object.
             write(tree.root / "Scripts" / "GameObject" / "dummy_doctrine.lua",
                 "local d = Create_Generic_Object(\"Created_Dummy\", Object.Get_Position(), Object.Get_Owner())\n");
+            // #9138: TR's MultiLayer keeps its dummy type names in a table and looks one up at run time.
+            write(tree.root / "Scripts" / "Library" / "multilayer.lua",
+                "function layer(o)\n  local heights = {\"Table_Layer_Medium\", \"Table_Layer_Low\", \"Not_A_Declared_Name\"}\n"
+                "  local t = Find_Object_Type(heights[GameRandom(1, 2)])\n  return Spawn_Unit(t, o, o.Get_Owner())\nend\n");
+            // A fragment of a built name, assigned first and looked up later, is not a type name.
+            write(tree.root / "Scripts" / "Library" / "joined_fragment.lua",
+                "local name = \"Joined\" .. suffix\n"
+                "return Find_Object_Type(name)\n");
+            // A literal in a chunk with only literal lookups is no candidate.
+            write(tree.root / "Scripts" / "Library" / "plain_strings.lua",
+                "local s = \"Plain_String_Dummy\"\nlocal k = Find_Object_Type(\"Test_Frigate\")\n");
             write(tree.root / "Scripts" / "Story" / "Plots" / "dummy_story.lua", "local d = Find_Object_Type(\"Story_Only_Dummy\")\n");
             write(tree.root / "Scripts" / "Interventions" / "dummy_intervention.lua", "local d = Find_Object_Type(\"Story_Only_Dummy\")\n");
             write(tree.root / "Scripts" / "AI" / "LandMode" / "dummy_land.lua", "local d = Find_Object_Type(\"Land_Mode_Only_Dummy\")\n");
@@ -3348,7 +3405,24 @@ local m = My_Create_Generic_Object("Not_The_Creation", pos, owner)
         "SSU-09 scope: a type only Story/, Interventions/ or the land AI mode names is not loaded for a space battle");
     expect(before.tables->find("Created_Dummy") == nullptr && after.tables->find("Created_Dummy") != nullptr,
         "SSU-10: a declared type a script creates with Create_Generic_Object is loaded");
-    expect(after.tables->script_named == std::vector<std::string>{"Created_Dummy", "Object_Script_Dummy", "Script_Only_Dummy"},
+    expect(before.tables->find("Table_Layer_Low") == nullptr && before.tables->find("Table_Layer_Medium") == nullptr,
+        "#9138 step 0: the closure misses the types a script looks up from a table");
+    expect(after.tables->find("Table_Layer_Low") != nullptr && after.tables->find("Table_Layer_Medium") != nullptr,
+        "#9138: a declared type whose name a run-time lookup's chunk holds as a string is loaded (TR MultiLayer)");
+    expect(after.tables->find("Joined") == nullptr,
+        "#9138: a concatenation fragment outside the lookup call is not a candidate, so its declared type is not loaded");
+    expect(after.tables->find("Plain_String_Dummy") == nullptr && after.tables->find("Not_A_Declared_Name") == nullptr,
+        "#9138: a string in a chunk with only literal lookups, or an undeclared candidate, loads nothing");
+    {
+        const auto note = std::find_if(after.tables->notes.begin(), after.tables->notes.end(), [](const auto& row) {
+            return row.owner == "Data/Scripts" && row.field == "Find_Object_Type";
+        });
+        expect(note != after.tables->notes.end() && note->value == "2"
+                && note->reason.find("2 declared names from 1 script chunks") != std::string::npos,
+            "#9138: the load note counts the types only the candidate names brought in");
+    }
+    expect(after.tables->script_named == std::vector<std::string>{"Created_Dummy", "Object_Script_Dummy", "Script_Only_Dummy",
+               "Table_Layer_Low", "Table_Layer_Medium"},
         "SSU-09/SSU-10: only the types the scripts alone brought in are lookup-only (not an already loaded one)");
     expect(after.tables->is_script_named("Script_Only_Dummy") && !after.tables->is_script_named("Test_Frigate"),
         "SSU-09: lookup-only membership answers by exact unit id");
@@ -3373,7 +3447,7 @@ local m = My_Create_Generic_Object("Not_The_Creation", pos, owner)
         expect(after.tables->lookup_only_armor_types == std::vector<std::string>{"armor_aaa_only_script"},
             "SSU-09: the tables name the armor types only lookup-only types use");
     }
-    expect(before.tables->units.size() + 3 == after.tables->units.size()
+    expect(before.tables->units.size() + 5 == after.tables->units.size()
         && std::equal(before.tables->units.begin(), before.tables->units.end(), after.tables->units.begin()),
         "SSU-09: the ordinary closure keeps its order; the script-named type follows it");
 }

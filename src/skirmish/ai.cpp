@@ -56,6 +56,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
     setup.domain = start.setup.domain; // #3207 G1-b: a land start mounts the land mode (space is the default)
     setup.seed = start.setup.seed;
     setup.content.catalog_types = inputs.catalog_types;
+    setup.sfx_event_names = inputs.sfx_event_names;
     setup.allow_special_weapons = start.match.allow_superweapons;
     // Spawn_Special_Weapon stands its object at the map's special-weapon source: the first source object in map data order
     // (the order with several sources is unverified), raised by its own Layer_Z_Adjust; none without a source.

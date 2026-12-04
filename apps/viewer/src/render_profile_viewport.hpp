@@ -35,6 +35,19 @@ namespace render_profile_detail {
     return count;
 }
 
+[[nodiscard]] inline bool& report_applies() noexcept {
+    static bool enabled{};
+    return enabled;
+}
+
+inline void count_apply(const char* setter, const std::uint64_t id) {
+    ++apply_count();
+    if (report_applies()) {
+        godot::UtilityFunctions::print("EAWR render apply: setter=", setter, " viewport=", static_cast<int64_t>(id),
+            " frame=", static_cast<int64_t>(godot::Engine::get_singleton()->get_process_frames()));
+    }
+}
+
 [[nodiscard]] inline godot::Viewport::MSAA msaa(const std::uint32_t samples) noexcept {
     switch (samples) {
     case 2: return godot::Viewport::MSAA_2X;
@@ -131,11 +144,24 @@ inline void refresh_render_memory() {
 // Every apply uses the requested level + override, followed by the same safety decision.
 inline void apply_render_state(godot::Viewport& viewport) {
     RenderState& state = render_state();
-    if (state.memory.pending) return; // Keep the old targets until the fresh render-thread sample completes.
     const RenderSettings requested = effective_render_settings(
         state.profile.value_or(RenderProfile::retail), state.scene, state.override_aa, state.supersampling);
-    const auto size = viewport.get_texture()->get_size();
     const auto id = static_cast<std::uint64_t>(viewport.get_instance_id());
+    const auto anisotropy = render_profile_detail::anisotropy(requested.anisotropy);
+    if (render_profile_detail::report_applies()) {
+        godot::UtilityFunctions::print("EAWR render anisotropy: viewport=", static_cast<int64_t>(id),
+            " frame=", static_cast<int64_t>(godot::Engine::get_singleton()->get_process_frames()),
+            " pending=", state.memory.pending, " before=", static_cast<int>(viewport.get_anisotropic_filtering_level()),
+            " requested=", static_cast<int>(anisotropy));
+    }
+    // Filtering does not allocate render targets and the budget never changes anisotropy. Apply it even
+    // while the render-thread memory sample is pending, including at startup before Options takes its baseline.
+    if (viewport.get_anisotropic_filtering_level() != anisotropy) {
+        viewport.set_anisotropic_filtering_level(anisotropy);
+        render_profile_detail::count_apply("anisotropic_filtering_level", id);
+    }
+    if (state.memory.pending) return; // Keep the old targets until the fresh render-thread sample completes.
+    const auto size = viewport.get_texture()->get_size();
     const auto decision = apply_render_state(state.targets[id], requested,
         render_profile_detail::settings_of(viewport), static_cast<std::uint32_t>(std::max(0.0F, size.x)),
         static_cast<std::uint32_t>(std::max(0.0F, size.y)), state.memory.device_local_bytes,
@@ -153,26 +179,21 @@ inline void apply_render_state(godot::Viewport& viewport) {
     // Above native resolution the pinned engine supports bilinear only.
     if (viewport.get_scaling_3d_mode() != godot::Viewport::SCALING_3D_MODE_BILINEAR) {
         viewport.set_scaling_3d_mode(godot::Viewport::SCALING_3D_MODE_BILINEAR);
-        ++render_profile_detail::apply_count();
+        render_profile_detail::count_apply("scaling_3d_mode", id);
     }
     if (viewport.get_scaling_3d_scale() != scale) {
         viewport.set_scaling_3d_scale(scale);
-        ++render_profile_detail::apply_count();
+        render_profile_detail::count_apply("scaling_3d_scale", id);
     }
     const auto msaa = render_profile_detail::msaa(settings.msaa_samples);
     const auto aa = settings.smaa ? godot::Viewport::SCREEN_SPACE_AA_SMAA : godot::Viewport::SCREEN_SPACE_AA_DISABLED;
-    const auto anisotropy = render_profile_detail::anisotropy(settings.anisotropy);
     if (viewport.get_msaa_3d() != msaa) {
         viewport.set_msaa_3d(msaa);
-        ++render_profile_detail::apply_count();
+        render_profile_detail::count_apply("msaa_3d", id);
     }
     if (viewport.get_screen_space_aa() != aa) {
         viewport.set_screen_space_aa(aa);
-        ++render_profile_detail::apply_count();
-    }
-    if (viewport.get_anisotropic_filtering_level() != anisotropy) {
-        viewport.set_anisotropic_filtering_level(anisotropy);
-        ++render_profile_detail::apply_count();
+        render_profile_detail::count_apply("screen_space_aa", id);
     }
 }
 

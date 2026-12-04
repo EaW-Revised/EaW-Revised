@@ -192,6 +192,26 @@ void zoom(OrbitCamera& camera, float factor);
     const OrbitCamera& camera, std::uint32_t width, std::uint32_t height, float vertical_fov_degrees);
 [[nodiscard]] std::array<float, 3> render_point(const Vec3& source) noexcept;
 [[nodiscard]] float galactic_vertical_fov(std::uint32_t width, std::uint32_t height) noexcept;
+// #9053: a layer whose render target still has its old size (own) cannot draw the common camera of the new window size
+// (camera) without stretching, so it draws with a COVERING camera: the vertical angle is raised just enough that its
+// frustum contains the whole frustum of the common camera (the angle of the common camera when the old target is the
+// wider one). The layer's picture is shown scaled about the screen centre by stale_layer_scale (>= 1 in both axes, so it
+// overflows the window and the overflow is cropped, never an uncovered edge), which puts every point exactly where the
+// common camera puts it: every layer, the HUD and picking agree on every frame, at any aspect. Equal sizes: the common
+// camera and the scale (1, 1). The picture is a little coarser in one axis while it waits, for a few frames.
+[[nodiscard]] float stale_layer_vertical_fov(std::uint32_t own_width, std::uint32_t own_height,
+    std::uint32_t camera_width, std::uint32_t camera_height) noexcept;
+[[nodiscard]] std::array<float, 2> stale_layer_scale(std::uint32_t own_width, std::uint32_t own_height,
+    std::uint32_t camera_width, std::uint32_t camera_height) noexcept;
+
+// #9053: the four layers' pictures are drawn in a chain (layer 1 into the target of layer 2, 2 into 3, 3 into 0, 0 on the
+// window). Given each layer's own target size, the scale of each layer's picture inside its destination (the next
+// layer's target, or the window for layer 0) so that every layer ends up where the common camera of camera_width x
+// camera_height puts it: the product along the chain is that layer's stale_layer_scale. (1, 1) for a layer and the layer
+// above it that have the camera's size.
+[[nodiscard]] std::array<std::array<float, 2>, 4> layer_picture_scales(
+    const std::array<std::array<std::uint32_t, 2>, 4>& own_sizes, std::uint32_t camera_width,
+    std::uint32_t camera_height) noexcept;
 
 // Replaceable presentation policy (WGUI-57..65); no simulation state is owned.
 struct CameraConstants final {

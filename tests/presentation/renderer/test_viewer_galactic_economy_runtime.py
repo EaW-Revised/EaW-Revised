@@ -103,7 +103,11 @@ func _process(_delta):
         labels = {row["name"]: row for row in bar["economy_labels"]}
         self.assertEqual(labels["Text_Day_Credits"]["text"], bar["income"])
         self.assertEqual(labels["Text_Pop_Cap"]["text"], bar["population"])
-        self.assertEqual(labels["Text_Day_Credits"]["tooltip"], bar["income_tooltip"])
+        # #9399: the income readout opens the shared hover panel and, as in retail, keeps the plain label of its authored
+        # tooltip key (the title) beside it; the old forecast text is no longer its tooltip.
+        self.assertTrue(labels["Text_Day_Credits"]["tooltip"])
+        self.assertNotIn("Base:", labels["Text_Day_Credits"]["tooltip"])
+        self.assertTrue({row["name"]: row for row in bar["hover_labels"]}["Text_Day_Credits"]["panel"])
         choices = {row["type_id"]: row["button"] for row in bar["production_choices"]}
         data = self.native_run(["b_filters0", "hover:Text_Day_Credits", choices[1000]])
         self.assertTrue(data["command_bar"]["income_layer_visible"])

@@ -600,7 +600,10 @@ void CpuSystem::update_particle(Particle& particle,const EmitterDefinition& emit
     // PS-30: integer square root, including nonsquare authored frame counts.
     const int grid=std::max(1,static_cast<int>(std::sqrt(static_cast<double>(emitter.texture_size))));
     const int uv=safe_truncated_index(sample_track(emitter.uv_index,relative,0));
-    particle.texcoords={static_cast<float>(uv%grid)/grid,static_cast<float>(uv/grid)/grid,1.0F/grid,1.0F/grid};
+    // An index past the last cell keeps its column and wraps its row, as the original's wrap-addressed
+    // sampler does for a row offset beyond the texture: a one-frame texture whose UV track holds 2 draws
+    // the whole sprite, not the clamped edge row (#9401: p_blink_small_green's round glow drew as a dim box).
+    particle.texcoords={static_cast<float>(uv%grid)/grid,static_cast<float>((uv/grid)%grid)/grid,1.0F/grid,1.0F/grid};
     if(definition_.version==AloParticleVersion::legacy_v1){
         if((emitter.initial_rotation_only&&delta==0)||(!emitter.initial_rotation_only&&delta>0)){
             // PS-29: turns, fresh variation, accumulated angle and mirrored 256-bin orientation.

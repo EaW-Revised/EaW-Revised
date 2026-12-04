@@ -118,6 +118,7 @@ public:
     struct Options final {
         std::string map_path;
         std::string map_sha256;
+        float mesh_detail{1.0F};
         bool semantic_complete{};
         std::string profile;
         std::vector<std::string> layers;
@@ -256,6 +257,7 @@ public:
     void live_camera_movie(bool on, const std::array<float, 3>& render_target);
     void live_camera_movie_eye(const std::array<float, 3>& eye);
     void live_camera_movie_fov(std::optional<float> fov);
+    void live_camera_movie_roll(std::optional<float> roll); // BCAM-29, radians
     void live_camera_movie_clip(std::optional<std::pair<float, float>> clip); // {near, far}, FS-R09
     [[nodiscard]] bool battlecam_key(const viewer::camera_input::RawEvent& event) const;
     [[nodiscard]] bool preview_key(const viewer::camera_input::RawEvent& event) const;

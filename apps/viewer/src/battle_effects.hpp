@@ -94,6 +94,9 @@ public:
     [[nodiscard]] std::vector<TerminalSound> take_terminal_sounds() {
         return std::exchange(terminal_sounds_, {});
     }
+    using MuzzleLookup = std::function<std::optional<particles::Vec3>(sim::EntityId, std::uint32_t,
+        const sim::tactical::TacticalSnapshot* birth_pose)>;
+    void set_land_muzzle_lookup(MuzzleLookup lookup) { land_muzzle_lookup_ = std::move(lookup); }
     using ProjectileObserver = std::function<bool(sim::tactical::PlayerId, const sim::math::Vec3&, std::uint64_t, bool)>;
     void observe_projectiles(const sim::tactical::TacticalSnapshot& previous,
                              const sim::tactical::TacticalSnapshot& latest, double presented_tick,
@@ -238,12 +241,18 @@ private:
         sim::tactical::PlayerId owner{};
         const ProjectileLook* look{};
         bool model_denied{};
+        std::optional<particles::Vec3> land_launch;
+        std::uint64_t launch_tick{};
     };
     std::map<std::uint64_t, ProjectileVisibility> projectile_visibility_;
     ProjectileObserver projectile_observer_;
+    MuzzleLookup land_muzzle_lookup_;
+    [[nodiscard]] std::optional<particles::Vec3> posed_land_launch(const sim::tactical::Projectile& projectile,
+        sim::tactical::TypeId shooter_type, const sim::tactical::TacticalSnapshot& birth, bool skipped_birth) const;
     struct TypeLooks final {
         std::vector<sim::tactical::SpecialAbilityProfile> healing;
         std::vector<std::uint32_t> healing_owner_bones;
+        std::vector<std::optional<std::uint32_t>> land_muzzle_bones;
         std::map<std::string, std::uint32_t> named_bones;
         std::uint32_t root_bone{};
         std::array<space::Vec3d, 3> beam_origins{};

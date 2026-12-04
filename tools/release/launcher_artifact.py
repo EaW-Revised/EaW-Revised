@@ -86,7 +86,7 @@ def install(destination: Path, artifact: Path | None = None, pin_path: Path = DE
 
 
 def require_start_stub(directory: Path) -> Path:
-    stub = directory / "EAWR Mods.exe"
+    stub = directory / "Revised Launcher.exe"
     if not stub.is_file():
         raise FileNotFoundError(f"native mods start stub missing: {stub}")
     return stub

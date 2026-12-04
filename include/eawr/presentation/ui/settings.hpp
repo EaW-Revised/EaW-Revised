@@ -164,7 +164,6 @@ struct GameplaySettings final {
     bool reinforcement_areas_only_while_placing{true}; // PD-01: presentation only.
     bool animated_loading_background{true};
     bool fit_radar_to_galaxy{true}; // WGUI-177 / DEV-9: galactic radar expansion, on by default (the original's fixed frame is the opt-out).
-    bool planet_name_backing{false}; // Optional, non-retail background behind galactic planet names.
     bool space_pauses_galactic{true}; // DEV-13: off restores Space as the cinematic tour.
     int gc_battle_colours{0}; // 0: faction-coloured units, 1: participant-coloured units.
     int unit_icon_colours{0}; // #9033 WU-21a: 0 the unit icon image multiplied by the owner colour (retail), 1 frame colour only.
@@ -495,10 +494,6 @@ struct OptionStatus final {
 [[nodiscard]] const OptionStatus* find_option_status(std::string_view control) noexcept;
 [[nodiscard]] std::span<const OptionStatus> option_statuses() noexcept;
 
-// The key the project binds to a retail keyboard-page command, shown read-only on the
-// keyboard pages. Empty when the project has no key for the command (ST-K2).
-[[nodiscard]] std::string_view project_key_for(std::string_view edit_control) noexcept;
-
 struct CameraKeyMove final {
     std::string_view control;
     char retail;
@@ -509,7 +504,6 @@ inline constexpr std::array<CameraKeyMove, 4> camera_key_moves{{
     {"IDC_EDIT_WAYPOINT", 'W', 'U'}, {"IDC_EDIT_ATTACK", 'A', 'X'},
     {"IDC_EDIT_STOP", 'S', 'V'}, {"IDC_EDIT_PREV_UNIT", 'D', 'H'},
 }};
-[[nodiscard]] std::string_view project_key_for(std::string_view edit_control, bool camera_wasd) noexcept;
 // A bare physical letter to the existing command's letter. Zero is reserved for pan.
 [[nodiscard]] char camera_command_key(char physical, bool camera_wasd) noexcept;
 

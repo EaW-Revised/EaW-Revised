@@ -1,8 +1,13 @@
 #include "../../support/check.hpp"
 #include "eawr/presentation/camera/controller.hpp"
 #include "../../../apps/viewer/src/battlecam_chase.hpp"
+#include "../../../apps/viewer/src/battlecam_auto_fov.hpp"
+#include "../../../apps/viewer/src/battlecam_lag.hpp"
+#include "../../../apps/viewer/src/battlecam_overshoot.hpp"
+#include "../../../apps/viewer/src/battlecam_pose_guard.hpp"
 #include "../../../apps/viewer/src/battlecam_selection.hpp"
 #include "../../../apps/viewer/src/battlecam_shots.hpp"
+#include "../../../apps/viewer/src/battlecam_spiral.hpp"
 #include "../../../apps/viewer/src/battlecam_tec.hpp"
 
 #include <array>
@@ -51,7 +56,8 @@ camera::Constants constants() {
     c.near_clip = 1.0F;
     c.far_clip = 1000.0F;
     c.tactical_min_scroll_speed = 10.0F;
-    c.tactical_max_scroll_speed = 20.0F;
+    // The held-key rate is maximum x 0.03 x distance / 100: 10 at distance 100 and 20 at 200 (the rates the tests expect).
+    c.tactical_max_scroll_speed = 1000.0F / 3.0F;
     c.push_scroll_speed_modifier = 2.0F;
     return c;
 }
@@ -572,6 +578,43 @@ void test_pan_speed_scale() {
     }
 }
 
+
+// #9386: the real controller driven for three seconds with a held key (60 fps), stock and AAW-like rows (the authored maximum 4000
+// and 17250, minimum 1000), space (200..1900 / 200..2100) at the opening distance and zoomed out, and land (170..460, no
+// table scale). The distance per second is the original's rate: maximum x 0.03 x distance / 100 (the ramp costs about 0.1 s of
+// the three). The rows are printed for the PR table.
+void test_three_second_held_key_rates() {
+    struct Row { const char* name; float maximum; float dmin; float dmax; float distance; };
+    const std::array<Row, 8> rows{{
+        {"stock space opening", 4000.0F, 200.0F, 1900.0F, 1200.0F}, {"stock space zoomed out", 4000.0F, 200.0F, 1900.0F, 1900.0F},
+        {"aaw space opening", 17250.0F, 200.0F, 2100.0F, 1320.0F}, {"aaw space zoomed out", 17250.0F, 200.0F, 2100.0F, 2100.0F},
+        {"stock land opening", 4000.0F, 170.0F, 460.0F, 460.0F}, {"stock land zoomed in", 4000.0F, 170.0F, 460.0F, 170.0F},
+        {"aaw land opening", 17250.0F, 170.0F, 460.0F, 460.0F}, {"aaw land zoomed in", 17250.0F, 170.0F, 460.0F, 170.0F}}};
+    const camera::SourceTargetBounds huge{-1.0e6F, 1.0e6F, -1.0e6F, 1.0e6F,
+        "maps/huge-camera-bounds.json", "synthetic-map", "authored target rectangle"};
+    for (const Row& row : rows) {
+        auto values = constants();
+        values.tactical_min_scroll_speed = 1000.0F;
+        values.tactical_max_scroll_speed = row.maximum;
+        values.distance_min = row.dmin;
+        values.distance_max = row.dmax;
+        values.distance_default = row.distance;
+        values.distance_smooth_time = 0.0F;
+        values.scroll_acceleration_factor = 0.08F;
+        values.scroll_deceleration_factor = 1.5F;
+        const float zoom = (row.distance - row.dmin) / (row.dmax - row.dmin);
+        auto c = camera::BoundedTacticalController::create(values, huge, {0.0F, 0.0F, 0.0F}, zoom, 0.0F, 1280, 720).value();
+        for (int frame = 0; frame < 180; ++frame) {
+            expect(c.advance({{1.0F, 0.0F, false}, 0.0F, 0.0F, 1.0F / 60.0F}).has_value(), "held key frame accepted");
+        }
+        const float rate = row.maximum * 0.03F * row.distance * 0.01F;
+        const float per_second = c.frame().target[0] / 3.0F;
+        std::cout << "PAN3S " << row.name << " distance " << row.distance << " units_per_second " << per_second
+                  << " rate " << rate << '\n';
+        expect(per_second > 0.95F * rate && per_second <= rate * 1.0001F, "three seconds of a held key travel the original's rate");
+    }
+}
+
 camera::TacticalStep orbit(const float pitch_units, const float yaw_units = 0.0F,
                            const camera::OrbitPitchRange range = camera::land_orbit_pitch_range) {
     camera::TacticalStep step{{}, 0.0F, yaw_units, 0.0F};
@@ -789,6 +832,86 @@ void test_view_yaw_pan() {
     expect(!level.advance(step) && level.frame() == before, "a non-finite view yaw is rejected");
 }
 
+// K1204b: the cinematic battle camera must never hand the space view a pose its camera-centred sky cannot follow.
+void test_battlecam_pose_guard() {
+    using namespace eawr::presentation::godot_backend;
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    const BattlecamPose good{{100.0F, 50.0F, -300.0F}, {100.0F, 50.0F, 700.0F}};
+    expect(battlecam_pose_ok(good), "pose guard: an ordinary pose is accepted");
+    // The crash frame of kit K1204b: an eye ~100000 units from the map with the 1000-unit far aim.
+    const BattlecamPose crash{{-19828.1F, 47788.0F, -101851.0F}, {-19779.0F, 48023.2F, -102822.0F}};
+    expect(!battlecam_pose_ok(crash), "pose guard: the K1204b Tatooine crash pose (eye ~100000 units out) is refused");
+    expect(!battlecam_pose_ok({{nan, 0, 0}, {0, 0, 1}}) && !battlecam_pose_ok({{0, 0, 0}, {0, inf, 1}}), "pose guard: non-finite refused");
+    expect(!battlecam_pose_ok({{5, 5, 5}, {5, 5, 5}}), "pose guard: target == eye refused");
+    expect(!battlecam_pose_ok({{1.0e30F, 0, 0}, {0, 0, 1}}), "pose guard: huge refused");
+    BattlecamPoseGuard guard;
+    bool rejected = true;
+    expect(!guard.accept(crash, rejected) && rejected, "pose guard: a bad first pose gives nothing to draw");
+    const auto first = guard.accept(good, rejected);
+    expect(first && !rejected && first->eye == good.eye, "pose guard: a good pose passes");
+    const auto held = guard.accept(crash, rejected);
+    expect(held && rejected && held->eye == good.eye && held->aim == good.aim, "pose guard: a bad pose keeps the last good pose");
+    guard.reset();
+    expect(!guard.accept(crash, rejected), "pose guard: a re-entered shot forgets the previous shot's pose");
+    expect(!battlecam_fov_ok(nan) && !battlecam_fov_ok(0.0F) && !battlecam_fov_ok(179.9F) && battlecam_fov_ok(40.0F),
+        "pose guard: field of view range");
+    expect(!battlecam_roll_ok(inf) && battlecam_roll_ok(0.5F) && !battlecam_roll_ok(std::nullopt), "pose guard: roll finite");
+
+    // Fuzz: the shot pipeline (shot offset, lag, overshoot, shake, spiral) over random shots, extents, categories and very long holds,
+    // restarted the way a re-entered cinematic camera restarts it. Every pose that the guard passes is finite and in range.
+    BattlecamRandom random{12345U};
+    BattlecamLag lag;
+    BattlecamOvershoot overshoot;
+    BattlecamPoseGuard fuzz_guard;
+    std::size_t refused = 0;
+    for (std::size_t round = 0; round < 3000; ++round) {
+        const float scale = round % 7 == 0 ? 0.0F : round % 11 == 0 ? 1.0e6F : random.between(0.5F, 900.0F);
+        const std::array<float, 3> extents{scale, scale * 0.5F, scale * 0.25F};
+        BattlecamCategory category;
+        category.fighter = round % 5 == 0; category.bomber = round % 5 == 1; category.corvette = round % 5 == 2; category.frigate = round % 5 == 3;
+        const std::array<float, 3> frigate_extents{scale, scale, scale};
+        BattlecamShot shot = make_battlecam_shot(extents, category, random, frigate_extents);
+        lag.reset(); overshoot.reset(); fuzz_guard.reset();
+        const std::array<float, 3> subject{random.between(-3000.0F, 3000.0F), random.between(-3000.0F, 3000.0F), random.between(-300.0F, 300.0F)};
+        const double hold = round % 13 == 0 ? 1.0e5 : 20.0;
+        for (double elapsed = 0.0; elapsed <= hold; elapsed += hold / 200.0) {
+            const auto offset = shot.at(static_cast<float>(elapsed));
+            std::array<float, 3> source{subject[0] + offset[0], subject[1] + offset[1], subject[2] + offset[2]};
+            std::array<float, 3> aim = round % 17 == 0 ? source : std::array<float, 3>{subject[0] + shot.target[0], subject[1] + shot.target[1], subject[2] + shot.target[2]};
+            source = lag.step(source, shot.lag(), elapsed);
+            if (const auto o = shot.overshoot()) aim = overshoot.step(aim, *o, elapsed);
+            if (const auto spiral = shot.spiral()) spiral->apply(source, aim, shot.subject_radius);
+            if (const auto shake = shot.shake()) BattlecamShake::apply(source, aim, shake->offset(7U, static_cast<float>(elapsed), shot.duration));
+            bool bad = false;
+            const auto out = fuzz_guard.accept({source, aim}, bad);
+            if (bad) ++refused;
+            if (out) expect(battlecam_pose_ok(*out), "pose guard fuzz: the pose handed on is finite and in range");
+        }
+    }
+    expect(refused < 3000U * 201U, "pose guard fuzz: the guard is not refusing everything");
+    const BattlecamMapBounds map{-5000.0, 5000.0, -4000.0, 4000.0};
+    expect(battlecam_subject_ok(100.0, -100.0, false, map), "subject rule: a unit on the map is a subject");
+    expect(!battlecam_subject_ok(-19779.0, -102822.0, false, map), "subject rule: a unit far outside the map bounds is never a subject");
+    expect(!battlecam_subject_ok(100.0, 100.0, true, map), "subject rule: a unit hidden in its arrival is never a subject");
+    expect(!battlecam_subject_ok(std::numeric_limits<double>::quiet_NaN(), 0.0, false, map), "subject rule: a non-finite position is refused");
+    expect(battlecam_subject_ok(1.0e7, 0.0, false, std::nullopt), "subject rule: no bounds data, no map test");
+    {   // ON -> OFF -> ON picks only valid subjects
+        struct Unit { double x, y; bool hidden; };
+        const std::vector<Unit> fleet{{9000.0, 0.0, false}, {10.0, 10.0, true}, {-200.0, 300.0, false}, {-110000.0, 0.0, false}};
+        for (int toggle = 0; toggle < 3; ++toggle) {
+            std::size_t chosen = 0;
+            for (const auto& unit : fleet) if (battlecam_subject_ok(unit.x, unit.y, unit.hidden, map)) ++chosen;
+            expect(chosen == 1U, "re-entry: only the unit on the map is a valid subject, every time");
+        }
+    }
+    // Re-entry: ON, OFF, ON with a stale far pose in between never leaks the old pose into the new shot.
+    BattlecamPoseGuard reentry;
+    expect(reentry.accept(good, rejected) && !rejected, "re-entry: first shot good");
+    reentry.reset(); // the shot restart (begin_movie_shot) resets the guard
+    expect(!reentry.accept(crash, rejected) && rejected, "re-entry: a far subject on re-entry yields no stale pose");
+}
+
 int main() {
     {
         using namespace eawr::presentation::godot_backend;
@@ -851,6 +974,43 @@ int main() {
             close(tec_position(parsed->target, 15)[0], 2, "TEC cut holds its first target key");
             expect(tec_fov(parsed->fov, 15).has_value(), "TEC FOV is available between keys");
             if (const auto fov = tec_fov(parsed->fov, 15)) close(*fov, 50, "TEC FOV interpolates");
+        }
+        // BCAM-29: roll (group 3, value keys) and shake (group 6, chunk 7) keys.
+        {
+            Bytes roll_keys; join(roll_keys, scalar(0, 0)); join(roll_keys, scalar(30, 10));
+            const auto shake_key = [&](std::uint32_t frame, std::uint32_t duration, float frequency, float up_down, float left_right) {
+                Bytes fields{std::byte{0}, std::byte{4}}; word(fields, frame);
+                fields.insert(fields.end(), {std::byte{0x0d}, std::byte{4}}); word(fields, duration);
+                fields.insert(fields.end(), {std::byte{0x0e}, std::byte{4}}); word(fields, std::bit_cast<std::uint32_t>(frequency));
+                fields.insert(fields.end(), {std::byte{0x12}, std::byte{4}}); word(fields, std::bit_cast<std::uint32_t>(up_down));
+                fields.insert(fields.end(), {std::byte{0x13}, std::byte{4}}); word(fields, std::bit_cast<std::uint32_t>(left_right));
+                return chunk(7, false, fields);
+            };
+            Bytes shake_keys; join(shake_keys, shake_key(10, 20, 10.0F, 4.0F, 6.0F));
+            Bytes extended = file;
+            join(extended, chunk(3, true, roll_keys)); join(extended, chunk(6, true, shake_keys));
+            const auto with = parse_battlecam_tec(extended);
+            expect(with && with->roll.size() == 2 && with->shake.size() == 1, "TEC roll and shake groups decode");
+            if (with) {
+                close(tec_roll(with->roll, 15) * 180.0F / 3.14159265F, 5.0F, "TEC roll interpolates in degrees");
+                close(tec_roll(with->roll, 99) * 180.0F / 3.14159265F, 10.0F, "TEC roll holds its last key");
+                expect(with->shake[0].frame == 10 && with->shake[0].duration == 20 && with->shake[0].frequency == 10.0F
+                    && with->shake[0].up_down == 4.0F && with->shake[0].left_right == 6.0F, "TEC shake key fields decode");
+                const auto before = tec_shake_offset(with->shake, 7U, 5.0F), after = tec_shake_offset(with->shake, 7U, 40.0F);
+                expect(before[0] == 0.0F && before[1] == 0.0F && after[0] == 0.0F && after[1] == 0.0F, "TEC shake is only active during its key");
+                bool bounded = true, moves = false;
+                for (float frame = 10.0F; frame < 30.0F; frame += 0.5F) {
+                    const auto offset = tec_shake_offset(with->shake, 7U, frame);
+                    bounded = bounded && std::abs(offset[0]) <= 6.0F && std::abs(offset[1]) <= 4.0F;
+                    moves = moves || offset[0] != 0.0F;
+                    expect(offset == tec_shake_offset(with->shake, 7U, frame), "TEC shake is deterministic for a seed");
+                }
+                expect(bounded && moves, "TEC shake stays inside its amplitudes and moves");
+            }
+            Bytes broken = file;
+            join(broken, chunk(3, true, Bytes{std::byte{1}}));
+            const auto tolerant = parse_battlecam_tec(broken);
+            expect(tolerant && tolerant->roll.empty(), "a malformed roll group is dropped, the sequence still plays");
         }
         file.pop_back();
         expect(!parse_battlecam_tec(file), "truncated TEC is refused");
@@ -1011,6 +1171,253 @@ int main() {
         expect(choose_battlecam_subject({}, size_weight, 0, true, empty) == 0, "empty selection refuses startup");
     }
     {
+        // BCAM-27: target overshoot (look-ahead of the aim point) for flyby, belly and frigate.
+        using namespace eawr::presentation::godot_backend;
+        expect(battlecam_shot_overshoot(BattlecamShotKind::flyby) && battlecam_shot_overshoot(BattlecamShotKind::belly)
+            && battlecam_shot_overshoot(BattlecamShotKind::frigate), "flyby/belly/frigate look ahead");
+        expect(!battlecam_shot_overshoot(BattlecamShotKind::chase) && !battlecam_shot_overshoot(BattlecamShotKind::circle)
+            && !battlecam_shot_overshoot(BattlecamShotKind::floating), "chase/circle/floating aim at the exact target");
+        const BattlecamOvershootSettings defaults{};
+        expect(defaults.reaction == 0.7F && defaults.inertia == 0.5F, "reaction 0.7 s, inertia 0.5 s");
+        // A still target stays exactly where it is.
+        {
+            BattlecamOvershoot filter;
+            bool still = true;
+            for (int frame = 0; frame <= 90; ++frame) {
+                const auto aim = filter.step({10, 20, 30}, defaults, frame / 30.0);
+                still = still && std::abs(aim[0] - 10.0F) < 1.0e-3F && std::abs(aim[1] - 20.0F) < 1.0e-3F && std::abs(aim[2] - 30.0F) < 1.0e-3F;
+            }
+            expect(still, "a still target is not moved");
+        }
+        // A constant-speed target (1 unit per frame along x), history full: the smoothed copy (mean of 15 samples) trails by 7
+        // frames, the aim reads it 21 frames back (x - 28) and adds the velocity over (0.7 + 0.25) s x 30 = 28.5 frames: x + 0.5.
+        {
+            BattlecamOvershoot filter;
+            std::array<float, 3> aim{};
+            for (int frame = 0; frame <= 120; ++frame) aim = filter.step({static_cast<float>(frame), 0, 0}, defaults, frame / 30.0);
+            expect(std::abs(aim[0] - 120.5F) < 0.01F, "a steady target is led by the velocity extrapolation");
+            expect(aim[1] == 0.0F && aim[2] == 0.0F, "no sideways drift");
+        }
+        // The first frame, and a repeated frame, return the same aim; the render rate does not change the result.
+        {
+            BattlecamOvershoot at30, at90;
+            std::array<float, 3> a{}, b{};
+            for (int frame = 0; frame <= 60; ++frame) {
+                const float x = static_cast<float>(frame) * 0.5F;
+                a = at30.step({x, 0, 0}, defaults, frame / 30.0);
+                for (int sub = 0; sub < 3; ++sub) b = at90.step({x, 0, 0}, defaults, (frame * 3 + sub) / 90.0);
+            }
+            expect(std::abs(a[0] - b[0]) < 0.01F, "any render rate gives the same look-ahead");
+        }
+        // Reset starts a new shot at its first target; the output is deterministic.
+        {
+            BattlecamOvershoot filter;
+            static_cast<void>(filter.step({100, 0, 0}, defaults, 5.0));
+            filter.reset();
+            const auto first = filter.step({5, 6, 7}, defaults, 0.0);
+            expect(first[0] == 5.0F && first[1] == 6.0F && first[2] == 7.0F, "a new shot starts at its first target");
+        }
+    }
+    {
+        // BCAM-30: hardpoint auto field of view.
+        using namespace eawr::presentation::godot_backend;
+        std::array<bool, 3> seen{};
+        for (std::uint32_t draw = 0; draw < 12; ++draw) seen[BattlecamAutoFov::make(draw, 150.0F).mode] = true;
+        expect(seen[0] && seen[1] && seen[2], "all three auto field-of-view modes are reachable");
+        expect(BattlecamAutoFov::make(1U, 150.0F).trigger_frame == 75.0F && BattlecamAutoFov::make(2U, 150.0F).trigger_frame == 70.0F,
+            "mode 1 triggers at half the shot, mode 2 five frames earlier");
+        expect(std::abs(BattlecamAutoFov::measured_degrees(100.0F, 100.0F) - 90.0F) < 0.01F, "the measured angle is 2 x atan(R / D)");
+        // Mode 0 never changes the field of view.
+        {
+            auto fov = BattlecamAutoFov::make(0U, 150.0F);
+            bool none = true;
+            for (float frame = 0.0F; frame < 150.0F; frame += 1.0F) none = none && !fov.evaluate(frame, 150.0F, 55.0F, 500.0F, 100.0F);
+            expect(none, "mode 0 leaves the field of view alone");
+        }
+        // Mode 1: a big target close up (measured 90, clamped to 55 = no change) / a small far one (measured ~11, clamped to 25).
+        {
+            auto fov = BattlecamAutoFov::make(1U, 150.0F);
+            std::optional<float> last;
+            for (float frame = 0.0F; frame < 150.0F; frame += 1.0F) last = fov.evaluate(frame, 150.0F, 55.0F, 10.0F, 100.0F);
+            expect(last && std::abs(*last - 25.0F) < 0.01F, "mode 1 zooms in to the measured angle, clamped to 25");
+            auto big = BattlecamAutoFov::make(1U, 150.0F);
+            bool changed = false;
+            for (float frame = 0.0F; frame < 150.0F; frame += 1.0F) changed = changed || big.evaluate(frame, 150.0F, 55.0F, 50.0F, 100.0F).has_value();
+            expect(!changed, "a measured angle within 10 degrees of the current one adds no keys");
+        }
+        // Mode 2 goes three quarters of the way, then the rest; the keys only appear when more than 35 frames remain.
+        {
+            auto fov = BattlecamAutoFov::make(2U, 150.0F);
+            std::optional<float> early, late;
+            for (float frame = 0.0F; frame < 150.0F; frame += 1.0F) {
+                const auto value = fov.evaluate(frame, 150.0F, 55.0F, 10.0F, 100.0F);
+                if (frame == 78.0F) early = value;
+                if (frame == 149.0F) late = value;
+            }
+            expect(early && *early < 55.0F && *early > 25.0F, "mode 2 is part-way after its first keys");
+            expect(late && std::abs(*late - 25.0F) < 0.01F, "mode 2 ends on the measured angle");
+            auto short_shot = BattlecamAutoFov::make(2U, 150.0F);
+            bool fired = false;
+            for (float frame = 0.0F; frame < 150.0F; frame += 1.0F) fired = fired || short_shot.evaluate(frame, 76.0F, 55.0F, 10.0F, 100.0F).has_value();
+            expect(!fired, "with 35 frames or fewer remaining nothing is added");
+        }
+        close(BattlecamAutoFov::game_degrees_from_vertical(0.0F), 55.0F, "an unreadable camera uses 55 degrees");
+    }
+    {
+        // BCAM-24: camera lag per shot; the position lags, the aim point is the key's own.
+        using namespace eawr::presentation::godot_backend;
+        expect(battlecam_shot_lag(BattlecamShotKind::chase) == 0.99F, "chase lag is 0.99");
+        for (const auto kind : {BattlecamShotKind::circle, BattlecamShotKind::flyby, BattlecamShotKind::belly, BattlecamShotKind::frigate})
+            expect(battlecam_shot_lag(kind) == 0.9F, "circle/flyby/belly/frigate lag is 0.9");
+        expect(battlecam_shot_lag(BattlecamShotKind::floating) == 0.0F && battlecam_hardpoint_lag == 0.9F, "floating 0, hardpoint 0.9");
+        // BCAM-24 step response: the camera sits on the subject, the subject is displaced by 1; after n logical frames the camera
+        // has covered 1 - lag^n of that displacement (26/45/60 percent at 1/2/3 s for the chase's 0.99).
+        for (const auto& [seconds, share] : {std::pair{1, 0.26F}, std::pair{2, 0.45F}, std::pair{3, 0.60F}}) {
+            BattlecamLag filter;
+            static_cast<void>(filter.step({0, 0, 0}, 0.99F, 0.0));
+            std::array<float, 3> position{};
+            for (int frame = 1; frame <= seconds * 30; ++frame) position = filter.step({1, 0, 0}, 0.99F, frame / 30.0);
+            expect(std::abs(position[0] - share) < 0.01F, "chase lag covers about 26/45/60 percent at 1/2/3 s");
+        }
+        {
+            BattlecamLag none;
+            std::array<float, 3> position{};
+            for (int frame = 0; frame <= 90; ++frame) position = none.step({static_cast<float>(frame), 0, 0}, 0.0F, frame / 30.0);
+            expect(position[0] == 90.0F, "lag 0 follows the key exactly (the old behaviour)");
+        }
+        BattlecamLag filter;
+        static_cast<void>(filter.step({5, 6, 7}, 0.9F, 1.0));
+        const auto held = filter.step({50, 60, 70}, 0.9F, 1.0);
+        expect(held == std::array<float, 3>{5, 6, 7}, "an unchanged shot clock keeps the camera");
+        filter.reset();
+        expect(filter.step({1, 2, 3}, 0.9F, 5.0) == std::array<float, 3>{1, 2, 3}, "a new shot starts at its key position");
+        // One 1/10 s step equals three 1/30 s steps (render-rate independent).
+        BattlecamLag fine, coarse;
+        static_cast<void>(fine.step({0, 0, 0}, 0.99F, 0.0));
+        static_cast<void>(coarse.step({0, 0, 0}, 0.99F, 0.0));
+        std::array<float, 3> a{}, b{};
+        for (int i = 1; i <= 30; ++i) a = fine.step({1, 0, 0}, 0.99F, i / 30.0);
+        for (int i = 1; i <= 10; ++i) b = coarse.step({1, 0, 0}, 0.99F, i / 10.0);
+        expect(std::abs(a[0] - b[0]) < 1e-4F, "lag is independent of the render step");
+    }
+    {
+        // BCAM-25: the shared shake effect.
+        using namespace eawr::presentation::godot_backend;
+        expect(battlecam_shot_shake(BattlecamShotKind::chase) && battlecam_shot_shake(BattlecamShotKind::floating),
+            "chase and floating shake");
+        expect(battlecam_shot_shake(BattlecamShotKind::frigate)->length_scale == 2.0F && battlecam_hardpoint_shake().length_scale == 2.0F,
+            "frigate and hardpoint shake over twice the shot");
+        expect(!battlecam_shot_shake(BattlecamShotKind::circle) && !battlecam_shot_shake(BattlecamShotKind::flyby)
+            && !battlecam_shot_shake(BattlecamShotKind::belly), "circle, flyby and belly do not shake");
+        const BattlecamShake shake;
+        expect(shake.frequency == 10.0F && shake.amplitude_right == 20.0F && shake.amplitude_up == 20.0F
+            && shake.ease_in == 0.0F && shake.ease_out == 0.1F, "retail shake defaults");
+        float peak = 0.0F, tail_peak = 0.0F;
+        bool moved = false;
+        for (int frame = 0; frame <= 120; ++frame) {
+            const float elapsed = static_cast<float>(frame) / 30.0F;
+            const auto a = shake.offset(77U, elapsed, 4.0F), b = shake.offset(77U, elapsed, 4.0F);
+            expect(a == b, "the shake is deterministic for a seed");
+            peak = std::max({peak, std::abs(a[0]), std::abs(a[1])});
+            moved = moved || a != shake.offset(78U, elapsed + 0.5F, 4.0F);
+            if (elapsed >= 3.9F) tail_peak = std::max({tail_peak, std::abs(a[0]), std::abs(a[1])});
+        }
+        expect(peak <= 20.0F && peak > 1.0F, "shake stays within the amplitude and does move");
+        expect(moved, "the shake moves over the shot");
+        expect(shake.offset(1U, 1.5F, 4.0F) == shake.offset(999U, 1.5F, 4.0F), "the retail noise has no seed");
+        expect(shake.offset(77U, 4.0F, 4.0F) == std::array<float, 2>{0.0F, 0.0F}, "the shake has faded out at the end of the shot");
+        expect(tail_peak < 20.0F * 0.1F / 0.1F * 0.34F, "the last tenth of the shot eases out");
+        // The retail 3-octave noise (the debug build): right axis from (x, 0, 0), up axis from (x, 0, 100), x = frames * frequency / 1000.
+        // Reference values from an independent re-implementation of that function; a long shot keeps the ease-out envelope at 1.
+        const auto early = shake.offset(77U, 0.0F, 4.0F);
+        close(early[0], 0.0F, "the right axis starts at exactly zero");
+        expect(std::abs(early[1]) < 0.6F, "the up axis starts within a hundredth of a degree of zero");
+        struct Pin final { float elapsed, right, up; };
+        for (const Pin pin : {Pin{0.5F, 2.87996850F, 2.44819630F}, Pin{1.0F, 1.05233834F, 4.09243961F}, Pin{2.5F, 4.23342966F, 2.24760944F},
+                              Pin{5.0F, 8.86851996F, -3.01501833F}, Pin{10.0F, 4.06736842F, -1.05557640F}, Pin{33.3F, -2.35170083F, -1.95122175F}}) {
+            const auto pinned = shake.offset(1U, pin.elapsed, 1000.0F);
+            expect(std::abs(pinned[0] - pin.right) < 2.0e-3F && std::abs(pinned[1] - pin.up) < 2.0e-3F, "retail noise value at a pinned frame");
+        }
+        // The camera moves a tenth of the offset; the view aims at a point 1000 units along the view, moved by all of it.
+        std::array<float, 3> eye{0, 0, 0}, aim{100, 0, 0};
+        BattlecamShake::apply(eye, aim, {10.0F, 0.0F});
+        close(eye[1], -1.0F, "the eye moves one tenth of the shake");
+        close(aim[1], -10.0F, "the far aim point moves all of the shake");
+        close(aim[0], 1000.0F, "the aim point is 1000 units along the view");
+        // #9497: the turn of the view is the same for every subject size (fighter squadron, corvette / small cruiser, capital
+        // ship), about offset / 1000 radians, and the tracked craft stays within a few degrees of the screen centre (the eye share adds offset / 10 / distance).
+        for (const float distance : {97.0F, 400.0F, 3000.0F}) {
+            std::array<float, 3> shaken_eye{0, 0, 0}, shaken_aim{distance, 0, 0};
+            const std::array<float, 3> craft = shaken_aim;
+            BattlecamShake::apply(shaken_eye, shaken_aim, {20.0F, 20.0F});
+            const auto direction = [](const std::array<float, 3>& from, const std::array<float, 3>& to) {
+                const std::array<float, 3> d{to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+                const float length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                return std::array<float, 3>{d[0] / length, d[1] / length, d[2] / length};
+            };
+            const auto view = direction(shaken_eye, shaken_aim), to_craft = direction(shaken_eye, craft);
+            const float cosine = view[0] * to_craft[0] + view[1] * to_craft[1] + view[2] * to_craft[2];
+            const float degrees = std::acos(std::min(cosine, 1.0F)) * 180.0F / 3.14159265F;
+            expect(degrees < 4.0F, "a full shake keeps the craft within 4 degrees of the view centre at every subject distance");
+        }
+    }
+    {
+        // BCAM-26: the chase spiral.
+        using namespace eawr::presentation::godot_backend;
+        expect(battlecam_shot_spiral(BattlecamShotKind::chase) && !battlecam_shot_spiral(BattlecamShotKind::floating)
+            && !battlecam_shot_spiral(BattlecamShotKind::circle) && !battlecam_shot_spiral(BattlecamShotKind::frigate),
+            "only the chase has the spiral");
+        const BattlecamSpiral spiral;
+        expect(spiral.frequency == 0.001F && spiral.amplitude_scale == std::array<float, 3>{10.0F, 1.0F, 10.0F}, "BCAM-26 constants");
+        const float radius = 7.0F;
+        float peak[3]{};
+        bool varies = false;
+        for (int i = 0; i < 2000; ++i) {
+            const std::array<float, 3> position{static_cast<float>(i) * 37.0F - 30000.0F, static_cast<float>(i % 17) * 211.0F - 900.0F,
+                                                static_cast<float>(i % 5) * 400.0F};
+            const auto a = spiral.offset(position, radius), b = spiral.offset(position, radius);
+            expect(a == b, "the spiral is stable for a fixed position");
+            for (std::size_t axis = 0; axis < 3; ++axis) peak[axis] = std::max(peak[axis], std::abs(a[axis]));
+            varies = varies || a != spiral.offset({position[0] + 1500.0F, position[1], position[2]}, radius);
+        }
+        expect(varies, "the spiral changes with the camera position");
+        expect(peak[0] <= 10.0F * radius && peak[1] <= radius && peak[2] <= 10.0F * radius, "the spiral stays within 10R / R / 10R");
+        expect(peak[0] > 2.0F * radius && peak[2] > 2.0F * radius && peak[1] > 0.2F * radius, "the spiral uses its amplitudes");
+        std::array<float, 3> eye{0, -1000, 0}, aim{0, 0, 0};
+        const auto before = eye;
+        spiral.apply(eye, aim, radius);
+        expect(eye != before && aim == std::array<float, 3>{0, 0, 0}, "the spiral moves the camera and never the aim point");
+    }
+    {
+        // BCAM-10 variant A: the vertical sign is random (presentation random), both signs are reachable and deterministic per seed.
+        using namespace eawr::presentation::godot_backend;
+        bool above = false, below = false;
+        BattlecamRandom a{4242U}, b{4242U};
+        for (int i = 0; i < 400; ++i) {
+            const auto first = BattlecamChase::make(5.0F, a), second = BattlecamChase::make(5.0F, b);
+            expect(first.start == second.start && first.end == second.end, "chase variants are deterministic per seed");
+            if (first.duration == 4.0F && first.start[1] < 0.0F && first.end[1] > 0.0F) continue; // variant B crosses the plane
+            expect(first.start[1] * first.end[1] > 0.0F, "variant A keeps one vertical side for both endpoints");
+            above = above || first.start[1] > 0.0F;
+            below = below || first.start[1] < 0.0F;
+        }
+        expect(above && below, "both vertical signs are reachable");
+    }
+    {
+        // BCAM-28: the C-key preview keeps the camera moving: lag 0.9 and the default shake for as long as it is on.
+        using namespace eawr::presentation::godot_backend;
+        expect(battlecam_preview_lag == 0.9F, "preview lag is 0.9");
+        const auto shake = battlecam_preview_shake();
+        float peak = 0.0F, late_peak = 0.0F;
+        for (int frame = 0; frame <= 30 * 600; frame += 3) {
+            const auto o = shake.offset(9U, static_cast<float>(frame) / 30.0F, battlecam_preview_shake_seconds);
+            peak = std::max({peak, std::abs(o[0]), std::abs(o[1])});
+            if (frame >= 30 * 590) late_peak = std::max({late_peak, std::abs(o[0]), std::abs(o[1])});
+        }
+        expect(peak <= 20.0F && peak > 5.0F, "the preview drift stays within 20 units and moves");
+        expect(late_peak > 1.0F, "the preview drift never fades out (ten minutes in it still moves)");
+    }
+    {
         using namespace eawr::presentation::godot_backend;
         BattlecamRandom first{12345U}, second{12345U}, scaled{12345U};
         for (int i = 0; i < 32; ++i) {
@@ -1050,6 +1457,7 @@ int main() {
     }
     test_view_yaw_pan();
     test_pan_speed_scale();
+    test_three_second_held_key_rates();
     test_orbit_pitch_limits_and_persistence();
     test_orbit_zoom_resumes_smoothly();
     test_orbit_frame_rate_independence();
@@ -1069,5 +1477,6 @@ int main() {
     test_boundary_diagonal_frame_rate();
     test_concurrent_zoom_pan_frame_rate();
     test_flat_distance_spline_idle_pitch();
+    test_battlecam_pose_guard();
     return failures == 0 ? 0 : 1;
 }

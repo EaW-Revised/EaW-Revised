@@ -88,6 +88,81 @@ def load_config(path: Path = CONFIG) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+SOURCE_SUFFIXES = {".cpp", ".hpp", ".h", ".py", ".gd", ".ps1"}
+RAW_STRING = re.compile(r'R"([^\s()\\]{0,16})\(')
+
+
+def _line_offsets(text: str) -> Iterable[tuple[int, str]]:
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        yield offset, content
+        offset += len(line)
+
+
+def source_code_mask(text: str, suffix: str) -> list[bool]:
+    """Mark code characters, leaving quoted strings and comments visible to the scanner."""
+    mask = [False] * len(text)
+    i = 0
+    block = ""
+    quote = ""
+    raw_quote = False
+    while i < len(text):
+        if block:
+            if text.startswith(block, i):
+                i += len(block)
+                block = ""
+            else:
+                i += 1
+        elif quote:
+            if suffix == ".ps1" and len(quote) == 1 and text.startswith(quote * 2, i):
+                i += 2
+            elif text.startswith(quote, i):
+                i += len(quote)
+                quote = ""
+                raw_quote = False
+            elif (not raw_quote and text[i] == ("`" if suffix == ".ps1" else "\\")):
+                i += 2
+            else:
+                i += 1
+        elif suffix in {".cpp", ".hpp", ".h"} and text.startswith("/*", i):
+            block = "*/"
+            i += 2
+        elif suffix == ".ps1" and text.startswith("<#", i):
+            block = "#>"
+            i += 2
+        elif suffix in {".cpp", ".hpp", ".h"} and (raw := RAW_STRING.match(text, i)):
+            quote = ")" + raw.group(1) + '"'
+            raw_quote = True
+            i = raw.end()
+        elif suffix == ".ps1" and text.startswith(('@"', "@'"), i):
+            quote = text[i + 1] + "@"
+            i += 2
+        elif (suffix in {".cpp", ".hpp", ".h"} and text.startswith("//", i)) or (
+                suffix in {".py", ".gd", ".ps1"} and text[i] == "#"):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+        elif text[i] in "\"'":
+            quote = text[i] * 3 if suffix in {".py", ".gd"} and text.startswith(text[i] * 3, i) else text[i]
+            i += len(quote)
+        else:
+            mask[i] = True
+            i += 1
+    return mask
+
+
+def lan_member_access(line: str, match: re.Match[str], code: list[bool]) -> bool:
+    """Only suppress a syntactic member token, never a URL, path, or host with a port."""
+    start, end = match.span()
+    if not all(code[start:end]) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.lan", match.group()):
+        return False
+    if start and line[start - 1] in "/\\:@-":
+        return False
+    if end < len(line) and line[end] in ":/-":
+        return False
+    return True
+
+
 def security_scan(root: Path, config: dict[str, Any], files: Iterable[Path],
                   extra_regex: dict[str, str] | None = None, extra_terms: Iterable[str] = ()) -> list[str]:
     scan = config["security"]
@@ -113,6 +188,11 @@ def security_scan(root: Path, config: dict[str, Any], files: Iterable[Path],
     for path in files:
         relpath = rel(path, root)
         text = read_text(path, config["assets"].get("text_encodings", {}).get(relpath, "utf-8"))
+        code_lines = []
+        if (text is not None and path.suffix.lower() in SOURCE_SUFFIXES
+                and re.search(r"\.lan\b", text)):
+            mask = source_code_mask(text, path.suffix.lower())
+            code_lines = [mask[start:start + len(line)] for start, line in _line_offsets(text)]
         lines = [(0, relpath)] + list(enumerate(text.splitlines(), 1)) if text is not None else [(0, relpath)]
         for number, line in lines:
             line_digest = hashlib.sha256(line.encode("utf-8")).hexdigest()
@@ -121,6 +201,9 @@ def security_scan(root: Path, config: dict[str, Any], files: Iterable[Path],
                 found += [("private-name", m, True) for m in term_pattern.finditer(line)]
             for name, match, private_term in found:
                 value = match.group(0)
+                if (number and name == "lan-host" and name not in (extra_regex or {})
+                        and code_lines and lan_member_access(line, match, code_lines[number - 1])):
+                    continue
                 if private_term and number and any(
                         host.start() <= match.start() and host.end() >= match.end()
                         for rx in public_hosts for host in rx.finditer(line)):

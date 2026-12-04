@@ -194,9 +194,13 @@ void source_contracts() {
         "MeshAdditive is ONE/ONE (alpha 1), writes no depth and samples stored texels");
     check(additive.find("eawr_scrolled_uv = UV + eawr_effect_time * eawr_uv_scroll_rate;") != std::string_view::npos
             && additive.find("instance uniform vec3 eawr_unit_light_scale = vec3(1.0)") != std::string::npos
-            && additive.find("clamp(eawr_color * eawr_light_scale.rgb * eawr_unit_light_scale * eawr_light_scale.a, 0.0, 1.0)")
-                != std::string_view::npos,
+            && additive.find("clamp((eawr_unit_hologram.a < 0.0 ? eawr_color : eawr_unit_hologram.rgb) * eawr_light_scale.rgb"
+                             " * eawr_unit_light_scale * eawr_light_scale.a, 0.0, 1.0)") != std::string_view::npos,
         "MeshAdditive scrolls the first UV by TIME and saturates the per-vertex colour");
+    // #9390: the debug build writes the hologram colour to Color on every MeshAdditive-family surface of a capture point.
+    check(additive.find("instance uniform vec4 eawr_unit_hologram = vec4(0.0, 0.0, 0.0, -1.0);") != std::string_view::npos
+            && legacy::mesh_additive_2x::shader(RenderPass::transparent).find("eawr_unit_hologram.rgb") != std::string_view::npos,
+        "MeshAdditive and MeshAdditive2x take the capture hologram colour per instance, off by default");
     const std::string_view doubled = legacy::mesh_additive_2x::shader(RenderPass::transparent);
     check(doubled.find("clamp(2.0 * eawr_vertex_color * texture(BaseTexture, eawr_scrolled_uv).rgb, 0.0, 1.0)")
               != std::string_view::npos,
@@ -453,6 +457,11 @@ void source_contracts() {
     check(rejection(farseer).empty() && !legacy::reads_effect_time(farseer)
               && legacy::binding_textures(farseer).empty(), "texture-free rim has no scene-clock input");
     auto planet = selector(legacy::planet_deathstar::family, RenderPass::opaque);
+    for (const std::string_view name : {"BaseTexture", "NormalTexture", "CloudTexture", "CloudNormalTexture"}) {
+        check(legacy::planet_deathstar::source.find(std::string("uniform sampler2D ") + std::string(name)
+                  + " : filter_linear_mipmap_anisotropic, repeat_enable;") != std::string_view::npos,
+            "planet samplers use viewport-controlled anisotropy");
+    }
     check(!rejection(planet).empty(), "Death Star requires all three auxiliary sampler bindings");
     planet.bindings = {{"NormalTexture", std::string("normal.tga")},
         {"CloudTexture", std::string("cloud.tga")}, {"CloudNormalTexture", std::string("cloud-normal.tga")}};
@@ -479,9 +488,12 @@ void source_contracts() {
     }
     const auto& offset = legacy::mesh_additive_offset::shader_source;
     check(offset.find("render_mode unshaded, fog_disabled, blend_add, depth_draw_never,") != std::string_view::npos
-            && offset.find("eawr_offset_uv = UV + eawr_uv_offset;") != std::string_view::npos
+            && offset.find("eawr_offset_uv = UV + (eawr_unit_hologram_fill < 0.0 ? eawr_uv_offset : vec2(0.0, eawr_unit_hologram_fill * 0.5));")
+                != std::string_view::npos
+            && offset.find("instance uniform vec4 eawr_unit_hologram = vec4(0.0, 0.0, 0.0, -1.0);") != std::string_view::npos
+            && offset.find("(eawr_unit_hologram.a < 0.0 ? eawr_color : eawr_unit_hologram.rgb)") != std::string_view::npos
             && offset.find("eawr_effect_time") == std::string_view::npos,
-        "MeshAdditiveOffset offsets the first UV with no time term");
+        "MeshAdditiveOffset offsets the first UV with no time term and takes the capture hologram colour and fill (#9390)");
     const auto& solid = legacy::mesh_solid_color::shader_source;
     check(solid.find("render_mode unshaded, fog_disabled, depth_draw_never, depth_test_default, cull_back;")
                 != std::string_view::npos

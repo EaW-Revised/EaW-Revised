@@ -4,6 +4,7 @@
 #include "eawr/data/xml.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/presentation/ui/key_map.hpp"
 // The tactical HUD over a map (P2-20a, #83): `--eawr-hud tactical` draws the
 // space HUD shell for `--eawr-hud-faction <empire|rebel|underworld>` (default
 // rebel), laid out by `--eawr-hud-rules <aspect|retail>` (default aspect, D4).
@@ -21,6 +22,7 @@
 #include "menu_timeline.hpp"
 #include "viewer_path.hpp"
 #include "skirmish_save_hints.hpp"
+#include "galactic/planet_hud.hpp"
 #include "ui/kit.hpp"
 
 #include "eawr/platform/saved_games.hpp"
@@ -428,7 +430,7 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
         }
     }
     hud = std::make_unique<TacticalHud>(*hud_options);
-    hud_shortcut_wasd.reset();
+    hud_shortcut_keys.reset();
     // Over the 3D view on its own canvas layer. The host routes world input after
     // the GUI, so the HUD's hit mask keeps its clicks off the world (UI-I1).
     const auto& planet_context = options.campaign_planet ? options.campaign_planet : context_name;
@@ -438,6 +440,8 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
         return false;
     }
     host.set_process_input(true);
+    if (options.campaign_objective)
+        hud->set_objective(presentation::ui::objective_primary_key(options.campaign_objective->space, options.campaign_objective->defender));
     if (!options.campaign_briefing_movie.empty()) {
         const auto helper = ViewerPath{utf8(ProjectSettings::get_singleton()->globalize_path("res://common/eawr_bink_helper.exe"))}.native();
         const auto game_root = options.game_root;
@@ -466,6 +470,10 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
         hud->set_replay_writer(live->multiplayer(), [live](std::string& error) { return live->finished_replay_bytes(error); },
             [live](std::string& error) { return live->finished_session_replay_bytes(error); });
         hud->set_movie_handler([this] { if (space) set_movie_mode(true); });
+        // TOGGLE_INTERFACE (owner 12-02): a battle starts with the interface shown; the switch hides the command bar and the radar in
+        // a space and a land battle alike, and the battle's end shows it again (~State).
+        InterfaceSwitch::instance().reset();
+        interface_follow = InterfaceSwitch::instance().subscribe(hud_interface_follower);
         hud->set_time_handlers({[live] { live->press_pause(); }, [live] { live->press_fast_forward(); },
                                 [live] { live->resume(); }, [live] { live->quit(); }});
         // The options button (tooltip TEXT_BUTTON_MAIN_MENU) opens the in-game menu, as Escape does.
@@ -502,6 +510,7 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
     // #425: the live battle's selection fills the command bar's unit cards, and a card click
     // changes the selection (presentation only).
     if (battle) {
+        battle->set_ping_view([ping_hud = hud.get()] { return ping_hud->ping_free_view(); });
         battle->set_world_group_fonts(hud->world_group_font(true), hud->world_group_font(false));
         if (EawrUnitCards* cards = hud->unit_cards()) {
             BattleInput* input = battle.get();
@@ -546,6 +555,11 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
             battle->hero_click(icon.hero, tray == EawrHeroTray::Tray::hostile, right, double_click,
                                *live_session, *space);
             sync_cards();
+        });
+        // #9412: the automatic-ability glow runs on game time, so a paused game freezes it.
+        const LiveSessionView* live = live_session.get();
+        hud->hero_tray()->set_game_clock([live]() {
+            return live->presented_tick() / static_cast<double>(sim::tactical::logical_frames_per_second);
         });
     }
     // #454: an ability button's release becomes the battle input's ability request (a report line
@@ -657,6 +671,15 @@ void MapMode::State::sync_cards() {
         // Name lookup is shared with production; no unit/world census for the dock.
         fill_type_names();
         hud->set_team_dock(research, live_session->economy().upgrades, minimap_type_names);
+        // The multiplayer roster strip (display only). It follows the interface switch (interface_switch.hpp): hidden with the shell.
+        if (hud->mp_roster_available() && live_session->multiplayer()) {
+            if (battle && battle->player_list_presses() != roster_presses_seen) {
+                roster_presses_seen = battle->player_list_presses();
+                roster_panel_open = !roster_panel_open;
+            }
+            const auto rows = live_session->roster_rows();
+            hud->set_mp_roster(rows, roster_panel_open, !InterfaceSwitch::instance().hidden());
+        }
     }
     if (live_session && live_session->order_input()) {
         const auto mode = live_session->order_input()->mode();
@@ -798,6 +821,9 @@ void MapMode::State::sync_production() {
             slot.percent->assign(label.data(), static_cast<std::size_t>(formatted.ptr - label.data()) + 1);
         }
         view.credits = presentation::ui::credits_text(economy->credits);
+        // #9403: shown like the galaxy reserve readout (digit-grouped with the engine's localized separator, GHUD-S63).
+        // The credit glyph is "$" in the authored face (CARD-14; FoC has no i_icon_money_big.tga archive entry), as on the galaxy reserve.
+        view.credits_shown = "$ " + eawr::viewer::galactic::grouped_number(*view.credits, hud_options ? hud_options->language : std::string("english"));
         // HCB-61: a campaign battle shows the host's displayed level (adjustment included, label hidden for the Consortium
         // faction); the multiplayer-style space skirmishes this viewer also hosts keep the hidden label.
         const bool campaign_label = options.campaign_displayed_tech.has_value() && space;
@@ -879,9 +905,17 @@ std::vector<BattlecamCandidate> MapMode::State::movie_candidates() {
         for (const auto& turret : instance.hardpoint_turrets) add_target(turret.target);
     }
     if (previous_snapshot) for (const auto& instance : previous_snapshot->instances()) previous.emplace(instance.entity_id, &instance);
+    std::optional<BattlecamMapBounds> map_bounds;
+    if (space) if (const auto bounds = space->live_camera_bounds()) map_bounds = BattlecamMapBounds{bounds->min_x, bounds->max_x, bounds->min_y, bounds->max_y};
     std::vector<BattlecamCandidate> candidates;
     for (const auto& unit : visible) {
         const auto model = space_population->live_ship_box(unit.ship);
+        if (const auto state = instances.find(unit.entity); state != instances.end()) {
+            // Retail's subject rule: not a unit hidden in its arrival, nor one outside the map's own bounds (K1204b).
+            const auto& arrival = state->second->arrival;
+            if (!battlecam_subject_ok(unit.position[0], unit.position[1], arrival && *arrival < sim::tactical::arrival_visible_frame, map_bounds))
+                continue;
+        }
         const auto info = types.find(unit.type);
         const auto state = instances.find(unit.entity);
         if (!model || info == types.end() || state == instances.end() || !info->second->movie_object
@@ -938,6 +972,17 @@ bool MapMode::State::begin_movie_shot(const LiveSessionView::VisibleUnit& subjec
     movie_anchor = {static_cast<float>(subject.position[0]), static_cast<float>(subject.position[1]),
                     static_cast<float>(subject.position[2])};
     movie_elapsed = 0.0;
+    movie_lag.reset();
+    movie_overshoot.reset();
+    movie_pose_guard.reset();
+    movie_hardpoint_distance = 0.0F;
+    movie_hardpoint_extent = 0.0F;
+    movie_auto_fov = {};
+    movie_base_fov = BattlecamAutoFov::fallback_degrees;
+    if (space) { // BCAM-14: the game's field of view as the shot begins
+        if (const auto drawn = space->live_camera_frame()) movie_base_fov = BattlecamAutoFov::game_degrees_from_vertical(drawn->vertical_fov_degrees);
+    }
+    movie_shake_seed = movie_random.next();
     for (const auto& type : live_session->tables()->units) {
         if (battle::type_id(type.id) != subject.type) continue;
         if (!type.glory_cinematics.empty() && filesystem) {
@@ -992,6 +1037,7 @@ bool MapMode::State::begin_movie_shot(const LiveSessionView::VisibleUnit& subjec
                 if (!hardpoints.empty()) {
                     movie_hardpoint = hardpoints[movie_random.next() % hardpoints.size()];
                     movie_shot.duration = static_cast<float>(120U + movie_random.next() % 61U) / 30.0F;
+                    movie_auto_fov = BattlecamAutoFov::make(movie_random.next(), movie_shot.duration * 30.0F); // BCAM-30
                     return true;
                 }
             }
@@ -1023,9 +1069,24 @@ std::optional<AttractCameraPose> MapMode::State::movie_pose(const LiveSessionVie
         if (!offset) return std::nullopt;
         std::array<float, 3> source{};
         for (std::size_t i = 0; i < 3; ++i) source[i] = static_cast<float>(to_double(anchor->transform.rows[i][3])) + (*offset)[i];
+        source = movie_lag.step(source, battlecam_hardpoint_lag, movie_elapsed); // BCAM-24: position only, the aim stays exact
+        std::array<float, 3> hardpoint_aim{static_cast<float>(target->position[0]), static_cast<float>(target->position[1]),
+            static_cast<float>(target->position[2])};
+        movie_hardpoint_distance = std::hypot(hardpoint_aim[0] - source[0], hardpoint_aim[1] - source[1], hardpoint_aim[2] - source[2]);
+        movie_hardpoint_extent = 0.0F; // BCAM-30: the target box half-extent length the auto field of view measures
+        if (const auto target_box = space_population->live_ship_box(target->ship)) {
+            float length_squared{};
+            for (std::size_t i = 0; i < 3; ++i) {
+                const float extent = (target_box->high[i] - target_box->low[i]) * 0.5F;
+                length_squared += extent * extent;
+            }
+            movie_hardpoint_extent = std::sqrt(length_squared);
+        }
+        const auto hardpoint_shake = battlecam_hardpoint_shake(); // BCAM-25
+        BattlecamShake::apply(source, hardpoint_aim,
+            hardpoint_shake.offset(movie_shake_seed, static_cast<float>(movie_elapsed), movie_shot.duration));
         const auto eye = presentation::space::render_from_source({source[0], source[1], source[2]});
-        const auto aim = presentation::space::render_from_source({static_cast<float>(target->position[0]),
-            static_cast<float>(target->position[1]), static_cast<float>(target->position[2])});
+        const auto aim = presentation::space::render_from_source({hardpoint_aim[0], hardpoint_aim[1], hardpoint_aim[2]});
         return AttractCameraPose{{eye.x, eye.y, eye.z}, {aim.x, aim.y, aim.z}};
     }
     const auto box = space_population->live_ship_box(subject.ship);
@@ -1058,6 +1119,10 @@ std::optional<AttractCameraPose> MapMode::State::movie_pose(const LiveSessionVie
             eye[i] = from + (to - from) * phase;
             aim[i] = static_cast<float>(subject.position[i] + (target->position[i] - subject.position[i]) * t);
         }
+        eye = movie_lag.step(eye, movie_shot.lag(), movie_elapsed); // BCAM-24
+        if (const auto overshoot = movie_shot.overshoot()) aim = movie_overshoot.step(aim, *overshoot, movie_elapsed); // BCAM-27
+        if (const auto shake = movie_shot.shake()) // BCAM-25
+            BattlecamShake::apply(eye, aim, shake->offset(movie_shake_seed, static_cast<float>(movie_elapsed), movie_shot.duration));
         const auto rendered_eye = presentation::space::render_from_source({eye[0], eye[1], eye[2]});
         const auto rendered_aim = presentation::space::render_from_source({aim[0], aim[1], aim[2]});
         return AttractCameraPose{{rendered_eye.x, rendered_eye.y, rendered_eye.z}, {rendered_aim.x, rendered_aim.y, rendered_aim.z}};
@@ -1095,12 +1160,41 @@ std::optional<AttractCameraPose> MapMode::State::movie_pose(const LiveSessionVie
             if (!movie_preview) target[row] += rotation * target_offset[col];
         }
     }
+    // BCAM-24: the camera position lags its key position per shot; the preview and an authored sequence keep the exact eye.
+    if (!movie_tec) source = movie_lag.step(source, movie_preview ? battlecam_preview_lag : movie_shot.lag(), movie_elapsed);
+    if (!movie_preview && !movie_tec) { // BCAM-27: the aim point looks ahead of the subject (flyby, belly)
+        if (const auto overshoot = movie_shot.overshoot()) target = movie_overshoot.step(target, *overshoot, movie_elapsed);
+    }
+    if (!movie_preview && !movie_tec) { // BCAM-26: the chase spiral moves the camera only, read at its lagged world position
+        if (const auto spiral = movie_shot.spiral()) spiral->apply(source, target, movie_shot.subject_radius);
+    }
+    if (movie_preview) { // BCAM-28: the C camera drifts with the default shake for as long as it is on
+        BattlecamShake::apply(source, target, battlecam_preview_shake().offset(movie_shake_seed, static_cast<float>(movie_elapsed),
+            battlecam_preview_shake_seconds));
+    } else if (movie_tec) { // BCAM-29: the authored shake keys (the same effect, per key)
+        BattlecamShake::apply(source, target, tec_shake_offset(movie_tec->shake, movie_shake_seed, static_cast<float>(movie_elapsed * 30.0)));
+    } else { // BCAM-25: handheld shake (the eye by a tenth, the far aim point by all of it)
+        if (const auto shake = movie_shot.shake())
+            BattlecamShake::apply(source, target, shake->offset(movie_shake_seed, static_cast<float>(movie_elapsed), movie_shot.duration));
+    }
     const auto eye = presentation::space::render_from_source({source[0], source[1], source[2]});
     const auto aim = presentation::space::render_from_source({target[0], target[1], target[2]});
     return AttractCameraPose{{eye.x, eye.y, eye.z}, {aim.x, aim.y, aim.z}};
 }
 
+std::optional<float> MapMode::State::movie_roll() const {
+    if (movie_preview || !movie_tec || movie_tec->roll.empty()) return std::nullopt; // BCAM-29
+    return tec_roll(movie_tec->roll, static_cast<float>(movie_elapsed * 30.0));
+}
+
 std::optional<float> MapMode::State::movie_fov() const {
+    if (movie_hardpoint && !movie_preview) { // BCAM-30: hardpoint auto field of view (game degrees in, vertical out)
+        const auto game = movie_auto_fov.evaluate(static_cast<float>(movie_elapsed * 30.0), movie_shot.duration * 30.0F, movie_base_fov,
+            movie_hardpoint_extent, movie_hardpoint_distance);
+        if (!game) return std::nullopt;
+        const auto vertical = presentation::camera::vertical_fov_degrees(*game);
+        return vertical ? std::optional<float>{vertical.value()} : std::nullopt;
+    }
     if (movie_preview || !movie_tec) return std::nullopt;
     const auto horizontal = tec_fov(movie_tec->fov, static_cast<float>(movie_elapsed * 30.0));
     if (!horizontal) return std::nullopt;
@@ -1139,8 +1233,14 @@ void MapMode::State::enter_unit_preview() {
     if (!(preview_radius > 0.0F)) return;
     movie_preview = true;
     movie_tec.reset();
+    movie_hardpoint.reset();
+    movie_pose_guard.reset();
     movie_subject = subject->entity;
     movie_rotation_filter.reset(); // #6563: the preview is a cut
+    movie_elapsed = 0.0; // BCAM-28: the preview's lag and drift start with it
+    movie_lag.reset();
+    movie_overshoot.reset();
+    movie_shake_seed = movie_random.next();
     // Trace only: the C-key preview starts here (a cut for the drawn camera).
     ++perf_camera.shot_id;
     perf_camera.shot_cut = true;
@@ -1241,14 +1341,23 @@ bool MapMode::State::apply_movie_pose() {
     const auto subject = std::find_if(visible.begin(), visible.end(),
         [this](const auto& unit) { return unit.entity == movie_subject; });
     if (subject == visible.end()) return false; // BCAM-08: ordinary shots retain the last pose until expiry.
-    const auto pose = movie_pose(*subject);
-    if (!pose) return false;
+    const auto raw = movie_pose(*subject);
+    if (!raw) return false;
+    // K1204b: a pose that is not finite or leaves the range the camera-centred sky can follow never reaches the space view. The last
+    // good pose stays drawn and the shot ends (the next one starts from a subject that is in range).
+    bool rejected = false;
+    const auto good = movie_pose_guard.accept({raw->eye, raw->target}, rejected);
+    if (rejected && !movie_preview) movie_elapsed = std::max(movie_elapsed, static_cast<double>(movie_shot.duration));
+    if (!good) return false;
+    const AttractCameraPose guarded{good->eye, good->aim};
+    const auto* pose = &guarded;
     // Trace only: the subject position this pose was built from (the visible-unit list as of the start of this frame, before this
     // frame's session frame; the drawn camera of this frame is aimed there, not at where the subject is drawn this frame).
     if (PerfTrace::movers() > 0) perf_camera.input = subject->position;
     space->live_camera_movie(true, pose->target);
     space->live_camera_movie_eye(pose->eye);
-    space->live_camera_movie_fov(movie_fov());
+    space->live_camera_movie_fov(battlecam_fov_ok(movie_fov()));
+    space->live_camera_movie_roll(battlecam_roll_ok(movie_roll()));
     if (options.attract) { // #8105: the attract's locked view takes the shot pose; the status reports the drawn eye
         space->set_attract_pose(pose->eye, pose->target);
         if (attract_camera_updates == 0) attract_first_eye = pose->eye;
@@ -1375,6 +1484,36 @@ void MapMode::State::sync_minimap() {
         view.cells = presentation::ui::MinimapFogCells{to_double(rules.map_left), to_double(rules.map_top),
             to_double(rules.cell_size), rules.cells_wide, rules.cells_tall,
             {}, std::shared_ptr<const std::vector<std::shared_ptr<const std::vector<std::uint8_t>>>>(cells, &cells->values)};
+    }
+    // DEFAULT_UNIT_DIE: the dying object's last live position, if its death was not
+    // fogged to the local player. The event journal is presentation-only and each
+    // reached tick is consumed once, including multiple deaths in the same frame.
+    if (filesystem) for (const auto& record : live.battle_frame().reached) {
+        const auto before = record.tick > 0 ? live.snapshot_at(record.tick - 1) : nullptr;
+        if (!before) continue;
+        // The death check precedes removal of the unit and its own vision.
+        const auto fog = live.fog_at(record.tick > 0 ? record.tick - 1 : record.tick);
+        std::optional<presentation::ui::MinimapFogCells> event_fog;
+        if (fog) {
+            const auto& rules = fog->rules;
+            event_fog = presentation::ui::MinimapFogCells{to_double(rules.map_left), to_double(rules.map_top),
+                to_double(rules.cell_size), rules.cells_wide, rules.cells_tall, {},
+                std::shared_ptr<const std::vector<std::shared_ptr<const std::vector<std::uint8_t>>>>(fog, &fog->values)};
+        }
+        for (const auto& event : record.events) {
+            if (event.kind != sim::tactical::EventKind::unit_destroyed) continue;
+            const auto instance = std::find_if(before->instances().begin(), before->instances().end(),
+                [&](const auto& candidate) { return candidate.entity_id == event.unit; });
+            if (instance == before->instances().end()) continue;
+            const double x = to_double(instance->fixed_transform.rows[0][3]);
+            const double y = to_double(instance->fixed_transform.rows[1][3]);
+            if (!live.reveal_all() && ((live.battle_frame().fog && !event_fog)
+                || (event_fog && !event_fog->revealed(x, y)))) continue;
+            const double age = std::max(0.0, live.presented_tick() - static_cast<double>(record.tick))
+                / sim::tactical::logical_frames_per_second;
+            hud->minimap()->event_feedback(*filesystem, "DEFAULT_UNIT_DIE",
+                presentation::ui::minimap_point(view.extents, x, y), age);
+        }
     }
     const auto owner_colour = [&](const sim::tactical::PlayerId owner) {
         if (const auto colour = live.player_colour(owner)) return data::ui::Rgba8{(*colour)[0], (*colour)[1], (*colour)[2], 255};
@@ -1558,16 +1697,35 @@ void MapMode::State::sync_minimap() {
         blip.in_nebula = container->in_nebula;
         view.units.push_back(std::move(blip));
     }
+    std::vector<std::uint32_t> visible_beacon_players;
     for (const auto& beacon : live.visible_beacons()) {
+        visible_beacon_players.push_back(beacon.player);
         presentation::ui::MinimapUnit blip;
         blip.id = std::numeric_limits<sim::EntityId>::max() / 16U + beacon.player;
         blip.type = live.beacon_type(beacon.type);
-        blip.owner_colour = owner_colour(beacon.player);
+        if (const auto rgb = live.owner_ui_colour(beacon.player))
+            blip.owner_colour = {(*rgb)[0], (*rgb)[1], (*rgb)[2], 255};
+        else blip.owner_colour = owner_colour(beacon.player);
         blip.x = to_double(beacon.position.x);
         blip.y = to_double(beacon.position.y);
         blip.team = true; // authored icon scale, independent of a model bounding box.
+        blip.beacon = true;
+        const auto tick = live.presented_tick();
+        blip.beacon_age = std::max(0.0, tick - static_cast<double>(beacon.placed_tick))
+            / sim::tactical::logical_frames_per_second;
+        if (hud->minimap() && filesystem && catalog) {
+            const auto object = catalog->resolve(blip.type, data::Category::game_object);
+            const auto* field = object ? object.value().value("Beacon_Radar_Map_Event_Name") : nullptr;
+            if (field) {
+                data::tag_trace::used(field->value);
+                const auto event = core::trim(field->value.raw_text, core::xml_whitespace);
+                hud->minimap()->beacon_feedback(*filesystem, event,
+                    presentation::ui::minimap_point(view.extents, blip.x, blip.y), beacon.player, beacon.placed_tick, beacon.sequence, blip.beacon_age);
+            }
+        }
         view.units.push_back(std::move(blip));
     }
+    if (hud->minimap()) hud->minimap()->retain_beacons(visible_beacon_players);
     std::sort(view.units.begin(), view.units.end(), [](const auto& left, const auto& right) { return left.id < right.id; });
     // WNO-44: retained copies never enter visible_units(), selection or attack cursor queries.
     for (const auto& [entity, stored] : live.radar_memories()) {
@@ -1647,6 +1805,10 @@ void MapMode::State::load_report(const std::size_t stage, const std::uint64_t do
     if (loading != nullptr) loading->report(load_progress);
 }
 
+void MapMode::State::HudInterfaceFollower::follow_interface(const bool hidden) {
+    if (owner_.hud) owner_.hud->set_interface_hidden(hidden);
+}
+
 void MapMode::State::begin_battle() {
     // BLD-13: Begin starts the battle and the screen leaves in the same frame.
     if (live_session) live_session->begin();
@@ -1662,14 +1824,19 @@ void MapMode::State::sync_battle_hud() {
     // A battle that began some other way (a time-panel press) takes the screen with it.
     if (loading != nullptr && loading->shown() && !waiting) loading->dismiss();
     if (!hud) return;
+    // #9031: the shortcut shown is the key the order answers to in the player's map (an override, the camera preset's
+    // move, else the default), so a rebound order shows its new key.
     const auto* saved_keys = ActiveSettings::get();
-    const bool wasd = saved_keys && saved_keys->camera_wasd;
-    if (hud_shortcut_wasd != wasd) {
-        hud_shortcut_wasd = wasd;
-        for (const auto& [order, control] : std::array<std::pair<const char*, const char*>, 3>{{
-             {"attack", "IDC_EDIT_ATTACK"}, {"stop", "IDC_EDIT_STOP"}, {"waypoint", "IDC_EDIT_WAYPOINT"}}}) {
-            hud->set_order_shortcut(order, std::string(order) + " ("
-                + keyboard_key_label(ui::project_key_for(control, wasd)) + ")");
+    const ui::PlayerSettings no_settings;
+    const ui::PlayerSettings& keys = saved_keys != nullptr ? *saved_keys : no_settings;
+    std::string shown_keys;
+    for (const char* command : {"ATTACK", "STOP", "WAYPOINT"}) shown_keys += ui::effective_key_text(keys, command) + "|";
+    if (hud_shortcut_keys != shown_keys) {
+        hud_shortcut_keys = shown_keys;
+        for (const auto& [order, command] : std::array<std::pair<const char*, const char*>, 3>{{
+             {"attack", "ATTACK"}, {"stop", "STOP"}, {"waypoint", "WAYPOINT"}}}) {
+            const std::string key = ui::effective_key_text(keys, command);
+            hud->set_order_shortcut(order, key.empty() ? std::string(order) : std::string(order) + " (" + keyboard_key_label(key) + ")");
         }
     }
     const presentation::ui::TimeControls& time = live_session->time();
@@ -1680,7 +1847,7 @@ void MapMode::State::sync_battle_hud() {
     const bool results_shown = departure || (end && end->ended_frame);
     if (battle) {
         hud->set_special_weapon(battle->special_weapon_button(*live_session));
-        hud->set_beacon(battle->beacon_enabled(*live_session), battle->beacon_targeting());
+        hud->set_beacon(battle->beacon_enabled(*live_session), battle->beacon_targeting(), battle->beacon_cooldown());
         hud->set_superlaser_switch(battle->superlaser_switch(*live_session));
         hud->set_superweapon_switch(battle->superweapon_switch(*live_session, hud->superweapon_art()));
         const bool gift_enabled = battle->gift_enabled(*live_session);
@@ -1695,7 +1862,7 @@ void MapMode::State::sync_battle_hud() {
     // (TP-MP06), not the local 4x.
     const auto agreed_pace = live_session->agreed_pacing();
     const bool shared_speed = agreed_pace || live_session->multiplayer();
-    hud->set_time_view({time.paused() && (!options.shared_pause_notice || !child_pause_notice.empty()) && (!live_session->multiplayer() || lan_gameplay_enabled(live_session->lan_view())),
+    hud->set_time_view({!live_session->view_only() && time.paused() && (!options.shared_pause_notice || !child_pause_notice.empty()) && (!live_session->multiplayer() || lan_gameplay_enabled(live_session->lan_view())),
                         shared_speed ? live_session->shared_fast_forward_pressed() : time.state() == presentation::ui::TimeState::fast_forward,
                         running && time.pause_enabled(),
                         running && (agreed_pace ? !agreed_pace->paused
@@ -1809,7 +1976,7 @@ void MapMode::State::sync_battle_hud() {
         static_cast<EawrUiLabel*>(lan_overlay->get_node<Node>("LanStatus"))->set_text(String::utf8(message.c_str()));
 
     }
-    if (results_shown) {
+    if (results_shown && !live_session->view_only()) {
         auto results = live_session->results();
         results.status_message = live_session->multiplayer() ? lan_message(lan) : std::string{};
         // DC-4 #8372: a battle that used debug commands says so on its results screen.
@@ -1819,8 +1986,9 @@ void MapMode::State::sync_battle_hud() {
         }
         hud->set_results(results);
     }
-    hud->set_battle(departure ? lan.victory : end ? std::optional<bool>(end->result == presentation::ui::BattleResult::victory) : std::nullopt,
-                    departure || (end && end->ended_frame));
+    if (!live_session->view_only())
+        hud->set_battle(departure ? lan.victory : end ? std::optional<bool>(end->result == presentation::ui::BattleResult::victory) : std::nullopt,
+                        departure || (end && end->ended_frame));
 }
 
 // DC-4 #8372: a small label that appears once the battle has used a debug command and stays for the rest of it.

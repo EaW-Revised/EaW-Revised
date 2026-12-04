@@ -11,6 +11,19 @@ kill 20 -silent
 kill 99
 reveal
 reveal p2
+reveal off
+reveal p2 off
+reveal on
+fow
 speed 2
 speed 3
 unknown
+damage
+ObjectsDamaged on
+ceasefire
+CeaseFire off
+victory p2
+victory
+endgame
+endbattle FACTION_B
+removeunit TYPE_A

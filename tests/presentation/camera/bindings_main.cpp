@@ -221,6 +221,11 @@ int main() {
     test_middle_drag_ignores_other_modifiers();
     test_galaxy_drag_hold_step();
     test_input_default_ledger();
+    test_scroll_scale_is_floored();
+    test_right_button_scroll_option();
+    test_both_buttons_rotate_option();
+    test_absolute_scrolling_option();
+    test_galaxy_mouse_mapping();
     if (failures != 0) {
         std::cerr << failures << " camera binding contract failure(s)\n";
         return EXIT_FAILURE;

@@ -1684,6 +1684,18 @@ bool TacticalSession::Impl::service_abilities(LiveUnit& unit, const std::uint64_
         return speed;
     }
 
+bool TacticalSession::Impl::automatic_special_ability(const LiveUnit& unit) const {
+        // WHE-46: the manager is not cancelled and holds an ability of an automatic activation style for this mode.
+        if (!unit.abilities || unit.abilities->special.service_cancelled) return false;
+        const auto* profile = abilities.find(unit.state.type_id);
+        if (profile == nullptr) return false;
+        return std::any_of(profile->special.begin(), profile->special.end(), [&](const SpecialAbilityProfile& entry) {
+            return entry.style == SpecialActivationStyle::combat_automatic
+                || (entry.style == SpecialActivationStyle::space_automatic && setup.domain == BattleDomain::space)
+                || (entry.style == SpecialActivationStyle::ground_automatic && setup.domain == BattleDomain::land);
+        });
+    }
+
 std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(const LiveUnit& unit, const std::uint64_t tick) const {
         std::vector<AbilityStatus> result;
         if (!unit.abilities) return result;

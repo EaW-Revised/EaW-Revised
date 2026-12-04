@@ -20,10 +20,10 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "EaW Revised"
-            VALUE "FileDescription", "Empire at War Revised mods start"
+            VALUE "FileDescription", "Revised Launcher"
             VALUE "FileVersion", "@PROJECT_VERSION@"
-            VALUE "InternalName", "EAWR Mods"
-            VALUE "OriginalFilename", "EAWR Mods.exe"
+            VALUE "InternalName", "Revised Launcher"
+            VALUE "OriginalFilename", "Revised Launcher.exe"
             VALUE "ProductName", "Empire at War Revised"
             VALUE "ProductVersion", "@PROJECT_VERSION@"
         END

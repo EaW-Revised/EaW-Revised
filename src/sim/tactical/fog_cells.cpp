@@ -484,6 +484,40 @@ core::Result<void> FogCells::reveal_all(const PlayerId player, const PartitionEx
     return core::Result<void>::success();
 }
 
+core::Result<void> FogCells::restore_fog(const PlayerId player, const PartitionExecutor& executor) {
+    const auto found = std::find_if(players_.begin(), players_.end(),
+        [&](const Player& entry) { return entry.player_id == player; });
+    if (found == players_.end()) return invalid("fog restore recipient is not a declared player");
+    if (!full_reveals_.contains(player)) return core::Result<void>::success();
+    const auto index = static_cast<std::size_t>(found - players_.begin());
+    auto rows = values_[index];
+    const auto& holds = holds_[index];
+    const auto wide = static_cast<std::size_t>(rules_.cells_wide);
+    std::vector<std::size_t> copied(tick_partition_count);
+    // Each worker owns whole rows: a row is rebuilt from the revealers' holds, the one input the reveal never touched.
+    const auto applied = executor.execute_phase("fog-restore", tick_partition_count, [&](const std::size_t partition) {
+        const auto band = partition_range(partition, rules_.cells_tall);
+        for (auto row = band.begin; row < band.end; ++row) {
+            auto fresh = std::make_shared<std::vector<std::uint8_t>>(wide, std::uint8_t{0});
+            for (std::size_t column = 0; column < wide; ++column)
+                if ((*holds[row])[column] != 0U) (*fresh)[column] = held_value;
+            rows[row] = std::move(fresh);
+            copied[partition] += wide * sizeof(std::uint8_t);
+        }
+    });
+    if (!applied) return applied;
+    values_[index] = std::move(rows);
+    flat_values_[index].reset();
+    full_reveals_.erase(player);
+    copied_grid_bytes_ = 0;
+    for (const auto bytes : copied) copied_grid_bytes_ += bytes;
+    return core::Result<void>::success();
+}
+
+core::Result<void> FogCells::apply_reveal(const FogRevealChange& change, const PartitionExecutor& executor) {
+    return change.restore ? restore_fog(change.player, executor) : reveal_all(change.player, executor);
+}
+
 std::span<const std::uint8_t> FogCells::values(const std::size_t player_index) const {
     auto& cached = flat_values_[player_index];
     if (!cached) {

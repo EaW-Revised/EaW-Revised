@@ -50,7 +50,7 @@ public:
     // released again and units() is empty.
     [[nodiscard]] bool compose(GodotRenderer& renderer, const assets::Map& map, const std::string& map_sha256,
                                const vfs::Vfs& filesystem, const data::Catalog& catalog,
-                               std::span<const std::string> admitted_types);
+                               std::span<const std::string> admitted_types, float mesh_detail = 1.0F);
     void release(GodotRenderer& renderer);
 
     [[nodiscard]] const std::optional<scene::Scene>& scene() const noexcept { return scene_; }

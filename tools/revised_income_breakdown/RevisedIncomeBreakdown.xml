@@ -1,24 +1,24 @@
 <?xml version="1.0"?>
-<!-- Project addition GIB-05 (docs/ui/income-breakdown.md). The tooltip on the selected planet's income readout:
+<!-- Project addition GIB-05 (docs/ui/income-breakdown.md). The hover panels of the planet income readout and of the total
+     income readout (#9399; the title is the readout's authored Tooltip_Text, the labels are the retail economy keys):
      one row per income mechanism and income object, in the order listed here, then the total. Presentation only:
      it shows what the economy computes and never changes it. A mod replaces this file whole by shipping it higher
      in the load order. A Source not listed is not shown, except Other and Blocked, which always show. -->
 <Revised_Income_Breakdown>
     <Enabled>True</Enabled>
-    <Header>TEXT_EAWR_INCOME_BREAKDOWN_HEADER</Header>
-    <Line Source="Base">TEXT_EAWR_INCOME_BASE</Line>
+    <Line Source="Base">TEXT_ECONOMY_BASE_INCOME</Line>
     <Line Source="Black_Market">TEXT_EAWR_INCOME_BLACK_MARKET</Line>
     <Line Source="Object">TEXT_EAWR_INCOME_OBJECT</Line>
     <Line Source="Gambling">TEXT_EAWR_INCOME_GAMBLING</Line>
     <Line Source="Alignment">TEXT_EAWR_INCOME_ALIGNMENT</Line>
     <Line Source="Political">TEXT_EAWR_INCOME_POLITICAL</Line>
-    <Line Source="Trade">TEXT_EAWR_INCOME_TRADE</Line>
+    <Line Source="Trade">TEXT_ECONOMY_TRADE_ROUTES</Line>
     <Line Source="Other">TEXT_EAWR_INCOME_OTHER</Line>
     <Line Source="Blocked">TEXT_EAWR_INCOME_BLOCKED</Line>
-    <Total>TEXT_EAWR_INCOME_TOTAL</Total>
+    <Total>TEXT_ECONOMY_TOTAL_INCOME</Total>
     <Multiplier>TEXT_EAWR_INCOME_MULTIPLIER</Multiplier>
     <Siphon>TEXT_EAWR_INCOME_SIPHON</Siphon>
     <Hide_Zero_Rows>True</Hide_Zero_Rows>
-    <Merge_Same_Type>True</Merge_Same_Type>
+    <Merge_Same_Type>False</Merge_Same_Type>
     <Decimals>0</Decimals>
 </Revised_Income_Breakdown>

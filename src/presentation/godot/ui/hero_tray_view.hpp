@@ -13,6 +13,7 @@
 
 #include "ui/kit.hpp"
 
+#include "eawr/presentation/particles/hero_glow.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 
@@ -24,12 +25,49 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace eawr::presentation::godot_backend {
+
+// Draws one variant of a hero frame's art (the shell's own triangles, repeating UVs) on `item`.
+void draw_hero_frame_art(godot::CanvasItem& item, const presentation::ui::HudHeroFrame& frame, std::size_t variant,
+                         const presentation::ui::ShellPlacement& placement,
+                         const std::function<godot::Ref<godot::Texture2D>(const std::string& name)>& texture);
+
+// The galaxy hero bar's backdrop (WGUI-89): the good hero frame's art behind the bar's portraits, placed by the
+// caller like the frame the portraits sit on. It draws and takes no input.
+class EawrHeroFrameArt final : public godot::Control {
+    GDCLASS(EawrHeroFrameArt, godot::Control)
+
+public:
+    using Texture = std::function<godot::Ref<godot::Texture2D>(const std::string& name)>;
+
+    EawrHeroFrameArt();
+    ~EawrHeroFrameArt() override;
+    void setup(Texture texture);
+    // Shows `variant` of `frame` at `placement`; nothing without a frame. Redraws only on a change.
+    void show(const presentation::ui::HudHeroFrame* frame, std::size_t variant,
+              const presentation::ui::ShellPlacement& placement);
+    [[nodiscard]] bool drawn() const noexcept { return frame_ != nullptr && !frame_->meshes.empty(); }
+    [[nodiscard]] std::size_t variant() const noexcept { return variant_; }
+    // The screen rect the shown art covers (its triangles' bounds); empty without art.
+    [[nodiscard]] godot::Rect2 art_rect() const;
+
+    void _draw() override;
+
+protected:
+    static void _bind_methods() {}
+
+private:
+    Texture texture_;
+    const presentation::ui::HudHeroFrame* frame_{};
+    std::size_t variant_{};
+    presentation::ui::ShellPlacement placement_{};
+};
 
 class EawrHeroTray final : public godot::Control {
     GDCLASS(EawrHeroTray, godot::Control)
@@ -54,6 +92,9 @@ public:
         // An object type's Icon_Name (empty without one).
         std::function<std::string(const std::string& type)> icon;
         std::function<presentation::ui::ReferenceSpace()> space;
+        // WHE-46/74: the hero-glow particle effect the highlight plays (the model the caller loaded); absent
+        // when the data set has none, which leaves the slot plain.
+        std::optional<presentation::particles::SystemDefinition> glow;
     };
     // One shown hero (the model's HeroEntry resolved for drawing).
     struct Icon final {
@@ -79,6 +120,11 @@ public:
     // WHE-75/76: the caller resolves these identities again against live battle state.
     using Click = std::function<void(Tray, const Icon&, bool right, bool double_click)>;
     void set_click(Click click) { click_ = std::move(click); }
+    // The battle's game clock in seconds. It stands still while the game is paused, and so does the glow.
+    void set_game_clock(std::function<double()> clock) { game_clock_ = std::move(clock); }
+    // The slot's highlight is playing (WHE-46 holds for its hero).
+    [[nodiscard]] bool glow_playing(Tray tray, std::size_t slot) const noexcept;
+    [[nodiscard]] double glow_age(Tray tray, std::size_t slot) const noexcept;
 
     [[nodiscard]] const std::vector<Icon>& icons(Tray tray) const noexcept {
         return icons_[static_cast<std::size_t>(tray)];
@@ -104,11 +150,18 @@ private:
     // The frame art variant for a hero count (the icons of the first row, clamped to the art).
     [[nodiscard]] std::size_t variant(Tray tray, std::size_t count) const noexcept;
     void draw_frame(Tray tray);
+    void update_glow();
+    void draw_glow_layer(godot::Control* layer, bool additive);
     void draw_bar(const presentation::ui::HudBar& bar, const presentation::ui::ShellPlacement& placement,
                   std::int32_t level, double percent);
 
     Setup setup_;
     Click click_;
+    std::function<double()> game_clock_;
+    std::array<std::unique_ptr<presentation::particles::HeroGlow>, 2> glow_;
+    godot::Control* glow_mix_{};
+    godot::Control* glow_add_{};
+    bool glow_drawn_{};
     std::array<std::vector<Icon>, 2> icons_;
     std::optional<std::pair<Tray, std::size_t>> hovered_;
     godot::Vector2 laid_out_{-1.0F, -1.0F};

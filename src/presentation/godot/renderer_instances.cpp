@@ -255,6 +255,7 @@ void GodotRenderer::Impl::forget_instance_pose(const sim::EntityId entity_id) {
     skin_poses_.erase(entity_id);
     light_scales_.erase(entity_id);
     colorizations_.erase(entity_id);
+    holograms_.erase(entity_id);
     opacities_.erase(entity_id);
 }
 
@@ -658,6 +659,67 @@ void GodotRenderer::Impl::apply_light_scale(
         instance.rid, StringName("eawr_unit_light_scale"), Vector3(rgb[0], rgb[1], rgb[2]));
 }
 
+void GodotRenderer::Impl::set_beacon_style(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
+    const auto old = beacon_colours_.find(entity_id);
+    if (old != beacon_colours_.end() && old->second == rgb) return;
+    beacon_colours_.insert_or_assign(entity_id, rgb);
+    const auto instance = instances_.find(entity_id);
+    if (instance != instances_.end()) {
+        if (auto* rendering = RenderingServer::get_singleton()) apply_beacon_style(*rendering, entity_id, instance->second);
+    }
+}
+
+void GodotRenderer::Impl::apply_beacon_style(RenderingServer& rendering, const sim::EntityId entity_id,
+                                             Instance& instance) {
+    const auto found = beacon_colours_.find(entity_id);
+    if (found == beacon_colours_.end()) return;
+    if (!beacon_fill_material_.is_valid()) {
+        beacon_fill_shader_ = rendering.shader_create();
+        rendering.shader_set_code(beacon_fill_shader_,
+            "shader_type spatial; render_mode unshaded, cull_disabled, depth_draw_never; "
+            "instance uniform vec4 beacon_colour : source_color = vec4(1.0); "
+            "void fragment() { ALBEDO = beacon_colour.rgb; ALPHA = 1.0; }");
+        beacon_fill_material_ = rendering.material_create();
+        rendering.material_set_shader(beacon_fill_material_, beacon_fill_shader_);
+        beacon_outline_shader_ = rendering.shader_create();
+        rendering.shader_set_code(beacon_outline_shader_,
+            "shader_type spatial; render_mode unshaded, cull_front, depth_draw_never; "
+            "instance uniform vec4 beacon_colour : source_color = vec4(1.0); "
+            "instance uniform vec3 beacon_outline_pivot = vec3(0.0); "
+            "const float beacon_outline_pixels = 2.0; "
+            "const float beacon_outline_projection_epsilon = 0.00001; "
+            "const float beacon_outline_uniform_epsilon = 0.00001; "
+            "void vertex() { "
+            "vec4 clip = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0); "
+            "vec4 centre = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(beacon_outline_pivot, 1.0); "
+            "if (clip.w > beacon_outline_projection_epsilon && centre.w > beacon_outline_projection_epsilon) { "
+            "vec2 radial = (clip.xy / clip.w - centre.xy / centre.w) * VIEWPORT_SIZE; "
+            "float radial_length = length(radial); "
+            "if (radial_length > beacon_outline_projection_epsilon) "
+            "clip.xy += radial / radial_length * (2.0 * beacon_outline_pixels / VIEWPORT_SIZE) * clip.w; "
+            "} POSITION = clip; } "
+            "void fragment() { ALBEDO = vec3(1.0) - beacon_colour.rgb * beacon_outline_uniform_epsilon; ALPHA = 1.0; }");
+        beacon_outline_material_ = rendering.material_create();
+        rendering.material_set_shader(beacon_outline_material_, beacon_outline_shader_);
+        // Transparent passes sort by priority and do not write depth: the fill covers the shell's interior.
+        constexpr int beacon_outline_priority = -1;
+        rendering.material_set_render_priority(beacon_outline_material_, beacon_outline_priority);
+        rendering.material_set_next_pass(beacon_outline_material_, beacon_fill_material_);
+    }
+    // This instance has a per-instance shader and parameter, so it cannot share a batched material.
+    instance.translated_parameters = true;
+    batch_mark(entity_id);
+    rendering.instance_geometry_set_material_override(instance.rid, beacon_outline_material_);
+    const auto& rgb = found->second;
+    rendering.instance_geometry_set_shader_parameter(instance.rid, StringName("beacon_colour"),
+        Vector4(rgb[0], rgb[1], rgb[2], 1.0F));
+    Vector3 pivot;
+    const auto resource = resources_.find(instance.asset_id);
+    if (resource != resources_.end() && resource->second.batch_bounds)
+        pivot = resource->second.batch_bounds->get_center();
+    rendering.instance_geometry_set_shader_parameter(instance.rid, StringName("beacon_outline_pivot"), pivot);
+}
+
 void GodotRenderer::Impl::set_unit_colorization(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
     const auto current = colorizations_.find(entity_id);
     if (current != colorizations_.end() && current->second == rgb) return;
@@ -677,6 +739,37 @@ void GodotRenderer::Impl::clear_unit_colorization(const sim::EntityId entity_id)
                 StringName("eawr_unit_colorization"), Vector4(0, 0, 0, -1.0F));
     }
     batch_mark(entity_id);
+}
+
+void GodotRenderer::Impl::set_unit_hologram(const sim::EntityId entity_id, const std::array<float, 3>& rgb, const float fill) {
+    const Hologram value{rgb, fill};
+    const auto current = holograms_.find(entity_id);
+    if (current != holograms_.end() && current->second == value) return;
+    holograms_.insert_or_assign(entity_id, value);
+    const auto instance = instances_.find(entity_id);
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (instance != instances_.end() && rendering) apply_unit_hologram(*rendering, entity_id, instance->second);
+}
+
+void GodotRenderer::Impl::clear_unit_hologram(const sim::EntityId entity_id) {
+    if (holograms_.erase(entity_id) == 0) return;
+    const auto instance = instances_.find(entity_id);
+    if (instance == instances_.end()) return;
+    if (auto* rendering = RenderingServer::get_singleton()) {
+        rendering->instance_geometry_set_shader_parameter(instance->second.rid, StringName("eawr_unit_hologram"), Vector4(0, 0, 0, -1.0F));
+        rendering->instance_geometry_set_shader_parameter(instance->second.rid, StringName("eawr_unit_hologram_fill"), -1.0F);
+    }
+}
+
+void GodotRenderer::Impl::apply_unit_hologram(
+    RenderingServer& rendering, const sim::EntityId entity_id, const Instance& instance) const {
+    const auto hologram = holograms_.find(entity_id);
+    if (hologram == holograms_.end()) return;
+    const auto& rgb = hologram->second.rgb;
+    rendering.instance_geometry_set_shader_parameter(
+        instance.rid, StringName("eawr_unit_hologram"), Vector4(rgb[0], rgb[1], rgb[2], 1.0F));
+    rendering.instance_geometry_set_shader_parameter(
+        instance.rid, StringName("eawr_unit_hologram_fill"), hologram->second.fill);
 }
 
 void GodotRenderer::Impl::apply_unit_colorization(
@@ -1357,6 +1450,8 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
                 apply_unit_opacity(*rendering, source.entity_id, instance->second);
             }
             apply_unit_colorization(*rendering, source.entity_id, instance->second);
+            apply_beacon_style(*rendering, source.entity_id, instance->second);
+            apply_unit_hologram(*rendering, source.entity_id, instance->second);
             batch_mark(source.entity_id);
         } else if (transition == detail::InstanceTransition::replace) {
             note_idle_unbound(instance->second, IdleDisturbance::replaced);

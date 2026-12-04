@@ -373,6 +373,10 @@ RightClick right_click(const OrderMode mode, const BattleUnit* over, const bool 
     return RightClick::order;
 }
 
+const BattleUnit* right_click_target(const BattleUnit* over, const bool map_object) noexcept {
+    return over != nullptr && map_object && over->neutral && !over->hostile && !over->own ? nullptr : over;
+}
+
 void Selection::add(const sim::EntityId entity) { append(entity); }
 
 bool Selection::append(const sim::EntityId entity) {

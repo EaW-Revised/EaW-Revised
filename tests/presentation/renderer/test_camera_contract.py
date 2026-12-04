@@ -278,11 +278,11 @@ class CameraViewerContract(unittest.TestCase):
         land = fixture.expected_state("land", 0.5)
         self.assertAlmostEqual(land["distance"], 300.0, places=4)
         self.assertAlmostEqual(land["pitch_degrees"], 40.0, places=4)
-        self.assertAlmostEqual(land["pan_speed"], 1500.0, places=4)
+        self.assertAlmostEqual(land["pan_speed"], 216.0, places=4)
         space = fixture.expected_state("space", 1.0)
         self.assertAlmostEqual(space["distance"], 1200.0, places=4)
         self.assertAlmostEqual(space["pitch_degrees"], 45.0, places=4)
-        self.assertAlmostEqual(space["pan_speed"], 2400.0, places=4)
+        self.assertAlmostEqual(space["pan_speed"], 864.0, places=4)
         self.assertAlmostEqual(fixture.default_zoom("land"), 0.5, places=4)
 
 

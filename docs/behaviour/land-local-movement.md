@@ -53,8 +53,24 @@ least the frame count minus 2 minus the animation's playback-rate multiplier, as
 in clip frames that is one frame of playback whatever the rate, so the wait here
 agrees with retail to within a tick). A model with no such clip has nothing to wait for. A published `start_almost_finished` still opens the gate, and a
 profile built by hand (no clock) waits for it alone. Deviations: the blend into the clip (`gStartWalkBlendTime`) and
-the variant choice among several start clips are not modelled; the stop transition (`stop_point`, `stop_almost_finished`)
-has no clock yet, so a member that stops stays `stopping` and a later order restarts it with no clip.
+the variant choice among several start clips are not modelled.
+
+The retail stop transition is documented in [LR13-18, debug read ER13-17](../research/land/R13-land-locomotion-animation.md).
+A transition walker retains its stop velocity, selects a matching MOVE_END at a permitted stride point and waits for
+the clip to be almost finished before entering pre-stopped. The land simulation does not yet produce the stop-point
+or almost-finished clock (U-LR13-02). It can therefore continue publishing stopping after travel and turning have
+ceased, then publish moving directly when another move order arrives.
+
+While that gate is pending, the land view temporarily selects its standing stance when both linear and turning
+stride are zero. A selected MOVE_END takes priority. The normal standing weapon rules still select ATTACK or
+ATTACKIDLE when applicable ([UA-04](unit-animation.md)). The zero-input check approximates the observed settled
+stance. The original speed threshold and clip variant remain unverified.
+
+In the 3 December 2026 stock FoC Naboo capture (30 fps, evidence under
+`out/ls/retail-9224/stop-restart/`, `matched.video.mp4` and `orders.json`), the AT-ST finishes a step after
+Stop. Both feet are planted by frame 658 and remain in the standing stance at frames 690 and 845.
+Two position reads during that hold agree at (3475.8, 2931.7). The walker turns and moves on the next order
+(frame 940).
 
 Yield, recovery, dropped and reached are distinct order states (LR9-07/08).
 Recovery accepts a strictly increased progress observation for the retained

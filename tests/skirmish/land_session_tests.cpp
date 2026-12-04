@@ -1151,6 +1151,14 @@ void prerequisite_contracts() {
 void economy_contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const auto input = economy_case(field.terrain, 15, 9, 15);
+    auto prebuilt = input;
+    prebuilt.content.land.pad_bodies.push_back({pad_type, whole(10), whole(10), units::LandCollisionGroup::build_pad});
+    prebuilt.content.land.initial_pad_children.emplace_back(5, 6);
+    for (auto& unit : prebuilt.setup.units) if (unit.entity_id == 5)
+        unit.rotation = {Fixed{}, Fixed{}, Fixed{}, whole(1)};
+    auto prebuilt_session = take(TacticalSession::create(prebuilt.setup, prebuilt.content));
+    expect(prebuilt_session.pads().at(5).constructed == 6 && prebuilt_session.land_movement()->pads().size() == 1,
+        "a starting child makes its pad body available before the first tick");
     const sim::InlineExecutor serial;
     const auto baseline = economy_run(input, serial, false);
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
@@ -1401,6 +1409,48 @@ SeenResult seen_enemy_members(const std::shared_ptr<const LandTerrain>& terrain,
     return result;
 }
 
+void secondary_capture_contract() {
+    auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
+    auto initial = setup();
+    initial.units.resize(2);
+    initial.units[0].position = {whole(60), whole(100), {}};
+    initial.units[1].owner = 2;
+    initial.units[1].position = {whole(700), whole(700), {}};
+    initial.players.push_back({3, 3, 3, 0});
+    UnitState sensor; sensor.entity_id = 5; sensor.type_id = 20; sensor.owner = 3;
+    sensor.position = {whole(300), whole(300), {}};
+    initial.units.push_back(sensor);
+    auto rules = content(field.terrain, 1);
+    rules.fog = take(skirmish::land_fog_rules(field.terrain->width(), field.terrain->height(),
+        field.terrain->spacing(), whole(15), whole(6)));
+    SensorProfile reveal; reveal.type_id = 20; reveal.reveal_range = whole(500);
+    rules.sensors.push_back(reveal);
+    rules.land.static_objects.push_back(20);
+    LandOccupation occupation; occupation.object = 5;
+    rules.land.occupations.push_back(occupation);
+    rules.economy.pads.neutral = 3;
+    rules.economy.pads.capture = {{20, whole(50), whole(1), {1, 2}, true, false, false}};
+    sim::InlineExecutor executor;
+    auto session = take(TacticalSession::create(initial, rules));
+    const auto visible = [&]() {
+        const auto cells = session.fog_cells()->values(0);
+        return std::count_if(cells.begin(), cells.end(), [](const auto value) { return value != 0; });
+    };
+    take(session.step(executor));
+    const auto before = visible();
+    expect(session.unit_state(5)->owner == 3, "secondary starts neutral");
+    must(session.submit({{1, 1, 1}, {1}, MovePayload{{whole(300), whole(300), {}}}}));
+    bool captured = false;
+    for (int frame = 0; frame < 400 && !captured; ++frame) {
+        const auto step = take(session.step(executor));
+        captured = count_events(step, EventKind::pad_captured) != 0;
+    }
+    expect(captured && session.unit_state(5)->owner == 1,
+        "LC-53: a body moving onto a secondary structure captures it");
+    take(session.step(executor));
+    expect(visible() > before, "LC-86: the captured secondary reveals for its new owner");
+}
+
 void fog_contracts() {
     auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
     // 48 x 48 samples of 20: 960 units over 15 divides exactly into 64 square cells of 15.
@@ -1455,6 +1505,6 @@ void fog_contracts() {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
-        contracts(); live_contracts(); fog_contracts(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
+        contracts(); live_contracts(); fog_contracts(); secondary_capture_contract(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

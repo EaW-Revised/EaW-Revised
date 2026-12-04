@@ -1,6 +1,7 @@
 #include "galactic_mode_internal.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/layout.hpp"
+#include "eawr/presentation/ui/tooltip_panel.hpp"
 #include <godot_cpp/classes/canvas_item_material.hpp>
 #include <godot_cpp/classes/text_server.hpp>
 #include <pugixml.hpp>
@@ -68,7 +69,7 @@ void GalacticMode::State::show_corruption_hovercard(const sim::galactic::PlanetI
     signature << ':' << point.x << ':' << point.y;
     if (!card.panel) {
         card.panel = memnew(Control); card.panel->set_name("CorruptionInformationCard");
-        card.panel->set_mouse_filter(Control::MOUSE_FILTER_IGNORE); card.panel->set_z_index(9); hud->add_child(card.panel);
+        card.panel->set_mouse_filter(Control::MOUSE_FILTER_IGNORE); card.panel->set_z_index(galactic_view::hud_layer::hover_card); hud->add_child(card.panel);
     }
     const auto value = signature.str();
     card.source = publication; card.key_width = static_cast<float>(camera.width); card.key_height = static_cast<float>(camera.height);
@@ -89,7 +90,7 @@ void GalacticMode::State::show_corruption_hovercard(const sim::galactic::PlanetI
             const auto resolved = hud_fonts->resolve({std::string(component.text(ui::Field::font_name)),
                 component.integer(ui::Field::font_point_size).value_or(0)}, "english");
             const auto ink = component.color(ui::Field::text_color).value_or(ui::Rgba8{255,255,255,255});
-            return Face{hud_fonts->font(resolved), std::max(1, presentation::ui::font_pixel_height(resolved.point_size, camera.height)),
+            return Face{hud_fonts->font(resolved), std::max(1, presentation::ui::tooltip_font_pixel_height(resolved.point_size, camera.height)), // K1202
                 Color(ink.r / 255.0F, ink.g / 255.0F, ink.b / 255.0F, ink.a / 255.0F)};
         };
         const auto title_face = face(*header), body_face = face(*body), count_face = face(*icon_style);

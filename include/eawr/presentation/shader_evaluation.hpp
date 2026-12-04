@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/presentation/shader_bindings.hpp"
+#include "eawr/presentation/shader_preshader.hpp"
 #include "eawr/presentation/shader_states.hpp"
 
 // S-21: bounded numeric updates only. Activation and the backend still own
@@ -38,23 +39,35 @@ struct Uniform final {
     std::size_t offset{}, words{};
 };
 struct State final { shader_states::Assignment assignment; Operand operand; std::size_t byte_offset{}; };
+// One stage preshader: its inputs are packed like uniforms into their own words, the program runs on them, and each written
+// element lands in the word of the stage constant (or hidden preshader register) that owns its register.
+struct PreshaderTarget final { std::uint32_t element{}; std::size_t word{}; };
+struct Preshader final {
+    shader_preshader::Program program;
+    std::vector<Uniform> inputs;
+    std::vector<PreshaderTarget> targets;
+    std::size_t byte_offset{};
+};
 struct Plan final {
     std::uint32_t version{policy_version};
     assets::Source source;
     std::vector<Uniform> uniforms;
     std::vector<State> states; // ordered sparse assignments; duplicates retained
+    std::vector<Preshader> preshaders;
     std::size_t words{};
     Limits limits;
 };
 // Prepare from P1/P3/P4 at activation, retaining no borrowed input bytes. Only
 // reached effect expressions refuse; unrelated effect expressions are not visited.
-// Caller supplies the used stage. Every nonempty PRES attached to that stage
-// refuses unconditionally, even when the stage CTAB is empty.
+// Caller supplies the used stage. A nonempty PRES prepares only when every instruction is in the qualified table of
+// shader_preshader (docs/behaviour/shader-preshader-research.md); anything else refuses, even when the stage CTAB is
+// empty. A preshader result register that no stage constant names becomes a Uniform with ConstantSource::preshader.
 [[nodiscard]] core::Result<Plan> prepare(const assets::EffectView& effect,
     const assets::EffectProgram& program, const shader_states::Plan& states = {}, Limits limits = {});
 struct Output final {
     std::vector<std::uint32_t> words;
     std::vector<shader_states::Literal> states;
+    std::vector<shader_preshader::Workspace> preshaders; // one per plan preshader, sized once by make_output
     std::size_t work{};
     bool valid{};
 };

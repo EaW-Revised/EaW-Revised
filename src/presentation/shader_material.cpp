@@ -2,9 +2,14 @@
 #include "shader_diagnostic.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <map>
+#include <optional>
 #include <set>
 #include <tuple>
+#include <utility>
+#include <variant>
 
 namespace eawr::presentation::shader_material {
 namespace {
@@ -46,7 +51,7 @@ std::size_t plan_bytes(const shader_evaluation::Plan& plan) {
 }
 std::size_t program_bytes(const Program& program) {
     std::size_t bytes = sizeof(program) + program.material.program.capacity() + program.material.technique.capacity()
-        + program.material.pass_name.capacity() + plan_bytes(program.vertex.updates) + plan_bytes(program.fragment.updates)
+        + program.material.pass_name.capacity() + program.blend_on_program.capacity() + plan_bytes(program.vertex.updates) + plan_bytes(program.fragment.updates)
         + (program.vertex.uniforms.capacity() + program.fragment.uniforms.capacity()) * sizeof(Uniform)
         + program.textures.capacity() * sizeof(Texture) + program.parameters.capacity() * sizeof(ParameterRecipe);
     for (const auto& parameter : program.parameters) bytes += parameter.name.capacity();
@@ -82,8 +87,10 @@ const runtime::ReflectedInterface& interface_port(const runtime::StageArtifact& 
     const runtime::ReflectedInterface* found{};
     for (const auto& item : artifact.reflection.interfaces) {
         if ((item.direction == runtime::InterfaceDirection::input) != (port.direction == lower::Direction::input)) continue;
-        if (item.emitted_name != port.source_name || item.location != port.layout.location
-            || item.component.value_or(0U) != port.layout.component.value_or(0U)) continue;
+        if (item.emitted_name != port.source_name) continue;
+        // The vkd3d GLSL leaves varyings without layout qualifiers; the reflected signature carries their location.
+        if (port.layout.location && (item.location != port.layout.location
+            || item.component.value_or(0U) != port.layout.component.value_or(0U))) continue;
         require(!found, "ambiguous reflected stage port"); found = &item;
     }
     require(found != nullptr, "stage port has no exact reflected association");
@@ -129,20 +136,159 @@ std::string vertex_input(const runtime::ReflectedInterface& item, const lower::P
     default: throw Failure{"unsupported vertex input semantic", diagnostic_codes::semantic};
     }
 }
-auto location(const lower::Port& port) { return std::pair{port.layout.location, port.layout.component.value_or(0U)}; }
+using LinkKey = std::pair<std::uint32_t, std::uint32_t>; // location, component
+LinkKey link_key(const runtime::StageArtifact& artifact, const lower::Port& port) {
+    if (port.layout.location) return {*port.layout.location, port.layout.component.value_or(0U)};
+    const auto& item = interface_port(artifact, port);
+    require(item.location.has_value(), "varying has neither a layout location nor a reflected location");
+    return {*item.location, item.component.value_or(0U)};
+}
+using LinkWidths = std::map<LinkKey, std::uint32_t>; // widest side of each linked varying
 std::string depth_expression(bool compatibility) {
     const auto policy = clip_depth_transform(compatibility);
     return "(" + std::to_string(policy.w_scale) + ".0 * POSITION.w + "
         + std::to_string(policy.z_scale) + ".0 * POSITION.z)";
 }
-std::string varying(const lower::Port& port) {
-    require(port.layout.location.has_value() && port.layout.component.value_or(0U) == 0U
-        && port.interpolation != lower::Interpolation::no_perspective && !port.centroid,
+std::string varying(const runtime::StageArtifact& artifact, const lower::Port& port) {
+    require(port.interpolation != lower::Interpolation::no_perspective && !port.centroid,
         "unsupported varying layout or interpolation");
-    return "eawr_link_" + std::to_string(*port.layout.location);
+    const auto key = link_key(artifact, port);
+    return "eawr_link_" + std::to_string(key.first) + (key.second ? "_" + std::to_string(key.second) : std::string{});
+}
+// A varying is declared as wide as the wider of its two sides; the narrower side pads or truncates. D3D reads only components
+// the other stage wrote (link() refuses otherwise), so the pad value is never observed.
+std::string varying_type(const lower::Port& port, std::uint32_t width) {
+    return type_name({port.type.scalar, width});
+}
+std::string padded(const std::string& value, std::uint32_t from, std::uint32_t to, const lower::Port& port) {
+    if (from == to) return value;
+    std::string out = type_name({port.type.scalar, to}) + "(" + value;
+    for (std::uint32_t i = from; i < to; ++i) out += ", 0.0";
+    return out + ")";
+}
+std::string truncated(const std::string& value, std::uint32_t from, std::uint32_t to) {
+    return from == to ? value : value + "." + std::string("xyzw").substr(0U, to);
+}
+// What the translated material realizes of an effect's render state. A pass outside this set is still refused (state code).
+struct RenderVariant final {
+    enum class Blend { none, mix, add } blend{Blend::none};
+    bool alpha_one{};   // source ONE: the stage's alpha plays no part (blend_add must see alpha 1)
+    bool depth_write{true};
+    shader_states::Cull cull{shader_states::Cull::counter_clockwise};
+    std::optional<std::pair<shader_states::Compare, std::uint32_t>> alpha_test; // compare and reference (0..255)
+    [[nodiscard]] bool writes_alpha() const noexcept { return blend != Blend::none || alpha_test.has_value(); }
+    [[nodiscard]] RenderPass pass() const noexcept {
+        return blend != Blend::none ? RenderPass::transparent : alpha_test ? RenderPass::alpha_tested : RenderPass::opaque;
+    }
+};
+// Blending chosen by a parameter alone (a bool or int effect parameter assigned to AlphaBlendEnable): the one dynamic state
+// with a translated pair of variants. The returned index is the position among the pass's evaluated state assignments.
+std::optional<std::size_t> blend_choice_state(const shader_techniques::PassBoundary& pass) {
+    for (const auto& state : pass.render_state) {
+        if (state.field != shader_states::Field::blend_enabled || !state.assigned || state.assigned->literal || !state.assigned->parameter
+            || state.assigned->expression) continue;
+        // Duplicate assignments are retained in file order; the last one is the effective state.
+        for (std::size_t i = pass.assignments.assignments.size(); i-- > 0U;) {
+            const auto& item = pass.assignments.assignments[i];
+            if (item.field != shader_states::Field::blend_enabled) continue;
+            if (item.state == state.assigned->state && !item.literal) return i;
+            break;
+        }
+    }
+    return {};
+}
+// blend_override: realize a blend_enabled that a parameter sets as this fixed choice (one of the two variants).
+RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::optional<bool> blend_override = {}) {
+    using shader_states::Field;
+    require(!pass.cleanup, "cleanup cannot be admitted as a geometry pass", diagnostic_codes::state);
+    const auto defaults = shader_states::render_defaults(true);
+    require(pass.render_state.size() == defaults.size(), "effective render state is incomplete", diagnostic_codes::state);
+    // Messages are fixed text plus field names and values, never shader source; "~dyn" marks a state a parameter or
+    // expression sets, which no variant covers.
+    std::map<Field, shader_states::Literal> value;
+    std::string dynamic;
+    std::set<Field> fields;
+    for (const auto& state : pass.render_state) {
+        const auto baseline = std::find_if(defaults.begin(), defaults.end(), [&](const auto& item) { return item.field == state.field; });
+        require(baseline != defaults.end() && fields.insert(state.field).second, "unknown or duplicate render state", diagnostic_codes::state);
+        const auto& current = state.assigned ? state.assigned->literal : state.initial;
+        if (!current && state.field == Field::blend_enabled && blend_override) { value.emplace(state.field, *blend_override); continue; }
+        if (!current) { dynamic += (dynamic.empty() ? "" : ",") + std::string(shader_states::field_name(state.field)) + "~dyn"; continue; }
+        value.emplace(state.field, *current);
+    }
+    require(dynamic.empty() && (blend_override || !pass.assignments.requires_evaluation), "effective render state is dynamic: " + dynamic, diagnostic_codes::state);
+    const auto baseline_of = [&](const Field field) {
+        return std::find_if(defaults.begin(), defaults.end(), [&](const auto& item) { return item.field == field; })->literal;
+    };
+    const auto text = [&](const Field field) { return std::string(shader_states::field_name(field)) + "=" + shader_states::literal_text(value.at(field)); };
+    // Every field outside the realized set must stay at its baseline.
+    constexpr std::array realized{Field::depth_write, Field::cull, Field::alpha_test, Field::alpha_compare, Field::alpha_reference,
+        Field::blend_enabled, Field::blend_source, Field::blend_destination, Field::blend_operation, Field::separate_alpha,
+        Field::alpha_source, Field::alpha_destination, Field::alpha_operation};
+    std::string refused;
+    for (const auto& [field, literal] : value) {
+        if (std::ranges::find(realized, field) != realized.end() || literal == baseline_of(field)) continue;
+        refused += (refused.empty() ? "" : ",") + text(field);
+    }
+    require(refused.empty(), "render state has no translated variant: " + refused, diagnostic_codes::state);
+    using shader_states::BlendFactor;
+    RenderVariant variant;
+    variant.depth_write = std::get<bool>(value.at(Field::depth_write));
+    variant.cull = std::get<shader_states::Cull>(value.at(Field::cull));
+    if (std::get<bool>(value.at(Field::alpha_test))) {
+        const auto* reference = std::get_if<std::uint32_t>(&value.at(Field::alpha_reference));
+        require(reference != nullptr && *reference <= 255U, "alpha test reference is not an 8-bit value", diagnostic_codes::state);
+        variant.alpha_test = std::pair{std::get<shader_states::Compare>(value.at(Field::alpha_compare)), *reference};
+    }
+    if (std::get<bool>(value.at(Field::blend_enabled))) {
+        // Blend factors and operations matter only while blending is on.
+        const auto source = std::get<BlendFactor>(value.at(Field::blend_source));
+        const auto destination = std::get<BlendFactor>(value.at(Field::blend_destination));
+        const bool alpha_over = source == BlendFactor::source_alpha && destination == BlendFactor::inverse_source_alpha;
+        const bool alpha_add = source == BlendFactor::source_alpha && destination == BlendFactor::one;
+        const bool one_add = source == BlendFactor::one && destination == BlendFactor::one;
+        require(std::get<shader_states::BlendOperation>(value.at(Field::blend_operation)) == shader_states::BlendOperation::add
+                && !std::get<bool>(value.at(Field::separate_alpha)) && (alpha_over || alpha_add || one_add),
+            "blend state has no translated variant: " + text(Field::blend_source) + "," + text(Field::blend_destination) + ","
+                + text(Field::blend_operation) + "," + text(Field::separate_alpha), diagnostic_codes::state);
+        variant.blend = alpha_over ? RenderVariant::Blend::mix : RenderVariant::Blend::add;
+        variant.alpha_one = one_add;
+    }
+    return variant;
+}
+std::string render_mode(const RenderVariant& variant) {
+    using shader_states::Cull;
+    std::string mode = "unshaded";
+    if (variant.blend != RenderVariant::Blend::none) mode += variant.blend == RenderVariant::Blend::add ? ", blend_add" : ", blend_mix";
+    // Godot draws depth for opaque materials only by default; a blended one needs an explicit choice either way.
+    if (!variant.depth_write) mode += ", depth_draw_never";
+    else if (variant.pass() == RenderPass::transparent) mode += ", depth_draw_always";
+    // The mesh upload swaps winding, so source clockwise culling is Godot back culling and counter-clockwise is front culling.
+    mode += variant.cull == Cull::none ? ", cull_disabled" : variant.cull == Cull::clockwise ? ", cull_back" : ", cull_front";
+    return mode + ", skip_vertex_transform";
+}
+// The fragment tail after ALBEDO: alpha for a blended or tested pass, and the alpha test itself.
+std::string alpha_epilogue(const RenderVariant& variant, const std::string& local) {
+    std::string out;
+    if (variant.blend != RenderVariant::Blend::none && variant.alpha_one) out += "    ALPHA = 1.0;\n";
+    else if (variant.writes_alpha()) out += "    ALPHA = " + local + ".a;\n";
+    // Writing a scissor threshold keeps an opaque alpha-tested material in Godot's opaque pass (colour and depth for the
+    // survivors); the exact D3D comparison below is the discard, so the threshold itself rejects nothing.
+    if (variant.alpha_test && variant.blend == RenderVariant::Blend::none) out += "    ALPHA_SCISSOR_THRESHOLD = 0.0;\n";
+    if (variant.alpha_test) {
+        const auto [compare, reference] = *variant.alpha_test;
+        constexpr std::array<std::string_view, 8U> operators{"false", "<", "==", "<=", ">", "!=", ">=", "true"};
+        const auto index = static_cast<std::size_t>(compare) - 1U;
+        const std::string_view op = index < operators.size() ? operators[index] : "false";
+        const std::string test = op == "false" || op == "true" ? std::string(op)
+            : local + ".a " + std::string(op) + " " + std::to_string(reference) + ".0 / 255.0";
+        out += "    if (!(" + test + ")) discard;\n";
+    }
+    return out;
 }
 void reconcile_ports(const runtime::StageArtifact& artifact, const lower::LoweredStage& stage,
-    std::string& declarations, std::string& body, bool vertex, bool& extended) {
+    std::string& declarations, std::string& body, bool vertex, bool& extended, const RenderVariant& variant,
+    const LinkWidths& widths) {
     std::string arguments;
     bool position{}, color{};
     std::set<std::tuple<lower::Direction, std::optional<std::uint32_t>, std::uint32_t>> locations;
@@ -155,18 +301,23 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
         body += "    " + type_name(port.type) + " " + local;
         if (port.builtin == lower::Builtin::none) {
             const auto& reflected = interface_port(artifact, port);
-            require(locations.emplace(port.direction, port.layout.location, port.layout.component.value_or(0U)).second,
+            const bool varying_port = vertex ? port.direction == lower::Direction::output : port.direction == lower::Direction::input;
+            const auto key = varying_port ? link_key(artifact, port)
+                : LinkKey{port.layout.location.value_or(0U), port.layout.component.value_or(0U)};
+            require(locations.emplace(port.direction, std::optional<std::uint32_t>(key.first), key.second).second,
                 "duplicate stage port location");
             if (vertex && input) body += " = " + vertex_input(reflected, port, extended);
             else if (vertex || input) {
-                const auto name = varying(port);
+                const auto name = varying(artifact, port);
+                const auto found = widths.find(link_key(artifact, port));
+                const auto width = found != widths.end() ? found->second : port.type.width;
                 if (vertex) declarations += std::string(port.interpolation == lower::Interpolation::flat ? "varying flat " : "varying ")
-                    + type_name(port.type) + " " + name + ";\n";
-                if (input) body += " = " + name;
+                    + varying_type(port, width) + " " + name + ";\n";
+                if (input) body += " = " + truncated(name, width, port.type.width);
             } else {
                 require(port.layout.location == 0U && port.type == lower::Type{lower::Scalar::floating, 4U}
                     && port.written_mask == 15U && !color, "unsupported fragment output");
-                require((port.proven_one_mask & 8U) != 0U,
+                require((port.proven_one_mask & 8U) != 0U || variant.writes_alpha(),
                     "fragment output location 0 alpha is not proven one for the opaque spatial route", diagnostic_codes::state);
                 color = true;
             }
@@ -213,23 +364,38 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
         if (port.builtin == lower::Builtin::position) body += "    POSITION = " + local + ";\n"
             "    POSITION.y *= sign(PROJECTION_MATRIX[1][1]);\n"
             "    POSITION.z = CLIP_SPACE_FAR < 0.0 ? " + depth_expression(true) + " : " + depth_expression(false) + ";\n";
-        else if (vertex) body += "    " + varying(port) + " = " + local + ";\n";
-        else body += "    ALBEDO = " + local + ".rgb;\n";
+        else if (vertex) {
+            const auto found = widths.find(link_key(artifact, port));
+            const auto width = found != widths.end() ? found->second : port.type.width;
+            body += "    " + varying(artifact, port) + " = " + padded(local, port.type.width, width, port) + ";\n";
+        }
+        else body += "    ALBEDO = " + local + ".rgb;\n" + alpha_epilogue(variant, local);
     }
 }
-void link(const lower::LoweredStage& vertex, const lower::LoweredStage& fragment) {
+LinkWidths link(const runtime::StageArtifact& vertex_artifact, const lower::LoweredStage& vertex,
+    const runtime::StageArtifact& fragment_artifact, const lower::LoweredStage& fragment) {
+    LinkWidths widths;
     for (const auto& input : fragment.ports) {
         if (input.direction != lower::Direction::input || input.builtin != lower::Builtin::none) continue;
+        const auto wanted = link_key(fragment_artifact, input);
         const lower::Port* found{};
         for (const auto& output : vertex.ports) {
             if (output.direction != lower::Direction::output || output.builtin != lower::Builtin::none
-                || location(output) != location(input)) continue;
-            require(!found, "ambiguous stage link"); found = &output;
+                || link_key(vertex_artifact, output) != wanted) continue;
+            // The message names the ports, so it is built only once a second output matches (found is null before that).
+            if (found) throw Failure{"ambiguous stage link: input " + input.source_name + " (" + type_name(input.type) + " at location "
+                + std::to_string(wanted.first) + " component " + std::to_string(wanted.second)
+                + ") matches outputs " + found->source_name + " (" + type_name(found->type) + ") and " + output.source_name
+                + " (" + type_name(output.type) + ")"};
+            found = &output;
         }
-        require(found && found->type == input.type && found->interpolation == input.interpolation
-            && found->centroid == input.centroid && (input.read_mask & ~found->written_mask) == 0U,
+        require(found && found->type.scalar == input.type.scalar && found->interpolation == input.interpolation
+            && found->centroid == input.centroid && (input.read_mask & ~found->written_mask) == 0U
+            && (found->type.width == input.type.width || input.type.scalar == lower::Scalar::floating),
             "stage interfaces do not link");
+        widths[wanted] = std::max(found->type.width, input.type.width);
     }
+    return widths;
 }
 std::string sampler_hints(const assets::EffectView& effect, const shader_bindings::SamplerBinding& binding) {
     require(binding.elements.size() == 1U && binding.value < effect.values.size()
@@ -391,20 +557,6 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
     }
     return out;
 }
-void qualify_states(const shader_techniques::PassBoundary& pass) {
-    require(!pass.cleanup, "cleanup cannot be admitted as a geometry pass", diagnostic_codes::state);
-    const auto defaults = shader_states::render_defaults(true);
-    require(pass.render_state.size() == defaults.size() && !pass.assignments.requires_evaluation,
-        "effective render state is incomplete or dynamic", diagnostic_codes::state);
-    std::set<shader_states::Field> fields;
-    for (const auto& state : pass.render_state) {
-        const auto baseline = std::find_if(defaults.begin(), defaults.end(), [&](const auto& item) { return item.field == state.field; });
-        require(baseline != defaults.end() && fields.insert(state.field).second, "unknown or duplicate render state", diagnostic_codes::state);
-        if (state.assigned) require(state.assigned->literal && *state.assigned->literal == baseline->literal,
-            "nonbaseline render state requires a qualified variant", diagnostic_codes::state);
-        else require(state.initial && *state.initial == baseline->literal, "nonbaseline initial render state", diagnostic_codes::state);
-    }
-}
 void write(const Stage& stage, const shader_evaluation::Output& output, MaterialDescription& material,
     std::vector<MaterialBinding>& parameters) {
     for (const auto& uniform : stage.uniforms) {
@@ -440,7 +592,9 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
             "material stage coordinate/binding variants disagree with the wrapper");
         require(vertex.glsl.size() <= limits.source_bytes && fragment.glsl.size() <= limits.source_bytes - vertex.glsl.size(),
             "material source byte budget exceeded");
-        qualify_states(pass);
+        const auto blend_state = blend_choice_state(pass);
+        // A parameter-set blend switch is realized as two materials; this one is the blend-off material.
+        const auto variant = qualify_states(pass, blend_state ? std::optional<bool>{false} : std::nullopt);
         const auto vs = lower::lower_stage(vertex.glsl, lower::Stage::vertex);
         if (!vs) return Result<Program>::failure(vs.error());
         const auto fs = lower::lower_stage(fragment.glsl, lower::Stage::fragment);
@@ -448,7 +602,7 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
         require(vs.value().ports.size() <= limits.ports && fs.value().ports.size() <= limits.ports
             && vs.value().uniforms.size() <= limits.uniforms && fs.value().uniforms.size() <= limits.uniforms,
             "material metadata budget exceeded");
-        link(vs.value(), fs.value());
+        const auto widths = link(vertex, vs.value(), fragment, fs.value());
         const auto program = [&](const std::optional<assets::EffectShaderAssignment>& assignment,
             const runtime::StageArtifact& artifact) -> const assets::EffectProgram& {
             require(assignment && assignment->kind == assets::EffectShaderAssignmentKind::program && assignment->descriptor
@@ -482,15 +636,27 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
             out.parameters.push_back({index, std::string(type.name), {type.kind, type.value_class,
                 type.rows, type.columns, std::max(1U, type.array_count)}});
         }
-        reconcile_ports(vertex, vs.value(), declarations, vbody, true, out.extended_vertex_inputs);
-        reconcile_ports(fragment, fs.value(), declarations, fbody, false, out.extended_vertex_inputs);
-        // The mesh upload swaps winding, and native clip positions apply the
-        // target Y correction. Baseline source CCW culling therefore maps to
-        // Godot front culling rather than its implicit back-cull default.
-        out.material.program = "shader_type spatial;\nrender_mode unshaded, cull_front, skip_vertex_transform;\n" + declarations
-            + vs.value().function_source + fs.value().function_source
-            + "void vertex() {\n" + vbody + "}\nvoid fragment() {\n" + fbody + "}\n";
-        require(out.material.program.size() <= limits.source_bytes, "assembled material exceeds source byte budget");
+        const auto build = [&](const RenderVariant& chosen, MaterialDescription& material) {
+            auto text = declarations; std::string vertex_body, fragment_body;
+            reconcile_ports(vertex, vs.value(), text, vertex_body, true, out.extended_vertex_inputs, chosen, widths);
+            reconcile_ports(fragment, fs.value(), text, fragment_body, false, out.extended_vertex_inputs, chosen, widths);
+            // The mesh upload swaps winding, and native clip positions apply the
+            // target Y correction. Baseline source CCW culling therefore maps to
+            // Godot front culling rather than its implicit back-cull default.
+            material.pass = chosen.pass();
+            material.program = "shader_type spatial;\nrender_mode " + render_mode(chosen) + ";\n" + text
+                + vs.value().function_source + fs.value().function_source
+                + "void vertex() {\n" + vertex_body + "}\nvoid fragment() {\n" + fragment_body + "}\n";
+            require(material.program.size() <= limits.source_bytes, "assembled material exceeds source byte budget");
+        };
+        build(variant, out.material);
+        if (blend_state) {
+            // The fragment stage's evaluated state list carries every pass assignment, in plan order.
+            out.blend_state = *blend_state;
+            MaterialDescription on;
+            build(qualify_states(pass, true), on);
+            out.blend_on_pass = on.pass; out.blend_on_program = std::move(on.program);
+        }
         out.retained_bytes = program_bytes(out);
         return Result<Program>::success(std::move(out));
     } catch (const Failure& failure) {
@@ -499,7 +665,7 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
 }
 Instance make_instance(const Program& program) {
     return {program.material, shader_evaluation::make_output(program.vertex.updates),
-        shader_evaluation::make_output(program.fragment.updates), program.instance_defaults, false};
+        shader_evaluation::make_output(program.fragment.updates), program.instance_defaults, false, false};
 }
 Result<void> update(const Program& program, shader_evaluation::Inputs inputs, Instance& instance) {
     instance.valid = false;
@@ -511,6 +677,16 @@ Result<void> update(const Program& program, shader_evaluation::Inputs inputs, In
     result = shader_evaluation::update(program.fragment.updates, inputs, instance.fragment);
     if (!result) return result;
     try {
+        if (program.blend_state) {
+            if (*program.blend_state >= instance.fragment.states.size()) throw Failure{"blend state index is invalid", diagnostic_codes::state};
+            const auto* enabled = std::get_if<bool>(&instance.fragment.states[*program.blend_state]);
+            if (enabled == nullptr) throw Failure{"blend state is not a boolean", diagnostic_codes::state};
+            if (*enabled != instance.blend_on) {
+                instance.blend_on = *enabled;
+                instance.material.pass = *enabled ? program.blend_on_pass : program.material.pass;
+                instance.material.program = *enabled ? program.blend_on_program : program.material.program;
+            }
+        }
         write(program.vertex, instance.vertex, instance.material, instance.parameters);
         write(program.fragment, instance.fragment, instance.material, instance.parameters);
         instance.valid = true;

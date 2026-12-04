@@ -1,7 +1,10 @@
 #pragma once
 
+#include "live_session_fleets.hpp"
+
 #include "eawr/battle/start.hpp"
 #include "eawr/presentation/particles/particles.hpp"
+#include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/skirmish/melee.hpp"
 #include "eawr/skirmish/start.hpp"
@@ -19,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -111,6 +115,7 @@ struct Options final {
     std::vector<std::pair<sim::SeatId, std::string>> controller_names;
     std::vector<sim::galactic::Seat> colour_seats{};
     std::vector<sim::galactic::TeamLead> colour_teams{};
+    std::map<sim::galactic::PlayerId, presentation::ui::GcSideLook> colour_looks{}; // the look of every faction of the match
     std::filesystem::path land_bindings;
     bool land_vehicles_only{}; // --eawr-land-vehicles-only: human land slots start with stock vehicle companies
     // #5130: names belong to the observer, outside deterministic battle content.
@@ -120,6 +125,7 @@ struct Options final {
     std::shared_ptr<LanMatch> lan;
     std::string fixture;                                  // --eawr-live-session (m2|skirmish|replay|melee)
     skirmish::FixtureOptions skirmish;                    // --eawr-skirmish-* (#908)
+    FixtureFleetOrigins skirmish_fixture_fleets;
     bool skirmish_tsw_conflict{};                         // --eawr-skirmish-tsw-conflict on: staging, the super weapon's gate is open
     bool skirmish_destroyed_planet{};                     // --eawr-skirmish-destroyed-planet on: start as at a destroyed planet (WGT-57)
     std::optional<std::int64_t> skirmish_credits;           // --eawr-skirmish-credits <n>: the lobby's starting credits (default: MP_Default_Credits)
@@ -188,6 +194,7 @@ struct Options final {
     // paused battle shows one tick on many frames), named _f<frame>.
     std::vector<std::uint64_t> capture_frames;
     std::optional<std::uint64_t> lan_quit_tick;
+    std::vector<sim::tactical::PlayerId> roster_fixture_out; // --eawr-live-roster-out (test seam, presentation only)
     bool lan_acceptance{};
     std::optional<std::uint64_t> end_tick;                // --eawr-live-ticks
     double ticks_per_frame{0.5};                          // --eawr-live-step

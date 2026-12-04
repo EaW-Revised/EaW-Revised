@@ -103,7 +103,6 @@ const IntField fields[] = {
     EAWR_SETTINGS_FIELD("gameplay.delay_tooltips", gameplay.delay_tooltips, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.reinforcement_areas_only_while_placing", gameplay.reinforcement_areas_only_while_placing, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.fit_radar_to_galaxy", gameplay.fit_radar_to_galaxy, 0, 1),
-    EAWR_SETTINGS_FIELD("gameplay.planet_name_backing", gameplay.planet_name_backing, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.space_pauses_galactic", gameplay.space_pauses_galactic, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.gc_battle_colours", gameplay.gc_battle_colours, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.unit_icon_colours", gameplay.unit_icon_colours, 0, 1),
@@ -193,9 +192,11 @@ constexpr OptionStatus refused_option(const std::string_view control, const std:
 }
 
 constexpr std::string_view reason_detail = "Detail levels are not built yet.";
-constexpr std::string_view reason_online = "Online play is not built yet.";
-constexpr std::string_view reason_mouse = "The camera takes its mouse controls from the project's bindings.";
-constexpr std::string_view reason_keys = "Keys cannot be rebound yet.";
+constexpr std::string_view reason_online = "These legacy network settings are not used by online rooms.";
+// #9031: alternate mouse controls is the one camera control left disabled: retail's classic / alternate button remapping is
+// not captured (gc-ui-sensors U-04), so there is nothing to apply it to.
+constexpr std::string_view reason_alternate_mouse =
+    "The alternate button layout is not known from the original game yet, so it cannot be applied.";
 
 constexpr OptionStatus statuses[] = {
     // Audio (ST-A1, ST-A2).
@@ -229,14 +230,14 @@ constexpr OptionStatus statuses[] = {
     // Gameplay (ST-G1 to ST-G3).
     honoured_option("IDC_GAME_SPEED_SLIDER"),
     honoured_option("IDC_STRATEGIC_GAME_SPEED_SLIDER"), // #9031: a new galactic game starts at it; Accept in a game applies it
-    refused_option("IDC_SCROLL_SPEED_SLIDER", "Camera scroll speed is not applied yet."),
-    refused_option("IDC_ABSOLUTE_SCROLLING", reason_mouse),
-    refused_option("IDC_RIGHT_BUTTON_SCROLL", reason_mouse),
-    refused_option("IDC_BOTH_MOUSE_BUTTONS_ROTATE", reason_mouse),
-    refused_option("IDC_ALTERNATE_MOUSE_CONTROLS", reason_mouse),
-    refused_option("IDC_DELAY_TOOLTIPS", "Tooltip timing is not selectable yet."),
+    honoured_option("IDC_SCROLL_SPEED_SLIDER"), // #9031: the battle camera's key, edge and push scroll (the galaxy map already took it)
+    honoured_option("IDC_ABSOLUTE_SCROLLING"),  // #9031: a battle scroll drag moves the map with the pointer (off: a push)
+    honoured_option("IDC_RIGHT_BUTTON_SCROLL"), // #9031: a battle right drag scrolls the map instead of giving a facing
+    honoured_option("IDC_BOTH_MOUSE_BUTTONS_ROTATE"), // #9031: left and right held together turn the battle camera
+    refused_option("IDC_ALTERNATE_MOUSE_CONTROLS", reason_alternate_mouse),
+    honoured_option("IDC_DELAY_TOOLTIPS"),
     refused_option("IDC_AUTORESOLVE", "Auto-resolve belongs to the galactic game, which is not built yet."),
-    refused_option("IDC_SIMPLIFIED_FACTION_COLORS", "Faction colours are not selectable yet."),
+    honoured_option("IDC_SIMPLIFIED_FACTION_COLORS"),
     refused_option("IDC_ABILITIES_DEFAULT_TO_AUTOFIRE", "Ability autofire is not selectable yet."),
     refused_option("IDC_RADIO_EASY", "Difficulty is chosen per game."),
     refused_option("IDC_RADIO_MEDIUM", "Difficulty is chosen per game."),
@@ -253,37 +254,22 @@ constexpr OptionStatus statuses[] = {
     refused_option("IDC_INTERNET_PREFERRED_QUICKMATCH_FACTION", reason_online),
     refused_option("IDC_REFRESH_INFO_BUTTON", reason_online),
     refused_option("IDC_UPNP_DETAILS_BUTTON", reason_online),
-    // Keyboard (ST-K1): the restore button; the edit boxes share one status below.
-    refused_option("IDC_RESTORE_DEFAULTS", reason_keys),
+    // Keyboard (ST-K1): Restore drops the retail-command overrides of the draft (KM-M2); each key row's status comes from
+    // the key-map table (key_edit_statuses below).
+    honoured_option("IDC_RESTORE_DEFAULTS"),
 };
 
-constexpr OptionStatus key_edit_status = refused_option("IDC_EDIT_", reason_keys);
-
-struct KeyFact final {
-    std::string_view control;
-    std::string_view key;
-};
-
-// The keys the project's battle input binds to a retail command (OR-01, G-1, overview).
-constexpr KeyFact key_facts[] = {
-    {"IDC_EDIT_WAYPOINT", "W"},
-    {"IDC_EDIT_GUARD", "G"},
-    {"IDC_EDIT_ATTACK", "A"},
-    {"IDC_EDIT_MOVE", "M"},
-    {"IDC_EDIT_STOP", "S"},
-    {"IDC_EDIT_ATTACK_MOVE", "T"},
-    {"IDC_EDIT_SELECT_ALL", "Ctrl+A"},
-    {"IDC_EDIT_TACTICAL_OVERVIEW", "Insert"},
-    {"IDC_EDIT_GROUP_0_SELECT", "0"},
-    {"IDC_EDIT_GROUP_1_SELECT", "1"},
-    {"IDC_EDIT_GROUP_2_SELECT", "2"},
-    {"IDC_EDIT_GROUP_3_SELECT", "3"},
-    {"IDC_EDIT_GROUP_4_SELECT", "4"},
-    {"IDC_EDIT_GROUP_5_SELECT", "5"},
-    {"IDC_EDIT_GROUP_6_SELECT", "6"},
-    {"IDC_EDIT_GROUP_7_SELECT", "7"},
-    {"IDC_EDIT_GROUP_8_SELECT", "8"},
-    {"IDC_EDIT_GROUP_9_SELECT", "9"},
+// #9031 PR 3: one status per key-map row, built from the table (nothing hand-kept): a row whose command has a consumer
+// that reads the map is honoured, any other row is refused with its reason (KM-B3, KM-B1).
+struct KeyEditStatuses final {
+    std::array<OptionStatus, std::size(key_map_table)> rows{};
+    OptionStatus unknown{"IDC_EDIT_", false, key_row_reason_unknown};
+    KeyEditStatuses() {
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const KeyMapCommand& row = key_map_table[i];
+            rows[i] = OptionStatus{row.gadget, key_row_editable(row), key_row_reason(row)};
+        }
+    }
 };
 
 } // namespace
@@ -293,15 +279,6 @@ char camera_command_key(const char physical, const bool camera_wasd) noexcept {
     for (const auto& move : camera_key_moves) if (physical == move.wasd) return move.retail;
     for (const auto& move : camera_key_moves) if (physical == move.retail) return '\0';
     return physical;
-}
-
-std::string_view project_key_for(const std::string_view control, const bool camera_wasd) noexcept {
-    if (camera_wasd) {
-        if (control == "IDC_EDIT_WAYPOINT") return "U";
-        if (control == "IDC_EDIT_ATTACK") return "X";
-        if (control == "IDC_EDIT_STOP") return "V";
-    }
-    return project_key_for(control);
 }
 
 std::string selection_chord_for(const char letter, const bool ctrl) {
@@ -850,15 +827,13 @@ const OptionStatus* find_option_status(const std::string_view control) noexcept 
     for (const OptionStatus& status : statuses) {
         if (status.control == control) return &status;
     }
-    if (control.rfind("IDC_EDIT_", 0) == 0) return &key_edit_status;
-    return nullptr;
-}
-
-std::string_view project_key_for(const std::string_view edit_control) noexcept {
-    for (const KeyFact& fact : key_facts) {
-        if (fact.control == edit_control) return fact.key;
+    if (control.rfind("IDC_EDIT_", 0) == 0) {
+        static const KeyEditStatuses key_edits;
+        for (const OptionStatus& status : key_edits.rows)
+            if (!status.control.empty() && status.control == control) return &status;
+        return &key_edits.unknown; // the address box and any row the table does not know (KM-B1)
     }
-    return {};
+    return nullptr;
 }
 
 } // namespace eawr::presentation::ui

@@ -19,6 +19,7 @@ import os
 import pathlib
 import queue
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -28,6 +29,7 @@ import time
 import unittest
 import contextlib
 import ctypes
+import uuid
 
 
 def _service_minor() -> int:
@@ -141,9 +143,9 @@ def session(lines: list[str | bytes]) -> list[dict]:
 class Interactive:
     """A service with open pipes, read line by line (stdin stays open until close())."""
 
-    def __init__(self, drain_stderr: bool = True, args: list[str] | None = None) -> None:
+    def __init__(self, drain_stderr: bool = True, args: list[str] | None = None, env: dict | None = None) -> None:
         self.process = subprocess.Popen([str(SERVICE), *(args or [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE)
+                                        stderr=subprocess.PIPE, env=env)
         self.lines: queue.Queue[bytes] = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
         if drain_stderr:
@@ -198,7 +200,7 @@ class ServiceContract(unittest.TestCase):
 
     def assert_hello_result(self, result: dict) -> None:
         self.assertEqual(result["protocol"], {"major": 1, "minor": SERVICE_MINOR})
-        self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "files.page", "game.find", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
+        self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "files.page", "game.find", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
         self.assertEqual(result["capabilities"], sorted(result["capabilities"]))
         self.assertRegex(result["service_version"], r"^\d+\.\d+\.\d+$")
         # The one release version (config/release-version.json) is what the service reports.
@@ -654,6 +656,14 @@ class ServiceContract(unittest.TestCase):
                         self.assert_error(call(method, id=bad_id), counter, "EAWR-MODS-SVC-0005")
                 self.assert_error(call("profile.load", id="absent"), counter, "EAWR-MODS-SVC-0005")
                 self.assert_error(call("profile.save", profile={"id":"x", "name":"x", "layers":[], "launch":{"render_thread":"invalid"}}), counter, "EAWR-MODS-SVC-0005")
+                for enabled in (True, False):
+                    profile = {"id":"skip", "name":"Skip", "layers":[], "launch":{"skip_intros":enabled}}
+                    saved = call("profile.save", profile=profile)["result"]["profile"]
+                    self.assertEqual(saved["launch"].get("skip_intros", False), enabled)
+                    loaded = call("profile.load", id="skip")["result"]["profile"]
+                    self.assertEqual(loaded["launch"].get("skip_intros", False), enabled)
+                self.assert_error(call("profile.save", profile={"id":"skip", "name":"Skip", "layers":[], "launch":{"skip_intros":1}}), counter, "EAWR-MODS-SVC-0005")
+                call("profile.delete", id="skip")
                 for name in ("a", "b"):
                     self.assertIn("result", call("profile.save", profile={"id":name,"name":name,"layers":[]}))
                 (base / "user" / "mods" / "profiles" / "broken.json").write_text("{not json", encoding="utf-8")
@@ -677,6 +687,253 @@ class ServiceContract(unittest.TestCase):
             finally:
                 service.close()
                 service.kill()
+
+    def test_startup_catalog_keeps_complete_snapshot_until_refresh_publishes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = pathlib.Path(temporary).resolve()
+            user = base / "user"
+            mod = base / "manual"
+            (mod / "Data").mkdir(parents=True)
+            asset = mod / "Data" / "item.txt"
+            asset.write_text("first", encoding="utf-8")
+            settings = {"steam_roots": [], "steam_libraries": [], "manual_folders": [str(mod)]}
+
+            def open_service():
+                process = Interactive(args=["--user-data", str(user)])
+                process.send(hello())
+                self.assertIn("mods.startup", process.receive()["result"]["capabilities"])
+                return process
+
+            def call(process, number, method, **params):
+                process.send(request(number, method, **params))
+                reply = process.receive()
+                self.assertIn("result", reply, reply)
+                return reply["result"]
+
+            first = open_service()
+            try:
+                original = call(first, 2, "mods.startup", start=True, **settings)["records"]
+                self.assertEqual(len(original), 1)
+                self.assertTrue(original[0]["fingerprint"]["tree"])
+                call(first, 3, "shutdown")
+                self.assertEqual(first.wait(), 0)
+            finally:
+                first.close()
+                first.kill()
+
+            unchanged = open_service()
+            try:
+                cached = call(unchanged, 2, "mods.startup", start=True, **settings)["records"]
+                self.assertEqual(cached[0]["fingerprint"]["tree"], original[0]["fingerprint"]["tree"])
+                deadline = time.monotonic() + 30
+                number = 3
+                while True:
+                    status = call(unchanged, number, "mods.changes")
+                    number += 1
+                    if not status.get("startup_refreshing", False):
+                        break
+                    self.assertLess(time.monotonic(), deadline, "unchanged catalog did not finish")
+                    time.sleep(0.05)
+                self.assertNotIn("startup_update", status, "unchanged catalog must not revalidate the UI")
+                call(unchanged, number, "shutdown")
+                self.assertEqual(unchanged.wait(), 0)
+            finally:
+                unchanged.close()
+                unchanged.kill()
+
+            asset.write_text("changed file size", encoding="utf-8")
+            second = open_service()
+            try:
+                cached = call(second, 2, "mods.startup", start=True, **settings)["records"]
+                self.assertEqual(cached[0]["fingerprint"]["tree"], original[0]["fingerprint"]["tree"])
+                # Even if the worker has finished, it cannot publish into a dependent request.
+                call(second, 3, "profile.list")
+                old = call(second, 4, "mods.startup")["records"]
+                self.assertEqual(old[0]["fingerprint"]["tree"], original[0]["fingerprint"]["tree"])
+                deadline = time.monotonic() + 30
+                number = 5
+                while True:
+                    status = call(second, number, "mods.changes")
+                    number += 1
+                    if status.get("startup_update"):
+                        break
+                    self.assertLess(time.monotonic(), deadline, "background catalog did not publish")
+                    time.sleep(0.05)
+                updated = call(second, number, "mods.startup")["records"]
+                self.assertNotEqual(updated[0]["fingerprint"]["tree"], original[0]["fingerprint"]["tree"])
+                self.assertTrue(updated[0]["fingerprint"]["tree"])
+                call(second, number + 1, "shutdown")
+                self.assertEqual(second.wait(), 0)
+            finally:
+                second.close()
+                second.kill()
+
+            third = open_service()
+            try:
+                other = call(third, 2, "mods.startup", start=True, steam_roots=[], steam_libraries=[], manual_folders=[])
+                self.assertEqual(other["records"], [], "different inputs must not reuse the previous catalog")
+                call(third, 3, "mods.discover", steam_roots=[], steam_libraries=[], manual_folders=[str(mod)], walk_trees=False)
+                third.send(request(4, "mods.startup"))
+                self.assert_error(third.receive(), 4, "EAWR-MODS-SVC-0005")
+                call(third, 5, "shutdown")
+                self.assertEqual(third.wait(), 0)
+            finally:
+                third.close()
+                third.kill()
+
+    def test_startup_refresh_waits_for_catalog_pages(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = pathlib.Path(temporary).resolve()
+            user = base / "user"
+            mods = [base / "manual-a", base / "manual-b"]
+            for mod in mods:
+                (mod / "Data").mkdir(parents=True)
+                (mod / "Data" / "item.txt").write_text("first", encoding="utf-8")
+            settings = {"steam_roots": [], "steam_libraries": [], "manual_folders": [str(m) for m in mods]}
+
+            def open_service():
+                process = Interactive(args=["--user-data", str(user)])
+                process.send(hello()); process.receive()
+                return process
+
+            def call(process, number, method, **params):
+                process.send(request(number, method, **params))
+                reply = process.receive()
+                self.assertIn("result", reply, reply)
+                return reply["result"]
+
+            seed = open_service()
+            try:
+                call(seed, 2, "mods.startup", start=True, **settings)
+                call(seed, 3, "shutdown")
+                self.assertEqual(seed.wait(), 0)
+            finally:
+                seed.close(); seed.kill()
+            (mods[0] / "Data" / "item.txt").write_text("a changed length", encoding="utf-8")
+            service = open_service()
+            try:
+                first = call(service, 2, "mods.startup", start=True, limit=1, **settings)
+                self.assertIsNotNone(first["next_cursor"])
+                time.sleep(1)
+                for number in range(3, 8):
+                    status = call(service, number, "mods.changes")
+                    self.assertNotIn("startup_update", status)
+                    self.assertTrue(status.get("startup_refreshing"))
+                second = call(service, 8, "mods.startup", limit=1, cursor=first["next_cursor"])
+                self.assertIsNone(second["next_cursor"])
+                deadline = time.monotonic() + 30
+                number = 9
+                while not call(service, number, "mods.changes").get("startup_update"):
+                    number += 1
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                call(service, number + 1, "shutdown")
+                self.assertEqual(service.wait(), 0)
+            finally:
+                service.close(); service.kill()
+
+    def test_startup_snapshot_cannot_authorize_or_return_old_digest(self):
+        for scenario, failed in ((name, fail) for name in ("deleted", "metadata", "digest") for fail in (False, True)):
+            with self.subTest(scenario=scenario, failed=failed), tempfile.TemporaryDirectory() as temporary:
+                base = pathlib.Path(temporary).resolve()
+                user, game, library = base / "user", base / "game", base / "library"
+                (game / "GameData" / "Data").mkdir(parents=True)
+                (game / "corruption" / "Data").mkdir(parents=True)
+                (game / "corruption" / "StarWarsG.exe").write_bytes(b"")
+                leaf = game / "corruption" / "Mods" / "Leaf"
+                parent = game / "corruption" / "Mods" / "Parent"
+                for folder in (leaf, parent):
+                    (folder / "Data").mkdir(parents=True)
+                    (folder / "Data" / "item.txt").write_text("original", encoding="utf-8")
+                metadata = leaf / "modinfo.json"
+                metadata.write_text('{"name":"Leaf"}', encoding="utf-8")
+                manifest = library / "steamapps" / "workshop" / "appworkshop_32470.acf"
+                write_state(manifest, '"AppWorkshop" { "appid" "32470" }')
+                settings = {"steam_roots": [], "steam_libraries": [str(library)], "manual_folders": []}
+
+                gate = base / "hold-startup-refresh"
+                def start(held=False):
+                    args = ["--user-data", str(user)]
+                    if held:
+                        gate.write_text("hold", encoding="utf-8")
+                        args += ["--startup-test-gate", str(gate)]
+                    process = Interactive(args=args)
+                    process.send(hello()); self.assertIn("result", process.receive())
+                    process.send(request(2, "game.find", hint=str(game))); self.assertIn("result", process.receive())
+                    return process
+
+                def call(process, number, method, **params):
+                    process.send(request(number, method, **params))
+                    reply = process.receive()
+                    self.assertIn("result", reply, reply)
+                    return reply["result"]
+
+                seed = start()
+                try:
+                    original = call(seed, 3, "mods.startup", start=True, **settings)["records"]
+                    old = next(row for row in original if row["key"] == "mods:Leaf")
+                    old_hash = None
+                    for number in range(4, 100):
+                        resolved = call(seed, number, "chain.resolve", leaf="mods:Leaf")
+                        content = next(row for row in resolved["rows"] if row["key"] == "mods:Leaf")["content"]
+                        if content["state"] == "ready":
+                            old_hash = content["sha256"]
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(old_hash, "seed the persisted digest")
+                    call(seed, 100, "shutdown")
+                    self.assertEqual(seed.wait(), 0)
+                finally:
+                    seed.close(); seed.kill()
+                if scenario == "deleted":
+                    shutil.rmtree(leaf)
+                elif scenario == "metadata":
+                    metadata.write_text('{"name":"Leaf","dependencies":[{"modtype":0,"identifier":"Missing"}]}', encoding="utf-8")
+                elif scenario == "digest":
+                    (leaf / "Data" / "item.txt").write_text("changed content is longer", encoding="utf-8")
+                if failed:
+                    manifest.write_text('"AppWorkshop" { invalid', encoding="utf-8")
+
+                service = start(held=True)
+                try:
+                    first = call(service, 3, "mods.startup", start=True, limit=1, **settings)
+                    self.assertIsNotNone(first["next_cursor"])
+                    # The pagination gate holds the old complete display generation, even if the worker has finished.
+                    service.send(request(4, "chain.resolve", leaf="mods:Leaf"))
+                    self.assertIn("error", service.receive(), "a display page cannot authorize launch")
+                    second = call(service, 5, "mods.startup", limit=1, cursor=first["next_cursor"])
+                    self.assertIsNone(second["next_cursor"])
+                    displayed = first["records"] + second["records"]
+                    stale = next(row for row in displayed if row["key"] == "mods:Leaf")
+                    self.assertEqual(stale["fingerprint"]["tree"], old["fingerprint"]["tree"])
+                    self.assertNotEqual(stale.get("content", {}).get("state"), "ready")
+                    service.send(request(6, "chain.resolve", leaf="mods:Leaf"))
+                    with self.assertRaises(queue.Empty):
+                        service.lines.get(timeout=0.25)
+                    gate.unlink()
+                    waiting_reply = service.receive()
+                    if failed:
+                        self.assertIn("error", waiting_reply, "incomplete refresh and retry must fail closed")
+                        service.send(request(7, "chain.check", layers=[{"key": "mods:Leaf"}]))
+                        self.assertIn("error", service.receive(), "incomplete retry must fail closed")
+                        write_state(manifest, '"AppWorkshop" { "appid" "32470" }')
+                        resolved = call(service, 8, "chain.resolve", leaf="mods:Leaf")
+                    else:
+                        self.assertIn("result", waiting_reply, waiting_reply)
+                        resolved = waiting_reply["result"]
+                    checked = call(service, 9, "chain.check", layers=[{"key": "mods:Leaf"}])
+                    if scenario in ("deleted", "metadata"):
+                        self.assertFalse(resolved["launchable"])
+                        self.assertFalse(checked["launchable"])
+                    else:
+                        content = next(row for row in resolved["rows"] if row["key"] == "mods:Leaf")["content"]
+                        self.assertFalse(content["state"] == "ready" and content.get("sha256") == old_hash,
+                                         "a changed file cannot return the cached ready digest")
+                    call(service, 101, "shutdown")
+                    self.assertEqual(service.wait(), 0)
+                finally:
+                    gate.unlink(missing_ok=True)
+                    service.close(); service.kill()
 
     def test_numeric_params_keep_precision(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -738,6 +995,116 @@ class ServiceContract(unittest.TestCase):
                 self.assertEqual(service.wait(), 0)
             finally:
                 service.close(); service.kill()
+
+    def test_fresh_user_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            user = pathlib.Path(temporary) / "fresh user data"
+            user.mkdir()
+            roots = [str(user)]
+            if os.name == "nt":
+                buffer = ctypes.create_unicode_buffer(32768)
+                length = ctypes.windll.kernel32.GetShortPathNameW(str(user), buffer, len(buffer))
+                if length and length < len(buffer) and buffer.value.lower() != str(user).lower():
+                    roots.append(buffer.value)
+            for root in roots:
+                client = Interactive(args=["--user-data", root])
+                try:
+                    client.send(hello()); self.assertIn("result", client.receive())
+                    client.send(request(2, "profile.list")); self.assertEqual(client.receive()["result"]["profiles"], [])
+                    client.send(request(3, "profile.save", profile={"id": "fresh", "name": "Fresh", "layers": []}))
+                    self.assertIn("result", client.receive())
+                    client.send(request(4, "profile.list"))
+                    self.assertEqual([p["id"] for p in client.receive()["result"]["profiles"]], ["fresh"])
+                    client.send(request(5, "loadnotes.read", chain_fingerprint="0" * 64))
+                    self.assertIn("result", client.receive())
+                    client.send(request(6, "profile.load", id="../escape"))
+                    self.assertIn("error", client.receive())
+                finally:
+                    client.close(); self.assertEqual(client.wait(), 0)
+                (user / "mods" / "profiles" / "fresh.json").unlink()
+
+    def test_redirected_service_folder_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = pathlib.Path(temporary)
+            user, outside = base / "user", base / "outside"
+            user.mkdir(); outside.mkdir()
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(user / "mods"), str(outside)],
+                               check=True, capture_output=True)
+            else:
+                (user / "mods").symlink_to(outside, target_is_directory=True)
+            client = Interactive(args=["--user-data", str(user)])
+            try:
+                client.send(hello()); self.assertIn("result", client.receive())
+                client.send(request(2, "profile.list")); self.assertIn("error", client.receive())
+                client.send(request(3, "profile.save", profile={"id": "p", "name": "P", "layers": []}))
+                self.assertIn("error", client.receive())
+                client.send(request(4, "loadnotes.read", chain_fingerprint="0" * 64))
+                self.assertIn("error", client.receive())
+                self.assertEqual(list(outside.iterdir()), [])
+            finally:
+                client.close(); self.assertEqual(client.wait(), 0)
+            if os.name == "nt":
+                (user / "mods").rmdir()
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory handle contract")
+    def test_parent_replacement_during_creation(self):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+        kernel.CreateEventW.restype = ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel.SetEvent.argtypes = [ctypes.c_void_p]
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        for method, params in (("profile.list", {}), ("loadnotes.read", {"chain_fingerprint": "0" * 64})):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as temporary:
+                base = pathlib.Path(temporary)
+                user, outside = base / "user", base / "outside"
+                user.mkdir(); outside.mkdir()
+                prefix = "Local\\eawr-folder-test-" + uuid.uuid4().hex
+                reached = kernel.CreateEventW(None, True, False, prefix + "-reached")
+                resume = kernel.CreateEventW(None, True, False, prefix + "-resume")
+                self.assertTrue(reached and resume)
+                env = os.environ.copy(); env["EAWR_TEST_FOLDER_EVENT"] = prefix
+                client = Interactive(args=["--user-data", str(user)], env=env)
+                try:
+                    client.send(hello()); self.assertIn("result", client.receive())
+                    client.send(request(2, method, **params))
+                    self.assertEqual(kernel.WaitForSingleObject(reached, 30000), 0)
+                    # The verified parent is held without delete sharing while its child is created.
+                    with self.assertRaises(OSError):
+                        (user / "mods").rename(user / "moved")
+                    self.assertEqual(list(outside.iterdir()), [])
+                    kernel.SetEvent(resume)
+                    self.assertIn("result", client.receive())
+                    self.assertEqual(list(outside.iterdir()), [])
+                finally:
+                    kernel.SetEvent(resume)
+                    client.close(); self.assertEqual(client.wait(), 0)
+                    kernel.CloseHandle(reached); kernel.CloseHandle(resume)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction alias contract")
+    def test_fresh_root_through_alias(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = pathlib.Path(temporary)
+            user, alias = base / "fresh user data", base / "alias"
+            user.mkdir()
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(user)], check=True, capture_output=True)
+            client = Interactive(args=["--user-data", str(alias)])
+            try:
+                client.send(hello()); self.assertIn("result", client.receive())
+                client.send(request(2, "profile.list"))
+                listed = client.receive()
+                self.assertIn("result", listed, (listed, list(user.iterdir())))
+                self.assertEqual(listed["result"]["profiles"], [])
+                client.send(request(3, "profile.save", profile={"id": "alias", "name": "Alias", "layers": []}))
+                self.assertIn("result", client.receive())
+                client.send(request(4, "profile.list"))
+                self.assertEqual([p["id"] for p in client.receive()["result"]["profiles"]], ["alias"])
+                client.send(request(5, "loadnotes.read", chain_fingerprint="0" * 64))
+                self.assertIn("result", client.receive())
+            finally:
+                client.close(); self.assertEqual(client.wait(), 0)
+                alias.rmdir()
 
     def test_model_methods(self):
         with tempfile.TemporaryDirectory() as temporary:

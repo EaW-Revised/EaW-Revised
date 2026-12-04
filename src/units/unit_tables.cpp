@@ -76,7 +76,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
         // Space battles only: the land loads (pads, land starts) keep their closure.
         if (input_.script_named_types && input_.domain == sim::tactical::BattleDomain::space) {
             const auto mark = queue_.size();
-            std::vector<std::string> scanned;
+            ScriptTypeNames scanned;
             const auto* names = input_.scanned_script_names;
             if (names == nullptr) {
                 auto scan = [&] {
@@ -84,14 +84,30 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                     return script_type_names(*input_.filesystem, false);
                 }();
                 if (!scan) report_.missing("Data/Scripts", "Find_Object_Type", "", scan.error().message);
-                else scanned = std::move(scan.value().names);
+                else scanned = std::move(scan.value());
                 names = &scanned;
             }
-            for (const auto& name : *names) {
+            for (const auto& name : names->names) {
                 const auto* definition = input_.catalog->find(name, data::Category::game_object);
                 if (definition != nullptr) enqueue(definition->id, UnitKind::ship);
             }
             if (!drain()) return;
+            // #9138: then the string literals of the chunks that look a type up by a name picked at run time (or spawn one),
+            // when the catalog declares them as game object types; the note counts what only they brought in.
+            const auto candidate_mark = queue_.size();
+            std::uint64_t declared_candidates = 0;
+            for (const auto& name : names->candidates) {
+                const auto* definition = input_.catalog->find(name, data::Category::game_object);
+                if (definition == nullptr) continue;
+                ++declared_candidates;
+                enqueue(definition->id, UnitKind::ship);
+            }
+            if (!drain()) return;
+            if (declared_candidates != 0)
+                report_.note("Data/Scripts", "Find_Object_Type", std::to_string(queue_.size() - candidate_mark),
+                    "SSU-09 (#9138): types loaded only because a script that looks a type up by a run-time name (or spawns one) "
+                    "holds their name as a string; " + std::to_string(declared_candidates) + " declared names from "
+                    + std::to_string(names->candidate_chunks) + " script chunks");
             std::set<std::string> added;
             for (std::size_t index = mark; index < queue_.size(); ++index) added.insert(lower(queue_[index].first));
             for (const auto& unit : tables_.units)

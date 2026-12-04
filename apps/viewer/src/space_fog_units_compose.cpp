@@ -56,7 +56,7 @@ namespace {
 
 bool SpaceFogUnits::compose(GodotRenderer& renderer, const assets::Map& map, const std::string& map_sha256,
                             const vfs::Vfs& filesystem, const data::Catalog& catalog,
-                            const std::span<const std::string> admitted_types) {
+                            const std::span<const std::string> admitted_types, const float mesh_detail) {
     scene::VfsAssetCache cache(filesystem);
     scene::BuildInput input;
     input.map = &map;
@@ -117,8 +117,10 @@ bool SpaceFogUnits::compose(GodotRenderer& renderer, const assets::Map& map, con
         unit.bounds = {std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest(),
                        std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()};
         const sim::math::Mat3x4 render_matrix = source_to_render(placement.transform->matrix);
+        const int selected_lod = scene::placement_mesh_lod(placement, mesh_detail);
         for (std::size_t index = 0; index < placement.surfaces.size(); ++index) {
             const scene::Surface& surface = placement.surfaces[index];
+            if (!scene::mesh_lod_selected(scene::mesh_levels(surface.mesh_name), selected_lod)) continue;
             const scene::LegacySelector* selector = scene::material_selector(surface);
             std::optional<std::string> texture_path;
             for (const scene::TextureBinding& binding : surface.textures) {

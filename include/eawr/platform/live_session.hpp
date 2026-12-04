@@ -128,6 +128,9 @@ struct LiveLandMemberMotion {
     // slot and wobbles). The walk/move choice reads this one, as retail reads the team's walk speed.
     sim::math::Fixed team_speed{};
     bool has_team_speed{};
+    // #7251: the member's squad root (0 without a squad). The roster grows after tick zero when a reinforcement company lands,
+    // so the view reads each member's squad from the motion frame instead of a start-time list.
+    sim::EntityId squad_object{};
 };
 struct LiveLandMotion {
     std::uint64_t tick{};
@@ -462,7 +465,8 @@ public:
 
     [[nodiscard]] LiveFrame frame() const;
     // Immutable startup membership of land members and their commandable squad roots.
-    [[nodiscard]] std::span<const std::pair<sim::EntityId, sim::EntityId>> land_roster() const noexcept;
+    // #7251: (member, squad root) for every land member of the newest published motion frame, reinforcement companies included.
+    [[nodiscard]] std::vector<std::pair<sim::EntityId, sim::EntityId>> land_roster() const;
     [[nodiscard]] std::optional<LiveLandMotion> land_motion() const;
     // Copies retained completed-tick motion in ascending order, strictly after tick.
     [[nodiscard]] std::vector<LiveLandMotion> land_motion_after(std::uint64_t tick) const;
@@ -521,6 +525,7 @@ public:
     [[nodiscard]] std::vector<LiveStoryPresentationRequest> take_story_presentation_requests();
     // The object-presentation calls (audio, camera, fog, radar blips, particles) made since the last call, in script order.
     [[nodiscard]] std::vector<LivePresentationCall> take_presentation_calls();
+    [[nodiscard]] std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view name);
 
     // Stops and joins the simulation thread; idempotent. The session keeps its last state.
     void stop();

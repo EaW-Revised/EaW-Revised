@@ -488,6 +488,68 @@ void selection_team_starts() {
         "GFS-A24: ignore-target contrast weights advance only the selecting player's stream");
 }
 
+// #9407, PL-26 (debug build contrast marshaller): with the target contrast met, a type with no contrast value is still
+// wanted only when its own need is open. An optional escort team (minimum 0) of a Frigate does not become wanted because
+// ANOTHER team (the fighters) still lacks its minimum; a Frigate team with a minimum of 1 is wanted.
+void selection_escort_team_needs() {
+    World world;
+    const auto add_type = [&](eawr::sim::tactical::TypeId id, const char* name, std::uint64_t bits, double power) {
+        auto type = world.host->setup.content.types.front();
+        type.type_id = id;
+        type.name = name;
+        type.category_bits = bits;
+        type.combat_power = ai::real(power);
+        // A Frigate's tech level outweighs a squadron's, so without the per-type need it is picked first.
+        type.tech_level = bits == 4 ? 3 : 0;
+        world.host->setup.content.types.push_back(type);
+    };
+    add_type(2, "FIGHTER_SQUADRON", 1, 245);
+    add_type(3, "FRIGATE_SHIP", 4, 900);
+    add_type(4, "PAD_TARGET", 8, 0);
+    world.host->setup.content.categories.emplace("FRIGATE", 4);
+    world.host->types.clear();
+    world.host->types_by_name.clear();
+    for (const auto& type : world.host->setup.content.types) {
+        world.host->types.emplace(type.type_id, &type);
+        world.host->types_by_name.emplace(type.name, &type);
+    }
+    const auto make_unit = [&](eawr::sim::EntityId id, eawr::sim::tactical::TypeId type, eawr::sim::tactical::PlayerId owner) {
+        auto unit = world.view->units.front();
+        unit.id = id;
+        unit.type = type;
+        unit.owner = owner;
+        return unit;
+    };
+    world.view->units = {make_unit(11, 2, 2), make_unit(12, 3, 2), make_unit(13, 4, 1)};
+    const auto force = [](eawr::sim::tactical::TypeId type, std::int32_t minimum, std::int32_t maximum) {
+        ai::TaskForceDef result;
+        ai::TeamDef team;
+        team.min_count = minimum;
+        team.max_count = maximum;
+        team.types = {type};
+        result.teams.push_back(team);
+        return result;
+    };
+    ai::PlayerAi player;
+    player.player = 2;
+    ai::PlanDef plan;
+    plan.max_contrast = ai::real(1);
+    plan.min_contrast = ai::real(1);
+    plan.taskforces = {force(2, 1, 2), force(3, 0, 1)};
+    ai::PotentialPlan optional;
+    ai::Engine escort_optional(world.host, {}, {plan});
+    expect(ai::EngineContractAccess::selection_on_object(escort_optional, player, optional, 12345, 13),
+        "PL-26: a plan whose fighter minimum is met by the free store is valid against an empty target");
+    expect(optional.units == std::vector<eawr::sim::tactical::TypeId>{2},
+        "PL-26: an optional Frigate team (minimum 0) is not claimed while another team still lacks its minimum");
+    plan.taskforces = {force(2, 1, 2), force(3, 1, 1)};
+    ai::PotentialPlan required;
+    ai::Engine escort_required(world.host, {}, {plan});
+    expect(ai::EngineContractAccess::selection_on_object(escort_required, player, required, 12345, 13)
+            && required.units.size() == 2,
+        "PL-26: a Frigate team with a minimum of 1 is wanted and selected");
+}
+
 
 void threat_grid() {
     World world;

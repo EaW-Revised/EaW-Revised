@@ -449,8 +449,8 @@ core::Result<void> session_detail::Tick::finalize_fog(const std::vector<UnitStat
     auto& fog = finalized_.value().fog.emplace();
     if (impl_->fog) fog.emplace(*impl_->fog);
     if (fog) {
-        for (const auto player : pending_reveals_) {
-            if (auto revealed = fog->reveal_all(player, executor); !revealed) return revealed;
+        for (const auto& change : pending_reveals_) {
+            if (auto revealed = fog->apply_reveal(change, executor); !revealed) return revealed;
         }
         // V-19 (#495): each shot of a revealing unit shows its shooter to the owner of the unit it
         // fired at, from where it fired. One entry per shot in event order, read serially: the

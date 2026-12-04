@@ -332,8 +332,8 @@ void reveal_all_contracts() {
             expect(stepped && stepped.value().state_sha256 == hashes[tick], "V-20: replay reproduces every world hash");
         }
         auto malformed = encoded.value();
-        malformed[malformed.size() - 12] = 1; // last command's reserved payload word
-        expect(!t::parse_replay(malformed), "V-20: nonzero reveal reserved field is rejected");
+        malformed[malformed.size() - 12] = 2; // last command's reserved payload word: 0 reveals, 1 restores, nothing else
+        expect(!t::parse_replay(malformed), "V-20: a reveal reserved field beyond 1 is rejected");
         auto invalid = recorded;
         std::get<t::RevealAllPayload>(invalid.commands[0].payload).player = 99;
         expect(!t::write_replay(invalid), "V-20: undeclared recipient is rejected");

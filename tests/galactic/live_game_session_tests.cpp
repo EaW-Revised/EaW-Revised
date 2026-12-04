@@ -1484,6 +1484,73 @@ void unattended_advance_answers_and_names() {
     }
 }
 
+void campaign_script_sound() {
+    namespace tactical = eawr::sim::tactical;
+    namespace campaign = eawr::campaign;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const auto initial = setup();
+        auto game = campaign::GameSession::create(initial).value();
+        campaign::ConflictRecord entry;
+        entry.id = game.galaxy().next_entity_id();
+        entry.planet = initial.planets.front().id;
+        entry.invader = 1; entry.defender = 2;
+        entry.tactical.content_identity = initial.content_identity;
+        entry.tactical.first_free_entity_id = entry.id + 1;
+        entry.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
+        tactical::TacticalContent content;
+        for (const auto owner : {1U, 2U}) {
+            const auto fleet = std::find_if(initial.fleets.begin(), initial.fleets.end(),
+                [owner](const auto& row) { return row.owner == owner; });
+            const auto member = fleet->members.front();
+            entry.forces.push_back({member.id, member.type, owner, fleet->id});
+            tactical::UnitState unit;
+            unit.entity_id = member.id; unit.type_id = member.type; unit.owner = owner;
+            entry.tactical.units.push_back(unit);
+        }
+        for (const auto& seat : initial.seats) if (seat.player <= 2) entry.seats.push_back({seat.seat_id, seat.player});
+        LiveGameSession::Options options;
+        options.workers = workers; options.pacing = LiveGameSession::Pacing::driven;
+        auto services = std::make_shared<eawr::platform::CampaignServiceConfiguration>();
+        services->configure = [](auto& game) {
+            using namespace eawr::script::authoritative;
+            return game.set_child_script_services([](const auto&) -> eawr::core::Result<ScriptScheduler> {
+                ModuleManifest manifest;
+                if (auto added = manifest.add("Sound.lua", "function Main() while true do for i=1,130 do Emit() end coroutine.yield(true) end end Create_Thread('Main')"); !added)
+                    return eawr::core::Result<ScriptScheduler>::failure(added.error());
+                SessionConfig config;
+                auto scheduler = ScriptScheduler::create(config, std::move(manifest));
+                if (!scheduler) return scheduler;
+                auto bound = scheduler.value().register_binding("Emit", [](BindingContext& context, const ValueList&) {
+                    context.issue_presentation("foc.presentation_call", {Value::text("Play_SFX_Event"), Value::text("Stock_Event"),
+                        Value::text("0"), Value::text("0"), Value::text("0"), Value::text("1")});
+                    return eawr::core::Result<ValueList>::success({});
+                });
+                if (!bound) return eawr::core::Result<ScriptScheduler>::failure(bound.error());
+                if (auto made = scheduler.value().create_instance(1, "Sound.lua"); !made)
+                    return eawr::core::Result<ScriptScheduler>::failure(made.error());
+                return scheduler;
+            }, [](auto& child) { return child.register_presentation_verb("foc.presentation_call"); });
+        };
+        options.services = services;
+        options.entries.push_back({1, entry, content, eawr::campaign::ScriptRequirement::none});
+        auto started = LiveGameSession::start(initial, options);
+        expect(bool(started), "campaign sound fixture starts"); if (!started) continue;
+        auto& live = *started.value();
+        live.advance_to(2);
+        expect(live.wait_for(2, 5s), "campaign sound reaches child");
+        auto feed = live.battle_feed(entry.id, {1});
+        expect(bool(feed), "campaign sound binds feed"); if (!feed) { live.stop(); continue; }
+        feed->set_paused(false); live.battle_ready(entry.id);
+        live.advance_to(4);
+        expect(live.wait_for(4, 5s), "campaign sound advances child");
+        const auto drops = feed->take_presentation_drops();
+        const auto sounds = feed->take_presentation_calls_named("Play_SFX_Event");
+        expect(sounds.size() == 256 && drops == 4 && sounds.front().arguments.size() == 5
+            && sounds.front().arguments.front() == "Stock_Event", "retained campaign battle forwards sound and counts oldest drops");
+        live.stop(); feed->stop();
+    }
+}
+
 void child_untimed_input_after_drain() {
     namespace tactical = eawr::sim::tactical;
     namespace campaign = eawr::campaign;
@@ -2018,7 +2085,8 @@ void invasion_accept_command() {
         expect(!galactic::decode_payload(galactic::CommandLayer::session, galactic::session_opcodes::invasion_accept, invalid),
             "invasion accept rejects truncated, trailing and zero-conflict payloads");
     expect(galactic::session_opcodes::invasion_accept == 16 && galactic::session_opcodes::gui_click == 17 && galactic::session_opcodes::corruption_dialog_opened == 18
-            && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::debug_console == 20 && galactic::session_opcodes::first_reserved == 21
+            && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::debug_console == 20 && galactic::session_opcodes::battle_view_ready == 21
+            && galactic::session_opcodes::first_reserved == 22
             && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64,
         "the coordinator-assigned session opcode leaves the reserved walk range after it");
 
@@ -2077,6 +2145,7 @@ int case_galactic_live_game_session_tests() {
     unattended_advance_answers_and_names();
     unattended_advance_returns_when_the_session_fails();
     unattended_advance_resolves_then_falls_back_to_fight();
+    campaign_script_sound();
     child_untimed_input_after_drain();
     child_health_warning_publication();
     child_readiness_and_return();

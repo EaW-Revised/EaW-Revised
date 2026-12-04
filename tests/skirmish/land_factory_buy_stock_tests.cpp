@@ -315,6 +315,8 @@ int installed() {
         expect(pooled != nullptr && pooled->pool.size() == 1 && pooled->pool.front() == at_st,
             "#7190: the bought company is in the pool the reinforcement pane lists");
         const auto instances_before = frame.latest ? frame.latest->instances().size() : 0U;
+        // #7251: the roster the view binds its drawn ships and squads from, before the company lands.
+        const auto roster_before = live->land_roster();
         const auto [live_good, live_far] = drop_points([&](const sim::math::Vec3& candidate) {
             for (int attempt = 0; attempt < 50; ++attempt) {
                 if (const auto verdict = live->reinforcement_point(1, at_st, candidate)) return *verdict;
@@ -335,6 +337,25 @@ int installed() {
             expect(after_frame.latest && after_frame.latest->instances().size() > instances_before,
                 "#7190: the dropped company's members stand in the published snapshot");
             expect(after_row != nullptr && after_row->population > 0, "#7190: the landed company counts against the population");
+            // #7251: the viewer draws and groups what the live adapter's roster and motion frame name. A company that lands after
+            // tick zero must be in both, each member with its squad root, or the view never gives it a ship.
+            const auto roster_after = live->land_roster();
+            const auto motion = live->land_motion();
+            std::set<sim::EntityId> known;
+            for (const auto& [member, root] : roster_before) known.insert(member);
+            std::size_t landed_members = 0, with_squad = 0;
+            for (const auto& [member, root] : roster_after) {
+                if (known.contains(member)) continue;
+                ++landed_members;
+                if (root != 0 && root != member) ++with_squad;
+            }
+            std::cout << "land roster " << roster_before.size() << " -> " << roster_after.size() << ", landed members " << landed_members
+                << ", with a squad root " << with_squad << '\n';
+            expect(landed_members > 0, "#7251: the landed company's members join the live adapter's land roster");
+            expect(with_squad == landed_members, "#7251: every landed member names its squad root");
+            std::size_t moving_landed = 0;
+            if (motion) for (const auto& row : motion->members) if (!known.contains(row.entity) && row.squad_object != 0) ++moving_landed;
+            expect(moving_landed == landed_members, "#7251: the motion frame carries each landed member with its squad root");
         }
         live->stop();
         expect(!live->failure(), "the live land session raised no failure");

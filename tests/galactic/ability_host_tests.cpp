@@ -71,6 +71,43 @@ void contracts(const eawr::sim::PartitionExecutor& pool, std::vector<std::string
     expect(game.galaxy().clock().galactic_frame == frame && game.return_state().heroes[0].deadline == 62,
         "nested galaxy pause does not charge wall time to ability absence");
 }
+// #9365: a hero bought away on the black market while he is the only passenger of his transport leaves nothing of his
+// team behind (no empty carrier or fleet shell), while a carrier with another passenger stays.
+void consumed_contained_buyer(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const bool escort : {false, true}) {
+        auto config = setup(); const auto actor = buyer(config), target = config.planets[0].id;
+        constexpr eawr::sim::EntityId companion = 53001;
+        config.fleets[1].members[0].type = 2000;
+        auto& root = config.census->objects[1]; root.current_type = root.original_type = 2000;
+        root.combat_role = gc::ActorCombatRole::transport;
+        const auto carrier = actor;
+        constexpr eawr::sim::EntityId hero = 53000;
+        config.census->objects.push_back(ability_fixture::census_actor(hero, 1000, 2, target, carrier));
+        config.census->types.push_back({2000, {}, 0}); config.fleet_control->types.push_back({2000, true, true, false});
+        auto& movement = ability_fixture::add_movement(config); movement.types.back().transport = true;
+        movement.contents = {{carrier, {{hero, 1000}}}};
+        if (escort) {
+            config.census->objects.push_back(ability_fixture::census_actor(companion, 1000, 2, target, carrier));
+            movement.contents[0].children.push_back({companion, 1000});
+        }
+        auto game = take(eawr::campaign::GameSession::create(config));
+        order(game, 1, gc::PrepareGalacticAbility{hero, target}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(game.galaxy().ability_state()->preparations.size() == 1, "contained hero opens the black market");
+        const auto prepared = gc::prepared_ability(game.galaxy().ability_state()->preparations[0], 0);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto records = game.galaxy().snapshot()->actor_records();
+        const auto has = [&](const eawr::sim::EntityId id) {
+            return std::any_of(records.begin(), records.end(), [&](const auto& r) { return r.id == id; });
+        };
+        // WGM-79: a living passenger of the same transport holds the return back, as for a lost hero.
+        expect(game.return_state().heroes.size() == (escort ? 0U : 1U), "the purchase starts the hero's respawn timer unless a companion still lives");
+        expect(!has(hero), "the bought-away hero object is removed");
+        expect(has(carrier) == escort, "an emptied carrier goes with its last passenger; an occupied one stays");
+        const auto& fleets = game.galaxy().snapshot()->fleets();
+        expect(std::any_of(fleets.begin(), fleets.end(), [&](const auto& fleet) { return fleet.id == config.fleets[1].id; }) == escort,
+            "no empty fleet shell stays on the map after the purchase");
+    }
+}
 void cancellation_and_stale() {
     eawr::sim::InlineExecutor pool; const auto config = setup(false); const auto actor = buyer(config);
     auto game = take(eawr::campaign::GameSession::create(config));
@@ -281,10 +318,10 @@ void market_drop_and_refusals(const eawr::sim::PartitionExecutor& pool, std::vec
 int case_galactic_ability_host_tests() {
     try {
         std::vector<std::string> baseline;
-        eawr::platform::ThreadWorkerAdapter one(1); contracts(one, &baseline); representations(one, baseline); multiplayer_service_views(one); market_drop_and_refusals(one, baseline);
+        eawr::platform::ThreadWorkerAdapter one(1); contracts(one, &baseline); representations(one, baseline); multiplayer_service_views(one); market_drop_and_refusals(one, baseline); consumed_contained_buyer(one, baseline);
         for (std::size_t workers : {2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes;
-            contracts(pool, &hashes); representations(pool, hashes); multiplayer_service_views(pool); market_drop_and_refusals(pool, hashes); expect(hashes == baseline, "market/restore hashes equal on 1/2/4/8 workers");
+            contracts(pool, &hashes); representations(pool, hashes); multiplayer_service_views(pool); market_drop_and_refusals(pool, hashes); consumed_contained_buyer(pool, hashes); expect(hashes == baseline, "market/restore hashes equal on 1/2/4/8 workers");
         }
         cancellation_and_stale(); lifecycle(); unrelated_actor_write();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

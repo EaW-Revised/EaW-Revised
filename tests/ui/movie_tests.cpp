@@ -11,6 +11,7 @@
 #include <iostream>
 #include <regex>
 #include <string>
+#include <vector>
 #include <utility>
 
 namespace {
@@ -149,6 +150,17 @@ void synthetic() {
     sequence.advance(); // missing or completed
     sequence.advance();
     expect(sequence.current().empty() && !sequence.skip(Input::escape), "finished sequence never restarts");
+
+    // --eawr-skip-intros: the sequence starts finished (no stock or mod slot plays); absent it is unchanged.
+    const std::vector<std::string> with_flag{"--eawr-game-root", "game", "--eawr-skip-intros"};
+    const std::vector<std::string> near_miss{"--eawr-skip-intros-later", "--eawr-skip-intro", "skip-intros"};
+    expect(ui::skip_intros_requested(with_flag) && !ui::skip_intros_requested(near_miss)
+        && !ui::skip_intros_requested({}), "only the exact bare flag skips the intros");
+    ui::StartupMovieSequence skipped{ui::skip_intros_requested(with_flag)};
+    expect(skipped.current().empty() && !skipped.skip(Input::escape) && !skipped.skip(Input::space),
+        "with the flag no startup movie is current and nothing restarts it");
+    ui::StartupMovieSequence played{ui::skip_intros_requested(near_miss)};
+    expect(played.current() == "Logo1", "without the flag the sequence still starts with Logo1");
 
     test::ui::write_text(tree.root / "broken/xml/movies.xml", "<Movies><Movie Name=\"x\">");
     const std::array broken{vfs::MountSpec{"broken", tree.root / "broken", "data", {}}};

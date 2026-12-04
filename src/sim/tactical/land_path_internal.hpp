@@ -35,6 +35,7 @@ struct LandSearch::State {
     const LandOccupancy* occupancy{};
     LandPathArena* arena{};
     LandPathRequest request;
+    std::span<const std::uint32_t> blocked_centres;
     const std::uint32_t* grid{};
     std::uint32_t columns{}, rows{};
     math::Fixed spacing;
@@ -43,6 +44,7 @@ struct LandSearch::State {
     std::uint32_t start_cell{}, goal_cell{};
     Phase phase{search};
     std::uint8_t pass{};
+    std::uint64_t pass_work_base{};  // totals.work when the current pass began
     bool needs_validation{};
     bool begun{};  // the first pass has put its start on the open list (the scratch is taken on the first slice)
     std::uint64_t seen_revision{};

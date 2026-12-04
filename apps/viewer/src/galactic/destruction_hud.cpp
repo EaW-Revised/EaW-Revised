@@ -275,7 +275,7 @@ bool GalacticMode::State::drop_destruction(galactic_view::ObjectId source, bool 
     if (submit) {
         if (command) {
             state.pending.arm(owner_lifetime, *state.facts->live_prepared);
-            game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, std::move(*command), {}});
+            submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, std::move(*command), {}});
             ++submitted_orders;
         }
         ++state.accepts; state.accepted_source = state.facts->source; state.accepted_planet = state.facts->planet;
@@ -295,7 +295,7 @@ bool GalacticMode::State::drop_raid(galactic_view::ObjectId source, galactic_vie
     const auto command = map_input.command(*intent, planets);
     if (!command) return false;
     if (submit) {
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
         ++submitted_orders; ++state.raid_accepts; ++fleet_drag_orders;
         last_fleet_drag_kind = galactic_view::DropKind::ability;
         last_fleet_drag_source = source; last_fleet_drag_target = 0; last_fleet_drag_destination = planet;
@@ -396,7 +396,7 @@ bool GalacticMode::State::drop_hero_ability(galactic_view::ObjectId source, bool
     if (submit) {
         // WGCH-154: no confirmation. The prepared publication opens the hero action menu (hero_action_modal);
         // a destruction release queues its execution and the host reports the result.
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, *command, {}});
         ++submitted_orders; ++state.prepares;
         state.accepted_source = drop->supplied; state.accepted_planet = drop->planet;
         state.dropped.dropped(drop->supplied);

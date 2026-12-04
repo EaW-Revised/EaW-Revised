@@ -78,7 +78,19 @@ class TacticalHudStructure(unittest.TestCase):
         self.assertIn('std::int32_t tooltip_z_index{};', header)
         fleet = (SRC / "galactic/galactic_fleet_hud.cpp").read_text(encoding="utf-8")
         self.assertNotIn('tooltip_z_index', fleet)  # Keep the default relative zero.
-        fleet_z = int(re.search(r'fleet_popup->set_z_index\((\d+)\)', fleet)[1])
+        fleet_arg = re.search(r'fleet_popup->set_z_index\(([^)]+)\)', fleet)
+        self.assertIsNotNone(fleet_arg, "the fleet popup sets its z index")
+        fleet_arg = fleet_arg[1].strip()
+        if fleet_arg.isdigit():
+            fleet_z = int(fleet_arg)
+        else:
+            # #9387: galactic hover cards take a named depth from the shared layer table.
+            layer = re.fullmatch(r'(?:galactic_view::)?hud_layer::(\w+)', fleet_arg)
+            self.assertIsNotNone(layer, fleet_arg)
+            layers = (SRC / "galactic" / "hud_layers.hpp").read_text(encoding="utf-8")
+            value = re.search(r'inline constexpr int ' + layer[1] + r' = (\d+);', layers)
+            self.assertIsNotNone(value, layer[1])
+            fleet_z = int(value[1])
         # The tooltip is a child drawn after the fleet popup at its depth.
         # The campaign score dialog owns a CanvasLayer above the credits roll, so it is
         # above every in-host z by construction and carries no explicit z.
@@ -228,6 +240,21 @@ class TacticalHudStructure(unittest.TestCase):
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", model, flags=re.DOTALL)
         self.assertNotIn("submit", code)
         self.assertNotIn("command", code.lower().replace("command_bar", ""))
+
+    def test_the_hero_highlight_is_the_game_clock_driven_glow_effect(self):
+        # #9412 (WHE-46/74): an automatic ability plays the hero-glow particle effect on the slot; the rollover
+        # art is for the pointer only. The effect runs on the battle's game clock, so a paused game freezes it.
+        view = (UI / "hero_tray_view.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (hovered && setup_.texture", view)
+        self.assertNotIn("icon.automatic) && setup_.texture", view)
+        self.assertIn("active[slot] = icons[slot].automatic;", view)
+        self.assertIn("glow->update(std::span<const bool>(active.data(), count), seconds);", view)
+        self.assertNotIn("steady_clock", view)
+        wiring = (SRC / "map_mode_hud.cpp").read_text(encoding="utf-8")
+        self.assertIn("hud->hero_tray()->set_game_clock(", wiring)
+        build = (UI / "tactical_hud_build.cpp").read_text(encoding="utf-8")
+        self.assertIn("hero_glow_model_name", build)
+        self.assertIn("particles/hero_glow.cpp", source_text("src/presentation/sources.cmake"))
 
     def test_the_minimap_is_drawn_in_the_radar_mesh(self):
         # #455 (docs/behaviour/foc-minimap.md): the minimap model, its Godot control and the live

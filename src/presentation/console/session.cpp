@@ -117,7 +117,11 @@ std::vector<Name> candidate_names(const std::vector<std::string>& before, const 
         names.push_back({"sel", {}, 0});
         return names;
     }
-    case ArgumentType::faction:
+    case ArgumentType::faction: {
+        auto names = host.names().names(spec.type);
+        names.erase(std::remove_if(names.begin(), names.end(), [](const Name& name) { return name.name == "me"; }), names.end());
+        return names;
+    }
     case ArgumentType::planet:
     case ArgumentType::type:
     case ArgumentType::event: return host.names().names(spec.type);
@@ -339,7 +343,7 @@ Completion Session::completion(const std::string_view line, const ConsoleHost& h
     if (!partial.empty()) {
         const std::string key = lower_copy(partial);
         const auto prefixed = std::stable_partition(matches.begin(), matches.end(),
-            [&](const Name& name) { return lower_copy(name.name).rfind(key, 0) == 0; });
+            [&](const Name& name) { return lower_copy(name.name).rfind(key, 0) == 0 || (name.faction_hint && std::to_string(name.id).rfind(key, 0) == 0); });
         if (prefixed != matches.begin()) matches.erase(prefixed, matches.end());
     }
     result.matches = std::move(matches);

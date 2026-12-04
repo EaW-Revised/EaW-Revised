@@ -10,8 +10,13 @@
 #include "menu_timeline.hpp"
 #include "perf_context.hpp"
 #include "settings_store.hpp"
+#include "revised_layer.hpp"
+#include "eawr/vfs/vfs.hpp"
+#include "eawr/presentation/ui/startup_splash.hpp"
+#include "eawr/presentation/ui/tooltip_delay.hpp"
 #include "startup_trace.hpp"
 #include "startup_window.hpp"
+#include "tooltip_theme.hpp"
 #include "galactic/gc_setup_memory.hpp"
 #include "eawr/presentation/render_categories.hpp"
 #include "eawr/presentation/hull_batching.hpp"
@@ -20,6 +25,9 @@
 #include "eawr/core/perf_diag/feed_writer.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "ui/build_label.hpp"
+#include "eawr/mods/window_icon.hpp"
+#include "eawr/vfs/vfs.hpp"
+#include "revised_layer.hpp"
 #include <chrono>
 #include <sstream>
 #include <godot_cpp/classes/display_server.hpp>
@@ -101,6 +109,35 @@ void ViewerHost::write_window_title(const std::string& title) {
 
 void ViewerHost::reapply_window_title() { window_title_.reapply(write_window_title); }
 
+// Owner request 12-02 (not retail: the original never reads a mod's .ico): the title bar and taskbar icon is the
+// highest-priority mod's .ico, else the Revised layer's revised.ico (include/eawr/mods/window_icon.hpp).
+// Windows only: Godot's native icon call takes .ico there; other hosts keep the engine icon.
+void ViewerHost::apply_window_icon() {
+#ifdef _WIN32
+    auto* display = DisplayServer::get_singleton();
+    if (!display || display->get_name() == String("headless")) return;
+    namespace window_icon = eawr::mods::window_icon;
+    std::vector<std::string> folders;
+    if (!options_->mod_root.empty())
+        for (const auto& folder : vfs::mod_chain_folders(options_->mod_root)) folders.push_back(ViewerPath::utf8(folder));  // leaf first = VFS order
+    std::vector<vfs::LayerRoot> layers;
+    mount_revised_layer(layers);  // the same enable switch, override path and player folder the data mount uses
+    std::string revised_root;
+    for (const auto& layer : layers)
+        if (layer.first == vfs::revised_layer_id) revised_root = ViewerPath::utf8(layer.second.parent_path());
+    const auto choice = window_icon::choose(folders, revised_root);
+    if (!choice) {
+        if (!revised_root.empty()) {
+            UtilityFunctions::print(String("LoadNote: ") + String::utf8(std::string(window_icon::missing_code).c_str())
+                + " no window icon found (mod chain and Revised layer); keeping the engine icon.");
+        }
+        return;
+    }
+    display->set_native_icon(String::utf8(choice->path.c_str()));
+    UtilityFunctions::print(String("EAWR window icon: ") + (choice->from_mod ? "mod " : "revised ") + String::utf8(choice->path.c_str()));
+#endif
+}
+
 // Exceptions must not escape a GDExtension callback into the engine.
 void ViewerHost::_ready() try {
     if (!apply_engine_guard(*this)) return;  // engine guard (owner rule 11-03): engine_guard_startup.hpp
@@ -116,6 +153,9 @@ void ViewerHost::_ready() try {
     }
 #endif
     mute_lane_audio_output();
+    // K1202: every native hover tooltip outside the galactic HUD (menus, options, lobbies, tactical HUD) takes the owner's
+    // tooltip text factor from the engine default theme, once, before the first screen builds.
+    shrink_default_tooltip_theme();
     set_process(true);
     // The ONE writer of the window title (the engine guard no longer appends to it). It states the viewer and
     // engine builds and the engine signature (red-flagged "UNPATCHED ENGINE (...)" when the guard says unpatched),
@@ -339,6 +379,36 @@ void ViewerHost::_ready() try {
         ActiveSettings::set(presentation::ui::PlayerSettings{});
     }
 
+    // Load the effective constant before any front-end or options tooltip can start its timer.
+    // Use the same ordered mod chain as the viewer content mount; a missing file keeps the reader reset.
+    {
+        const auto base = options_->game_root / "GameData" / "Data";
+        const auto expansion = options_->game_root / "corruption" / "Data";
+        std::vector<vfs::LayerRoot> roots;
+        if ((options_->profile == "remake" || (options_->profile.empty() && !options_->mod_root.empty()))
+            && !options_->mod_root.empty()) roots = vfs::mod_chain_roots(options_->mod_root);
+        if (!options_->game_root.empty() && options_->profile != "eaw" && std::filesystem::is_directory(expansion)) roots.emplace_back("expansion", expansion);
+        if (!options_->game_root.empty() && std::filesystem::is_directory(base)) roots.emplace_back("base", base);
+        std::int32_t delay = presentation::ui::tooltip_delay_reset_ms;
+        if (!roots.empty()) {
+            mount_revised_layer(roots);
+            auto chain = vfs::resolve_manifest_chain(roots);
+            if (chain) {
+                std::vector<vfs::MountSpec> specs;
+                for (auto& manifest : chain.value()) specs.push_back(std::move(manifest.mount));
+                auto mounted = vfs::Vfs::mount(specs);
+                if (mounted) {
+                    auto constants = presentation::ui::startup_constants(mounted.value());
+                    if (constants) delay = presentation::ui::tooltip_delay_ms(constants.value().root);
+                }
+            }
+        }
+        set_authored_tooltip_delay(delay);
+        UtilityFunctions::print("EAWR startup tooltip delay: Tooltip_Delay ", delay,
+            " ms, applied ", active_tooltip_delay_ms(), " ms");
+    }
+    apply_window_icon();
+
     // #8058 P6: the local perf telemetry feed, off unless --eawr-telemetry or the settings key names a directory. The
     // writer thread and its file exist only then; the sessions attach their rings to it when they start.
     {
@@ -379,6 +449,7 @@ void ViewerHost::_ready() try {
 
     // Retail for every capture and test, enhanced for a player's view (#184), or what the
     // player chose (#2927); --eawr-render-profile wins over both.
+    render_profile_detail::report_applies() = evidence_run && !options_->report_path.empty();
     apply_render_profile(*get_viewport(), startup_render_profile(requested_render_profile, saved_render_profile, {
         .interactive = options_->camera_interactive,
         .launcher_start = launcher_start,
@@ -562,6 +633,12 @@ void ViewerHost::ready_battle_setup() {
 }
 
 bool ViewerHost::ready_requested_mode() {
+    if (ShaderProbeMode::requested()) {
+        shader_probe_mode_ = std::make_unique<ShaderProbeMode>();
+        if (!shader_probe_mode_->ready(*this)) stop(2);
+        return true;
+    }
+
     if (UnitMode::requested()) {
         unit_mode_ = std::make_unique<UnitMode>(UnitMode::from_command_line());
         if (!unit_mode_->ready(*this)) stop(2);

@@ -100,6 +100,14 @@ bool missing_material_effect(const AssetAccess& access, const std::string_view p
     return true;
 }
 
+std::string compiled_effect_alias(const AssetAccess& access, const std::string_view program) {
+    if (!access.sha256 || !is_planet_effect(program)) return {};
+    const std::string base = access.sha256("data/art/shaders/planet.fxo");
+    if (base.empty()) return {};
+    return access.sha256("data/art/shaders/planet_deathstar.fxo") == base ? std::string("Planet_Deathstar.fx")
+                                                                          : std::string();
+}
+
 const LegacySelector& missing_effect_selector() noexcept {
     static constexpr LegacySelector selector{"eawr_missing_effect", "fallback", "opaque", false, true};
     return selector;
@@ -124,6 +132,7 @@ const LegacySelector* material_selector(const std::string_view program, const bo
     if (access.sha256) facts.sha256 = access.sha256(path);
     for (std::size_t mesh_index = 0; mesh_index < model->meshes.size(); ++mesh_index) {
         const assets::Mesh& mesh = model->meshes[mesh_index];
+        facts.highest_lod = std::max(facts.highest_lod, mesh_levels(mesh.name).lod);
         // The renderer draws visible meshes only, so an invisible mesh (a
         // collision or damage-state mesh) is not a surface of the static scene.
         if (construction ? !mesh.visible : !static_mesh_visible(*model, mesh)) continue;
@@ -175,27 +184,20 @@ std::vector<Surface> construction_surfaces(const AssetAccess& access, const std:
 }
 
 std::optional<std::uint32_t> mesh_alternate(const std::string_view name) noexcept {
-    if (name.size() >= 5 && ieq(name.substr(name.size() - 5, 4), "_ALT")
-        && name.back() >= '0' && name.back() <= '9') return static_cast<std::uint32_t>(name.back() - '0');
+    const int alternate = mesh_levels(name, true).alt;
+    if (alternate >= 0) return static_cast<std::uint32_t>(alternate);
     return std::nullopt;
 }
 
 bool static_mesh_visible(const assets::Model& model, const assets::Mesh& mesh) noexcept {
     if (!mesh.visible) return false;
-    const auto alt = [](const std::string_view name) -> std::optional<std::string_view> {
-        const std::size_t marker = name.size() >= 5 ? name.size() - 5 : 0;
-        // The shipped construction models use one-digit ALT0..ALT3 suffixes.
-        if (name.size() >= 5 && ieq(name.substr(marker, 4), "_ALT")
-            && name.back() >= '0' && name.back() <= '9') return name.substr(marker + 4);
-        return std::nullopt;
-    };
     const bool has_intact_state = std::any_of(model.meshes.begin(), model.meshes.end(), [&](const assets::Mesh& item) {
-        return alt(item.name) == std::optional<std::string_view>{"0"};
+        return mesh_alternate(item.name) == std::optional<std::uint32_t>{0};
     });
     if (!has_intact_state) return true;
     if (mesh.name.size() >= 6 && ieq(std::string_view(mesh.name).substr(0, 6), "girder")) return false;
-    const auto state = alt(mesh.name);
-    return !state || *state == "0";
+    const auto state = mesh_alternate(mesh.name);
+    return !state || *state == 0;
 }
 
 std::vector<std::uint8_t> capture_variant_bones(
@@ -249,11 +251,15 @@ struct VfsAssetCache::Loaded final {
     // SHA-256 of the file bytes the decode read, set only by loads outside gameplay (see the decode below).
     std::string file_sha256;
     bool has_file_sha256{};
+    // The digest came from the FileHashCache, not from the bytes of this decode. An identity request (verified view, or the
+    // mount's file hash cache off) never takes such an entry as it is: it decodes a fresh one and hashes the bytes.
+    bool file_sha256_from_store{};
     // A verified preparation view refused or failed the read itself. The unrestricted presentation cache shares this
     // store and key, so the refusal belongs to the view's request only and is never published to the store.
     bool view_read_failure{};
 };
 struct VfsAssetCache::ModelStore final {
+    std::atomic<bool> file_hash_cache_enabled{true};
     std::atomic<bool> census_enabled{false};
     bool census_coverage_complete{true}; // Late opt-in cannot identify older raw wrappers.
     VfsAssetCache* census_wrappers{};
@@ -272,6 +278,7 @@ struct VfsAssetCache::ModelStore final {
     // a fresh wrapper, which would otherwise read and hash the same file again. Only a hash of a file that opened is
     // kept here (a refused read belongs to the wrapper's own view); the mount's files do not change under it.
     std::map<std::string, std::string, std::less<>> file_hashes;
+    std::set<std::string, std::less<>> store_hashes; // the paths of file_hashes whose digest came from the FileHashCache
     Recency recency;
     std::uint64_t budget_bytes{std::numeric_limits<std::uint64_t>::max()};
     std::uint64_t retained_bytes{};
@@ -456,6 +463,17 @@ namespace {
 // Models at least this large hash on a thread of their own beside the parse; below it the thread costs more than it hides.
 constexpr std::size_t beside_sha_min_bytes = 256U * 1024U;
 
+std::mutex file_hash_cache_mutex;
+std::shared_ptr<FileHashCache> process_file_hash_cache;
+
+[[nodiscard]] bool is_sha256_hex(const std::string_view text) noexcept {
+    if (text.size() != 64) return false;
+    for (const char c : text) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 VfsAssetCache::ModelIdentity resolved_model_identity(const std::string_view logical_path,
     const core::Result<vfs::AssetRecord>& record) {
     const auto canonical = vfs::canonicalize(logical_path);
@@ -465,6 +483,28 @@ VfsAssetCache::ModelIdentity resolved_model_identity(const std::string_view logi
         : VfsAssetCache::ModelIdentity{false, canonical ? canonical.value() : std::string(logical_path), {}, {}, {}};
 }
 } // namespace
+
+void VfsAssetCache::set_file_hash_cache_enabled(const bool enabled) noexcept {
+    models_->file_hash_cache_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool VfsAssetCache::file_hash_cache_enabled() const noexcept {
+    return models_->file_hash_cache_enabled.load(std::memory_order_relaxed);
+}
+
+bool VfsAssetCache::identity_hashes() const noexcept {
+    return filesystem_->has_content_contract() || !file_hash_cache_enabled();
+}
+
+void set_file_hash_cache(std::shared_ptr<FileHashCache> cache) {
+    const std::lock_guard lock(file_hash_cache_mutex);
+    process_file_hash_cache = std::move(cache);
+}
+
+std::shared_ptr<FileHashCache> file_hash_cache() {
+    const std::lock_guard lock(file_hash_cache_mutex);
+    return process_file_hash_cache;
+}
 
 VfsAssetCache::ModelIdentity VfsAssetCache::model_identity(const std::string_view logical_path) const {
     return resolved_model_identity(logical_path, filesystem_->stat(logical_path));
@@ -515,6 +555,10 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
         // is the only place this thread waits for it. Declared after `bytes`, so it is joined before they are released.
         std::string beside_sha;
         std::jthread sha_thread;
+        // A hash the store already holds for this exact source: used instead of hashing the bytes (G6). Never in a view with a
+        // content contract (a multiplayer preparation view hashes the verified bytes it reads).
+        std::string cached_sha;
+        const std::shared_ptr<FileHashCache> hash_cache = identity_hashes() ? nullptr : file_hash_cache();
         auto decoded = [&]() -> core::Result<assets::Model> {
             const core::load_profile::ModelScope decode_timer(logical_path, core::load_profile::ModelField::decode);
             core::load_profile::Scope load_scope(core::load_profile::Phase::model);
@@ -537,7 +581,12 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
             }
             if (!*bytes) return core::Result<assets::Model>::failure(bytes->error());
             if (verified || loaded->phase != Loaded::Phase::gameplay) {
-                if (bytes->value().size() >= beside_sha_min_bytes) {
+                if (hash_cache) {
+                    cached_sha = hash_cache->lookup(*filesystem_, logical_path, bytes->value());
+                    if (!is_sha256_hex(cached_sha)) cached_sha.clear();
+                    else core::load_profile::count(core::load_profile::Counter::file_hash_hits);
+                }
+                if (cached_sha.empty() && bytes->value().size() >= beside_sha_min_bytes) {
                     try {
                         sha_thread = std::jthread([&beside_sha, &data = bytes->value()] {
                             beside_sha = sim::sha256_hex(std::span<const std::uint8_t>(
@@ -561,14 +610,27 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
             // only the wait for the thread started before the parse.
             core::load_profile::Scope sha_scope(core::load_profile::Phase::model_sha256);
             const core::load_profile::ModelScope sha_timer(logical_path, core::load_profile::ModelField::sha);
-            core::load_profile::count(core::load_profile::Counter::sha_bytes, bytes->value().size());
-            core::load_profile::count(core::load_profile::Counter::sha_reused_bytes, bytes->value().size());
-            if (sha_thread.joinable()) {
+            if (!cached_sha.empty()) {
+                loaded->file_sha256 = std::move(cached_sha);
+                loaded->file_sha256_from_store = true;
+            } else if (sha_thread.joinable()) {
+                core::load_profile::count(core::load_profile::Counter::sha_bytes, bytes->value().size());
+                core::load_profile::count(core::load_profile::Counter::sha_reused_bytes, bytes->value().size());
                 sha_thread.join();
                 loaded->file_sha256 = std::move(beside_sha);
+                if (hash_cache) {
+                    hash_cache->record(*filesystem_, logical_path, bytes->value(), loaded->file_sha256);
+                    core::load_profile::count(core::load_profile::Counter::file_hash_puts);
+                }
             } else {
+                core::load_profile::count(core::load_profile::Counter::sha_bytes, bytes->value().size());
+                core::load_profile::count(core::load_profile::Counter::sha_reused_bytes, bytes->value().size());
                 loaded->file_sha256 = sim::sha256_hex(std::span<const std::uint8_t>(
                     reinterpret_cast<const std::uint8_t*>(bytes->value().data()), bytes->value().size()));
+                if (hash_cache) {
+                    hash_cache->record(*filesystem_, logical_path, bytes->value(), loaded->file_sha256);
+                    core::load_profile::count(core::load_profile::Counter::file_hash_puts);
+                }
             }
             loaded->has_file_sha256 = true;
         }
@@ -632,10 +694,15 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
                 core::load_profile::Clock::now() - *refresh_started).count()));
             refresh_started.reset();
         }
-        // A gameplay decode has no original-byte SHA. Refresh only on ordered MP consumption, after the normal request
-        // has released its initial protection if it owns the preparation. Ahead requests retain their ownership policy and never publish
-        // unproven data to the simulation. Old raw/shared owners remain immutable and alive on their own references.
-        if (!verified || ahead || !record || loaded->has_file_sha256 || loaded->phase != Loaded::Phase::gameplay) break;
+        // A gameplay decode has no original-byte SHA, and an entry an earlier single-player load decoded may carry a digest the
+        // FileHashCache supplied. Refresh both only on ordered consumption by an identity request (a verified view, or a mount
+        // whose file hash cache is off), after the normal request has released its initial protection if it owns the preparation.
+        // Ahead requests retain their ownership policy and never publish unproven data to the simulation. Old raw/shared owners
+        // remain immutable and alive on their own references.
+        const bool identity = identity_hashes();
+        const bool needs_bytes_hash = identity && loaded->has_file_sha256 && loaded->file_sha256_from_store;
+        const bool needs_gameplay_hash = verified && !loaded->has_file_sha256 && loaded->phase == Loaded::Phase::gameplay;
+        if (ahead || !record || !(needs_bytes_hash || needs_gameplay_hash)) break;
         {
             const std::lock_guard lock(models_->mutex);
             auto& entry = models_->models.at(key);
@@ -681,6 +748,7 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
             return refused;
         }
         hashes_.insert_or_assign(std::string(logical_path), loaded->file_sha256);
+        store_hashes_.erase(std::string(logical_path)); // a verified request's digest is from bytes (the refresh above)
     }
     if (!ahead && !loaded->admitted.load(std::memory_order_acquire)) {
         // First ordinary request for an entry only a decode-ahead has touched: admit it now, in request order.
@@ -701,10 +769,21 @@ std::shared_ptr<const VfsAssetCache::Loaded> VfsAssetCache::loaded_model(const s
     return loaded;
 }
 
+void VfsAssetCache::remember_loaded_hash(const std::string_view logical_path, const Loaded& loaded) {
+    if (!loaded.has_file_sha256) return;
+    const std::string path(logical_path);
+    if (!loaded.file_sha256_from_store) {
+        hashes_.insert_or_assign(path, loaded.file_sha256); // a digest of the decoded bytes replaces any store-derived one
+        store_hashes_.erase(path);
+    } else if (!identity_hashes() && hashes_.try_emplace(path, loaded.file_sha256).second) {
+        store_hashes_.insert(path);
+    }
+}
+
 const assets::Model* VfsAssetCache::model(const std::string_view logical_path, const ModelPreparationScope* preparation) {
     const auto loaded = loaded_model(logical_path, false, preparation);
     // A load-phase decode already hashed the bytes it read: remember the hash for sha256() (this wrapper's memo).
-    if (loaded->has_file_sha256) hashes_.try_emplace(std::string(logical_path), loaded->file_sha256);
+    remember_loaded_hash(logical_path, *loaded);
     if (loaded->model) {
         // Ordering: loaded_model() has returned, so the once flag already published the decode (std::call_once
         // happens-before every return from it); the pin is then taken under the store mutex, which also guards
@@ -724,9 +803,10 @@ core::Result<std::shared_ptr<const assets::Model>> VfsAssetCache::shared_model(c
 }
 
 core::Result<std::shared_ptr<const assets::Model>> VfsAssetCache::shared_model(const std::string_view logical_path, std::string& digest,
-    const ModelPreparationScope* preparation) {
+    const ModelPreparationScope* preparation, bool* digest_from_store) {
     const auto loaded = loaded_model(logical_path, false, preparation);
     digest = loaded->has_file_sha256 ? loaded->file_sha256 : std::string{};
+    if (digest_from_store) *digest_from_store = loaded->has_file_sha256 && loaded->file_sha256_from_store;
     using Result = core::Result<std::shared_ptr<const assets::Model>>;
     return loaded->model
         ? Result::success(std::shared_ptr<const assets::Model>(loaded, loaded->model.get()))
@@ -915,8 +995,11 @@ VfsAssetCache::ModelLoadScope::~ModelLoadScope() {
 }
 
 std::string VfsAssetCache::sha256(const std::string_view logical_path) {
+    // An identity request never takes a digest the FileHashCache supplied, from any memo: it hashes the bytes (below).
+    const bool identity = identity_hashes();
+    const std::string path(logical_path);
     const auto found = hashes_.find(logical_path);
-    if (found != hashes_.end()) return found->second;
+    if (found != hashes_.end() && (!identity || !store_hashes_.contains(logical_path))) return found->second;
     // The mount-wide memo is shared with every view of the mount; a verified preparation view must keep its own read, which
     // enforces and records its content contract (an out-of-closure file hashes to nothing, a read leaves a receipt).
     const bool shared_memo = !filesystem_->has_content_contract();
@@ -924,31 +1007,60 @@ std::string VfsAssetCache::sha256(const std::string_view logical_path) {
         std::lock_guard lock(models_->mutex);
         const auto shared = models_->file_hashes.find(logical_path);
         if (shared != models_->file_hashes.end()) {
-            hashes_.emplace(std::string(logical_path), shared->second);
-            return shared->second;
+            const bool from_store = models_->store_hashes.contains(logical_path);
+            if (!identity || !from_store) {
+                hashes_.insert_or_assign(path, shared->second);
+                if (from_store) store_hashes_.insert(path); else store_hashes_.erase(path);
+                return shared->second;
+            }
         }
     }
     std::string hash;
     core::load_profile::Scope sha_scope(core::load_profile::Phase::model_sha256);
     const core::load_profile::ModelScope sha_timer(logical_path, core::load_profile::ModelField::sha);
+    const std::shared_ptr<FileHashCache> hash_cache = shared_memo && !identity ? file_hash_cache() : nullptr;
+    bool from_store = false;
     bool opened = false;
     if (auto bytes = filesystem_->open(logical_path)) {
         opened = true;
-        core::load_profile::count(core::load_profile::Counter::sha_bytes, bytes.value().size());
-        hash = sim::sha256_hex(std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size()));
+        const std::span<const std::byte> view(bytes.value().data(), bytes.value().size());
+        if (hash_cache) {
+            hash = hash_cache->lookup(*filesystem_, logical_path, view);
+            if (is_sha256_hex(hash)) {
+                from_store = true;
+                core::load_profile::count(core::load_profile::Counter::file_hash_hits);
+            } else {
+                hash.clear();
+            }
+        }
+        if (!from_store) {
+            core::load_profile::count(core::load_profile::Counter::sha_bytes, bytes.value().size());
+            hash = sim::sha256_hex(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(bytes.value().data()), bytes.value().size()));
+            if (hash_cache) {
+                hash_cache->record(*filesystem_, logical_path, view, hash);
+                core::load_profile::count(core::load_profile::Counter::file_hash_puts);
+            }
+        }
     }
     if (opened && shared_memo) {
         std::lock_guard lock(models_->mutex);
-        models_->file_hashes.try_emplace(std::string(logical_path), hash);
+        // A digest of bytes read now replaces a store-derived one; a store-derived one never replaces anything.
+        if (!from_store) {
+            models_->file_hashes.insert_or_assign(path, hash);
+            models_->store_hashes.erase(path);
+        } else if (models_->file_hashes.try_emplace(path, hash).second) {
+            models_->store_hashes.insert(path);
+        }
     }
-    hashes_.emplace(std::string(logical_path), hash);
+    hashes_.insert_or_assign(path, hash);
+    if (from_store) store_hashes_.insert(path); else store_hashes_.erase(path);
     return hash;
 }
 
 bool VfsAssetCache::particle_system(const std::string_view logical_path) {
     const auto loaded = loaded_model(logical_path);
-    if (loaded->has_file_sha256) hashes_.try_emplace(std::string(logical_path), loaded->file_sha256);
+    remember_loaded_hash(logical_path, *loaded);
     return loaded->particle_system;
 }
 

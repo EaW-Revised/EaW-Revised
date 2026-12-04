@@ -124,6 +124,7 @@ struct LandLanding {
 struct LandSession final {
     LandSessionContent content;
     LandOccupancy occupancy;
+    LandZoneCache destination_zones; // derived from occupancy; rebuilt on revision changes
     LandPathArena arena;
     LandSliceScheduler scheduler;
     LandMovement movement;

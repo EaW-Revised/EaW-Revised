@@ -7,6 +7,7 @@
 
 #include "eawr/presentation/audio/sfx.hpp"
 
+#include <godot_cpp/classes/audio_effect_amplify.hpp>
 #include <godot_cpp/classes/audio_effect_capture.hpp>
 
 #include <array>
@@ -35,5 +36,8 @@ std::size_t set_levels(const audio::MixLevels& levels);
 void ensure(const audio::MixLevels& levels);
 
 [[nodiscard]] float decibels(double linear);
+
+// BA-94: sets the SFX bus's voice-count gain (an amplify effect first on the bus); no effect without the buses.
+void set_voice_gain_db(double db);
 
 } // namespace eawr::presentation::godot_backend::audio_buses

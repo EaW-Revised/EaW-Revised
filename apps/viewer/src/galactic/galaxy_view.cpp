@@ -436,6 +436,54 @@ float galactic_vertical_fov(const std::uint32_t width, const std::uint32_t heigh
            std::numbers::pi_v<float>;
 }
 
+namespace {
+float tangent_half_fov(const std::uint32_t width, const std::uint32_t height) noexcept {
+    return std::tan(galactic_vertical_fov(width, height) * std::numbers::pi_v<float> / 360.0F);
+}
+float aspect_of(const std::uint32_t width, const std::uint32_t height) noexcept {
+    return static_cast<float>(std::max(1U, width)) / static_cast<float>(std::max(1U, height));
+}
+// tan(half vertical angle) of the covering camera of a layer of the own size for the common camera.
+float covering_tangent(const std::uint32_t own_width, const std::uint32_t own_height, const std::uint32_t camera_width,
+                       const std::uint32_t camera_height) noexcept {
+    const float common = tangent_half_fov(camera_width, camera_height);
+    // The own frustum is tangent * own aspect wide; the common one needs common * camera aspect.
+    return std::max(common, common * aspect_of(camera_width, camera_height) / aspect_of(own_width, own_height));
+}
+} // namespace
+
+float stale_layer_vertical_fov(const std::uint32_t own_width, const std::uint32_t own_height,
+                               const std::uint32_t camera_width, const std::uint32_t camera_height) noexcept {
+    if (own_width == camera_width && own_height == camera_height) return galactic_vertical_fov(camera_width, camera_height);
+    return 2.0F * std::atan(covering_tangent(own_width, own_height, camera_width, camera_height)) * 180.0F /
+           std::numbers::pi_v<float>;
+}
+
+std::array<float, 2> stale_layer_scale(const std::uint32_t own_width, const std::uint32_t own_height,
+                                       const std::uint32_t camera_width, const std::uint32_t camera_height) noexcept {
+    if (own_width == camera_width && own_height == camera_height) return {1.0F, 1.0F};
+    // A point at depth z, lateral offset x, y: ndc = x / (z * tan(fov / 2) * aspect), y / (z * tan(fov / 2)).
+    // The own render's ndc times this factor is the common camera's ndc.
+    const float own = covering_tangent(own_width, own_height, camera_width, camera_height);
+    const float common = tangent_half_fov(camera_width, camera_height);
+    return {own * aspect_of(own_width, own_height) / (common * aspect_of(camera_width, camera_height)), own / common};
+}
+
+std::array<std::array<float, 2>, 4> layer_picture_scales(const std::array<std::array<std::uint32_t, 2>, 4>& own_sizes,
+                                                         const std::uint32_t camera_width,
+                                                         const std::uint32_t camera_height) noexcept {
+    std::array<std::array<float, 2>, 4> fit{};
+    for (std::size_t index = 0; index < fit.size(); ++index)
+        fit[index] = stale_layer_scale(own_sizes[index][0], own_sizes[index][1], camera_width, camera_height);
+    constexpr std::array<std::size_t, 4> above{0, 2, 3, 0}; // the layer whose target a layer's picture is drawn into
+    std::array<std::array<float, 2>, 4> scales{};
+    for (std::size_t index = 0; index < scales.size(); ++index) {
+        const std::array<float, 2> over = index == 0 ? std::array<float, 2>{1.0F, 1.0F} : fit[above[index]];
+        scales[index] = {fit[index][0] / over[0], fit[index][1] / over[1]};
+    }
+    return scales;
+}
+
 presentation::FixedCamera fixed_camera(const OrbitCamera& camera, const std::uint32_t width,
                                        const std::uint32_t height, const float vertical_fov_degrees) {
     const float yaw = radians(camera.yaw_degrees);

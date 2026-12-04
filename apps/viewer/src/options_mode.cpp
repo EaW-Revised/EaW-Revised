@@ -67,7 +67,9 @@ constexpr int settle_frames = 6;
         output << (index ? ",\n      " : "\n      ") << "{\"id\": " << json(control.id) << ", \"kind\": " << json(control.kind)
                << ", \"enabled\": " << (control.enabled ? "true" : "false")
                << ", \"visible\": " << (control.visible ? "true" : "false") << ", \"value\": " << control.value
-               << ", \"text\": " << json(control.text) << ", \"reason\": " << json(control.reason) << "}";
+               << ", \"text\": " << json(control.text) << ", \"reason\": " << json(control.reason)
+               << ", \"focused\": " << (control.focused ? "true" : "false")
+               << ", \"armed\": " << (control.armed ? "true" : "false") << ", \"warning\": " << json(control.warning) << "}";
     }
     output << (controls.empty() ? "]" : "\n    ]");
     return output.str();
@@ -106,6 +108,21 @@ constexpr int settle_frames = 6;
     for (std::size_t index = 0; index < values.size(); ++index) output << (index ? ", " : "") << json(values[index]);
     output << "]";
     return output.str();
+}
+
+// The adapter-memory sample completes on the render thread, so a sequence of applies in one action waits for it
+// between steps (the frame loop does this by itself, one frame at a time). Bounded so a stuck sample fails the action.
+[[nodiscard]] bool settle_render_sample() {
+    auto* time = Time::get_singleton();
+    const std::uint64_t start = time->get_ticks_msec();
+    while (render_state().memory.pending) {
+        update_render_memory();
+        if (!render_state().memory.pending) break;
+        if (time->get_ticks_msec() - start > 5000) return false;
+        OS::get_singleton()->delay_msec(2);
+    }
+    refresh_render_viewport_sizes(); // a completed sample re-applies every target once
+    return !render_state().memory.pending;
 }
 
 } // namespace
@@ -226,7 +243,9 @@ bool OptionsMode::State::run_action(const std::string& action) {
         return report.applied.empty();
     }
     if (verb == "aa-registry-test") {
-        // Opt-in integration contract: the same registry used by player-visible 3D viewports.
+        // Opt-in integration contract: the same registry used by player-visible 3D viewports. Every apply,
+        // registration and resize refreshes the adapter-memory sample, which completes on the render thread
+        // (Separate is the only mode); targets keep their old settings until it does, so each step waits for it.
         auto* root = host->get_viewport();
         const auto saved_profile = active_render_profile();
         const auto saved_override = render_state().override_aa;
@@ -237,37 +256,55 @@ bool OptionsMode::State::run_action(const std::string& action) {
         second->set_size(Vector2i(640, 360));
         host->add_child(first);
         host->add_child(second);
+        bool okay = true;
+        const auto expect = [&](const bool condition, const std::string& what) {
+            if (!condition && okay) failure = "aa registry check failed: " + what;
+            okay = okay && condition;
+        };
+        const auto settled = [&](const std::string& what) {
+            expect(settle_render_sample(), "adapter-memory sample did not complete after " + what);
+        };
         register_render_viewport(*first);
         register_render_viewport(*first); // Duplicate registration is harmless.
         register_render_viewport(*second);
-        bool okay = true;
+        settled("registration");
         apply_aa_override(*root, {});
+        settled("clearing the override");
         for (const auto profile : aa_slider_profiles) {
             for (const float ss : {1.0F, 1.5F, 2.0F}) {
                 apply_render_profile(*root, profile, ss);
+                settled("a profile apply");
                 const auto expected = effective_render_settings(profile, RenderScene::general, {}, ss);
+                int which = 0;
                 for (auto* viewport : std::array<Viewport*, 3>{root, first, second}) {
                     const auto bounded = viewport_aa_budget(expected, viewport->get_texture()->get_size());
-                    okay = okay && render_profile_detail::settings_of(*viewport) == bounded.settings;
+                    expect(render_profile_detail::settings_of(*viewport) == bounded.settings,
+                           "profile " + std::to_string(static_cast<int>(profile)) + " ss " + std::to_string(ss)
+                               + " viewport " + std::to_string(which));
+                    ++which;
                 }
             }
         }
         const AaOverride forced{2U, false, 1.5F};
         apply_aa_override(*root, forced);
+        settled("a forced override");
         apply_render_profile(*root, RenderProfile::medium);
-        okay = okay && render_profile_detail::settings_of(*first) == RenderSettings{2, false, 16, 1.5F};
+        settled("a profile apply under the override");
+        expect(render_profile_detail::settings_of(*first) == RenderSettings{2, false, 16, 1.5F}, "forced override on a registered viewport");
         // An already registered target changing dimensions gets its own clamp, even without Options.
         first->set_size(Vector2i(3840, 2160));
         refresh_render_viewport_sizes();
+        settled("a resize");
         const auto expected_first = viewport_aa_budget(RenderSettings{2, false, 16, 1.5F}, first->get_texture()->get_size());
-        okay = okay && render_profile_detail::settings_of(*first) == expected_first.settings
-            && render_profile_detail::settings_of(*second).supersampling == 1.5F;
+        expect(render_profile_detail::settings_of(*first) == expected_first.settings, "resized viewport clamp");
+        expect(render_profile_detail::settings_of(*second).supersampling == 1.5F, "untouched viewport keeps its supersampling");
         unregister_render_viewport(*first);
         unregister_render_viewport(*second);
         memdelete(first);
         memdelete(second);
         apply_aa_override(*root, saved_override);
         apply_render_profile(*root, saved_profile, saved_supersampling);
+        settled("restoring the run's profile");
         return okay;
     }
     if (verb == "apply-profile") {
@@ -283,7 +320,11 @@ bool OptionsMode::State::run_action(const std::string& action) {
         return true;
     }
     if (verb == "press") return screen->press(argument);
-    if (verb == "key") return screen->press_key(argument); // a key press for a waiting binding capture (#5131)
+    if (verb == "key") return screen->press_key(argument); // a key press through the viewport's input path (#5131, #9031 PR 3)
+    if (verb == "click") return screen->click(argument);   // a left click on a control's centre, through the same path
+    if (verb == "focus") return screen->focus(argument);   // keyboard focus on a control
+    if (verb == "nav") return screen->navigate(argument);  // the focus walk: up, down, left, right (D-pad and stick)
+    if (verb == "pad") return screen->press_pad(argument); // a pad button: A, B, X, Y, Up, Down, Left, Right
     if (verb == "text") {
         const auto equals = argument.find('=');
         return equals != std::string::npos && screen->set_text_control(argument.substr(0, equals), argument.substr(equals + 1));
@@ -368,6 +409,10 @@ bool OptionsMode::State::write_report() const {
            << ", \"vsync\": " << (display.vsync ? "true" : "false")
            << ", \"vsync_mode\": " << vsync_mode << "}"
            << ",\n  \"render_profile\": " << render_profile_report()
+           << ",\n  \"startup_applies\": {\"vsync\": " << initial_video_applies.vsync
+           << ", \"window_mode\": " << initial_video_applies.window_mode
+           << ", \"window_size\": " << initial_video_applies.window_size << ", \"swapchain_requests\": "
+           << initial_video_applies.vsync + initial_video_applies.window_mode + initial_video_applies.window_size << "}"
            << ",\n  \"video_applies\": {\"vsync\": " << vsync_applies
            << ", \"window_mode\": " << mode_applies << ", \"window_size\": " << size_applies
            << ", \"swapchain_requests\": " << vsync_applies + mode_applies + size_applies

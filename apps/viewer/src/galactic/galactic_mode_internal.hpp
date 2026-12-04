@@ -3,6 +3,7 @@
 #include "eawr/diagnostics/heap_compaction.hpp"
 #include "../diag_hub_host.hpp"
 #include "../camera_pointer_hold.hpp"
+#include "../resize_settle.hpp"
 #include "../battle_cursor.hpp"
 #include <iosfwd>
 #include <unordered_map>
@@ -10,11 +11,13 @@
 #include "eawr/sim/galactic/types.hpp"
 #include "eawr/presentation/console/galaxy.hpp"
 #include "eawr/presentation/galactic_pause.hpp"
+#include "eawr/campaign/stayout_orders.hpp"
 #include "eawr/presentation/camera/camera.hpp"
 #include "eawr/presentation/camera/strategic_scroll.hpp"
 
 // Private to the galactic mode's translation units (galactic_*.cpp).
 #include "galactic_mode.hpp"
+#include "galactic_mouse_drag.hpp"
 #include "galactic_lan_roster.hpp"
 #include <godot_cpp/classes/theme.hpp>
 #include <chrono>
@@ -54,6 +57,7 @@
 #include "corruption_hovercard.hpp"
 #include "hero_action_hud.hpp"
 #include "hero_map_bar.hpp"
+#include "hud_layers.hpp"
 #include "destruction_hud.hpp"
 #include "weapon_action_hud.hpp"
 #include "black_market_hud.hpp"
@@ -62,6 +66,7 @@
 #include "clock_input.hpp"
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
+#include "eawr/presentation/ui/hud_shell_animation.hpp"
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include "ui/font_provider.hpp"
@@ -133,7 +138,7 @@ namespace godot { class Polygon2D; }
 
 namespace pugi { class xml_document; }
 namespace eawr::data::ui { struct TextDatabase; }
-namespace eawr::presentation::godot_backend { class GalaxyAssetAhead; }
+namespace eawr::presentation::godot_backend { class GalaxyAssetAhead; struct LanRosterColourSource; }
 namespace eawr::sim::galactic { struct GalacticClock; }
 
 namespace eawr::presentation::godot_backend {
@@ -242,6 +247,7 @@ private:
 } // namespace galactic_detail
 
 struct GalacticMode::State final {
+    float mesh_detail{1.0F};
     explicit State(Options value) : options(std::move(value)) {
         income_layer_visible = (options.map_filters & 1U) != 0; base_levels_visible = (options.map_filters & 2U) != 0;
         bonus_layer_visible = (options.map_filters & 4U) != 0;
@@ -301,12 +307,30 @@ struct GalacticMode::State final {
     // is on, when displayed_snapshot is the omniscient draw view; command gating reads this one.
     std::shared_ptr<const sim::galactic::GalacticSnapshot> published_snapshot;
     bool published_system_hold{};
+    // #9283: this seat stays out of the running child battle: the galaxy stays held for the clock, but its independent orders
+    // are open (the sim refuses the ones that touch the battle; stayout_lock_reason names them first).
+    bool stayout_orders_open{};
+    std::shared_ptr<const campaign::ConflictRecord> stayout_conflict;
+    [[nodiscard]] std::optional<std::string> stayout_lock_reason(const sim::galactic::CommandPayload& payload) const {
+        if (!stayout_orders_open || !stayout_conflict || !published_snapshot) return std::nullopt;
+        return campaign::stayout_order_verdict(payload, *stayout_conflict, *published_snapshot, galaxy ? galaxy->local.player : sim::galactic::PlayerId{}).refusal;
+    }
+    // #9283: the order a locked target refused, named for a moment where the player gave it.
+    godot::Label* stayout_hint{};
+    std::uint64_t stayout_hint_until_msec{};
+    // Rig proof only (env EAWR_STAYOUT_ORDER_PROOF): once this seat's galaxy orders are open during a battle, give one ordinary
+    // fleet move through the same funnel and log what became of it.
+    bool stayout_proof_sent{};
+    void service_stayout_proof(const platform::LiveGameFrame& frame);
+    void submit_order(platform::LiveGameOrder order);
+    void submit_orders(std::vector<platform::LiveGameOrder> orders);
+    void show_stayout_reason(const std::string& reason);
     godot::Label* departure_hint{};
     godot::Label* cheats_marker{}; // DC-3 #8377: "CHEATS" beside the top bar once a debug command was applied
     std::unique_ptr<presentation::console::GalaxyLink> console_link; // DC-5 #8378: made on the console's first use
     [[nodiscard]] bool pause_allows(presentation::GalacticPausedAction action) const {
         return published_snapshot && galaxy && presentation::galactic_pause_allows(*published_snapshot,
-            sim::SeatId{galaxy->local.seat}, action, published_system_hold);
+            sim::SeatId{galaxy->local.seat}, action, published_system_hold && !stayout_orders_open);
     }
     std::vector<sim::galactic::GalacticEvent> snapshot_events;
     galactic_view::CampaignCaptureMetrics capture_metrics;
@@ -323,10 +347,9 @@ struct GalacticMode::State final {
     std::string lan_notice_text;
     std::uint64_t lan_clock_refusal_seen{};
     godot::Label* lan_notice_label{};
-    // #8803: the players list of a multiplayer galaxy map. Closed until its button or Ctrl+P opens it.
+    // #8803: the players list of a multiplayer galaxy map. Closed until its mapped key opens it.
     struct LanRoster {
-        godot::Control* root{};             // mounted under the hud; holds the button and the panel
-        godot::Control* button{};           // EawrUiButton
+        godot::Control* root{};             // mounted under the hud; holds the panel
         godot::Control* panel{};            // EawrUiFrame, rebuilt when the rows change
         std::vector<galactic_view::LanRosterRow> shown;
         godot::Vector2 hud_size;
@@ -336,8 +359,10 @@ struct GalacticMode::State final {
         bool words_loaded{};
         bool open{};
         bool built{};
-        bool ended{};                        // the match is over: the button is disabled and Ctrl+P does nothing
+        bool ended{};                        // the match is over: the key does nothing
         std::uint64_t builds{};
+        // The factions' colour data and the lobby palette behind the chips of a shared side, read once (defined in galactic_lan_hud.cpp).
+        mutable std::shared_ptr<const LanRosterColourSource> colour_source;
     } lan_roster;
     // The kit theme at a reference size (the dialogs' own theme), for panels the retail dialogs do not author.
     std::function<godot::Ref<godot::Theme>(godot::Vector2)> kit_theme_builder;
@@ -347,6 +372,11 @@ struct GalacticMode::State final {
     void service_lan_roster_fixture();
     void toggle_lan_roster();
     [[nodiscard]] std::vector<galactic_view::LanRosterRow> lan_roster_view(const GalacticLanView& view) const;
+    // The factions' colour data and the lobby palette (read once) and the look of every player of the saved seats: the inputs of one
+    // colour per player for the whole match (the Players list chips and the battle handoff).
+    [[nodiscard]] const LanRosterColourSource* colour_source() const;
+    [[nodiscard]] std::map<sim::galactic::PlayerId, presentation::ui::GcSideLook> match_colour_looks(
+        std::span<const sim::galactic::Seat> seats) const;
     // #5507: a refused hero-ability drop always says why (same label look as the LAN notice, 4 s).
     godot::Label* ability_notice_label{};
     std::uint64_t ability_notice_until_msec{}, ability_event_cursor{};
@@ -395,10 +425,13 @@ struct GalacticMode::State final {
     bool income_breakdown_loaded{};
     std::optional<eawr::presentation::ui::income_breakdown::Definition> income_breakdown_definition;
     std::string planet_income_authored_tooltip;
-    std::shared_ptr<const sim::galactic::GalacticSnapshot> income_breakdown_snapshot;
-    std::optional<galactic_view::ObjectId> income_breakdown_planet;
-    std::string income_breakdown_text;
-    [[nodiscard]] const std::string& planet_income_tooltip(galactic_view::ObjectId planet, bool own_planet);
+    // #9399: the readouts that open the shared hover panel (the label name -> its authored Tooltip_Text keys, in order).
+    // Retail also shows the plain label of the first key beside the panel, so these keep their native tooltip.
+    std::map<std::string, std::vector<std::string>> hover_panel_keys;
+    std::string hover_panel_key;   // what the panel on screen was built from
+    std::string hover_panel_shown; // the readout whose panel is on screen ("" none)
+    [[nodiscard]] std::optional<presentation::ui::UnitCardLooks> hover_panel_looks(const std::string& name);
+    [[nodiscard]] std::string hover_panel_source_label(sim::galactic::TypeId type) const;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> economy_hud_snapshot;
     bool income_layer_visible{};
     std::shared_ptr<const sim::galactic::GalacticSnapshot> income_labels_snapshot;
@@ -448,7 +481,7 @@ struct GalacticMode::State final {
         std::uint32_t width{}, height{};
         galactic_view::CameraState tier{};
         double alpha{};
-        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{}, name_backing{};
+        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{};
         friend bool operator==(const HudLabelKey&, const HudLabelKey&) = default;
     };
     std::optional<HudLabelKey> hud_label_key;
@@ -474,7 +507,7 @@ struct GalacticMode::State final {
     // Everything a placement reads that is neither the planet's own facts nor its screen point.
     struct PlanetLabelEnvironment final {
         std::uint32_t width{}, height{};
-        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{}, name_backing{};
+        bool levels{}, income{}, bonus_layer{}, hud_enabled{}, tutorial_locked{};
         friend bool operator==(const PlanetLabelEnvironment&, const PlanetLabelEnvironment&) = default;
     };
     std::unordered_map<galactic_view::ObjectId, PlanetLabelRecord> planet_label_records;
@@ -573,6 +606,10 @@ struct GalacticMode::State final {
     bool fast_forward_shown_pressed(const sim::galactic::GalacticClock& clock) const;
     void submit_strategic_speed(sim::math::Fixed factor);
     std::size_t command_meshes{};
+    // #9289 (WGP-127): the shell's own clip, started by every accepted advisor popup; its meshes by command_bar mesh index.
+    std::optional<presentation::ui::ShellAnimation> shell_clip;
+    std::vector<std::string> command_mesh_names;
+    void advance_shell_clip(double delta);
     presentation::ui::EncyclopediaTiming encyclopedia_timing;
     presentation::ui::EncyclopediaConstants encyclopedia_globals;
     EawrEncyclopediaPopup* encyclopedia_panel{};
@@ -618,6 +655,8 @@ struct GalacticMode::State final {
     void close_weapon_action();
     void write_weapon_action_report(std::ostream&) const;
     godot::Control* hero_map_bar{};
+    // The good hero frame's art behind the portraits (WGUI-89, #9375): the frame the portraits sit on.
+    EawrHeroFrameArt* hero_map_art{};
     // One button per hero shown, grown on demand: no count is a ceiling. The authored slots of the good hero frame
     // (hero_slot_good00..) place the first heroes, the rows below them take the rest.
     std::vector<EawrHudButton*> hero_map_buttons;
@@ -729,6 +768,7 @@ struct GalacticMode::State final {
     std::vector<galactic_view::ObjectId> dragged_ground_units;
     bool ground_stack_accepted{};
     [[nodiscard]] godot::Ref<godot::Texture2D> fleet_faction_texture(galactic_view::PlayerId owner, bool overview, bool hover = false);
+    [[nodiscard]] std::string fleet_faction_icon_name(galactic_view::PlayerId owner, bool overview, bool hover = false) const;
     void write_fleet_report(std::ostream& output) const;
     GroundHudState ground_hud;
     [[nodiscard]] bool build_ground_hud();
@@ -794,7 +834,7 @@ struct GalacticMode::State final {
         galactic_view::Retained<galactic_view::PlayerId> shown_owner;
         galactic_view::Retained<bool> shown_stealth;
         galactic_view::Retained<bool> shown_lit; // GFDH-04: the held-stack empty look
-        bool ground_lit{};
+        bool ground_lit{}, allied{};
         std::vector<viewer::galactic::FleetStackEntry> contents;
         std::optional<sim::galactic::TypeId> best;
         galactic_view::ObjectId ground_planet{}; // GGS-01: aggregate key 3; never an orbit slot.
@@ -907,7 +947,7 @@ struct GalacticMode::State final {
     void hide_fleet_reach_slots();
     // GFDH-01: the hovered map icon's additive authored rollover quad during a drag.
     godot::TextureRect* fleet_drag_highlight{};
-    std::size_t fleet_drag_highlight_index{std::numeric_limits<std::size_t>::max()};
+    std::string fleet_drag_highlight_texture;
     godot::Vector2 fleet_drag_pointer;
     void show_fleet_drag_highlight(godot::Vector2 point, galactic_view::ObjectId planet);
     std::set<galactic_view::ObjectId> mixed_fleet_planets;
@@ -1010,7 +1050,14 @@ struct GalacticMode::State final {
     struct MarkerLoadResult { std::string path; std::vector<assets::UiMapMarker> markers; std::string error; };
     std::future<MarkerLoadResult> marker_load;
     void update_advanced_map_markers();
+    // #9398: the shell's `build_pad` components sorted by their authored `Group`, each list in component order:
+    // `detail_build_pads` holds the base pads (the building slots, the layout's index), `detail_post_pads` the
+    // reinforcement-point pads and `detail_strongpoint_pads` the bunker / skirmish build-pad marker pads.
     std::array<EawrHudButton*, 80> detail_build_pads{};
+    std::size_t detail_base_slots{};
+    // #9398: the shell's plate draws opaque (stock), so the window around it is black and the galaxy scene is off.
+    bool advanced_map_plate_opaque{true};
+    std::vector<EawrHudButton*> detail_post_pads, detail_strongpoint_pads;
     std::array<EawrHudButton*, 10> detail_unit_pads{};
     std::array<godot::TextureRect*, 80> detail_shield_rings{};
     // GPD-02: the planet's land-map picture behind the pads (`map_window`). The file is read and decoded off-thread (like
@@ -1172,6 +1219,7 @@ struct GalacticMode::State final {
     std::string constants_sha256;
     std::optional<galactic_view::CameraLighting> applied_light;
     std::optional<FixedCamera> cached_camera;
+    LayerResizeStagger layer_resize; // #9053: the galaxy layers take a new window size one per few frames
     std::optional<presentation::ui::VideoSettings> cached_video;
     std::uint64_t cached_profile_generation{};
     galactic_view::ObjectId selected_planet{};
@@ -1439,6 +1487,18 @@ struct GalacticMode::State final {
     std::vector<Cycle> cycles;
     EawrLoadingScreen* loading{};
     sim::EntityId conflict{};
+    sim::EntityId ready_gate_logged_conflict{}; // #8449: the conflict whose gate release was last logged
+    std::optional<std::chrono::steady_clock::time_point> battle_ready_due;
+    // Local presentation choice only; never saved or submitted as an order.
+    sim::EntityId watch_conflict{};
+    sim::EntityId failed_presentation_conflict{};
+    bool watching_battle{};
+    godot::CanvasLayer* watch_layer{};
+    EawrUiButton* watch_nav{};
+    godot::Vector2 watch_size{};
+    bool watch_layout_valid{};
+    std::optional<bool> watch_caption_state;
+    void sync_watch_navigation(const platform::LiveGameFrame& frame);
     bool handoff_requested{}; // Retained after the ordinary child presentation is released.
     std::uint64_t loading_frames{};
     std::uint64_t returned_frame{};
@@ -1465,6 +1525,9 @@ struct GalacticMode::State final {
     bool orbiting{};
     std::array<float, 2> orbit_travel{}; // #5601: net middle-drag travel in viewport fractions (click-reset test)
     bool scrolling{};
+    // #9286: a right press waiting to be a fleet order at its release (press position kept for the pick).
+    galactic_view::RightClick right_click;
+    std::array<float, 2> right_press_position{};
     // #5990: the right-button scroll (retail's map scrolling mode) keeps the pointer at its press point.
     ::eawr::viewer::camera_input::PointerHold scroll_hold;
 
@@ -1477,6 +1540,8 @@ struct GalacticMode::State final {
     void apply_saved_galactic_speed();
     // #9031: Accept in the in-game Options changed the galactic speed step: the running game takes it now (clock-bar order).
     void apply_options_galactic_speed(int before, int after);
+    [[nodiscard]] bool simplified_faction_colours() const;
+    void apply_options_faction_colours();
     void toggle_pause(); // a press on what the pause button shows (the request in flight, else the agreed state)
     // WST-37: raises a clicked HUD component to this seat's story plots as STORY_CLICK_GUI.
     void submit_gui_click(const std::string& component);

@@ -70,7 +70,8 @@ add_test(NAME skirmish_attract_contracts COMMAND attract_tests)
 
 # ML-31/ML-38: the battle scoring manifest pins every module of the directories its scheduler searches (no game data).
 add_executable(battle_scoring_admission_tests battle_scoring_admission_tests.cpp)
-target_link_libraries(battle_scoring_admission_tests PRIVATE eawr::platform_live_ai eawr::platform eawr::units eawr::data eawr::vfs)
+target_link_libraries(battle_scoring_admission_tests PRIVATE eawr::platform_live_ai eawr::platform eawr::campaign eawr::units eawr::data eawr::vfs)
+target_include_directories(battle_scoring_admission_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/script/foc)
 target_compile_features(battle_scoring_admission_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(battle_scoring_admission_tests)
 add_test(NAME skirmish_battle_scoring_admission COMMAND battle_scoring_admission_tests)
@@ -453,6 +454,25 @@ target_compile_features(land_pad_approach_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(land_pad_approach_tests)
 eawr_add_game_data_test(NAME land_pad_approach_stock COMMAND land_pad_approach_tests --installed)
 set_tests_properties(land_pad_approach_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
+
+add_executable(land_order_measure_tests land_order_measure_tests.cpp)
+target_link_libraries(land_order_measure_tests PRIVATE eawr::skirmish eawr::platform)
+target_compile_features(land_order_measure_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(land_order_measure_tests)
+# #5163: the short regression sample (group orders move and end near the legal click, single orders within 10% failures).
+eawr_add_game_data_test(NAME land_order_sample_stock COMMAND land_order_measure_tests --installed --sample)
+set_tests_properties(land_order_sample_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 1800)
+eawr_add_game_data_test(NAME land_m1_contact_orders COMMAND land_order_measure_tests --tank-contacts)
+set_tests_properties(land_m1_contact_orders PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data;land" TIMEOUT 300)
+# The full measurement (about 40 minutes) is a manual tool: configure with -DEAWR_LAND_MEASURE=ON to register it, then
+# ctest -R land_order_measure_stock -V (windows_build.py ... --game-data --ctest-verbose keeps its tables in the test log).
+option(EAWR_LAND_MEASURE "Register the manual land order measurement test (about 40 minutes, report only)" OFF)
+if(EAWR_LAND_MEASURE)
+    eawr_add_game_data_test(NAME land_order_measure_stock COMMAND land_order_measure_tests --installed)
+    set_tests_properties(land_order_measure_stock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" LABELS "game-data" TIMEOUT 3600
+        ENVIRONMENT "EAWR_LS_MEASURE_OUT=${CMAKE_CURRENT_BINARY_DIR}/land-order-measure.md")
+endif()
+
 
 add_executable(land_factory_buy_tests land_factory_buy_stock_tests.cpp)
 target_link_libraries(land_factory_buy_tests PRIVATE eawr::skirmish eawr::platform)

@@ -224,6 +224,13 @@ core::Result<void> parse_commands(
             if (!reader.read_u32(enabled) || !reader.read_u32(enabled_reserved) || enabled > 1 || enabled_reserved != 0)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-garrison-spawn payload" + at, logical_path);
             command.payload = ScriptGarrisonSpawnPayload{enabled != 0};
+        } else if (opcode == detail::opcode_battle_cheat) {
+            BattleCheatPayload cheat;
+            std::uint32_t kind{};
+            if (!reader.read_u32(kind) || kind >= battle_cheat_kind_count || !reader.read_u32(cheat.value) || !reader.read_u64(cheat.type))
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid battle console payload" + at, logical_path);
+            cheat.kind = static_cast<BattleCheatKind>(kind);
+            command.payload = cheat;
         } else if (opcode == detail::opcode_script_cancel_hyperspace) {
             std::uint32_t first{}, second{};
             if (!reader.read_u32(first) || !reader.read_u32(second) || first != 0 || second != 0)
@@ -243,9 +250,10 @@ core::Result<void> parse_commands(
         } else if (opcode == detail::opcode_reveal_all) {
             RevealAllPayload reveal;
             std::uint32_t reveal_reserved{};
-            if (!reader.read_u32(reveal.player) || !reader.read_u32(reveal_reserved) || reveal_reserved != 0) {
+            if (!reader.read_u32(reveal.player) || !reader.read_u32(reveal_reserved) || reveal_reserved > 1) {
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid reveal-all payload" + at, logical_path);
             }
+            reveal.restore = reveal_reserved == 1;
             command.payload = reveal;
         } else if (opcode == detail::opcode_pad_sell) {
             command.payload = PadSellPayload{};

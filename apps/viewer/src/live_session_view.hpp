@@ -39,6 +39,7 @@
 #include "eawr/presentation/ui/selection.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/presentation/ui/team_dock.hpp"
+#include "eawr/presentation/ui/mp_roster.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
@@ -135,6 +136,12 @@ public:
     [[nodiscard]] std::vector<platform::LiveSubObjectHideRequest> take_sub_object_hide_requests() {
         return session_ ? session_->take_sub_object_hide_requests() : std::vector<platform::LiveSubObjectHideRequest>{};
     }
+
+    [[nodiscard]] std::vector<platform::LivePresentationCall> take_sound_calls() {
+        return session_ ? session_->take_presentation_calls_named("Play_SFX_Event") : std::vector<platform::LivePresentationCall>{};
+    }
+
+    std::uint64_t take_sound_drops() { return session_ ? session_->take_presentation_drops() : 0; }
 
     // The story cinematic camera, screen fade and environment requests of the tactical scripts since the last call, in script
     // order (docs/behaviour/tactical-story-cinematic.md). Local presentation: nothing here is part of the world, replay or a save.
@@ -501,6 +508,13 @@ public:
         return state;
     }
     [[nodiscard]] const sim::tactical::PadView* pad_view(sim::EntityId entity) const noexcept;
+    // #7192: whether the entity has a model slot of its own (a structure the map composes statically has none); report only.
+    [[nodiscard]] bool has_model_slot(const sim::EntityId entity) const { return land_ship_of(entity).has_value(); }
+    // #7192: the capture colorization this pad's model was last given (report only), or null.
+    [[nodiscard]] const std::array<float, 3>* pad_tint(const sim::EntityId entity) const noexcept {
+        const auto found = pad_tints_.find(entity);
+        return found == pad_tints_.end() ? nullptr : &found->second;
+    }
     [[nodiscard]] bool pad_visible(sim::EntityId entity) const noexcept;
     [[nodiscard]] bool pad_action_allowed(sim::EntityId entity) const;
     [[nodiscard]] sim::EntityId pad_selection_target(sim::EntityId entity) const noexcept;
@@ -612,19 +626,41 @@ public:
     [[nodiscard]] double tick_wait_ms() const noexcept { return tick_wait_ms_; }
     [[nodiscard]] double live_frame_ms() const noexcept { return live_frame_ms_; }
     [[nodiscard]] double session_tail_ms() const noexcept { return session_tail_ms_; }
-    [[nodiscard]] std::optional<std::size_t> land_animation_type(sim::EntityId entity) const noexcept {
+    [[nodiscard]] std::optional<BattleScene::LivePose> land_birth_pose(sim::EntityId entity,
+        const sim::tactical::TacticalSnapshot& birth) const;
+    struct LandAnimationSample { std::size_t type; float rate; std::uint64_t position; };
+    [[nodiscard]] std::optional<LandAnimationSample> land_animation_sample(sim::EntityId entity) const noexcept {
         const auto found = land_playback_.find(entity);
         return found != land_playback_.end() && found->second.initialized
-            ? std::optional(found->second.type) : std::nullopt;
+            ? std::optional(LandAnimationSample{found->second.type, found->second.rate, found->second.position}) : std::nullopt;
     }
     [[nodiscard]] double clip_pose_ms() const noexcept { return clip_pose_ms_; }
     [[nodiscard]] const space::SnapshotIndex& snapshot_index() const noexcept { return snapshot_index_; }
     void set_pose_workers(const particles::StepExecutor* workers) noexcept { pose_workers_ = workers; }
     [[nodiscard]] const BattleFrame& battle_frame() const noexcept { return battle_frame_; }
+    [[nodiscard]] std::shared_ptr<const platform::LiveFog> fog_at(std::uint64_t tick) const {
+        return session_ ? session_->fog_at(tick) : nullptr;
+    }
     [[nodiscard]] ui::TeamResearchView team_research_view() const noexcept {
         const auto& snapshot = battle_frame_.latest;
         if (!snapshot) return {{}, {}, player_, 0};
         return {snapshot->economy(), snapshot->players(), player_, snapshot->completed_tick()};
+    }
+    // The multiplayer roster rows (mp_roster.hpp): the session's seats and the latest snapshot, display only. Empty for a
+    // single-player or replay session and before the first snapshot. Allied credits are a display filter (skirmish only).
+    [[nodiscard]] std::vector<ui::mp_roster::Row> roster_rows() const {
+        const auto& snapshot = battle_frame_.latest;
+        if (!multiplayer() || !snapshot) return {};
+        const auto lan = lan_view();
+        if (lan.roster.size() < 2) return {};
+        std::vector<ui::mp_roster::SeatInfo> seats;
+        seats.reserve(lan.roster.size());
+        for (const auto& seat : lan.roster)
+            seats.push_back({seat.player, seat.name, seat.faction, seat.team, seat.local, seat.departed, seat.rtt_ms, false});
+        auto eliminated = ui::mp_roster::eliminated_players(*snapshot);
+        for (const auto player : options_.roster_fixture_out) eliminated.push_back(player);
+        std::sort(eliminated.begin(), eliminated.end());
+        return ui::mp_roster::build_rows({seats, snapshot->players(), snapshot->economy(), eliminated, player_, true});
     }
     [[nodiscard]] const RenderClock& render_clock() const noexcept { return render_clock_; }
     [[nodiscard]] std::optional<BattleEffects::UnitFrame> unit_frame(sim::EntityId entity) const;
@@ -636,7 +672,9 @@ public:
     // or for a type that is not a unit. Not hashed, saved or replayed.
     [[nodiscard]] std::string unit_type_name(sim::tactical::TypeId type) const {
         const auto found = presentation_types_.find(type);
-        return found == presentation_types_.end() ? std::string{} : found->second->id;
+        if (found != presentation_types_.end()) return found->second->id;
+        const auto object = land_object_names_.find(type);
+        return object == land_object_names_.end() ? std::string{} : object->second;
     }
     // This frame's unit poses, ascending by entity, for a caller that walks them in step with the ascending instances.
     [[nodiscard]] const std::map<sim::EntityId, BattleEffects::UnitFrame>& unit_frames() const noexcept { return unit_frames_; }
@@ -705,6 +743,8 @@ public:
     // snapshot; empty in space. Presentation input only.
     struct LandDeployRing { double x{}, y{}, radius{}; };
     [[nodiscard]] std::vector<LandDeployRing> land_deploy_rings() const;
+    // #7251: the land members bound to a drawn ship after tick zero (a landed reinforcement company), for the rig report.
+    [[nodiscard]] std::size_t land_landed_bound() const noexcept { return land_landed_bound_; }
     // #7190: the simulation's reason for the local player's latest refused reinforcement, and the tick that decided it.
     struct ReinforcementRefusal {
         sim::tactical::RejectReason reason{};
@@ -900,6 +940,9 @@ private:
     std::shared_ptr<const sim::tactical::TacticalSnapshot> construction_snapshot_;
     std::map<sim::EntityId, sim::EntityId> construction_successors_;
     std::map<sim::EntityId, std::array<float, 3>> pad_tints_;
+    // #9390: the hologram fill a capture point shows (debug build hologram fill); present once a capture began there,
+    // because retail writes the hologram only while a transition runs and keeps the last value.
+    std::map<sim::EntityId, float> pad_hologram_fills_;
     std::map<sim::EntityId, std::uint64_t> pad_empty_since_; // WBP-32 presentation epochs
     std::optional<skirmish::SessionContent> content_;
     sim::tactical::VictoryRules victory_; // #77: the start's victory rules
@@ -925,9 +968,17 @@ private:
         std::uint64_t shot_seen{~std::uint64_t{}}; // the last shot tick this member's clip choice has reacted to
     };
     std::map<sim::EntityId, LandPlayback> land_playback_;
+    // #7251: the clip data a member of this type plays (the start roster and a landed company share it).
+    void init_land_playback(LandPlayback&, sim::tactical::TypeId) const;
+    // #7251: a member that exists after tick zero (a reinforcement company that landed) gets a drawn ship, its squad entry and its
+    // playback state, exactly as the start roster's members do. False: not bound yet (no slot composed); tried again next frame.
+    bool bind_landed_member(const platform::LiveLandMemberMotion&);
+    [[nodiscard]] std::optional<std::size_t> land_ship_of(sim::EntityId) const;
+    std::size_t land_landed_bound_{};
     std::map<sim::EntityId, std::uint64_t> land_last_shot_;
     std::uint64_t land_playback_tick_{};
     std::vector<platform::LiveLandMotion> land_motion_buffer_;
+    float land_speed_multiplier_{};
     bool land_playback_started_{};
     std::vector<std::uint32_t> session_records_;
     std::vector<sim::EntityId> unfogged_map_props_;
@@ -1090,6 +1141,8 @@ private:
     // #3076: Factions.xml `Color` / `No_Colorization_Color`, and the types' own nonzero
     // `No_Colorization_Color`. Colorization is off outside a skirmish (campaign battles).
     presentation::ui::MinimapSettings faction_colours_;
+    // The data's multiplayer lobby palette (`MP_Color_*`): the colours of the mates past a faction's co-op list.
+    std::vector<presentation::ui::BattleRgb> lobby_palette_;
     void ensure_gc_seat_colours() const;
     // Test hook (#8355): EAWR_GC_COLOURS_TOGGLE="<tick>:<0|1>" flips the Tweaks choice once, mid-battle.
     void apply_gc_colour_toggle();
@@ -1146,6 +1199,11 @@ private:
     ConsoleSequences console_sequences_;
     std::uint64_t console_logged_uses_{}; // the debug-command count last logged
     std::optional<std::vector<presentation::console::BattleType>> console_types_;
+    // The console's display names (the active mod's text database), read once when the battle is prepared.
+    std::map<std::string, std::string, std::less<>> console_type_display_;
+    std::map<sim::tactical::PlayerId, std::string> console_faction_display_;
+    std::string console_unnamed_label_;
+    void prepare_console_names(const vfs::Vfs& filesystem, const data::Catalog& catalog);
     std::size_t next_capture_{};
     std::size_t next_capture_frame_{};
     bool finished_{};
@@ -1189,6 +1247,8 @@ private:
     bool conflict_gone_logged_{}; // #8449: the feed answered an empty frame (its conflict is no longer current)
     // leave() is waiting for the departure to end the battle; the result screen is skipped.
     bool leave_on_end_{};
+    // This seat issued its own deliberate Quit: the link ending afterwards is its own doing, never a connection loss.
+    bool local_quit_issued_{};
     Phase phase_{Phase::loading};
     std::optional<std::uint64_t> ready_tick_;
     std::optional<std::uint64_t> begin_tick_;
@@ -1280,13 +1340,28 @@ private:
     // #6992: a land session's structure types a pad can complete into (under construction, finished). Such an entity appears
     // after tick zero without a planned slot; grow_launch_slot gives it one, unbudgeted, so it is drawn and pickable at once.
     std::set<sim::tactical::TypeId> land_structure_types_;
+    // #7192: a placed capture point with a model (a static row, not a unit type) -> the object type its slot composes, so a
+    // capture changes the drawn owner colour; filled at load from the start inputs' static rows.
+    std::map<sim::tactical::TypeId, std::string> land_capture_models_;
+    std::map<sim::tactical::TypeId, std::string> land_object_names_; // every static row's name, for the report and the undrawn log
+    // #7251: the type of every member of every land company the tables hold (the selected ones and those a structure's menu sells).
+    std::set<sim::tactical::TypeId> land_member_types_;
     std::vector<std::uint32_t> land_session_records_; // #6992: map records of the structures the session draws
     std::set<std::pair<sim::tactical::PlayerId, sim::tactical::TypeId>> launch_demand_;
     std::set<std::pair<sim::tactical::PlayerId, sim::tactical::TypeId>> survivor_demand_;
+    // #9156: the entities a console spawn created (a squadron's craft included), read from the script reference each carries
+    // in the snapshot, so every peer of a shared battle draws them, not only the one that typed the line. grow_launch_slot
+    // gives such an entity a slot in the frame it appears, whatever the owner's menu or the budget say; the demand is the
+    // entity's own, so a later menu purchase of the same (owner, type) still goes through the purchase gate.
+    std::set<sim::EntityId> console_spawned_;
+    // Whether the content holds a space model for the type (or, for a squadron, for one of its craft); true while the data
+    // is not bound yet. The console reads it so a spawn of a model-less type says so.
+    [[nodiscard]] bool has_space_model(const units::UnitType& type) const;
     void prepare_survivor_slots(const vfs::Vfs&, const data::Catalog&);
     bool launch_demand_valid_{};
     [[nodiscard]] bool launch_demanded(sim::tactical::PlayerId owner, sim::tactical::TypeId type);
     [[nodiscard]] bool container_without_slot(sim::tactical::TypeId type) const;
+    std::optional<double> infantry_death_persistence_;
     std::map<sim::EntityId, DeathClone> death_clones_;
     // #76 AB-31 (UA-06): a SPOILER_LOCK craft's S-foil clip. `alternate` is UNDEPLOY (off) rather
     // than DEPLOY (on); it runs from `start_frame` at the presentation tick `since`. Before the

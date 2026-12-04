@@ -9,8 +9,12 @@
 
 #include <godot_cpp/classes/font.hpp>
 #include <godot_cpp/classes/font_file.hpp>
+#include <godot_cpp/classes/canvas_item.hpp>
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/system_font.hpp>
+#include <godot_cpp/variant/color.hpp>
+#include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 
 #include <map>
 #include <string>
@@ -18,6 +22,14 @@
 #include <vector>
 
 namespace eawr::presentation::godot_backend {
+
+// A text button face laid out the way the original's text builder does for a bold request (GHUD-S66): plain hinted
+// glyphs, one pixel more per character advance on a lighter face, and no growth in height. `smear` says the ink is
+// drawn twice, one pixel apart (presentation::ui::text_passes), which is how the weight arrives.
+struct RetailText final {
+    godot::Ref<godot::Font> font;
+    bool smear{};
+};
 
 class FontProvider final {
 public:
@@ -36,6 +48,8 @@ public:
     // GHUD-S66: opt-in command text, with integer glyph advances and a bold
     // request. Other screens keep font() and their existing raster settings.
     [[nodiscard]] godot::Ref<godot::Font> command_font(const presentation::ui::ResolvedFont& resolved, int pixels);
+    // GHUD-S66: the face of a text button line that is drawn with draw_retail_text.
+    [[nodiscard]] RetailText retail_text(const presentation::ui::ResolvedFont& resolved, int pixels);
     // The FontFile of a cached face, or null.
     [[nodiscard]] godot::Ref<godot::FontFile> cached_font(std::string_view face) const;
 
@@ -45,6 +59,14 @@ private:
     std::vector<std::string> system_families_;
     std::map<std::string, godot::Ref<godot::SystemFont>> system_fonts_;
     std::map<std::string, godot::Ref<godot::Font>> command_fonts_;
+    std::map<std::string, RetailText> retail_texts_;
+    [[nodiscard]] godot::Ref<godot::FontFile> command_file(const presentation::ui::CachedFace& cached) const;
 };
+
+// Draws one line of `text` from `baseline` (its left end on the baseline) through presentation::ui::text_passes:
+// the outline colour on every pixel neighbour of the ink first, then the ink (twice, a pixel apart, when `retail.smear`).
+// The glyphs stay pixel aligned, so the outline is a solid one pixel ring all round.
+void draw_retail_text(godot::CanvasItem& item, const RetailText& retail, int pixels, const godot::String& text,
+                      godot::Vector2 baseline, const godot::Color& ink, bool outline, const godot::Color& outline_colour);
 
 } // namespace eawr::presentation::godot_backend

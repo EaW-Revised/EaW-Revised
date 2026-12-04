@@ -23,10 +23,12 @@ REPO_LAYER_FILES = {
     "Data/XML/RevisedPlanetSearch.xml": "revised_planet_search/RevisedPlanetSearch.xml",
     "Data/XML/RevisedBuildTray.xml": "revised_build_tray/RevisedBuildTray.xml",
     "Data/XML/RevisedBuildTrayGroups.xml": "revised_build_tray/RevisedBuildTrayGroups.xml",
+    "Data/XML/RevisedMpChat.xml": "revised_mp_chat/RevisedMpChat.xml",
+    "Data/XML/RevisedMpRoster.xml": "revised_build_tray/RevisedMpRoster.xml",
     "Data/XML/RevisedTweaks.xml": "revised_tweaks/RevisedTweaks.xml",
     "Data/XML/RevisedIncomeBreakdown.xml": "revised_income_breakdown/RevisedIncomeBreakdown.xml",
     # The Revised logo the launcher shows for the built-in Revised row (Revised/ is the first folder it looks in, an .ico
-    # first); the same file is the EAWR.exe and EAWR Mods.exe icon (apps/launcher). Owner art (12-01).
+    # first); the same file is the EAWR.exe and Revised Launcher.exe icon (apps/launcher). Owner art (12-01).
     "revised.ico": "revised_icon/revised.ico",
 }
 # sha256 of every earlier shipped version of the layer configuration files. A
@@ -37,6 +39,8 @@ KNOWN_TEMPLATES = {
         "809ffab5a9d901a7cc31ae4a3a946a239d9efe940c00627253d264905316becb"}),
     "RevisedBuildTray.xml": frozenset(),
     "RevisedBuildTrayGroups.xml": frozenset(),
+    "RevisedMpChat.xml": frozenset(),
+    "RevisedMpRoster.xml": frozenset(),
     "RevisedTweaks.xml": frozenset(),
     "RevisedIncomeBreakdown.xml": frozenset(),
     "revised.ico": frozenset(),

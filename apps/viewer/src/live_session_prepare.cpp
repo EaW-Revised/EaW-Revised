@@ -15,6 +15,8 @@
 #include "battle_source_draw.hpp"
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/ui/production.hpp"
+#include "eawr/presentation/ui/faction_display.hpp"
+#include "eawr/data/ui/text_database.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
 #include "eawr/presentation/ui/battle_colorization.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
@@ -125,6 +127,9 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
         neutral_fog_colour_ = std::array<float, 3>{neutral->r / 255.0F, neutral->g / 255.0F, neutral->b / 255.0F};
     }
     faction_colours_ = minimap_settings;
+    lobby_palette_.clear();
+    if (const auto palette = skirmish::read_lobby_colours(filesystem)) // a mod without the palette keeps shades for the mates
+        for (const auto& entry : palette.value()) lobby_palette_.push_back(entry.rgb);
     for (const auto& diagnostic : minimap_settings.diagnostics) // PROVISIONAL (#8359): a rejected Coop_Player_Colours list
         if (diagnostic.code == ui::diagnostic_codes::coop_player_colours)
             godot::UtilityFunctions::printerr(godot::String(core::format_diagnostic(diagnostic).c_str()));
@@ -187,9 +192,41 @@ bool LiveSessionView::prepare_head(const vfs::Vfs& filesystem, const std::string
     return true;
 }
 
+// The debug console shows what the player reads: the faction and unit names of the active mod's text database (Text_ID), next to
+// the ids the commands take. Preparation only; a name the database lacks stays empty and the console shows the id.
+void LiveSessionView::prepare_console_names(const vfs::Vfs& filesystem, const data::Catalog& catalog) {
+    console_type_display_.clear();
+    console_faction_display_.clear();
+    data::ui::TextDatabase database;
+    if (auto loaded = data::ui::load_language_text_database(filesystem, "ENGLISH")) database = std::move(loaded.value());
+    data::ui::TextLookup lookup(database);
+    console_unnamed_label_ = data::ui::to_utf8(lookup.text("TEXT_EAWR_CONSOLE_SLOT_UNUSED"));
+    const auto trimmed = [](std::string_view text) {
+        const auto first = text.find_first_not_of(" \t\r\n");
+        return first == std::string_view::npos ? std::string_view{} : text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+    };
+    if (tables_) for (const auto& type : tables_->units) {
+        const auto resolved = catalog.resolve(type.id, data::Category::game_object);
+        if (!resolved) continue;
+        const auto* field = resolved.value().value("Text_ID");
+        if (field == nullptr) continue;
+        const auto key = trimmed(field->value.raw_text);
+        if (key.empty() || !lookup.contains(key)) continue;
+        auto text = data::ui::to_utf8(lookup.text(key));
+        if (text.find_first_not_of(" \t\r\n") != std::string::npos) console_type_display_.emplace(type.id, std::move(text));
+    }
+    if (setup_) for (const auto& player : setup_->players) {
+        const auto faction = player_faction(player.player_id);
+        if (faction.empty()) continue;
+        auto text = ui::faction_display_name(catalog, &lookup, faction);
+        if (text != faction) console_faction_display_.emplace(player.player_id, std::move(text));
+    }
+}
+
 bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catalog& catalog,
                                    const std::string_view map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
                                    std::string& failure) {
+    prepare_console_names(filesystem, catalog);
     // WGT-120 / WHZ-51: use the same authored faction neutrality as combat.
     // Preparation only: neither a literal faction name nor a per-frame scan.
     neutral_model_owners_.clear();

@@ -72,6 +72,13 @@ void test_schema_v2_rejections();
 void test_pan_speed_scale_key();
 void test_input_default_ledger();
 
+// mouse_options_tests.cpp (#9031)
+void test_scroll_scale_is_floored();
+void test_right_button_scroll_option();
+void test_both_buttons_rotate_option();
+void test_absolute_scrolling_option();
+void test_galaxy_mouse_mapping();
+
 // camera_binding_event_tests.cpp
 void test_ambiguous_chords();
 void test_activation_is_atomic();

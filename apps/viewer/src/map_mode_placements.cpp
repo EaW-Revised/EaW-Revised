@@ -426,6 +426,7 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
     terrain_snapshot = std::make_shared<const sim::RenderSnapshot>(0, instances);
     for (const scene::Placement& placement : scene->placements) {
         if (!placement.drawable()) continue;
+        const int selected_lod = scene::placement_mesh_lod(placement, mesh_detail);
         const sim::math::Mat3x4 matrix = source_to_render(placement.transform->matrix);
         Bounds bounds{{1e30F, 1e30F, 1e30F}, {-1e30F, -1e30F, -1e30F}};
         bool drawn = false;
@@ -433,6 +434,7 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
         bool any_skinned = false;
         float sway = 0.0F;
         for (std::size_t index = 0; index < placement.surfaces.size(); ++index) {
+            if (!scene::mesh_lod_selected(scene::mesh_levels(placement.surfaces[index].mesh_name), selected_lod)) continue;
             const auto upload = (*work.uploads).find(std::make_tuple(placement.asset_id, index,
                 work.surface_colour(placement, placement.surfaces[index])));
             if (upload != (*work.uploads).end() && upload->second.pose) any_skinned = true;
@@ -456,6 +458,7 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
             && placement.capture_state == scene::Placement::CaptureState::uncaptured
             && variants != (*work.capture_variants).end() ? cache.model(placement.model_path) : nullptr;
         for (std::size_t index = 0; index < placement.surfaces.size(); ++index) {
+            if (!scene::mesh_lod_selected(scene::mesh_levels(placement.surfaces[index].mesh_name), selected_lod)) continue;
             if (capture_model != nullptr) {
                 const auto& surface = placement.surfaces[index];
                 const auto& mesh = capture_model->meshes[surface.mesh_index];

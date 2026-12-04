@@ -2,8 +2,12 @@
 // and the replay contract that selection never reaches the simulation. The Godot half (events,
 // drag box, brackets) runs in the viewer (tests/presentation/renderer/test_battle_input.py).
 
+#include "eawr/presentation/ui/ping_arrow.hpp"
 #include "eawr/presentation/camera/overview.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/beacon_placement.hpp"
+#include "eawr/presentation/ui/input_routing.hpp"
+#include "eawr/presentation/ui/interface_visibility.hpp"
 #include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/selection.hpp"
@@ -431,6 +435,40 @@ bool battle_key_is(const ui::PlayerSettings& settings, const std::string_view ch
     return found && found->action == action && found->group == group;
 }
 
+void beacon_placement_gate() {
+    // HCB-12a/12f: the local presentation clock starts at arming, not placement.
+    ui::BeaconPlacementGate gate{1.25};
+    const ui::PlayerSettings settings;
+    const auto press_b = [&](ui::InputFocus focus) {
+        const auto key = battle_key(settings, "B");
+        return ui::world_accepts(ui::InputClass::key, focus) && key
+            && key->action == ui::BattleKeyAction::place_beacon && gate.activate(true);
+    };
+    expect(!press_b({false, true}) && !gate.armed, "focused text input cannot arm B");
+    expect(press_b({}) && gate.armed && gate.remaining == 1.25, "B arms and displays the data delay");
+    expect(ui::beacon_cooldown_label(gate.remaining) == 2, "the visible countdown rounds the live gate up");
+    gate.advance(1.5); // Unscaled presentation elapsed time, irrespective of simulation pause or speed.
+    gate.placed();
+    expect(!gate.armed && gate.remaining == 0.0 && press_b({}), "slow placement permits immediate re-arm");
+    gate.advance(0.25);
+    gate.cancel(); // Escape and right click use the same cancellation path.
+    expect(!ui::beacon_cooldown_label(gate.remaining), "a cancelled placement hides the countdown");
+    expect(!gate.armed && gate.remaining == 0.0 && press_b({}), "cancellation clears the gate and permits re-arm");
+    expect(press_b({}) && !gate.armed && gate.remaining == 0.0, "B again cancels and clears the gate");
+    expect(press_b({}), "re-arm after toggle cancellation");
+    gate.advance(0.25);
+    gate.placed();
+    expect(!gate.enabled(true) && gate.remaining == 1.0, "quick placement retains the remaining displayed gate");
+    gate.advance(1.0);
+    expect(gate.enabled(true), "the presentation clock clears the gate while the sim is paused or sped up");
+    const auto authored = sim::math::Fixed::from_raw(sim::math::Fixed::scale * 2);
+    const auto beacon_scale = ui::beacon_display_scale(authored, true);
+    const auto ordinary_scale = ui::beacon_display_scale(authored, false);
+    expect(beacon_scale && beacon_scale->raw() == authored.raw() * ui::beacon_model_scale,
+        "the beacon model applies its documented extension to the authored scale");
+    expect(ordinary_scale && *ordinary_scale == authored, "ordinary models retain the authored scale");
+}
+
 void key_map_battle_keys() {
     using Action = ui::BattleKeyAction;
     const ui::PlayerSettings defaults;
@@ -470,6 +508,66 @@ void key_map_battle_keys() {
     cleared.keys["GROUP_1_SELECT"] = std::string(ui::unbound_key_text);
     expect(!battle_key(cleared, "S") && !battle_key(cleared, "1"), "KM-B2: unbound stop and group 1 press nothing");
     expect(battle_key_is(cleared, "Ctrl+1", Action::group_assign, 1), "the other group 1 rows keep their keys");
+
+    expect(battle_key_is(defaults, "B", Action::place_beacon), "PLACE_BEACON answers on B");
+    ui::PlayerSettings beacon_rebound;
+    beacon_rebound.keys["PLACE_BEACON"] = "F9";
+    expect(battle_key_is(beacon_rebound, "F9", Action::place_beacon) && !battle_key(beacon_rebound, "B"),
+        "rebound beacon answers only on its new chord");
+    beacon_rebound.keys["PLACE_BEACON"] = std::string(ui::unbound_key_text);
+    expect(!battle_key(beacon_rebound, "B") && !battle_key(beacon_rebound, "F9"), "unbound beacon answers on none");
+
+    // TOGGLE_INTERFACE (index 88, owner 12-02): I by default, a rebound key on its new chord only, unbound on none.
+    expect(battle_key_is(defaults, "I", Action::toggle_interface), "TOGGLE_INTERFACE answers on I by default");
+    expect(!battle_key(defaults, "Ctrl+I") && !battle_key(defaults, "Shift+I"), "the toggle's chord is exact");
+    ui::PlayerSettings toggle_rebound;
+    toggle_rebound.keys["TOGGLE_INTERFACE"] = "F9";
+    expect(battle_key_is(toggle_rebound, "F9", Action::toggle_interface) && !battle_key(toggle_rebound, "I"),
+        "rebound TOGGLE_INTERFACE: F9 yes, I no");
+    ui::PlayerSettings toggle_unbound;
+    toggle_unbound.keys["TOGGLE_INTERFACE"] = std::string(ui::unbound_key_text);
+    expect(!battle_key(toggle_unbound, "I"), "KM-B2: an unbound TOGGLE_INTERFACE presses nothing");
+    // KM-S5: two commands on one chord: the lower index fires (ATTACK is 70-ish, below 88).
+    ui::PlayerSettings toggle_collision;
+    toggle_collision.keys["TOGGLE_INTERFACE"] = "A";
+    const auto shared = battle_key(toggle_collision, "A");
+    expect(shared && shared->action == Action::attack, "KM-S5: a chord shared with a lower index goes to the lower index");
+}
+
+// TOGGLE_INTERFACE (ui/interface_visibility.hpp): the command shell shows only when no reason hides it.
+void interface_visibility() {
+    using ui::ShellHideReasons;
+    expect(ui::command_shell_visible({}), "no reason: the shell shows");
+    expect(!ui::command_shell_visible({false, false, true}), "the toggle hides the shell");
+    expect(!ui::command_shell_visible({true, false, false}) && !ui::command_shell_visible({false, true, false}),
+        "overview and cinematic still hide it");
+    // A toggle never un-hides what another reason hides, and leaving that reason restores correctly.
+    ui::InterfaceToggle toggle;
+    expect(!toggle.hidden() && toggle.toggles() == 0, "a battle starts with the interface shown");
+    ShellHideReasons reasons;
+    reasons.overview = true;
+    expect(!ui::command_shell_visible(reasons), "overview on: hidden");
+    reasons.interface_hidden = toggle.toggle();
+    expect(!ui::command_shell_visible(reasons), "overview and toggle: hidden");
+    reasons.interface_hidden = toggle.toggle();
+    expect(!ui::command_shell_visible(reasons), "toggled back while the overview is on: still hidden (never un-hides)");
+    reasons.interface_hidden = toggle.toggle();
+    reasons.overview = false;
+    expect(!ui::command_shell_visible(reasons), "overview left while the toggle holds: still hidden");
+    reasons.interface_hidden = toggle.toggle();
+    expect(ui::command_shell_visible(reasons) && toggle.toggles() == 4, "second press restores; four presses counted");
+    reasons.cinematic = true;
+    reasons.interface_hidden = toggle.toggle();
+    reasons.cinematic = false;
+    expect(!ui::command_shell_visible(reasons), "a movie ended while the toggle holds: still hidden");
+    // The pause menu and a resume do not touch the state; the battle's end resets it.
+    expect(toggle.hidden(), "the state survives anything but the battle's end");
+    toggle.reset();
+    expect(!toggle.hidden() && ui::command_shell_visible({}), "reset at the battle's end shows the interface");
+    // The drawn rule of the console as a pure function; the console itself (focus, keys, Escape gate) is tested by behavior in
+    // tests/presentation/renderer/test_hide_interface.py (HideInterfaceRealWindow).
+    expect(ui::console_visible(true, false) && !ui::console_visible(true, true) && !ui::console_visible(false, false)
+        && !ui::console_visible(false, true), "the console is drawn only while open and the interface is shown");
 }
 
 void control_groups() {
@@ -835,6 +933,20 @@ void right_clicks() {
     using ui::RightClick;
     expect(ui::right_click(OrderMode::none, &own, true) == RightClick::nothing, "no mode: a selected own unit takes no order");
     expect(ui::right_click(OrderMode::none, &ally, false) == RightClick::nothing, "no mode: an ally takes no order");
+    auto neutral_pad = unit(40, 4, false, {0.0F, 0.0F, 0.0F}, std::nullopt);
+    neutral_pad.neutral = true;
+    expect(ui::right_click_target(&neutral_pad, true) == nullptr, "#7192: a click over a neutral map object is the ground order under it");
+    expect(ui::right_click(OrderMode::none, ui::right_click_target(&neutral_pad, true), false) == RightClick::order,
+        "#7192: no mode: a neutral capture point is a move");
+    expect(ui::right_click_target(&neutral_pad, false) == &neutral_pad, "a neutral unit that is no map object stays the pick");
+    auto owned_neutral = unit(41, 4, true, {0.0F, 0.0F, 0.0F}, std::nullopt);
+    owned_neutral.neutral = true;
+    expect(ui::right_click_target(&owned_neutral, true) == &owned_neutral, "an owned neutral-faction object stays the pick");
+    expect(ui::right_click(OrderMode::none, ui::right_click_target(&owned_neutral, true), true) == RightClick::nothing,
+        "a selected owned neutral-faction object still takes no order");
+    neutral_pad.hostile = true;
+    expect(ui::right_click_target(&neutral_pad, true) == &neutral_pad, "a hostile neutral object stays a target");
+    expect(ui::right_click_target(&ally, false) == &ally && ui::right_click_target(nullptr, true) == nullptr, "other picks are unchanged");
     expect(ui::right_click(OrderMode::none, &own, false) == RightClick::order, "no mode: an unselected own unit is a move");
     expect(ui::right_click(OrderMode::none, &enemy, false) == RightClick::order, "no mode: an enemy is an attack");
     expect(ui::right_click(OrderMode::none, nullptr, false) == RightClick::order, "no mode: empty space is a move");
@@ -1845,7 +1957,73 @@ int main() {
     script_unselectable_deselects();
     select_all();
     control_groups();
+    {
+        const auto free = ui::ping_free_view({0, 0, 2560, 1080}, {{0, 900, 2560, 180}});
+        expect(free == ui::PixelRect{0, 0, 2560, 900}, "the command bar is outside the free view");
+        const ui::PixelRect wide = free;
+        const auto east = ui::ping_arrow(wide, {3000, 450});
+        expect(east && east->edge == ui::PingEdge::right && east->position[0] == 2520 && east->position[1] == 450,
+            "ping arrow uses the 21:9 free-view border");
+        expect(!ui::ping_arrow(wide, {1280, 450}), "an on-screen ping has no arrow");
+        const auto west = ui::ping_arrow(wide, {-500, 450});
+        const auto north = ui::ping_arrow(wide, {1280, -500});
+        const auto south = ui::ping_arrow(wide, {1280, 1200});
+        expect(west && west->edge == ui::PingEdge::left && west->position[0] == 40
+            && north && north->edge == ui::PingEdge::top && north->position[1] == 40
+            && south && south->edge == ui::PingEdge::bottom && south->position[1] == 860,
+            "all four inset borders use the free view rather than the whole window");
+        const auto behind = ui::ping_behind_projection(2560, 900, -4, 1);
+        const auto behind_arrow = ui::ping_arrow(wide, {behind[0], behind[1]});
+        expect(behind_arrow && behind_arrow->edge == ui::PingEdge::left,
+            "a behind-camera point projects beyond the border in its screen direction");
+        const auto directly_behind = ui::ping_behind_projection(2560, 900, 0, 0);
+        expect(ui::ping_arrow(wide, {directly_behind[0], directly_behind[1]}).has_value(),
+            "a point directly behind the camera still gets an arrow");
+        if (east) {
+            ui::PingArrowFades fades;
+            const ui::PingBeaconKey old{1, 7, 100}, replacement{1, 8, 101};
+            fades.retain(std::array{old});
+            expect(fades.update(old, east, ui::ping_arrow_fade_seconds).has_value(), "an off-screen beacon fades in");
+            fades.retain(std::array{replacement});
+            expect(!fades.update(replacement, std::nullopt, 0.01).has_value(),
+                "an on-screen replacement cannot inherit the old off-screen arrow");
+            expect(fades.update(replacement, east, ui::ping_arrow_fade_seconds).has_value(), "a replacement can acquire its own arrow");
+            fades.retain(std::span<const ui::PingBeaconKey>{});
+            expect(!fades.update(replacement, std::nullopt, 0.01).has_value(), "expiry drops the arrow without a fade-out");
+        }
+        {
+            ui::PingArrowClick click;
+            const std::array hits{ui::PingArrowHit{{10, 20, 40, 40}, 123, 456}};
+            std::array<float, 2> focused{};
+            int focus_calls = 0, world_orders = 0;
+            const auto focus = [&](float x, float y) { focused = {x, y}; ++focus_calls; };
+            if (!click.handle(true, 25, 30, hits, focus)) ++world_orders;
+            if (!click.handle(false, 500, 500, hits, focus)) ++world_orders;
+            expect(focus_calls == 1 && focused == std::array<float, 2>{123, 456} && world_orders == 0,
+                "arrow press focuses the camera and both press and release bypass world orders");
+            expect(!click.handle(false, 500, 500, hits, focus), "an unrelated release is not consumed");
+        }
+        const auto blocked = ui::ping_free_view({0, 0, 2560, 1080}, {{0, 900, 2560, 180}, {0, 0, 200, 200}});
+        expect(blocked.x >= 200 || blocked.y >= 200, "a second HUD panel is outside the chosen view");
+        std::vector<ui::PingArrow> arrows;
+        if (east) {
+            for (std::size_t i = 0; i < 7; ++i) {
+                auto arrow = *east;
+                arrow.position[1] = static_cast<double>(i) * 100.0;
+                arrows.push_back(arrow);
+            }
+            const auto stacked = ui::stack_ping_arrows(arrows);
+            expect(stacked.size() == 6 && stacked.back().count == 2 && stacked.back().newest == 6,
+                "the seventh arrow merges into the nearest group on a full edge");
+            arrows.resize(2); arrows[1].position[1] = arrows[0].position[1] + 20;
+            const auto close = ui::stack_ping_arrows(arrows);
+            expect(close.size() == 1 && close[0].count == 2 && close[0].newest == 1,
+                "nearby arrows merge and retain the newest ping");
+        }
+    }
     key_map_battle_keys();
+    beacon_placement_gate();
+    interface_visibility();
     overview();
     overview_yaw();
     overview_pan_follows_the_screen();

@@ -87,7 +87,8 @@ def fixture_root(path: pathlib.Path) -> pathlib.Path:
 
 
 def expected_pan_speed(zoom: float) -> float:
-    return 600.0 + (2400.0 - 600.0) * zoom
+    # Held-key rate: maximum 2400 x 0.03 x distance / 100 over the space range 400..1200.
+    return 2400.0 * 0.03 * (400.0 + 800.0 * zoom) * 0.01
 
 
 def run_viewer(root: pathlib.Path, name: str, extra=(), capture=False, unlocked_capture=False, harness=False):

@@ -41,7 +41,11 @@ struct RetailAlias { std::string_view alias, command, argument; unsigned context
 [[nodiscard]] const Command* find_command(const std::vector<Command>& commands, std::string_view name);
 [[nodiscard]] bool permitted(const Command& command, Context context, bool multiplayer, bool host_cheats, unsigned humans);
 
-struct Name { std::string name; std::string display; std::uint64_t id{}; };
+struct Name { std::string name; std::string display; std::uint64_t id{}; bool faction_hint{}; };
+struct FactionHint { std::uint64_t slot{}; std::string display_name; };
+// The caller supplies localized labels, including labels for empty or neutral slots.
+[[nodiscard]] std::vector<Name> faction_hints(const std::vector<FactionHint>& rows);
+[[nodiscard]] std::string faction_echo(const FactionHint& row);
 class NameIndex {
 public:
     virtual ~NameIndex() = default;

@@ -250,8 +250,9 @@ core::Result<void> GalacticWorld::prepare_economy_tokens(const sim::PartitionExe
                 if (std::any_of(force->starting_spawns.begin(), force->starting_spawns.end(), [](const auto& row) { return !row.empty(); })) out.force_available = false;
                 continue;
             }
-            auto selected = account->tech_level;
-            while (selected > 0 && force->starting_spawns[selected].empty()) --selected;
+            // RGC-23: player-wide totals read the owner's exact current tier. Unlike the planet-force estimate there is no
+            // downward fallback to a lower nonempty row, so a tier that authors nothing contributes nothing.
+            const auto selected = account->tech_level;
             for (const auto& spawn : force->starting_spawns[selected]) {
                 if (!spawn.type) continue; // RGC-24: a null entry contributes nothing and does not make the total unavailable
                 const auto* spawned = find(setup_.force_types, spawn.type, [](const auto& row) { return row.type; });

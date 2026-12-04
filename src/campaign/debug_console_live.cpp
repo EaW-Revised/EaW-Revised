@@ -85,6 +85,8 @@ struct Executor {
                     std::any_of(snapshot->routes().begin(), snapshot->routes().end(), [&](const auto& row) { return row.id == actor.id; });
                 if (enemy && !location && !actor.dead && !actor.delete_pending) victims.push_back(actor.id);
             }
+            // RCC-117: each despawn records its own effect before op_victory, so replay applies the same ordered removals.
+            // Preflight above covers known monitor, player and capacity refusals before any removal is recorded.
             for (const auto id : victims) {
                 const auto current = world.snapshot();
                 if (std::none_of(current->actor_records().begin(), current->actor_records().end(), [id](const auto& actor) { return actor.id == id; })) continue;

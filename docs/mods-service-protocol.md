@@ -1,4 +1,4 @@
-# `eawr_mods_service` protocol (`eawr-mods-protocol` 1.14)
+# `eawr_mods_service` protocol (`eawr-mods-protocol` 1.16)
 
 This is the contract between the game repository, which owns `eawr_mods_service` (`apps/mods_service`), and the
 launcher repository, whose Godot manager starts the service and talks to it. The design behind it is
@@ -71,7 +71,7 @@ Members of the request other than these three are ignored.
 
 ## 3. Versioning
 
-- The protocol version is `MAJOR.MINOR`, now **1.14**.
+- The protocol version is `MAJOR.MINOR`, now **1.16**.
   - A minor version only adds: new methods, new optional request members, new result members, new events, new
     error codes. A launcher written for 1.0 works against any 1.x service.
   - A major version may break anything. The service speaks exactly one major version.
@@ -179,6 +179,7 @@ provisional shape; the ticket named builds them and fixes the shape in this file
 | `game.find` | implemented (MM-S1b) | |
 | `mods.changes` | implemented (1.5) | Workshop metadata polling |
 | `mods.discover` | implemented (MM-S1b) | |
+| `mods.startup` | implemented (1.16) | |
 | `chain.resolve` | implemented (MM-S1b) | |
 | `settings.set_builtin_layer` | implemented (protocol 1.8) | |
 | `chain.check` | implemented (MM-S1c, protocol 1.2) | |
@@ -207,7 +208,7 @@ The first request of every session.
 ```json
 {"id": 1, "result": {"protocol": {"major": 1, "minor": 11}, "service_version": "0.1.0",
   "engine_build": "0.1.0+<commit>+gcsync3", "game_release": "0.1.0", "kit_build": "0.1.0 (<7-hex commit>)",
-  "capabilities": ["chain.check", "chain.resolve", "files.page", "game.find", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "profile.delete", "profile.list", "profile.load", "profile.save", "settings.set_builtin_layer", "shutdown"]}}
+  "capabilities": ["chain.check", "chain.resolve", "files.page", "game.find", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "profile.delete", "profile.list", "profile.load", "profile.save", "settings.set_builtin_layer", "shutdown"]}}
 ```
 
 - `protocol`: the version this service speaks.
@@ -276,6 +277,23 @@ An unchanged unrelated item remains installed even when those app-wide hints are
 Discovers installed mods: Steam libraries (Workshop items for the game), the game's `Mods` folder, and manual
 folders the player added. Result: mod records as in the design's "Mod record" (key, kind, name, alias, root,
 role, state, fingerprint, warnings), paged with `cursor`.
+
+### `mods.startup` (1.16)
+
+When `hello` advertises this method, `mods.startup {start:true}` accepts the same discovery-folder inputs as
+`mods.discover` and returns the same paged `{records,warnings,next_cursor}` shape. If a last completed full catalog
+exists for the exact discovery inputs, it is returned immediately with its fingerprints intact while a fresh full
+walk runs in the background. Without a usable previous catalog, the first call performs a full walk before replying.
+Subsequent cursor pages omit `start` and keep the same inputs. The prior snapshot is for display only: launch
+validation, chain checks and content digests wait for a complete fresh walk. A failed or incomplete background walk
+is retried synchronously; if that is incomplete too, these requests fail closed and the old display snapshot remains.
+Finish listing all startup pages before requesting launch validation, so the published generation cannot invalidate
+an in-flight page cursor. Cached display records do not report a ready content digest before the fresh walk.
+
+While this startup mechanism is active, `mods.changes` reports `startup_refreshing` and adds `startup_update:true`
+when a completed refresh differs from the previous catalog. The client fetches that catalog with `mods.startup {}`
+and follows its cursors; the update flag remains until the final page is read. An unchanged catalog causes no UI refresh.
+Ordinary `mods.discover` retains its existing synchronous and `walk_trees` behavior, including for older clients.
 
 ### `chain.resolve` (implemented, MM-S1b)
 
@@ -363,6 +381,12 @@ the profile again when it starts the next game, and the manager locks the profil
 "unreadable": [n, ...]}`: `locked` sorted by profile id, instances ascending, an empty array when nothing is running;
 `unreadable` the instances whose state file could not be read (normally empty). A client written for an earlier 1.x
 service finds the method missing from `capabilities` and treats nothing as locked by the service.
+
+### Protocol 1.15 profile launch option
+
+`profile.save` accepts `profile.launch.skip_intros` as a boolean. It defaults to false when absent;
+`profile.save` and `profile.load` return it when true and omit it when false. A non-boolean is invalid.
+The launcher forwards true as `--eawr-skip-intros` on the next game launch.
 
 ### Protocol 1.1 method details
 
@@ -711,7 +735,7 @@ its fake service. They are never edited by hand (hand-written drafts in the laun
 such, below).
 
 - File: `<name>.jsonl`, UTF-8, one JSON object per line, LF line ends.
-- Line 1 is a meta line: `{"dir": "meta", "msg": {"protocol": "1.14", "recorded_by": "eawr_mods_service"}}`. A
+- Line 1 is a meta line: `{"dir": "meta", "msg": {"protocol": "1.16", "recorded_by": "eawr_mods_service"}}`. A
   hand-written draft has `{"dir": "meta", "msg": {"draft": true, "protocol": "1.0"}}` instead.
 - Every other line is one exchanged message in the order it crossed the pipe:
   - `{"dir": "c2s", "msg": {...}}`: a request the service read;

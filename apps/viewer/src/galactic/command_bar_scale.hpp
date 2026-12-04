@@ -2,6 +2,7 @@
 
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/data/ui/shell_anchors.hpp"
+#include <cstddef>
 #include <string>
 
 namespace eawr::viewer::galactic {
@@ -22,6 +23,24 @@ namespace eawr::viewer::galactic {
 [[nodiscard]] inline float ground_slot_icon_scale(const bool company_pad, const data::ui::CommandBarComponent* style,
     float ui_scale) {
     return company_pad || !style ? ui_scale : command_bar_component_scale(*style, ui_scale);
+}
+// #9397: the ship picture inside a galaxy-map fleet stack is the texture times the viewport scale times the component's
+// `Size` X (the icon scale; 1 when absent or not positive). The stack ellipse keeps the authored `Scale`; the picture does not
+// take it a second time (retail overview frames, Remake stack: the pictures are about twice the size of Scale x Size).
+[[nodiscard]] inline float fleet_ship_image_scale(const data::ui::CommandBarComponent& style, float ui_scale) {
+    const auto size = style.vec2(data::ui::Field::size).value_or(data::ui::Vec2{1.0F, 0.0F});
+    return ui_scale * (size.x > 0 ? size.x : 1.0F);
+}
+// #9397: where a stack's picture (the ship, the landed company's picture, the stealth overlay) sits inside its button: the
+// texture at fleet_ship_image_scale, centred in the button and lifted by `layer_offset` (the component's Offset X, reference
+// pixels) once per stack layer. One rule for the fleet stack and the landed stack.
+struct StackPicture final { float x{}, y{}, width{}, height{}; };
+[[nodiscard]] inline StackPicture stack_picture(const data::ui::CommandBarComponent& style, float ui_scale, float button_width,
+    float button_height, float texture_width, float texture_height, float layer_offset, std::size_t layer) {
+    const float scale = fleet_ship_image_scale(style, ui_scale);
+    const float width = texture_width * scale, height = texture_height * scale;
+    return {(button_width - width) * 0.5F, (button_height - height) * 0.5F - layer_offset * static_cast<float>(layer) * ui_scale,
+        width, height};
 }
 // A face drawn under one pixel on either side is not drawn: a mod hides a button by authoring a Scale of 0.001, and its
 // caption, which is drawn from the same component, goes with it (legacy #8369).

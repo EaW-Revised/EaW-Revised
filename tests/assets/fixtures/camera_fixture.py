@@ -134,15 +134,14 @@ def expected_state(mode: str, zoom: float) -> dict[str, float]:
         pitch = min(max(pitch, float(fields["Pitch_Min"])), float(fields["Pitch_Max"]))
     distance = min(max(distance, distance_min), distance_max)
 
-    normalized = (distance - distance_min) / (distance_max - distance_min)
-    slow = float(SCROLL["Tactical_Min_Scroll_Speed"])
+    # The original's held-key rate: maximum x 0.03 x distance / 100 (the minimum is not part of it).
     fast = float(SCROLL["Tactical_Max_Scroll_Speed"])
     return {
         "zoom": zoom,
         "distance": distance,
         "pitch_degrees": pitch,
         "fov_degrees": float(fields["Fov_Default"]),
-        "pan_speed": slow + (fast - slow) * normalized,
+        "pan_speed": fast * 0.03 * distance * 0.01,
     }
 
 

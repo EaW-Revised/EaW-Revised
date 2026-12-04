@@ -743,6 +743,15 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
         return core::Result<void>::success();
     }
     camera_input::StepIntent consumed = intent.value();
+    // #9031: a non-absolute scroll grab's push is a direction at a strength (the pointer's distance beyond the dead region),
+    // unless a key or the edge already pans.
+    float push_strength = 1.0F;
+    if ((consumed.push_x != 0.0F || consumed.push_y != 0.0F) && consumed.pan_x == 0.0F && consumed.pan_y == 0.0F) {
+        const float length = std::hypot(consumed.push_x, consumed.push_y);
+        consumed.pan_x = consumed.push_x / length;
+        consumed.pan_y = consumed.push_y / length;
+        push_strength = std::min(length, 1.0F);
+    }
     if (overview_view_yaw_) {
         consumed.rotate_units = 0.0F;
         consumed.orbit_pitch_units = 0.0F;
@@ -828,7 +837,8 @@ core::Result<void> MapCameraBridge::step(const float seconds) {
             ? presentation::camera::PanDisplacement{consumed.translate_x, consumed.translate_y}
             : presentation::camera::PanDisplacement{consumed.translate_at_start_x,
                                                     consumed.translate_at_start_y},
-        .pan_speed_scale = adapter_.table()->pan_speed_scale,
+        // #9031: the profile scroll-speed scale (WGUI-140) on the held-key, edge and push scroll; a drag keeps its own scale.
+        .pan_speed_scale = adapter_.table()->pan_speed_scale * adapter_.mouse_options().scroll_scale * push_strength,
         .orbit_pitch_range = orbit_pitch_range(),
         .view_yaw_degrees = overview_view_yaw_,
     };

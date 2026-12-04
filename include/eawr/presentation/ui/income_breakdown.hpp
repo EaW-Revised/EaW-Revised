@@ -21,6 +21,9 @@ namespace eawr::presentation::ui::income_breakdown {
 
 inline constexpr std::string_view path = "Data/XML/RevisedIncomeBreakdown.xml";
 
+// #9399: what the retail income panels print for an income source whose text key is absent or unresolved.
+inline constexpr std::string_view missing_text = "[MISSING]";
+
 using Kind = sim::galactic::PlanetIncomeForecast::Line::Kind;
 
 // GIB-05: `Line Source="..."` names, one per published row kind.
@@ -47,6 +50,8 @@ struct Definition final {
     std::string total{"TEXT_EAWR_INCOME_TOTAL"};
     std::string multiplier{"TEXT_EAWR_INCOME_MULTIPLIER"};
     std::string siphon{"TEXT_EAWR_INCOME_SIPHON"};
+    std::string corruption{"TEXT_EAWR_INCOME_CORRUPTION"};   // #9399: the faction panel's corruption row
+    std::string adjustment{"TEXT_EAWR_INCOME_ADJUSTMENT"};   // #9399: the faction panel's credit multiplier / cap row
     std::vector<ObjectLabel> object_labels;
     bool hide_zero_rows{true};
     bool merge_same_type{true};
@@ -100,7 +105,22 @@ struct Inputs final {
     std::optional<sim::math::Fixed> credit_multiplier;  // only for the view player's own planet
     const Labels* labels{};
     std::string fallback_header;
+    // #9399: the faction-wide panel adds rows of the same label together (the planet panel lists every row).
+    bool sum_same_label{};
+    // #9399: the faction-wide panel's applied income. `corruption` is what the corruption rules add to the planets' own
+    // rows (EconomyForecast::corruption); `applied` is the credits the economy pays per month after the positive
+    // multiplier and the credit cap (EconomyForecast::adjusted_payment, else the gross total). The total row shows
+    // `applied`; the rows then explain the planets, the corruption row and an adjustment row for the rest.
+    std::optional<sim::math::Fixed> corruption;
+    std::optional<sim::math::Fixed> applied;
 };
+
+// #9399: the view player's planets as one: every published row kept in planet order, the totals added. Only the planets
+// `owned` lists (the economy pays a player's own planets; a planet known through intelligence is not income); a null
+// `owned` admits every row. Nullopt when no admitted planet publishes a breakdown or an addition overflows.
+[[nodiscard]] std::optional<sim::galactic::PlanetIncomeForecast> aggregate_planets(
+    std::span<const sim::galactic::PlanetIncomeForecast> planets,
+    const std::vector<sim::galactic::PlanetId>* owned = nullptr);
 
 // GIB-06/07: nullopt when the definition is disabled or the planet has no published breakdown.
 [[nodiscard]] std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs& inputs);

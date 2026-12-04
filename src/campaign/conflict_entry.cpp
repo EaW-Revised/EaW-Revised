@@ -107,7 +107,7 @@ core::Result<ConflictEntry> build_conflict_entry(const ConflictRecord& record,
         if (role == battle::UnitRole::station && (force.type != record.station_type || force.owner != record.defender
             || inputs.tables->find(names.at(type))->kind != units::UnitKind::station))
             return fail<ConflictEntry>("station must retain its selected type and defender owner");
-        selected.push_back({force.owner, names.at(type), role, placement->second.marker, placement->second.garrison_enabled});
+        selected.push_back({force.owner, names.at(type), role, placement->second.marker, placement->second.garrison_enabled, placement->second.escort_object});
         persistent.push_back(force.id);
         placement_by_id.erase(placement);
     }

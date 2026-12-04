@@ -16,6 +16,12 @@ target_compile_features(audio_last_seen_walk_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(audio_last_seen_walk_tests)
 add_test(NAME audio_last_seen_walk_contracts COMMAND audio_last_seen_walk_tests)
 
+add_executable(audio_voice_gain_tests voice_gain_tests.cpp)
+target_link_libraries(audio_voice_gain_tests PRIVATE eawr::presentation)
+target_compile_features(audio_voice_gain_tests PRIVATE cxx_std_20)
+eawr_target_project_warnings(audio_voice_gain_tests)
+add_test(NAME audio_voice_gain_contracts COMMAND audio_voice_gain_tests)
+
 # #1708: sample path forms and WAVE formats on a real VFS; with EAWR_EAW_GAME_ROOT (and
 # EAWR_MOD_AUDIO_ROOTS) the installed FoC and mod samples are counted too.
 add_executable(audio_sample_corpus_tests sample_corpus_tests.cpp)

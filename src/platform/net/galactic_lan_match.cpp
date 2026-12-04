@@ -5,6 +5,8 @@
 #include "eawr/net/desync_monitor.hpp"
 #include "eawr/net/galactic_adapter.hpp"
 #include "eawr/net/lobby_session.hpp"
+#include "eawr/net/match_chat_hub.hpp"
+#include "eawr/sim/tactical/snapshot.hpp"
 #include "galactic_acceptance.hpp"
 #include "lan_diagnostics.hpp"
 #include "eawr/platform/save_agreement_log.hpp"
@@ -45,6 +47,69 @@ std::optional<net::RecoveryDigest> recovery_digest(std::string_view text) {
     }
     return digest;
 }
+
+} // namespace
+
+// A seat that watches the galaxy while a battle plays is a bystander for the chat: its join row says stay_out (the
+// agreed BattleRoleChoice, the same source the viewer's battle_seat_view reads), or, once the child battle runs, no battle
+// player is bound to it (an observer row, or no row at all). Agreed data only, so every peer reaches the same answer.
+bool chat_stays_out(const campaign::GameTick& tick, const sim::SeatId seat) noexcept {
+    if (tick.galaxy) {
+        const auto& control = tick.galaxy->seat_control();
+        if (control && control->battle)
+            for (const auto& join : control->battle->joins)
+                if (join.seat == seat && join.side == sim::galactic::BattleJoinSide::stay_out) return true;
+    }
+    if (!tick.battle) return false;
+    for (const auto& row : tick.battle_seats) if (row.seat == seat) return row.player == 0;
+    return true;
+}
+
+// Roles per peer, from agreed data only (the seat list and the tick), so every peer builds the same table (GC condition 3).
+std::vector<net::ChatRole> galactic_chat_roles(const std::vector<net::PeerSeat>& seats, const campaign::GameTick* tick) {
+    std::vector<net::ChatRole> roles;
+    for (const auto& seat : seats)
+        roles.push_back(!seat.may_submit || (tick && chat_stays_out(*tick, seat.seat)) ? net::ChatRole::bystander : net::ChatRole::player);
+    return roles;
+}
+
+// The live relation of the two peers' players at this tick: one player (co-op) is allied; otherwise the galaxy's
+// ControlRelation; while a child battle runs, its own players_allied for two seated players. Neutral and unknown never ally.
+net::ChatAllianceTable galactic_chat_alliance(const std::vector<net::PeerSeat>& peers, const campaign::GameTick& tick) {
+    net::ChatAllianceTable table(peers.size());
+    if (!tick.galaxy) return table;
+    const auto seats = tick.galaxy->seats();
+    const auto player_of = [&](sim::SeatId seat) -> std::optional<galactic::PlayerId> {
+        for (const auto& row : seats) if (row.seat_id == seat) return row.player;
+        return std::nullopt;
+    };
+    const auto* control = tick.galaxy->control();
+    const auto battle_player = [&](sim::SeatId seat) -> sim::tactical::PlayerId {
+        for (const auto& row : tick.battle_seats) if (row.seat == seat) return row.player;
+        return 0;
+    };
+    for (net::PeerIndex a = 0; a < peers.size(); ++a)
+        for (net::PeerIndex b = a + 1; b < peers.size(); ++b) {
+            bool allied{};
+            const auto left = player_of(peers[a].seat), right = player_of(peers[b].seat);
+            if (left && right) {
+                allied = *left == *right;
+                if (!allied && control) for (const auto& relation : control->relations)
+                    if (relation.allied && ((relation.player == *left && relation.other == *right)
+                        || (relation.player == *right && relation.other == *left))) { allied = true; break; }
+            }
+            if (tick.battle) {
+                // In a battle the battle relation alone decides, for both seats. A seat with no battle player (stay out,
+                // observer, no row) and neutral players are allied to nobody, and there is no fallback to the galaxy.
+                const auto in_a = battle_player(peers[a].seat), in_b = battle_player(peers[b].seat);
+                allied = in_a != 0 && in_b != 0 && sim::tactical::players_allied(tick.battle->players(), in_a, in_b);
+            }
+            table.set(a, b, allied);
+        }
+    return table;
+}
+
+namespace {
 
 // Publish before the view lock is released, including early returns. Only pause notice inputs invalidate the cache;
 // ordinary ticks, waiting notices and speed events do not. A reader seeing the revision can then take its snapshot.
@@ -129,6 +194,7 @@ public:
     }
 
     ~State() {
+        if (chat_) { chat_->detach(); net::ActiveMatchChat::retire(chat_.get()); }
         if (recovery_publication_) recovery_publication_->result.set_value(net::GalacticRecoveryRefusal::unavailable);
         if (recovery_begin_) recovery_begin_->result.set_value(net::GalacticRecoveryRefusal::unavailable);
         if (recovery_incident_ && recovery_incident_->result) recovery_incident_->result->set_value(net::GalacticRecoveryRefusal::unavailable);
@@ -138,6 +204,7 @@ public:
 
     void configure_recovery_restore(net::GalacticRecoveryWorker::Restore restore) { options_.recovery_restore = std::move(restore); }
 
+    std::shared_ptr<net::MatchChatHub> chat_hub() const { const std::lock_guard lock(chat_mutex_); return chat_; }
     [[nodiscard]] sim::SeatId local_seat() const {
         return transport_.self() < options_.seats.size() ? options_.seats[transport_.self()].seat : sim::SeatId{};
     }
@@ -167,6 +234,7 @@ public:
             if (auto opened = open(context); !opened) return end_with_failure(opened.error());
         }
         attach_recovery_receiver(); recovery_now_ = now;
+        chat_service(nullptr, now);
         const bool private_candidate = recovery_incident_ && (transport_.self() == recovery_incident_->target
             || recovery_incident_->local_published || recovery_incident_->commit_seen);
         const bool published = recovery_incident_ && recovery_incident_->local_published;
@@ -329,6 +397,7 @@ public:
             tick = adapter_->take_tick();
             if (!tick) return end_with_failure(make_diagnostic(net::session_errors::simulation,
                 "the galaxy adapter completed a tick without publishing it"));
+            chat_service(&*tick, now);
             for (const auto& event : tick->save_events) {
                 if (event.kind != galactic::GalacticEventKind::save_requested) continue;
                 // Any human seat may request a save. One barrier runs at a time: a request that lands while another is
@@ -621,6 +690,7 @@ private:
         recovery_session_ = std::move(session); recovery_adapter_ = std::move(owned_adapter);
         recovery_gate_ = std::move(gate); recovery_monitor_ = std::move(monitor);
         session_ = recovery_session_.get(); adapter_ = recovery_adapter_.get(); monitor_ = recovery_monitor_.get();
+        chat_resync(recovery_now_); // rebind and refresh roles and alliance now, before the replacement's first pump
         attach_recovery_receiver();
         recovery_log_ = std::move(retained); lineage_ = package.frontier.lineage;
         failed_.reset(); recovery_listening_ = false; recovery_auto_attempts_ = 0;
@@ -834,6 +904,53 @@ private:
         view_.net_poll_gap_ms = session_->max_poll_gap_ms();
     }
 
+    // Simulation thread, once per drive. Out of sim: reads the agreed tick, writes only the hub.
+    void chat_service(const campaign::GameTick* tick, std::uint64_t now) {
+        if (!session_ || options_.seats.size() < 2 || transport_.self() >= options_.seats.size()) return;
+        if (!chat_) {
+            net::MatchChatHub::Options hub;
+            hub.self = transport_.self();
+            hub.host = 0; // peer zero offers the setup and hosts the room
+            hub.roles = galactic_chat_roles(options_.seats, nullptr);
+            for (net::PeerIndex peer = 0; peer < options_.seats.size(); ++peer)
+                hub.seats.push_back(peer < options_.chat_labels.size() && !options_.chat_labels[peer].name.empty()
+                    ? options_.chat_labels[peer] : net::ChatSeatLabel{"Player " + std::to_string(peer + 1), peer});
+            const std::lock_guard lock(chat_mutex_);
+            chat_ = std::make_shared<net::MatchChatHub>(std::move(hub));
+        }
+        if (tick) {
+            chat_->set_roles(galactic_chat_roles(options_.seats, tick));
+            chat_->set_alliance(galactic_chat_alliance(options_.seats, *tick)); // the live relation, every completed tick
+        }
+        if (chat_session_ != session_) {
+            chat_->attach(*session_, now); // the new core's transport and handler; the old session's chat handler goes quiet
+            chat_session_ = session_;
+            net::ActiveMatchChat::publish(chat_);
+        }
+        chat_->pump(now);
+    }
+    // The replacement core after a recovery: the agreed state of the recovered game is read directly (the same rows a
+    // completed tick carries), so the hub is bound to the new session and holds the recovered alliance and roles before the
+    // replacement pumps once (GC 12-02). Out of sim: reads the game, writes only the hub.
+    void chat_resync(std::uint64_t now) {
+        chat_session_ = nullptr;
+        if (!chat_ || !session_ || !adapter_) { return; }
+        campaign::GameTick view;
+        const auto& game = adapter_->game();
+        view.galaxy = game.galaxy().snapshot();
+        if (const auto* battle = game.battle()) view.battle = battle->snapshot();
+        if (const auto* conflict = game.conflict(); conflict && view.battle) view.battle_seats = conflict->seats;
+        chat_->set_roles(galactic_chat_roles(options_.seats, &view));
+        chat_->set_alliance(galactic_chat_alliance(options_.seats, view));
+        chat_->attach(*session_, now);
+        chat_session_ = session_;
+    }
+    void chat_departed(sim::SeatId seat) {
+        if (!chat_) return;
+        for (net::PeerIndex peer = 0; peer < options_.seats.size(); ++peer)
+            if (options_.seats[peer].seat == seat) chat_->depart(peer);
+    }
+
     void refresh(const net::PumpResult& pumped, bool due, std::uint64_t now) {
         const std::lock_guard lock(mutex_);
         const PauseNoticePublication publish_pause(view_, pause_notice_revision_);
@@ -852,6 +969,7 @@ private:
                 view_.recovery_anchor.reset();
             }
             view_.departed.push_back(event.key.seat);
+            chat_departed(event.key.seat);
             (event.reason == net::DepartureReason::quit ? view_.departed_quit : view_.departed_lost).push_back(event.key.seat);
             if (event.key.seat == local_seat()) {
                 view_.phase = GalacticLanPhase::ended;
@@ -979,6 +1097,11 @@ private:
     net::DesyncMonitor* monitor_{};
     net::GalacticSessionAdapter* adapter_{};
     net::LockstepSession* session_{};
+    // Chat (#9181). The hub lives as long as the match; chat_session_ is the session it is chained into (null forces a
+    // re-attach after a recovery swapped the core).
+    std::shared_ptr<net::MatchChatHub> chat_;
+    net::LockstepSession* chat_session_{};
+    mutable std::mutex chat_mutex_; // guards the one assignment of chat_ against chat_hub() readers
     std::vector<net::PeerIndex> wait_peers_;
     std::uint64_t wait_since_{};
 };
@@ -1027,6 +1150,7 @@ GalacticLanView GalacticLanMatch::view() const { return state_->view(); }
 std::uint64_t GalacticLanMatch::clock_events() const noexcept { return state_->clock_events(); }
 std::uint64_t GalacticLanMatch::pause_notice_revision() const noexcept { return state_->pause_notice_revision(); }
 sim::SeatId GalacticLanMatch::local_seat() const { return state_->local_seat(); }
+std::shared_ptr<net::MatchChatHub> GalacticLanMatch::chat_hub() const { return state_->chat_hub(); }
 void GalacticLanMatch::configure_recovery_restore(net::GalacticRecoveryWorker::Restore restore) {
     state_->configure_recovery_restore(std::move(restore));
 }

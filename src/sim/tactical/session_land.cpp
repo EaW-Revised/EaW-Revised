@@ -268,12 +268,6 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
 }
 
 core::Result<void> TacticalSession::Impl::initialize_land(const TacticalContent& source) {
-    if (land_origin_muzzle) for (auto& profile : combat.profiles) for (auto& weapon : profile.weapons) {
-        if (weapon.hardpoint != object_weapon) continue;
-        // Q5: authored damage/aim remain effective; animated muzzle poses have no land provider yet.
-        weapon.muzzles.clear(); weapon.fire_a = {}; weapon.fire_b = {}; weapon.has_fire_b = false;
-        weapon.fire_axes.reset();
-    }
     // Member IDs start above the final setup root; enforce that local precondition
     // before allocating even though ordinary setup validation also checks it.
     EntityId previous{};
@@ -464,11 +458,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     std::vector<PlayerCommand> economy_commands;
     // V-20: a reveal-all names a recipient and no unit. The recipients, in command order, are applied to the fog below at the
     // same point the shared service applies them (before the grids are serviced), and the order is accepted in the events.
-    std::vector<PlayerId> pending_reveals;
+    std::vector<FogRevealChange> pending_reveals;
     std::vector<Event> reveal_events;
     for (auto command = pending.begin(); command != pending.end() && command->first.tick == tick;) {
         if (const auto* reveal = std::get_if<RevealAllPayload>(&command->second.payload)) {
-            pending_reveals.push_back(reveal->player);
+            pending_reveals.push_back({reveal->player, reveal->restore});
             reveal_events.push_back(Event{tick, EventKind::order_accepted, command->first.player_id, command->first.sequence,
                 invalid_entity_id, OrderKind::reveal_all});
             executed.push_back(command->second);
@@ -550,14 +544,13 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 auto snap_mask = base.mask;
                 for (const auto member : eligible) snap_mask &= land->requests.at(member).mask;
                 if (!land_is_authored_class(land->occupancy.terrain(), snap_mask)) snap_mask = base.mask;
-                const auto zones = LandZones::build(land->occupancy, snap_mask);
-                LandPlacementQuery query;
-                query.mask = snap_mask; query.from = first->position;
-                query.desired = {group_move->destination.x, group_move->destination.y}; query.radius = base.radius;
-                query.zones = &zones;
-                const auto placement = land_find_open_position(land->occupancy, query);
-                if (placement.status != LandPlacementStatus::none) {
-                    auto plans = session_detail::plan_land_group_move(*land, eligible, placement.position, ranges);
+                const std::array masks{snap_mask};
+                land->destination_zones.prepare(land->occupancy, masks);
+                const auto& zones = *land->destination_zones.find(snap_mask);
+                const auto placement = land_nearest_zone_position(land->occupancy, zones, first->position,
+                    {group_move->destination.x, group_move->destination.y});
+                if (placement) {
+                    auto plans = session_detail::plan_land_group_move(*land, eligible, *placement, ranges);
                     if (plans) {
                         group_plans = std::move(*plans);
                         for (const auto& plan : group_plans) group_leads.push_back(plan.lead);
@@ -654,16 +647,23 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             const auto anchor = move && !in_formation ? land->movement.bounded_splice_anchor(index) : std::nullopt;
             if (move && !in_formation) {
                 request.start = anchor ? *anchor : squad->position;
-                LandPlacementQuery query;
-                query.mask = request.mask; query.from = request.start;
-                query.desired = {move->destination.x, move->destination.y}; query.radius = request.radius;
-                const auto placement = land_find_open_position(land->occupancy, query);
-                if (placement.status == LandPlacementStatus::none) {
+                const std::array masks{request.mask};
+                land->destination_zones.prepare(land->occupancy, masks);
+                const auto& zones = *land->destination_zones.find(request.mask);
+                const auto placement = land_nearest_zone_position(land->occupancy, zones, request.start,
+                    {move->destination.x, move->destination.y});
+                if (!placement) {
                     diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
-                        "land move has no legal destination within placement tries"));
+                        "land move has no legal destination in the reachable zone"));
                     continue;
                 }
-                request.end = placement.position;
+                request.end = *placement;
+                // LMF-03..05: a one-squad ground formation also places its box around occupied bodies.
+                if (!squad->generic_team && land->content.formation.authored) {
+                    const std::array single{id};
+                    const auto plans = session_detail::plan_land_group_move(*land, single, *placement, {});
+                    if (plans && !plans->empty()) request.end = plans->front().destination;
+                }
             }
             // A refused replacement leaves the current tracker and any pending search intact.
             if (anchor) land->movement.cut_splice_anchor(index, *anchor);
@@ -732,7 +732,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         for (auto& [id, search] : land->searches) { static_cast<void>(id); land->search_order.push_back(&search); }
         LandPathAdmission admission(land_session_path_budget, 1);
         admission.begin_frame(tick);
-        auto slices = land->scheduler.run(executor, land->search_order, admission, land_session_path_slice);
+        // One search alone may use the whole tick's budget; several share it equally (never below the base slice). The
+        // choice depends on the number of pending searches only, so it is the same on any worker count.
+        const auto pending = std::max<std::uint64_t>(land->search_order.size(), 1);
+        const auto slice = std::clamp<std::uint64_t>(land_session_path_budget / pending, land_session_path_slice, land_session_path_budget);
+        auto slices = land->scheduler.run(executor, land->search_order, admission, slice);
         if (!slices) return core::Result<TacticalTick>::failure(slices.error());
         for (auto search = land->searches.begin(); search != land->searches.end();) {
             if (!LandPathService::ended(search->second)) { ++search; continue; }
@@ -921,8 +925,8 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (auto shown = phases.land_fire_flashes(sensing.value(), combat_events, flashes); !shown)
             return core::Result<TacticalTick>::failure(shown.error());
         auto next = *fog;
-        for (const auto player : pending_reveals) {
-            if (auto revealed = next.reveal_all(player, executor); !revealed)
+        for (const auto& change : pending_reveals) {
+            if (auto revealed = next.apply_reveal(change, executor); !revealed)
                 return core::Result<TacticalTick>::failure(revealed.error());
         }
         if (auto advanced = next.advance(tick, true, revealers(sensing.value(), states), executor, flashes); !advanced)

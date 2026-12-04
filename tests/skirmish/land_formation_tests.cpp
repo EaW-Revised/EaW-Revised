@@ -89,6 +89,16 @@ std::vector<LandFormationPlan> formations_for(const Field& field, const std::vec
 }
 
 void planner_contracts() {
+    std::vector<std::string> terrain_edge(28, std::string(32, '.'));
+    terrain_edge[12][16] = '#';
+    const auto edge_field = make_field(terrain_edge);
+    auto wide_team = object(11, 100, 240, true);
+    wide_team.half_forward = wide_team.half_side = whole(28);
+    const auto edge_click = at(300, 240);
+    const auto edge_plans = formations_for(edge_field, {wide_team}, {}, edge_click);
+    expect(edge_plans.size() == 1 && edge_plans.front().destination == edge_click,
+        "a team keeps an open click with blocked ground under its outer box");
+
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     const auto click = at(500, 400);
     // Four vehicles close together are one formation with four distinct slots.
@@ -322,6 +332,78 @@ bool slots_distinct(const TacticalSession& session, const std::vector<sim::Entit
     return true;
 }
 
+void single_squad_blocked_terrain_destination() {
+    std::vector<std::string> terrain(50, std::string(50, '.'));
+    terrain[12][16] = '#';
+    const auto field = make_field(terrain);
+    const auto click = centre(16, 12);
+    expect(!field.occupancy.admits(16, 12, walker), "the order targets a genuinely blocked cell");
+    auto session = take(TacticalSession::create(setup(100, 100), content(field.terrain)));
+    const auto id = squads_of(session, 1, true).front();
+    must(session.submit({{0, 1, 1}, {id}, MovePayload{{click.x, click.y, {}}}}));
+    sim::InlineExecutor executor;
+    std::optional<sim::math::Vec2> end;
+    for (int tick = 0; tick < 1600 && !end; ++tick) {
+        static_cast<void>(take(session.step(executor)));
+        const auto& route = squad_of(session, id).path.nodes;
+        if (!route.empty()) end = route.back();
+    }
+    expect(end.has_value(), "a single squad finds a destination beside the blocked click");
+    if (end) {
+        const auto x = land_cell_of(end->x, whole(20), field.columns);
+        const auto y = land_cell_of(end->y, whole(20), field.rows);
+        expect(*end != click && x && y && field.occupancy.admits(*x, *y, walker),
+            "the installed squad route ends on legal ground outside the clicked cell");
+    }
+}
+
+void single_squad_building_destination() {
+    auto field = make_field(std::vector<std::string>(50, std::string(50, '.')));
+    auto rules = content(field.terrain);
+    auto input = setup(100, 100);
+    UnitState pad; pad.entity_id = 6; pad.type_id = 15; pad.owner = 1;
+    pad.position = {whole(400), whole(400), {}};
+    pad.rotation = {Fixed{}, Fixed{}, Fixed{}, whole(1)};
+    input.units.push_back(pad);
+    rules.land.static_objects.push_back(pad.type_id);
+    LandOccupation occupation; occupation.object = pad.entity_id;
+    rules.land.occupations.push_back(occupation);
+    rules.land.pad_bodies.push_back({pad.type_id, whole(30), whole(30), units::LandCollisionGroup::build_pad});
+    auto session = take(TacticalSession::create(input, rules));
+    expect(session.land_movement()->pads().size() == 1, "the occupied pad body is present before the first order");
+    const auto id = squads_of(session, 1, true).front();
+    must(session.submit({{0, 1, 1}, {id}, MovePayload{pad.position}}));
+    sim::InlineExecutor executor;
+    std::optional<sim::math::Vec2> end;
+    for (int tick = 0; tick < 1600; ++tick) {
+        static_cast<void>(take(session.step(executor)));
+        const auto& squad = squad_of(session, id);
+        if (!squad.path.nodes.empty()) end = squad.path.nodes.back();
+    }
+    expect(end.has_value(), "a single squad installs a route when ordered onto a building");
+    if (end) expect(end->x < whole(370) || end->x > whole(430) || end->y < whole(370) || end->y > whole(430),
+        "the route ends outside the occupied pad body");
+
+    auto group = take(TacticalSession::create(input, rules));
+    auto ids = squads_of(group, 1, true);
+    ids.resize(2);
+    must(group.submit({{0, 1, 1}, ids, MovePayload{pad.position}}));
+    std::map<sim::EntityId, sim::math::Vec2> ends;
+    for (int tick = 0; tick < 1600; ++tick) {
+        static_cast<void>(take(group.step(executor)));
+        for (const auto member : ids) {
+            const auto& squad = squad_of(group, member);
+            if (!squad.path.nodes.empty()) ends[member] = squad.path.nodes.back();
+        }
+    }
+    expect(ends.size() == ids.size(), "both squads install routes when ordered onto a building");
+    for (const auto& [member, point] : ends) {
+        static_cast<void>(member);
+        expect(point.x < whole(370) || point.x > whole(430) || point.y < whole(370) || point.y > whole(430),
+            "each group route ends outside the occupied pad body");
+    }
+}
+
 // Diagnostics for the pool log (stdout of the test): where each squad stands, what it does and which formation it names.
 void describe(const TacticalSession& session, const std::vector<sim::EntityId>& ids, const char* label) {
     std::cerr << "diag " << label << " tick=" << session.completed_tick() << '\n';
@@ -410,6 +492,18 @@ void formation_prepass_contracts() {
     must(session_detail::prepare_land_formation_speeds(land, executor));
     expect(land.movement.squads().size() == 1 && land.formation_speeds.size() == 1
         && land.formation_speeds[0] == whole(40), "formation continues at the surviving member's speed after death");
+
+    // #5163: a member whose own path no longer matches the shared route (another order or a late re-search replaced it) leaves the
+    // formation; the tick does not fail with EAWR-MATH-0001 and the other member keeps walking.
+    configure(100, 140);
+    auto replaced = land.movement.checkpoint();
+    replaced.squads[1].path.nodes = {at(140, 200), at(700, 200), at(1400, 200)};
+    land.movement = LandMovement::from_checkpoint(std::move(replaced)).value();
+    must(session_detail::prepare_land_formation_speeds(land, executor));
+    expect(land.walking_formations.size() == 1 && land.walking_formations.begin()->second.slots.size() == 1
+        && land.walking_formations.begin()->second.slots.front().slot.id == 100,
+        "a member with a replaced path is released from the formation");
+    expect(land.formation_speeds.size() == 2 && !land.formation_speeds[1], "the released member takes no formation speed");
 }
 
 void mixed_speed_contracts() {
@@ -963,7 +1057,7 @@ void digest_contracts() {
 
 int main() {
     try {
-        formation_speed_contracts(); planner_contracts(); squeeze_contracts(); formation_prepass_contracts(); mixed_speed_contracts(); mixed_speed_corner_contracts(); mixed_speed_hairpin_contracts(); generic_team_speed_contracts(); session_contracts(); narrow_gap_contracts(); comparison_contracts(); pending_contracts(); refused_contracts(); reorder_pending_contracts(); digest_contracts();
+        formation_speed_contracts(); planner_contracts(); squeeze_contracts(); formation_prepass_contracts(); mixed_speed_contracts(); mixed_speed_corner_contracts(); mixed_speed_hairpin_contracts(); generic_team_speed_contracts(); session_contracts(); single_squad_blocked_terrain_destination(); single_squad_building_destination(); narrow_gap_contracts(); comparison_contracts(); pending_contracts(); refused_contracts(); reorder_pending_contracts(); digest_contracts();
         return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

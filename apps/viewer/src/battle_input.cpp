@@ -72,7 +72,7 @@ void BattleInput::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
     hero_catalog_ = &catalog;
     heroes_tables_ = nullptr;
     cursor_.prepare(filesystem);
-    beacon_delay_ = ui::beacon_place_delay(filesystem);
+    beacon_gate_.delay = ui::beacon_place_delay(filesystem);
     // O-2: use the authored prop through the ordinary XML/model/material path.
     // The identity selects the UI prop; its model, scale and textures remain moddable.
     if (live.land_terrain() == nullptr && catalog.find("Space_Movement_Compass", data::Category::game_object)) {
@@ -100,7 +100,7 @@ void BattleInput::hide_compass() noexcept {
 
 void BattleInput::compass_frame(const LiveSessionView& live) {
     if (!compass_population_ || !compass_renderer_) return;
-    if (!right_start_) { if (compass_drawn_) hide_compass(); return; }
+    if (!right_start_ || saved_right_button_scroll()) { if (compass_drawn_) hide_compass(); return; } // #9031: scroll tracking, no compass
     const auto* input = live.order_input();
     const bool ships = !selection_.empty() && std::none_of(units_.begin(), units_.end(), [&](const auto& unit) {
         return selection_.contains(unit.entity) && unit.part != sim::invalid_entity_id;
@@ -110,7 +110,7 @@ void BattleInput::compass_frame(const LiveSessionView& live) {
     // O-4: Ctrl on the selected ship still turns in place. Armed Move ignores Ctrl.
     const bool heading_order = mode == ui::OrderMode::move || !right_modifiers_.ctrl
         || (right_press_on_selected_ && !right_modifiers_.alt);
-    const bool available = heading_order && ships && right_press_allows_compass_ && !right_double_click_ && !placing_ && !beacon_targeting_
+    const bool available = heading_order && ships && right_press_allows_compass_ && !right_double_click_ && !placing_ && !beacon_gate_.armed
         && !ability_target_ && !special_target_source_
         && (mode == ui::OrderMode::none || mode == ui::OrderMode::move);
     if (!available || !pointer_ || !ui::compass_visible(right_start_, *pointer_, right_held_seconds_,
@@ -381,9 +381,8 @@ bool BattleInput::gift_click(const sim::SeatId recipient, LiveSessionView& live)
 }
 
 bool BattleInput::beacon_click(LiveSessionView& live) {
-    if (beacon_targeting_) {
-        beacon_targeting_ = false;
-        beacon_remaining_ = 0;
+    if (beacon_gate_.armed) {
+        static_cast<void>(beacon_gate_.activate(live.beacon_available()));
         note("beacon placement cancelled by button");
         return true;
     }
@@ -394,14 +393,13 @@ bool BattleInput::beacon_click(LiveSessionView& live) {
     if (auto* orders = live.order_input()) orders->cancel_mode();
     left_.reset();
     ignore_left_release_ = false;
-    beacon_targeting_ = true;
-    beacon_remaining_ = *beacon_delay_;
+    static_cast<void>(beacon_gate_.activate(live.beacon_available()));
     note("beacon: pick a position");
     return true;
 }
 
 void BattleInput::cancel() noexcept {
-    beacon_targeting_ = false;
+    beacon_gate_.cancel();
     placing_.reset();
     left_.reset();
     right_start_.reset();
@@ -653,7 +651,7 @@ void BattleInput::frame(LiveSessionView& live, const BattleScene& population, Ba
 
 void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& space,
     const double delta, const bool capture) {
-    beacon_remaining_ = std::max(0.0, beacon_remaining_ - std::max(delta, 0.0));
+    beacon_gate_.advance(delta);
     if (right_start_) right_held_seconds_ += std::max(delta, 0.0);
     compass_frame(live);
     ui::CursorInput input;
@@ -709,7 +707,7 @@ void BattleInput::cursor_frame(const LiveSessionView& live, const BattleCamera& 
     }
     input.placing = placing_.has_value();
     input.placement_valid = live.placement_valid();
-    const std::string_view id = beacon_targeting_ && !input.hud ? "POINTER_PLACE_BEACON" : ui::battle_cursor(input);
+    const std::string_view id = beacon_gate_.armed && !input.hud ? "POINTER_PLACE_BEACON" : ui::battle_cursor(input);
     const std::string_view hover = input.hud ? std::string_view("hud") : std::string_view(cursor_hover_);
     cursor_history_.record(live.shown_frames(), id, hover);
     cursor_.update(id, delta);

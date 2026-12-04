@@ -1,12 +1,4 @@
-"""#8803: the players list of the multiplayer galaxy map (button, Ctrl+P, kit panel), on a real GPU viewer.
-
-The galactic preview has no multiplayer match, so these cases use the capture fixture `--eawr-galactic-roster-fixture N` (N made-up
-players: long names, every state). The rows of a real match (admitted seats, lobby names, departures) are the contract of
-`net_galactic_lan_hud_contracts`; this case checks what only a viewer can: the list is closed at the start, the button and Ctrl+P open
-and close it, the panel is drawn (not just built), the button has four distinct looks, and a map with no match has no list.
-Each run saves its captures under EAWR_EYE_OUT (default: the run's temporary directory) as the eye sheet:
-closed.png, hover.png, pressed.png, open.png, closed-again.png, open-again.png, disabled.png, no-match.png.
-"""
+"""Exercise the mapped player list key on a GPU viewer."""
 import hashlib
 import os
 import pathlib
@@ -20,43 +12,31 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 RUNTIME = bool(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"))
 GAME_ROOT = os.environ.get("EAWR_EAW_GAME_ROOT")
 CAMPAIGN = "Sandbox_Equal_Footing_Underworld"
+MOD_CAMPAIGN = "GC_Mini_Web_Way_Imperial"  # a campaign of the Remake mod (Data/XML/Campaigns_Imperial_Web_Way_2Lite.xml)
 WIDTH, HEIGHT = 1280, 720
 BUTTON = "GalacticLanRosterButton"
 PANEL = "GalacticLanRosterPanel"
 
 
 def driver(steps, out_dir, quit_at):
-    """steps: (seconds, action, arg). Actions: shot (png name), motion (node), down (node), up (node), ctrl_p, state (file name)."""
+    """steps: (seconds, action, arg). Actions: shot (png name), player_key, state (file name)."""
     flags = "".join("var done_%d = false\n" % i for i in range(len(steps)))
     body = []
     for i, (at, action, arg) in enumerate(steps):
         head = "    if elapsed > %s and not done_%d:\n        done_%d = true\n" % (at, i, i)
         if action == "shot":
             body.append(head + '        root.get_texture().get_image().save_png("%s/%s")\n' % (out_dir, arg))
-        elif action in ("motion", "down", "up"):
-            lines = ('        var node = root.find_child("%s", true, false)\n'
-                     '        if node != null:\n'
-                     '            var at = node.get_global_rect().get_center()\n'
-                     '            var motion = InputEventMouseMotion.new()\n'
-                     '            motion.position = at\n'
-                     '            motion.global_position = at\n'
-                     '            Input.parse_input_event(motion)\n') % BUTTON
-            if action != "motion":
-                lines += ('            var event = InputEventMouseButton.new()\n'
-                          '            event.position = at\n'
-                          '            event.global_position = at\n'
-                          '            event.button_index = MOUSE_BUTTON_LEFT\n'
-                          '            event.pressed = %s\n'
-                          '            Input.parse_input_event(event)\n') % ("true" if action == "down" else "false")
-            body.append(head + lines)
-        elif action == "ctrl_p":
+        elif action == "size":
+            body.append(head + ('        var file = FileAccess.open("%s/%s", FileAccess.WRITE)\n'
+                                '        file.store_string(str(root.size) + " window:" + str(DisplayServer.window_get_size()))\n'
+                                '        file.close()\n') % (out_dir, arg))
+        elif action == "player_key":
             body.append(head + ('        for pressed in [true, false]:\n'
                                 '            var event = InputEventKey.new()\n'
-                                '            event.keycode = KEY_P\n'
-                                '            event.physical_keycode = KEY_P\n'
-                                '            event.ctrl_pressed = true\n'
+                                '            event.keycode = KEY_%s\n'
+                                '            event.physical_keycode = KEY_%s\n'
                                 '            event.pressed = pressed\n'
-                                '            Input.parse_input_event(event)\n'))
+                                '            Input.parse_input_event(event)\n') % (arg or 'P', arg or 'P'))
         elif action == "state":
             body.append(head + ('        var file = FileAccess.open("%s/%s", FileAccess.WRITE)\n'
                                 '        var button = root.find_child("%s", true, false)\n'
@@ -84,15 +64,15 @@ func _process(delta):
 
 @unittest.skipUnless(RUNTIME and GAME_ROOT and os.environ.get("EAWR_GODOT_EXECUTABLE"), "requires the GPU route and installed FoC data")
 class GalacticLanRosterRuntime(unittest.TestCase):
-    def run_viewer(self, steps, quit_at, extra, sheet=None):
+    def run_viewer(self, steps, quit_at, extra, sheet=None, bindings="", size=(WIDTH, HEIGHT), campaign=CAMPAIGN):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-lan-roster-"))
         script = directory / "driver.gd"
         script.write_text(driver(steps, directory.as_posix(), quit_at), encoding="utf-8")
         settings = directory / "settings.txt"
-        settings.write_text("eawr-settings 1\n", encoding="utf-8")
-        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%dx%d" % (WIDTH, HEIGHT), "--path",
+        settings.write_text("eawr-settings 1\n" + bindings, encoding="utf-8")
+        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%dx%d" % size, "--path",
                    str(ROOT / "apps/viewer/project"), "--script", str(script), "--",
-                   "--eawr-galactic", CAMPAIGN, "--eawr-game-root", GAME_ROOT, "--eawr-report", str(directory / "report.json"),
+                   "--eawr-galactic", campaign, "--eawr-game-root", GAME_ROOT, "--eawr-report", str(directory / "report.json"),
                    "--eawr-settings-file", str(settings), "--eawr-galactic-paused", "no", "--eawr-galactic-dismiss-story", "yes", *extra]
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
         log = result.stdout + result.stderr
@@ -113,52 +93,52 @@ class GalacticLanRosterRuntime(unittest.TestCase):
     def sha(directory, name):
         return hashlib.sha256((directory / name).read_bytes()).hexdigest()
 
-    def test_button_and_ctrl_p_open_and_close_the_list_and_the_button_has_four_looks(self):
-        steps = [(15.0, "shot", "closed.png"), (15.2, "state", "state-closed.txt"),
-                 (16.0, "motion", ""), (17.0, "shot", "hover.png"),
-                 (18.0, "down", ""), (19.0, "shot", "pressed.png"),
-                 (20.0, "up", ""), (22.0, "shot", "open.png"), (22.2, "state", "state-open.txt"),
-                 (23.0, "ctrl_p", ""), (25.0, "shot", "closed-again.png"), (25.2, "state", "state-closed-again.txt"),
-                 (26.0, "ctrl_p", ""), (28.0, "shot", "open-again.png"), (28.2, "state", "state-open-again.txt")]
-        directory, log = self.run_viewer(steps, 30.0, ("--eawr-galactic-roster-fixture", "8"), "fixture8")
-        states = [(directory / ("state-%s.txt" % name)).read_text(encoding="utf-8")
-                  for name in ("closed", "open", "closed-again", "open-again")]
-        self.assertEqual(states[0], "button:yes disabled:no panel:no", "the list is closed when the map opens")
-        self.assertEqual(states[1], "button:yes disabled:no panel:yes", "the button opens the list")
-        self.assertEqual(states[2], "button:yes disabled:no panel:no", "Ctrl+P closes it")
-        self.assertEqual(states[3], "button:yes disabled:no panel:yes", "Ctrl+P opens it again")
-        lines = re.findall(r"EAWR galactic roster: (open|closed) rows=(\d+) (.*)", log)
-        self.assertEqual([line[0] for line in lines], ["closed", "open", "closed", "open"], log[-3000:])
-        self.assertTrue(all(line[1] == "8" for line in lines), "the full roster of eight")
-        self.assertIn("Commander Whitaker|Empire|You, Host", lines[1][2])
-        self.assertIn("Quitter|Empire|Left the game", lines[1][2])
-        self.assertIn("Dropped Link|Rebel|Lost connection", lines[1][2])
-        self.assertIn("Guest Pilot|Underworld|Waiting", lines[1][2])
-        self.assertIn("Computer|Pirates|AI", lines[1][2])
-        # The look: normal, hover and pressed are three different button images; the open list is drawn; closing restores the map.
-        shots = {name: self.sha(directory, name + ".png") for name in ("closed", "hover", "pressed", "open", "closed-again", "open-again")}
-        self.assertEqual(len({shots["closed"], shots["hover"], shots["pressed"]}), 3, "normal, hover and pressed look different")
-        self.assertNotEqual(shots["closed"], shots["open"], "the open list is drawn")
-        self.assertNotEqual(shots["closed-again"], shots["open-again"], "the list is drawn again after Ctrl+P")
+    def test_player_key_opens_and_closes_the_list(self):
+        steps = [(15.0, "shot", "closed.png"), (15.2, "state", "closed.txt"),
+                 (16.0, "player_key", ""), (18.0, "shot", "open.png"), (18.2, "state", "open.txt"),
+                 (19.0, "player_key", ""), (21.0, "state", "closed-again.txt")]
+        directory, log = self.run_viewer(steps, 23.0, ("--eawr-galactic-roster-fixture", "8"), "fixture8")
+        self.assertEqual((directory / "closed.txt").read_text(), "button:no panel:no")
+        self.assertEqual((directory / "open.txt").read_text(), "button:no panel:yes")
+        self.assertEqual((directory / "closed-again.txt").read_text(), "button:no panel:no")
+        self.assertNotEqual(self.sha(directory, "closed.png"), self.sha(directory, "open.png"))
+        self.assertEqual(re.findall(r"EAWR galactic roster: (open|closed) rows=8", log), ["closed", "open", "closed"])
 
-    def test_the_button_is_disabled_after_the_match_and_neither_a_press_nor_ctrl_p_opens_the_list(self):
-        steps = [(15.0, "shot", "disabled.png"), (15.2, "state", "state-disabled.txt"),
-                 (16.0, "motion", ""), (17.0, "down", ""), (18.0, "up", ""), (19.0, "state", "state-after-press.txt"),
-                 (20.0, "ctrl_p", ""), (22.0, "state", "state-after-ctrl-p.txt")]
-        directory, log = self.run_viewer(steps, 24.0, ("--eawr-galactic-roster-fixture", "8", "--eawr-galactic-roster-ended"), "ended")
-        self.assertEqual((directory / "state-disabled.txt").read_text(encoding="utf-8"), "button:yes disabled:yes panel:no")
-        self.assertEqual((directory / "state-after-press.txt").read_text(encoding="utf-8"), "button:yes disabled:yes panel:no",
-                         "a disabled button does not open the list")
-        self.assertEqual((directory / "state-after-ctrl-p.txt").read_text(encoding="utf-8"), "button:yes disabled:yes panel:no",
-                         "Ctrl+P does nothing while the button is disabled")
-        self.assertNotIn("EAWR galactic roster: open", log)
+    def test_rebound_and_unbound_key(self):
+        fixture = ("--eawr-galactic-roster-fixture", "8")
+        steps = [(15.0, "player_key", "P"), (17.0, "state", "p.txt"),
+                 (18.0, "player_key", "F9"), (20.0, "state", "f9.txt")]
+        directory, _ = self.run_viewer(steps, 22.0, fixture, bindings="key.TOGGLE_PLAYER_LIST=F9\n")
+        self.assertEqual((directory / "p.txt").read_text(), "button:no panel:no")
+        self.assertEqual((directory / "f9.txt").read_text(), "button:no panel:yes")
+        directory, _ = self.run_viewer(steps, 22.0, fixture, bindings="key.TOGGLE_PLAYER_LIST=none\n")
+        self.assertEqual((directory / "p.txt").read_text(), "button:no panel:no")
+        self.assertEqual((directory / "f9.txt").read_text(), "button:no panel:no")
 
-    def test_a_map_without_a_match_has_no_list(self):
-        steps = [(15.0, "shot", "no-match.png"), (15.2, "state", "state-none.txt"), (16.0, "ctrl_p", ""), (18.0, "state", "state-after.txt")]
-        directory, log = self.run_viewer(steps, 20.0, (), "no-match")
-        self.assertEqual((directory / "state-none.txt").read_text(encoding="utf-8"), "button:no panel:no")
-        self.assertEqual((directory / "state-after.txt").read_text(encoding="utf-8"), "button:no panel:no", "Ctrl+P does nothing without a match")
-        self.assertNotIn("EAWR galactic roster:", log)
+    def test_key_does_nothing_after_match_or_without_match(self):
+        steps = [(15.0, "player_key", ""), (17.0, "state", "after.txt")]
+        for extra in (("--eawr-galactic-roster-fixture", "8", "--eawr-galactic-roster-ended"), ()):
+            directory, log = self.run_viewer(steps, 19.0, extra)
+            self.assertEqual((directory / "after.txt").read_text(), "button:no panel:no")
+            self.assertNotIn("EAWR galactic roster: open", log)
+
+    def test_grouped_list_pictures(self):
+        """Owner 12-03: co-op players of one faction share one faction line. Pictures of the owner's list and a three-faction
+        list at 16:9 and 21:9, stock and (when EAWR_REMAKE_MOD_ROOT names it) the Remake mod, for the eye sheet."""
+        arms = [("stock", (), CAMPAIGN)]
+        remake = os.environ.get("EAWR_REMAKE_MOD_ROOT")
+        if remake and pathlib.Path(remake).is_dir():
+            # The Remake mod brings its own campaigns (it has no Sandbox_* entry): the mod arm opens one of them.
+            arms.append(("mod", ("--eawr-mod-root", remake), MOD_CAMPAIGN))
+        for arm, mod, campaign in arms:
+            for fixture, rows in (("coop", 4), ("three", 7)):
+                for size in ((1600, 900), (1680, 720)):
+                    with self.subTest(arm=arm, fixture=fixture, size=size):
+                        steps = [(15.0, "player_key", ""), (18.0, "size", "client.txt"), (18.2, "shot", "list.png")]
+                        sheet = "%s-%s-%dx%d" % (arm, fixture, *size)
+                        directory, log = self.run_viewer(steps, 20.0, ("--eawr-galactic-roster-fixture-set", fixture, *mod), sheet, size=size, campaign=campaign)
+                        self.assertIn("rows=%d" % rows, " ".join(re.findall(r"EAWR galactic roster: open rows=\d+", log)))
+                        print("client size", sheet, (directory / "client.txt").read_text())
 
 
 if __name__ == "__main__":

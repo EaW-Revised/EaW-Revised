@@ -17,7 +17,8 @@ namespace eawr_map_camera_test {
 
 void test_pan_basis_and_clamp() {
     const float expected = pan_speed(0.5F) * 0.05F;
-    close(pan_speed(0.5F), 1500.0F, "linear pan speed at the midpoint", 1e-2F);
+    // Space range 400..1200, midpoint distance 800, authored maximum 2400: 2400 x 0.03 x 800 / 100.
+    close(pan_speed(0.5F), 576.0F, "held-key pan rate at the midpoint distance", 1e-2F);
     Space yaw0;
     activate(yaw0, read("space-map-camera.xml"));
     if (!yaw0.ok) return;
@@ -184,14 +185,14 @@ void test_alt_drag_is_frame_rate_independent() {
 // and a middle click resets the view.
 void test_committed_tables_carry_the_feel_check() {
     for (const auto& [name, context, pan_scale] : {
-             std::tuple{"map-camera-bindings.json", input::Context::land, 0.5F},
+             std::tuple{"map-camera-bindings.json", input::Context::land, 1.0F},
              std::tuple{"space-map-camera-bindings.json", input::Context::space, 1.0F},
              std::tuple{"space-live-camera-bindings.json", input::Context::space, 1.0F}}) {
         auto table = input::parse_binding_table(read(name));
         expect(table.has_value(), std::string(name) + " parses");
         if (!table) continue;
         expect(table.value().pan_speed_scale == pan_scale,
-               std::string(name) + ": land pan is halved, space pan is unchanged");
+               std::string(name) + ": no table scale on the pan (the retail rate)");
         expect(table.value().click_reset, std::string(name) + ": a middle click resets the view");
         expect(table.value().screen_mouse_units, std::string(name) + ": drags are in FoC mouse units");
         std::size_t rotates{};
@@ -293,16 +294,18 @@ void test_land_pan_is_halved_space_is_not() {
     expect(handled(land.bridge, key("D", true)) && land.bridge.step(0.05F).has_value()
            && handled(space.bridge, key("D", true)) && space.bridge.step(0.05F).has_value(),
            "held pan steps on land and in space");
-    // Both synthetic modes pan 1500 units/s at zoom 0.5 from the XML.
-    close(land.bridge.controller().state().pan_speed, 1500.0F, "land XML pan speed", 1e-2F);
-    close(land.bridge.frame().target[0] - land_x, 0.5F * 1500.0F * 0.05F, "land pans at half speed", 1e-2F);
-    close(space.bridge.frame().target[0] - space_x, 1500.0F * 0.05F, "space pans at full speed", 1e-2F);
-    // Edge pan shares the halved speed; the Alt drag keeps its screen scale.
+    // The held-key rate is the authored maximum 2400 x 0.03 x distance / 100: land at its zoom-0.5 distance 300 pans 216,
+    // space at 800 pans 576 units/s. No table scale halves land any more (the retail law already is the lower rate).
+    close(land.bridge.controller().state().pan_speed, 216.0F, "land held-key rate", 1e-2F);
+    close(land.bridge.frame().target[0] - land_x, 216.0F * 0.05F, "land pans at the retail rate", 1e-2F);
+    close(space.bridge.frame().target[0] - space_x, 576.0F * 0.05F, "space pans at the retail rate", 1e-2F);
+    // Edge pan is penetration weighted: at the last pixel (3 pixels into the region of 3) the request is
+    // (600 + 1800 x 3 / 40) / 2400 of the maximum; the Alt drag keeps its screen scale.
     expect(handled(land.bridge, key("D", false)) && handled(land.bridge, motion(1279.0F, 360.0F, 0.0F))
            && land.bridge.step(0.0F).has_value(), "pointer reaches the right edge");
     const float edge_x = land.bridge.frame().target[0];
     expect(land.bridge.step(0.05F).has_value(), "edge pan steps");
-    close(land.bridge.frame().target[0] - edge_x, 0.5F * 1500.0F * 0.05F, "edge pan is halved too", 1e-2F);
+    close(land.bridge.frame().target[0] - edge_x, 0.30625F * 216.0F * 0.05F, "edge pan is the weighted rate", 1e-2F);
     land.bridge.pointer_left();
     input::RawEvent drag = pointer(72.0F, 0.0F);
     drag.modifiers = input::modifier::alt;
@@ -310,7 +313,7 @@ void test_land_pan_is_halved_space_is_not() {
     expect(handled(land.bridge, drag) && land.bridge.step(0.0F).has_value(), "Alt drag steps");
     const float screen = 2.0F * 300.0F * 0.75F * std::tan(25.0F * std::numbers::pi_v<float> / 180.0F);
     close(land.bridge.frame().target[0] - before_drag, 0.1F * screen,
-          "the Alt drag is not scaled by the land pan scale", 1e-2F);
+          "the Alt drag is not scaled by the pan rate", 1e-2F);
 }
 
 // Ctrl + middle drag (FoC law): yaw at Yaw_Per_Mouse_Unit per mouse unit;

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <cstdlib>
 #include <tuple>
 
@@ -242,6 +243,45 @@ void duplicate_authored_starbases() {
     invalid.source(13).base_level = -1; expect(!invalid.place(13), "negative station level refuses");
     invalid.source(13).base_level = 0; expect(!invalid.place(13), "zero station level refuses");
     invalid.source(13).base_level = 6; expect(!invalid.place(13), "out-of-range station level refuses");
+}
+void starting_ships_take_open_orbit_slots() {
+    // #9397: a starting ship is linked to orbit with no previous slot, so the retail chooser (WGM-153) tries slot 1,
+    // then 2, then 0, skipping slots an equal-owner fleet at that planet holds; a full set falls back to 0.
+    Fixture fixture;
+    const auto place_ship = [&](const gc::PlayerId owner, const eawr::sim::EntityId next) {
+        auto request = fixture.request(7); request.owner = owner;
+        auto placed = cp::place_starting_force(fixture.inputs, request, next, fixture.galaxy, fixture.context);
+        expect(bool(placed) && placed.value().fleets.size() == 1, "starting ship places one outer fleet");
+        if (!placed || placed.value().fleets.empty()) return std::uint8_t{99};
+        fixture.galaxy.fleets.push_back(placed.value().fleets.front());
+        return placed.value().fleets.front().orbit_slot;
+    };
+    expect(place_ship(1, 100) == 1, "the first starting fleet takes the middle slot");
+    expect(place_ship(1, 102) == 2, "the second takes slot 2");
+    expect(place_ship(1, 104) == 0, "the third takes slot 0");
+    expect(place_ship(1, 106) == 0, "a full planet falls back to slot 0");
+    expect(place_ship(2, 108) == 1, "another owner's fleets do not block a slot");
+    // A fleet that departed keeps its source orbit with motion.transit set and holds no slot there.
+    Fixture moving;
+    gc::Fleet departed; departed.id = 50; departed.owner = 1; departed.orbit = 1; departed.orbit_slot = 1;
+    departed.motion.transit = gc::FleetTransit{};
+    moving.galaxy.fleets.push_back(departed);
+    gc::Fleet staying; staying.id = 51; staying.owner = 1; staying.orbit = 1; staying.orbit_slot = 2;
+    moving.galaxy.fleets.push_back(staying);
+    auto placed_moving = moving.place(7, 100);
+    expect(placed_moving && placed_moving.value().fleets.size() == 1 && placed_moving.value().fleets.front().orbit_slot == 1,
+        "an in-transit fleet does not hold slot 1; the next fresh fleet takes it");
+    // A hero is placed through the same starting-force path (an ordinary ship behaviour): it takes the first open slot too.
+    Fixture hero;
+    auto hero_type = hero.source(7); hero_type.name = "Hero";
+    hero.inputs.types.types.push_back(hero_type); hero.inputs.bindings.push_back({18, "Hero"});
+    hero.inputs.runtime_types.push_back({18, false, false, {}});
+    gc::Fleet held; held.id = 60; held.owner = 1; held.orbit = 1; held.orbit_slot = 1;
+    hero.galaxy.fleets.push_back(held);
+    const cp::StartingForceRequest hero_request{1, 1, 18, "Hero", true, f(1)};
+    auto placed_hero = cp::place_starting_force(hero.inputs, hero_request, 100, hero.galaxy, hero.context);
+    expect(placed_hero && placed_hero.value().fleets.size() == 1 && placed_hero.value().fleets.front().orbit_slot == 2,
+        "a hero fleet takes the first open slot beside a held middle slot");
 }
 void level_one_starbase_clears_space_structures() {
     // CGS-10: a base below level two clears the planet's space special structures; ground structures stay.
@@ -805,7 +845,7 @@ void nested_live_stealth() {
     expect(!gc::fleet_combat_skip(fleet, records, &movement), "cyclic payload refuses boundedly");
 }
 void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = false,
-    bool empty_templates = false, bool invalid_transport = false) {
+    bool empty_templates = false, bool invalid_transport = false, bool spread_ships = false) {
     Fixture fixture;
     if (empty_templates) { fixture.source(10).company_units.clear(); fixture.source(11).squadron_units.clear(); }
     fixture.source(10).population_value = f(3); fixture.source(11).population_value = f(2);
@@ -826,6 +866,8 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
     eawr::data::galactic::Campaign campaign; campaign.name = "Fixture"; campaign.planets = {"A"}; campaign.locations = {"A"};
     campaign.starting_forces = {{"REBEL", "A", "GroundStructure"}, {"REBEL", "A", "Starbase"},
         {"REBEL", "A", "Company"}, {"REBEL", "A", "Squadron"}, {"REBEL", "A", "Ship"}};
+    // #9397: a start with several fleets at one planet (no nested forces, so the nested-allocation contracts stay as they are).
+    if (spread_ships) campaign.starting_forces = {{"REBEL", "A", "Ship"}, {"REBEL", "A", "Ship"}, {"REBEL", "A", "Ship"}};
     if (due_heroes) {
         data.planets[0].galactic_position = eawr::data::galactic::Position{f(20), {}, {}};
         auto near = data.planets[0]; near.name = "B"; near.galactic_position = eawr::data::galactic::Position{f(2), {}, {}};
@@ -900,12 +942,26 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
     services.home = [](const auto&) { return eawr::core::Result<void>::success(); };
     services.credit_cap = [](const auto&, const auto&) { return eawr::core::Result<Fixed>::success(f(100)); };
     services.assign_tech = [](const auto& tech, const auto&) { return eawr::core::Result<std::int64_t>::success(tech.requested_current); };
-    std::vector<std::string> reference, continuation_reference;
+    std::vector<std::string> reference, continuation_reference; std::string slot_reference;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
         auto root = cp::CampaignRoot::create(planned.value(), services);
         if (!root) std::cerr << root.error().message << '\n';
         expect(bool(root), "stock allocator creates full persistent CampaignRoot"); if (!root) return;
         const auto& setup = root.value().game()->galaxy().setup();
+        // #9397: several starting fleets at one planet take slots 1, 2, 0 in placement order, identically on 1/2/4/8 workers.
+        {
+            std::string slots;
+            for (const auto& fleet : setup.fleets) slots += std::to_string(fleet.id) + ":" + std::to_string(fleet.orbit) + ":"
+                + std::to_string(fleet.orbit_slot) + ";";
+            if (workers == 1U) slot_reference = slots;
+            expect(slots == slot_reference, "starting fleet slots are equal on 1/2/4/8 workers");
+            if (spread_ships) {
+                std::set<std::uint8_t> used;
+                for (const auto& fleet : setup.fleets) if (fleet.owner == 1 && fleet.orbit == 1) used.insert(fleet.orbit_slot);
+                expect(used == std::set<std::uint8_t>({0, 1, 2}), "three starting fleets at one planet take slots 1, 2 and 0");
+                continue;
+            }
+        }
         if (invalid_transport) {
             const auto notes = root.value().load_notes();
             expect(std::any_of(notes.begin(), notes.end(), [](const auto& note) {
@@ -1277,8 +1333,9 @@ int case_galactic_starting_forces_tests() {
     indexed_nested_creation_preserves_first_matches();
     reconciled_placement_contracts();
     duplicate_authored_starbases();
+    starting_ships_take_open_orbit_slots();
     level_one_starbase_clears_space_structures();
     excess_special_structures();
-    allocation_and_identity(); nested_live_stealth(); guards_and_hostility(); bases_structures_and_chains(); root_checkpoint_and_parity(); root_checkpoint_and_parity(true); root_checkpoint_and_parity(false, true); root_checkpoint_and_parity(false, false, true); root_checkpoint_and_parity(false, false, false, true); initial_ability_predicates(); initial_relations(); initial_geometry(); initial_movement_roles();
+    allocation_and_identity(); nested_live_stealth(); guards_and_hostility(); bases_structures_and_chains(); root_checkpoint_and_parity(); root_checkpoint_and_parity(true); root_checkpoint_and_parity(false, true); root_checkpoint_and_parity(false, false, true); root_checkpoint_and_parity(false, false, false, true); root_checkpoint_and_parity(false, false, false, false, true); initial_ability_predicates(); initial_relations(); initial_geometry(); initial_movement_roles();
     return galactic_test::failures ? 1 : 0;
 }

@@ -11,10 +11,10 @@ namespace eawr::presentation::godot_backend::legacy::planet_deathstar {
 inline constexpr std::string_view source = R"GODOT(
 shader_type spatial;
 render_mode unshaded, fog_disabled, depth_draw_opaque, depth_test_default, cull_back;
-uniform sampler2D BaseTexture : filter_linear_mipmap, repeat_enable;
-uniform sampler2D NormalTexture : filter_linear_mipmap, repeat_enable;
-uniform sampler2D CloudTexture : filter_linear_mipmap, repeat_enable;
-uniform sampler2D CloudNormalTexture : filter_linear_mipmap, repeat_enable;
+uniform sampler2D BaseTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D NormalTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D CloudTexture : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D CloudNormalTexture : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec4 eawr_atmosphere = vec4(0.0, 0.0, 0.0, 1.0);
 uniform float eawr_atmosphere_power = 4.5;
 uniform vec3 eawr_city_color = vec3(1.0);

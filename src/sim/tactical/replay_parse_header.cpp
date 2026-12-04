@@ -421,6 +421,28 @@ core::Result<void> parse_extension_garrison_disabled(
     return core::Result<void>::success();
 }
 
+core::Result<void> parse_extension_garrison_marked(
+    Reader& reader,
+    const std::string_view logical_path,
+    std::vector<EntityId>& marked_garrisons,
+    const std::uint16_t length) {
+    using Parsed = void;
+    // Version 1: u32 version, then strictly increasing u64 entity IDs of the initial escort objects (WU-37).
+    std::uint32_t version{};
+    if (length < 12 || (length - 4U) % 8U != 0 || !reader.read_u32(version) || version != 1)
+        return fail<Parsed>(diagnostic_codes::malformed, "invalid escort-mark extension body", logical_path);
+    EntityId previous{};
+    for (std::size_t offset = 4; offset < length; offset += 8U) {
+        EntityId id{};
+        if (!reader.read_u64(id) || id <= previous)
+            return fail<Parsed>(diagnostic_codes::malformed,
+                "escort-mark entity IDs must be nonzero and strictly increasing", logical_path);
+        marked_garrisons.push_back(id);
+        previous = id;
+    }
+    return core::Result<void>::success();
+}
+
 core::Result<void> parse_extension_queue_identities(
     Reader& reader,
     const std::string_view logical_path,
@@ -577,6 +599,7 @@ core::Result<void> parse_header_extensions(
     const std::uint32_t header_size,
     const bool extensions,
     std::vector<EntityId>& disabled_garrisons,
+    std::vector<EntityId>& marked_garrisons,
     std::vector<UnitState>& carriers,
     std::uint32_t& object_turn_count) {
     using Parsed = void;
@@ -610,6 +633,11 @@ core::Result<void> parse_header_extensions(
                 if (length != 4 || !reader.read_u32(debug_version) || debug_version != 1)
                     return fail<Parsed>(diagnostic_codes::malformed, "invalid debug-permitted extension body", logical_path);
                 replay.setup.debug_permitted = true;
+                continue;
+            }
+            if (tag == replay_extension_garrison_marked) {
+                if (auto section = parse_extension_garrison_marked(reader, logical_path, marked_garrisons, length); !section)
+                    return core::Result<void>::failure(section.error());
                 continue;
             }
             if (tag == replay_extension_tactical_superweapon) {
@@ -846,7 +874,7 @@ core::Result<void> parse_header_extensions(
                 && replay.setup.cinematic_seats.empty() && !replay.setup.match_identity
                 && !replay.setup.departure_policy && replay.setup.beacon_rules.empty()
                 && !replay.setup.attract_pool && !replay.setup.native_scene && object_turn_count == 0
-                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted)) {
+                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty())) {
             return fail<Parsed>(diagnostic_codes::malformed, "invalid replay header extension length", logical_path);
         }
     }

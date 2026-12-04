@@ -80,6 +80,69 @@ Field obstacle() {
         ".......#.......", ".......#.......", "...............", "...............", "..............."});
 }
 
+// WLPA-99: a squad standing off the centre of its cell next to closed ground walks out along the path the planner built
+// (the first segment used to cross the closed neighbour; the terrain row then ended the order a few units from the start).
+void off_centre_start_walks() {
+    sim::InlineExecutor serial;
+    // 15 columns: the movement() fixture plans a route to column 12.
+    auto field = make_field({"...............", "...............", "...############", "....##.........", "...............", "...............",
+        "...............", "...............", "...............", "..............."});
+    auto req = request(*field.terrain, 3, 3, 5, 8);
+    req.start = {whole(67), whole(52)};
+    LandPathArena arena;
+    auto saved = movement(field, 1, 1).checkpoint();
+    saved.squads[0].position = req.start;
+    saved.squads[0].path = LandPathService::plan(field.occupancy, arena, req);
+    saved.squads[0].next_node = 1;
+    saved.squads[0].order = LandMoveOrder::following;
+    expect(saved.squads[0].path.status == LandPathStatus::found, "off-centre start: the planner finds the route");
+    saved.members[0].position = req.start;
+    auto walking = LandMovement::from_checkpoint(saved).value();
+    bool stepped = true;
+    for (int tick = 0; tick < 150; ++tick) stepped &= static_cast<bool>(walking.step(field.occupancy, serial, dt));
+    expect(stepped, "off-centre start: the steps succeed");
+    expect(distance(req.start, walking.squads()[0].position) > whole(60), "off-centre start: the squad walks out of the stuck start");
+}
+void stationary_slot_recovery() {
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    auto saved = movement(field, 1, 9).checkpoint();
+    auto& squad = saved.squads.front();
+    squad.position = squad.path.nodes.back();
+    squad.next_node = squad.path.nodes.size();
+    squad.order = LandMoveOrder::reached;
+    squad.has_mapped = true;
+    for (auto& m : saved.members) {
+        m.position = {squad.position.x, Fixed::from_raw(squad.position.y.raw() + m.slot.y.raw())};
+    }
+    // One member approaches its stationary slot across its heading at full speed.
+    // With uninterrupted forward steps the target lies inside its turning circle.
+    auto& member = saved.members[4];
+    const auto target = member.position;
+    member.position.x = Fixed::from_raw(target.x.raw() + whole(4).raw());
+    member.facing = Fixed::from_ratio(1, 4).value();
+    member.profile.turn_rate = Fixed::from_ratio(5, 4).value();
+    member.speed = member.profile.maximum_speed;
+    member.state = LandWalkState::moving;
+    auto moving = LandMovement::from_checkpoint(saved).value();
+    sim::InlineExecutor executor;
+    for (int tick = 0; tick < 180; ++tick) {
+        expect(static_cast<bool>(moving.step(field.occupancy, executor, dt)), "stationary slot recovery step");
+        if (tick == 0) {
+            const auto& turning = moving.members()[4];
+            expect(turning.position == member.position && turning.speed == Fixed{} && turning.facing != member.facing,
+                "the recovering soldier turns toward its own slot before walking");
+        }
+        if (tick >= 150) {
+            for (std::size_t i = 0; i < saved.members.size(); ++i) {
+                const auto& settled = moving.members()[i];
+                const auto expected = i == 4 ? target : saved.members[i].position;
+                expect(settled.position == expected && settled.speed == Fixed{} && settled.state == LandWalkState::stopped,
+                    "all nine soldiers stay at rest in their own slots after recovery");
+            }
+        }
+    }
+}
+
 void motion_inputs() {
     sim::InlineExecutor serial;
     auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
@@ -928,7 +991,8 @@ void allocation_and_stress() {
 }
 
 int main() {
-    motion_inputs(); motion_input_formation_and_revert(); speed_rules(); straggler_progress_guard(); straggler_near_hold_paths(); zero_heading_boundaries(); lifecycle_and_gates(); start_clip_clock(); neighbour_contract(); reorder_gate();
+    stationary_slot_recovery();
+    motion_inputs(); off_centre_start_walks(); motion_input_formation_and_revert(); speed_rules(); straggler_progress_guard(); straggler_near_hold_paths(); zero_heading_boundaries(); lifecycle_and_gates(); start_clip_clock(); neighbour_contract(); reorder_gate();
     corner_fractions(); corner_trajectories(); cornering_reorder_contracts();
     { sim::InlineExecutor reverse_serial; reverse_start(reverse_serial); }
     {

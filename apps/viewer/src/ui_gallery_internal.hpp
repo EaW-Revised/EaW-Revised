@@ -205,6 +205,7 @@ struct UiGalleryMode::State final {
     std::string failure;
     std::optional<std::array<std::int32_t, 2>> png;
     std::string capture_sha256;
+    std::string chat_report; // the match chat presenter's state at the capture
     BackendInfo backend;
 
     [[nodiscard]] std::filesystem::path cache_directory();
@@ -215,6 +216,8 @@ struct UiGalleryMode::State final {
     void build_movie_page(Control& root, Vector2 size);
     void build_hud_page(Node3D& parent);
     void build_box_page(Node& parent, Control& root);
+    void build_chat_page(Node3D& parent);
+    [[nodiscard]] bool run_chat_script();
     void build_load_game_page(Control& root);
     [[nodiscard]] bool load_alive();
     void build_credits_page(Control& root);

@@ -402,7 +402,35 @@ void run_object_turn_routing() {
     }
 }
 
+void presentation_hashes() {
+    const auto make = [](const bool enabled) {
+        Session scripts = make_session({{"Sound.lua", "function Main() while true do Play_SFX_Event('GUI_Text_Hint_SFX') coroutine.yield(true) end end Create_Thread('Main')"}});
+        expect(scripts.scheduler->register_binding("Play_SFX_Event", [enabled](auth::BindingContext& context, const auth::ValueList& words) {
+            if (enabled) context.issue_presentation("test.presentation", words);
+            return Result<auth::ValueList>::success({});
+        }).has_value(), "register presentation hash binding");
+        expect(scripts.scheduler->create_instance(1, "Sound.lua").has_value(), "create presentation hash script");
+        auto world = tactical::TacticalSession::create(battle_setup());
+        auto battle = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(*scripts.scheduler));
+        expect(battle && battle.value().register_presentation_verb("test.presentation").has_value(), "presentation hash battle");
+        battle.value().set_authoritative_hash(true);
+        return std::move(battle).value();
+    };
+    auto quiet = make(false); auto sounding = make(true);
+    const eawr::sim::InlineExecutor executor;
+    for (int tick = 0; tick < 4; ++tick) {
+        auto a = quiet.step(executor); auto b = sounding.step(executor);
+        expect(a && b && a.value().world.state_sha256 == b.value().world.state_sha256
+            && a.value().state_sha256 == b.value().state_sha256
+            && quiet.script_state_hash().value() == sounding.script_state_hash().value(),
+            "presentation output leaves world, script and combined hashes unchanged");
+        expect(a && b && a.value().presentation.empty() && b.value().presentation.size() == 1,
+            "presentation output reaches the battle without a world command");
+    }
+}
+
 void run_routing() {
+    presentation_hashes();
     const eawr::sim::InlineExecutor inline_executor;
     const Run run = run_battle(inline_executor);
     std::cout << "battle: " << run.script_commands << " script commands, " << run.submitted << " submitted, "

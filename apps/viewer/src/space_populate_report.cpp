@@ -5,6 +5,7 @@
 #include "eawr/presentation/space/space.hpp"
 #include "frame_timer.hpp"
 #include "render_profile_viewport.hpp"
+#include "model_preview.hpp"
 
 #include "family_textures.hpp"
 #include "space_populate_internal.hpp"
@@ -48,7 +49,7 @@ namespace {
 
 } // namespace
 
-void SpacePopulation::write_report(std::ostream& output) const {
+void SpacePopulation::write_report(std::ostream& output, const std::string_view key) const {
     std::map<scene::SpaceRole, std::size_t> roles;
     for (const auto& decision : decisions_) ++roles[decision.role];
     // Objects not drawn, or drawn with something left out, grouped by object
@@ -61,7 +62,7 @@ void SpacePopulation::write_report(std::ostream& output) const {
         groups[{decision.object_id.empty() ? std::string("(uncatalogued)") : decision.object_id, reason}]
             .push_back(decision.scene_ordinal);
     }
-    output << "  \"populate\": {\"requested\": true, \"declared_placements\": "
+    output << "  " << json(key) << ": {\"requested\": true, \"declared_placements\": "
            << map_placements_ << ", \"composed\": " << roles[scene::SpaceRole::drawn]
            << ", \"scene_sha256\": " << json(scene_ ? scene_->scene_sha256 : "");
     if (!options_.placed_ships.empty()) output << ", \"placed_ships\": " << options_.placed_ships.size();
@@ -118,6 +119,45 @@ void SpacePopulation::write_report(std::ostream& output) const {
             }
             output << "]}";
             first_unit = false;
+        }
+        output << "], \"surface_colours\": [";
+        bool first_colour = true;
+        for (const auto& piece : pieces_) {
+            if (!piece.live || !piece.colorizable || *piece.live >= options_.placed_ships.size()) continue;
+            const auto& placed = options_.placed_ships[*piece.live];
+            if (!placed.team_colour || placed.death_clone || placed.breakoff || placed.projectile_slot || placed.beacon_model) continue;
+            output << (first_colour ? "" : ", ") << "{\"type\": " << json(placed.object_id)
+                   << ", \"slot\": " << (placed.launch_slot ? "true" : "false") << ", \"expected\": ["
+                   << static_cast<unsigned>((*placed.team_colour)[0]) << ", " << static_cast<unsigned>((*placed.team_colour)[1])
+                   << ", " << static_cast<unsigned>((*placed.team_colour)[2]) << "], \"actual\": ";
+            if (piece.colour) output << '[' << static_cast<unsigned>((*piece.colour)[0]) << ", "
+                << static_cast<unsigned>((*piece.colour)[1]) << ", " << static_cast<unsigned>((*piece.colour)[2]) << ']';
+            else output << "null";
+            output << '}';
+            first_colour = false;
+        }
+        output << ']';
+        output << ", \"lod_surfaces_by_unit\": [";
+        bool first_lod_unit = true;
+        for (std::size_t ship = 0; ship < live_decisions_.size(); ++ship) {
+            if (!live_decisions_[ship]) continue;
+            const auto& decision = decisions_[*live_decisions_[ship]];
+            const auto& placement = scene_->placements[decision.scene_ordinal];
+            std::map<int, std::size_t> counts;
+            for (const auto index : decision.drawn_surfaces) {
+                const int lod = viewer::model_preview::mesh_levels(placement.surfaces[index].mesh_name).lod;
+                if (lod >= 0) ++counts[lod];
+            }
+            if (counts.empty()) continue;
+            output << (first_lod_unit ? "" : ", ") << "{\"entity\": " << options_.placed_ships[ship].live_entity
+                   << ", \"type\": " << json(options_.placed_ships[ship].object_id) << ", \"lods\": {";
+            bool first_lod = true;
+            for (const auto& [lod, count] : counts) {
+                output << (first_lod ? "" : ", ") << json(std::to_string(lod)) << ": " << count;
+                first_lod = false;
+            }
+            output << "}}";
+            first_lod_unit = false;
         }
         output << ']';
         if (!live_clip_status_.empty()) {

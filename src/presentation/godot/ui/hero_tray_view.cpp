@@ -2,12 +2,15 @@
 
 #include "eawr/presentation/ui/unit_cards.hpp"
 
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <sstream>
 #include <utility>
@@ -60,6 +63,75 @@ constexpr const char* tray_names[2] = {"friendly", "hostile"};
 
 } // namespace
 
+void draw_hero_frame_art(CanvasItem& item, const model::HudHeroFrame& frame, const std::size_t variant,
+                         const model::ShellPlacement& placement,
+                         const std::function<Ref<Texture2D>(const std::string& name)>& texture) {
+    if (!texture || variant >= frame.meshes.size()) return;
+    for (const model::HudShellMesh& mesh : frame.meshes[variant]) {
+        const Ref<Texture2D> art = texture(mesh.texture);
+        if (art.is_null()) continue;
+        for (const data::ui::ShellTriangle& triangle : mesh.triangles) {
+            PackedVector2Array points;
+            PackedVector2Array uvs;
+            PackedColorArray colours;
+            for (const auto& vertex : triangle.vertices) {
+                const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, placement);
+                points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
+                uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
+                colours.push_back(Color(1, 1, 1, 1));
+            }
+            item.draw_polygon(points, colours, uvs, art);
+        }
+    }
+}
+
+EawrHeroFrameArt::EawrHeroFrameArt() {
+    set_mouse_filter(MOUSE_FILTER_IGNORE);
+    set_focus_mode(FOCUS_NONE);
+    set_anchors_and_offsets_preset(PRESET_FULL_RECT);
+    // The frame art's UVs repeat like the main shell's.
+    set_texture_repeat(TEXTURE_REPEAT_ENABLED);
+    set_texture_filter(TEXTURE_FILTER_LINEAR);
+}
+
+EawrHeroFrameArt::~EawrHeroFrameArt() = default;
+
+void EawrHeroFrameArt::setup(Texture texture) {
+    texture_ = std::move(texture);
+    queue_redraw();
+}
+
+void EawrHeroFrameArt::show(const model::HudHeroFrame* frame, const std::size_t variant,
+                            const model::ShellPlacement& placement) {
+    if (frame == frame_ && variant == variant_ && placement == placement_) return;
+    frame_ = frame;
+    variant_ = variant;
+    placement_ = placement;
+    queue_redraw();
+}
+
+Rect2 EawrHeroFrameArt::art_rect() const {
+    if (frame_ == nullptr || variant_ >= frame_->meshes.size()) return {};
+    bool any = false;
+    Rect2 bounds;
+    for (const model::HudShellMesh& mesh : frame_->meshes[variant_]) {
+        for (const data::ui::ShellTriangle& triangle : mesh.triangles) {
+            for (const auto& vertex : triangle.vertices) {
+                const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, placement_);
+                const Vector2 at(static_cast<float>(point.x), static_cast<float>(point.y));
+                bounds = any ? bounds.expand(at) : Rect2(at, Vector2());
+                any = true;
+            }
+        }
+    }
+    return bounds;
+}
+
+void EawrHeroFrameArt::_draw() {
+    if (frame_ == nullptr) return;
+    draw_hero_frame_art(*this, *frame_, variant_, placement_, texture_);
+}
+
 EawrHeroTray::EawrHeroTray() {
     set_mouse_filter(MOUSE_FILTER_STOP);
     set_focus_mode(FOCUS_NONE);
@@ -76,8 +148,112 @@ void EawrHeroTray::setup(Setup setup) {
     icons_ = {};
     hovered_.reset();
     laid_out_ = Vector2(-1.0F, -1.0F);
+    glow_ = {};
+    if (setup_.glow) {
+        // WHE-46/74: the highlight is the hero-glow particle effect, drawn over the tray by two layers (one per
+        // blend the effect's emitters use). Each side keeps its own copy of the effect, as the debug build does.
+        for (auto& glow : glow_) glow = std::make_unique<presentation::particles::HeroGlow>(*setup_.glow);
+        if (glow_mix_ == nullptr) {
+            const auto layer = [&](const bool additive) {
+                Control* node = memnew(Control);
+                node->set_mouse_filter(MOUSE_FILTER_IGNORE);
+                node->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
+                node->set_texture_filter(TEXTURE_FILTER_LINEAR);
+                if (additive) {
+                    // The particle effect's additive state is SrcBlend ONE, DestBlend ONE (as in the world
+                    // particles): the colour is texel times vertex colour and the alpha does not scale it.
+                    Ref<Shader> shader;
+                    shader.instantiate();
+                    shader->set_code("shader_type canvas_item;\nrender_mode blend_add;\n"
+                                     "void fragment() { COLOR = vec4(COLOR.rgb, 1.0); }\n");
+                    Ref<ShaderMaterial> material;
+                    material.instantiate();
+                    material->set_shader(shader);
+                    node->set_material(material);
+                }
+                node->connect("draw", callable_mp(this, &EawrHeroTray::draw_glow_layer).bind(node, additive));
+                add_child(node);
+                return node;
+            };
+            glow_mix_ = layer(false);
+            glow_add_ = layer(true);
+        }
+    }
     set_process(true);
     queue_redraw();
+}
+
+bool EawrHeroTray::glow_playing(const Tray tray, const std::size_t slot) const noexcept {
+    const auto& glow = glow_[static_cast<std::size_t>(tray)];
+    return glow != nullptr && glow->playing(slot);
+}
+
+double EawrHeroTray::glow_age(const Tray tray, const std::size_t slot) const noexcept {
+    const auto& glow = glow_[static_cast<std::size_t>(tray)];
+    return glow != nullptr ? glow->age(slot) : 0.0;
+}
+
+void EawrHeroTray::update_glow() {
+    if (glow_mix_ == nullptr || !game_clock_) return;
+    const double seconds = game_clock_();
+    bool running = false;
+    for (const Tray tray : {Tray::friendly, Tray::hostile}) {
+        auto& glow = glow_[static_cast<std::size_t>(tray)];
+        const auto& icons = icons_[static_cast<std::size_t>(tray)];
+        std::array<bool, 32> active{};
+        const std::size_t count = std::min(icons.size(), active.size());
+        for (std::size_t slot = 0; slot < count; ++slot) active[slot] = icons[slot].automatic;
+        glow->update(std::span<const bool>(active.data(), count), seconds);
+        running = running || glow->live_slots() != 0;
+    }
+    // A paused game leaves the clock where it was, so the layers redraw the same frame; one that stopped
+    // running needs the one redraw that clears it.
+    if (running || glow_drawn_) {
+        glow_mix_->queue_redraw();
+        glow_add_->queue_redraw();
+    }
+    glow_drawn_ = running;
+}
+
+void EawrHeroTray::draw_glow_layer(Control* layer, const bool additive) {
+    if (layer == nullptr || !setup_.texture) return;
+    for (const Tray tray : {Tray::friendly, Tray::hostile}) {
+        const auto& glow = glow_[static_cast<std::size_t>(tray)];
+        const auto& icons = icons_[static_cast<std::size_t>(tray)];
+        if (glow == nullptr || icons.empty()) continue;
+        const model::HudHeroFrame& art = frame(tray);
+        const model::ShellPlacement placement = frame_placement(tray);
+        for (std::size_t slot = 0; slot < icons.size() && slot < art.slots.size(); ++slot) {
+            const assets::Vec2f origin = art.slots[slot].button.origin;
+            for (const auto& draw : glow->draws(slot)) {
+                if ((draw.blend == presentation::particles::Blend::additive) != additive) continue;
+                const Ref<Texture2D> texture = setup_.texture(draw.texture);
+                if (texture.is_null()) continue;
+                // The particle basis' x and z are the shell's x and y, about the slot's bone.
+                std::vector<Vector2> points;
+                points.reserve(draw.vertices.size());
+                for (const auto& vertex : draw.vertices) {
+                    const auto point = model::shell_point_to_screen(origin.x + vertex.position.x,
+                                                                    origin.y + vertex.position.z, placement);
+                    points.emplace_back(static_cast<float>(point.x), static_cast<float>(point.y));
+                }
+                for (std::size_t index = 0; index + 2 < draw.indices.size(); index += 3) {
+                    PackedVector2Array polygon;
+                    PackedVector2Array uvs;
+                    PackedColorArray colors;
+                    for (std::size_t corner = 0; corner < 3; ++corner) {
+                        const std::size_t at = draw.indices[index + corner];
+                        if (at >= points.size()) break;
+                        const auto& vertex = draw.vertices[at];
+                        polygon.push_back(points[at]);
+                        uvs.push_back(Vector2(vertex.u, vertex.v));
+                        colors.push_back(Color(vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w));
+                    }
+                    if (polygon.size() == 3) layer->draw_polygon(polygon, colors, uvs, texture);
+                }
+            }
+        }
+    }
 }
 
 void EawrHeroTray::set_levels(const Tray tray, std::vector<Icon>& icons) const {
@@ -116,9 +292,7 @@ model::ShellPlacement EawrHeroTray::frame_placement(const Tray tray) const {
 }
 
 std::size_t EawrHeroTray::variant(const Tray tray, const std::size_t count) const noexcept {
-    const auto& meshes = frame(tray).meshes;
-    // The art carries one variant per icon of the first row: ALT0 for one icon up to the last for six or more.
-    return meshes.empty() || count == 0 ? 0 : std::min(count - 1, meshes.size() - 1);
+    return model::hero_frame_variant(frame(tray), count);
 }
 
 std::optional<Rect2> EawrHeroTray::slot_rect(const Tray tray, const std::size_t slot) const {
@@ -172,6 +346,7 @@ void EawrHeroTray::_notification(const int what) {
             queue_redraw();
         }
     } else if (what == NOTIFICATION_PROCESS) {
+        update_glow();
         if (get_size() != laid_out_) {
             laid_out_ = get_size();
             queue_redraw();
@@ -205,22 +380,7 @@ void EawrHeroTray::draw_frame(const Tray tray) {
     const model::HudHeroFrame& art = frame(tray);
     const model::ShellPlacement placement = frame_placement(tray);
     if (setup_.texture && !art.meshes.empty()) {
-        for (const model::HudShellMesh& mesh : art.meshes[variant(tray, icons.size())]) {
-            const Ref<Texture2D> texture = setup_.texture(mesh.texture);
-            if (texture.is_null()) continue;
-            for (const data::ui::ShellTriangle& triangle : mesh.triangles) {
-                PackedVector2Array points;
-                PackedVector2Array uvs;
-                PackedColorArray colours;
-                for (const auto& vertex : triangle.vertices) {
-                    const model::ReferencePoint point = model::shell_point_to_screen(vertex.position.x, vertex.position.y, placement);
-                    points.push_back(Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
-                    uvs.push_back(Vector2(vertex.uv.x, vertex.uv.y));
-                    colours.push_back(Color(1, 1, 1, 1));
-                }
-                draw_polygon(points, colours, uvs, texture);
-            }
-        }
+        draw_hero_frame_art(*this, art, variant(tray, icons.size()), placement, setup_.texture);
     }
     for (std::size_t slot = 0; slot < icons.size() && slot < art.slots.size(); ++slot) {
         const model::HudHeroSlot& look = art.slots[slot];
@@ -240,8 +400,10 @@ void EawrHeroTray::draw_frame(const Tray tray) {
             const Ref<Texture2D> portrait = setup_.texture(name);
             if (portrait.is_valid()) draw_texture_rect(portrait, quad(portrait), false);
         }
+        // WHE-46: an automatic ability highlights the slot with the hero-glow effect (draw_glow_layer), not
+        // with the rollover art.
         const bool hovered = hovered_ && hovered_->first == tray && hovered_->second == slot;
-        if ((hovered || icon.automatic) && setup_.texture && !look.button.mouse_over.empty()) {
+        if (hovered && setup_.texture && !look.button.mouse_over.empty()) {
             const Ref<Texture2D> over = setup_.texture(look.button.mouse_over);
             if (over.is_valid()) draw_texture_rect(over, quad(over), false);
         }
@@ -279,7 +441,9 @@ std::string EawrHeroTray::report_json() const {
             output << (first ? "" : ", ") << "{\"tray\": \"" << tray_names[static_cast<std::size_t>(tray)] << "\", \"slot\": " << slot
                    << ", \"type\": " << json_string(icon.type) << ", \"health_level\": " << icon.health_level
                    << ", \"automatic\": " << (icon.automatic ? "true" : "false") << ", \"hero\": " << icon.hero
-                   << ", \"represented\": " << icon.represented;
+                   << ", \"represented\": " << icon.represented
+                   << ", \"glow_playing\": " << (glow_playing(tray, slot) ? "true" : "false")
+                   << ", \"glow_age\": " << glow_age(tray, slot);
             if (const auto rect = slot_rect(tray, slot)) output << ", \"rect\": " << rect_json(*rect);
             output << "}";
             first = false;

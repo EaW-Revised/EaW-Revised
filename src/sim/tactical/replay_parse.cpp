@@ -24,13 +24,13 @@ core::Result<TacticalReplay> parse_replay(
     std::uint64_t unit_count{}, command_count{};
     bool extensions{}, squadrons{};
     TacticalReplay replay;
-    std::vector<EntityId> disabled_garrisons;
+    std::vector<EntityId> disabled_garrisons, marked_garrisons;
     std::vector<UnitState> carriers;
     std::uint32_t object_turn_count{};
     if (auto section = parse_fixed_header(bytes, reader, logical_path, replay, header_size, header_reserved, player_count, unit_count, command_count, squadrons, extensions); !section) {
         return core::Result<TacticalReplay>::failure(section.error());
     }
-    if (auto section = parse_header_extensions(bytes, reader, logical_path, replay, header_size, extensions, disabled_garrisons, carriers, object_turn_count); !section) {
+    if (auto section = parse_header_extensions(bytes, reader, logical_path, replay, header_size, extensions, disabled_garrisons, marked_garrisons, carriers, object_turn_count); !section) {
         return core::Result<TacticalReplay>::failure(section.error());
     }
     const auto format = peek_replay_format_version(bytes);
@@ -43,7 +43,7 @@ core::Result<TacticalReplay> parse_replay(
     if (auto section = parse_players(reader, logical_path, replay, player_count); !section) {
         return core::Result<TacticalReplay>::failure(section.error());
     }
-    if (auto section = parse_units(reader, logical_path, replay, unit_count, disabled_garrisons, carriers); !section) {
+    if (auto section = parse_units(reader, logical_path, replay, unit_count, disabled_garrisons, marked_garrisons, carriers); !section) {
         return core::Result<TacticalReplay>::failure(section.error());
     }
     if (auto section = parse_squadrons(reader, logical_path, replay, header_reserved, squadrons); !section) {

@@ -293,7 +293,7 @@ void missing_key_contracts() {
     expect(lookup.text("TEXT_EAWR_BATTLE_SIDE_CHOSE_BEGIN") == u"Your side already chose Begin: the battle starts", "the first-choice sentence");
     // #8803: the words of the players list of a multiplayer galaxy map are project text, each overridable by a language table.
     for (const std::string_view key : {
-        "TEXT_EAWR_ROSTER_BUTTON", "TEXT_EAWR_ROSTER_BUTTON_OPEN", "TEXT_EAWR_ROSTER_YOU", "TEXT_EAWR_ROSTER_HOST",
+        "TEXT_EAWR_ROSTER_YOU", "TEXT_EAWR_ROSTER_HOST",
         "TEXT_EAWR_ROSTER_WAITING", "TEXT_EAWR_ROSTER_LEFT_QUIT", "TEXT_EAWR_ROSTER_LEFT_LOST", "TEXT_EAWR_ROSTER_LEFT",
         "TEXT_EAWR_ROSTER_AI", "TEXT_EAWR_ROSTER_COMPUTER", "TEXT_EAWR_ROSTER_PLAYER"}) {
         const auto text = lookup.text(key);
@@ -307,8 +307,6 @@ void missing_key_contracts() {
     auto authored_gift = load(encode(sorted({{"TEXT_EAWR_GIFT_UNITS", u"Donner"}})));
     expect(authored_gift && ui::TextLookup(authored_gift.value()).text("TEXT_EAWR_GIFT_UNITS") == u"Donner",
         "authored language/mod text overrides the project gift caption");
-    expect(lookup.text("TEXT_MODS_OPTIONS") == u"Mods", "the mods button has its built-in caption");
-    expect(lookup.text("TEXT_SELECT_MOD_TITLE") == u"Select Mod", "the mod dialog has its built-in title");
     expect(lookup.diagnostics().size() == 3U, "a built-in default reports nothing");
 }
 

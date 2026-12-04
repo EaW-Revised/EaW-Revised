@@ -124,7 +124,7 @@ class InputRoutingStructure(unittest.TestCase):
         self.assertNotIn("get_keycode() == KEY_S", routing)
         battle = (SRC / "battle_input_commands.cpp").read_text(encoding="utf-8")
         self.assertIn("ui::battle_key(settings, chord)", battle)
-        self.assertIn("ui::ability_hotkey(settings, chord)", battle)
+        self.assertIn("ui::ability_hotkey_row(settings, chord)", battle)
         for literal in ("KEY_INSERT", "KEY_0)", "KEY_M)", "KEY_T)", "KEY_G)"):
             self.assertNotIn(literal, battle)
 

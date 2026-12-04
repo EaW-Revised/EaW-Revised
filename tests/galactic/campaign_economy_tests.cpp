@@ -125,6 +125,17 @@ void fiscal_inputs() {
         && bound.value().fiscal()->contributions->factions[0].alignment == gc::IncomeAlignment::light
         && bound.value().fiscal()->contributions->planets[0].alignment == gc::IncomeAlignment::dark,
         "alignment constants and profiles bind authored values without stock literals");
+    auto duplicates = enhanced;
+    duplicates.constants.back().text = "0,0,1,1,1,2,5,1";
+    Trace duplicate_trace;
+    auto duplicate_campaign = root(duplicates, opts, duplicate_trace);
+    const auto& duplicate_curve = duplicate_campaign.game()->galaxy().setup().fiscal->contributions->political_curve;
+    expect(duplicate_curve.size() == 4 && duplicate_curve[1].y == f(1) && duplicate_curve[2].y == f(2),
+        "political duplicate points retain authored tie order through session validation");
+    const auto duplicate_notes = duplicate_campaign.load_notes();
+    expect(std::count_if(duplicate_notes.begin(), duplicate_notes.end(), [](const auto& note) {
+        return note.tag == "Political_Income_Curve" && note.code == "EAWR-LOAD-1238";
+    }) == 1, "political duplicate curve emits one load note");
     // CGS-16: a planet type with no The_Force / Force_Strength keeps the type default instead of refusing the campaign.
     auto unauthored = enhanced;
     unauthored.planets[0].force_alignment.clear(); unauthored.planets[0].force_strength.reset();

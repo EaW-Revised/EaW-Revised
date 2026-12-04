@@ -53,6 +53,7 @@ inline constexpr std::uint16_t replay_extension_controllers = 18; // ADR-020: ve
 inline constexpr std::uint16_t replay_extension_market_purchases = 19; // WGEP-145
 inline constexpr std::uint16_t replay_extension_tactical_superweapon = 20; // TSW-03/04: target list and conflict gate, only with a TSW object
 inline constexpr std::uint16_t replay_extension_debug_permitted = 21; // DC-4 #8372: debug commands are permitted in this battle; absent = off
+inline constexpr std::uint16_t replay_extension_garrison_marked = 22; // #9433 WU-37: initial escort objects carry the garrison mark; opt-in, absent = none
 inline constexpr std::size_t replay_max_bytes = 256U * 1024U * 1024U;
 
 // Recorded lobby settings are load-time metadata, never part of canonical simulation state.

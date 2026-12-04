@@ -91,6 +91,7 @@ constexpr std::array kMethods{
     MethodEntry{"loadnotes.read", &method_loadnotes_read, false},
     MethodEntry{"mods.changes", &method_mods_changes, false},
     MethodEntry{"mods.discover", &method_mods_discover, false},
+    MethodEntry{"mods.startup", &method_mods_startup, false},
     MethodEntry{"profile.delete", &method_profile_delete, false},
     MethodEntry{"profile.list", &method_profile_list, false},
     MethodEntry{"profile.load", &method_profile_load, false},

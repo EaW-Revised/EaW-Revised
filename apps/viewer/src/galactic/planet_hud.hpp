@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "galaxy_view.hpp"
 
 #include "eawr/sim/galactic/commands.hpp"
@@ -126,8 +128,10 @@ struct CommandButtonGeometry final {
 [[nodiscard]] std::string credit_balance(sim::math::Fixed value);
 // GHUD-S63: the reserve readout is "$ " plus the engine's localized whole number: digits grouped by thousands with
 // the host locale's separator, which the engine replaces by '.' for French, Spanish and Italian. The host-locale part
-// is not modelled; the separator follows the text database language the HUD loaded. `digits` may lead with '-'.
+// comes from the user's Windows locale (the language rule is the fallback elsewhere). `digits` may lead with '-'.
+// The explicit overload takes the host separator as data (tests); an empty optional falls back to the language rule.
 [[nodiscard]] std::string grouped_number(std::string_view digits, std::string_view language);
+[[nodiscard]] std::string grouped_number(std::string_view digits, std::string_view language, std::optional<char> host_separator);
 
 // TM-03..TM-06: the galactic clock's fast-forward button. A live single-human campaign has the factor and
 // the clock controls; the synthetic HUD fixture keeps its own.
@@ -491,6 +495,12 @@ inline constexpr std::string_view corruption_information_tooltip_key = "TEXT_TOO
 // GHUDL-18: the filter controls the authored icon; unknown ownership uses grey. #6053: retail builds the icon from
 // the command-bar mega texture only (debug build: no atlas entry, no quad), so a
 // name outside it draws nothing; an atlas entry keeps its own size.
+// Insert a new overlay below the name, while keeping a ring at the front. `name_index`
+// is the existing name's index, or the child count when there is no name yet.
+[[nodiscard]] inline std::size_t planet_overlay_slot(bool ring, std::size_t children, std::size_t name_index) noexcept {
+    return ring ? 0 : (name_index < children ? name_index : children);
+}
+
 struct BonusIconStyle final { bool visible{}; Rgb tint{}; };
 [[nodiscard]] BonusIconStyle planet_bonus_icon_style(bool layer_visible, const std::string& icon, bool in_command_atlas,
     float alpha, const Rgb* owner_colour) noexcept;

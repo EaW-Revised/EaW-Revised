@@ -927,6 +927,7 @@ void land_pad_rows() {
 <GroundBuildable Name="Pad_Structure"><Behavior>TACTICAL_BUILD_OBJECTS</Behavior></GroundBuildable>
 <GroundBuildable Name="Pad_Capture"><Behavior>TACTICAL_BUILD_OBJECTS, CAPTURE_POINT</Behavior>
   <Affiliation>Rebel</Affiliation>
+  <Hides_When_Built_On>Yes</Hides_When_Built_On><Visible_To_Enemies_When_Empty>Yes</Visible_To_Enemies_When_Empty>
   <Capture_Point_Radius>100</Capture_Point_Radius><Capture_Point_Transition_Time_Seconds>5</Capture_Point_Transition_Time_Seconds>
   <Ownership_Sticks>Yes</Ownership_Sticks></GroundBuildable>
 <GroundBuildable Name="UC_Child"><Behavior>TACTICAL_UNDER_CONSTRUCTION</Behavior>
@@ -959,6 +960,9 @@ void land_pad_rows() {
     expect(capture->capture_point && capture->capture_radius == std::optional<Fixed>(number(100))
             && capture->capture_seconds == std::optional<Fixed>(number(5)) && capture->ownership_sticks && capture->affiliation == "Rebel",
         "LE-LOADER: a pad with CAPTURE_POINT keeps its authored capture inputs");
+    expect(capture->hides_when_built_on && capture->visible_to_enemies_when_empty
+            && !structure->hides_when_built_on && !structure->visible_to_enemies_when_empty,
+        "land pads read authored built and empty visibility flags and retain absent-tag defaults");
     expect(faction->production.buildable.size() == 1 && faction->production.buildable.front().types.size() == 1
             && faction->production.buildable.front().types.front() == "UC_Child",
         "LE-LOADER: the pad menu lists its construction child under the faction");

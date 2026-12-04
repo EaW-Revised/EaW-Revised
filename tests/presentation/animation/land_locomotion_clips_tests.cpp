@@ -1,11 +1,24 @@
 #include "eawr/presentation/animation/land_locomotion_clips.hpp"
 
+#include "eawr/sim/tactical/types.hpp"
 #include <array>
 #include <cmath>
 #include <iostream>
 
 using namespace eawr::presentation::animation;
 int main() {
+    {
+        LandClipInputs stock;
+        stock.motion = LandMotion::moving;
+        stock.move_speed = 0.8F;
+        stock.set_linear_speeds(46.8F, 46.8F, 1.56F, eawr::sim::tactical::logical_frames_per_second);
+        if (std::abs(select_land_clip(stock).rate - 1.25F) > 0.0001F) return 70;
+        stock.motion = LandMotion::starting;
+        stock.walk_transition = true;
+        stock.move_speed = 0.8117F;
+        stock.set_linear_speeds(0, 1.2F * 2 * eawr::sim::tactical::logical_frames_per_second, 2, eawr::sim::tactical::logical_frames_per_second);
+        if (std::abs(select_land_clip(stock).rate - 1.2F / 0.8117F) > 0.0001F) return 71;
+    }
     struct Example { const char* name; float maximum, authored, rate; bool bike; };
     constexpr std::array examples{
         Example{"Stormtrooper", 0.8F, 0.8F, 1.0F, false},
@@ -37,7 +50,7 @@ int main() {
     input.walk_transition = true;
     if (select_land_clip(input).kind != LandClip::move) return 8;
     input.walk_transition = false;
-    input.bike = true; input.spread_out = false; input.heading_degrees = -15;
+    input.bike = true; input.spread_out = false; input.heading_degrees = 15;
     input.active = LandClip::turn_right;
     if (select_land_clip(input).kind != LandClip::move) return 4;
     if (land_bike_roll(34, 2, 35, LandClip::turn_right) != 35) return 5;
@@ -50,7 +63,32 @@ int main() {
     if (select_land_clip(input).kind != LandClip::turn_left_end) return 10;
     input = {}; input.motion = LandMotion::stopping; input.walk_transition = true;
     input.stop_clip_count = 4; input.cycle_phase = 0.6F;
-    if (select_land_clip(input).kind != LandClip::move) return 12;
+    // The pending stop gate leaves the published state at stopping. The renderer
+    // feeds the previous clip back as active on each frame, including on restart.
+    input.active = LandClip::move;
+    input.maximum_speed = 1.2F;
+    input.move_speed = 0.8F;
+    const auto standing_walker = select_land_clip(input);
+    if (standing_walker.kind != LandClip::idle) return 12;
+    input.active = standing_walker.kind;
+    const auto held_stance = select_land_clip(input);
+    if (held_stance.kind != LandClip::idle || !held_stance.loop) return 75;
+    input.active = held_stance.kind;
+    input.motion = LandMotion::moving;
+    input.speed = input.maximum_speed;
+    const auto restart = select_land_clip(input);
+    if (restart.kind != LandClip::move || restart.start_frame != LandStartFrame::carried
+        || std::abs(restart.rate - 1.5F) > 0.0001F) return 76;
+    input.active = restart.kind;
+    input.motion = LandMotion::stopping;
+    input.speed = 0;
+    input.has_attack = true; input.ticks_since_shot = 0;
+    if (select_land_clip(input).kind != LandClip::attack) return 72;
+    input.ticks_since_shot = land_no_shot; input.speed = 0.1F;
+    if (select_land_clip(input).kind != LandClip::move) return 73;
+    input.speed = 0; input.turn_fraction = 0.1F;
+    if (select_land_clip(input).kind != LandClip::move) return 74;
+    input.turn_fraction = 0;
     input.stop_point = true;
     if (select_land_clip(input).stop_index != 2) return 11;
     input = {}; input.motion = LandMotion::starting; input.walk_transition = true;
@@ -71,8 +109,14 @@ int main() {
         || bike_stop.start_frame != LandStartFrame::zero) return 16;
     input.motion = LandMotion::moving; input.speed = 1; input.heading_degrees = 15;
     const auto bike_lean = select_land_clip(input);
-    if (bike_lean.kind != LandClip::turn_right || bike_lean.rate != 1 || bike_lean.blend_seconds != 0.5F
+    if (bike_lean.kind != LandClip::turn_left || bike_lean.rate != 1 || bike_lean.blend_seconds != 0.5F
         || bike_lean.start_frame != LandStartFrame::carried) return 17;
+    input.heading_degrees = -15;
+    if (select_land_clip(input).kind != LandClip::turn_right) return 40;
+    for (const float error : {-10.0F, 10.0F}) {
+        input.heading_degrees = error;
+        if (select_land_clip(input).kind != LandClip::move) return 41;
+    }
     if (land_turn_fraction(-0.01F, 0.6F, 30.0F) < 0.499F
         || land_turn_fraction(-0.01F, 0.6F, 30.0F) > 0.501F
         || land_turn_fraction(1.0F, 0.6F, 30.0F) != 1.0F

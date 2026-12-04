@@ -66,13 +66,16 @@ struct Options {
 struct EngineChoice {
     fs::path exe;
     bool verified = false;
+    bool cached = false;
     std::string expected;   // runtime.json hash ("" = none)
     std::string actual;     // hash of `exe` ("" = unreadable)
 };
-// `override_exe` (--godot / env) is hashed and used as is. Otherwise the first candidate whose hash matches
-// wins; with none matching, the first existing candidate is returned unverified. nullopt only when there is
-// nothing to launch. Never refuses a launch.
-[[nodiscard]] std::optional<EngineChoice> choose_engine(const fs::path& launcher_dir, const std::optional<fs::path>& override_exe);
+// `override_exe` (--godot / env) is checked and used as is. Otherwise the first candidate whose hash matches
+// wins; with none matching, the first existing candidate is returned unverified. A cached hash is reused only while
+// the canonical path, size and modification time match; a changed manifest is always compared anew. nullopt only
+// when there is nothing to launch. Never refuses a launch.
+[[nodiscard]] std::optional<EngineChoice> choose_engine(const fs::path& launcher_dir, const std::optional<fs::path>& override_exe,
+                                                        const fs::path& cache_file = {});
 
 class Ui {
 public:
@@ -124,6 +127,10 @@ public:
                                       const fs::path& working_directory, const std::function<void()>& poll,
                                       const std::function<bool(unsigned)>& started) = 0;
 };
+
+// The launch-pending.json body: written beside game-running.json when a launch is picked up (pid = EAWR.exe itself), removed once the
+// running state (or a result) is published.
+[[nodiscard]] std::string launch_pending_json(const std::string& profile, unsigned pid, const std::string& launch_id = {});
 
 // Returns the process exit code: kExitOk, kExitError, kExitCancelled or Godot's own code.
 [[nodiscard]] int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui, ProcessRunner& runner, Log& log);

@@ -24,10 +24,14 @@ public:
         godot::Node3D& host, std::shared_ptr<GodotShaderCache> shaders);
     [[nodiscard]] bool step(std::size_t budget);
     void cancel();
+    // Evidence only (the #3824 probe): print each translated program before it goes to the renderer prewarm.
+    void set_trace(bool on) noexcept { trace_ = on; }
     [[nodiscard]] std::shared_ptr<const shader_activation::Generation> generation() const;
     [[nodiscard]] std::shared_ptr<const ShaderActivationReceipt> receipt() const { return receipt_; }
     [[nodiscard]] shader_material::Work work() const noexcept { return work_; }
     [[nodiscard]] const std::optional<shader_report::Report>& report() const noexcept { return report_; }
+    // Evidence only: the compiler's refusal rows, kept after the compiler is released.
+    [[nodiscard]] const std::vector<shader_material::Compiler::Refusal>& refusal_log() const noexcept { return refusal_log_; }
 private:
     shader_activation::Publisher publisher_;
     std::uint64_t id_{};
@@ -40,6 +44,9 @@ private:
     shader_techniques::Settings selection_;
     std::optional<shader_report::Report> report_;
     std::string prewarm_refusals_;
+    bool trace_{};
+    std::size_t prewarm_count_{};
+    std::vector<shader_material::Compiler::Refusal> refusal_log_;
 };
 // Shared loading-only adapters; no compiler is exposed to routes.
 [[nodiscard]] core::Result<void> begin_mod_shaders(ShaderActivationOwner& owner, const vfs::Vfs& mounted,

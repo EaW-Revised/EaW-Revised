@@ -110,6 +110,8 @@ struct EncyclopediaPopupRenderer final {
     godot::Rect2 popup_back_rect_;
     std::vector<godot::Rect2> popup_cell_rects_;
     std::vector<std::unique_ptr<KitText>> popup_cell_text_;
+    // #9399: label and amount of each list row, two lines per row.
+    std::vector<std::unique_ptr<KitText>> popup_row_text_;
 };
 class EawrEncyclopediaPopup final : public godot::Control {
     GDCLASS(EawrEncyclopediaPopup, godot::Control)
@@ -121,6 +123,7 @@ public:
         std::optional<godot::Rect2> bounds = std::nullopt);
     [[nodiscard]] const presentation::ui::UnitCardLooks& get_content() const { return renderer_.popup_content_; }
     [[nodiscard]] const EncyclopediaPopupStatus& get_status() const { return status_; }
+    [[nodiscard]] godot::Rect2 get_popup_rect() const { return renderer_.popup_rect_; }
     void _draw() override;
 protected:
     static void _bind_methods() {}

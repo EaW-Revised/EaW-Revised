@@ -26,6 +26,11 @@ struct SessionStoreCommands {
             if (debug_use.count == 0) debug_use.first_tick = command.key.tick;
             debug_use.last_tick = command.key.tick;
             debug_use.last_opcode = detail::payload_opcode(command);
+            if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
+                const auto next = [&](const bool current) { return cheat->value == battle_cheat_flip ? !current : cheat->value != 0U; };
+                if (cheat->kind == BattleCheatKind::objects_damaged) debug_use.objects_off = !next(!debug_use.objects_off);
+                else if (cheat->kind == BattleCheatKind::cease_fire) debug_use.cease_fire = next(debug_use.cease_fire);
+            }
             ++debug_use.count;
         }
         return debug_use;

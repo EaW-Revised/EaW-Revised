@@ -84,7 +84,7 @@ are in data:
 | Gamma | none | 1.0 | Slider missing (identity at the default) |
 | VSync | on (`vsync_mode=1`), no switch | on | Switch missing |
 | Particle detail | every particle | 1.0 | none |
-| Mesh detail | highest `_LOD` (`--eawr-unit-lod` picks another) | 1.0 | none |
+| Mesh detail | Mounted `Default_0`–`Default_3` preset `MeshDetail`, selected by the saved graphics level; project fallback: no hardware-profile match. Missing or malformed data selects 1.0 and emits a load note. Sampled at scene load; runtime changes require a reload. | `Default_3` when no saved level | `--eawr-unit-lod` picks another in unit preview |
 | Environment detail | every decoration | 1.0 | none |
 | Texture detail | full-resolution mips | 0 | none |
 | Water detail | approximate plane and ribbons, no `TerrainWater` technique | below 0 | No reflection, refraction or bump (fidelity list) |

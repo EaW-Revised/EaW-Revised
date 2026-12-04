@@ -297,6 +297,8 @@ public:
         movie_fov_ = fov;
         if (locked_view_) locked_frame_.vertical_fov_degrees = fov.value_or(locked_default_fov_);
     }
+    // BCAM-29: an authored roll (radians) of the movie camera about its view axis; cleared with the movie.
+    void movie_roll(std::optional<float> roll) noexcept { movie_roll_ = roll; }
     // FS-R09: the cinematic camera's own clip distances (the Unlocked definition's), applied while the movie camera
     // owns the view; cleared with it.
     void movie_clip(std::optional<std::pair<float, float>> clip) noexcept { movie_clip_ = clip; }
@@ -399,6 +401,9 @@ private:
     Node3D* host_{};
     std::string live_error_;
     const vfs::Vfs* filesystem_{};
+    // CEM-12: the program a model's shader really is in the mounted content (scene::compiled_effect_alias), asked once.
+    [[nodiscard]] std::string effect_alias(std::string_view program);
+    std::optional<std::string> planet_alias_;
     std::unique_ptr<GodotRenderer> renderer_;
     FixedCamera camera_;
     std::unique_ptr<viewer::MapCameraBridge> bridge_;
@@ -418,6 +423,7 @@ private:
     std::array<float, 3> movie_target_{};
     std::array<float, 3> movie_eye_{};
     std::optional<float> movie_fov_;
+    std::optional<float> movie_roll_;
     std::optional<std::pair<float, float>> movie_clip_;
     std::string overview_status_{"unavailable"};
     std::chrono::steady_clock::time_point overview_clock_{std::chrono::steady_clock::now()};
@@ -442,6 +448,9 @@ private:
     std::vector<EnvironmentIdle> environment_idle_;
     std::vector<sim::RenderInstance> instances_;
     std::vector<std::pair<std::size_t, space::Affine>> sky_instances_;
+    std::uint64_t bad_sky_frames_{};
+    std::optional<std::uint32_t> last_bad_sky_frame_;
+    std::optional<assets::Vec3f> first_bad_sky_eye_;
     // The factor that brings the primary sky out to space::environment_sky_reach; the secondary sky shares it so the
     // layers keep their order.
     std::optional<float> sky_reach_scale_;

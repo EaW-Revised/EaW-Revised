@@ -38,6 +38,10 @@ public:
     // A hint arriving after projection must not decode an already consumed, evicted full payload.
     void hint(scene::ModelPrefetch& ahead, std::string_view logical_path) const;
     [[nodiscard]] std::string sha256(std::string_view logical_path);
+    // Whether the preparation's decodes may take model file hashes from the process file hash cache (scene::FileHashCache) and
+    // record the ones they compute. Default on; a multiplayer campaign turns it off (it never touches the model facts store). The
+    // setting is the mount's (every wrapper and decode-ahead reader of it); the destructor gives it back.
+    void set_file_hash_cache_enabled(bool enabled);
     struct Stats final {
         bool bounded{};
         bool reference_aliases{};

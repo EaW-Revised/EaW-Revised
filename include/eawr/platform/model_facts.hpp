@@ -115,6 +115,8 @@ public:
 private:
     units::ModelLookup fallback_;
     std::unique_ptr<ModelFactsProvider> provider_;
+    scene::VfsAssetCache* hash_cache_{}; // set while a `use_store` false scope has the cache's file hash use turned off
+    bool hash_cache_was_enabled_{true};
     std::set<std::string> offered_;
 };
 

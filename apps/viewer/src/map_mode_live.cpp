@@ -68,6 +68,9 @@ namespace {
         raw.position_x = button->get_position().x;
         raw.position_y = button->get_position().y;
         raw.has_position = true;
+        raw.buttons = static_cast<std::uint8_t>(((static_cast<std::int64_t>(button->get_button_mask()) & MOUSE_BUTTON_MASK_LEFT) != 0 ? input::button_bit_left : 0U)
+            | ((static_cast<std::int64_t>(button->get_button_mask()) & MOUSE_BUTTON_MASK_RIGHT) != 0 ? input::button_bit_right : 0U));
+        raw.has_buttons = true;
         switch (button->get_button_index()) {
         case MOUSE_BUTTON_LEFT: raw.code = input::mouse_code::left; break;
         case MOUSE_BUTTON_RIGHT: raw.code = input::mouse_code::right; break;
@@ -95,6 +98,9 @@ namespace {
         raw.position_x = motion->get_position().x;
         raw.position_y = motion->get_position().y;
         raw.has_position = true;
+        raw.buttons = static_cast<std::uint8_t>(((static_cast<std::int64_t>(motion->get_button_mask()) & MOUSE_BUTTON_MASK_LEFT) != 0 ? input::button_bit_left : 0U)
+            | ((static_cast<std::int64_t>(motion->get_button_mask()) & MOUSE_BUTTON_MASK_RIGHT) != 0 ? input::button_bit_right : 0U));
+        raw.has_buttons = true;
         return raw;
     }
     return std::nullopt;
@@ -1044,6 +1050,10 @@ std::optional<int> MapMode::process(const double delta) {
             }
         }
     }
+    if (state.live_session && state.battle_audio) {
+        state.battle_audio->add_script_sound_drops(state.live_session->take_sound_drops());
+        for (const auto& call : state.live_session->take_sound_calls()) state.battle_audio->script_sound(call);
+    }
     if (state.space) state.space->camera_user_lock(state.story_controls_locked);
     if (state.map_camera) state.map_camera->set_user_locked(state.story_controls_locked);
     if (state.hud) state.hud->advance_movie_bands(delta);
@@ -1057,6 +1067,7 @@ std::optional<int> MapMode::process(const double delta) {
                 [&state] { return state.finalize_camera(); });
         }
         const std::optional<int> finished = state.space->process(delta);
+        if (finished && *finished != 0) state.failure = state.space->failure();
         state.update_tsw_cinematic(); // TSW-16: ends a shot that ran out or whose battle left the running phase
         if (state.space->live_camera_movie()
             && (finished || (state.live_session && state.live_session->phase() != LiveSessionView::Phase::running)))
@@ -1171,6 +1182,7 @@ void MapMode::observe_pointer(const Ref<InputEvent>& event, const presentation::
             state.failure = core::format_diagnostic(bound.error());
             return;
         }
+        state.map_camera->set_mouse_options(mouse_options_from(*saved));
     }
     if (auto handled = state.map_camera->handle(*raw); !handled) {
         state.failure = core::format_diagnostic(handled.error());
@@ -1321,6 +1333,29 @@ void MapMode::input(const Ref<InputEvent>& event) {
         return; // HCB-11b: Escape is consumed; it never opens a menu or issues an order.
     }
     if (state.hud) state.hud->world_input(event);
+    // #9031: the battle's world layer consumes the left and right buttons, so the camera would never see them. With Options >
+    // Game's right-button scroll or both-buttons rotate on, it is told of both (the options decide what it does with them).
+    if (const auto* side = Object::cast_to<InputEventMouseButton>(event.ptr());
+        side && (side->get_button_index() == MOUSE_BUTTON_LEFT || side->get_button_index() == MOUSE_BUTTON_RIGHT)
+        && !state.story_controls_locked) {
+        const auto* saved = ActiveSettings::get();
+        if (saved && (saved->gameplay.right_button_scroll || saved->gameplay.both_buttons_rotate)) {
+            if (const auto raw = map_camera_event(event)) {
+                if (state.space) {
+                    state.space->camera_event(*raw);
+                } else if (state.map_camera) {
+                    if (auto bound = state.map_camera->set_camera_keys(saved->camera_wasd); !bound) {
+                        state.failure = core::format_diagnostic(bound.error());
+                        return;
+                    }
+                    state.map_camera->set_mouse_options(mouse_options_from(*saved));
+                    if (auto handled = state.map_camera->handle(*raw); !handled) {
+                        state.failure = core::format_diagnostic(handled.error());
+                    }
+                }
+            }
+        }
+    }
     if (state.space) {
         // #82: the live battle's world layer takes selection and order input ahead of the camera.
         if (state.battle && state.live_session && state.space_population
@@ -1351,6 +1386,7 @@ void MapMode::input(const Ref<InputEvent>& event) {
                 state.failure = core::format_diagnostic(bound.error());
                 return;
             }
+            state.map_camera->set_mouse_options(mouse_options_from(*saved));
         }
         if (const auto raw = map_camera_event(event)) {
             if (auto handled = state.map_camera->handle(*raw); !handled) {
@@ -1394,6 +1430,10 @@ void MapMode::input(const Ref<InputEvent>& event) {
         const std::uint8_t next = current && *current == 255 ? 0 : 255;
         if (state.fog->paint_cell(x, y, next)) state.refresh_fog_snapshots();
     }
+}
+
+double MapMode::attract_presented_tick() const {
+    return state_->live_session ? state_->live_session->presented_tick() : 0.0;
 }
 
 MapMode::AttractStatus MapMode::attract_status() {

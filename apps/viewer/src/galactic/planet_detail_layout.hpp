@@ -1,11 +1,13 @@
 #pragma once
 
 #include "eawr/assets/ui_map_markers.hpp"
+#include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/sim/commands.hpp"
 #include "eawr/sim/galactic/commands.hpp"
 #include "eawr/sim/galactic/types.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,6 +23,52 @@ enum class PlanetDetailAccess { closed, view_only, edit };
     if (owner) return PlanetDetailAccess::edit;
     if (ground_intel || (corrupted && benefits_from_corruption)) return PlanetDetailAccess::view_only;
     return PlanetDetailAccess::closed;
+}
+
+// #9398: the day bar's bottom edge in shell units (y up). It sits where the `day_clock` bone is, measured from the day
+// text's rect through the two bones' origins: a shell that authors the bone below the text (the Remake shell, 20 units)
+// draws the bar below the label, one that authors it on the same row (stock) draws it on the text row.
+[[nodiscard]] inline float day_bar_bottom(float text_rect_y, float text_origin_y, float clock_origin_y, float icon_offset_y) {
+    return text_rect_y + (clock_origin_y - text_origin_y) + icon_offset_y;
+}
+
+// #9398: whether the shell's plate (its largest mesh by area) draws opaque. An opaque plate (stock: the gloss shader)
+// covers the window's 4:3 area and the window around it is black with no galaxy scene; a blending plate (the Remake's)
+// lets the scene show through and across the whole window.
+[[nodiscard]] inline bool shell_plate_opaque(const std::vector<presentation::ui::HudShellMesh>& meshes) {
+    const presentation::ui::HudShellMesh* plate = nullptr;
+    double best = -1.0;
+    for (const auto& mesh : meshes) {
+        double area = 0.0;
+        for (const auto& triangle : mesh.triangles) {
+            const auto& a = triangle.vertices[0].position; const auto& b = triangle.vertices[1].position;
+            const auto& c = triangle.vertices[2].position;
+            const double cross = (static_cast<double>(b.x) - a.x) * (static_cast<double>(c.y) - a.y)
+                - (static_cast<double>(c.x) - a.x) * (static_cast<double>(b.y) - a.y);
+            area += std::abs(cross) * 0.5;
+        }
+        if (area > best) { best = area; plate = &mesh; }
+    }
+    return plate && plate->blend == presentation::ui::ShellBlend::opaque;
+}
+
+// #9398: the shell's `build_pad` components sorted by group. `kinds` has one entry per component index: -1 absent,
+// 0 base pad, 1 reinforcement-point pad, 2 bunker / build-pad marker pad. Each list holds component indices in order,
+// whatever the numbering (gaps and interleaved groups included).
+struct DetailPadGroups { std::vector<std::size_t> base, posts, strongpoints; };
+[[nodiscard]] inline DetailPadGroups detail_pad_groups(const std::vector<int>& kinds) {
+    DetailPadGroups groups;
+    for (std::size_t slot = 0; slot < kinds.size(); ++slot) {
+        if (kinds[slot] == 0) groups.base.push_back(slot);
+        else if (kinds[slot] == 1) groups.posts.push_back(slot);
+        else if (kinds[slot] == 2) groups.strongpoints.push_back(slot);
+    }
+    return groups;
+}
+// A marker's picture is drawn at its own size, centred on the marker (shell units, y up).
+struct DetailIconBox { float x{}, y{}, width{}, height{}; };
+[[nodiscard]] inline DetailIconBox centred_icon_box(float marker_x, float marker_y, float width, float height) {
+    return {marker_x - width * 0.5F, marker_y - height * 0.5F, width, height};
 }
 
 struct DetailStructure {
@@ -43,7 +91,18 @@ struct DetailPad {
     float shield_radius{};
     bool fixed{};
 };
-struct PlanetDetailLayout { std::vector<DetailPad> builds, units; };
+// #9398: `posts` are the reinforcement-point markers and `strongpoints` the bunker and skirmish build-pad markers, in marker
+// order; they are display-only groups (the shell gives each its own pad components).
+struct PlanetDetailLayout {
+    std::vector<DetailPad> builds, units;
+    std::vector<assets::UiMapMarker> posts, strongpoints;
+};
+
+// The picture a pad shows: its structure's own (the type placed at every marker and companion types draw none).
+[[nodiscard]] inline std::optional<sim::galactic::TypeId> detail_pad_icon_type(const DetailPad& pad) {
+    if (!pad.object || pad.type == 0) return std::nullopt;
+    return pad.type;
+}
 
 inline std::string detail_fold(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
@@ -63,13 +122,20 @@ inline bool detail_marker_accepts(const assets::UiMapMarker& marker, const std::
 }
 // GPD-16/17/20: compute a display layout without mutating the snapshot.
 inline PlanetDetailLayout planet_detail_layout(const std::vector<assets::UiMapMarker>& markers,
-    const std::vector<DetailStructure>& structures, const std::vector<DetailUnit>& units) {
+    const std::vector<DetailStructure>& structures, const std::vector<DetailUnit>& units,
+    std::size_t base_slots = static_cast<std::size_t>(-1)) {
     PlanetDetailLayout result;
     for (const auto& marker : markers) {
         if (marker.kind == assets::UiMarkerKind::in_base || marker.kind == assets::UiMarkerKind::out_base
-            || marker.kind == assets::UiMarkerKind::specific)
-            result.builds.push_back({marker, {}, {}, {}, {}, marker.kind == assets::UiMarkerKind::specific});
+            || marker.kind == assets::UiMarkerKind::specific) {
+            // Only as many base markers as the shell has pads of the base group; the rest has no component to show it.
+            if (result.builds.size() < base_slots)
+                result.builds.push_back({marker, {}, {}, {}, {}, marker.kind == assets::UiMarkerKind::specific});
+        }
         else if (marker.kind == assets::UiMarkerKind::defender) result.units.push_back({marker, {}, {}, {}, {}, false});
+        else if (marker.kind == assets::UiMarkerKind::reinforcement) result.posts.push_back(marker);
+        else if (marker.kind == assets::UiMarkerKind::bunker || marker.kind == assets::UiMarkerKind::build_pad)
+            result.strongpoints.push_back(marker);
     }
     for (const auto& structure : structures) {
         for (auto& pad : result.builds) {

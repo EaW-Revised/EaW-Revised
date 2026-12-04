@@ -246,7 +246,14 @@ struct RawEvent final {
     float position_x{};
     float position_y{};
     bool has_position{};
+    // #9031: the buttons down after this event (Godot's button mask: bit 0 left, bit 1 right), so a press the UI
+    // consumed cannot leave a stale "held" for the both-buttons rotate. Zero bits with has_buttons false = not supplied.
+    std::uint8_t buttons{};
+    bool has_buttons{};
 };
+
+inline constexpr std::uint8_t button_bit_left = 1U << 0U;
+inline constexpr std::uint8_t button_bit_right = 1U << 1U;
 
 // The FoC tactical camera's mouse unit: its UI hands the camera pointer motion
 // as a fraction of the screen (width for x, height for y, +y up), which the
@@ -270,6 +277,9 @@ struct StepIntent final {
     float drag_x{};
     float drag_y{};
     bool push_scroll{};
+    // #9031: a non-absolute scroll grab's push, in {-1..1} per axis (screen right, up the screen); zero otherwise.
+    float push_x{};
+    float push_y{};
     float zoom_detents{};
     // Binding-scaled pointer motion while the rotate grab is held, in mouse
     // units (BindingTable::screen_mouse_units) or else pixels: yaw from x,
@@ -300,7 +310,7 @@ struct StepIntent final {
     float free_look_pitch_units{};
 
     [[nodiscard]] bool empty() const noexcept {
-        return pan_x == 0.0F && pan_y == 0.0F && drag_x == 0.0F && drag_y == 0.0F
+        return pan_x == 0.0F && pan_y == 0.0F && push_x == 0.0F && push_y == 0.0F && drag_x == 0.0F && drag_y == 0.0F
             && zoom_detents == 0.0F
             && rotate_units == 0.0F && orbit_pitch_units == 0.0F && translate_x == 0.0F
             && translate_y == 0.0F && reset_requests == 0U && view_reset_requests == 0U
@@ -310,6 +320,65 @@ struct StepIntent final {
     }
     friend bool operator==(const StepIntent&, const StepIntent&) = default;
 };
+
+// #9031: the player's mouse choices from Options > Game (retail profile: ScrollSpeedModifier, ScrollAbsolute, RMBScroll,
+// BothButtonsRotate). Defaults are the retail ones (ST-G1: absolute on, the rest off; scroll scale 1 at stop 3 of 9).
+// Alternate mouse controls is not here: its retail remapping is uncaptured (U-04) and the control stays disabled.
+struct MouseOptions final {
+    // The profile scroll-speed scale on edge and key scroll, floored at 0.1 (WGUI-140).
+    float scroll_scale{1.0F};
+    // Fullscreen: the original's scroll request is the midpoint of the authored speeds for any nonzero direction.
+    bool fullscreen{false};
+    // On: a scroll drag moves the map with the pointer. Off: the drag is a push, a speed from the pointer's distance
+    // beyond a dead region around the press (WGUI-140, WGUI-141), with Push_Scroll_Speed_Modifier.
+    bool absolute_scrolling{true};
+    // The right button scrolls the map (retail's force-right-scroll switch, WGUI-139): a drag instead of the compass.
+    bool right_button_scroll{false};
+    // Left and right held together rotate the map as Ctrl plus the middle drag does.
+    bool both_buttons_rotate{false};
+
+    friend bool operator==(const MouseOptions&, const MouseOptions&) = default;
+};
+
+// The WGUI-140 floor on the profile scroll scale.
+inline constexpr float min_scroll_scale = 0.1F;
+// A push scroll's dead region around the press, in multiples of the edge scroll region (WGUI-140: the debug build uses 5).
+inline constexpr float push_dead_region_edge_multiple = 5.0F;
+
+// #9286: the switch mapping and the push curve of the Options > Game mouse choices, read by the battle adapter (inactive on the
+// galaxy map, PW 12-04).
+// Nothing here knows a camera: a caller asks what a switch decides and applies it to its own.
+// Left and right held together turn the view (the Ctrl plus middle drag); the switch alone decides it.
+[[nodiscard]] constexpr bool both_buttons_turn(const MouseOptions& options, const bool left_down, const bool right_down) noexcept {
+    return options.both_buttons_rotate && left_down && right_down;
+}
+// A right press holds the scroll grab (WGUI-139: the force-right-scroll switch chooses scroll tracking over the compass).
+[[nodiscard]] constexpr bool right_button_scrolls(const MouseOptions& options) noexcept { return options.right_button_scroll; }
+// Absolute scrolling off: a scroll grab pushes by the pointer's distance from the press instead of moving the map with it.
+[[nodiscard]] constexpr bool scroll_is_push(const MouseOptions& options) noexcept { return !options.absolute_scrolling; }
+
+// A push scroll's request: -1..1 per axis, x to the screen right and y up the screen (WGUI-140, WGUI-141).
+struct PushScroll final {
+    float x{};
+    float y{};
+    [[nodiscard]] constexpr bool active() const noexcept { return x != 0.0F || y != 0.0F; }
+    friend bool operator==(const PushScroll&, const PushScroll&) = default;
+};
+
+// The push for a pointer displacement from the press, in pixels with y down the screen: nothing inside the dead region (5 x
+// Tactical_Edge_Scroll_Region, WGUI-140), then growing linearly to a full push one Tactical_Offscreen_Scroll_Region further out.
+// The linear growth between dead region and full push is a project choice (unverified); the caller applies
+// Push_Scroll_Speed_Modifier with its own pan speed.
+[[nodiscard]] inline PushScroll push_scroll_from_displacement(
+    const float displacement_x, const float displacement_y, const presentation::camera::Constants& constants) noexcept {
+    const float dead = push_dead_region_edge_multiple * constants.tactical_edge_scroll_region;
+    const float full = std::max(constants.tactical_offscreen_scroll_region, 1.0F);
+    const auto axis = [&](const float displacement) {
+        const float beyond = std::max(std::abs(displacement) - dead, 0.0F);
+        return std::copysign(std::min(beyond / full, 1.0F), displacement);
+    };
+    return {axis(displacement_x), -axis(displacement_y)}; // pointer y is down the screen; pan y is up
+}
 
 struct AdapterCounters final {
     std::uint64_t delivered{};
@@ -344,6 +413,10 @@ public:
     [[nodiscard]] const BindingTable* table() const noexcept {
         return table_ ? &*table_ : nullptr;
     }
+
+    // #9031: the Options > Game mouse choices. A change cancels held input, like a table change.
+    void set_mouse_options(const MouseOptions& options) noexcept;
+    [[nodiscard]] const MouseOptions& mouse_options() const noexcept { return mouse_; }
 
     void set_context(Context context) noexcept;
     void set_focus(bool focused) noexcept;
@@ -407,6 +480,14 @@ private:
     [[nodiscard]] std::optional<std::size_t> find_binding(
         Device device, std::uint32_t code, std::uint8_t modifiers) const noexcept;
     [[nodiscard]] core::Result<void> handle_button(Device device, const RawEvent& event);
+    // The reducer control id for a physical control: its binding index, except that a left or right press borrowing the
+    // middle-grab binding (#9031) gets its own id, so two buttons on one action count as two controls.
+    [[nodiscard]] static camera::ControlId control_id(const PhysicalControl& physical, std::size_t index) noexcept;
+    // Presses the binding at `index` for `physical` (reducer, bookkeeping, grab start, pressed triggers).
+    [[nodiscard]] core::Result<void> press_binding(
+        const PhysicalControl& physical, std::size_t index, const RawEvent& event);
+    // Releases a borrowed left/right control without a release event of its own.
+    void release_borrowed(std::uint32_t code) noexcept;
     void cancel() noexcept;
     // Drops pending deltas, requests and the grab travel; holds stay.
     void clear_pending() noexcept;
@@ -416,6 +497,15 @@ private:
     std::optional<BindingTable> table_;
     std::optional<BindingTable> configured_table_;
     std::optional<bool> camera_wasd_;
+    MouseOptions mouse_;
+    // The index of the plain / Ctrl middle-grab binding a right or left press borrows (#9031), set while that press is down.
+    bool left_down_{};
+    bool right_down_{};
+    // Left and right are both held with both_buttons_rotate on: the drag turns the view.
+    bool both_rotating_{};
+    // Pointer travel since a push-scroll grab began, in pixels (screen y down).
+    float push_x_{};
+    float push_y_{};
     // Physical control -> index of the binding its press matched, so a release
     // after a modifier change still releases what was pressed.
     std::map<PhysicalControl, std::size_t> pressed_;

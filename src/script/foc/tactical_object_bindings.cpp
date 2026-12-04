@@ -157,8 +157,9 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     });
 
     // TL-05: Play_SFX_Event(name[, number]) starts a sound event on the object (audio presentation only).
-    method("Play_SFX_Event", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
-        if (live_object(*host, arguments[0]) == nullptr) return none();
+    method("Play_SFX_Event", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
         const std::size_t count = arguments.size() - 1;
         if (count != 1 && count != 2)
             return object_call_error("Play_SFX_Event", "invalid number of parameters.  Expected 1 or 2, got " + std::to_string(count) + ".");
@@ -166,6 +167,16 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
             return object_call_error("Play_SFX_Event", "invalid type for parameter 1.  Expected string.");
         if (count == 2 && !std::holds_alternative<LuaNumber>(arguments[2].data))
             return object_call_error("Play_SFX_Event", "invalid type for parameter 2.  Expected number.");
+        const auto& name = *as_text(arguments[1]);
+        if (!host->setup.sfx_event_names || !host->setup.sfx_event_names->contains(upper(name)))
+            return object_call_error("Play_SFX_Event", "unknown sound event " + name + ".");
+        ValueList words{authoritative::Value::text("Play_SFX_Event"), authoritative::Value::text(name),
+            authoritative::Value::text(std::to_string(unit->position.x.raw())),
+            authoritative::Value::text(std::to_string(unit->position.y.raw())),
+            authoritative::Value::text(std::to_string(unit->position.z.raw())),
+            authoritative::Value::text(std::to_string(unit->id))};
+        if (count == 2) words.push_back(authoritative::Value::text(std::to_string(std::get<LuaNumber>(arguments[2].data).repr)));
+        context.issue_presentation(std::string(verb_presentation_call), std::move(words));
         return none();
     });
 

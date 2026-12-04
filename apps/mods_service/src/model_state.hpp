@@ -4,6 +4,7 @@
 #include <memory>
 #include <map>
 #include <array>
+#include <future>
 namespace eawr::mods_service {
 struct Page {
     std::string method;
@@ -17,6 +18,15 @@ struct ModelState {
     mods::DiscoveryInput discovery;
     mods::Catalog catalog;
     bool discovered = false;
+    // The main request thread owns catalog; the worker builds an independent replacement.
+    std::future<mods::Catalog> startup_refresh;
+    mods::steam::fs::path startup_test_gate; // set only by the explicit contract-test option
+    std::string startup_cache_key;
+    bool startup_update_ready = false;
+    bool startup_catalog_active = false;
+    bool startup_paging = false;
+    // A persisted snapshot may be displayed but must never authorize a launch or a ready digest.
+    bool startup_needs_fresh = false;
     std::map<std::string, Page> pages;
     std::size_t sequence = 0;
     // Content digests (protocol 1.14): created on first use under <user data>/mods/cache/content.

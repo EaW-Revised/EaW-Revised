@@ -1,6 +1,7 @@
 #include "lan_lobby_screen.hpp"
 #include "lan_match.hpp"
 #include "console_overlay.hpp"
+#include "match_chat_overlay.hpp"
 #include "loading_screen.hpp"
 #include "options_screen.hpp"
 #include "particle_workers.hpp"
@@ -95,6 +96,7 @@ void initialize_eawr_viewer(const ModuleInitializationLevel level) {
         GDREGISTER_CLASS(eawr::presentation::godot_backend::EawrGroundInput);
         GDREGISTER_CLASS(eawr::presentation::godot_backend::EawrOptionsScreen);
         GDREGISTER_CLASS(eawr::presentation::godot_backend::EawrConsoleOverlay);
+        GDREGISTER_CLASS(eawr::presentation::godot_backend::EawrMatchChat);
         eawr::presentation::godot_backend::register_ui_kit_classes();
         eawr::presentation::godot_backend::register_ui_input_classes();
         eawr::presentation::godot_backend::register_message_box_classes();

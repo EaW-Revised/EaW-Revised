@@ -29,6 +29,9 @@ uniform vec2 eawr_uv_offset = vec2(0.0);
 uniform vec4 eawr_light_scale = vec4(1.0);
 // WR-14/37: object light scale also reaches attached additive model surfaces.
 instance uniform vec3 eawr_unit_light_scale = vec3(1.0);
+// #9390: a capture point's hologram colour and fill (UVOffset = (0, fill / 2)); the stored values otherwise.
+instance uniform vec4 eawr_unit_hologram = vec4(0.0, 0.0, 0.0, -1.0);
+instance uniform float eawr_unit_hologram_fill = -1.0;
 varying vec2 eawr_offset_uv;
 varying vec3 eawr_vertex_color;
 
@@ -39,8 +42,8 @@ vec3 eawr_stored_albedo(vec3 stored_rgb) {
 }
 
 void vertex() {
-    eawr_offset_uv = UV + eawr_uv_offset;
-    eawr_vertex_color = clamp(eawr_color * eawr_light_scale.rgb * eawr_unit_light_scale * eawr_light_scale.a, 0.0, 1.0);
+    eawr_offset_uv = UV + (eawr_unit_hologram_fill < 0.0 ? eawr_uv_offset : vec2(0.0, eawr_unit_hologram_fill * 0.5));
+    eawr_vertex_color = clamp((eawr_unit_hologram.a < 0.0 ? eawr_color : eawr_unit_hologram.rgb) * eawr_light_scale.rgb * eawr_unit_light_scale * eawr_light_scale.a, 0.0, 1.0);
 }
 
 void fragment() {

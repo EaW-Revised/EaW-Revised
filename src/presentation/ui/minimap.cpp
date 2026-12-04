@@ -138,6 +138,27 @@ void read_coop_colours(MinimapSettings& settings, const data::XmlNode& faction, 
 
 } // namespace
 
+std::optional<RadarEventData> radar_event_data(const data::XmlNode* radar_map, const std::string_view name) {
+    if (!radar_map || name.empty()) return std::nullopt;
+    for (const auto& group : radar_map->children) {
+        if (!same_name(group.name, "RadarMapEvents")) continue;
+        for (const auto& entry : group.children) {
+            const auto attribute = std::find_if(entry.attributes.begin(), entry.attributes.end(),
+                [](const auto& a) { return same_name(a.name, "name"); });
+            if (attribute == entry.attributes.end() || !same_name(attribute->value, name)) continue;
+            data::tag_trace::used_attribute(entry, "name");
+            RadarEventData result;
+            result.name = attribute->value;
+            if (const auto* n = last_child(entry, "Event_Model_Name")) result.model = std::string(trim(n->raw_text));
+            if (const auto* n = last_child(entry, "Event_Model_Scale")) result.scale = number(n->raw_text).value_or(0.0);
+            if (const auto* n = last_child(entry, "Event_Duration")) result.duration = number(n->raw_text).value_or(0.0);
+            if (const auto* n = last_child(entry, "Event_Single_Instance")) result.singleton = boolean(n->raw_text).value_or(false);
+            return result;
+        }
+    }
+    return std::nullopt;
+}
+
 MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::XmlNode* game_constants,
                                  const data::XmlNode* factions) {
     MinimapSettings settings;
@@ -426,6 +447,8 @@ std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
         // WNO-43: capture override follows selected recolouring, even under raw fog.
         if (unit->capture) blip.colour = minimap_capture_colour(*unit->capture, neutral);
         blip.remembered = remembered;
+        blip.beacon = unit->beacon;
+        blip.beacon_age = unit->beacon_age;
         blips.push_back(std::move(blip));
     };
     for (auto unit = units.rbegin(); unit != units.rend(); ++unit) {

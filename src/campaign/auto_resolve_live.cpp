@@ -1264,7 +1264,7 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         game.set_corruption_mission_readiness([space](const gc::CorruptionChoice& choice, gc::PlayerId invader, gc::PlayerId defender) {
             return space->corruption_mission_ready(choice, invader, defender);
         });
-        auto ai = space_entry_script_services(space, game.conflict_parent_queries(BattleLayer::space));
+        auto ai = space_entry_script_services(space, game.conflict_parent_queries(BattleLayer::space), {}, game.child_globals());
         layer.scripts = std::move(ai.scripts);
         layer.configure = std::move(ai.bind);
     }

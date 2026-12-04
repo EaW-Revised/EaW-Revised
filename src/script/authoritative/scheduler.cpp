@@ -390,7 +390,7 @@ void note_host_work(const Instance& instance, const ::std::int64_t instructions)
 }
 
 Mark Instance::mark() const noexcept {
-    return Mark{staging.commands.size(), staging.posts.size(), staging.timers.size(), random.draws(),
+    return Mark{staging.commands.size(), staging.presentation.size(), staging.posts.size(), staging.timers.size(), random.draws(),
                 command_sequence,        post_sequence,        timer_sequence, immediate_log.size(), immediate_changed,
                 staging.log.size()};
 }
@@ -434,6 +434,7 @@ void Instance::rollback(const Mark& mark) {
     rolled_back = true;
     pending_timers -= static_cast<::std::uint32_t>(staging.timers.size() - mark.timers);
     staging.commands.resize(mark.commands);
+    staging.presentation.resize(mark.presentation);
     staging.posts.resize(mark.posts);
     staging.timers.resize(mark.timers);
     staging.log.resize(mark.log);
@@ -1251,6 +1252,7 @@ core::Result<ServiceReport> ScriptScheduler::service(
         if (instance->outcome != InstanceOutcome::faulted) {
             for (ScriptDiagnostic& line : staging.log) report.log.push_back(::std::move(line));
             for (ScriptCommand& command : staging.commands) report.commands.push_back(::std::move(command));
+            for (ScriptCommand& command : staging.presentation) report.presentation.push_back(::std::move(command));
             for (ScriptEvent& event : staging.posts) impl_->pending.emplace(event.key, ::std::move(event));
             for (ScriptEvent& event : staging.timers) impl_->pending.emplace(event.key, ::std::move(event));
         }
@@ -1370,6 +1372,7 @@ core::Result<ServiceReport> ScriptScheduler::service_turn(
         if (instance->outcome != InstanceOutcome::faulted) {
             for (ScriptDiagnostic& line : staging.log) report.log.push_back(::std::move(line));
             for (ScriptCommand& command : staging.commands) report.commands.push_back(::std::move(command));
+            for (ScriptCommand& command : staging.presentation) report.presentation.push_back(::std::move(command));
             for (ScriptEvent& event : staging.posts) impl_->pending.emplace(event.key, ::std::move(event));
             for (ScriptEvent& event : staging.timers) impl_->pending.emplace(event.key, ::std::move(event));
         }

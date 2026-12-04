@@ -8,6 +8,7 @@
 #include "../../../include/eawr/presentation/ui/render_thread_setting.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -187,9 +188,10 @@ void clear_dead_running_state(const fs::path& path, Log& log) {
 }
 
 // The manager may read these files concurrently, so publish a complete replacement.
-bool write_loop_file(const fs::path& path, const std::string& contents) {
+// `temp_tag` gives a writer its own temp name (path + "." + tag + ".tmp") when several processes write the same file.
+bool write_loop_file(const fs::path& path, const std::string& contents, const std::string& temp_tag = {}) {
     fs::path temporary = path;
-    temporary += ".tmp";
+    temporary += temp_tag.empty() ? std::string(".tmp") : "." + temp_tag + ".tmp";
     std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
     stream << contents;
     stream.close();
@@ -206,6 +208,96 @@ bool write_loop_file(const fs::path& path, const std::string& contents) {
         fs::remove(temporary, error);
     }
     return replaced;
+}
+
+// What identifies one launch-pending.json write: its pid, launch id and write time.
+struct PendingSignature {
+    std::optional<double> pid;
+    std::string launch_id;
+    std::string written;
+    bool operator==(const PendingSignature&) const = default;
+};
+std::optional<PendingSignature> read_pending_signature(const fs::path& path) {
+    const auto json = read_loop_json(path);
+    if (!json) return std::nullopt;
+    PendingSignature signature;
+    const auto* pid = json->member("pid");
+    if (pid && pid->kind == JsonValue::Kind::number) signature.pid = pid->number;
+    if (const auto* id = json->string_member("launch_id")) signature.launch_id = *id;
+    if (const auto* written = json->string_member("written_utc")) signature.written = *written;
+    return signature;
+}
+// Compare-then-delete: removes the marker only while it still has the signature that was judged. There is a tiny window between
+// the read and the delete in which another supervisor could replace the file; accepted on purpose: the marker only drives the
+// launcher's 'starting' status line, so the worst case is a status glitch, never data loss.
+bool remove_pending_if_unchanged(const fs::path& path, const std::optional<PendingSignature>& judged) {
+    const auto now = read_pending_signature(path);
+    if (now != judged) return false;
+    std::error_code error;
+    return fs::remove(path, error) && !error;
+}
+
+// launch-pending.json for one launch: written when the launch is picked up, removed again by release() or, on any way out
+// (early return, exception), by the destructor. The marker carries this supervisor's pid and a launch id of its own, and
+// only a marker that still carries both is ever removed: the file is shared by every instance-1 supervisor, so another
+// supervisor's later marker (or a later launch of this one) must survive our release.
+class PendingMark {
+public:
+    PendingMark(fs::path path, const std::string& profile, unsigned pid)
+        : path_(std::move(path)), pid_(pid), launch_id_(make_launch_id(pid)) {
+        // Its own temp name (pid + launch id), so two writers never share a temp file.
+        write_loop_file(path_, launch_pending_json(profile, pid_, launch_id_), launch_id_);
+    }
+    PendingMark(const PendingMark&) = delete;
+    PendingMark& operator=(const PendingMark&) = delete;
+    ~PendingMark() { release(); }
+    // Removes the marker when it is ours (compare-then-delete); a second call (the destructor after release) does nothing.
+    void release() noexcept {
+        if (released_) return;
+        released_ = true;
+        try {
+            const auto now = read_pending_signature(path_);
+            if (!now || !now->pid || *now->pid != static_cast<double>(pid_) || now->launch_id != launch_id_) return;
+            remove_pending_if_unchanged(path_, now);   // the tiny read/delete window is accepted, see above
+        } catch (...) {
+        }
+    }
+private:
+    static std::string make_launch_id(unsigned pid) {
+        static std::atomic<unsigned long long> counter{0};
+        return std::to_string(pid) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+            + "-" + std::to_string(counter.fetch_add(1));
+    }
+    fs::path path_;
+    unsigned pid_;
+    std::string launch_id_;
+    bool released_ = false;
+};
+
+// A launch-pending.json left by a crashed EAWR.exe: its pid is gone, or now belongs to some other program. Compare-then-delete:
+// the file is re-read right before the delete and removed only when it is still the write that was judged, so a marker written
+// after the check started (different launch id / time) is never removed.
+void clear_stale_launch_pending(const fs::path& path, Log& log) {
+    std::error_code exists_error;
+    if (!fs::exists(path, exists_error)) return;
+    const auto judged = read_pending_signature(path);
+    if (!judged || !judged->pid) {   // the file is written whole (temp + rename): unparseable content is a leftover, not a launch
+        if (remove_pending_if_unchanged(path, judged)) log.line("removed unreadable launch-pending state");
+        return;
+    }
+    const double value = *judged->pid;
+    if (!std::isfinite(value) || value < 1 || value > (std::numeric_limits<unsigned>::max)() || std::floor(value) != value) {
+        if (remove_pending_if_unchanged(path, judged)) log.line("removed unreadable launch-pending state");
+        return;
+    }
+    const auto pid = static_cast<unsigned>(value);
+    bool stale = process_gone(pid, std::nullopt);
+    if (!stale) {
+        const auto image = process_image_name(pid);
+        const auto own = process_image_name(current_process_identity().pid);
+        stale = image && own && *image != *own;   // a live pid that is not EAWR.exe: the pid was reused
+    }
+    if (stale && remove_pending_if_unchanged(path, judged)) log.line("removed stale launch-pending state");
 }
 
 bool portable_profile_id(const std::string& id) {
@@ -347,13 +439,73 @@ std::optional<std::string> expected_engine_sha256(const fs::path& launcher_dir) 
     return lower;
 }
 
-std::optional<EngineChoice> choose_engine(const fs::path& launcher_dir, const std::optional<fs::path>& override_exe) {
+namespace {
+struct EngineStamp {
+    std::string path;
+    std::string size;
+    std::string modified;
+    bool operator==(const EngineStamp&) const = default;
+};
+
+std::optional<EngineStamp> engine_stamp(const fs::path& file) {
+    std::error_code ec;
+    const auto path = fs::canonical(file, ec);
+    if (ec || !fs::is_regular_file(path, ec) || ec) return std::nullopt;
+    const auto size = fs::file_size(path, ec);
+    if (ec) return std::nullopt;
+    const auto modified = fs::last_write_time(path, ec);
+    if (ec) return std::nullopt;
+    return EngineStamp{path_to_utf8(path), std::to_string(size), std::to_string(modified.time_since_epoch().count())};
+}
+
+std::optional<std::string> cached_engine_hash(const fs::path& file, const EngineStamp& stamp) {
+    if (file.empty()) return std::nullopt;
+    std::error_code ec;
+    const auto parent = fs::weakly_canonical(file.parent_path(), ec);
+    if (ec || parent != fs::absolute(file.parent_path(), ec).lexically_normal() || ec) return std::nullopt;
+    const auto status = fs::symlink_status(file, ec);
+    if (ec || fs::is_symlink(status)) return std::nullopt;
+    const auto json = read_loop_json(file, 8192);
+    if (!json) return std::nullopt;
+    const auto* path = json->string_member("path");
+    const auto* size = json->string_member("size");
+    const auto* modified = json->string_member("modified");
+    const auto* hash = json->string_member("sha256");
+    if (!path || !size || !modified || !hash || *path != stamp.path || *size != stamp.size || *modified != stamp.modified
+        || hash->size() != 64 || !std::all_of(hash->begin(), hash->end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return std::nullopt;
+    return *hash;
+}
+
+void save_engine_hash(const fs::path& file, const EngineStamp& stamp, const std::string& hash) {
+    if (file.empty() || hash.empty()) return;
+    std::error_code ec;
+    const auto parent = fs::weakly_canonical(file.parent_path(), ec);
+    if (ec || parent != fs::absolute(file.parent_path(), ec).lexically_normal() || ec) return;
+    const auto status = fs::symlink_status(file, ec);
+    if (!ec && fs::is_symlink(status)) return;
+    const auto json = "{\"path\":" + json_quote(stamp.path) + ",\"size\":" + json_quote(stamp.size)
+        + ",\"modified\":" + json_quote(stamp.modified) + ",\"sha256\":" + json_quote(hash) + "}\n";
+    const auto tag = std::to_string(current_process_identity().pid) + "-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    (void)write_loop_file(file, json, tag);
+}
+}
+
+std::optional<EngineChoice> choose_engine(const fs::path& launcher_dir, const std::optional<fs::path>& override_exe,
+                                          const fs::path& cache_file) {
     const std::string expected = expected_engine_sha256(launcher_dir).value_or(std::string());
     const auto check = [&](const fs::path& exe) {
         EngineChoice choice;
         choice.exe = exe;
         choice.expected = expected;
-        choice.actual = file_sha256(exe).value_or(std::string());
+        const auto before = engine_stamp(exe);
+        auto cached = before ? cached_engine_hash(cache_file, *before) : std::nullopt;
+        if (cached && engine_stamp(exe) != before) cached.reset();
+        choice.cached = cached.has_value();
+        choice.actual = cached ? *cached : file_sha256(exe).value_or(std::string());
+        if (!cached && before && !choice.actual.empty() && engine_stamp(exe) == before)
+            save_engine_hash(cache_file, *before, choice.actual);
         choice.verified = !expected.empty() && choice.actual == expected;
         return choice;
     };
@@ -378,6 +530,12 @@ void Log::line(const std::string& text) {
     if (file_.empty()) return;
     std::ofstream stream(file_, std::ios::binary | std::ios::app);
     if (stream) stream << timestamp() << ' ' << text << '\n';
+}
+
+std::string launch_pending_json(const std::string& profile, unsigned pid, const std::string& launch_id) {
+    return "{\"profile\":" + json_quote(profile) + ",\"pid\":" + std::to_string(pid)
+        + (launch_id.empty() ? std::string() : ",\"launch_id\":" + json_quote(launch_id))
+        + ",\"written_utc\":\"" + timestamp() + "\"}\n";
 }
 
 int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui, ProcessRunner& runner, Log& log) {
@@ -431,6 +589,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     }
 
     clear_dead_running_state(state_dir / "game-running.json", log);
+    clear_stale_launch_pending(state_dir / "launch-pending.json", log);
 
     const Resolution resolution = resolve_game_root(context, registry);
     if (!resolution.root) return resolution.exit_code;
@@ -447,7 +606,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         return context.fail("The Godot runtime " + path_to_utf8(*options.godot) + " does not exist.");
     }
     const auto engine_start = std::chrono::steady_clock::now();
-    const auto chosen = choose_engine(options.launcher_dir, options.godot);
+    const auto chosen = choose_engine(options.launcher_dir, options.godot, state_dir / "engine-hash.json");
     if (!chosen) {
         return context.fail(std::string("The Godot runtime (") + kGodotExecutableName + ") is missing next to the launcher in "
                             + path_to_utf8(options.launcher_dir) + ". Extract the whole EAWR download into one folder and try again.");
@@ -455,7 +614,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     const fs::path godot = chosen->exe;
     log.line(std::string("engine check: ") + (chosen->verified ? "SHA-256 matches runtime.json" : "not verified") + ", took "
              + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - engine_start).count())
-             + " ms");
+             + " ms" + (chosen->cached ? " (cached)" : ""));
     // The engine must be our patched build. A mismatch is flagged to the viewer and logged, never a reason to refuse play.
     const bool engine_unverified = !chosen->verified;
     if (engine_unverified) {
@@ -518,6 +677,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     const fs::path next_action = state_dir / "next-action.json";
     const fs::path running_state = state_dir / "game-running.json";
     const fs::path launch_result = state_dir / "launch-result.json";
+    const fs::path launch_pending = state_dir / "launch-pending.json";
     // Several manager windows may share instance 1. Their watchdog channels must never overwrite
     // each other's status or requests, even though their profiles live under the same user-data root.
     const fs::path watchdog_dir = state_dir / ("watchdog-" + std::to_string(self.pid) + "-" + self.start_time);
@@ -525,6 +685,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     if (error) return context.fail("EAWR cannot create its process watchdog channel: " + error.message());
     runner.configure_watchdog(watchdog_dir, !options.no_dialogs);
     runner.watch_requests(state_dir);
+    std::string launch_profile;   // the profile of the launch being started, for launch-pending.json
     const auto select_profile_id = [&](const std::string* id) -> bool {
         if (!id || !portable_profile_id(*id)) return false;
         const fs::path profile = options.user_data / "mods" / "profiles" / path_from_utf8(*id + ".json");
@@ -541,7 +702,10 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         const auto* render = launch->string_member("render_thread");
         if (!render || (*render != "safe" && *render != "separate")) return false;
         inputs.mod_profile = profile;
+        launch_profile = *id;
         inputs.render_thread = widen_ascii(*render);
+        const auto* skip = launch->member("skip_intros");
+        inputs.skip_intros = skip && skip->kind == JsonValue::Kind::boolean && skip->boolean;
         // launch.no_fog is the profile's own option; the command line's --no-fog stays on for every profile.
         const auto* fog = launch->member("no_fog");
         inputs.no_fog = options.no_fog || (fog && fog->kind == JsonValue::Kind::boolean && fog->boolean);
@@ -564,6 +728,14 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         if (multi) state += ",\"instance\":" + std::to_string(instance) + ",\"host_port\":" + std::to_string(instance_host_port(instance));
         return state + "}\n";
     };
+    // launch-pending.json names this supervisor (EAWR.exe's own pid) from the moment a launch is picked up until the game's
+    // running state or a result is published, so a launcher can tell a launch that died before the spawn from a live one.
+    // It is removed once game-running.json is written and on every other way out of the launch (PendingMark).
+    const auto publish_started = [&](const std::string& id, unsigned pid, PendingMark& pending) {
+        const bool published = write_loop_file(running_state, running_json(id, pid));
+        pending.release();   // only a marker this launch wrote
+        return published;
+    };
     bool manager = options.mods;
     if (options.profile) {
         if (!select_profile_id(&*options.profile)) {
@@ -576,7 +748,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     for (;;) {
         if (manager && (!is_file(options.launcher_dir / "launcher" / "project.godot")
                        || !is_file(options.launcher_dir / "eawr_mods_service.exe"))) {
-            return context.fail("EAWR Mods is missing or incomplete. Extract the whole EAWR download and try again.");
+            return context.fail("Revised Launcher is missing or incomplete. Extract the whole EAWR download and try again.");
         }
         error.clear();
         fs::remove(next_action, error);
@@ -631,14 +803,16 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
             if (!select_profile(*request)) { result("failed", 0); return; }
             fs::remove(inputs.report, io_error);
             bool published = false;
+            PendingMark pending(launch_pending, id, self.pid);
             const auto publish = [&](unsigned pid) {
-                published = write_loop_file(running_state, running_json(id, pid));
+                published = publish_started(id, pid, pending);
                 return published;
             };
             game_environment(true);
             refresh_depth_prepass();
             const ChildResult game = runner.run_monitored(godot, godot_arguments(inputs), options.launcher_dir, {}, publish);
             game_environment(false);
+            pending.release();
             if (published) fs::remove(running_state, io_error);
             if (runner.session_closed()) return;
             if (published && io_error) live_error = context.fail("EAWR cannot clear the running game state: " + io_error.message());
@@ -660,22 +834,42 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         if (direct_instance) {
             const std::string id = options.profile.value_or(std::string());
             bool published = false;
+            PendingMark pending(launch_pending, id, self.pid);
             const auto publish = [&](unsigned pid) {
-                published = write_loop_file(running_state, running_json(id, pid));
+                published = publish_started(id, pid, pending);
                 return published;
             };
             game_environment(true);
             child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
             game_environment(false);
             std::error_code io_error;
+            pending.release();
             if (published) fs::remove(running_state, io_error);
             const bool ok = child.started && child.exit_code == 0;
             const std::string result = "{\"profile\":" + json_quote(id) + ",\"status\":\"" + (ok ? "finished" : "failed")
                 + "\",\"exit_code\":" + std::to_string(child.exit_code) + ",\"instance\":" + std::to_string(instance) + "}\n";
             if (!write_loop_file(launch_result, result)) log.line("could not publish the launch result");
         } else {
-            child = manager ? runner.run_monitored(godot, args, options.launcher_dir, poll_manager, {})
-                            : runner.run(godot, args, options.launcher_dir);
+            if (manager) {
+                child = runner.run_monitored(godot, args, options.launcher_dir, poll_manager, {});
+            } else {
+                // A game started from this loop's own request (--profile, or a manager launch that ended the manager).
+                // The same running-state hand-over as the other paths: the pending marker goes the moment game-running.json
+                // is written. A failed write never stops this game (it is not a stay-open launch with a result to report).
+                PendingMark pending(launch_pending, launch_profile, self.pid);
+                bool published = false;
+                const auto publish = [&](unsigned pid) {
+                    published = publish_started(launch_profile, pid, pending);
+                    if (!published) log.line("could not publish the running game state");
+                    return true;
+                };
+                child = runner.run_monitored(godot, args, options.launcher_dir, {}, publish);
+                pending.release();
+                if (published) {
+                    std::error_code io_error;
+                    fs::remove(running_state, io_error);
+                }
+            }
         }
         if (runner.session_closed()) return kExitOk;
         if (live_error) return live_error;
@@ -693,7 +887,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                      + ", exit code " + std::to_string(child.exit_code) + ") after " + std::to_string(child.seconds)
                      + " s; starting it again");
             if (child.seconds >= kEarlyExitSeconds) rapid_restarts = 0; // A manager that ran a while is not a restart loop.
-            if (++rapid_restarts > 16) return context.fail("EAWR stopped restarting the mod manager. Start EAWR Mods again to continue.");
+            if (++rapid_restarts > 16) return context.fail("EAWR stopped restarting the mod manager. Start Revised Launcher again to continue.");
             continue;
         }
         // Consume before interpreting the exit status, including requests left by a failed child.
@@ -714,7 +908,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                     command.push_back(path_from_utf8(argument.string).wstring());
                 }
                 if (!runner.start_detached(path_from_utf8(*executable), command, options.launcher_dir))
-                    return context.fail("The update helper could not be started. Start EAWR Mods again to continue.");
+                    return context.fail("The update helper could not be started. Start Revised Launcher again to continue.");
                 return kExitOk;
             }
         }
@@ -746,7 +940,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         } else {
             return kExitOk;
         }
-        if (++rapid_restarts > 16) return context.fail("EAWR stopped repeated launch requests. Start EAWR Mods again to continue.");
+        if (++rapid_restarts > 16) return context.fail("EAWR stopped repeated launch requests. Start Revised Launcher again to continue.");
     }
 }
 

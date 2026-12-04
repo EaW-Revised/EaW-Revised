@@ -164,7 +164,13 @@ func key(code):
         event.pressed = down
         Input.parse_input_event(event)
 
-func pointer(point, button):
+# Events enter in window coordinates; the controls and popups are in the scaled viewport's. A window the player path
+# fits to a 1080p desktop (1904x993 for a 1920x1080 request) is letterboxed by the content scale, so convert (#9146).
+func window_point(point):
+    return root.get_final_transform() * point
+
+func pointer(viewport_point, button):
+    var point = window_point(viewport_point)
     var motion = InputEventMouseMotion.new()
     motion.position = point
     motion.global_position = point

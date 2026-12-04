@@ -33,7 +33,8 @@ MAX_FILES = 20000
 MAX_EXPANDED = 4 * 1024 ** 3
 NAME_LENGTH = 64
 SERVICE_FILES = frozenset({"eawr_mods_service.exe", "eawr_loadcheck.exe"})
-LAUNCHER_FILES = frozenset({"EAWR Mods.exe", "launcher-pin.json"})
+# Legacy packages still need the same component classification.
+LAUNCHER_FILES = frozenset({"EAWR Mods.exe", "Revised Launcher.exe", "launcher-pin.json"})
 # <major>.<minor>.<patch>[<letters>]<-|+><label> (a bare 0.3.2m is not a version): owner test kits use 0.3.2m-f8bf25ed or 0.1.0+4e2da633 (label [0-9A-Za-z.+-]).
 _VERSION = re.compile(r"v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:[0-9A-Za-z]*[-+]([0-9A-Za-z.+-]+))?")
 # The launcher parses a kit version more strictly: <major>.<minor>.<patch>[-<alphanumeric identifiers separated by dots>].

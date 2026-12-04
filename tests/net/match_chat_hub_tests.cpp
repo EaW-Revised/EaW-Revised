@@ -1,0 +1,315 @@
+// Wiring contracts of the match chat hub (#9181): chained handler, handoff, alliance as a value, bystanders, departed
+// seats, monotonic clock, catch-up retry, and the determinism check through the session's real handler path.
+#include "../support/check.hpp"
+#include "../support/result_require.hpp"
+#include "fake_transport.hpp"
+#include "eawr/core/sha256.hpp"
+#include "eawr/net/lockstep_session.hpp"
+#include "eawr/net/match_chat_hub.hpp"
+
+#include <array>
+#include <iostream>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+namespace net = eawr::net;
+using eawr::testing::FakeNetwork;
+using eawr::testing::FakeTransport;
+using eawr::testing::result_code_colon::require;
+eawr::testing::Checker checker;
+void expect(bool value, const std::string& message) { checker.check(value, message, std::cerr); }
+
+class Adapter final : public net::SessionAdapter {
+public:
+    std::uint64_t tick{};
+    std::vector<std::uint8_t> history;
+    bool checkpoint_requested() const override { return false; }
+    std::uint64_t completed_tick() const override { return tick; }
+    std::string state_hash() const override { return eawr::core::sha256_hex(canonical_state()); }
+    std::vector<std::uint8_t> canonical_state() const override { auto bytes = history; bytes.push_back(static_cast<std::uint8_t>(tick)); return bytes; }
+    eawr::core::Result<void> validate(const net::SeatInput& input) const override {
+        if (input.bytes.size() == 1 && input.bytes.front() == input.key.seat.value) return eawr::core::Result<void>::success();
+        eawr::core::Diagnostic error; error.code = net::session_errors::admission; error.message = "refused";
+        return eawr::core::Result<void>::failure(std::move(error));
+    }
+    eawr::core::Result<void> install(std::span<const net::SeatInput> commands) override {
+        for (const auto& input : commands) history.insert(history.end(), input.bytes.begin(), input.bytes.end());
+        return eawr::core::Result<void>::success();
+    }
+    eawr::core::Result<std::vector<std::uint8_t>> canonical_input() const override { return eawr::core::Result<std::vector<std::uint8_t>>::success({}); }
+    eawr::core::Result<net::CompletedTick> step() override { ++tick; return eawr::core::Result<net::CompletedTick>::success({tick, state_hash()}); }
+    bool is_departure(const net::SeatInput&) const override { return false; }
+};
+
+// One lockstep session per peer over its own fake network (a galaxy, then a child battle, then a galaxy again), with the
+// hub of each peer chained into it. Rounds are fake milliseconds.
+struct Match {
+    FakeNetwork network;
+    std::vector<std::unique_ptr<Adapter>> adapters;
+    std::vector<std::unique_ptr<FakeTransport>> transports;
+    std::vector<net::LockstepSession> sessions;
+    std::vector<std::vector<std::uint8_t>> previous_kinds; // what each peer's ORIGINAL handler saw
+    std::uint64_t ticks;
+    Match(std::uint32_t count, std::vector<net::MatchChatHub*> hubs, std::uint64_t final_ticks = 4'000, std::uint64_t first_round = 0)
+        : network(count), previous_kinds(count), ticks(final_ticks) {
+        const std::vector<net::PeerSeat> seats = [&] {
+            std::vector<net::PeerSeat> out;
+            for (std::uint32_t peer = 0; peer < count; ++peer) out.push_back({{peer + 1}, true});
+            return out;
+        }();
+        network.round = first_round;
+        for (std::uint32_t peer = 0; peer < count; ++peer) {
+            adapters.push_back(std::make_unique<Adapter>());
+            transports.push_back(std::make_unique<FakeTransport>(network, peer));
+            net::SessionOptions options; options.final_tick_count = final_ticks; options.completeness_timeout_ms = 60'000;
+            sessions.push_back(require(net::LockstepSession::create(*adapters[peer], *transports[peer], seats, options)));
+            // The session's own handler (the setup runtime's, here a recorder), which the chat chain must keep.
+            sessions.back().set_message_handler([this, peer](net::Received received) {
+                previous_kinds[peer].push_back(received.frame.front());
+                return eawr::core::Result<void>::success();
+            });
+            require(sessions.back().submit([peer](auto) { return eawr::core::Result<std::vector<std::uint8_t>>::success({static_cast<std::uint8_t>(peer + 1)}); }));
+        }
+        for (std::uint32_t peer = 0; peer < count; ++peer)
+            if (peer < hubs.size() && hubs[peer]) hubs[peer]->attach(sessions[peer], *transports[peer], first_round);
+    }
+    void run(std::vector<net::MatchChatHub*> hubs, std::uint64_t rounds) {
+        for (std::uint64_t i = 0; i < rounds; ++i) {
+            const auto now = ++network.round;
+            for (std::uint32_t peer = 0; peer < sessions.size(); ++peer) {
+                if (peer < hubs.size() && hubs[peer]) hubs[peer]->pump(now);
+                require(sessions[peer].pump(now));
+            }
+        }
+    }
+};
+
+net::MatchChatHub::Options options_for(net::PeerIndex self, std::uint32_t count, bool bystander_last = false) {
+    net::MatchChatHub::Options options;
+    options.self = self; options.host = 0;
+    options.roles.assign(count, net::ChatRole::player);
+    if (bystander_last) options.roles.back() = net::ChatRole::bystander;
+    for (std::uint32_t peer = 0; peer < count; ++peer) options.seats.push_back({"P" + std::to_string(peer), peer});
+    return options;
+}
+// Peers {0,1} vs {2,3}.
+net::ChatAllianceTable two_teams(std::size_t seats) {
+    net::ChatAllianceTable table(seats);
+    for (net::PeerIndex a = 0; a < seats; ++a) for (net::PeerIndex b = 0; b < seats; ++b) table.set(a, b, a / 2 == b / 2);
+    return table;
+}
+std::vector<std::string> texts(const net::ChatSnapshot& snapshot) {
+    std::vector<std::string> out;
+    for (const auto& line : snapshot.lines) out.push_back(line.system ? "sys:" + std::to_string(line.sender) : std::to_string(line.sequence) + ":" + std::to_string(line.sender) + ":" + line.text);
+    return out;
+}
+std::vector<net::MatchChatHub*> raw(std::vector<std::unique_ptr<net::MatchChatHub>>& hubs) {
+    std::vector<net::MatchChatHub*> out;
+    for (auto& hub : hubs) out.push_back(hub.get());
+    return out;
+}
+std::vector<std::unique_ptr<net::MatchChatHub>> make_hubs(std::uint32_t count, bool bystander_last = false) {
+    std::vector<std::unique_ptr<net::MatchChatHub>> hubs;
+    for (std::uint32_t peer = 0; peer < count; ++peer) {
+        hubs.push_back(std::make_unique<net::MatchChatHub>(options_for(peer, count, bystander_last)));
+        hubs.back()->set_alliance(two_teams(count));
+    }
+    return hubs;
+}
+
+void chat_chains_in_front_and_keeps_the_existing_handler() {
+    auto hubs = make_hubs(2);
+    Match match(2, raw(hubs));
+    // Another kind in the lobby range still reaches the handler that was installed first; chat does not.
+    require(match.transports[0]->send(1, std::vector<std::uint8_t>{80, 1, 2}));
+    expect(hubs[0]->submit("hello", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 40);
+    expect(match.previous_kinds[1] == std::vector<std::uint8_t>{80}, "the original handler still gets its own kind and never chat");
+    expect(hubs[1]->snapshot()->lines.size() == 1 && hubs[1]->snapshot()->lines[0].text == "hello", "chat reached the hub instead");
+    // A chat frame sent to a session with no hub chained in front is not fatal either way (counted, dropped by the previous handler).
+}
+
+void alliance_is_a_value_and_team_lines_follow_it() {
+    auto hubs = make_hubs(4);
+    Match match(4, raw(hubs));
+    expect(hubs[1]->submit("team only", net::ChatChannel::allies), "queued");
+    match.run(raw(hubs), 60);
+    expect(hubs[0]->snapshot()->lines.size() == 1, "an ally sees the team line");
+    expect(hubs[1]->snapshot()->lines.size() == 1, "the sender sees it");
+    expect(hubs[2]->snapshot()->lines.empty() && hubs[3]->snapshot()->lines.empty(), "enemies do not see it (display filter)");
+    expect(hubs[2]->snapshot()->lines.empty() && hubs[2]->snapshot()->refused_frames == 0, "enemy still received the tagged line, nothing refused");
+    // Live alliance change: the driver refreshes the table; no pointer into a dead session is involved.
+    net::ChatAllianceTable all(4);
+    for (net::PeerIndex a = 0; a < 4; ++a) for (net::PeerIndex b = 0; b < 4; ++b) all.set(a, b, true);
+    hubs[2]->set_alliance(all);
+    expect(hubs[2]->snapshot()->lines.size() == 1, "an alliance made later shows the earlier team line");
+    const auto before = hubs[2]->revision();
+    hubs[2]->set_alliance(all);
+    expect(hubs[2]->revision() == before, "an unchanged alliance republishes nothing");
+}
+
+void spectator_all_only_and_tagged() {
+    auto hubs = make_hubs(4, true); // peer 3 is a bystander
+    Match match(4, raw(hubs));
+    expect(hubs[3]->submit("secret", net::ChatChannel::allies), "queued");
+    expect(hubs[3]->submit("hi from the stands", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 60);
+    const auto notices = hubs[3]->take_notices();
+    expect(notices.size() == 1 && notices[0] == net::ChatPostResult::not_allowed, "ALLIES from a spectator is refused locally with a notice");
+    for (std::size_t peer = 0; peer < 4; ++peer) {
+        const auto snapshot = hubs[peer]->snapshot();
+        expect(snapshot->lines.size() == 1 && snapshot->lines[0].sender == 3 && snapshot->lines[0].sender_role == net::ChatRole::bystander
+            && snapshot->lines[0].channel == net::ChatChannel::all, "the spectator's ALL line carries the bystander role for the [Spec] tag");
+    }
+    expect(hubs[3]->snapshot()->self_role == net::ChatRole::bystander, "the local snapshot knows it is a spectator");
+    // A player's team line is never shown to the spectator.
+    expect(hubs[1]->submit("allies", net::ChatChannel::allies), "queued");
+    match.run(raw(hubs), 60);
+    expect(hubs[3]->snapshot()->lines.size() == 1, "the spectator does not see ALLIES");
+}
+
+void departed_seat_is_refused() {
+    auto hubs = make_hubs(3);
+    Match match(3, raw(hubs));
+    expect(hubs[2]->submit("before leaving", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 40);
+    expect(hubs[0]->snapshot()->lines.size() == 1, "the line before the departure arrived");
+    for (auto& hub : hubs) hub->depart(2);
+    // A departed seat that still has a live stream sends chat: the host refuses it, like sealed input from a departed seat.
+    expect(hubs[2]->submit("ghost", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 3'000);
+    const auto snapshot = hubs[0]->snapshot();
+    const auto lines = texts(*snapshot);
+    expect(lines.size() == 2 && lines[0] == "1:2:before leaving" && lines[1] == "sys:2", "the old line, then one 'left the game' line, nothing from the ghost");
+    expect(snapshot->refused_frames >= 1, "the refused frame is counted");
+    expect(hubs[1]->snapshot()->lines.size() == 2, "a guest shows the same");
+}
+
+void handoff_keeps_order_and_drops_chat_on_the_old_session() {
+    auto hubs = make_hubs(3);
+    auto first = std::make_unique<Match>(3, raw(hubs));
+    expect(hubs[1]->submit("galaxy one", net::ChatChannel::all), "queued");
+    first->run(raw(hubs), 40);
+    for (auto& hub : hubs) hub->detach(); // the galaxy session ends
+    expect(!hubs[0]->snapshot()->attached, "unbound while no session runs");
+    expect(hubs[0]->submit("between sessions", net::ChatChannel::all), "queued");
+    first->run(raw(hubs), 40); // nobody to send to: the host still stamps it once attached again
+    // The child battle: a new session over new transports; the match clock of the new session restarts at 0.
+    Match battle(3, raw(hubs), 4'000, 0);
+    for (auto& hub : hubs) expect(hub->snapshot()->attached, "rebound to the battle's session");
+    expect(hubs[2]->submit("in the battle", net::ChatChannel::all), "queued");
+    battle.run(raw(hubs), 60);
+    for (auto& hub : hubs) hub->detach();
+    Match galaxy(3, raw(hubs), 4'000, 0);
+    expect(hubs[1]->submit("back in the galaxy", net::ChatChannel::all), "queued");
+    galaxy.run(raw(hubs), 3'000);
+    const auto reference = texts(*hubs[0]->snapshot());
+    expect(reference.size() == 4 && reference[0] == "1:1:galaxy one" && reference[1] == "2:0:between sessions"
+        && reference[2] == "3:2:in the battle" && reference[3] == "4:1:back in the galaxy", "one continuous, ordered log across both handoffs");
+    expect(texts(*hubs[1]->snapshot()) == reference && texts(*hubs[2]->snapshot()) == reference, "every peer shows the same order");
+    // The old session no longer feeds the hub: a chat frame sent through the first match's streams after the handoff is dropped.
+    const auto size = hubs[1]->snapshot()->lines.size();
+    std::vector<std::uint8_t> late{net::match_chat_line_kind, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 'x'};
+    require(first->transports[0]->send(1, late));
+    first->run({}, 10);
+    expect(hubs[1]->snapshot()->lines.size() == size, "chat on a replaced session is dropped");
+}
+
+void quiet_room_catch_up_retry_and_monotonic_clock() {
+    auto hubs = make_hubs(3);
+    Match match(3, raw(hubs));
+    // Every chat line to peer 2 is lost in flight for the first moments (the stream stays open, so the attach-time catch-up
+    // answer is lost too); nothing else is said afterwards.
+    bool dropped = false;
+    bool losing = true;
+    match.network.fault = [&dropped, &losing](net::PeerIndex, net::PeerIndex to, std::span<const std::uint8_t> bytes) {
+        eawr::testing::FakeDelivery delivery;
+        if (losing && to == 2 && !bytes.empty() && bytes.front() == net::match_chat_line_kind) { dropped = true; delivery.drop = true; }
+        return delivery;
+    };
+    expect(hubs[0]->submit("lost to peer 2", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 20);
+    expect(dropped && hubs[2]->snapshot()->lines.empty(), "peer 2 missed the line");
+    losing = false;
+    match.run(raw(hubs), net::MatchChatHub::catch_up_interval_ms + 50);
+    expect(hubs[2]->snapshot()->lines.size() == 1, "the periodic catch-up recovered it with no further traffic");
+    // The clock: four lines fill the rate window, then the session clock restarts at 0 (a new session); the window still
+    // expires after two seconds of match time and does not stay frozen.
+    for (int i = 0; i < 4; ++i) { expect(hubs[1]->submit("burst", net::ChatChannel::all), "queued"); match.run(raw(hubs), 5); }
+    expect(hubs[1]->submit("over the cap", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 5);
+    auto notices = hubs[1]->take_notices();
+    expect(notices.size() == 1 && notices[0] == net::ChatPostResult::rate_limited, "the fifth line in the window is refused with a notice");
+    for (auto& hub : hubs) hub->detach();
+    Match next(3, raw(hubs), 4'000, 0);
+    next.run(raw(hubs), 2'100);
+    expect(hubs[1]->submit("after the window", net::ChatChannel::all), "queued");
+    next.run(raw(hubs), 20);
+    expect(hubs[1]->take_notices().empty() && hubs[0]->snapshot()->lines.back().text == "after the window",
+        "after a session restart the window still expires, the sender is not frozen");
+}
+
+// The harness seam: a host hub bound to a bare transport takes a guest's request frame and stamps it (no session).
+void harness_seam_feeds_a_host_without_a_session() {
+    FakeNetwork network(3);
+    FakeTransport transport(network, 0);
+    net::MatchChatHub host(options_for(0, 3));
+    host.set_alliance(two_teams(3));
+    host.attach(transport, 0);
+    std::vector<std::uint8_t> request{net::match_chat_request_kind, 0, 5, 0, 'h', 'e', 'l', 'l', 'o'};
+    host.receive_frame(net::Received{2, request});
+    const auto snapshot = host.snapshot();
+    expect(snapshot->lines.size() == 1 && snapshot->lines[0].sender == 2 && snapshot->lines[0].text == "hello" && snapshot->lines[0].sequence == 1,
+        "a request fed to a host hub is stamped and shown");
+    host.detach();
+    host.receive_frame(net::Received{2, request});
+    expect(host.snapshot()->lines.size() == 1, "a detached hub takes no more frames");
+}
+
+// Determinism through the real handler path: chat (queued presentation posts, host stamping, catch-up fetches) never
+// changes executed state, state hashes or tick progress.
+struct Outcome { std::vector<std::string> hashes; std::vector<std::vector<std::uint8_t>> histories; std::vector<std::array<std::uint64_t, 3>> progress; std::size_t lines{}; };
+Outcome run_lockstep(bool chat) {
+    auto hubs = make_hubs(3);
+    Match match(3, raw(hubs), 40);
+    Outcome out;
+    for (std::uint64_t round = 0; round < 900; ++round) {
+        if (chat && round % 4 == 0) (void)hubs[round / 4 % 3]->submit("chatter " + std::to_string(round), round % 8 == 0 ? net::ChatChannel::all : net::ChatChannel::allies);
+        match.run(raw(hubs), 1);
+        out.progress.push_back({match.adapters[0]->tick, match.adapters[1]->tick, match.adapters[2]->tick});
+        if (match.adapters[0]->tick == 40 && match.adapters[1]->tick == 40 && match.adapters[2]->tick == 40) break;
+    }
+    for (const auto& adapter : match.adapters) { out.hashes.push_back(adapter->state_hash()); out.histories.push_back(adapter->history); expect(adapter->tick == 40, "the lockstep run finished"); }
+    out.lines = hubs[0]->snapshot()->lines.size();
+    return out;
+}
+void chat_never_changes_the_simulation_or_its_timing() {
+    const auto quiet = run_lockstep(false);
+    const auto loud = run_lockstep(true);
+    expect(quiet.lines == 0 && loud.lines > 3, "the loud run carried chat");
+    expect(quiet.hashes == loud.hashes && quiet.histories == loud.histories, "identical state hashes and executed inputs with UI chat traffic");
+    expect(quiet.progress == loud.progress, "identical per-round tick progress with UI chat traffic");
+    expect(quiet.hashes[0] == quiet.hashes[1] && quiet.hashes[1] == quiet.hashes[2], "all peers agree");
+}
+} // namespace
+
+int main() {
+    try {
+        chat_chains_in_front_and_keeps_the_existing_handler();
+        alliance_is_a_value_and_team_lines_follow_it();
+        spectator_all_only_and_tagged();
+        departed_seat_is_refused();
+        handoff_keeps_order_and_drops_chat_on_the_old_session();
+        quiet_room_catch_up_retry_and_monotonic_clock();
+        harness_seam_feeds_a_host_without_a_session();
+        chat_never_changes_the_simulation_or_its_timing();
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+    if (checker.failures == 0) std::cout << "Match chat hub contracts passed\n";
+    return checker.finish();
+}

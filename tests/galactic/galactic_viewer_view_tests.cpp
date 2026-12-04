@@ -1756,6 +1756,64 @@ void wide_windows_keep_the_16_9_vertical_extent() {
     }
 }
 
+// #9053: while a galaxy layer waits for its new target size it draws with a covering camera of its old size. Scaled by
+// stale_layer_scale its picture must land exactly where the common camera of the new window size (which the HUD and
+// picking use) puts the same point, at any aspect, never leave an edge of the window uncovered, and along the layer chain.
+void a_stale_galaxy_layer_lands_where_the_common_camera_projects_it() {
+    using Size = std::array<std::uint32_t, 2>;
+    const auto ndc = [](const Size size, const float vertical_fov, const float x, const float y, const float depth) {
+        const float tangent = std::tan(vertical_fov * std::numbers::pi_v<float> / 360.0F);
+        const float aspect = static_cast<float>(size[0]) / static_cast<float>(size[1]);
+        return std::array<float, 2>{x / (depth * tangent * aspect), y / (depth * tangent)};
+    };
+    // Aspect-changing resizes (1280x720 to 1280x1024 and 1280x760, maximise, a settled drag size, a tall window), DPI-like
+    // scale changes and shrinking.
+    const std::array<std::pair<Size, Size>, 14> changes{{
+        {{1280, 720}, {1280, 1024}}, {{1280, 720}, {1280, 760}}, {{1280, 720}, {1366, 768}}, {{1280, 720}, {1280, 700}},
+        {{1280, 720}, {1920, 1080}}, {{1920, 1080}, {2560, 1080}}, {{2560, 1080}, {1024, 768}}, {{3840, 2160}, {1280, 720}},
+        {{1280, 1024}, {1280, 720}}, {{1280, 720}, {720, 1280}}, {{1280, 720}, {3440, 1440}}, {{1600, 900}, {1600, 1000}},
+        {{1920, 1080}, {1920, 1017}}, {{1280, 720}, {1279, 721}}}};
+    for (const auto& [own, common] : changes) {
+        const auto scale = stale_layer_scale(own[0], own[1], common[0], common[1]);
+        const float own_fov = stale_layer_vertical_fov(own[0], own[1], common[0], common[1]);
+        // Covering: the picture is never smaller than the window in either axis (an uncovered edge needs < 1).
+        assert(scale[0] >= 1.0F - 1e-5F && scale[1] >= 1.0F - 1e-5F);
+        for (const auto& point : {std::array<float, 3>{120.0F, -80.0F, 900.0F}, {-1500.0F, 700.0F, 4000.0F},
+                                  {30.0F, 900.0F, 200.0F}}) {
+            const auto from_own = ndc(own, own_fov, point[0], point[1], point[2]);
+            const auto from_common = ndc(common, galactic_vertical_fov(common[0], common[1]), point[0], point[1], point[2]);
+            assert(std::abs(from_own[0] * scale[0] - from_common[0]) < 1e-4F * std::max(1.0F, std::abs(from_common[0])));
+            assert(std::abs(from_own[1] * scale[1] - from_common[1]) < 1e-4F * std::max(1.0F, std::abs(from_common[1])));
+        }
+    }
+    const auto same_size = stale_layer_scale(1920, 1080, 1920, 1080);
+    assert(same_size[0] == 1.0F && same_size[1] == 1.0F);
+    assert(stale_layer_vertical_fov(1920, 1080, 1920, 1080) == galactic_vertical_fov(1920, 1080));
+    // The intermediate aspect of the review (16:9 to 1280x760): the old picture grows by a few percent, it does not shrink.
+    const auto small_jump = stale_layer_scale(1280, 720, 1280, 760);
+    assert(small_jump[0] > 1.0F && small_jump[1] >= 1.0F && small_jump[0] < 1.1F);
+    // The chain: a layer's picture is drawn into the next layer's target (1 -> 2 -> 3 -> 0 -> window), so the product
+    // of the scales along the chain from a layer to the window is that layer's own scale, whichever layers are stale.
+    const Size old_size{1280, 720}, new_size{1280, 1024};
+    constexpr std::array<std::size_t, 4> above{0, 2, 3, 0};
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        std::array<Size, 4> sizes{};
+        for (std::size_t index = 0; index < 4; ++index) sizes[index] = (mask >> index) & 1U ? new_size : old_size;
+        const auto scales = layer_picture_scales(sizes, new_size[0], new_size[1]);
+        for (std::size_t index = 0; index < 4; ++index) {
+            std::array<float, 2> product{1.0F, 1.0F};
+            for (std::size_t at = index;; at = above[at]) {
+                product[0] *= scales[at][0];
+                product[1] *= scales[at][1];
+                if (at == 0) break;
+            }
+            const auto own = stale_layer_scale(sizes[index][0], sizes[index][1], new_size[0], new_size[1]);
+            assert(std::abs(product[0] - own[0]) < 1e-5F && std::abs(product[1] - own[1]) < 1e-5F);
+        }
+        if (mask == 15) for (const auto& scale : scales) assert(scale[0] == 1.0F && scale[1] == 1.0F);
+    }
+}
+
 void campaign_start_uses_authored_home_transform() {
     // WGP-41/42: Equal Footing Underworld's authored Hypori position.
     PlanetCamera camera;
@@ -1952,5 +2010,6 @@ int main() {
     pan_drag_and_radar_are_separate_transforms();
     campaign_start_uses_authored_home_transform();
     wide_windows_keep_the_16_9_vertical_extent();
+    a_stale_galaxy_layer_lands_where_the_common_camera_projects_it();
     return 0;
 }

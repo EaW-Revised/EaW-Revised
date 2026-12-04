@@ -23,6 +23,7 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_selectable: return "script_selectable";
     case OrderKind::script_prevent_ai: return "script_prevent_ai";
     case OrderKind::script_garrison_spawn: return "script_garrison_spawn";
+    case OrderKind::battle_cheat: return "battle_cheat";
     case OrderKind::script_suspend_locomotor: return "script_suspend_locomotor";
     case OrderKind::script_cannot_be_killed: return "script_cannot_be_killed";
     case OrderKind::script_max_speed_override: return "script_max_speed_override";
@@ -226,6 +227,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_land_garrison:
     case opcode_land_unload:
     case opcode_script_max_speed_override: // set flag, zero reserved word and the speed
+    case opcode_battle_cheat: // kind, value and the object type
         return 16;
     case opcode_gift: // ADR-020: recipient seat and reserved word
     case opcode_tactical_superweapon: // TSW-10: stage and admission
@@ -248,7 +250,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_retreat: // action and reserved word
     case opcode_retreat_cinematic:
     case opcode_repair_hardpoint: // WSL-40: slot and zero reserved word
-    case opcode_reveal_all: // V-20: player ID and zero reserved word
+    case opcode_reveal_all: // V-20: player ID and the mode word (0 reveal, 1 restore the fog)
     case opcode_pad_build: // WBP-09: UC type
     case opcode_credit_grant: // SAE-07: Q24 credits
     case opcode_campaign_credit_release: // WGA-54: Q24 request, negative means all
@@ -286,6 +288,7 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptSelectablePayload>(command.payload)) return opcode_script_selectable;
     if (std::holds_alternative<ScriptPreventAiPayload>(command.payload)) return opcode_script_prevent_ai;
     if (std::holds_alternative<ScriptGarrisonSpawnPayload>(command.payload)) return opcode_script_garrison_spawn;
+    if (std::holds_alternative<BattleCheatPayload>(command.payload)) return opcode_battle_cheat;
     if (std::holds_alternative<ScriptSuspendLocomotorPayload>(command.payload)) return opcode_script_suspend_locomotor;
     if (std::holds_alternative<ScriptCannotBeKilledPayload>(command.payload)) return opcode_script_cannot_be_killed;
     if (std::holds_alternative<ScriptMaxSpeedOverridePayload>(command.payload)) return opcode_script_max_speed_override;
@@ -476,6 +479,10 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
     } else if (const auto* garrison = std::get_if<ScriptGarrisonSpawnPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, garrison->enabled ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
+    } else if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(cheat->kind));
+        sim::detail::append_u32(bytes, cheat->value);
+        sim::detail::append_u64(bytes, cheat->type);
     } else if (std::holds_alternative<ScriptCancelHyperspacePayload>(command.payload)) {
         sim::detail::append_u32(bytes, 0);
         sim::detail::append_u32(bytes, 0);
@@ -491,7 +498,7 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_u32(bytes, 0);
     } else if (const auto* reveal = std::get_if<RevealAllPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, reveal->player);
-        sim::detail::append_u32(bytes, 0);
+        sim::detail::append_u32(bytes, reveal->restore ? 1U : 0U);
     } else if (const auto* cinematic = std::get_if<RetreatCinematicPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, cinematic->playing ? 1U : 0U);
         sim::detail::append_u32(bytes, cinematic->frame);
@@ -653,6 +660,19 @@ core::Result<void> validate_command_shape(
     if (command.debug && !debug_allowed_payload(command.payload))
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": a debug command carries only an allow-listed engine payload", logical_path));
+    if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
+        const auto kind = static_cast<std::uint32_t>(cheat->kind);
+        const bool toggle = cheat->kind == BattleCheatKind::objects_damaged || cheat->kind == BattleCheatKind::cease_fire;
+        const bool decides = cheat->kind == BattleCheatKind::victory || cheat->kind == BattleCheatKind::end_battle;
+        const bool shaped = kind < battle_cheat_kind_count && command.debug && command.units.empty() && !land_domain
+            && (toggle ? cheat->value <= battle_cheat_flip && cheat->type == 0
+                : decides ? cheat->type == 0 && std::any_of(players.begin(), players.end(), [&](const Player& player) {
+                      return player.player_id == cheat->value && player.commandable(); })
+                : cheat->value == 0 && cheat->type != 0);
+        if (!shaped)
+            return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+                std::string(context) + ": invalid battle console command (a space-battle debug command with a known kind, no units, a 0, 1 or 2 (flip) toggle, a commandable winner or an object type)", logical_path));
+    }
     if (const auto* created = std::get_if<ScriptCreateObjectPayload>(&command.payload);
         created && (!command.units.empty() || created->type == 0
             || (created->identity & script_creation_namespace) == 0
@@ -709,7 +729,7 @@ core::Result<void> validate_command_shape(
             std::string(context) + ": a cancel or reinforce lists no unit", logical_path));
     }
     if (command.units.empty() && !economy_command(command.payload) && !std::holds_alternative<QuitPayload>(command.payload)
-        && !std::holds_alternative<RevealAllPayload>(command.payload) && !std::holds_alternative<RetreatPayload>(command.payload)
+        && !std::holds_alternative<RevealAllPayload>(command.payload) && !std::holds_alternative<BattleCheatPayload>(command.payload) && !std::holds_alternative<RetreatPayload>(command.payload)
         && !std::holds_alternative<RetreatCinematicPayload>(command.payload) && !std::holds_alternative<BeaconPayload>(command.payload)) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": unit list is empty", logical_path));

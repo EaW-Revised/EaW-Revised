@@ -8,6 +8,7 @@
 #include "eawr/data/ui/command_bar.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/pads.hpp"
+#include "eawr/presentation/ui/tooltip_panel.hpp"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/theme_db.hpp>
@@ -384,7 +385,8 @@ void WorldUiView::draw_reticles(const Frame& frame, const RID canvas_item) {
                 tooltip_hit_ = ReticleHit{unit.entity, static_cast<std::uint32_t>(entry.index)};
                 tooltip_health_ = hardpoint.max_health > 0.0F ? std::clamp(health, 0.0F, 1.0F) : 0.0F;
                 const int percent = static_cast<int>(std::floor(tooltip_health_ * 100.0F + 0.5F));
-                const int pixels = ui::font_pixels({tooltip_points_, false, 1.0},
+                // K1202: hover text takes the shared tooltip text factor.
+                const int pixels = ui::tooltip_font_pixels({tooltip_points_, false, 1.0},
                     static_cast<std::uint32_t>(frame.viewport[1])).em_height;
                 if (tooltip_line_.is_null()) tooltip_line_.instantiate();
                 if (&hardpoint != tooltip_source_ || percent != tooltip_percent_ || pixels != tooltip_pixels_) {
@@ -401,9 +403,10 @@ void WorldUiView::draw_reticles(const Frame& frame, const RID canvas_item) {
     }
     // WU-52/53: one cached text line and health bar, positioned after the reticle pass.
     if (tooltip_hit_ && frame.pointer && tooltip_font_.is_valid()) {
-        const Vector2 padding(frame.viewport[0] * 0.0035F, frame.viewport[1] * 0.0035F);
+        // K1202: the box shrinks with its text, so the padding takes the same factor.
+        const Vector2 padding(ui::tooltip_scaled_length(frame.viewport[0] * 0.0035F), ui::tooltip_scaled_length(frame.viewport[1] * 0.0035F));
         const Vector2 text_size = tooltip_line_->get_size();
-        const int small_pixels = ui::font_pixels({tooltip_small_points_, false, 1.0},
+        const int small_pixels = ui::tooltip_font_pixels({tooltip_small_points_, false, 1.0},
             static_cast<std::uint32_t>(frame.viewport[1])).em_height;
         const float row_height = tooltip_small_font_->get_height(small_pixels);
         const float bar_width = frame.viewport[0] * 0.1F;

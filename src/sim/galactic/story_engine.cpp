@@ -2,6 +2,7 @@
 
 #include "checkpoint_fields_internal.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/sim/galactic/story_order.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -132,6 +133,19 @@ Fixed seconds(const std::vector<std::string>& tokens) {
     return parsed ? parsed.value() : Fixed{};
 }
 std::string first(const std::vector<std::string>& tokens) { return tokens.empty() ? std::string{} : tokens.front(); }
+// WST-102: the graph rewards read a number the way the C runtime's atoi reads text: an optional sign, then the digits up to
+// the first other character (none: 0), held to the 32-bit range.
+std::int64_t leading_integer(const std::vector<std::string>& tokens) noexcept {
+    if (tokens.empty()) return 0;
+    const std::string_view text = tokens.front();
+    std::size_t at = 0;
+    bool negative = false;
+    if (at < text.size() && (text[at] == '+' || text[at] == '-')) negative = text[at++] == '-';
+    std::int64_t value = 0;
+    for (; at < text.size() && text[at] >= '0' && text[at] <= '9'; ++at)
+        value = std::min<std::int64_t>(value * 10 + (text[at] - '0'), std::int64_t{1} << 31);
+    return negative ? -value : std::min<std::int64_t>(value, (std::int64_t{1} << 31) - 1);
+}
 
 // WST-27 comparisons; the keyword is matched exactly (WST-08). Unknown or missing = greater-than,
 // NOT_EQUAL_TO has no branch and never fires.
@@ -212,7 +226,7 @@ struct Index {
     Kind kind{Kind::pending};
     bool declared_prereqs{};                        // WST-06: any group declared, even one emptied of names
     std::vector<std::vector<std::uint32_t>> groups; // resolved prerequisite events
-    std::vector<std::uint32_t> dependants;          // document order (interim WST-U01)
+    std::vector<std::uint32_t> dependants;          // in the sub-plot's walk order (WST-100)
 };
 } // namespace
 
@@ -242,6 +256,9 @@ struct Engine::Impl {
     State state;
     std::vector<std::vector<Index>> index;
     std::vector<std::map<std::string, std::uint32_t>> by_name;
+    // WST-99..101: the walk orders, the story's sub-plots and each sub-plot's events.
+    std::vector<std::size_t> subplot_walk;
+    std::vector<std::vector<std::uint32_t>> event_walk;
     std::vector<Triggered> queue;
     std::vector<ScriptCall> script_calls;
     std::vector<Refusal> unavailable, diagnostics;
@@ -379,8 +396,8 @@ struct Engine::Impl {
 core::Result<void> Engine::Impl::activate(std::size_t s, std::size_t e, int depth) {
     auto& es = state.subplots[s].events[e];
     if (es.active || es.triggered) return ok(); // WST-21
-    for (const auto& group : index[s][e].groups) {
-        if (group.empty() || !std::all_of(group.begin(), group.end(), [&](std::uint32_t p) {
+    for (const auto& group : index[s][e].groups) { // WST-106: a group left empty by unknown names counts as met
+        if (!std::all_of(group.begin(), group.end(), [&](std::uint32_t p) {
                 return state.subplots[s].events[p].triggered; })) continue;
         touch();
         es.active = true; es.start = state.now;
@@ -452,25 +469,35 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
     const auto& p = def.reward_params;
     handled = true;
     touch();
-    const auto flag_set = [&](std::size_t slot, bool fallback) { return integer(p[slot], fallback ? 1 : 0) != 0; };
     if (type == "TRIGGER_EVENT") {
-        // The named event of this sub-plot, else the first sub-plot holding it (document order).
-        if (const auto at = find_event(s, first(p[0]))) return trigger(s, *at, false, depth + 1);
-        for (std::size_t other = 0; other < defs.size(); ++other)
-            if (const auto at = find_event(other, first(p[0]))) return trigger(other, *at, false, depth + 1);
-        diagnose(s, e, type, "unknown event " + first(p[0]));
-        return ok();
-    }
-    if (type == "RESET_EVENT") {
-        if (const auto at = find_event(s, first(p[0]))) reset_event(s, *at);
-        else diagnose(s, e, type, "unknown event " + first(p[0]));
-        return ok();
-    }
-    if (type == "DISABLE_STORY_EVENT") { // WST-25; absent switch disables (unverified)
-        const bool disable = flag_set(1, true);
-        const bool everywhere = integer(p[2], 0) != 0;
+        // WST-103: the named event of every sub-plot that holds it, in the story's walk order; none named, nothing.
+        if (p[0].empty()) { diagnose(s, e, type, "names no event: nothing happens"); return ok(); }
         bool found{};
-        for (std::size_t other = 0; other < defs.size(); ++other) {
+        for (const auto other : subplot_walk) {
+            const auto at = find_event(other, first(p[0]));
+            if (!at) continue;
+            found = true;
+            if (auto done = trigger(other, *at, false, depth + 1); !done) return done;
+        }
+        if (!found) diagnose(s, e, type, "unknown event " + first(p[0]));
+        return ok();
+    }
+    if (type == "RESET_EVENT") { // WST-104: the event of parameter 1, then each event of Reward_Param_List
+        std::vector<std::string> names;
+        if (!p[0].empty()) names.push_back(first(p[0]));
+        names.insert(names.end(), def.reward_list.begin(), def.reward_list.end());
+        for (const auto& name : names) {
+            if (const auto at = find_event(s, name)) reset_event(s, *at);
+            else diagnose(s, e, type, "unknown event " + name);
+        }
+        return ok();
+    }
+    if (type == "DISABLE_STORY_EVENT") { // WST-25; WST-102: both parameters or nothing
+        if (p[0].empty() || p[1].empty()) { diagnose(s, e, type, "needs an event and a switch: nothing happens"); return ok(); }
+        const bool disable = leading_integer(p[1]) != 0;
+        const bool everywhere = leading_integer(p[2]) != 0;
+        bool found{};
+        for (const auto other : subplot_walk) {
             if (other != s && !everywhere) continue;
             if (const auto at = find_event(other, first(p[0]))) { state.subplots[other].events[*at].disabled = disable; found = true; }
         }
@@ -478,12 +505,17 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
         return ok();
     }
     if (type == "DISABLE_BRANCH" || type == "RESET_BRANCH") {
-        const auto branch = upper(first(p[0]));
+        // WST-105: branch members match the branch name exactly as written, and are visited in the sub-plot's walk order.
+        const auto branch = first(p[0]);
+        if (branch.empty() || (type == "DISABLE_BRANCH" && p[1].empty())) { // WST-102
+            diagnose(s, e, type, type == "DISABLE_BRANCH" ? "needs a branch and a switch: nothing happens" : "names no branch: nothing happens");
+            return ok();
+        }
         std::vector<std::uint32_t> members;
-        for (std::uint32_t j = 0; j < defs[s].events.size(); ++j)
-            if (!branch.empty() && upper(defs[s].events[j].branch) == branch) members.push_back(j);
+        for (const auto j : event_walk[s])
+            if (defs[s].events[j].branch == branch) members.push_back(j);
         if (type == "DISABLE_BRANCH") {
-            const bool disable = flag_set(1, true);
+            const bool disable = leading_integer(p[1]) != 0;
             for (const auto j : members) state.subplots[s].events[j].disabled = disable;
             return ok();
         }
@@ -504,11 +536,13 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
         }
         return ok();
     }
-    if (type == "SET_FLAG") { state.flags[upper(first(p[0]))] = integer(p[1], 0); return ok(); }
-    if (type == "INCREMENT_FLAG") {
+    if (type == "SET_FLAG" || type == "INCREMENT_FLAG") { // WST-27; WST-102: a name and a value, or nothing
+        if (p[0].empty() || p[1].empty()) { diagnose(s, e, type, "needs a flag and a value: nothing happens"); return ok(); }
+        const auto value = leading_integer(p[1]);
+        if (type == "SET_FLAG") { state.flags[upper(first(p[0]))] = value; return ok(); }
         const auto at = state.flags.find(upper(first(p[0])));
         if (at == state.flags.end()) { diagnose(s, e, type, "undefined flag " + first(p[0])); return ok(); }
-        at->second += integer(p[1], 1);
+        at->second += value;
         return ok();
     }
     if (type == "STORY_ELEMENT") { // WST-26: the sub-plot file named by parameter 1 with `.xml` appended
@@ -547,9 +581,9 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
 }
 
 core::Result<void> Engine::Impl::dispatch_elapsed(Fixed time, bool paused) {
-    for (std::size_t s = 0; s < defs.size(); ++s) {
+    for (const auto s : subplot_walk) {
         if (!state.subplots[s].active) continue;
-        for (std::size_t e = 0; e < defs[s].events.size(); ++e) {
+        for (const auto e : event_walk[s]) {
             if (index[s][e].kind != Kind::elapsed || !eligible(s, e)) continue;
             auto& es = state.subplots[s].events[e];
             // WST-12: unpaused time only; time going backwards resynchronises without adding.
@@ -568,9 +602,9 @@ core::Result<void> Engine::Impl::dispatch_elapsed(Fixed time, bool paused) {
 }
 
 core::Result<void> Engine::Impl::dispatch_tech(std::optional<Player> player, std::int64_t level) {
-    for (std::size_t s = 0; s < defs.size(); ++s) {
+    for (const auto s : subplot_walk) {
         if (!state.subplots[s].active || (player && defs[s].owner != *player)) continue; // WST-14
-        for (std::size_t e = 0; e < defs[s].events.size(); ++e) {
+        for (const auto e : event_walk[s]) {
             if (index[s][e].kind != Kind::tech || !eligible(s, e)) continue;
             auto& es = state.subplots[s].events[e];
             const auto wanted = integer(defs[s].events[e].params[0], 0);
@@ -591,9 +625,9 @@ core::Result<void> Engine::Impl::dispatch_tech(std::optional<Player> player, std
 // item), STORY_GALACTIC_SABOTAGE (the structure type) and STORY_OPEN_CORRUPTION.
 core::Result<void> Engine::Impl::dispatch_click(std::optional<Player> player, std::string_view component, const Kind kind) {
     const auto wanted = upper(std::string(component));
-    for (std::size_t s = 0; s < defs.size(); ++s) {
+    for (const auto s : subplot_walk) {
         if (!state.subplots[s].active || (player && defs[s].owner != *player)) continue; // WST-14
-        for (std::size_t e = 0; e < defs[s].events.size(); ++e) {
+        for (const auto e : event_walk[s]) {
             if (index[s][e].kind != kind || !eligible(s, e)) continue;
             const auto& names = defs[s].events[e].params[0];
             if (std::none_of(names.begin(), names.end(), [&](const std::string& name) { return upper(name) == wanted; })) continue;
@@ -607,9 +641,9 @@ core::Result<void> Engine::Impl::dispatch_click(std::optional<Player> player, st
 // build walks the sub-plots and dispatches synchronously, WST-55). Parameter 1 is the planet list;
 // parameters 2..7 are all notification strings. With a planet the list must be non-empty and name it, without one empty.
 core::Result<void> Engine::Impl::dispatch_ai_notification(std::optional<Player> player, const TextNotice& notice) {
-    for (std::size_t s = 0; s < defs.size(); ++s) {
+    for (const auto s : subplot_walk) {
         if (!state.subplots[s].active || (player && defs[s].owner != *player)) continue; // WST-14
-        for (std::size_t e = 0; e < defs[s].events.size(); ++e) {
+        for (const auto e : event_walk[s]) {
             if (index[s][e].kind != Kind::ai_notification || !eligible(s, e)) continue;
             const auto& params = defs[s].events[e].params;
             std::vector<std::string> planets, texts;
@@ -667,9 +701,9 @@ core::Result<void> Engine::Impl::dispatch_victory(std::optional<Player> player, 
 
 template <class Step>
 core::Result<void> Engine::Impl::dispatch_counting(std::optional<Player> player, Kind kind, Step&& step) {
-    for (std::size_t s = 0; s < defs.size(); ++s) {
+    for (const auto s : subplot_walk) {
         if (!state.subplots[s].active || (player && defs[s].owner != *player)) continue; // WST-14
-        for (std::size_t e = 0; e < defs[s].events.size(); ++e) {
+        for (const auto e : event_walk[s]) {
             if (index[s][e].kind != kind || !eligible(s, e)) continue;
             if (!step(s, e)) continue;
             if (auto done = trigger(s, e, false, 0); !done) return done;
@@ -830,9 +864,9 @@ core::Result<void> Engine::Impl::dispatch_travel(std::optional<Player> player, c
 }
 
 core::Result<void> Engine::Impl::poll(Fixed time) {
-    for (std::size_t s = 0; s < defs.size(); ++s) {
+    for (const auto s : subplot_walk) {
         if (!state.subplots[s].active) continue;
-        for (std::size_t e = 0; e < defs[s].events.size(); ++e) { // WST-17 inactivity triggers
+        for (const auto e : event_walk[s]) { // WST-17 inactivity triggers
             const auto& def = defs[s].events[e];
             if (!(def.inactive_delay > Fixed{}) || !eligible(s, e)) continue;
             auto& es = state.subplots[s].events[e];
@@ -840,7 +874,7 @@ core::Result<void> Engine::Impl::poll(Fixed time) {
             if (time.raw() - es.idle_stamp.raw() >= def.inactive_delay.raw())
                 if (auto done = trigger(s, e, true, 0); !done) return done;
         }
-        for (std::size_t e = 0; e < defs[s].events.size(); ++e) { // WST-15/27 flag polling
+        for (const auto e : event_walk[s]) { // WST-15/27 flag polling
             if (index[s][e].kind != Kind::flag || !eligible(s, e)) continue;
             const auto& def = defs[s].events[e];
             const auto value = integer(def.params[1], 0);
@@ -879,6 +913,27 @@ core::Result<Engine> Engine::create(Config config, std::vector<PlotRecord> plots
         }
         impl->state.subplots.push_back(std::move(saved));
     }
+    // WST-99/100: the sub-plots are keyed by their file names as written, the events of a sub-plot by their upper-cased
+    // names (the loader passes them upper-cased, WST-04).
+    const auto walk = [](const std::vector<std::uint32_t>& keys) {
+        std::vector<std::size_t> order;
+        if constexpr (event_order == EventOrder::table) order = table_walk_order(keys);
+        std::vector<bool> placed(keys.size());
+        for (const auto at : order) placed[at] = true;
+        for (std::size_t i = 0; i < keys.size(); ++i) if (!placed[i]) order.push_back(i); // document order, or a key repeated by chance
+        return order;
+    };
+    {
+        std::vector<std::uint32_t> keys;
+        for (const auto& sub : defs) keys.push_back(name_key(sub.name));
+        impl->subplot_walk = walk(keys);
+    }
+    impl->event_walk.resize(defs.size());
+    for (std::size_t s = 0; s < defs.size(); ++s) {
+        std::vector<std::uint32_t> keys;
+        for (const auto& def : defs[s].events) keys.push_back(name_key(def.name));
+        for (const auto e : walk(keys)) impl->event_walk[s].push_back(static_cast<std::uint32_t>(e));
+    }
     for (std::size_t s = 0; s < defs.size(); ++s) {
         for (std::uint32_t e = 0; e < defs[s].events.size(); ++e) {
             const auto& def = defs[s].events[e];
@@ -892,8 +947,6 @@ core::Result<Engine> Engine::create(Config config, std::vector<PlotRecord> plots
                         continue;
                     }
                     resolved.push_back(at->second);
-                    auto& dependants = impl->index[s][at->second].dependants;
-                    if (std::find(dependants.begin(), dependants.end(), e) == dependants.end()) dependants.push_back(e);
                 }
                 index.groups.push_back(std::move(resolved));
             }
@@ -914,6 +967,14 @@ core::Result<Engine> Engine::create(Config config, std::vector<PlotRecord> plots
                 impl->unavailable.push_back({defs[s].owner, defs[s].name, def.name, def.reward_type, "unknown reward type: no reward (WST-08)"});
         }
     }
+    // WST-100: each event, in its sub-plot's walk order, joins the dependants of the events its prerequisites name (once).
+    for (std::size_t s = 0; s < defs.size(); ++s)
+        for (const auto e : impl->event_walk[s])
+            for (const auto& group : impl->index[s][e].groups)
+                for (const auto prereq : group) {
+                    auto& dependants = impl->index[s][prereq].dependants;
+                    if (std::find(dependants.begin(), dependants.end(), e) == dependants.end()) dependants.push_back(e);
+                }
     return core::Result<Engine>::success(Engine(std::move(impl)));
 }
 

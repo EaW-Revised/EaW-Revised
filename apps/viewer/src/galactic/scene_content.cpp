@@ -139,6 +139,12 @@ std::map<std::string, ProductionArt> load_production_art(
         art.name = definition.id; art.icon = looks.icon;
         art.text = looks.name; art.text_id = fields.text("Text_ID"); art.type_order = order++;
         art.encyclopedia = looks.description;
+        if (const auto* abilities = fields.node("Abilities")) for (const auto& ability : abilities->children) {
+            if (ability.name != "Planet_Income_Bonus_Ability") continue;
+            for (const auto& value : ability.children)
+                if (value.name == "Specific_Mod_Source_Text" && art.income_source_text_id.empty())
+                    art.income_source_text_id = trimmed(value.raw_text);
+        }
         art.max_health = fields.number("Tactical_Health");
         art.named_hero = fields.flag("Is_Named_Hero");
         if (const auto* rank = fields.node("Ranking_In_Category"))
@@ -274,6 +280,14 @@ const Affiliation* affiliation_for_owner(const SceneContent& content, std::optio
     return nullptr;
 }
 
+Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& faction,
+    const Affiliation* local, bool simplified) {
+    if (!local || !(simplified || content.tutorial)) return faction.primary;
+    if (folded(faction.faction) == folded(local->faction)) return content.player_colour.value_or(faction.primary);
+    if (faction.playable && folded(faction.faction) != "neutral") return content.enemy_colour.value_or(faction.primary);
+    return faction.primary;
+}
+
 std::optional<presentation::particles::SystemDefinition> load_galactic_particle(
     const vfs::Vfs& filesystem, const data::Catalog& catalog, const std::string_view type) {
     const Fields particle(catalog, type, data::Category::game_object);
@@ -335,6 +349,14 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
     auto constants = data::load_document(filesystem, "data/xml/gameconstants.xml");
     if (!constants) return core::Result<SceneContent>::failure(constants.error());
     const Fields settings(constants.value().root);
+    result.tutorial = campaign->tutorial.value_or(false);
+    const auto read_colour = [&](const char* tag) -> std::optional<Rgb> {
+        const auto value = settings.components(tag, rgba_components);
+        if (!value) return std::nullopt;
+        return Rgb{(*value)[0] / 255.0F, (*value)[1] / 255.0F, (*value)[2] / 255.0F};
+    };
+    result.player_colour = read_colour("Player_Color");
+    result.enemy_colour = read_colour("Enemy_Color");
     if (const auto angles = settings.components("Galactic_Zoom_Out_Light_Angle", xyz_components)) {
         result.light_angles = Vec3{(*angles)[0], (*angles)[1], (*angles)[2]};
         result.lighting = galaxy_lighting(*result.light_angles);
@@ -408,6 +430,7 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
         for (std::size_t i = 0; i < 4; ++i) player.colour[i] = static_cast<std::uint8_t>(std::clamp((*colour)[i], 0.0F, 255.0F));
         Affiliation appearance;
         appearance.faction = faction.name;
+        appearance.playable = faction.is_playable.value_or(false);
         appearance.primary = {(*colour)[0] / 255.0F, (*colour)[1] / 255.0F, (*colour)[2] / 255.0F};
         if (const auto font = fields.components("Display_Font_Color", rgba_components)) {
             appearance.secondary = {(*font)[0] / 255.0F, (*font)[1] / 255.0F, (*font)[2] / 255.0F};

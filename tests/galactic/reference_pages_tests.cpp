@@ -268,6 +268,31 @@ void mod_label_scale() {
         require(page::ground_slot_icon_scale(false, nullptr, 1.5F) == 1.5F,
             "a slot with no component keeps the viewport-only size");
     }
+    // #9397: the ship picture in a fleet stack takes the viewport scale and `Size` X, not the stack's `Scale` as well.
+    {
+        eawr::data::ui::CommandBarComponent fleet_style;
+        fleet_style.fields.push_back({eawr::data::ui::Field::scale, 0.5F, 0});
+        fleet_style.fields.push_back({eawr::data::ui::Field::size, eawr::data::ui::Vec2{0.45F, 15.0F}, 0});
+        require(near(page::fleet_ship_image_scale(fleet_style, 2.0F), 0.9F),
+            "a fleet stack picture is texture x viewport x Size X, without the component Scale");
+        // The landed-company stack (`g_planet_land_forces`: Scale 0.6, Size 0.3) follows the same rule.
+        eawr::data::ui::CommandBarComponent land_style;
+        land_style.fields.push_back({eawr::data::ui::Field::scale, 0.6F, 0});
+        land_style.fields.push_back({eawr::data::ui::Field::size, eawr::data::ui::Vec2{0.3F, 0.0F}, 0});
+        require(near(page::fleet_ship_image_scale(land_style, 2.0F), 0.6F), "a landed stack picture is texture x viewport x Size X too");
+        // The picture's place in its button, pinned with numbers: Remake fleet stack (Scale 0.5, Size X 0.45, Offset X 3) and
+        // landed stack (Scale 0.6, Size X 0.3, Offset X 3) at viewport scale 2, a 100x60 texture in a 40x20 button, layer 2 / 1.
+        {
+            const auto fleet = page::stack_picture(fleet_style, 2.0F, 40.0F, 20.0F, 100.0F, 60.0F, 3.0F, 2);
+            require(near(fleet.width, 90.0F) && near(fleet.height, 54.0F) && near(fleet.x, -25.0F) && near(fleet.y, -29.0F),
+                "a fleet stack picture is 0.45 x 2 of its texture, centred and lifted once per layer");
+            const auto land = page::stack_picture(land_style, 2.0F, 40.0F, 20.0F, 100.0F, 60.0F, 3.0F, 1);
+            require(near(land.width, 60.0F) && near(land.height, 36.0F) && near(land.x, -10.0F) && near(land.y, -14.0F),
+                "a landed stack picture is 0.3 x 2 of its texture, centred and lifted once per layer");
+        }
+        eawr::data::ui::CommandBarComponent bare_style;
+        require(page::fleet_ship_image_scale(bare_style, 2.0F) == 2.0F, "a stack with no Size keeps the viewport-only picture size");
+    }
     auto default_scale = variant;
     std::erase_if(default_scale.fields, [](const auto& field) { return field.field == eawr::data::ui::Field::scale; });
     require(page::command_bar_component_scale(default_scale, 1.5F) == 1.5F,

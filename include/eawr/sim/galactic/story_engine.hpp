@@ -25,12 +25,12 @@
 // rewards are refused with `land_battle_refusal` until land battles exist.
 namespace eawr::sim::galactic::story {
 
-// WST-U01 is an open owner question (#4344, C1): the original evaluates same-type events and
-// dependants in a hashed container's order. Until a debug-build trace settles it, EVERY ordered walk
-// in this engine (same-type events of a sub-plot, dependants, sub-plots of a story, branch members)
-// uses DOCUMENT ORDER. This is the one place that names the interim rule, so it can be flipped.
-enum class EventOrder : std::uint8_t { document };
-inline constexpr EventOrder interim_event_order = EventOrder::document; // interim rule, #4344 C1
+// WST-99..101 (settles WST-U01): every ordered walk of this engine (same-type events of a sub-plot,
+// dependants, sub-plots of a story, branch members, the sub-plots a TRIGGER_EVENT reaches) follows the
+// original's table order, computed from the names in story_order.hpp. `document` keeps the earlier interim
+// rule (definitions in the order they were loaded) for fixtures that want it; the engine uses `event_order`.
+enum class EventOrder : std::uint8_t { document, table };
+inline constexpr EventOrder event_order = EventOrder::table;
 
 inline constexpr std::string_view land_battle_refusal = "not available until land battles";
 // WST-05: fixed retail reader schema, independent of which slots a plot authors.

@@ -361,6 +361,7 @@ public:
 
     // AB-50: the unit's abilities as the snapshot shows them, ready as of `tick`.
     [[nodiscard]] std::vector<AbilityStatus> ability_statuses(const LiveUnit& unit, const std::uint64_t tick) const;
+    [[nodiscard]] bool automatic_special_ability(const LiveUnit& unit) const;
 
     // #75: the tick-zero squadrons whose type the squadron table knows hold their start position
     // (FM-20) and their craft fly by their craft profiles; every spawner starts its hangar.

@@ -95,6 +95,15 @@ std::optional<std::array<float, 2>> BattleInput::project(const ui::Vec3f& source
     return std::array<float, 2>{(x + 1.0F) * 0.5F * viewport_[0], (1.0F - y) * 0.5F * viewport_[1]};
 }
 
+std::optional<std::array<float, 2>> BattleInput::project_ping(const ui::Vec3f& source) const {
+    if (const auto visible = project(source)) return visible;
+    if (!frame_ || viewport_[0] <= 0.0F || viewport_[1] <= 0.0F) return std::nullopt;
+    const auto view = basis(*frame_);
+    if (!view) return std::nullopt;
+    const Vec3 offset = subtract(render_from_source(source), frame_->eye);
+    return ui::ping_behind_projection(viewport_[0], viewport_[1], dot(offset, view->right), -dot(offset, view->up));
+}
+
 void BattleInput::record_pick_candidates(const ui::PickRay& pick_ray) {
     std::vector<PickCandidate> candidates;
     for (const ui::BattleUnit& unit : units_) {

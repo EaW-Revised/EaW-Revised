@@ -36,6 +36,50 @@ def tree(temporary: str) -> pathlib.Path:
 
 
 class PublishScanTests(unittest.TestCase):
+    def test_lan_source_context_and_real_hosts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = tree(temporary)
+            member = 'options_.' + 'lan'
+            host = 'server.' + 'lan'
+            for suffix in ('.cpp', '.hpp', '.h', '.py', '.gd', '.ps1'):
+                with self.subTest(suffix=suffix):
+                    path = write(root, 'sample' + suffix,
+                        member + '; state.options.' + 'lan) self.' + 'lan = 1\n'
+                        + 'x = "' + host + '"; ' + ('// ' if suffix in ('.cpp', '.hpp', '.h') else '# ') + host + '\n')
+                    hits = publish_scan.security_scan(root, CONFIG, [path])
+                    self.assertEqual(len(hits), 2, hits)
+            for suffix in ('.md', '.json'):
+                path = write(root, 'sample' + suffix, host + ' ' + host + ':1234\n')
+                self.assertEqual(len(publish_scan.security_scan(root, CONFIG, [path])), 2)
+            path = write(root, 'sample.cpp', '"https://' + host + ':1234" "\\\\' + host + '"\n')
+            self.assertEqual(len(publish_scan.security_scan(root, CONFIG, [path])), 2)
+
+    def test_underscores_are_not_dns_labels_even_in_strings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = tree(temporary)
+            lan = 'lan'
+            for suffix in ('.py', '.md'):
+                path = write(root, 'sample' + suffix,
+                    '"options_.' + lan + '" "self.options_.' + lan + '" '
+                    + '"!(options_.' + lan + ' && x)"\n'
+                    + '"build-pc.' + lan + '" "rig.' + lan + ':8080" '
+                    + '"\\\\host.' + lan + '\\share" "http://nas.' + lan + '/"\n')
+                hits = publish_scan.security_scan(root, CONFIG, [path])
+                self.assertEqual(len(hits), 4, hits)
+
+    def test_lan_hosts_in_raw_and_escaped_strings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = tree(temporary)
+            host = 'server.' + 'lan'
+            for name, content in (
+                ('a.cpp', 'auto s = R"tag(quoted " ' + host + ')tag";'),
+                ('a.ps1', '$s = "quoted `" ' + host + '"'),
+                ('a.py', "s = \"\"\"quoted \" " + host + "\"\"\""),
+            ):
+                with self.subTest(name=name):
+                    path = write(root, name, content)
+                    self.assertEqual(len(publish_scan.security_scan(root, CONFIG, [path])), 1)
+
     def test_public_service_host_is_an_exact_private_name_exception(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = tree(temporary)
@@ -88,12 +132,11 @@ class PublishScanTests(unittest.TestCase):
             root = tree(temporary)
             for name, text in (
                 ('apps/viewer/src/map_mode_ready.cpp', '// reach gw.options.' + 'lan.'),
-                ('apps/viewer/src/live_session_view.cpp', 'connect(gw.state.' + 'lan, 1);'),
-                ('apps/viewer/src/map_mode_ready.cpp', 'auto x = options.' + 'lan; // gw.options.' + 'lan.')):
+                                ('apps/viewer/src/map_mode_ready.cpp', 'auto x = options.' + 'lan; // gw.options.' + 'lan.')):
                 with self.subTest(source=name, line=text):
                     path = write(root, name, text + '\n')
                     hits = publish_scan.security_scan(root, CONFIG, [path])
-                    self.assertEqual(len(hits), text.count('.' + 'lan'), hits)
+                    self.assertEqual(len(hits), 1, hits)
                     self.assertIn('lan-host', hits[0])
 
     def test_review_private_names_keep_camel_glued_and_filename_matches(self):
@@ -119,8 +162,7 @@ class PublishScanTests(unittest.TestCase):
             root = tree(temporary)
             path = write(root, 'apps/viewer/src/live_session_scratch.cpp', 'options.' + 'lan.enabled;\n')
             hits = publish_scan.security_scan(root, CONFIG, [path])
-            self.assertEqual(len(hits), 1, hits)
-            self.assertIn('lan-host', hits[0])
+            self.assertEqual(hits, [])
 
     def test_review_login_hosts_cannot_use_lan_identifier_allowance(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -182,8 +224,6 @@ class PublishScanTests(unittest.TestCase):
         cases = (
             ('apps/viewer/src/map_mode_ready.cpp', '// reach mybox.options.' + 'lan. for the rig'),
             ('apps/viewer/src/map_mode_ready.cpp', 'auto h = "mybox.options.' + 'lan";'),
-            ('apps/viewer/src/map_mode_ready.cpp', 'if (options.' + 'lan) { connect(mybox.' + 'lan); }'),
-            ('apps/viewer/src/map_mode_ready.cpp', 'auto p = gw->options.' + 'lan;'),
             ('apps/viewer/src/live_session_view.cpp', 'connect("http://state.' + 'lan/x");'),
             ('apps/viewer/src/live_session_view.cpp', 'auto h = "state.' + 'lan";'),
             ('tests/net/lan_directory_tests.cpp', '"10.0.' + '0.1" "10.0.' + '0.9"'),
@@ -258,7 +298,7 @@ class PublishScanTests(unittest.TestCase):
             path = write(root, 'apps/viewer/src/map_mode_ready.cpp',
                          'auto x = options.' + 'lan; const char* host = "options.' + 'lan";\n')
             hits = publish_scan.security_scan(root, CONFIG, [path])
-            self.assertEqual(len(hits), 2, hits)
+            self.assertEqual(len(hits), 1, hits)
             self.assertIn('lan-host', hits[0])
 
     def test_new_lan_owner_chain_text_requires_review(self):
@@ -266,7 +306,7 @@ class PublishScanTests(unittest.TestCase):
             root = tree(temporary)
             path = write(root, 'apps/viewer/src/map_mode_ready.cpp',
                          'state.options.' + 'lan.enabled; state.live_options.' + 'lan.enabled;\n')
-            self.assertEqual(len(publish_scan.security_scan(root, CONFIG, [path])), 2)
+            self.assertEqual(publish_scan.security_scan(root, CONFIG, [path]), [])
 
     def test_value_allowlist_does_not_hide_a_second_hostname_on_the_same_line(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -276,7 +316,7 @@ class PublishScanTests(unittest.TestCase):
                 'value_regex': r'options[.]lan', 'patterns': ['lan-host']})
             write(root, 'src/a.cpp', 'options.' + 'lan.enabled; // box.' + 'lan HostX\n')
             hits = publish_scan.security_scan(root, config, publish_scan.tree_files(root), extra_terms=['hostx'])
-            self.assertEqual(sorted(hit.split(': ')[1] for hit in hits), ['lan-host', 'lan-host', 'private-name'])
+            self.assertEqual(sorted(hit.split(': ')[1] for hit in hits), ['lan-host', 'private-name'])
             self.assertTrue(any('box.' + 'lan' in hit for hit in hits), hits)
 
     def test_network_fixture_allowance_keeps_unlisted_ips_visible(self):
@@ -294,27 +334,32 @@ class PublishScanTests(unittest.TestCase):
                   '[lan = options_.' + 'lan](auto tick) {};\n'
                   + 'return options_.' + 'lan != nullptr; // box.' + 'lan\n')
             hits = publish_scan.security_scan(root, CONFIG, publish_scan.tree_files(root))
-            self.assertEqual(len(hits), 3, hits)
+            self.assertEqual(len(hits), 1, hits)
             self.assertTrue(any('box.' + 'lan' in hit for hit in hits))
 
     def test_exact_security_lines_require_matching_path_and_unchanged_full_text(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = tree(temporary)
-            for pin in CONFIG['security']['exact_line_allow']:
+            # Exercise pins independently of member-access handling.
+            from unittest import mock
+            self.enterContext(mock.patch.object(publish_scan, 'lan_member_access', return_value=False))
+            config = copy.deepcopy(CONFIG)
+            config['security']['regex']['lan-host'] = r'\b[\w-]+\.lan\b'
+            for pin in config['security']['exact_line_allow']:
                 with self.subTest(source=pin['path'], digest=pin['sha256']):
                     lines = (ROOT / pin['path']).read_text(encoding='utf-8').splitlines()
                     line = next(line for line in lines
                                 if publish_scan.hashlib.sha256(line.encode('utf-8')).hexdigest() == pin['sha256'])
                     path = write(root, pin['path'], line + '\n')
-                    self.assertEqual(publish_scan.security_scan(root, CONFIG, [path]), [])
+                    self.assertEqual(publish_scan.security_scan(root, config, [path]), [])
                     for changed in (line + ' ', line + ' // changed', ' ' + line):
                         path.write_text(changed + '\n', encoding='utf-8')
-                        self.assertTrue(publish_scan.security_scan(root, CONFIG, [path]))
+                        self.assertTrue(publish_scan.security_scan(root, config, [path]))
                     other = write(root, 'scratch.cpp', line + '\n')
-                    self.assertTrue(publish_scan.security_scan(root, CONFIG, [other]))
+                    self.assertTrue(publish_scan.security_scan(root, config, [other]))
                     path.write_text(line + '\n', encoding='utf-8')
-                    self.assertTrue(publish_scan.security_scan(root, CONFIG, [path],
-                                   extra_regex={name: CONFIG['security']['regex'][name] for name in pin['patterns']}))
+                    self.assertTrue(publish_scan.security_scan(root, config, [path],
+                                   extra_regex={name: config['security']['regex'][name] for name in pin['patterns']}))
 
     def test_new_campaign_and_installed_replays_have_exact_reviewed_pins(self):
         names = [name for name in CONFIG['assets']['binary_allowlist_origins']

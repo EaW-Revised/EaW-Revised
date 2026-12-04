@@ -15,6 +15,7 @@ struct LandFactionStart {
     // `forces` (see set_land_vehicles_only). Empty = this faction has no vehicle set; its defaults stay.
     std::vector<std::string> vehicle_forces;
     std::vector<sim::galactic::IncomeCurvePoint> company_cap;
+    bool company_cap_duplicate_x{};
 };
 struct LandStartInputs {
     StartInputs common;

@@ -34,7 +34,7 @@ SHADER_ERRORS = (
     "   at: set_code (servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp:185)\n"
 )
 
-SCENE_IDENTITY = b"eawr-renderer-overlap-v2:opaque,alpha-tested,transparent,post:lifecycle-v1"
+SCENE_IDENTITY = b"eawr-renderer-overlap-v3:opaque,alpha-tested,transparent,post:lifecycle-v1"
 REJECTION_MARKER = "EAWR runtime: unknown material route and pass rejected; registry unchanged"
 PASSED_MARKER = "EAWR runtime: all exercise checks passed; persisting report"
 VSYNC_WARNING = ("WARNING: Could not set V-Sync mode, as changing V-Sync mode is not supported "

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+#include <string>
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/presentation/shader_evaluation.hpp"
 #include "eawr/presentation/shader_lowering.hpp"
@@ -7,7 +9,7 @@
 #include "eawr/presentation/shader_techniques.hpp"
 
 namespace eawr::presentation::shader_material {
-inline constexpr std::uint32_t policy_version = 8U;
+inline constexpr std::uint32_t policy_version = 9U;
 namespace diagnostic_codes {
 inline constexpr std::string_view interface_mismatch = "EAWR-SHADER-MATERIAL-0001";
 inline constexpr std::string_view semantic = "EAWR-SHADER-MATERIAL-0002";
@@ -51,6 +53,11 @@ struct Program final {
     std::vector<ParameterRecipe> parameters;
     std::vector<Texture> textures;
     std::vector<MaterialBinding> instance_defaults;
+    // AlphaBlendEnable set by an effect parameter: material is the blend-off material, blend_on_* the blend-on one (same
+    // bindings), and the evaluated state at this index of the stage state plans picks between them per instance.
+    std::optional<std::size_t> blend_state;
+    RenderPass blend_on_pass{RenderPass::transparent};
+    std::string blend_on_program;
     std::size_t retained_bytes{};
 };
 struct Limits final {
@@ -69,6 +76,7 @@ struct Instance final {
     shader_evaluation::Output vertex, fragment;
     std::vector<MaterialBinding> parameters;
     bool valid{};
+    bool blend_on{}; // the blend-on material of a Program with a blend_state is selected
 };
 // Allocate outside draw; update retains all buffers and binding names.
 [[nodiscard]] Instance make_instance(const Program& program);

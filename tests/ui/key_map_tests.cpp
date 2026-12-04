@@ -45,8 +45,9 @@ void test_table_shape() {
         ++consumers[row.consumer];
     }
     expect(with_row == 123, "KM-T3: 123 key rows");
-    expect(consumers["AB-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 29
-        && consumers["ST-K3 camera"] == 4 && consumers["select all"] == 1 && consumers["tactical overview"] == 1,
+    expect(consumers["AB-10"] == 72 && consumers["G-1"] == 40 && consumers["OR-01"] == 6 && consumers[""] == 25 && consumers["MPC-01 chat"] == 1
+        && consumers["ST-K3 camera"] == 4 && consumers["select all"] == 1 && consumers["tactical overview"] == 1
+        && consumers["interface toggle"] == 1 && consumers["player list"] == 1 && consumers["HCB-12a"] == 1,
         "consumer counts as the table (KM-T5, KM-T6)");
     expect(ui::find_key_command_by_gadget("IDC_EDIT_IP") == nullptr && ui::find_key_command_by_gadget("") == nullptr
         && ui::find_key_command("SELECT_OWN_ALL") == nullptr, "KM-T3/KM-B4: the address box and project keys are not table rows");
@@ -114,12 +115,73 @@ void test_effective_key() {
     settings.keys["MOVE"] = "junk";
     expect(chord_text(ui::effective_key(settings, "GUARD")) == "G" && chord_text(ui::effective_key(settings, "MOVE")) == "M",
         "an unusable override falls back to the default");
-    // The read-only keys the pages show today (ST-K2) agree with the table.
+    // The keys the pages show (ST-K2) are the table's: a row with a consumer shows its default, one without shows nothing
+    // until it holds an override (KM-B3).
     for (const auto& row : ui::key_map_commands()) {
-        const auto shown = ui::project_key_for(row.gadget);
-        if (!shown.empty())
-            expect(shown == ui::format_key_chord(ui::default_chord(row)), "project_key_for agrees with the table: " + std::string(row.command));
+        const auto shown = ui::effective_key_text(ui::PlayerSettings{}, row.command);
+        if (row.has_consumer())
+            expect(shown == ui::format_key_chord(ui::default_chord(row)), "the page shows the table default: " + std::string(row.command));
+        else expect(shown.empty(), "a row without a consumer shows no key: " + std::string(row.command));
     }
+    ui::PlayerSettings imported;
+    imported.keys["SELECT_LIKE"] = "Ctrl+Y";
+    imported.keys["GUARD"] = "none";
+    expect(ui::effective_key_text(imported, "SELECT_LIKE") == "Ctrl+Y" && ui::effective_key_text(imported, "GUARD").empty(),
+        "an override on a row without a consumer shows; an unbound row shows nothing");
+}
+
+// #9031 PR 3: which rows may be edited (KM-B3, KM-B1).
+void test_row_availability() {
+    int editable = 0;
+    for (const auto& row : ui::key_map_commands()) {
+        const bool expected = row.has_row() && row.has_consumer() && row.consumer != "ST-K3 camera";
+        expect(ui::key_row_editable(row) == expected, "editable rows are the ones with a consumer that reads the map: " + std::string(row.command));
+        expect(ui::key_row_reason(row).empty() == ui::key_row_editable(row), "a refused row says why: " + std::string(row.command));
+        if (ui::key_row_editable(row)) ++editable;
+    }
+    // 72 AB-10 + 18 G-1 select/assign...: every consumer row except the four camera scroll rows and the group rows
+    // without an editor row (123..152).
+    expect(editable == 72 + 10 + 6 + 1 + 1 + 1 + 1 + 1 + 1,
+        "KM-B3: AB-10 rows, the ten group-select rows, the six order rows, select all, overview, the interface toggle, chat, "
+        "the player list and beacon");
+    expect(ui::key_row_reason(*ui::find_key_command("SCROLL_UP")) == ui::key_row_reason_camera
+        && ui::key_row_reason(*ui::find_key_command("TOGGLE_INTERFACE")).empty()
+        && ui::key_row_reason(*ui::find_key_command("SELECT_LIKE")) == ui::key_row_reason_unused,
+        "the camera rows and an unbuilt command each say their own reason; the interface toggle's row is editable");
+}
+
+// KM-I6: a shared chord is a warning, not a refusal; KM-S5: the lowest index fires.
+void test_shared_chords_and_lowest_index() {
+    ui::PlayerSettings settings;
+    expect(ui::shared_chord_holder(settings, "GUARD").empty(), "no shared chord by default");
+    expect(ui::set_command_key(settings, "MOVE", "G") && settings.keys.at("MOVE") == "G", "KM-I6: a chord another row holds is allowed");
+    expect(ui::shared_chord_holder(settings, "MOVE") == "GUARD" && ui::shared_chord_holder(settings, "GUARD") == "MOVE",
+        "KM-I6: both rows name the other");
+    ui::PlayerSettings alone;
+    alone.keys["SELECT_LIKE"] = "G"; // a row without a consumer shares nothing (KM-B3)
+    expect(ui::shared_chord_holder(alone, "SELECT_LIKE").empty() && ui::shared_chord_holder(alone, "GUARD").empty(),
+        "KM-B3: a row without a consumer neither warns nor is warned");
+    const auto battle = ui::battle_key(settings, ui::KeyChord{false, false, false, "G"});
+    expect(battle && battle->action == ui::BattleKeyAction::guard, "KM-S5: GUARD (14) fires before MOVE (17) on a shared chord");
+    // Two ability rows: the lower index answers.
+    expect(ui::set_command_key(settings, "SPREAD_OUT", "Ctrl+D"), "an ability row may share an ability row's chord");
+    const ui::KeyChord deploy_chord{true, false, false, "D"};
+    const auto* row = ui::ability_hotkey_row(settings, deploy_chord);
+    expect(row != nullptr && row->command == "DEPLOY" && *ui::ability_hotkey(settings, deploy_chord) == ui::ability_index("DEPLOY"),
+        "KM-S5: DEPLOY (24) answers before SPREAD_OUT (25)");
+    // A battle command and an ability row: the caller compares their indices (STOP 16 against DEPLOY 24).
+    expect(ui::set_command_key(settings, "STOP", "Ctrl+D"), "a battle command may share an ability row's chord");
+    const auto stop = ui::battle_key(settings, deploy_chord);
+    expect(stop && stop->action == ui::BattleKeyAction::stop && stop->command->index < ui::ability_hotkey_row(settings, deploy_chord)->index,
+        "KM-S5: the lower index of the two answers: STOP (16) before DEPLOY (24)");
+    // A rebound row frees its old chord and takes the new one.
+    ui::PlayerSettings moved;
+    expect(ui::set_command_key(moved, "DEPLOY", "Ctrl+Y"), "rebind DEPLOY");
+    expect(ui::retail_holder_of(moved, ui::KeyChord{true, false, false, "Y"}) == "DEPLOY"
+        && ui::retail_holder_of(moved, ui::KeyChord{true, false, false, "D"}).empty()
+        && ui::retail_holder_of(moved, ui::KeyChord{false, false, false, "G"}) == "GUARD"
+        && ui::retail_holder_of(moved, ui::KeyChord{false, false, false, "F"}).empty(),
+        "SH-01 vs a rebound row: the holder is the row's effective chord, rows without a consumer hold nothing");
 }
 
 void test_reserved_by_default() {
@@ -165,7 +227,9 @@ void test_chord_status() {
 void test_set_and_restore() {
     ui::PlayerSettings settings;
     expect(ui::set_command_key(settings, "GUARD", "J") && settings.keys.at("GUARD") == "J", "an override is stored");
-    expect(!ui::set_command_key(settings, "MOVE", "J") && !settings.keys.contains("MOVE"), "a refused chord changes nothing");
+    expect(!ui::set_command_key(settings, "MOVE", "Q") && !settings.keys.contains("MOVE"), "a refused chord (SH-01 holds Q) changes nothing");
+    expect(!ui::set_command_key(settings, "NOPE", "J") && !ui::set_command_key(settings, "MOVE", "Ctrl+Shift+J"),
+        "an unknown command and a two-modifier chord are refused");
     expect(ui::set_command_key(settings, "DEPLOY", "Shift+Ctrl+Y") == false, "two modifiers are refused");
     expect(ui::set_command_key(settings, "GUARD", "G") && !settings.keys.contains("GUARD"), "the default again stores nothing");
     settings.camera_wasd = true;
@@ -203,6 +267,8 @@ int main() {
     test_effective_key();
     test_reserved_by_default();
     test_chord_status();
+    test_row_availability();
+    test_shared_chords_and_lowest_index();
     test_set_and_restore();
     if (test::ui::failures() != 0) {
         std::cerr << test::ui::failures() << " key map check(s) failed\n";

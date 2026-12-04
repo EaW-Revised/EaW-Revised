@@ -358,7 +358,8 @@ bool has_environment_adapter(const std::string_view shader) noexcept { return ro
 
 std::vector<SceneSurface> scene_surfaces(const assets::Model& model,
                                        const std::function<bool(std::string_view)>& effect_missing,
-                                       const std::function<bool(const assets::Submesh&)>& native) {
+                                       const std::function<bool(const assets::Submesh&)>& native,
+                                       const std::function<std::string(std::string_view)>& effect_alias) {
     std::vector<SceneSurface> result;
     for (std::size_t mesh_index = 0; mesh_index < model.meshes.size(); ++mesh_index) {
         const assets::Mesh& mesh = model.meshes[mesh_index];
@@ -370,13 +371,16 @@ std::vector<SceneSurface> scene_surfaces(const assets::Model& model,
             surface.submesh_index = submesh_index;
             surface.mesh_name = mesh.name;
             surface.shader = submesh.shader;
+            if (effect_alias) {
+                if (std::string alias = effect_alias(submesh.shader); !alias.empty()) surface.shader = std::move(alias);
+            }
             surface.route = effect_missing && effect_missing(submesh.shader)
-                ? SceneRoute::missing_effect : route_of(submesh.shader);
+                ? SceneRoute::missing_effect : route_of(surface.shader);
             surface.mesh_bone = mesh.bone;
             const auto note = [&](std::string problem) {
                 if (surface.problem.empty()) surface.problem = std::move(problem);
             };
-            if (surface.route == SceneRoute::unsupported) note("shader " + submesh.shader + " has no environment route");
+            if (surface.route == SceneRoute::unsupported) note("shader " + surface.shader + " has no environment route");
             if (mesh.bone >= 0 && static_cast<std::size_t>(mesh.bone) < model.bones.size()) {
                 surface.billboard = model.bones[static_cast<std::size_t>(mesh.bone)].billboard;
             }
@@ -619,6 +623,16 @@ Affine camera_relative_sky_transform(const Affine& original, const assets::Vec3f
     result[3] += current_eye.x - original_eye.x;
     result[7] += current_eye.y - original_eye.y;
     result[11] += current_eye.z - original_eye.z;
+    return result;
+}
+
+std::optional<Affine> safe_camera_relative_sky_transform(const Affine& original, const assets::Vec3f& original_eye,
+                                                           const assets::Vec3f& current_eye) noexcept {
+    const auto result = camera_relative_sky_transform(original, original_eye, current_eye);
+    for (const float value : result) {
+        const double fixed = static_cast<double>(value) * static_cast<double>(sim::math::Fixed::scale);
+        if (!std::isfinite(fixed) || std::abs(fixed) > 1.0e12) return std::nullopt;
+    }
     return result;
 }
 

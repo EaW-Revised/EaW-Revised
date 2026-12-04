@@ -4,6 +4,7 @@
 
 #include "../../support/check.hpp"
 #include "eawr/presentation/space/environment_scene.hpp"
+#include "eawr/scene/scene.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -20,6 +21,7 @@ namespace {
 
 namespace space = eawr::presentation::space;
 namespace assets = eawr::assets;
+namespace scene = eawr::scene;
 
 eawr::testing::Checker local_checker;
 int& failures = local_checker.failures;
@@ -179,6 +181,39 @@ void test_surfaces_and_billboards() {
                && deathstar_surfaces.size() == 1 && deathstar_surfaces[0].problem.empty()
                && deathstar_surfaces[0].route == space::SceneRoute::legacy_mesh,
            "Death Star background placements remain environment-owned with their ordinary family route");
+    // CEM-12 alias: a mod whose compiled Planet effect is a copy of its Planet_Deathstar effect runs that family for a model
+    // that names Planet.fx; without the alias the same model keeps the Planet.fx route (stock content).
+    const auto aliased_planet = quad_model("Planet.fx", 0);
+    const auto stock_planet = space::scene_surfaces(aliased_planet);
+    expect(stock_planet.size() == 1 && stock_planet[0].route == space::SceneRoute::planet
+               && stock_planet[0].shader == "Planet.fx", "without an alias Planet.fx keeps the Planet.fx route");
+    const auto alias_planet = space::scene_surfaces(aliased_planet, {}, {}, [](const std::string_view program) {
+        return program == "Planet.fx" ? std::string("Planet_Deathstar.fx") : std::string();
+    });
+    expect(alias_planet.size() == 1 && alias_planet[0].route == space::SceneRoute::legacy_mesh
+               && alias_planet[0].shader == "Planet_Deathstar.fx",
+           "a Planet.fx surface aliased to the Planet_Deathstar effect takes that family's route");
+    expect(space::environment_family(aliased_planet) == space::EnvironmentFamily::planet,
+           "an aliased Planet.fx model is still a planet backdrop");
+    {
+        const auto hash_of = [](const char* planet, const char* deathstar) {
+            scene::AssetAccess access;
+            access.sha256 = [=](const std::string_view path) {
+                if (path == "data/art/shaders/planet.fxo") return std::string(planet);
+                if (path == "data/art/shaders/planet_deathstar.fxo") return std::string(deathstar);
+                return std::string();
+            };
+            return scene::compiled_effect_alias(access, "Planet.fx");
+        };
+        expect(hash_of("aa", "aa") == "Planet_Deathstar.fx", "identical compiled Planet and Planet_Deathstar effects alias");
+        expect(hash_of("aa", "bb").empty(), "different compiled effects do not alias");
+        expect(hash_of("aa", "").empty() && hash_of("", "").empty(), "an absent Planet_Deathstar or Planet effect never aliases");
+        scene::AssetAccess none;
+        expect(scene::compiled_effect_alias(none, "Planet.fx").empty(), "no hash provider, no alias");
+        scene::AssetAccess same;
+        same.sha256 = [](const std::string_view) { return std::string("aa"); };
+        expect(scene::compiled_effect_alias(same, "MeshAlpha.fx").empty(), "only the Planet.fx program is aliased");
+    }
     expect(space::scene_surfaces(quad_model("MeshShadowVolume.fx", 0))[0].route == space::SceneRoute::unsupported,
              "an unrouted shader is listed as unsupported");
     const auto companion = space::scene_surfaces(quad_model("MeshAlpha.fx", 0));
@@ -364,6 +399,13 @@ void test_camera_relative_sky() {
 
     const assets::Vec3f initial_eye{0.0F, 0.0F, 1000.0F};
     const auto original = space::object_transform(initial_eye, {17.0F, 0.0F, 128.0F}, 12.0F);
+    auto last = original;
+    for (const assets::Vec3f bad : {assets::Vec3f{std::numeric_limits<float>::infinity(), 0.0F, 0.0F},
+                                    assets::Vec3f{1.0e30F, 0.0F, 0.0F}}) {
+        const auto candidate = space::safe_camera_relative_sky_transform(original, initial_eye, bad);
+        if (candidate) last = *candidate;
+        expect(!candidate && last == original, "invalid camera eyes preserve the last sky transform");
+    }
     for (const assets::Vec3f eye : {initial_eye, assets::Vec3f{0.0F, 0.0F, 200.0F},
                                    assets::Vec3f{0.0F, 0.0F, 1900.0F},
                                    assets::Vec3f{1900.0F, 0.0F, 0.0F}, assets::Vec3f{-900.0F, 900.0F, 700.0F}}) {

@@ -84,7 +84,7 @@ start without those options to get separate rendering back.
 | Windows says "Windows protected your PC" | Windows has not seen enough downloads of this file yet. If the release notes say the release is code-signed, the warning names the publisher; if they do not, the download is unsigned and the warning says "Unknown publisher" | If you downloaded it from the official release page, choose **More info**, then **Run anyway**. Check that the publisher (when shown) is the one named in the release notes, and compare the zip with the `SHA256SUMS.txt` on the release page (`Get-FileHash .\<zip>`). |
 | Windows or your organisation blocks EAWR with no "Run anyway" | Smart App Control, WDAC / AppLocker or a managed-PC policy refuses unsigned programs (a signed release is much more likely to pass, but a managed PC can still refuse it) | EAWR cannot get around that; ask whoever manages the PC, or use another PC. Never turn off security software, Smart App Control or add exclusions for EAWR. |
 | Window opens and closes at once | The graphics driver failed | Update the graphics driver; the log named above says why. |
-| A window "EAWR Mods is busy" with a Force close button | The mod manager window stopped answering, most often after a graphics driver reset. A running game is not affected | Choose **Force close**: EAWR closes the mod manager and starts it again. If you do nothing, EAWR does the same after about a minute. |
+| A window "Revised Launcher is busy" with a Force close button | The mod manager window stopped answering, most often after a graphics driver reset. A running game is not affected | Choose **Force close**: EAWR closes the mod manager and starts it again. If you do nothing, EAWR does the same after about a minute. |
 | Flicker, a frozen picture, a crash on start, or errors about the graphics device, and your drivers are up to date | EAWR draws on a separate render thread by default (measured faster on the tested NVIDIA GPUs); some driver and GPU combinations dislike it | Close EAWR and tell us your GPU and driver in the bug report. |
 
 ## Firewall and multiplayer
@@ -99,7 +99,7 @@ of a match must run the same EAWR version.
 
 The release page lists a SHA-256 for every zip in `SHA256SUMS.txt`: `Get-FileHash .\<zip>` must print the same value.
 
-When the release notes say the release is code-signed, the programs in the folder (`EAWR.exe`, `EAWR Mods.exe`, the
+When the release notes say the release is code-signed, the programs in the folder (`EAWR.exe`, `Revised Launcher.exe`, the
 mods service and the viewer library) carry a Microsoft-issued signature for the project's legal name. To look: right-click
 `EAWR.exe`, Properties, **Digital Signatures**, Details (it should say the signature is OK and show a timestamp), or run
 `Get-AuthenticodeSignature .\EAWR.exe | Format-List` in PowerShell (`Status : Valid`). The bundled game engine in the
@@ -133,3 +133,5 @@ PC or VM, with a retail Steam copy of Forces of Corruption) and then again as a 
 - [ ] No firewall rule was added by EAWR (`Get-NetFirewallRule -DisplayName *EAWR*` and `*Godot*` show nothing new until a LAN or online host is started).
 - [ ] Extract a newer zip over a fresh folder: settings, saves and fonts carry over.
 - [ ] Windows reputation or policy refusals, if any, are recorded as such (SmartScreen warning, Smart App Control or policy block), not as an EAWR failure.
+
+After updating, recreate any player-made Steam shortcut that points to the old `EAWR Mods.exe`.

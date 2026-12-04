@@ -1,5 +1,6 @@
 #include "ability_fixtures.hpp"
 #include "../../src/sim/tactical/session_store_abilities.hpp"
+#include "eawr/presentation/console/battle.hpp"
 
 #include <map>
 #include <algorithm>
@@ -1424,6 +1425,58 @@ void test_script_creation_reference() {
         if (resumed) expect(resumed.value().script_references() == world.script_references(), "creation reference: the checkpoint keeps the reference");
         if (reference_hashes.empty()) reference_hashes = {world.state_sha256()};
         else expect(reference_hashes.front() == world.state_sha256(), "creation reference: hashes agree at 1/2/4/8 workers");
+    }
+}
+
+void test_console_spawn_identity() {
+    // #9156: a console spawn is a journalled debug creation whose script reference carries the console's own instance bits, so a
+    // peer that only receives the order (or plays the journal back) sees the created entity marked in its snapshot and draws it.
+    // The issuer here is player 1 and the creation is for player 2: no faction decides the mark. A Lua host's reference is not
+    // the console's.
+    constexpr tactical::TypeId made_type = corvette_type;
+    constexpr std::uint64_t console_reference = tactical::script_creation_namespace
+        | (eawr::presentation::console::spawn_reference_instance << (20 + tactical::script_reference_member_bits))
+        | (3ULL << tactical::script_reference_member_bits);
+    constexpr std::uint64_t lua_reference = tactical::script_creation_namespace | (7ULL << tactical::script_reference_member_bits);
+    expect(eawr::presentation::console::is_console_spawn_identity(console_reference)
+            && !eawr::presentation::console::is_console_spawn_identity(lua_reference)
+            && !eawr::presentation::console::is_console_spawn_identity(0),
+        "console spawn identity: only the console's own references are recognised");
+    tactical::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
+    economy.footprints = {tactical::FootprintProfile{made_type, std::nullopt, Fixed{}}};
+    auto initial = setup();
+    initial.debug_permitted = true;
+    auto created = tactical::TacticalSession::create(initial, {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(created), "console spawn identity: fixture creates");
+    if (!created) return;
+    auto world = std::move(created).value();
+    tactical::PlayerCommand make;
+    make.key = {0, 1, 0};
+    make.debug = true;
+    make.payload = tactical::ScriptCreateObjectPayload{made_type, 2, at(900, 900), console_reference};
+    expect(static_cast<bool>(world.submit(make)), "console spawn identity: the debug creation for the other player submits");
+    const eawr::platform::ThreadWorkerAdapter executor(2);
+    expect(static_cast<bool>(world.step(executor)), "console spawn identity: the creation tick steps");
+    const auto log = world.record();
+    // A peer that only has the journal: the replay path.
+    auto replay = tactical::TacticalSession::from_replay(log, {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
+    expect(static_cast<bool>(replay), "console spawn identity: the journal parses");
+    if (!replay) return;
+    expect(static_cast<bool>(replay.value().step(executor)), "console spawn identity: the journal's creation tick plays back");
+    for (const auto* session : {&world, &replay.value()}) {
+        const auto references = session->script_references();
+        const auto snapshot = session->snapshot();
+        expect(references.size() == 1 && snapshot != nullptr, "console spawn identity: the creation made one referenced unit");
+        if (references.size() != 1 || !snapshot) return;
+        const auto found = std::find_if(snapshot->instances().begin(), snapshot->instances().end(),
+            [&](const auto& instance) { return instance.entity_id == references.front().second; });
+        expect(found != snapshot->instances().end() && found->owner == 2 && found->type_id == made_type
+                && eawr::presentation::console::is_console_spawn_identity(found->script_identity),
+            "console spawn identity: the created entity is marked a console creation in the snapshot, live and on playback");
+        const auto marked = std::count_if(snapshot->instances().begin(), snapshot->instances().end(),
+            [](const auto& instance) { return eawr::presentation::console::is_console_spawn_identity(instance.script_identity); });
+        expect(marked == 1, "console spawn identity: no other entity is marked");
     }
 }
 

@@ -46,7 +46,42 @@
       "block": "battle",
       "name": "reveal",
       "class": "S",
-      "note": "tactical debug command wrapping reveal all (inner opcode 21); land battles take it too"
+      "note": "tactical debug command wrapping reveal all (inner opcode 21, mode word 0 reveal / 1 restore the faction's own fog for `reveal off`); land battles take it too"
+    },
+    {
+      "id": 104,
+      "block": "battle",
+      "name": "damage",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 0): value 1 objects take damage, 0 nothing does; read off the executed commands in order; space battles only"
+    },
+    {
+      "id": 105,
+      "block": "battle",
+      "name": "ceasefire",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 1): value 1 holds every weapon, 0 releases them; space battles only"
+    },
+    {
+      "id": 106,
+      "block": "battle",
+      "name": "victory",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 2): value = the winning player; the session removes every object hostile to it and decides the battle at once; space battles only"
+    },
+    {
+      "id": 107,
+      "block": "battle",
+      "name": "endbattle",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 3): value = the winning player; the session decides the battle at once; space battles only"
+    },
+    {
+      "id": 108,
+      "block": "battle",
+      "name": "remove",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 4): the object type; the session removes the first object of that type, any owner, with no death; space battles only"
     },
     {
       "id": 200,
@@ -391,8 +426,7 @@
       "name": "reveal",
       "aliases": [
         "fow",
-        "RevealAll",
-        "viewall"
+        "RevealAll"
       ],
       "verb": null,
       "args": [
@@ -471,7 +505,7 @@
       "summary": "Creates units at a point; they stand in a centred grid 250 world units apart.",
       "example": "spawn X-wing 4 p2 cursor",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Space battles only. At most 50 per command. Known bug: ships made this way in a skirmish battle may be invisible."
+      "limits": "Space battles only. At most 50 per command. Any faction's unit type can be spawned for any faction, and it is drawn."
     },
     {
       "scope": "battle",
@@ -485,7 +519,7 @@
           "name": "target",
           "optional": true,
           "default": "sel",
-          "text": "A unit id you can see, or `sel` for the selection."
+          "text": "A unit id (the suggestions read `id Name (Faction)`; `selected` lists the selected ones), or `sel` for every selected unit."
         },
         {
           "name": "-silent",
@@ -497,14 +531,13 @@
       "summary": "Destroys a unit so that it dies as in combat; `-silent` removes it with no death.",
       "example": "kill sel -silent",
       "record": "Journaled as a cheat command; replays repeat it exactly.",
-      "limits": "Only units you can see."
+      "limits": "Only units you can see. The echo names each unit it took."
     },
     {
       "scope": "battle",
       "name": "reveal",
       "aliases": [
         "fow",
-        "viewall",
         "RevealAll"
       ],
       "verb": 103,
@@ -514,12 +547,114 @@
           "optional": true,
           "default": "me",
           "text": "Faction: `me`, `p<N>` or the faction's own name."
+        },
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "on",
+          "text": "`on` (also `true`, `1`) reveals; `off` (also `false`, `0`) puts the faction's own fog back."
         }
       ],
-      "summary": "Reveals the whole map to a faction for the rest of the battle.",
-      "example": "reveal",
-      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "summary": "Reveals the whole map to a faction until `reveal off` puts its own fog back.",
+      "example": "reveal p2 off",
+      "record": "Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly.",
       "limits": "Space and land battles both take it."
+    },
+    {
+      "scope": "battle",
+      "name": "damage",
+      "aliases": [
+        "ObjectsDamaged"
+      ],
+      "verb": 104,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` (also `true`, `1`) lets objects take damage again; `off` (also `false`, `0`) stops all damage. With no word the battle flips the switch itself, in command order; the echo says `toggled`."
+        }
+      ],
+      "summary": "Switches damage to every object on or off for the whole battle; the echo names the new state, or `toggled` when no word was given.",
+      "example": "damage off",
+      "record": "Journaled as a cheat command; replays repeat it exactly. Saves and multiplayer read the same switch off the recorded commands.",
+      "limits": "Space battles only. Takes effect from the tick after the command's own tick for fire and impacts already resolved in that tick. While damage is off nothing takes damage, scripted damage and `kill` included (`kill -silent` still removes)."
+    },
+    {
+      "scope": "battle",
+      "name": "ceasefire",
+      "aliases": [],
+      "verb": 105,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` (also `true`, `1`) holds every weapon of every unit, hardpoints included; `off` (also `false`, `0`) releases them. With no word the battle flips the switch itself, in command order; the echo says `toggled`."
+        }
+      ],
+      "summary": "Stops all weapons firing for the whole battle until switched off again.",
+      "example": "ceasefire on",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space battles only. Takes effect from the tick after the command's own tick for fire and impacts already resolved in that tick; shots already in flight still land."
+    },
+    {
+      "scope": "battle",
+      "name": "victory",
+      "aliases": [],
+      "verb": 106,
+      "args": [
+        {
+          "name": "faction",
+          "optional": false,
+          "default": "",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Removes every object that is hostile to a faction (no deaths, no losses counted) and decides the battle in its favour at once, replacing a countdown that is running.",
+      "example": "victory p1",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space battles only. A squadron goes with all its craft and a carrier with its passengers. The faction must be a playing one."
+    },
+    {
+      "scope": "battle",
+      "name": "endbattle",
+      "aliases": [
+        "endgame"
+      ],
+      "verb": 107,
+      "args": [
+        {
+          "name": "faction",
+          "optional": true,
+          "default": "me",
+          "text": "Faction: `me`, `p<N>` or the faction's own name."
+        }
+      ],
+      "summary": "Ends the battle at once in favour of a faction; nothing is removed.",
+      "example": "endbattle p2",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space battles only. Retail reads a number as the winning side and defaults to side 0; this takes the faction you name and defaults to you."
+    },
+    {
+      "scope": "battle",
+      "name": "remove",
+      "aliases": [
+        "removeunit"
+      ],
+      "verb": 108,
+      "args": [
+        {
+          "name": "type",
+          "optional": false,
+          "default": "",
+          "text": "A unit type: the name or the text the suggestions show."
+        }
+      ],
+      "summary": "Removes the first object of a type, whoever owns it and whether or not you can see it, with no death. One object per command.",
+      "example": "remove stormtrooper",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Space battles only. Lowest unit id first, by the object's original type (a deployed variant counts as the type it was bought as); a squadron goes with all its craft, a carrier with its passengers, and the last craft of a squadron takes its container. Only types you can also spawn are named."
     },
     {
       "scope": "battle",
@@ -540,6 +675,17 @@
       "example": "speed 2",
       "record": "Presentation only: nothing is recorded as a cheat. In multiplayer it is the shared speed request.",
       "limits": "No 4x step in multiplayer."
+    },
+    {
+      "scope": "battle",
+      "name": "selected",
+      "aliases": [],
+      "verb": null,
+      "args": [],
+      "summary": "Lists the selected units: id, name, faction and health.",
+      "example": "selected",
+      "record": "Local command: nothing is sent to the game, so nothing is recorded or saved.",
+      "limits": "Only units you can see."
     },
     {
       "scope": "galactic",
@@ -576,6 +722,44 @@
       "example": "victory p1",
       "record": "Journaled as a cheat command; replays and saves repeat it.",
       "limits": "Refused if a winner is pending; does not stop a playing movie."
+    }
+  ],
+  "retail_aliases": [
+    "?",
+    "$",
+    "TechLevel",
+    "RevealAll",
+    "ObjectsDamaged",
+    "endgame",
+    "removeunit"
+  ],
+  "planned_ai_commands": [
+    {
+      "name": "ai log",
+      "retail_alias": "AILogStyle",
+      "status": "planned"
+    },
+    {
+      "name": "ai filter",
+      "retail_alias": "AIFF",
+      "status": "planned"
+    },
+    {
+      "name": "ai view",
+      "retail_alias": "AID",
+      "status": "planned"
+    },
+    {
+      "name": "ai suspend",
+      "retail_alias": "SuspendAI",
+      "status": "planned",
+      "follow_up": 9202
+    },
+    {
+      "name": "ai perception",
+      "retail_alias": "DisplayPerception",
+      "status": "planned",
+      "follow_up": 9202
     }
   ]
 }

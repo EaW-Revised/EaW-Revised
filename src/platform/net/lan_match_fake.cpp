@@ -1,3 +1,5 @@
+#include <array>
+#include <string_view>
 #include <atomic>
 #include "lan_match.hpp"
 #include <utility>
@@ -120,6 +122,7 @@ class FakeLanMatch final : public LanMatch {
 public:
     explicit FakeLanMatch(std::string_view state) {
         online_nine_ = state == "online-nine";
+        roster_left_ = state == "roster_left"; // fixture: the second seat has left (a durable departed seat in the roster)
         view_.phase = LanPhase::setup;
         view_.connected = true;
         view_.start_enabled = true;
@@ -127,6 +130,7 @@ public:
         if (state == "host_waiting") { view_.phase = LanPhase::connecting; view_.connected = view_.start_enabled = false; }
         else if (state == "paused") { view_.phase = LanPhase::running; view_.clock_paused = true;
             view_.pause_actor = sim::SeatId{2}; view_.pause_name = "Leia"; pause_fixture_ = true; fixture_hold_after_ = 2; }
+        else if (state == "roster_left") { view_.phase = LanPhase::running; view_.human_owners = {1, 2, 3}; }
         else if (state == "joined") { view_.host = false; view_.read_only = true; view_.start_enabled = false; }
         else if (state == "review") { view_.host = false; view_.read_only = true; view_.start_enabled = false; view_.accept_enabled = true;
             view_.setup_summary = "Host setup: Coruscant\nSeed 42 | Victory: eliminate opponents | Credits 10000 | Tech 1/5\nHeroes on | Superweapons on | Starting units on | Base on | Events off\nSlot 1 Rebel Human | Team 1 | Red | Fleet: X-Wing\nSlot 2 Empire Human | Team 2 | Blue | Fleet: TIE Fighter\nSlot 3 Rebel AI | Team 1 | Green | Fleet: Z-95\nBuild: presentation fixture\nContent: fixture identity"; }
@@ -169,9 +173,28 @@ public:
             view_.host = state != "result_join";
         }
         else if (state == "loss") { view_.phase = LanPhase::ended; view_.victory = false; }
+        rebuild_roster();
+    }
+    void rebuild_roster() {
+        // Harness roster: fixed names, two per team, a measured ping on every remote seat.
+        // Test data only; a real session publishes the room's own names.
+        constexpr std::array<std::string_view, 8> names{"Dax", "Mira", "Torvald", "Ilse", "Quill", "Bastien", "Okonkwo", "Vesper"};
+        view_.roster.clear();
+        for (std::size_t index = 0; index < view_.human_owners.size(); ++index) {
+            LanRosterSeat row;
+            row.player = view_.human_owners[index];
+            row.name = std::string(names[index % names.size()]);
+            row.faction = index % 2 == 0 ? "Rebel" : "Empire"; // the faction names of the faction data
+            row.team = static_cast<std::uint32_t>(index % 2 + 1);
+            row.local = index == view_.seat;
+            row.departed = roster_left_ && index == 1;
+            if (!row.local && !row.departed) row.rtt_ms = 20.0 + 11.0 * static_cast<double>(index);
+            view_.roster.push_back(std::move(row));
+        }
     }
     void configure_seats(std::vector<sim::tactical::PlayerId> owners) override {
         view_.human_owners = std::move(owners);
+        rebuild_roster();
         view_.connected_seats = view_.connected ? static_cast<std::uint32_t>(view_.human_owners.size()) : 1U;
         if (online_nine_) {
             view_.online_capacity = static_cast<std::uint32_t>(view_.human_owners.size());
@@ -249,6 +272,7 @@ private:
     std::optional<skirmish::FixtureOptions> offered_;
     bool failed_driver_{};
     bool pause_fixture_{};
+    bool roster_left_{};
     std::atomic_bool fixture_paused_{false};
     std::atomic_int fixture_hold_after_{};
     bool online_nine_{};

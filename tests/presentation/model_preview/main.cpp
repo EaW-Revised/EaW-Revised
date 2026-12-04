@@ -504,6 +504,16 @@ void test_unit_preview() {
     const auto surfaces = preview::unit_surfaces(model, levels);
     expect(surfaces.size() == 2 && surfaces[0].mesh == 1 && surfaces[1].mesh == 2, "untagged and matching meshes are drawn");
     expect(preview::unit_levels(model, 0).lod == 0 && preview::unit_levels(model, 7).lod == 1, "a requested LOD is clamped");
+    auto alternates = model;
+    alternates.meshes.push_back(mesh("Shell_ALT1_LOD0", 0, submesh("MeshGloss.fx", "b.dds", low, high), low, high));
+    const auto low_detail = preview::unit_levels(alternates, std::nullopt, 0.0F);
+    const auto intact = preview::unit_surfaces(alternates, low_detail);
+    expect(intact.size() == 2 && intact[0].mesh == 0 && intact[1].mesh == 2,
+           "mesh detail keeps untagged art and respects the selected ALT");
+    auto alternate = low_detail;
+    alternate.alt = 1;
+    const auto changed = preview::unit_surfaces(alternates, alternate);
+    expect(changed.size() == 3 && changed.back().mesh == 3, "an explicitly selected ALT remains available");
     std::vector<eawr::presentation::animation::BonePose> pose(2);
     for (auto& bone : pose) {
         bone.model_asset = {1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};

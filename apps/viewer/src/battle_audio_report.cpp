@@ -1,8 +1,10 @@
 #include "eawr/core/json_text.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "battle_audio.hpp"
+#include "audio_buses.hpp"
 #include "audio_output.hpp"
 
+#include "eawr/presentation/audio/voice_gain.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/skirmish/start.hpp"
 
@@ -44,6 +46,16 @@ void BattleAudio::Spread::add(const double value) {
     high = count == 0 ? value : std::max(high, value);
     sum += value;
     ++count;
+}
+
+void BattleAudio::update_voice_gain() {
+    const double dt = voice_gain_started_ ? std::max(0.0, clock_ - voice_gain_clock_) : 0.0;
+    voice_gain_started_ = true;
+    voice_gain_clock_ = clock_;
+    std::size_t live = 0;
+    for (std::size_t voice = 0; voice < voice_states_.size() && voices_.in_3d_pool(voice); ++voice) live += voice_states_[voice].started ? 1U : 0U;
+    voice_gain_db_ = audio::voice_gain::smooth_db(voice_gain_db_, audio::voice_gain::target_db(static_cast<double>(live)), dt);
+    audio_buses::set_voice_gain_db(voice_gain_db_);
 }
 
 void BattleAudio::meter_buses() {
@@ -219,6 +231,7 @@ void BattleAudio::write_report(std::ostream& output) const {
     std::size_t preloaded_index = 0;
     for (const auto& name : preloaded_samples_) output << (preloaded_index++ ? ", " : "") << json(name);
     output << "]";
+    output << ", \"script_sound_queue_drops\": " << script_sound_drops_;
     output << ", \"synchronous_runtime_loads\": " << synchronous_runtime_loads_;
     std::vector<double> publish_ms, runtime_publish_ms;
     for (const auto& row : audio_load_rows_) {

@@ -89,6 +89,19 @@ Ref<Font> FontProvider::font(const model::ResolvedFont& resolved, const bool bol
     return ThemeDB::get_singleton()->get_fallback_font();
 }
 
+Ref<FontFile> FontProvider::command_file(const model::CachedFace& cached) const {
+    PackedByteArray bytes;
+    bytes.resize(static_cast<int64_t>(cached.bytes.size()));
+    std::memcpy(bytes.ptrw(), cached.bytes.data(), cached.bytes.size());
+    Ref<FontFile> file;
+    file.instantiate();
+    file->set_data(bytes);
+    file->set_hinting(TextServer::HINTING_NORMAL);
+    file->set_subpixel_positioning(TextServer::SUBPIXEL_POSITIONING_DISABLED);
+    file->set_keep_rounding_remainders(false);
+    return file;
+}
+
 Ref<Font> FontProvider::command_font(const model::ResolvedFont& resolved, const int pixels) {
     const auto key = resolved.face + ":command:" + std::to_string(pixels);
     if (const auto found = command_fonts_.find(key); found != command_fonts_.end()) return found->second;
@@ -96,15 +109,7 @@ Ref<Font> FontProvider::command_font(const model::ResolvedFont& resolved, const 
     float embolden = 0.0F;
     if (resolved.source == model::FaceSource::cache) {
         if (const auto* cached = cache_.find(resolved.face)) {
-            PackedByteArray bytes;
-            bytes.resize(static_cast<int64_t>(cached->bytes.size()));
-            std::memcpy(bytes.ptrw(), cached->bytes.data(), cached->bytes.size());
-            Ref<FontFile> file;
-            file.instantiate();
-            file->set_data(bytes);
-            file->set_hinting(TextServer::HINTING_NORMAL);
-            file->set_subpixel_positioning(TextServer::SUBPIXEL_POSITIONING_DISABLED);
-            file->set_keep_rounding_remainders(false);
+            Ref<FontFile> file = command_file(*cached);
             // GHUD-S66 approximation: retain an already heavy authored face;
             // add one device pixel for lighter faces. FreeType's variation
             // strength is size/16, so this does not grow with resolution.
@@ -125,6 +130,41 @@ Ref<Font> FontProvider::command_font(const model::ResolvedFont& resolved, const 
     variation->set_opentype_features(features);
     command_fonts_.emplace(key, variation);
     return variation;
+}
+
+RetailText FontProvider::retail_text(const model::ResolvedFont& resolved, const int pixels) {
+    const auto key = resolved.face + ":retail:" + std::to_string(pixels);
+    if (const auto found = retail_texts_.find(key); found != retail_texts_.end()) return found->second;
+    RetailText result;
+    Ref<Font> base = font(resolved, true);
+    if (resolved.source == model::FaceSource::cache) {
+        if (const auto* cached = cache_.find(resolved.face)) {
+            Ref<FontFile> file = command_file(*cached);
+            // A lighter face is thickened by drawing it twice (the original's bold request smears the glyph one pixel
+            // to the right and adds a pixel to the advance); a heavy authored face is kept as it is.
+            result.smear = file->get_font_weight() < 600 && pixels > 0;
+            base = file;
+        }
+    }
+    Ref<FontVariation> variation;
+    variation.instantiate();
+    variation->set_base_font(base);
+    if (result.smear) variation->set_spacing(TextServer::SPACING_GLYPH, 1);
+    Dictionary features;
+    features["kern"] = 0;
+    features["liga"] = 0;
+    variation->set_opentype_features(features);
+    result.font = variation;
+    retail_texts_.emplace(key, result);
+    return result;
+}
+
+void draw_retail_text(CanvasItem& item, const RetailText& retail, const int pixels, const String& text,
+                      const Vector2 baseline, const Color& ink, const bool outline, const Color& outline_colour) {
+    if (retail.font.is_null() || pixels <= 0 || text.is_empty()) return;
+    for (const model::TextPass& pass : model::text_passes(outline, retail.smear))
+        retail.font->draw_string(item.get_canvas_item(), baseline + Vector2(static_cast<float>(pass.dx), static_cast<float>(pass.dy)),
+            text, HORIZONTAL_ALIGNMENT_LEFT, -1, pixels, pass.outline ? outline_colour : ink);
 }
 
 } // namespace eawr::presentation::godot_backend

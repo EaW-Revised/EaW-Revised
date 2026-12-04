@@ -37,6 +37,7 @@ void Adapter::cancel() noexcept {
     pressed_.clear();
     hold_.end();
     pointer_valid_ = false;
+    left_down_ = right_down_ = both_rotating_ = false;
     clear_pending();
     ++counters_.cancellations;
 }
@@ -52,11 +53,37 @@ void Adapter::clear_pending() noexcept {
     pan_motion_y_ = 0.0F;
     grab_travel_x_ = 0.0F;
     grab_travel_y_ = 0.0F;
+    push_x_ = 0.0F;
+    push_y_ = 0.0F;
     reset_requests_ = 0U;
     view_reset_requests_ = 0U;
     free_toggle_requests_ = 0U;
     free_look_yaw_units_ = 0.0F;
     free_look_pitch_units_ = 0.0F;
+}
+
+camera::ControlId Adapter::control_id(const PhysicalControl& physical, const std::size_t index) noexcept {
+    if (physical.device == Device::mouse_button
+        && (physical.code == mouse_code::left || physical.code == mouse_code::right)) {
+        return static_cast<camera::ControlId>(0x10000U + physical.code);
+    }
+    return static_cast<camera::ControlId>(index + 1U);
+}
+
+void Adapter::set_mouse_options(const MouseOptions& options) noexcept {
+    MouseOptions next = options;
+    next.scroll_scale = std::isfinite(next.scroll_scale) ? std::max(next.scroll_scale, min_scroll_scale) : 1.0F;
+    if (next == mouse_) return;
+    mouse_ = next;
+    cancel();
+}
+
+void Adapter::release_borrowed(const std::uint32_t code) noexcept {
+    const auto held = pressed_.find(PhysicalControl{Device::mouse_button, code});
+    if (held == pressed_.end()) return;
+    static_cast<void>(reducer_.process(camera::Event{control_id(held->first, held->second),
+        static_cast<camera::ActionId>(table_->bindings[held->second].action), camera::EventType::release}));
+    pressed_.erase(held);
 }
 
 void Adapter::sample_pointer(const float x, const float y) noexcept {
@@ -74,11 +101,14 @@ void Adapter::pointer_left() {
         }
         // Releasing a control this adapter pressed cannot be refused.
         static_cast<void>(reducer_.process(camera::Event{
-            static_cast<camera::ControlId>(held->second + 1U),
+            control_id(held->first, held->second),
             static_cast<camera::ActionId>(table_->bindings[held->second].action),
             camera::EventType::release}));
         held = pressed_.erase(held);
     }
+    left_down_ = right_down_ = both_rotating_ = false;
+    push_x_ = 0.0F;
+    push_y_ = 0.0F;
     rotate_units_ = 0.0F;
     orbit_pitch_units_ = 0.0F;
     translate_x_ = 0.0F;
@@ -196,65 +226,19 @@ std::optional<std::size_t> Adapter::find_binding(
     return std::nullopt;
 }
 
-core::Result<void> Adapter::handle_button(const Device device, const RawEvent& event) {
-    const PhysicalControl physical{device, event.code};
-    const auto held = pressed_.find(physical);
-    if (!event.pressed) {
-        // A release always resolves against what was pressed, whatever the
-        // modifiers are now. A release with nothing pressed is inert.
-        if (held == pressed_.end()) return core::Result<void>::success();
-        const Binding& binding = table_->bindings[held->second];
-        const auto released = reducer_.process(camera::Event{
-            static_cast<camera::ControlId>(held->second + 1U),
-            static_cast<camera::ActionId>(binding.action), camera::EventType::release});
-        if (!released) return released;
-        // FoC: a middle release that barely moved, without Ctrl at release,
-        // resets the view. Ctrl is read at release, as in the original.
-        if (table_->click_reset && binding.action == Action::rotate_grab
-            && device == Device::mouse_button && (event.modifiers & modifier::ctrl) == 0U
-            && std::hypot(grab_travel_x_ / viewport_width_, grab_travel_y_ / viewport_height_)
-                <= click_travel_screen_fraction) {
-            ++view_reset_requests_;
-        }
-        if (binding.action == Action::rotate_grab) hold_.end();
-        pressed_.erase(held);
-        ++counters_.routed;
-        return core::Result<void>::success();
-    }
-    if (held != pressed_.end()) {
-        // OS key repeat or a duplicate press: never a new contribution and
-        // never a second pressed-trigger request.
-        const Binding& binding = table_->bindings[held->second];
-        const auto repeated = reducer_.process(camera::Event{
-            static_cast<camera::ControlId>(held->second + 1U),
-            static_cast<camera::ActionId>(binding.action), camera::EventType::repeat});
-        if (!repeated) return repeated;
-        return core::Result<void>::success();
-    }
-    if (event.echo) {
-        // An echo for a control whose press was cancelled is stale.
-        ++counters_.ignored_ineligible;
-        return core::Result<void>::success();
-    }
-    auto index = find_binding(device, event.code, event.modifiers);
-    // Retail reads only Ctrl for the middle-button camera drag: Shift, Alt and Meta do not change it (#5990).
-    if (!index && device == Device::mouse_button && event.code == mouse_code::middle) {
-        index = find_binding(device, event.code, event.modifiers & modifier::ctrl);
-    }
-    if (!index) {
-        ++counters_.ignored_unbound;
-        return core::Result<void>::success();
-    }
-    const Binding& binding = table_->bindings[*index];
+core::Result<void> Adapter::press_binding(
+    const PhysicalControl& physical, const std::size_t index, const RawEvent& event) {
+    const Binding& binding = table_->bindings[index];
     const auto pressed = reducer_.process(camera::Event{
-        static_cast<camera::ControlId>(*index + 1U),
-        static_cast<camera::ActionId>(binding.action), camera::EventType::press});
+        control_id(physical, index), static_cast<camera::ActionId>(binding.action), camera::EventType::press});
     if (!pressed) return pressed;
-    pressed_.emplace(physical, *index);
+    pressed_.emplace(physical, index);
     if (binding.action == Action::rotate_grab) {
         grab_travel_x_ = 0.0F;
         grab_travel_y_ = 0.0F;
-        if (pointer_hold_supported && device == Device::mouse_button && event.has_position) {
+        push_x_ = 0.0F;
+        push_y_ = 0.0F;
+        if (pointer_hold_supported && physical.device == Device::mouse_button && event.has_position) {
             hold_.begin(event.position_x, event.position_y);
         }
     }
@@ -265,6 +249,95 @@ core::Result<void> Adapter::handle_button(const Device device, const RawEvent& e
     }
     ++counters_.routed;
     return core::Result<void>::success();
+}
+
+core::Result<void> Adapter::handle_button(const Device device, const RawEvent& event) {
+    const PhysicalControl physical{device, event.code};
+    // #9031: the left and right buttons are tracked for the both-buttons rotate; the button mask the host supplies keeps a
+    // press the UI consumed from leaving a stale "held".
+    const bool side = device == Device::mouse_button && context_ != Context::free
+        && (event.code == mouse_code::left || event.code == mouse_code::right);
+    const bool both_before = both_rotating_;
+    if (side) {
+        if (event.has_buttons) {
+            left_down_ = (event.buttons & button_bit_left) != 0U;
+            right_down_ = (event.buttons & button_bit_right) != 0U;
+        }
+        (event.code == mouse_code::left ? left_down_ : right_down_) = event.pressed;
+        both_rotating_ = both_buttons_turn(mouse_, left_down_, right_down_);
+    }
+    const auto held = pressed_.find(physical);
+    if (!event.pressed) {
+        // A release always resolves against what was pressed, whatever the
+        // modifiers are now. A release with nothing pressed is inert.
+        if (side && both_before && !both_rotating_ && event.code == mouse_code::right) {
+            release_borrowed(mouse_code::left); // the turn ends with either button; the left drag is not a scroll
+        }
+        if (held == pressed_.end()) return core::Result<void>::success();
+        const Binding& binding = table_->bindings[held->second];
+        const auto released = reducer_.process(camera::Event{
+            control_id(physical, held->second),
+            static_cast<camera::ActionId>(binding.action), camera::EventType::release});
+        if (!released) return released;
+        // FoC: a middle release that barely moved, without Ctrl at release,
+        // resets the view. Ctrl is read at release, as in the original.
+        // #9031: only the middle button's click resets; a right click that scrolled is an order, not a reset.
+        if (table_->click_reset && binding.action == Action::rotate_grab
+            && device == Device::mouse_button && event.code == mouse_code::middle
+            && (event.modifiers & modifier::ctrl) == 0U
+            && std::hypot(grab_travel_x_ / viewport_width_, grab_travel_y_ / viewport_height_)
+                <= click_travel_screen_fraction) {
+            ++view_reset_requests_;
+        }
+        if (binding.action == Action::rotate_grab) {
+            hold_.end();
+            push_x_ = 0.0F;
+            push_y_ = 0.0F;
+        }
+        pressed_.erase(held);
+        ++counters_.routed;
+        return core::Result<void>::success();
+    }
+    if (held != pressed_.end()) {
+        // OS key repeat or a duplicate press: never a new contribution and
+        // never a second pressed-trigger request.
+        const Binding& binding = table_->bindings[held->second];
+        const auto repeated = reducer_.process(camera::Event{
+            control_id(physical, held->second),
+            static_cast<camera::ActionId>(binding.action), camera::EventType::repeat});
+        if (!repeated) return repeated;
+        return core::Result<void>::success();
+    }
+    if (event.echo) {
+        // An echo for a control whose press was cancelled is stale.
+        ++counters_.ignored_ineligible;
+        return core::Result<void>::success();
+    }
+    std::optional<std::size_t> index;
+    if (side) {
+        // #9031: the left and right buttons are camera controls only through the two options. Both held (when on) turns the
+        // view as Ctrl plus the middle drag does; the right button alone (when on) scrolls as the middle drag does.
+        const auto turn = find_binding(Device::mouse_button, mouse_code::middle, modifier::ctrl);
+        const auto scroll = find_binding(Device::mouse_button, mouse_code::middle, 0U);
+        if (both_rotating_ && turn) {
+            const PhysicalControl left{Device::mouse_button, mouse_code::left};
+            if (pressed_.find(left) == pressed_.end()) {
+                if (auto begun = press_binding(left, *turn, event); !begun) return begun;
+            }
+        }
+        if (event.code == mouse_code::right && right_button_scrolls(mouse_)) index = scroll;
+    } else {
+        index = find_binding(device, event.code, event.modifiers);
+        // Retail reads only Ctrl for the middle-button camera drag: Shift, Alt and Meta do not change it (#5990).
+        if (!index && device == Device::mouse_button && event.code == mouse_code::middle) {
+            index = find_binding(device, event.code, event.modifiers & modifier::ctrl);
+        }
+    }
+    if (!index) {
+        if (!side) ++counters_.ignored_unbound;
+        return core::Result<void>::success();
+    }
+    return press_binding(physical, *index, event);
 }
 
 core::Result<void> Adapter::handle(const RawEvent& event) {
@@ -317,6 +390,14 @@ core::Result<void> Adapter::handle(const RawEvent& event) {
             pointer_y_ = event.position_y;
             pointer_valid_ = true;
         }
+        if (event.has_buttons && context_ != Context::free) {
+            left_down_ = (event.buttons & button_bit_left) != 0U;
+            right_down_ = (event.buttons & button_bit_right) != 0U;
+            if (both_rotating_ && !both_buttons_turn(mouse_, left_down_, right_down_)) {
+                both_rotating_ = false; // a release the host never delivered ends the turn
+                release_borrowed(mouse_code::left);
+            }
+        }
         // #5990: while the pointer is held the drag is the position's distance
         // from where it was last known, not Godot's relative (see PointerHold).
         float relative_x = event.relative_x;
@@ -342,7 +423,9 @@ core::Result<void> Adapter::handle(const RawEvent& event) {
         const auto route_axis = [&](const std::uint32_t axis, const float relative) {
             // While a grab is held only Ctrl picks translate or rotate; Shift, Alt and Meta are ignored (#5990).
             const auto index = find_binding(Device::mouse_motion, axis,
-                rotating ? static_cast<std::uint8_t>(event.modifiers & modifier::ctrl) : event.modifiers);
+                rotating ? static_cast<std::uint8_t>((event.modifiers & modifier::ctrl)
+                                                     | (both_rotating_ ? modifier::ctrl : 0U))
+                         : event.modifiers);
             if (!index) return;
             const Binding& binding = table_->bindings[*index];
             if (binding.action == Action::rotate && rotating) {
@@ -352,12 +435,20 @@ core::Result<void> Adapter::handle(const RawEvent& event) {
                 orbit_pitch_units_ += binding.scale * relative;
                 routed = true;
             } else if (binding.action == Action::translate_x && rotating) {
-                translate_x_ += binding.scale * relative;
-                translate_events_.push_back({rotate_units_, binding.scale * relative, 0.0F});
+                if (!scroll_is_push(mouse_)) {
+                    translate_x_ += binding.scale * relative;
+                    translate_events_.push_back({rotate_units_, binding.scale * relative, 0.0F});
+                } else {
+                    push_x_ += relative; // #9031: the push is the pointer's distance from the press
+                }
                 routed = true;
             } else if (binding.action == Action::translate_y && rotating) {
-                translate_y_ += binding.scale * relative;
-                translate_events_.push_back({rotate_units_, 0.0F, binding.scale * relative});
+                if (!scroll_is_push(mouse_)) {
+                    translate_y_ += binding.scale * relative;
+                    translate_events_.push_back({rotate_units_, 0.0F, binding.scale * relative});
+                } else {
+                    push_y_ += relative;
+                }
                 routed = true;
             } else if (binding.action == Action::pan_motion_x && panning) {
                 pan_motion_x_ += binding.scale * relative;
@@ -395,26 +486,37 @@ core::Result<StepIntent> Adapter::take_step(const camera::Constants& constants) 
         return reducer_.is_held(static_cast<camera::ActionId>(action)) ? 1.0F : 0.0F;
     };
     // Opposing actions cancel; apply_pan normalises the final vector once.
-    intent.pan_x = held(Action::pan_right) - held(Action::pan_left);
-    intent.pan_y = held(Action::pan_forward) - held(Action::pan_back);
+    // A held key is the original's full-penetration request (a fraction of the maximum speed; fullscreen: the midpoint).
+    const float key_fraction = camera::held_key_speed_fraction(constants, mouse_.fullscreen);
+    intent.pan_x = (held(Action::pan_right) - held(Action::pan_left)) * key_fraction;
+    intent.pan_y = (held(Action::pan_forward) - held(Action::pan_back)) * key_fraction;
     // Pointer pan is a drag displacement in viewport heights, not a velocity:
     // pixels per frame already scale with the frame time. Eligibility
     // guarantees a nonzero viewport.
     intent.drag_x = pan_motion_x_ / viewport_height_;
     intent.drag_y = pan_motion_y_ / viewport_height_;
     intent.push_scroll = held(Action::push_scroll) > 0.0F;
+    // #9031: a non-absolute scroll grab pushes by the pointer's distance from the press beyond a dead region (WGUI-140: 5 x
+    // Tactical_Edge_Scroll_Region), full push at the off-screen region further out, with the push modifier.
+    if (context_ != Context::free && scroll_is_push(mouse_) && !both_rotating_
+        && reducer_.is_held(static_cast<camera::ActionId>(Action::rotate_grab))) {
+        const auto push = push_scroll_from_displacement(push_x_, push_y_, constants);
+        intent.push_x = push.x;
+        intent.push_y = push.y;
+        if (intent.push_x != 0.0F || intent.push_y != 0.0F) intent.push_scroll = true;
+    }
     intent.free_move_x = held(Action::free_move_right) - held(Action::free_move_left);
     intent.free_move_y = held(Action::free_rise) - held(Action::free_descend);
     intent.free_move_z = held(Action::free_move_forward) - held(Action::free_move_back);
     // Edge scrolling is a tactical pan; free flight never edge scrolls.
     // A held pointer is the drag's, not an edge: no edge sample while it holds.
     if (context_ != Context::free && table_->edge_scroll && pointer_valid_ && !hold_.active()) {
-        auto edge = camera::edge_scroll(
-            constants, pointer_x_, pointer_y_, viewport_width_, viewport_height_);
+        auto edge = camera::edge_scroll_speed(
+            constants, pointer_x_, pointer_y_, viewport_width_, viewport_height_, mouse_.fullscreen);
         if (!edge) return core::Result<StepIntent>::failure(edge.error());
         // Edge axes are screen pixels (+y down); pan +y is up the screen.
-        if (intent.pan_x == 0.0F) intent.pan_x = static_cast<float>(edge.value().axis_x);
-        if (intent.pan_y == 0.0F) intent.pan_y = -static_cast<float>(edge.value().axis_y);
+        if (intent.pan_x == 0.0F) intent.pan_x = edge.value().x;
+        if (intent.pan_y == 0.0F) intent.pan_y = -edge.value().y;
     }
     intent.zoom_detents = zoom_detents_;
     // FoC mouse units: screen fractions (x of the width, y of the height)
@@ -452,9 +554,13 @@ core::Result<StepIntent> Adapter::take_step(const camera::Constants& constants) 
     // The grab travel belongs to the held grab, not to this step.
     const float travel_x = grab_travel_x_;
     const float travel_y = grab_travel_y_;
+    const float push_x = push_x_;
+    const float push_y = push_y_;
     clear_pending();
     grab_travel_x_ = travel_x;
     grab_travel_y_ = travel_y;
+    push_x_ = push_x; // the push is a displacement from the press: it lasts as long as the grab
+    push_y_ = push_y;
     return core::Result<StepIntent>::success(intent);
 }
 

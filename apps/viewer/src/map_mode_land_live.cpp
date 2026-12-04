@@ -3,6 +3,9 @@
 #include "land_battle_scene.hpp"
 #include "battle_effects.hpp"
 #include "frame_timer.hpp"
+#include "eawr/presentation/particles/map_attachment_owner.hpp"
+#include "eawr/skirmish/land_flag.hpp"
+#include "eawr/presentation/ui/skirmish_setup.hpp"
 #include <godot_cpp/classes/viewport.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -26,6 +29,8 @@ void MapMode::State::install_land_move_trace_log() { sim::tactical::set_land_mov
 
 bool MapMode::State::ready_land_session(Node3D& host, const assets::Map& map) {
     if (live_session) return true;
+    if (!skirmish::land_session_allowed(static_cast<bool>(options.borrowed_battle)))
+        return fail_ready(std::string(presentation::ui::setup_notice(presentation::ui::SetupNotice::land_not_built)));
     live_options.land = true;
     live_options.real_time = options.interactive;
     live_options.warmup_frames = options.warmup_frames;
@@ -93,13 +98,21 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     live_session->set_pose_workers(particle_workers.get());
     live_session->prepare_land_models(*filesystem, *catalog);
     // #5835 PR1: the land shots, hits and ground impacts. Presentation only: it reads the published snapshots
-    // (combat events and projectiles) and never feeds the session. Model projectiles and muzzle bones stay with
-    // later PRs (muzzles use the member origin until land bone poses exist).
+    // (combat events and projectiles), including the launch position chosen by the weapon service.
     battle_effects = std::make_unique<BattleEffects>(host, *filesystem, *catalog);
     battle_effects->set_workers(particle_workers.get());
     if (auto detail = battle_effects->set_particle_detail(live_options.particle_detail); !detail)
         return fail_ready(core::format_diagnostic(detail.error()));
     battle_effects->collect_axis_diagnostics(!options.report_path.empty());
+    battle_effects->set_land_muzzle_lookup([this](sim::EntityId shooter, std::uint32_t bone,
+        const sim::tactical::TacticalSnapshot* birth) -> std::optional<particles::Vec3> {
+        const auto root = birth ? live_session->land_birth_pose(shooter, *birth) : std::nullopt;
+        if (birth && !root) return std::nullopt;
+        const auto posed = land_population->live_bone_frame(shooter, bone, {}, root ? &*root : nullptr);
+        // The muzzle marker can hide its attached geometry while its transform still places the shot.
+        if (!posed) return std::nullopt;
+        return particles::source_emitter_frame(posed->transform).origin;
+    });
     battle_effects->prepare(*live_session->tables(), *live_session->effects_combat());
     // The land session feeds the projectile observer (fog and visibility of each shot) and the model projectile pool
     // the way a space session does: without this call no land shot ever gets a visibility entry, so every flying shot
@@ -107,12 +120,14 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     live_session->attach_projectile_models(*battle_effects);
     SpacePopulation::Options population;
     population.map_sha256 = map_hash; population.catalog = &*catalog;
+    population.mesh_detail = mesh_detail;
     population.policy = policy; population.shadows = shadows;
     population.environment_source = environment_choice;
     const auto scene_environment = SpacePopulation::environment(map, environment_choice, error);
     if (!scene_environment) return fail_ready(error);
     population.environment = *scene_environment;
     population.animation_frames = options.particle_frames; population.live_clock = true;
+    population.team_colour = [](const scene::Placement& placement) { return placement.team_colour; };
     population.placed_ships = live_session->placed_ships();
     land_population = std::make_unique<LandBattleScene>(std::move(population), live_session->land_terrain());
     live_session->trace_frames(perf_trace.has_value());
@@ -183,10 +198,10 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     if (!options.report_path.empty() && land_clip_tick != tick) {
         land_clip_tick = tick;
         for (const auto& unit : live_session->visible_units()) {
-            const auto clip = live_session->land_animation_type(unit.entity);
+            const auto clip = live_session->land_animation_sample(unit.entity);
             if (!clip) continue;
-            if (*clip == eawr::presentation::animation::clip_types::attack) ++land_attack_samples;
-            else if (*clip == eawr::presentation::animation::clip_types::attack_idle) ++land_attack_idle_samples;
+            if (clip->type == eawr::presentation::animation::clip_types::attack) ++land_attack_samples;
+            else if (clip->type == eawr::presentation::animation::clip_types::attack_idle) ++land_attack_idle_samples;
         }
     }
     if (!options.report_path.empty() && land_trace_tick != tick && land_pose_trace.size() < 8192) {
@@ -205,13 +220,37 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                 << unit.position[0] << ',' << unit.position[1] << ',' << unit.position[2] << "],\"yaw\":" << unit.yaw
                 << ",\"drawn\":" << (land_population->live_ship_drawn(unit.ship) ? "true" : "false")
                 << ",\"clip_type\":";
-            if (const auto clip = live_session->land_animation_type(unit.entity)) row << *clip;
+            if (const auto clip = live_session->land_animation_sample(unit.entity))
+                row << clip->type << ",\"clip_rate\":" << clip->rate << ",\"clip_position_1024\":" << clip->position;
             else row << "null";
             row << ",\"ground_height\":";
             if (height) row << static_cast<double>(height->raw()) / static_cast<double>(sim::math::Fixed::scale);
             else row << "null";
             row << '}';
             land_pose_trace.push_back(row.str());
+        }
+    }
+    // #7192: the simulation's pads and capture points (owner, capture progress and target) beside whether the view holds a
+    // model slot for each, every 30 ticks, so a live run shows a capture reaching the view or a point the view never draws.
+    if (!options.report_path.empty() && tick % 30 == 0 && land_pad_trace_tick != tick && land_pad_trace.size() < 16384
+        && live_session->battle_frame().latest) {
+        land_pad_trace_tick = tick;
+        for (const auto& instance : live_session->battle_frame().latest->instances()) {
+            const auto* pad = live_session->pad_view(instance.entity_id);
+            if (pad == nullptr || land_pad_trace.size() >= 16384) continue;
+            std::ostringstream row;
+            row << "{\"tick\":" << tick << ",\"entity\":" << instance.entity_id << ",\"type\":\""
+                << live_session->unit_type_name(instance.type_id) << "\",\"owner\":" << instance.owner
+                << ",\"target\":" << pad->state.target << ",\"progress\":"
+                << static_cast<double>(pad->state.progress.raw()) / static_cast<double>(sim::math::Fixed::scale)
+                << ",\"slot\":" << (live_session->has_model_slot(instance.entity_id) ? "true" : "false")
+                << ",\"tint\":";
+            if (const auto* tint = live_session->pad_tint(instance.entity_id))
+                row << '[' << (*tint)[0] << ',' << (*tint)[1] << ',' << (*tint)[2] << ']';
+            else row << "null";
+            row << ",\"position\":[" << static_cast<double>(instance.fixed_transform.rows[0][3].raw()) / sim::math::Fixed::scale
+                << ',' << static_cast<double>(instance.fixed_transform.rows[1][3].raw()) / sim::math::Fixed::scale << "]}";
+            land_pad_trace.push_back(row.str());
         }
     }
     if (land_overlay && land_overlay->shown()) {

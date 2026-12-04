@@ -247,6 +247,29 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         }
         return false;
     };
+    // PL-26 (debug build, contrast marshaller weight): with the target contrast met, a type with no contrast value stays
+    // wanted (weight 0) only when its own need is open: a team of the type under its minimum, such a team's TaskForce
+    // under its minimum force or size, or a required category the type has that nothing selected has matched. Otherwise
+    // the type is rejected. A plan-wide unmet minimum of another team does not keep an optional escort team's type in.
+    const auto type_needed = [&](tactical::TypeId type) {
+        const AiType* info = host_->type(type);
+        if (info != nullptr) {
+            for (const std::uint64_t category : plan.required_categories) {
+                if ((info->category_bits & category) == 0) continue;
+                bool matched = false;
+                for (const std::uint64_t bits : tf_categories) matched = matched || (bits & category) != 0;
+                if (!matched) return true;
+            }
+        }
+        for (const Slot& slot : layout) {
+            const TeamDef& team = plan.taskforces[slot.taskforce].teams[slot.team];
+            if (std::find(team.types.begin(), team.types.end(), type) == team.types.end()) continue;
+            if (!team.percentage_based && slot.count < team.min_count) return true;
+            if (tf_force[slot.taskforce] < plan.taskforces[slot.taskforce].minimum_force) return true;
+            if (tf_size[slot.taskforce] < plan.taskforces[slot.taskforce].minimum_size) return true;
+        }
+        return false;
+    };
     const auto type_power = [&](tactical::TypeId id) {
         const AiType* type = host_->type(id);
         return type == nullptr ? Real{} : type->combat_power;
@@ -350,7 +373,7 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                     contrast_index[index] = top_index;
                     if (Real{} < top) top = to_single(top * real(2));
                     if (contrast_met(potential.target_contrast, potential.current_contrast, potential.threshold)) {
-                        if (still_needs()) {
+                        if (type_needed(type)) {
                             contrast_weight = Real{};
                         } else {
                             reject = true;

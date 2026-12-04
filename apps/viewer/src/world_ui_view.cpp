@@ -10,6 +10,7 @@
 #include "eawr/presentation/ui/height_stalks.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/pads.hpp"
+#include "eawr/presentation/ui/tooltip_panel.hpp"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/os.hpp>
@@ -64,6 +65,9 @@ WorldUiView::~WorldUiView() {
     for (const RID& blob : healing_blob_instances_) if (blob.is_valid()) rendering->free_rid(blob);
     for (const RID& circle : circles_) {
         if (circle.is_valid()) rendering->free_rid(circle);
+    }
+    for (const DrapedCircleSlot& slot : draped_circles_) {
+        if (slot.mesh.is_valid()) rendering->free_rid(slot.mesh);
     }
 }
 
@@ -163,7 +167,8 @@ void WorldUiView::draw_owner_name(const Frame& frame) {
     if (owner_gate_.stale(frame.live->roster_policy())) refresh_owner_roster(*frame.live);
     const auto* owner = ui::display_owner(*instance, owner_roster_, seen, enabled, frame.live->controller_policy_enabled());
     if (!owner || tooltip_font_.is_null()) return;
-    const int pixels = ui::font_pixels({tooltip_points_, false, 1.0},
+    // K1202: hover text takes the shared tooltip text factor.
+    const int pixels = ui::tooltip_font_pixels({tooltip_points_, false, 1.0},
         static_cast<std::uint32_t>(frame.viewport[1])).em_height;
     if (pixels != owner_pixels_) {
         owner_pixels_ = pixels;

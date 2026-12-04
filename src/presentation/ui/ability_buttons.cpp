@@ -252,15 +252,19 @@ std::optional<AbilityRequest> ability_click(const AbilityButton& button, const b
     return request;
 }
 
-std::optional<std::uint32_t> ability_hotkey(const PlayerSettings& settings, const KeyChord& chord) noexcept {
-    if (chord.key.empty()) return std::nullopt;
+const KeyMapCommand* ability_hotkey_row(const PlayerSettings& settings, const KeyChord& chord) noexcept {
+    if (chord.key.empty()) return nullptr;
     // #9031: the key map's AB-10 rows, in index order (KM-S5: the lowest index wins when two share a chord).
     for (const KeyMapCommand& row : key_map_commands()) {
         if (row.ab10.empty() || !row.has_consumer()) continue;
         if (effective_key(settings, row) != chord) continue;
-        const std::uint32_t ability = ability_index(row.ab10);
-        if (ability != ability_none) return ability;
+        if (ability_index(row.ab10) != ability_none) return &row;
     }
+    return nullptr;
+}
+
+std::optional<std::uint32_t> ability_hotkey(const PlayerSettings& settings, const KeyChord& chord) noexcept {
+    if (const KeyMapCommand* row = ability_hotkey_row(settings, chord)) return ability_index(row->ab10);
     return std::nullopt;
 }
 

@@ -160,8 +160,9 @@ public:
     [[nodiscard]] core::Result<sim::tactical::TacticalContent> content(const ConflictRecord&) const;
     [[nodiscard]] core::Result<void> decorate_result(const ConflictRecord&,
         const sim::tactical::TacticalSession&, BattleResult&) const;
+    // `globals`: the campaign's GlobalValue link (L-55, #8532); none for a battle outside a campaign registry.
     [[nodiscard]] core::Result<script::foc::PreparedAiSession> prepare_ai(const ConflictRecord&, GalacticParentQuery = {},
-        std::shared_ptr<script::foc::AiJournal> journal = {}) const;
+        std::shared_ptr<script::foc::AiJournal> journal = {}, std::shared_ptr<script::foc::CampaignGlobals> globals = {}) const;
     [[nodiscard]] core::Result<void> bind_game(GameSession&) const;
     // WGCH-126 / WGP-168 (#7357): the queued space battle of an accepted solo space corruption mission, on the choice's
     // own map with that map's placed units. The actor's owner invades, the planet's owner defends, no galactic force
@@ -236,7 +237,9 @@ struct SpaceEntryScriptServices {
 };
 // Keep this pair together for a live child and its restored scripts: both closures
 // refer to the same prepared host. Recreating the pair never re-runs placement.
+// `globals` reads the campaign's GlobalValue link when each child is prepared (GameSession::child_globals, #8532).
 [[nodiscard]] SpaceEntryScriptServices space_entry_script_services(std::shared_ptr<const StockSpaceEntry>, GalacticParentQueryFactory = {},
-    std::shared_ptr<script::foc::AiJournal> journal = {});
+    std::shared_ptr<script::foc::AiJournal> journal = {},
+    std::function<std::shared_ptr<script::foc::CampaignGlobals>()> globals = {});
 
 } // namespace eawr::campaign

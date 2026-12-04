@@ -61,8 +61,10 @@ struct BattlecamChase final {
         // pending the trace/capture recorded in the battlecam walk.
         if (passing) return {{x, -random.between(6.0F, 8.0F) * radius, z},
                              {x, random.between(2.0F, 4.0F) * radius, z}, 4.0F};
-        return {{x, random.between(3.0F, 7.0F) * radius, z},
-                {x, random.between(2.0F, 9.0F) * radius, z}, random.between(2.0F, 4.0F)};
+        // BCAM-10 variant A: the vertical side (above or below the subject's plane) is a random sign, kept for both endpoints.
+        const float vertical = (random.next() & 0x80000000U) != 0U ? 1.0F : -1.0F;
+        return {{x, vertical * random.between(3.0F, 7.0F) * radius, z},
+                {x, vertical * random.between(2.0F, 9.0F) * radius, z}, random.between(2.0F, 4.0F)};
     }
     [[nodiscard]] std::array<float, 3> at(float elapsed) const noexcept {
         const float t = std::clamp(elapsed / duration, 0.0F, 1.0F);

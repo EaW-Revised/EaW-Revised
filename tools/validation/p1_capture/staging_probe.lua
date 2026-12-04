@@ -2118,6 +2118,26 @@ function EaWR_Stage_Service()
 	pcall(EaWR_Stage_Show)
 end
 
+-- #9412: the hero tray's automatic-ability highlight. Two rebel heroes whose automatic abilities are on are
+-- spawned for the local player at the local station; the tray's highlight ring then animates by itself. The
+-- line names the game seconds since the spawn, so every still dates the ring's phase.
+-- Line: "HR t<s since the spawn>".
+function EaWR_Stage_Hero_Ring()
+	local d = EaWR_Stage
+	local now = EaWR_Stage_Now()
+	local localp = Find_Player("local")
+	if not d.ring_staged then
+		local first = EaWR_Stage_Spawn("Home_One", localp)
+		local second = EaWR_Stage_Spawn("Millennium_Falcon", localp)
+		if first and second then
+			d.ring_staged = true
+			d.ring_start = now
+		end
+		return
+	end
+	d.line = "HR t" .. tostring(now - d.ring_start)
+end
+
 function EaWR_Stage_Step()
 	local d = EaWR_Stage
 	-- UFS-37: hold only. The debugger supplies the observation and release;
@@ -2168,6 +2188,8 @@ function EaWR_Stage_Step()
 		EaWR_Stage_Pause()
 	elseif d.scenario == "victory" or d.scenario == "defeat" then
 		EaWR_Stage_Outcome(d.scenario == "victory")
+	elseif d.scenario == "hero_ring" then
+		EaWR_Stage_Hero_Ring()
 	elseif d.scenario == "reticle" then
 		EaWR_Stage_Reticle()
 	elseif d.scenario == "attack_flash" then

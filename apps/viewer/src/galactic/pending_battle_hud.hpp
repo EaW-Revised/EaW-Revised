@@ -19,7 +19,7 @@ struct BuiltPendingBattleHud {
 // its choice buttons: no button art, no button controls, no captions.
 [[nodiscard]] BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs&,
     const data::ui::CommandBarCatalog&, FontProvider&, presentation::ui::HudFaction faction,
-    godot::Vector2 size, bool single, bool passive,
+    godot::Vector2 size, bool single, bool passive, bool join,
     const std::function<godot::Ref<godot::Texture2D>(std::string_view)>& texture,
     const std::function<godot::Ref<godot::Texture2D>(std::string_view)>& shell_texture,
     const std::function<std::string(std::string_view)>& text,

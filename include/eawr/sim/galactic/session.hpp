@@ -63,7 +63,7 @@ enum class StateSection : std::uint16_t {
     history = 22, // GREF-24..26: session-owned per-player chart archives
 };
 inline constexpr std::size_t state_section_count = 23;
-inline constexpr std::string_view state_encoding_name = "eawr-galactic-state-v14";
+inline constexpr std::string_view state_encoding_name = "eawr-galactic-state-v15";
 
 struct GalacticTick {
     std::uint64_t completed_tick{};
@@ -107,6 +107,11 @@ struct GalacticTick {
 // must be active and seated in the player that owns what the command names); per-object work runs in partitioned phases over copied inputs with an
 // ordered serial commit (ADR-009), so 1, 2, 4 or 8 workers and any storage order give the same
 // hashes. One tick is one FoC logical frame, 1/30 s of galactic time (ADR-013).
+// #8449: how long a multiplayer child battle waits at tick zero for every human seat's battle view to load (session ticks,
+// 10 minutes). A project choice with no retail counterpart (docs/multiplayer-readiness.md). At the deadline the battle starts
+// without the seats that are not ready; their peers' viewers leave the battle view when it has already ended (#9068).
+inline constexpr std::uint64_t battle_ready_timeout_ticks = 10ULL * 60ULL * galactic_frames_per_second;
+
 class GalacticSession final {
 public:
     [[nodiscard]] std::vector<core::LoadNote> load_notes() const;
@@ -263,6 +268,13 @@ public:
         std::optional<std::pair<std::uint64_t, std::uint32_t>> observer_load_clock = {});
     [[nodiscard]] core::Result<void> reconcile_battle(EntityId first_free, std::uint64_t session_tick,
         std::uint64_t tactical_frame);
+    // #9283: one admitted galaxy order of a seat that stays out of a running child battle. The galaxy keeps its system hold: the
+    // order is submitted at the galaxy's own completed tick and committed at once, in the caller's canonical order, with no
+    // service, no clock advance and no discovery. The snapshot republishes; the executed command and any reject event stay in the
+    // ordinary streams. Allocations (fleet ids) come from the shared allocator below `entity_limit` (the child's first id);
+    // an order that could cross it is refused before it is submitted.
+    [[nodiscard]] core::Result<void> apply_held_command(const GameCommand& command, const PartitionExecutor& executor,
+        EntityId entity_limit);
     // WAR-45/54: trusted return boundary. Removes persistent identities from every
     // orbital container and detached roster, including movement's live contents.
     // The caller expands container deaths through the WAR-U04 lethal-effects seam.
@@ -963,12 +975,19 @@ public:
     // of the conflict for every active human seat whose faction is neither fighter (no record when there is none).
     // Each seat joins a side with a JoinBattleSide command; `deadline_tick` is the agreed session tick at which every
     // seat that has not chosen takes the deadline default (see battle_join_deadline_default).
+    // #8449: with `ready_deadline_tick` (a multiplayer room with votes), the same record
+    // also carries the readiness gate: one row per active human fighter, each cleared by that seat's BattleViewReady.
     [[nodiscard]] core::Result<void> begin_battle_roles(EntityId conflict, PlayerId invader, PlayerId defender,
-        std::uint64_t started_tick, std::uint64_t deadline_tick);
+        std::uint64_t started_tick, std::uint64_t deadline_tick, std::optional<std::uint64_t> ready_deadline_tick = {});
     // Decides the open join when every active seat has chosen or the deadline has been reached at `tick`: the seats
     // still pending take `deadline_side` (default: battle_join_deadline_default, owner decision O1: stay out; `first` / `second`
     // put them on a side). Returns whether the join was resolved by this call.
     bool resolve_battle_roles(std::uint64_t tick, BattleJoinSide deadline_side = battle_join_deadline_default);
+    // #8449: decides the readiness gate once the roles are resolved: every active human seat is ready, or the deadline has
+    // been reached at `tick` (the battle then starts without the seats that are not ready). Returns whether this call decided it.
+    bool resolve_battle_ready(std::uint64_t tick);
+    // True while the child battle must stay at tick zero for the readiness gate (roles resolved, gate still open).
+    [[nodiscard]] bool battle_ready_pending() const noexcept;
     void end_battle_roles();
     [[nodiscard]] const PlanetGraph* graph() const noexcept;
     [[nodiscard]] std::size_t pending_command_count() const noexcept;

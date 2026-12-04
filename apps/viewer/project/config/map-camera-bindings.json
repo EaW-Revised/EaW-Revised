@@ -4,7 +4,6 @@
   "provenance": "project-authored",
   "notice": "NON-RETAIL project-authored land map camera bindings for synthetic validation; no original movement claim.",
   "edge_scroll": true,
-  "pan_speed_scale": 0.5,
   "click_reset": true,
   "screen_mouse_units": true,
   "bindings": [

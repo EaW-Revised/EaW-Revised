@@ -209,6 +209,19 @@ void test_legacy_sort_triangles_and_atlas() {
     expect(cpu.particles().size() == 1 && close(cpu.particles()[0].texcoords.x, 2.0F / 3)
         && close(cpu.particles()[0].texcoords.y, 2.0F / 3)
         && close(cpu.particles()[0].texcoords.z, 1.0F / 3), "PS-30 nonsquare atlas uses floor square root");
+    // #9401: a UV index past the last cell wraps its row (the original samples wrap-addressed), so a
+    // one-frame texture with index 2 (p_blink_small_green) draws the whole glow, not a clamped edge row.
+    emitter.texture_size = 1; emitter.uv_index = constant(2);
+    system.emitters = {emitter};
+    particles::CpuSystem one_frame(system, 4, 32); static_cast<void>(one_frame.advance(std::numeric_limits<float>::min()));
+    expect(one_frame.particles().size() == 1 && close(one_frame.particles()[0].texcoords.x, 0.0F)
+        && close(one_frame.particles()[0].texcoords.y, 0.0F) && close(one_frame.particles()[0].texcoords.z, 1.0F)
+        && close(one_frame.particles()[0].texcoords.w, 1.0F), "a one-frame texture draws whole whatever its index");
+    emitter.texture_size = 4; emitter.uv_index = constant(6);
+    system.emitters = {emitter};
+    particles::CpuSystem wrapped(system, 4, 32); static_cast<void>(wrapped.advance(std::numeric_limits<float>::min()));
+    expect(wrapped.particles().size() == 1 && close(wrapped.particles()[0].texcoords.x, 0.0F)
+        && close(wrapped.particles()[0].texcoords.y, 0.5F), "an index past the last cell keeps its column and wraps its row");
 }
 
 void test_cpu_steady_state_allocates_nothing() {

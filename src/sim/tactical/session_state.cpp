@@ -639,6 +639,7 @@ TacticalInstance TacticalSession::Impl::instance_for(const LiveUnit& unit, const
             instance.script_hidden = unit.script_view->hidden;
             instance.script_unselectable = unit.script_view->unselectable;
             instance.script_ai_excluded = unit.script_view->ai_excluded;
+            instance.script_identity = unit.script_view->identity;
         }
         if (land) {
             const auto found = std::lower_bound(sensors.begin(), sensors.end(), unit.state.type_id,
@@ -655,6 +656,7 @@ TacticalInstance TacticalSession::Impl::instance_for(const LiveUnit& unit, const
                 instance.waypoint_points.push_back({point.move.destination, point.repeat});
         }
         instance.abilities = ability_statuses(unit, now);
+        instance.automatic_special_ability = automatic_special_ability(unit);
         // WU-37: birth marks survive ownership changes and loss of original members.
         // Replenishment does not propagate a mark from craft to team or team to craft.
         instance.garrison_unit = unit.garrison_unit;

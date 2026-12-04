@@ -834,6 +834,22 @@ int case_galactic_planet_hud_tests() {
         assert(planet_info_weather_picture("Weather_Storm.tga") == "loadher_Storm.tga");
         assert(planet_info_weather_picture("ab") == "load");
         assert(planet_info_weather_picture("").empty());
+        // A ring stays first and the name stays last regardless of creation order.
+        {
+            const auto create = [](std::vector<std::string>& group, const std::string& name, bool ring) {
+                const auto label = std::find(group.begin(), group.end(), "name");
+                const auto name_index = static_cast<std::size_t>(label - group.begin());
+                group.insert(group.begin() + static_cast<std::ptrdiff_t>(planet_overlay_slot(ring, group.size(), name_index)), name);
+            };
+            for (const bool label_first : {false, true}) {
+                std::vector<std::string> group;
+                if (label_first) { create(group, "name", false); create(group, "medal", false); }
+                else { create(group, "medal", false); create(group, "name", false); }
+                create(group, "ring", true);
+                create(group, "late_badge", false);
+                assert((group == std::vector<std::string>{"ring", "medal", "late_badge", "name"}));
+            }
+        }
         // GHUDL-18: authored offset (0 -34) puts the bonus icon centred 34 px below the anchor, scaled by the UI scale.
         const auto rect = planet_bonus_icon_rect(100, 200, 0, -34, 1.0, 40, 30);
         assert(rect.x == 80 && rect.y == 219 && rect.width == 40 && rect.height == 30);
@@ -989,13 +1005,17 @@ int case_galactic_planet_hud_tests() {
     assert(credit_balance(eawr::sim::math::Fixed::from_raw(-10 * scale - scale / 2)) == "-10");
     assert(credit_balance(eawr::sim::math::Fixed::from_raw(500000000000LL * scale - 1)) == "499999999999");
     // GHUD-S63: thousands grouping with the language's separator.
-    assert(grouped_number("0", "english") == "0");
-    assert(grouped_number("999", "english") == "999");
-    assert(grouped_number("26215", "english") == "26,215");
-    assert(grouped_number("1234567", "English") == "1,234,567");
-    assert(grouped_number("-12000", "english") == "-12,000");
-    assert(grouped_number("26215", "French") == "26.215");
-    assert(grouped_number("", "english").empty());
+    assert(grouped_number("0", "english", std::nullopt) == "0");
+    assert(grouped_number("999", "english", std::nullopt) == "999");
+    assert(grouped_number("26215", "english", std::nullopt) == "26,215");
+    assert(grouped_number("1234567", "English", std::nullopt) == "1,234,567");
+    assert(grouped_number("-12000", "english", std::nullopt) == "-12,000");
+    assert(grouped_number("26215", "French", std::nullopt) == "26.215");
+    assert(grouped_number("", "english", std::nullopt).empty());
+    // #9403: the host locale's separator wins over the language rule (the owner's Belgian locale groups with '.').
+    assert(grouped_number("142591", "english", '.') == "142.591");
+    assert(grouped_number("142591", "french", ',') == "142,591");
+    assert(grouped_number("-142591", "english", '.') == "-142.591");
     assert(income_overlay_text(422.5) == "423");
     assert(income_overlay_text(-10.5) == "-11");
     assert(income_overlay_text(std::numeric_limits<double>::quiet_NaN()).empty());

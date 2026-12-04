@@ -223,6 +223,8 @@ void Loader::load_land_pad(Object& object, UnitType& unit) {
     unit.capture_point = land_behavior(object, "CAPTURE_POINT");
     unit.build_pad = land_behavior(object, "TACTICAL_BUILD_OBJECTS");
     unit.under_construction = land_behavior(object, "TACTICAL_UNDER_CONSTRUCTION");
+    unit.hides_when_built_on = flag(object, "Hides_When_Built_On", false).value_or(false);
+    unit.visible_to_enemies_when_empty = flag(object, "Visible_To_Enemies_When_Empty", false).value_or(false);
     unit.affiliation = object.text("Affiliation");
     // WBP-02/07/50: the capture candidate flags, with the same defaults as the space path.
     unit.influences_capture = flag(object, "Influences_Capture_Point", false).value_or(true);

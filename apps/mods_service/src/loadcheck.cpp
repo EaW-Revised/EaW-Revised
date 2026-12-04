@@ -53,14 +53,8 @@ std::string encode(const J& v) {
 }
 // Every directory we write must resolve beneath the chosen user-data root without redirects.
 fs::path safe_folder(const fs::path& root, std::initializer_list<const char*> parts) {
-    std::error_code ec;
-    auto folder = fs::weakly_canonical(root, ec);
-    if (ec || root.empty()) throw std::runtime_error("user data unavailable");
-    for (const auto* part : parts) {
-        folder /= part;
-        if (fs::weakly_canonical(folder, ec) != folder || ec) throw std::runtime_error("unsafe user data folder");
-    }
-    fs::create_directories(folder);
+    const auto folder = user_data_folder(root, parts);
+    if (folder.empty()) throw std::runtime_error("unsafe user data folder");
     return folder;
 }
 std::string fingerprint(const mods::Profile& p, const fs::path& game, std::string_view engine) {
@@ -70,6 +64,7 @@ std::string fingerprint(const mods::Profile& p, const fs::path& game, std::strin
 }
 struct Input { mods::Profile profile; fs::path cache; };
 std::optional<Input> input(Service& s, const J& params, Reply& error) {
+    if (auto fresh = require_fresh_catalog(s)) { error = std::move(*fresh); return {}; }
     const auto* id = params.string_member("profile");
     if (!id) { error = Reply::fail(kInvalidParams, "profile must be an id"); return {}; }
     // Reuse the profile method's path guards and key re-resolution.

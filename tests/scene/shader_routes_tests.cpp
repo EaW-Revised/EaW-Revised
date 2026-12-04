@@ -117,8 +117,11 @@ void route_contracts() {
     expect(route("MeshShadowVolume.fx") == ShaderRoute::intentional_skip
                && route("meshshadowvolume.fx") == ShaderRoute::intentional_skip,
            "the stencil shadow volume the renderer skips on purpose (its own predicate)");
-    expect(route("RSkinShadowVolume.fxo") == ShaderRoute::unhandled,
-           "any other shadow volume spelling reaches the renderer as unsupported, so the check reports it");
+    expect(route("RSkinShadowVolume.fxo") == ShaderRoute::intentional_skip
+               && route("RSkinShadowVolume.fx") == ShaderRoute::intentional_skip
+               && route("MeshShadowVolume.fxo") == ShaderRoute::intentional_skip,
+           "the skinned and compiled shadow volume spellings are the same stencil geometry");
+    expect(route("RSkinShadowVolumeX.fx") == ShaderRoute::unhandled, "a different name is not a shadow volume");
     expect(route("AnythingNew.fx", true) == ShaderRoute::missing_effect, "an absent effect file uses the built-in material");
     expect(route("AnythingNew.fx", false, true) == ShaderRoute::translated, "a natively translated program");
     expect(route("AnythingNew.fx") == ShaderRoute::unhandled, "a program nothing handles is unhandled");
@@ -178,6 +181,29 @@ void write_file(const std::filesystem::path& path, const Bytes& data) {
     std::filesystem::create_directories(path.parent_path());
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+void lod_contracts() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-shader-lod-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    write_file(root / "art/shaders/MeshGloss.fxo", Bytes(4, std::byte{1}));
+    write_file(root / "art/shaders/MeshAdditive.fxo", Bytes(4, std::byte{1}));
+    // Two authored levels and one untagged mesh: full detail draws the highest level, the untagged mesh always draws.
+    write_file(root / "art/models/lod_ship.alo",
+               model({mesh("Hull_LOD0", true, {"MeshGloss.fx"}), mesh("Hull_LOD1", true, {"MeshAdditive.fx"}),
+                      mesh("Lamps", true, {"MeshGloss.fx"})}));
+    const std::array mounts{eawr::vfs::MountSpec{"base", root, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "LOD fixture mounts");
+    if (!mounted) { std::filesystem::remove_all(root); return; }
+    const auto every = eawr::scene::audit_model_shaders(mounted.value());
+    const auto full = eawr::scene::audit_model_shaders(mounted.value(), nullptr, false, 1.0F);
+    const auto lowest = eawr::scene::audit_model_shaders(mounted.value(), nullptr, false, 0.0F);
+    expect(every.visible_meshes == 3, "the default counts every level");
+    expect(full.visible_meshes == 2 && full.by_route.at(ShaderRoute::hand_adapter) == 2,
+           "full mesh detail counts the highest level and the untagged mesh");
+    expect(lowest.visible_meshes == 2, "the lowest setting counts level zero and the untagged mesh");
+    std::filesystem::remove_all(root);
 }
 
 void audit_contracts() {
@@ -270,6 +296,7 @@ int main() {
     route_contracts();
     dropped_layer_contracts();
     audit_contracts();
+    lod_contracts();
     if (failures != 0) { std::cerr << failures << " shader route check(s) failed\n"; return 1; }
     std::cout << "shader route contracts passed\n";
     return 0;

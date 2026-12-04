@@ -141,6 +141,10 @@
       "size": 2103,
       "sha256": "130d4580f2f5b385a3fdbbdd838aede58cd6a5e3e760ebd73b12a4866e38f314"
     },
+    "Data/XML/RevisedMpChat.xml": {
+      "size": 3067,
+      "sha256": "0c61a5cf7a9d617b6c9b235ebd4a717c8a174ea4ce95c18c40b7872599809c91"
+    },
     "Data/XML/RevisedPlanetSearch.xml": {
       "size": 1203,
       "sha256": "d4c0dc2125bd528de275c1e65d42e731a47b3afaa4ecfa75c461e57887834916"
@@ -218,12 +222,16 @@
       "sha256": "8b48b40d93f22e387a8214d729a0198f22137088914f188807a0851c78e75859"
     },
     "Data/XML/RevisedIncomeBreakdown.xml": {
-      "size": 1401,
-      "sha256": "50720d6db672d6b557bf611e8b2e2e2c9ede49af88e26b40c5fe191a9ca2d672"
+      "size": 1485,
+      "sha256": "3d97d5a2a850d7f7c82ba7cb4068a34081c4df7d797cd8a90d4942bf825d8f33"
+    },
+    "Data/XML/RevisedMpRoster.xml": {
+      "size": 1968,
+      "sha256": "de037911af1fc2003d1f77cccd81ba41e8fe67cf74e00ac49c14c54b3400cdd6"
     },
     "revised.ico": {
-      "size": 18219,
-      "sha256": "a90ceab2dd67e4da901f13902ddbf6c2e644ac71ca39fc2c594371725cef2a50"
+      "size": 24135,
+      "sha256": "08b633fbee4fd8e09df772dc30f15783bf3babfacd98a524fac3dcdd486b4d9e"
     }
   }
 }

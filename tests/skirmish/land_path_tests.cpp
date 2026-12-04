@@ -85,6 +85,39 @@ void open_ground() {
     expect(plan(field, same).nodes.size() == 2, "same cell appends start and end");
 }
 
+// WLPA-99: the route is smoothed between cell centres, but a path keeps its exact start. A start off the cell centre
+// whose straight line to the goal leaves the start cell through a closed neighbour (the centre line does not) takes the
+// start cell's centre first, so every segment passes the walker's own segment test.
+void off_centre_start_at_a_closed_corner() {
+    auto field = make_field({
+        "..........",
+        "..........",
+        "...#######",
+        "....##....",
+        "..........",
+        "..........",
+        "..........",
+        "..........",
+        "..........",
+        "..........",
+    });
+    auto req = request(*field.terrain, 3, 3, 5, 8);
+    req.start = {whole(67), whole(52)};
+    expect(land_cell_of(req.start.x, whole(20), field.columns) == 3u && land_cell_of(req.start.y, whole(20), field.rows) == 3u,
+        "the start lies inside cell 3,3, off its centre");
+    expect(!land_segment_admitted(field.occupancy, req.start, req.end, req.radius, req.mask),
+        "the straight line from the exact start crosses the closed corner cell");
+    const auto path = plan(field, req);
+    expect(path.status == LandPathStatus::found, "the off-centre start routes");
+    expect(path.nodes.size() == 3 && path.nodes.front() == req.start && path.nodes.back() == req.end
+            && path.nodes[1] == centre(3, 3), "the path takes the start cell's centre first (WLPA-99)");
+    bool admitted = true;
+    for (std::size_t i = 1; i < path.nodes.size(); ++i)
+        admitted &= land_segment_admitted(field.occupancy, path.nodes[i - 1], path.nodes[i], req.radius, req.mask);
+    expect(admitted, "every segment of the path passes the walker's segment test");
+    auto centred = request(*field.terrain, 3, 3, 5, 8);
+    expect(plan(field, centred).nodes.size() == 2, "a start on the cell centre keeps the direct segment");
+}
 void obstacles_and_classes() {
     auto field = make_field({
         ".....#....",
@@ -182,6 +215,23 @@ void footprints_and_width() {
     expect(plan(wide_door, three).status == LandPathStatus::found, "a width of three cells fits a three-cell door");
     three.width = whole(100);
     expect(plan(wide_door, three).status == LandPathStatus::width_rejected, "five cells do not fit a three-cell door");
+
+    // The wide pass is bounded: a wall whose only door is too narrow seals a large field for a wide request, and the
+    // search must end width_rejected after the work limit instead of flooding the whole reachable ground.
+    {
+        std::vector<std::string> rows(150, std::string(160, '.'));
+        rows.push_back(std::string(79, '#') + "." + std::string(80, '#'));
+        for (int row = 0; row < 4; ++row) rows.emplace_back(160, '.');
+        auto big = make_field(rows);
+        auto wide = request(*big.terrain, 80, 0, 80, 154);
+        wide.width = whole(60);
+        LandPathStats flood;
+        expect(plan(big, wide, &flood).status == LandPathStatus::width_rejected, "the sealed wide request is rejected");
+        expect(flood.work > land_wide_pass_work_limit && flood.work < land_wide_pass_work_limit + 40'000,
+            "the wide pass stops at its work limit instead of flooding the field");
+        wide.width = Fixed{};
+        expect(plan(big, wide).status == LandPathStatus::found, "without a width the one-cell door routes");
+    }
 
     // The repair takes the wider, longer door when there is one.
     auto two_doors = make_field({
@@ -671,7 +721,7 @@ int installed() {
 
 int main(const int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--installed") return installed();
-    coordinates(); terrain_masks(); service_contract(); open_ground(); obstacles_and_classes(); footprints_and_width(); detour_limit();
+    coordinates(); terrain_masks(); service_contract(); open_ground(); obstacles_and_classes(); off_centre_start_at_a_closed_corner(); footprints_and_width(); detour_limit();
     slicing_and_checkpoints(); grid_changes_during_a_search(); grid_change_before_a_checkpoint(); waiting_survives_a_checkpoint(); admission_and_scheduling(); allocations();
     return checks.finish();
 }

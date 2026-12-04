@@ -158,6 +158,10 @@ struct TacticalInstance {
     std::optional<math::Fixed> reveal_range{};
     std::optional<InstanceDurability> durability{};
     std::vector<AbilityStatus> abilities{}; // #76: the type's abilities, Unit_Abilities_Data order
+    // WHE-46 (#9412), presentation only, not part of canonical_bytes(): the hero tray's highlight. An uncancelled
+    // special-ability manager holds an ability whose Activation_Style is automatic in this battle's domain
+    // (Combat_Automatic, Space_Automatic in space, Ground_Automatic on land). The authored style, not the autofire toggle.
+    bool automatic_special_ability{};
     // #530 (PU-35 to PU-39): the arrival frames an arriving unit has flown (0 in the frame it was
     // brought in, up to 149); nothing for a unit that is not arriving. Presentation only: not part
     // of canonical_bytes().
@@ -222,6 +226,9 @@ struct TacticalInstance {
     // canonical snapshot bytes (the SVEW block carries the state).
     bool script_hidden{};
     bool script_unselectable{};
+    // #9156: the script reference a direct creation gave this object (zero for none). Presentation only: the console recognises
+    // its own creations by it, so every peer draws them. Excluded from canonical snapshot bytes (the SVEW block carries it).
+    std::uint64_t script_identity{};
     bool script_ai_excluded{}; // TL-08 (Lua Prevent_AI_Usage): the AI's unit selection skips the unit
     friend bool operator==(const TacticalInstance&, const TacticalInstance&) = default;
 };

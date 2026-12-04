@@ -7,6 +7,7 @@
 #include "eawr/campaign/invasion_offer.hpp"
 #include "eawr/campaign/joiner_retreat.hpp"
 #include "eawr/campaign/space_entry.hpp"
+#include "eawr/campaign/stayout_orders.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/work_counters.hpp"
@@ -17,6 +18,7 @@
 #include <array>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <set>
@@ -78,6 +80,12 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
     const bool reserved_admission = impl_->admission && impl_->admission->conflict.id == record.id;
     if (reserved_admission && record.tactical.first_free_entity_id)
         record.tactical.first_free_entity_id = std::max(*record.tactical.first_free_entity_id, impl_->world().next_entity_id());
+    // #9283: a multiplayer galaxy keeps a block of identities for the orders of seats that stay out of this battle; the child
+    // allocates above it. max() with the unshifted bound keeps a recorded (already shifted) conflict unchanged on replay.
+    if (impl_->world().multiplayer() && record.tactical.first_free_entity_id
+        && impl_->world().next_entity_id() <= std::numeric_limits<sim::EntityId>::max() - galactic::galactic_stayout_entity_block)
+        record.tactical.first_free_entity_id = std::max(*record.tactical.first_free_entity_id,
+            impl_->world().next_entity_id() + galactic::galactic_stayout_entity_block);
     const auto first = record.tactical.first_free_entity_id;
     if (!first || *first <= record.id || impl_->world().next_entity_id() == sim::invalid_entity_id
         || (!reserved_admission && record.id < impl_->world().next_entity_id()))
@@ -401,6 +409,8 @@ core::Result<void> GameSession::submit(const galactic::GameCommand& command) {
         // view; say that instead of the generic refusal below. Not hashed: a diagnostic only.
         if (impl_->child && impl_->role_pending() && impl_->child->conflict.id == input->conflict && player != 0 && issuer->active)
             return fail<void>("tactical order refused: the battle has not started, a player is still choosing a side");
+        if (impl_->child && impl_->world().battle_ready_pending() && impl_->child->conflict.id == input->conflict && player != 0 && issuer->active)
+            return fail<void>("tactical order refused: the battle has not started, a player's battle view is still loading");
         if (!impl_->child || impl_->role_pending() || impl_->child->conflict.id != input->conflict || player == 0 || !issuer->active)
             return fail<void>("no matching battle or this seat has no commandable battle side");
         auto decoded = decode_order(*input, impl_->child->conflict.tactical, {0, player, 1}, command.key.seat);
@@ -534,7 +544,7 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
             }
             const auto player = impl.player(command.key.seat);
             const auto* issuer = impl.seat(command.key.seat);
-            if (!impl.child || impl.role_pending() || !issuer || !issuer->active || order->conflict != impl.child->conflict.id || player == 0)
+            if (!impl.child || impl.role_pending() || impl.world().battle_ready_pending() || !issuer || !issuer->active || order->conflict != impl.child->conflict.id || player == 0)
                 out.diagnostics.push_back(fail<void>("queued command's battle ended before execution").error());
             else {
                 auto decoded = decode_order(*order, impl.child->conflict.tactical,
@@ -678,6 +688,18 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 out.diagnostics.push_back(fail<void>("withdrawal is unavailable for this conflict").error());
             else impl.withdrawing_player = issuer->player;
         } else if (impl.child) {
+            const auto binding = std::find_if(impl.child->conflict.seats.begin(), impl.child->conflict.seats.end(),
+                [&](const auto& row) { return row.seat == command.key.seat; });
+            const auto* speed = std::get_if<galactic::SetSpeed>(&command.payload);
+            if (binding != impl.child->conflict.seats.end() && binding->player == 0 &&
+                ((tick_context.agreed_child_pacing &&
+                  (std::holds_alternative<galactic::PauseGalaxy>(command.payload) ||
+                   std::holds_alternative<galactic::ResumeGalaxy>(command.payload))) ||
+                 (speed && speed->tactical))) {
+                out.diagnostics.push_back(fail<void>("a seat outside the battle cannot change its clock").error());
+                impl.executed.push_back(std::move(command));
+                continue;
+            }
             if (tick_context.agreed_child_pacing && std::holds_alternative<galactic::ResumeGalaxy>(command.payload)
                 && impl.child->owns_pause && impl.world().clock().pause_depth <= 1) {
                 out.diagnostics.push_back(fail<void>("the active child owns the remaining galactic pause").error());
@@ -690,7 +712,8 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 || std::holds_alternative<galactic::SaveRequest>(command.payload)
                 || std::holds_alternative<galactic::SeatLeave>(command.payload)
                 || std::holds_alternative<galactic::SeatRejoin>(command.payload)
-                || std::holds_alternative<galactic::JoinBattleSide>(command.payload)) {
+                || std::holds_alternative<galactic::JoinBattleSide>(command.payload)
+                || std::holds_alternative<galactic::BattleViewReady>(command.payload)) {
                 const auto leaving_player = impl.player(command.key.seat);
                 const auto* leaving = impl.seat(command.key.seat);
                 const bool departure = impl.child->conflict.tactical.controllers
@@ -756,7 +779,29 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 }
                 impl.child->galaxy_hash = impl.galaxy_hash().value();
             }
-            else out.diagnostics.push_back(fail<void>("galactic action is unavailable while a child is active").error());
+            else {
+                // #9283: a seat that stays out of the battle gives independent paused-galaxy orders. The galaxy keeps its system
+                // hold; the order commits at once, in this canonical order, on every peer, or is refused with a visible reason.
+                const auto* issuer = impl.seat(command.key.seat);
+                const bool stays_out = tick_context.agreed_child_pacing && issuer && issuer->active
+                    && issuer->kind == galactic::SeatKind::human && issuer->player != 0 && !impl.role_pending()
+                    && (binding == impl.child->conflict.seats.end() || binding->player == 0);
+                const auto snapshot = impl.world().snapshot();
+                const auto verdict = stayout_order_verdict(command.payload, impl.child->conflict, *snapshot, issuer ? issuer->player : galactic::PlayerId{});
+                if (!stays_out || !verdict.kind_allowed)
+                    out.diagnostics.push_back(fail<void>("galactic action is unavailable while a child is active").error());
+                else if (verdict.refusal) out.diagnostics.push_back(fail<void>(*verdict.refusal).error());
+                else {
+                    const auto limit = impl.child->conflict.tactical.first_free_entity_id.value_or(0);
+                    auto applied = impl.world().apply_held_command(command, executor, limit);
+                    if (!applied) {
+                        if (applied.error().code == galactic::diagnostic_codes::worker_failure) { impl.failure = applied.error(); return core::Result<void>::failure(*impl.failure); }
+                        out.diagnostics.push_back(applied.error());
+                    } else {
+                        impl.child->galaxy_hash = impl.galaxy_hash().value();
+                    }
+                }
+            }
         } else if (const auto* console = std::get_if<galactic::DebugConsoleCommand>(&command.payload)) {
             // DC-3 #8377: gated again here, identically on every peer, then latched, then run by the verb's executor row.
             const auto problem = galactic::debug_console_admission_problem(impl.world().setup(), console->verb, console->version,
@@ -833,7 +878,11 @@ core::Result<void> GameSession::step_child(StepContext& tick_context, const sim:
         if (auto refreshed = impl.refresh_battle_seats(); !refreshed) { impl.failure = refreshed.error(); return core::Result<void>::failure(*impl.failure); }
         impl.child->galaxy_hash = impl.galaxy_hash().value();
     }
-    if (impl.restoring_child || impl.role_pending() || (has_tick_input && save_only)
+    // #8449: the all-peers-ready gate. Once the roles are decided the child waits at tick zero for every active human fighter's
+    // BattleViewReady (or the agreed deadline), the same tick on every peer.
+    if (impl.world().battle_ready_pending() && impl.world().resolve_battle_ready(impl.tick))
+        impl.child->galaxy_hash = impl.galaxy_hash().value();
+    if (impl.restoring_child || impl.role_pending() || impl.world().battle_ready_pending() || (has_tick_input && save_only)
         || (tick_context.agreed_child_pacing && child_paused())) {
         // Recorded SaveRequest-only barriers reproduce paused-child saves without
         // advancing the child world or hosted Lua. Outer controls retain their tick.
@@ -932,6 +981,11 @@ core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context
     if (impl.services(context).decorate) {
         auto decorated = impl.services(context).decorate(context, impl.child->session.world(), *out.result);
         if (!decorated) { impl.failure = decorated.error(); return core::Result<void>::failure(*impl.failure); }
+    }
+    // L-55 (#8532): the battle's GlobalValue registry continues the campaign's: written back before the campaign services again.
+    if (impl.child_globals->write_back) {
+        auto written = impl.child_globals->write_back();
+        if (!written) { impl.failure = written.error(); return core::Result<void>::failure(*impl.failure); }
     }
     auto planned = context.corruption_mission ? core::Result<TacticalReturnPlan>::success({*out.result, {}, {}, {}, {}})
         : plan_tactical_return(context, *out.result, *impl.world().snapshot());
@@ -1312,7 +1366,8 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
         // join_default_timeout_ticks); the deadline is part of the agreed session state, so every peer applies the default
         // (the player team) at the same tick. The child stays at tick zero until the join is resolved.
         auto role = impl.world().begin_battle_roles(impl.child->conflict.id, impl.child->conflict.invader, impl.child->conflict.defender,
-            impl.tick, impl.tick + impl.join_timeout_ticks());
+            impl.tick, impl.tick + impl.join_timeout_ticks(),
+            impl.multiplayer_vote_timeout ? std::optional<std::uint64_t>{impl.tick + galactic::battle_ready_timeout_ticks} : std::nullopt);
         if (!role) { impl.failure = role.error(); return core::Result<void>::failure(*impl.failure); }
         if (auto refreshed = impl.refresh_battle_seats(); !refreshed) { impl.failure = refreshed.error(); return core::Result<void>::failure(*impl.failure); }
         impl.child->galaxy_hash = impl.galaxy_hash().value();
@@ -1335,8 +1390,39 @@ core::Result<void> GameSession::apply_pending_returns(StepContext& tick_context,
             impl.failure = fail<void>("invalid recorded auto-resolve result").error(); return core::Result<void>::failure(*impl.failure);
         }
         auto committed = impl.world().commit_outcome(entry, [&](const auto&) {
+            // #9365: a named hero lost in an auto-resolved battle starts his respawn the way a played battle's loss does
+            // (the same resolver and return owner), before the loss commit removes him and his transport from the galaxy.
+            std::vector<sim::EntityId> companions_lost;
+            if (impl.hero_resolver) {
+                const auto admitted_context = std::find_if(impl.admissions.begin(), impl.admissions.end(),
+                    [&](const auto& row) { return row.conflict.id == entry.conflict; });
+                if (admitted_context != impl.admissions.end()) {
+                    const auto& context = admitted_context->conflict;
+                    const auto& dead = application.value().destroyed;
+                    for (std::size_t i = 0; i < context.forces.size() && i < application.value().result.forces.size(); ++i) {
+                        if (!application.value().result.forces[i].hero_defeated) continue;
+                        auto defeat = impl.hero_resolver(context, context.forces[i], application.value().result.forces[i], *impl.world().snapshot());
+                        if (!defeat) return core::Result<void>::failure(defeat.error());
+                        if (!defeat.value()) continue;
+                        for (auto& companion : defeat.value()->companions) {
+                            companion.dead = std::binary_search(dead.begin(), dead.end(), companion.id);
+                            companion.deletion_pending = companion.dead;
+                        }
+                        auto scheduled = schedule_hero_defeat(*defeat.value(), executor);
+                        if (!scheduled) return core::Result<void>::failure(scheduled.error());
+                        companions_lost.insert(companions_lost.end(), scheduled.value().destroyed_companions.begin(),
+                            scheduled.value().destroyed_companions.end());
+                    }
+                }
+            }
             auto applied = apply_auto_resolve_outcome(impl.world(), application.value(), impl.outcome_services);
             if (!applied) return applied;
+            if (!companions_lost.empty()) {
+                std::sort(companions_lost.begin(), companions_lost.end());
+                companions_lost.erase(std::unique(companions_lost.begin(), companions_lost.end()), companions_lost.end());
+                applied = impl.world().apply_battle_losses(companions_lost);
+                if (!applied) return applied;
+            }
             // Space automatic outcomes retain their existing application path.
             // Land shares its return writer with the tactical child dispatcher.
             if (application.value().land) {

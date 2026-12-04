@@ -26,6 +26,12 @@ Retail MP-20 (`docs/behaviour/walks/multiplayer.md`): chat is a received **non-s
 
 Pair queues are bounded (8 MiB / 4096 frames per pair; receive overflow closes the link). A chat frame is at most about 530 bytes and a sender is held to 4 per 2 s, plus 4 fetches per 2 s answered with at most 128 lines, so one burst cannot fill a queue. Sustained traffic can accumulate on a stalled pair alongside lockstep traffic; inbound work per pump is bounded by the lockstep session. Over-limit input is dropped with a result for a local notice (`ChatPostResult`) and never disconnects anyone. A send that fails on one pair (full or closed) drops that line for that peer only; the peer can recover it from the history. Wiring should retry `request_catch_up()` periodically while a gap remains, including in a quiet room.
 
+## Wiring
+
+`net::MatchChatHub` (`include/eawr/net/match_chat_hub.hpp`) is the wiring the reviews asked for; see `docs/ui/mp-chat-window.md`. It chains into the session handler (`LockstepSession::chain_message_handler`), owns the alliance as a table the driver refreshes, refuses chat from departed seats, keeps one monotonic clock across handoffs and retries `request_catch_up()` every 5 s.
+
+The skirmish driver builds the table from the running session's player rows (team and neutral flag, the rows `players_allied` reads) and rebuilds it whenever the snapshot moves; until the first snapshot nobody is an ally. Two seats on one PlayerId are one player sharing units, so `players_allied` treats them as allied and chat follows that battle relation.
+
 ## Not in this service
 
-Chat box, channel chip, line lifetime, colours, mute: presentation PRs. Wiring the service into the skirmish and galactic match drivers (the session `set_message_handler` slot, which the drivers already own) is done by the presentation PR that adds the first consumer, so no driver changes sit in this PR.
+Chat box, channel chip, line lifetime, colours, mute: presentation PRs. The chat box, the message window and the driver wiring are `docs/ui/mp-chat-window.md`.

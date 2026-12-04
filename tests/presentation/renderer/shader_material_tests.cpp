@@ -229,6 +229,196 @@ void contracts() {
     check(!alpha.assemble(), "overwriting previously proven opaque alpha refuses");
     Fixture cleanup; cleanup.pass.cleanup = true;
     check(!cleanup.assemble(), "cleanup is never uploaded as geometry");
+    // #3824: render-state variants of the translated material.
+    using presentation::shader_states::Field;
+    using presentation::shader_states::BlendFactor;
+    const auto set_state = [](Fixture& fixture, Field field, presentation::shader_states::Literal literal) {
+        for (auto& state : fixture.pass.render_state) if (state.field == field) state.initial = literal;
+    };
+    const auto blended = [&](BlendFactor source, BlendFactor destination) {
+        Fixture fixture;
+        fixture.fragment.glsl = "layout(location=0) in vec2 uv; layout(location=0) out vec4 result;"
+            "void main(){result=vec4(uv,0.0,uv.x);}";
+        set_state(fixture, Field::blend_enabled, true);
+        set_state(fixture, Field::blend_source, source);
+        set_state(fixture, Field::blend_destination, destination);
+        return fixture;
+    };
+    const auto has = [](const auto& program, std::string_view text) { return program.value().material.program.find(text) != std::string::npos; };
+    {
+        auto fixture = blended(BlendFactor::source_alpha, BlendFactor::inverse_source_alpha);
+        const auto program = fixture.assemble();
+        check(program && has(program, "blend_mix") && has(program, "depth_draw_always") && has(program, "ALPHA = eawr_fa")
+                && program.value().material.pass == presentation::RenderPass::transparent,
+            "source alpha over inverse source alpha becomes a blend_mix transparent material that keeps depth writes");
+        auto fx1 = blended(BlendFactor::source_alpha, BlendFactor::one);
+        set_state(fx1, Field::depth_write, false);
+        const auto additive = fx1.assemble();
+        check(additive && has(additive, "blend_add") && has(additive, "depth_draw_never") && has(additive, "ALPHA = eawr_fa"),
+            "source alpha plus one becomes blend_add and a depth-write-off state becomes depth_draw_never");
+        auto fx2 = blended(BlendFactor::one, BlendFactor::one);
+        const auto one_one = fx2.assemble();
+        check(one_one && has(one_one, "blend_add") && has(one_one, "ALPHA = 1.0"),
+            "one plus one ignores the stage alpha under blend_add");
+        auto fx3 = blended(BlendFactor::destination_color, BlendFactor::source_color);
+        const auto multiply = fx3.assemble();
+        check(!multiply && multiply.error().code == material::diagnostic_codes::state
+                && multiply.error().message.find("blend state has no translated variant") != std::string::npos,
+            "an unsupported factor pair still refuses, naming the pair");
+        auto fx4 = blended(BlendFactor::source_alpha, BlendFactor::inverse_source_alpha);
+        set_state(fx4, Field::blend_enabled, false);
+        const auto disabled = fx4.assemble();
+        check(!disabled && disabled.error().message.find("alpha is not proven one") != std::string::npos,
+            "factors set while blending is off stay opaque and do not turn the stage alpha into a blend");
+        Fixture opaque_factors;
+        set_state(opaque_factors, Field::blend_source, BlendFactor::source_alpha);
+        set_state(opaque_factors, Field::blend_destination, BlendFactor::inverse_source_alpha);
+        const auto opaque = opaque_factors.assemble();
+        check(opaque && !has(opaque, "blend_") && opaque.value().material.pass == presentation::RenderPass::opaque,
+            "factors set while blending is off admit an opaque material");
+        // A blend switch set by a parameter becomes two materials; the evaluated parameter picks one per instance.
+        const auto switched = [&](std::uint32_t initial, BlendFactor source, BlendFactor destination) {
+            Fixture fixture;
+            fixture.fragment.glsl = "layout(location=0) in vec2 uv; layout(location=0) out vec4 result;"
+                "void main(){result=vec4(uv,0.0,1.0);}";
+            assets::EffectType flag; flag.kind = assets::EffectValueKind::boolean; flag.rows = 1U; flag.columns = 1U;
+            flag.value_class = assets::EffectValueCategory::scalar; flag.name = "Blend";
+            fixture.effect.types.push_back(flag);
+            for (unsigned shift = 0U; shift < 32U; shift += 8U) fixture.defaults.push_back(static_cast<std::byte>((initial >> shift) & 0xFFU));
+            assets::EffectValue value; value.type = 0U; value.bytes = fixture.defaults;
+            fixture.effect.values.push_back(value); fixture.effect.parameters.push_back({0U, 0U, {}});
+            // The state's own value is an alias of the parameter, as the effect compiler stores a parameter-set state.
+            assets::EffectValue alias; alias.type = 0U; alias.initializer = 0U; fixture.effect.values.push_back(alias);
+            assets::EffectInitializer link; link.kind = assets::EffectInitializerKind::parameter_reference;
+            link.value = 1U; link.parameter = 0U; fixture.effect.initializers.push_back(link);
+            fixture.effect.states.push_back({0U, 0U, 1U, {}, 0U});
+            presentation::shader_states::Assignment assignment;
+            assignment.field = Field::blend_enabled; assignment.domain = presentation::shader_states::Domain::boolean;
+            assignment.state = 0U; assignment.value = 1U; assignment.source_kind = assets::EffectValueKind::boolean; assignment.parameter = 0U;
+            fixture.pass.assignments.assignments.push_back(assignment);
+            fixture.pass.assignments.state_order.push_back(0U);
+            fixture.pass.assignments.requires_evaluation = true;
+            for (auto& state : fixture.pass.render_state) if (state.field == Field::blend_enabled) { state.initial.reset(); state.assigned = assignment; }
+            set_state(fixture, Field::blend_source, source);
+            set_state(fixture, Field::blend_destination, destination);
+            return fixture;
+        };
+        auto choice_on = switched(1U, BlendFactor::source_alpha, BlendFactor::inverse_source_alpha);
+        const auto choice = choice_on.assemble();
+        check(choice && choice.value().blend_state && !has(choice, "blend_") && choice.value().material.pass == presentation::RenderPass::opaque
+                && choice.value().blend_on_program.find("blend_mix") != std::string::npos
+                && choice.value().blend_on_pass == presentation::RenderPass::transparent,
+            "a parameter-set blend switch assembles an opaque material and a blend_mix material");
+        if (choice) {
+            auto instance = material::make_instance(choice.value());
+            check(material::update(choice.value(), {}, instance) && instance.blend_on && instance.material.program == choice.value().blend_on_program
+                    && instance.material.pass == presentation::RenderPass::transparent,
+                "a blend parameter defaulting on selects the blend material per instance");
+            // An override turns it off again; the same buffers are reused.
+            const std::array<std::uint32_t, 1U> off{0U};
+            const std::array<presentation::shader_evaluation::ParameterInput, 1U> inputs{{{0U, {assets::EffectValueKind::boolean, off}}}};
+            check(material::update(choice.value(), {inputs, {}}, instance) && !instance.blend_on
+                    && instance.material.program == choice.value().material.program
+                    && instance.material.pass == presentation::RenderPass::opaque,
+                "a blend parameter set off selects the opaque material");
+        }
+        auto choice_off = switched(0U, BlendFactor::source_alpha, BlendFactor::one);
+        const auto choice_additive = choice_off.assemble();
+        check(choice_additive && choice_additive.value().blend_on_program.find("blend_add") != std::string::npos,
+            "a parameter-set blend switch carries the authored factors into its blend-on material");
+        auto choice_bad = switched(1U, BlendFactor::destination_color, BlendFactor::source_color);
+        const auto choice_refused = choice_bad.assemble();
+        check(!choice_refused && choice_refused.error().message.find("blend state has no translated variant") != std::string::npos,
+            "a parameter-set blend switch whose factors have no variant still refuses naming the pair");
+        Fixture tested;
+        tested.fragment.glsl = "layout(location=0) in vec2 uv; layout(location=0) out vec4 result;"
+            "void main(){result=vec4(uv,0.0,uv.x);}";
+        set_state(tested, Field::alpha_test, true);
+        set_state(tested, Field::alpha_compare, presentation::shader_states::Compare::greater);
+        set_state(tested, Field::alpha_reference, std::uint32_t{128U});
+        const auto alpha_tested = tested.assemble();
+        check(alpha_tested && has(alpha_tested, "discard") && has(alpha_tested, "128.0 / 255.0")
+                && alpha_tested.value().material.pass == presentation::RenderPass::alpha_tested,
+            "an alpha test becomes a discard in an alpha-tested material");
+        check(alpha_tested && has(alpha_tested, "ALPHA_SCISSOR_THRESHOLD") && !has(alpha_tested, "blend_"),
+            "an alpha-tested material without blending writes a scissor threshold, so Godot keeps it in the opaque pass with depth");
+        // The test reads the stage's own alpha (the register local), never the ALPHA output that a blend may force to one.
+        check(alpha_tested && has(alpha_tested, ".a > 128.0 / 255.0") && !has(alpha_tested, "ALPHA > "),
+            "the alpha test compares the stage alpha");
+        auto tested_one_one = blended(BlendFactor::one, BlendFactor::one);
+        tested_one_one.fragment.glsl = "layout(location=0) in vec2 uv; layout(location=0) out vec4 result;"
+            "void main(){result=vec4(uv,0.0,uv.x);}";
+        set_state(tested_one_one, Field::alpha_test, true);
+        set_state(tested_one_one, Field::alpha_compare, presentation::shader_states::Compare::greater);
+        set_state(tested_one_one, Field::alpha_reference, std::uint32_t{128U});
+        const auto one_one_tested = tested_one_one.assemble();
+        check(one_one_tested && has(one_one_tested, "blend_add") && has(one_one_tested, "ALPHA = 1.0")
+                && has(one_one_tested, ".a > 128.0 / 255.0") && !has(one_one_tested, "ALPHA > ")
+                && !has(one_one_tested, "ALPHA_SCISSOR_THRESHOLD"),
+            "one plus one with an alpha test tests the stage alpha, not the forced blend alpha, and stays a blended pass");
+        Fixture culled;
+        set_state(culled, Field::cull, presentation::shader_states::Cull::none);
+        const auto no_cull = culled.assemble();
+        check(no_cull && has(no_cull, "cull_disabled"), "no culling maps to cull_disabled");
+        Fixture depth_off;
+        set_state(depth_off, Field::depth_write, false);
+        const auto no_depth = depth_off.assemble();
+        check(no_depth && has(no_depth, "depth_draw_never") && no_depth.value().material.pass == presentation::RenderPass::opaque,
+            "an opaque material may switch depth writes off");
+        // #3824: varyings without layout qualifiers link by the reflected location, and widths may differ.
+        Fixture unlocated;
+        unlocated.vertex.glsl = "layout(location=0) in vec4 p; out vec2 uv; void main(){gl_Position=p; uv=p.xy;}";
+        unlocated.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv,0.0,1.0);}";
+        const auto without_layout = unlocated.assemble();
+        check(without_layout && has(without_layout, "eawr_link_0"), "varyings without layout qualifiers link by their reflected location");
+        Fixture wide;
+        wide.vertex.glsl = "layout(location=0) in vec4 p; out vec4 uv; void main(){gl_Position=p; uv=p;}";
+        wide.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv,0.0,1.0);}";
+        wide.vertex.reflection.interfaces[1U].type = 0U;
+        const auto padded = wide.assemble();
+        check(padded && has(padded, "varying vec4 eawr_link_0") && has(padded, "eawr_link_0.xy"),
+            "a fragment that reads fewer components than the vertex stage wrote links through the wider varying");
+        Fixture narrow;
+        narrow.vertex.glsl = "layout(location=0) in vec4 p; out vec2 uv; void main(){gl_Position=p; uv=p.xy;}";
+        narrow.fragment.glsl = "in vec4 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv.zw,0.0,1.0);}";
+        narrow.fragment.reflection.interfaces[0U].type = 0U;
+        const auto unwritten = narrow.assemble();
+        // The vertex stage wrote .xy only; the fragment reads .zw, which nothing wrote: a genuinely undefined read.
+        check(!unwritten, "reading a component the vertex stage never wrote still refuses to link");
+        Fixture narrow_ok;
+        narrow_ok.vertex.glsl = narrow.vertex.glsl;
+        narrow_ok.fragment.glsl = "in vec4 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv.xy,0.0,1.0);}";
+        narrow_ok.fragment.reflection.interfaces[0U].type = 0U;
+        check(bool(narrow_ok.assemble()), "a fragment that reads only the components the vertex stage wrote links");
+        // A partial-write merge keeps the other component undefined; using that component for real still refuses.
+        Fixture merge;
+        merge.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; vec4 r0;"
+            "void main(){r0.xyz = vec3(uv,0.0); r0 = vec4(r0.xyz, r0.w); result = vec4(r0.xyz, 1.0);}";
+        merge.fragment.reflection.interfaces[0U].location = 0U;
+        const auto merged = merge.assemble();
+        check(bool(merged), "a partial-write merge that carries an unassigned component is a data movement, not a read");
+        Fixture alpha_unwritten;
+        alpha_unwritten.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; vec4 r0;"
+            "void main(){r0.xyz = vec3(uv,0.0); r0 = vec4(r0.xyz, r0.w); result = r0;}";
+        check(!alpha_unwritten.assemble(), "a colour output whose alpha nothing wrote is refused, not defaulted");
+        // An ordinary assignment replaces the components it writes, so an undefined source component leaves the
+        // destination component undefined whatever it held before.
+        Fixture overwritten;
+        overwritten.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; vec4 r0; vec4 r1;"
+            "void main(){r0 = vec4(1.0); r1.xyz = vec3(uv,0.0); r0 = r1; result = r0;}";
+        overwritten.fragment.reflection.interfaces[0U].location = 0U;
+        check(!overwritten.assemble(), "a full overwrite by a partly undefined source leaves the destination undefined");
+        Fixture overwritten_swizzle;
+        overwritten_swizzle.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; vec4 r0; vec4 r1;"
+            "void main(){r0 = vec4(1.0); r1.xyz = vec3(uv,0.0); r0.xyz = r1.xyw; result = vec4(r0.xyz, 1.0);}";
+        overwritten_swizzle.fragment.reflection.interfaces[0U].location = 0U;
+        check(!overwritten_swizzle.assemble(), "a swizzled overwrite by an undefined component leaves that component undefined");
+        Fixture redefined;
+        redefined.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; vec4 r0;"
+            "void main(){r0.xyz = vec3(uv,0.0); r0 = vec4(uv,0.0,1.0); result = r0;}";
+        redefined.fragment.reflection.interfaces[0U].location = 0U;
+        check(bool(redefined.assemble()), "a full overwrite by a defined source defines every component again");
+    }
     Fixture wrong_program; wrong_program.vertex.compiled_stage.push_back(std::byte{1U});
     check(!wrong_program.assemble(), "pass and translated program bytes must match");
     Fixture remapped_depth; remapped_depth.vertex.identity.selected_variants[1U] = runtime::VariantToken::fixup_clip_depth;

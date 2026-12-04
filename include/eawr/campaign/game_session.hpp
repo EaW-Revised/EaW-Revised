@@ -40,6 +40,8 @@
 // The game session (ADR-012, ADR-014; docs/galactic-architecture.md section 3): the one component
 // that knows both simulation layers. It owns the galaxy and its optional scripted child battle;
 // one session tick runs exactly one layer (WGT-01).
+namespace eawr::script::foc { class CampaignGlobals; }
+
 namespace eawr::campaign {
 
 enum class SessionMode : std::uint8_t {
@@ -459,6 +461,15 @@ public:
     [[nodiscard]] core::Result<void> add_conflict_parent_queries(BattleLayer, GalacticParentQueryFactory);
     [[nodiscard]] bool has_conflict_parent_queries(BattleLayer) const noexcept;
     [[nodiscard]] GalacticParentQueryFactory conflict_parent_queries(BattleLayer) const;
+    // L-55 (#8532): the campaign owner's GlobalValue link for its tactical children (each child's AI seeds from it and
+    // publishes to it) and the write-back this session runs at the child-ending barrier, before the campaign services again.
+    struct ChildGlobals {
+        std::shared_ptr<script::foc::CampaignGlobals> link;
+        std::function<core::Result<void>()> write_back;
+    };
+    void set_child_globals(ChildGlobals globals);
+    // The link installed when a child is built (the owner may install it after the layer services were wired).
+    [[nodiscard]] std::function<std::shared_ptr<script::foc::CampaignGlobals>()> child_globals() const;
 
     using CorruptionMissionService = std::function<core::Result<std::optional<RecordedAdmission>>(
         const sim::galactic::GalacticSnapshot&, const sim::galactic::LiveCorruptionMission&,

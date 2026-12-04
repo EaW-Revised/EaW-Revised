@@ -216,7 +216,12 @@ bool EnvironmentView::prepare_head(Node3D& host, const assets::Map& map, const v
 
     // Camera: the tactical bridge uses the authored space pose, unless an
     // explicit fixed camera was supplied for a capture.
-    const FixedCamera defaults;
+    FixedCamera defaults;
+    if (!options_.capture_path.empty() && options_.camera.empty()) {
+        const Vector2 viewport = host.get_viewport()->get_visible_rect().size;
+        defaults.width = static_cast<std::uint32_t>(camera_input::whole_viewport_extent(viewport.x));
+        defaults.height = static_cast<std::uint32_t>(camera_input::whole_viewport_extent(viewport.y));
+    }
     tactical_ = load_space_tactical(filesystem);
     if (!tactical_.constants) return fail("Space_Mode camera: " + tactical_.failure);
     default_camera_ = space::default_space_camera(map, tactical_.values, defaults.width, defaults.height);
@@ -344,6 +349,16 @@ void EnvironmentView::prepare_renderer(Node3D& host, const vfs::Vfs& filesystem)
 
 }
 
+std::string EnvironmentView::effect_alias(const std::string_view program) {
+    if (!filesystem_ || !scene::is_planet_effect(program)) return {};
+    if (!planet_alias_) {
+        scene::VfsAssetCache cache(*filesystem_);
+        const scene::AssetAccess access = cache.access();
+        planet_alias_ = scene::compiled_effect_alias(access, "Planet.fx");
+    }
+    return *planet_alias_;
+}
+
 void EnvironmentView::prepare_sky(const bool secondary, const assets::Map& map, const vfs::Vfs& filesystem,
                                  const assets::ObjectTypeCatalog& catalog, const bool catalog_loaded,
                                  ReadyScratch& scratch) {
@@ -387,7 +402,8 @@ void EnvironmentView::prepare_sky(const bool secondary, const assets::Map& map, 
                 return scene::missing_material_effect(access, program);
             }, renderer_->shader_translation_enabled()
                 ? std::function<bool(const assets::Submesh&)>{[this](const assets::Submesh& value) { return renderer_->usable_shader(value); }}
-                : std::function<bool(const assets::Submesh&)>{});
+                : std::function<bool(const assets::Submesh&)>{},
+            [this](const std::string_view program) { return effect_alias(program); });
         if (options_.catalog == nullptr) {
             missing.cause = "sky object scale: effective catalog unavailable";
             items_.push_back(std::move(missing));
@@ -502,7 +518,8 @@ bool EnvironmentView::prepare_placement(const assets::Map& map, const vfs::Vfs& 
                     return scene::missing_material_effect(access, program);
                 }, renderer_->shader_translation_enabled()
                     ? std::function<bool(const assets::Submesh&)>{[this](const assets::Submesh& value) { return renderer_->usable_shader(value); }}
-                    : std::function<bool(const assets::Submesh&)>{});
+                    : std::function<bool(const assets::Submesh&)>{},
+                [this](const std::string_view program) { return effect_alias(program); });
             placed.radius = space::surface_radius(surfaces) * placed.scale;
             if (!bind_idle(placement, *model, filesystem, placed)) return false;
             compose_object(placed, surfaces);
@@ -621,6 +638,13 @@ bool EnvironmentView::write_report() const {
     for (const Item& item : items_) drawn += item.status == "drawn" ? 1U : 0U;
     output << "{\n  \"schema_version\": 1,\n  \"mode\": \"map\",\n"
         << "  \"status\": " << json(status_) << ",\n  \"failure\": " << json(failure_) << ",\n"
+        << "  \"bad_sky_frames\": " << bad_sky_frames_ << ",\n  \"first_bad_sky_eye\": ";
+    if (first_bad_sky_eye_) {
+        const auto& eye = *first_bad_sky_eye_;
+        output << "[" << json(std::to_string(eye.x)) << ", " << json(std::to_string(eye.y)) << ", "
+               << json(std::to_string(eye.z)) << "]";
+    } else output << "null";
+    output << ",\n"
         << "  \"backend\": {\"engine\": " << json(backend.engine) << ", \"rendering_method\": "
         << json(backend.rendering_method) << ", \"adapter_vendor\": " << json(backend.adapter_vendor)
         << ", \"adapter_name\": " << json(backend.adapter_name) << ", \"driver_api\": " << json(backend.driver_api)
@@ -754,6 +778,7 @@ void EnvironmentView::camera_event(const viewer::camera_input::RawEvent& event) 
                 failure_ = core::format_diagnostic(bound.error());
                 return;
             }
+            bridge_->set_mouse_options(mouse_options_from(*saved));
         }
         if (auto handled = bridge_->handle(event); !handled) failure_ = core::format_diagnostic(handled.error());
     }
@@ -799,7 +824,7 @@ void EnvironmentView::movie(const bool on, const std::array<float, 3>& target) {
     }
     // #8105: the attract's locked view has no tactical controller; its shots move the view through set_attract_pose.
     movie_ = on && ((bridge_ && bridge_->active()) || (locked_view_ && !completed_));
-    if (!movie_) { movie_fov_.reset(); movie_clip_.reset(); }
+    if (!movie_) { movie_fov_.reset(); movie_roll_.reset(); movie_clip_.reset(); }
     movie_target_ = target;
 }
 
@@ -879,6 +904,36 @@ std::optional<int> EnvironmentView::process(const double delta) {
     // the camera inputs, the second pass (after the live step has composed this frame's poses, before submit)
     // recomposes the same frame from them, so the camera and the mesh are drawn from the same pose (#6448 J1).
     // The second pass takes no input, steps nothing and advances no clock.
+    const auto update_camera_and_sky = [&](const FixedCamera& candidate) {
+        const assets::Vec3f eye = space::source_from_render(candidate.eye);
+        bool valid = std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z);
+        for (const auto& [index, original] : sky_instances_) {
+            static_cast<void>(index);
+            if (!valid) break;
+            const auto transform = space::safe_camera_relative_sky_transform(original, eye_source_, eye);
+            const auto matrix = transform ? instance_matrix(*transform) : std::nullopt;
+            if (!matrix) { valid = false; break; }
+        }
+        if (!valid) {
+            if (!last_bad_sky_frame_ || *last_bad_sky_frame_ != frame_) {
+                last_bad_sky_frame_ = frame_;
+                ++bad_sky_frames_;
+                if (!first_bad_sky_eye_) {
+                    first_bad_sky_eye_ = eye;
+                    UtilityFunctions::push_warning("EAWR-SKY-001: invalid camera-centred sky transform; retaining last good sky");
+                }
+            }
+            // Never submit a non-finite eye; retain the preceding camera as well.
+            if (!std::isfinite(eye.x) || !std::isfinite(eye.y) || !std::isfinite(eye.z)) return;
+        } else {
+            for (const auto& [index, original] : sky_instances_) {
+                const auto transform = space::safe_camera_relative_sky_transform(original, eye_source_, eye);
+                instances_[index].fixed_transform = *instance_matrix(*transform);
+            }
+        }
+        camera_ = candidate;
+        renderer_->set_camera(camera_);
+    };
     const auto present_camera = [&](const bool first_pass, const bool rebuild_snapshot) -> std::optional<int> {
         if (!bridge_) return std::nullopt;
         // Pan follows the overview's drawn yaw; the tactical yaw is kept for its return.
@@ -914,21 +969,20 @@ std::optional<int> EnvironmentView::process(const double delta) {
             frame.eye = movie_eye_;
             frame.target = movie_target_;
             frame.up = {0.0F, 1.0F, 0.0F};
+            if (movie_roll_ && *movie_roll_ != 0.0F) { // BCAM-29: the up vector turns towards the view's right
+                const std::array<float, 3> forward{frame.target[0] - frame.eye[0], frame.target[1] - frame.eye[1], frame.target[2] - frame.eye[2]};
+                const std::array<float, 3> right{forward[1] * frame.up[2] - forward[2] * frame.up[1],
+                    forward[2] * frame.up[0] - forward[0] * frame.up[2], forward[0] * frame.up[1] - forward[1] * frame.up[0]};
+                const float length = std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+                if (length > 1.0e-6F) {
+                    const float sine = std::sin(*movie_roll_), cosine = std::cos(*movie_roll_);
+                    for (std::size_t i = 0; i < 3; ++i) frame.up[i] = frame.up[i] * cosine + right[i] / length * sine;
+                }
+            }
             if (movie_fov_) frame.vertical_fov_degrees = *movie_fov_;
             if (movie_clip_) { frame.near_plane = movie_clip_->first; frame.far_plane = movie_clip_->second; }
         }
-        camera_ = space::environment_view_camera(fixed_camera(frame));
-        renderer_->set_camera(camera_);
-        const assets::Vec3f eye = space::source_from_render(camera_.eye);
-        for (const auto& [index, original] : sky_instances_) {
-            const auto matrix = instance_matrix(space::camera_relative_sky_transform(original, eye_source_, eye));
-            if (!matrix) {
-                completed_ = true;
-                static_cast<void>(fail("camera-centred sky transform exceeds the renderer range"));
-                return 2;
-            }
-            instances_[index].fixed_transform = *matrix;
-        }
+        update_camera_and_sky(space::environment_view_camera(fixed_camera(frame)));
         // The sky moved with the eye: the snapshot is rebuilt once, right before the submit (#8472).
         if (rebuild_snapshot) snapshot_stale_ = true;
         return std::nullopt;
@@ -954,18 +1008,7 @@ std::optional<int> EnvironmentView::process(const double delta) {
         // so they follow the eye as a map camera's do.
         attract_pose_pending_ = false;
         snapshot_stale_ = true;
-        camera_ = space::environment_view_camera(fixed_camera(locked_frame_));
-        renderer_->set_camera(camera_);
-        const assets::Vec3f eye = space::source_from_render(camera_.eye);
-        for (const auto& [index, original] : sky_instances_) {
-            const auto matrix = instance_matrix(space::camera_relative_sky_transform(original, eye_source_, eye));
-            if (!matrix) {
-                completed_ = true;
-                static_cast<void>(fail("camera-centred sky transform exceeds the renderer range"));
-                return 2;
-            }
-            instances_[index].fixed_transform = *matrix;
-        }
+        update_camera_and_sky(space::environment_view_camera(fixed_camera(locked_frame_)));
     }
     const bool admitted_clock = populate_result_ && populate_result_->render_clock;
     std::uint32_t tick = admitted_clock ? 0U
@@ -1248,6 +1291,9 @@ void SpaceEnvironment::live_camera_movie_eye(const std::array<float, 3>& eye) {
 }
 void SpaceEnvironment::live_camera_movie_fov(const std::optional<float> fov) {
     if (state_->view) state_->view->movie_fov(fov);
+}
+void SpaceEnvironment::live_camera_movie_roll(const std::optional<float> roll) {
+    if (state_->view) state_->view->movie_roll(roll);
 }
 void SpaceEnvironment::live_camera_movie_clip(const std::optional<std::pair<float, float>> clip) {
     if (state_->view) state_->view->movie_clip(clip);

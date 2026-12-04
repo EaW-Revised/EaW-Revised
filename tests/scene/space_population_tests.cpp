@@ -802,7 +802,45 @@ void attachment_owner_contracts() {
     }
 }
 
+void lod_selection_contracts() {
+    auto unit = placement(0, "Test", {"MeshGloss.fx", "MeshGloss.fx", "MeshGloss.fx", "MeshGloss.fx", "MeshGloss.fx"});
+    unit.surfaces[0].mesh_name = "Hull_LOD0";
+    unit.surfaces[1].mesh_name = "Hull_LOD1";
+    unit.surfaces[2].mesh_name = "Hull_LOD2";
+    unit.surfaces[3].mesh_name = "Always";
+    unit.surfaces[4].mesh_name = "Damage_LOD0";
+    eawr::scene::LiveUnitTags tags;
+    tags.hardpoints.emplace_back();
+    tags.hardpoints.back().damage_decal = "Damage_LOD0";
+    tags.hardpoints.back().bone = "Hardpoint_Bone_LOD0";
+    eawr::assets::Model authored;
+    authored.bones = {bone("Root", -1), bone("Hardpoint_Bone_LOD0", 0)};
+    authored.meshes.emplace_back();
+    authored.meshes.back().name = "Damage_LOD0";
+    authored.meshes.back().bone = 1;
+    for (const auto& [detail, expected] : std::array<std::pair<float, std::size_t>, 5>{{
+             {-1.0F, 0}, {0.0F, 0}, {0.5F, 1}, {1.0F, 2}, {2.0F, 2}}}) {
+        const auto result = eawr::scene::classify_live_unit(unit, tags, false, detail);
+        expect(result.drawn_surfaces == std::vector<std::size_t>{expected, 3}, "detail selects one LOD and retains untagged surfaces");
+        expect(result.damage_decals.size() == 1 && result.damage_decals[0].surface == 4,
+               "a named damage decal in a nonselected LOD remains accessible");
+        expect((eawr::scene::hardpoint_art(eawr::scene::HardpointState::destroyed).damage_decal
+                && result.damage_decals[0].selected_lod) == (expected == 0),
+               "a destroyed hardpoint draws its named decal only in the selected LOD");
+        expect(result.hardpoints.size() == 1 && result.hardpoints[0].bone == "Hardpoint_Bone_LOD0",
+               "a hardpoint bone name in a nonselected LOD remains available");
+        const auto art = eawr::scene::hardpoint_owner_art(authored, result.hardpoints);
+        expect(art.mesh_hardpoint == std::vector<std::size_t>{0} && authored.bones[1].name == result.hardpoints[0].bone,
+               "the retained model resolves the named nonselected mesh and bone");
+    }
+    const auto both = eawr::scene::mesh_levels("Turret_ALT1_LOD2");
+    const auto reversed = eawr::scene::mesh_levels("Turret_LOD2_ALT1");
+    expect(both.alt == 1 && both.lod == 2 && reversed.alt == 1 && reversed.lod == 2,
+           "LOD parsing retains ALT in either order");
+}
+
 int main() {
+    lod_selection_contracts();
     attachment_owner_contracts();
     projectile_effect_contracts();
     synthetic_contracts();

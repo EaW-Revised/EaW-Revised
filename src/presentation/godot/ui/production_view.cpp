@@ -96,6 +96,8 @@ EawrProductionPanel::~EawrProductionPanel() {
 
 void EawrProductionPanel::setup(Setup setup) {
     setup_ = std::move(setup);
+    tactical_credits_.font = setup_.credits_font;
+    tactical_credits_.cell = setup_.credits_cell;
     tactical_population_.font = setup_.population_font;
     tactical_population_.cell = setup_.population_cell;
     tactical_tech_.font = setup_.tech_font;
@@ -392,13 +394,9 @@ void EawrProductionPanel::update_text() {
     }
     // PU-65: the whole credits, right-justified at the bone plus Text_Offset.
     if (setup_.credits) {
-        const model::HudIconText& look = *setup_.credits;
-        const float centre_y = look.text.rect.y + look.text.rect.height / 2.0F;
-        const float right = look.text.rect.x + look.text.rect.width + look.text_offset.x;
-        const String value = view_.credits ? String(view_.credits->c_str()) : String();
-        draw_text(credits_text_, value, screen({right - 120.0F, centre_y - 8.0F + look.text_offset.y, 120.0F, 16.0F}),
-                  look.right_justified ? HORIZONTAL_ALIGNMENT_RIGHT : HORIZONTAL_ALIGNMENT_LEFT, look.text.colour,
-                  look.text.point_size, look.text.outline);
+        // #9403: the same authored readout as the population row: icon, font, colour and offsets from Text_Credits_tactical.
+        const std::string& shown = !view_.credits_shown.empty() ? view_.credits_shown : view_.credits.value_or(std::string());
+        tactical_credits_.update(*this, *setup_.credits, String::utf8(shown.c_str()), setup_.placement(), setup_.space());
     }
     if (setup_.population) tactical_population_.update(*this, *setup_.population,
         String::utf8(view_.tactical_population.c_str()), setup_.placement(), setup_.space());
@@ -621,17 +619,6 @@ void EawrProductionPanel::_draw() {
         art_allocations_ += allocations;
         art_buffer_work_ += buffers;
     }
-    // PU-65: the money icon.
-    if (setup_.credits && !setup_.credits->icon.empty()) {
-        const Ref<Texture2D> icon = setup_.optional_texture ? setup_.optional_texture(setup_.credits->icon) : Ref<Texture2D>();
-        if (icon.is_valid()) {
-            const auto& rect = setup_.credits->text.rect;
-            const Vector2 size = icon->get_size();
-            const float x = rect.x + rect.width / 2.0F - size.x / 2.0F;
-            const float y = rect.y + rect.height / 2.0F - size.y / 2.0F;
-            draw_texture_rect(icon, screen({x, y, size.x, size.y}), false);
-        }
-    }
     // PU-66, PU-67: the open pane: its art, the pool icons (greyed when they do not fit), the close
     // button and the population icon.
     if (!pane_open_ || !setup_.pane) return;
@@ -730,6 +717,8 @@ std::string EawrProductionPanel::report_json() const {
            << ", \"credits\": " << (view_.credits ? json(*view_.credits) : std::string("null"))
            << ", \"population\": " << json(view_.population)
            << ", \"tactical_population\": " << json(view_.tactical_population)
+           << ", \"tactical_credits_rect\": " << rect_json(tactical_credits_.text_rect)
+           << ", \"credits_shown\": " << json(view_.credits_shown)
            << ", \"tactical_population_rect\": " << rect_json(tactical_population_.text_rect)
            << ", \"tactical_population_icon_rect\": " << rect_json(tactical_population_.icon_rect)
            << ", \"tactical_tech\": " << json(tech_text_)

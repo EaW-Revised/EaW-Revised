@@ -389,6 +389,55 @@ __ACCUMULATION__
         self.run_fixture(harness.replace('__FUNCTIONS__', function(source,
                          'GodotRenderer::ProxyResult SpacePopulation::append_model_proxies(')))
 
+    def test_skipped_birth_uses_firing_snapshot_and_rejoins_first_step(self):
+        source = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()
+        start = source.index('        const V now = vec(projectile.position);', source.index('bool BattleEffects::draw_flying_projectiles'))
+        end = source.index('        const auto direction =', start)
+        harness = r'''
+#include <cassert>
+#include <map>
+#include <optional>
+using V = float;
+V vec(V x) { return x; }
+V add(V a, V b) { return a + b; }
+V sub(V a, V b) { return a - b; }
+V scale(V a, float b) { return a * b; }
+struct Distance { int value; int raw() const { return value; } };
+struct Projectile { int id; V position; Distance travelled; };
+struct Snapshot { int tick; int completed_tick() const { return tick; } };
+struct Visual { std::optional<V> land_launch; int launch_tick{}; };
+int main() {
+    const Projectile fired{8, 10, {0}}, step{8, 30, {20}}, second{8, 50, {40}};
+    const Snapshot birth{21}, next{22}, later{23};
+    std::map<int, Visual> visibility_by_id{{8, {}}};
+    const auto visibility = visibility_by_id.find(8);
+    const std::map<int, int> shooters{{8, 19}};
+    bool land_muzzle_lookup_ = true;
+    bool bone_available = true;
+    int lookups = 0;
+    const auto posed_land_launch = [&](const Projectile& shot, int type, const Snapshot& snapshot, bool skipped) {
+        ++lookups;
+        assert(&shot == &fired && type == 19 && &snapshot == &birth && skipped);
+        return bone_available ? std::optional<V>(2) : std::nullopt;
+    };
+    const auto draw = [&](const Projectile* before, const Projectile& projectile, const Snapshot& previous,
+                          const Snapshot& latest, double alpha) {
+__DRAW__
+        return centre;
+    };
+    // Birth tick was never drawn. Each alpha can also be the first observed frame.
+    for (double alpha : {0.0, 0.25, 1.0}) {
+        visibility->second = {};
+        assert(draw(&fired, step, birth, next, alpha) == static_cast<V>(2 + 28 * alpha));
+    }
+    assert(draw(&step, second, next, later, 0.5) == 40 && lookups == 3);
+    bone_available = false;
+    visibility->second = {};
+    assert(draw(&fired, step, birth, next, 0.25) == 15 && lookups == 4);
+}
+'''
+        self.run_fixture(harness.replace('__DRAW__', source[start:end]))
+
     def test_fog_delay_and_ended_flights_do_not_request_slots(self):
         source = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()
         start = source.index('    std::map<std::string, std::vector<const tactical::Projectile*>> flying;')

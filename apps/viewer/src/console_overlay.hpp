@@ -7,11 +7,13 @@
 // simulation (the L commands are presentation only).
 
 #include "console_gate.hpp"
+#include "interface_switch.hpp"
 
 #include "eawr/presentation/console/keys.hpp"
 #include "eawr/presentation/console/session.hpp"
 
 #include <godot_cpp/classes/canvas_layer.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/classes/input_event.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/label.hpp>
@@ -57,10 +59,21 @@ public:
     void run_line(const std::string& line);
     [[nodiscard]] console::Session& session() noexcept { return session_; }
 
+    // TOGGLE_INTERFACE (owner 12-02): while the interface is hidden an open console is not drawn, takes no keys and no focus,
+    // and the Escape gate is released; it returns as it was when the interface does. Closed, it only remembers the state.
+    void follow_interface(bool hidden);
+    [[nodiscard]] bool interface_hidden() const noexcept { return interface_hidden_; }
+    [[nodiscard]] bool shown() const noexcept { return presentation::ui::console_visible(open_, interface_hidden_); }
+
     void _input(const godot::Ref<godot::InputEvent>& event) override;
 
 protected:
-    static void _bind_methods() {}
+    // Test seam (GDScript, tests/presentation/renderer/test_hide_interface.py): the same switch press the bound key makes, the
+    // overlay's observable state, and the Escape gate the menus read. Nothing else reaches them; no shipped code calls these.
+    static void _bind_methods();
+    bool test_press_interface();
+    godot::Dictionary test_state() const;
+    bool test_escape_down(bool raw_down) const;
 
 private:
     void update_panel_width();
@@ -87,6 +100,14 @@ private:
     std::int64_t toggle_code_{};
     bool enabled_{true};
     bool open_{};
+    bool interface_hidden_{};
+    // TOGGLE_INTERFACE: the overlay's follower on the process-wide switch (a Godot class keeps its own bases to Godot).
+    struct Follower final : InterfaceFollower {
+        explicit Follower(EawrConsoleOverlay& overlay) : overlay_(overlay) {}
+        void follow_interface(const bool hidden) override { overlay_.follow_interface(hidden); }
+        EawrConsoleOverlay& overlay_;
+    } follower_{*this};
+    InterfaceSwitch::Subscription interface_follow_;
     std::uint64_t opens_{};
     std::uint64_t commands_{};
 };

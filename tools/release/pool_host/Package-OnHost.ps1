@@ -41,7 +41,7 @@ if ($NoSymbols -and $Public) { throw '-NoSymbols is for owner test kits and cann
 $tools = 'sim_headless','sim_bench','path_bench','asset_scan','asset_validate','xml_scan','scene_scan','sky_scan','unit_scan','script_smoke','hud_movie_prepare'
 # Every expected binary must be in the build tree before anything is staged.
 $expected = @(); foreach ($t in $tools) { $expected += "$t.exe", "$t.pdb" }
-if ($Kind -eq 'release') { $expected += 'EAWR.exe', 'EAWR Mods.exe', 'eawr_mods_service.exe', 'eawr_loadcheck.exe', 'EAWR.pdb' }
+if ($Kind -eq 'release') { $expected += 'EAWR.exe', 'Revised Launcher.exe', 'eawr_mods_service.exe', 'eawr_loadcheck.exe', 'EAWR.pdb' }
 $buildApps = Join-Path $buildSrc 'apps'
 if (-not (Test-Path -LiteralPath $buildApps -PathType Container)) { throw "build tree has no apps folder: $buildApps" }
 foreach ($file in $expected) {
@@ -90,7 +90,7 @@ function Copy-Built([string]$name, [string]$ext) {
 foreach ($t in $tools) { $null = Copy-Built $t '.exe'; $null = Copy-Built $t '.pdb' }
 if ($Kind -eq 'release') {
     $launcher = Copy-Built 'EAWR' '.exe'
-    $start = Copy-Built 'EAWR Mods' '.exe'
+    $start = Copy-Built 'Revised Launcher' '.exe'
     $service = Copy-Built 'eawr_mods_service' '.exe'
     $loadcheck = Copy-Built 'eawr_loadcheck' '.exe'
     $null = Copy-Built 'EAWR' '.pdb'
@@ -100,7 +100,7 @@ if ($Kind -eq 'release') {
     # The Debug archive carries the Release launcher and manager binaries (same bytes as the player zip).
     $launcher = Join-Path $InputsDir 'EAWR.exe'
     $service = Join-Path $InputsDir 'eawr_mods_service.exe'
-    foreach ($f in $launcher, (Join-Path $InputsDir 'EAWR Mods.exe'), $service, (Join-Path $InputsDir 'eawr_loadcheck.exe')) { if (-not (Test-Path -LiteralPath $f)) { throw "missing $f" } }
+    foreach ($f in $launcher, (Join-Path $InputsDir 'Revised Launcher.exe'), $service, (Join-Path $InputsDir 'eawr_loadcheck.exe')) { if (-not (Test-Path -LiteralPath $f)) { throw "missing $f" } }
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $bd 'src\core\generated') | Out-Null
 Copy-Item -LiteralPath (Join-Path $buildSrc 'src\core\generated\build_identity.cpp') -Destination (Join-Path $bd 'src\core\generated\build_identity.cpp')

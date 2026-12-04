@@ -122,6 +122,9 @@ inline constexpr float card_mark_scale = 0.75F;      // AB-08
 // player's map: an override, else the default. Nothing when no ability row does, and nothing for an unbound row
 // (KM-B2): a rebound ability answers on its new chord only.
 [[nodiscard]] std::optional<std::uint32_t> ability_hotkey(const PlayerSettings& settings, const KeyChord& chord) noexcept;
+// The key-map row behind ability_hotkey (the lowest index when two rows share the chord, KM-S5), so a caller can
+// compare its index with a battle command's; null when no ability row answers.
+[[nodiscard]] const KeyMapCommand* ability_hotkey_row(const PlayerSettings& settings, const KeyChord& chord) noexcept;
 
 // The stand-in state until #76: every ability of a card unit is ready and off autofire; `overrides`
 // stages other states per card unit and ability (the gallery and the eye-check runs).

@@ -164,7 +164,11 @@ headless replay hashes do not change.
 - **UA-P1** The snapshot carries no damage type, so the view uses the `Damage_Normal` entry, then
   `Damage_Misc` (`death_clone_type`). All M2 types list only `Damage_Normal`.
 - **UA-P2** The death clip's variant is the unit's ID modulo the variant count instead of
-  retail's synchronized draw; every M2 clone has one variant.
+  retail's synchronized draw; every M2 clone has one variant. This presentation choice also
+  applies to ordinary land infantry. On stock Naboo a stormtrooper hit by a Rebel rifle fell,
+  held its prone pose and faded. The capture did not distinguish its two authored DIE variants.
+  With no ordinary clone entry, the viewer uses the infantry's own type (UA-07), plays its
+  authored clip and reads the infantry persistence override from GameConstants (UA-08).
 - **UA-P3** The clone shows at the unit's last drawn pose, from the first frame the unit is gone,
   and only when the local player saw the unit on that frame. Its clip clock counts whole ticks of
   the presentation clock (30 Hz) from the unit's last tick.

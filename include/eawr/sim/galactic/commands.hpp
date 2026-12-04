@@ -46,7 +46,8 @@ inline constexpr std::uint16_t gui_click = 17; // WST-37: a clicked HUD componen
 inline constexpr std::uint16_t corruption_dialog_opened = 18; // WGCH-121
 inline constexpr std::uint16_t seat_admit = 19; // #7869: a human seat joins a loaded save (load prologue only; GC lane 2026-11-18)
 inline constexpr std::uint16_t debug_console = 20; // DC-3 #8377: one typed debug envelope {verb, version, args}; replaces one-opcode-per-cheat
-inline constexpr std::uint16_t first_reserved = 21;
+inline constexpr std::uint16_t battle_view_ready = 21; // #8449: the issuing seat's battle scene is loaded (all-peers-ready gate)
+inline constexpr std::uint16_t first_reserved = 22;
 inline constexpr std::uint16_t last_reserved = 61;
 inline constexpr std::uint16_t debug_set_planet_owner = 62;
 inline constexpr std::uint16_t debug_set_fleet_orbit = 63;
@@ -125,6 +126,13 @@ struct JoinBattleSide {
     EntityId conflict{};
     BattleJoinSide side{BattleJoinSide::first};
     friend bool operator==(const JoinBattleSide&, const JoinBattleSide&) = default;
+};
+
+// #8449 (project policy, no retail counterpart): the issuing human seat reports that its battle scene is loaded. A multiplayer
+// child battle stays at tick zero until every active human seat has reported or the readiness deadline has passed.
+struct BattleViewReady {
+    EntityId conflict{};
+    friend bool operator==(const BattleViewReady&, const BattleViewReady&) = default;
 };
 
 // WGS-33..35: quick/autosave admission is separate from the ordinary save-event route.
@@ -406,7 +414,7 @@ struct TransferSurface {
 using CommandPayload =
     std::variant<PauseGalaxy, ResumeGalaxy, SetSpeed, DebugSetPlanetOwner, DebugSetFleetOrbit, TacticalLayerCommand,
         SaveRequest, PostLoadFixup, SeatAdmit, CreateFleet, AddFleetMembers, RemoveFleetMembers, MergeFleets, SetFleetOrbitSlot,
-        ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
+        ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, BattleViewReady, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
         StorySpeechDone>;

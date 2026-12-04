@@ -5,6 +5,8 @@
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/animation/animation.hpp"
+#include "eawr/presentation/ui/flash_wave.hpp"
+#include "eawr/presentation/ui/radar_event_pool.hpp"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
@@ -18,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <iterator>
 #include <numbers>
 #include <sstream>
 #include <utility>
@@ -28,6 +31,8 @@ namespace eawr::presentation::godot_backend {
 namespace {
 
 namespace model = presentation::ui;
+// Presentation sample rate for radar-event animation; see foc-minimap.md.
+constexpr double radar_event_samples_per_second = 30.0;
 
 [[nodiscard]] std::string rect_json(const Rect2& rect) {
     std::ostringstream output;
@@ -53,6 +58,7 @@ EawrMinimap::~EawrMinimap() {
         if (marker.item.is_valid()) RenderingServer::get_singleton()->free_rid(marker.item);
     }
     if (order_layer_.is_valid()) RenderingServer::get_singleton()->free_rid(order_layer_);
+    if (beacon_ring_layer_.is_valid()) RenderingServer::get_singleton()->free_rid(beacon_ring_layer_);
 }
 
 void EawrMinimap::prepare_orders(const vfs::Vfs& filesystem) {
@@ -97,10 +103,32 @@ void EawrMinimap::prepare_orders(const vfs::Vfs& filesystem) {
             }
         }
     }
-    // OF-04: cache the authored skinned radar animation in normalized map units.
-    // These tiny models are sampled once here; gestures and frames reuse their arrays.
-    for (auto& art : order_art_) {
-        if (art.duration <= 0.0 || art.duration > 10.0 || art.scale <= 0.0 || art.model.empty()) continue;
+    for (auto& art : order_art_) prepare_art(art, filesystem);
+
+    order_material_.instantiate();
+    order_material_->set_blend_mode(CanvasItemMaterial::BLEND_MODE_ADD);
+    auto* server = RenderingServer::get_singleton();
+    order_layer_ = server->canvas_item_create();
+    server->canvas_item_set_parent(order_layer_, get_canvas_item());
+    server->canvas_item_set_z_index(order_layer_, model::minimap_event_layer_z);
+    server->canvas_item_set_clip(order_layer_, true);
+    if (!beacon_ring_layer_.is_valid()) {
+        beacon_ring_layer_ = server->canvas_item_create();
+        server->canvas_item_set_parent(beacon_ring_layer_, get_canvas_item());
+        server->canvas_item_set_z_index(beacon_ring_layer_, model::minimap_beacon_layer_z);
+    }
+    server->canvas_item_set_clip(beacon_ring_layer_, true);
+    server->canvas_item_set_material(beacon_ring_layer_, order_material_->get_rid());
+    for (auto& marker : order_markers_) {
+        marker.item = server->canvas_item_create();
+        server->canvas_item_set_parent(marker.item, order_layer_);
+        server->canvas_item_set_material(marker.item, order_material_->get_rid());
+    }
+}
+
+void EawrMinimap::prepare_art(OrderArt& target, const vfs::Vfs& filesystem) {
+    for (auto& art : std::span<OrderArt>(&target, 1)) {
+        if (art.duration <= 0.0 || art.scale <= 0.0 || art.model.empty()) continue;
         auto mesh = assets::load_model(filesystem, "data/art/models/" + art.model);
         if (!mesh) continue;
         const auto dot = art.model.find_last_of('.');
@@ -112,10 +140,14 @@ void EawrMinimap::prepare_orders(const vfs::Vfs& filesystem) {
                 matrix[1] * point.x + matrix[5] * point.y + matrix[9] * point.z + matrix[13],
                 matrix[2] * point.x + matrix[6] * point.y + matrix[10] * point.z + matrix[14]};
         };
-        const auto count = static_cast<std::size_t>(std::ceil(art.duration * 30.0));
+        const double fps = player.value().frames_per_second();
+        const double cycle = fps > 0.0 ? static_cast<double>(player.value().playable_frames()) / fps : 0.0;
+        art.cycle = cycle;
+        const double sampled_seconds = cycle > 0.0 ? std::min(art.duration, cycle) : 1.0 / radar_event_samples_per_second;
+        const auto count = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(sampled_seconds * radar_event_samples_per_second)));
         art.samples.resize(count);
         for (std::size_t frame = 0; frame < count; ++frame) {
-            auto pose = player.value().sample({static_cast<float>(frame) / 30.0F});
+            auto pose = player.value().sample({static_cast<float>(static_cast<double>(frame) / radar_event_samples_per_second)});
             if (!pose) continue;
             auto& sample = art.samples[frame];
             for (const auto& part : mesh.value().meshes) for (const auto& submesh : part.submeshes) {
@@ -159,17 +191,6 @@ void EawrMinimap::prepare_orders(const vfs::Vfs& filesystem) {
             }
         }
     }
-    order_material_.instantiate();
-    order_material_->set_blend_mode(CanvasItemMaterial::BLEND_MODE_ADD);
-    auto* server = RenderingServer::get_singleton();
-    order_layer_ = server->canvas_item_create();
-    server->canvas_item_set_parent(order_layer_, get_canvas_item());
-    server->canvas_item_set_clip(order_layer_, true);
-    for (auto& marker : order_markers_) {
-        marker.item = server->canvas_item_create();
-        server->canvas_item_set_parent(marker.item, order_layer_);
-        server->canvas_item_set_material(marker.item, order_material_->get_rid());
-    }
 }
 
 void EawrMinimap::move_feedback(const model::MinimapPoint centre, const model::OrderMode mode, const bool double_click) {
@@ -177,28 +198,107 @@ void EawrMinimap::move_feedback(const model::MinimapPoint centre, const model::O
     const std::size_t art = mode == model::OrderMode::attack_move ? 1U : double_click ? 2U : 0U;
     if (order_art_[art].samples.empty() || order_art_[art].texture.is_null()) return;
     auto* server = RenderingServer::get_singleton();
-    OrderMarker* slot = nullptr;
-    // OF-03: a double click removes the youngest ordinary radar click.
-    if (art == 2U) {
-        for (auto& marker : order_markers_) {
-            if (marker.active && marker.art == 0U && (!slot || marker.born >= slot->born)) slot = &marker;
-        }
-    }
-    if (order_art_[art].singleton) for (auto& marker : order_markers_) {
-        if (marker.active && marker.art == art) { slot = &marker; break; }
-    }
-    if (!slot) for (auto& marker : order_markers_) if (!marker.active) { slot = &marker; break; }
-    if (!slot) slot = &*std::min_element(order_markers_.begin(), order_markers_.end(),
-        [](const auto& left, const auto& right) { return left.born < right.born; });
+    // OF-03: a double click removes the youngest ordinary radar click; beacons are protected.
+    OrderMarker* slot = model::radar_event_slot(order_markers_, art, art == 2U, order_art_[art].singleton);
+    if (!slot) return;
     if (slot->active) ++orders_replaced_;
+    server->canvas_item_set_parent(slot->item, order_layer_);
+    server->canvas_item_set_modulate(slot->item, Color(1, 1, 1, 1));
     server->canvas_item_clear(slot->item);
     slot->centre = centre;
     slot->born = order_seconds_;
     slot->art = art;
     slot->sample = std::numeric_limits<std::size_t>::max();
     slot->active = true;
+    slot->beacon_player.reset();
     ++orders_shown_;
     order_frame(order_seconds_);
+}
+
+std::size_t EawrMinimap::event_art(const vfs::Vfs& filesystem, const std::string_view event) {
+    const auto found = std::find_if(order_art_.begin(), order_art_.end(),
+        [&](const auto& art) { return core::iequals(art.name, event); });
+    if (found != order_art_.end()) return static_cast<std::size_t>(found - order_art_.begin());
+    OrderArt art;
+    art.name = event;
+    if (auto radar = data::load_document(filesystem, "data/xml/radarmap.xml")) {
+        if (const auto authored = model::radar_event_data(&radar.value().root, event)) {
+            art.name = authored->name;
+            art.model = authored->model;
+            art.scale = authored->scale;
+            art.duration = authored->duration;
+            art.singleton = authored->singleton;
+        }
+    }
+    prepare_art(art, filesystem);
+    order_art_.push_back(std::move(art));
+    return order_art_.size() - 1;
+}
+
+void EawrMinimap::event_feedback(const vfs::Vfs& filesystem, const std::string_view event,
+    const model::MinimapPoint centre, const double age) {
+    if (!order_events_enabled_ || event.empty()) return;
+    const auto index = event_art(filesystem, event);
+    const auto& art = order_art_[index];
+    if (art.samples.empty() || art.texture.is_null() || !model::radar_event_alive(age, art.duration)) return;
+    OrderMarker* slot = model::radar_event_slot(order_markers_, index, false, art.singleton);
+    if (!slot) return;
+    if (slot->active) ++orders_replaced_;
+    auto* server = RenderingServer::get_singleton();
+    server->canvas_item_set_parent(slot->item, order_layer_);
+    server->canvas_item_set_modulate(slot->item, Color(1, 1, 1, 1));
+    server->canvas_item_clear(slot->item);
+    slot->centre = centre;
+    slot->born = order_seconds_ - age;
+    slot->art = index;
+    slot->sample = std::numeric_limits<std::size_t>::max();
+    slot->active = true;
+    slot->beacon_player.reset();
+    ++orders_shown_;
+    order_frame(order_seconds_);
+}
+
+void EawrMinimap::beacon_feedback(const vfs::Vfs& filesystem, const std::string_view event,
+    const model::MinimapPoint centre, const std::uint32_t player, const std::uint64_t tick,
+    const std::uint64_t sequence, const double age) {
+    if (!order_events_enabled_ || event.empty()) return;
+    const auto previous = beacon_sequences_.find(player);
+    if (previous != beacon_sequences_.end() && previous->second.tick == tick && previous->second.sequence == sequence
+        && previous->second.centre.x == centre.x && previous->second.centre.y == centre.y) return;
+    for (auto& marker : order_markers_) {
+        if (marker.active && marker.beacon_player == player) {
+            marker.active = false;
+            RenderingServer::get_singleton()->canvas_item_clear(marker.item);
+        }
+    }
+    const auto index = event_art(filesystem, event);
+    const auto found = order_art_.begin() + static_cast<std::ptrdiff_t>(index);
+    if (found->samples.empty() || found->texture.is_null() || !model::radar_event_alive(age, found->duration)) return;
+    OrderMarker* slot = model::radar_event_slot(order_markers_, 0, false, false);
+    if (!slot) return; // A full pool of live beacons remains protected; retry on the next sync.
+    beacon_sequences_[player] = {tick, sequence, centre};
+    RenderingServer::get_singleton()->canvas_item_set_parent(slot->item, beacon_ring_layer_);
+    RenderingServer::get_singleton()->canvas_item_clear(slot->item);
+    slot->centre = centre;
+    slot->born = order_seconds_ - std::max(0.0, age);
+    slot->art = static_cast<std::size_t>(found - order_art_.begin());
+    slot->sample = std::numeric_limits<std::size_t>::max();
+    slot->active = true;
+    slot->beacon_player = player;
+    order_frame(order_seconds_);
+}
+
+void EawrMinimap::retain_beacons(const std::span<const std::uint32_t> players) {
+    for (auto& marker : order_markers_) {
+        if (marker.active && marker.beacon_player
+            && std::find(players.begin(), players.end(), *marker.beacon_player) == players.end()) {
+            marker.active = false;
+            RenderingServer::get_singleton()->canvas_item_clear(marker.item);
+        }
+    }
+    std::erase_if(beacon_sequences_, [&](const auto& entry) {
+        return std::find(players.begin(), players.end(), entry.first) == players.end();
+    });
 }
 
 void EawrMinimap::order_frame(const double seconds) {
@@ -207,11 +307,12 @@ void EawrMinimap::order_frame(const double seconds) {
     auto* server = RenderingServer::get_singleton();
     const Rect2 rect = minimap_rect();
     if (order_layer_.is_valid()) server->canvas_item_set_custom_rect(order_layer_, true, rect);
+    if (beacon_ring_layer_.is_valid()) server->canvas_item_set_custom_rect(beacon_ring_layer_, true, rect);
     for (auto& marker : order_markers_) {
         if (!marker.active) continue;
         const auto& art = order_art_[marker.art];
         const double age = std::max(0.0, seconds - marker.born);
-        if (age >= art.duration) {
+        if (!model::radar_event_alive(age, art.duration)) {
             marker.active = false;
             server->canvas_item_clear(marker.item);
             ++orders_expired_;
@@ -220,7 +321,9 @@ void EawrMinimap::order_frame(const double seconds) {
         server->canvas_item_set_transform(marker.item, Transform2D(0.0F,
             Vector2(rect.size.x * static_cast<float>(art.scale), rect.size.y * static_cast<float>(art.scale)),
             0.0F, to_screen(marker.centre)));
-        const auto frame = std::min(art.samples.size() - 1, static_cast<std::size_t>(age * 30.0));
+        const double position = art.cycle > 0.0 ? std::fmod(age, art.cycle) : 0.0;
+        const auto frame = std::min(art.samples.size() - 1,
+            static_cast<std::size_t>(position * radar_event_samples_per_second));
         if (frame == marker.sample) continue;
         marker.sample = frame;
         const auto& sample = art.samples[frame];
@@ -388,6 +491,12 @@ void EawrMinimap::_notification(const int what) {
     if (what == NOTIFICATION_MOUSE_EXIT) {
         right_down_ = false;
     } else if (what == NOTIFICATION_PROCESS) {
+        flash_wave_.advance(get_process_delta_time());
+        const float level = flash_wave_.level();
+        for (const auto& marker : order_markers_) if (marker.active && marker.beacon_player)
+            RenderingServer::get_singleton()->canvas_item_set_modulate(marker.item, Color(level, level, level, 1.0F));
+        if (std::any_of(frame_.blips.begin(), frame_.blips.end(), [](const auto& blip) { return blip.beacon; }))
+            queue_redraw();
         if (get_size() != laid_out_) {
             laid_out_ = get_size();
             queue_redraw();
@@ -434,7 +543,7 @@ void EawrMinimap::_draw() {
     }
     std::size_t missing = 0;
     for (const model::MinimapBlip& blip : frame_.blips) {
-        if (blip.icon.empty()) continue;
+        if (blip.icon.empty() || blip.beacon) continue;
         const Ref<Texture2D> texture = setup_.texture ? setup_.texture(blip.icon) : Ref<Texture2D>();
         if (texture.is_null()) {
             ++missing;
@@ -479,6 +588,41 @@ void EawrMinimap::_draw() {
             draw_line(to_screen((*segment)[0]), to_screen((*segment)[1]), Color(1.0F, 1.0F, 1.0F, 1.0F), 1.0F, false);
         }
     }
+    // Beacon icons and their additive rings sit above the camera guide and every ordinary blip.
+    if (!beacon_ring_layer_.is_valid()) {
+        beacon_ring_layer_ = server->canvas_item_create();
+        server->canvas_item_set_parent(beacon_ring_layer_, get_canvas_item());
+        server->canvas_item_set_z_index(beacon_ring_layer_, model::minimap_beacon_layer_z);
+        server->canvas_item_set_material(beacon_ring_layer_, order_material_->get_rid());
+    }
+    server->canvas_item_clear(beacon_ring_layer_);
+    constexpr int ring_segments = 32; // presentation choice; see foc-minimap.md
+    constexpr float ring_padding = 3.0F;
+    constexpr float ring_width = 2.0F;
+    constexpr double beacon_intro_seconds = 2.0;
+    constexpr float beacon_intro_scale = 1.5F;
+    beacon_rings_drawn_ = 0;
+    for (const auto& blip : frame_.blips) {
+        if (!blip.beacon) continue;
+        const Vector2 centre = to_screen(blip.centre);
+        const float intro = blip.beacon_age < beacon_intro_seconds ? beacon_intro_scale : 1.0F;
+        const Vector2 size(static_cast<float>(blip.half_size[0]) * rect.size.x * intro,
+                           static_cast<float>(blip.half_size[1]) * rect.size.y * intro);
+        const auto texture = setup_.texture && !blip.icon.empty() ? setup_.texture(blip.icon) : Ref<Texture2D>();
+        if (texture.is_valid()) draw_texture_rect(texture, Rect2(centre - size * 0.5F, size), false, colour(blip.colour));
+        const float radius = std::max(size.x, size.y) * 0.5F + ring_padding;
+        PackedVector2Array points;
+        for (int i = 0; i <= ring_segments; ++i) {
+            const float angle = static_cast<float>(2.0 * std::numbers::pi * i / ring_segments);
+            points.push_back(centre + Vector2(std::cos(angle), std::sin(angle)) * radius);
+        }
+        const float level = flash_wave_.level();
+        const Color base = colour(blip.colour);
+        PackedColorArray colours;
+        colours.push_back(Color(base.r * level, base.g * level, base.b * level, 1.0F));
+        server->canvas_item_add_polyline(beacon_ring_layer_, points, colours, ring_width, true);
+        ++beacon_rings_drawn_;
+    }
 }
 
 std::string EawrMinimap::report_json() const {
@@ -486,7 +630,9 @@ std::string EawrMinimap::report_json() const {
     output << "{\"rect\": " << rect_json(minimap_rect()) << ", \"backdrop\": \"" << setup_.backdrop
            << "\", \"backdrop_drawn\": " << (backdrop_tiles_.is_valid() ? "true" : "false")
            << ", \"backdrop_repeats\": " << model::minimap_backdrop_repeats << ", \"frames\": " << frames_
-           << ", \"blips\": " << frame_.blips.size() << ", \"icons_missing\": " << icons_missing_
+           << ", \"blips\": " << frame_.blips.size() << ", \"beacon_rings\": " << beacon_rings_drawn_
+           << ", \"beacon_layer_z\": " << model::minimap_beacon_layer_z
+           << ", \"icons_missing\": " << icons_missing_
            << ", \"order_feedback\": {\"shown\": " << orders_shown_ << ", \"expired\": " << orders_expired_
            << ", \"replaced\": " << orders_replaced_ << ", \"active\": "
            << std::count_if(order_markers_.begin(), order_markers_.end(), [](const auto& marker) { return marker.active; })

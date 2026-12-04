@@ -128,6 +128,8 @@ void EawrMessageBox::set_scrollable_text(const std::string& text) {
 void EawrMessageBox::choose(const int64_t result) {
     if (chosen_) return;
     chosen_ = true;
+    result_ = result;
+    if (result_sink_ != nullptr) *result_sink_ = result;
     emit_signal("result_chosen", result);
     queue_free();
 }

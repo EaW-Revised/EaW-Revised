@@ -131,7 +131,8 @@ std::string TacticalHud::report_json() const {
     output << "{\"gift\": {\"visible\": " << (state.gift_button && state.gift_button->is_visible_in_tree() ? "true" : "false")
         << ", \"enabled\": " << (state.gift_enabled ? "true" : "false")
         << ", \"open\": " << (state.gift_open ? "true" : "false")
-        << ", \"base\": " << (state.gift_button && state.gift_button->get_texture_normal().is_valid() ? "true" : "false")
+        << ", \"base\": " << (state.gift_button && (state.gift_button->get_texture_normal().is_valid() || state.gift_button->has_kit_face()) ? "true" : "false")
+        << ", \"look\": " << json(state.gift_look)
         << ", \"overlay\": " << json(state.gift_button ? state.gift_button->overlay_name() : "none")
         << ", \"recipient_overlay\": " << json(!state.gift_cells.empty() ? state.gift_cells.front().button->overlay_name() : "none")
         << ", \"layout_changes\": " << state.gift_layout.changes()
@@ -154,7 +155,9 @@ std::string TacticalHud::report_json() const {
     output << "}, \"beacon_button\": {\"presses\": "
            << (state.beacon_button ? state.beacon_button->presses() : 0) << ", \"icon\": "
            << (state.beacon_button && state.beacon_button->icon_shown() ? "true" : "false") << ", \"overlay\": "
-           << json(state.beacon_button ? state.beacon_button->overlay_name() : "none") << "}, ";
+           << json(state.beacon_button ? state.beacon_button->overlay_name() : "none")
+           << ", \"cooldown_visible\": " << (state.beacon_button && state.beacon_button->cooldown_visible() ? "true" : "false")
+           << ", \"cooldown_text\": " << json(state.beacon_button ? state.beacon_button->cooldown_text().utf8().get_data() : "") << "}, ";
     output << "\"retreat_button\": {\"present\": " << (state.retreat_button ? "true" : "false")
            << ", \"presses\": " << (state.retreat_button ? state.retreat_button->presses() : 0)
            << ", \"icon\": " << (state.retreat_button && state.retreat_button->icon_shown() ? "true" : "false")
@@ -277,6 +280,8 @@ std::string TacticalHud::report_json() const {
     if (state.cards != nullptr) output << ", \"unit_cards\": " << state.cards->report_json();
     if (state.heroes != nullptr) output << ", \"hero_tray\": " << state.heroes->report_json();
     if (state.production != nullptr) output << ", \"production\": " << state.production->report_json();
+    // #9404: the Mission Objectives panel as drawn (header, lines, shown, screen rect).
+    if (state.objectives != nullptr) output << ", \"objectives\": " << state.objectives->report_json();
     if (state.abilities != nullptr) output << ", \"ability_buttons\": " << state.abilities->report_json();
     output << ", \"team_dock\": {\"team_game\": " << (state.team_dock.team_game() ? "true" : "false")
            << ", \"revision\": " << state.team_dock.revision() << ", \"rows\": [";
@@ -319,7 +324,9 @@ std::string TacticalHud::report_json() const {
     output << "}";
     if (state.overlay != nullptr) output << ", \"battle_overlay\": " << state.overlay->report_json();
     output << ", \"overview\": " << (state.overview ? "true" : "false")
+           << ", \"interface_hidden\": " << (state.interface_hidden ? "true" : "false")
            << ", \"shell_shown\": " << (shell_shown() ? "true" : "false");
+    output << ", \"mp_roster\": " << mp_roster_report_json();
     output << ", \"options_presses\": " << options_presses() << ", \"diagnostics\": [";
     for (std::size_t index = 0; index < state.diagnostics.size(); ++index) {
         output << (index == 0 ? "" : ", ") << json(core::format_diagnostic(state.diagnostics[index]));

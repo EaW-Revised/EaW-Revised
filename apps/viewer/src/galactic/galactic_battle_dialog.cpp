@@ -112,10 +112,12 @@ bool GalacticMode::State::build_battle_dialog() {
         }
         return built;
     };
-    style.pending = [this, texture = style.texture, text = style.text](Vector2 size, bool single, bool passive) {
-        return build_pending_battle_hud(*filesystem, command_catalog, *hud_fonts, command_faction, size, single, passive, texture,
+    style.pending = [this, texture = style.texture, text = style.text](Vector2 size, bool single, bool passive, bool join) {
+        auto built = build_pending_battle_hud(*filesystem, command_catalog, *hud_fonts, command_faction, size, single, passive, join, texture,
             [this](std::string_view name) { return shell_texture(name); }, text,
             [this](const std::string& cue) { if (audio) audio->ui_sound(cue); });
+        if (built.frame && kit_theme_builder) built.frame->set_theme(kit_theme_builder(size));
+        return built;
     };
     style.pending_click_sound = [this](bool single, bool begin) {
         const auto* component = command_catalog.find(begin ? (single ? "attack_button_single" : "choice_button_left")

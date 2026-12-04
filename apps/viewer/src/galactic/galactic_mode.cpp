@@ -1,7 +1,10 @@
 #include "eawr/core/perf_diag/feed_writer.hpp"
 #include "../frame_diag.hpp"
 #include "../camera_input.hpp"
+#include "galactic_mouse_drag.hpp"
 #include "../root_resize_settle.hpp"
+#include "../match_chat_overlay.hpp"
+#include "../key_map_input.hpp"
 #include "../edge_pointer.hpp"
 #include "../polled_pointer.hpp"
 #include "../viewer_load_notes.hpp"
@@ -377,6 +380,8 @@ bool GalacticMode::State::start_game(platform::LiveGameSession::Options live_opt
     // Bound only the VFS LRU; later battles reopen sharing inside their LOAD gate.
     if (filesystem) scene::VfsAssetCache(*filesystem).begin_galactic_gameplay(
         options.model_cache_budget_off ? std::numeric_limits<std::uint64_t>::max() : scene::default_model_cache_budget_bytes);
+    // #9181: the galaxy, its space and land battles and every handoff between them share one chat window.
+    if (options.lan_match) EawrMatchChat::ensure(filesystem, {});
     if (!options.lan_acceptance_directory.empty()) {
         if (!options.lan_match || !options.lan_start) { failure = "GC acceptance needs an agreed lobby launch"; return false; }
         options.lan_match->configure_acceptance(options.lan_acceptance_directory, options.campaign, options.mod_root.empty(),
@@ -514,6 +519,37 @@ void GalacticMode::State::apply_options_galactic_speed(const int before, const i
     const auto step = platform::galactic_options_speed_step(before, after);
     if (!step) return;
     submit_strategic_speed(platform::galactic_speed_step_factor(*step));
+}
+
+bool GalacticMode::State::simplified_faction_colours() const {
+    const auto* saved = ActiveSettings::get();
+    return options.red_green_routes || (saved && saved->gameplay.simplified_faction_colours);
+}
+
+void GalacticMode::State::apply_options_faction_colours() {
+    if (!galaxy) return;
+    hud_facts_snapshot.reset();
+    hud_label_content_versions.clear();
+    planet_hover_key.reset();
+    if (route_styles) {
+        const auto observed = local_observation_index();
+        for (const auto& route : galaxy->routes) {
+            const auto line = route_lines.find(route.id);
+            const auto a = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+                [&](const auto& planet) { return planet.id == route.from; });
+            const auto b = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+                [&](const auto& planet) { return planet.id == route.to; });
+            if (line == route_lines.end() || a == galaxy->planets.end() || b == galaxy->planets.end()) continue;
+            const auto owners = route_owners(*a, *b, &observed);
+            const auto zoom = line->second.zoom();
+            if (line->second.set_type(galactic_view::route_type(owners, simplified_faction_colours(),
+                route_styles->good_faction, route_styles->evil_faction))) {
+                static_cast<void>(line->second.set_zoom(zoom == 0.0F ? 1.0F : 0.0F));
+                static_cast<void>(line->second.set_zoom(zoom));
+            }
+        }
+    }
+    update_hud();
 }
 
 void GalacticMode::State::submit_strategic_speed(const sim::math::Fixed factor) {
@@ -705,6 +741,15 @@ bool GalacticMode::State::refresh_game() {
         (void)galactic_view::acknowledge_battle_summary(acknowledged_battle_summary, frame, frame.summary_closed);
     pending_battle_planet = galactic_view::pending_battle_radar_planet(frame, galaxy->local.player);
     published_system_hold = bool(frame.pending_conflict) || frame.summary_hold != 0 || bool(frame.battle);
+    if (stayout_hint && stayout_hint->is_visible() && godot::Time::get_singleton()->get_ticks_msec() >= stayout_hint_until_msec) stayout_hint->hide();
+    // #9283: a seat with no battle side (it stayed out) keeps the galaxy's independent orders while the child runs.
+    stayout_orders_open = false; stayout_conflict.reset();
+    if (frame.conflict && frame.battle && !frame.pending_conflict && frame.summary_hold == 0 && galaxy->local.player != 0) {
+        const auto& seats = frame.conflict->seats;
+        const auto binding = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat == sim::SeatId{galaxy->local.seat}; });
+        if (binding == seats.end() || binding->player == 0) { stayout_orders_open = true; stayout_conflict = frame.conflict; }
+    }
+    service_stayout_proof(frame);
     published_hero_returns = frame.hero_returns;
     const auto& departing = orbit_landing_view.observe(frame, landing_events.events);
     if (departing != departing_transports) {
@@ -790,7 +835,7 @@ bool GalacticMode::State::refresh_game() {
                 const auto to = planet_slots.find(route.to);
                 if (from == planet_slots.end() || to == planet_slots.end()) continue;
                 const auto owners = route_owners(galaxy->planets[from->second], galaxy->planets[to->second], &observed);
-                if (line->second.set_type(galactic_view::route_type(owners, options.red_green_routes,
+                if (line->second.set_type(galactic_view::route_type(owners, simplified_faction_colours(),
                     route_styles->good_faction, route_styles->evil_faction)) && line->second.zoom() == 1.0F) {
                     // A recreated relation invalidates its focused zoom material/spark state.
                     static_cast<void>(line->second.set_zoom(0.0F));
@@ -949,20 +994,54 @@ void GalacticMode::State::apply_camera() {
     const Vector2i viewport_size(static_cast<int32_t>(camera.width), static_cast<int32_t>(camera.height));
     // The stretched container owns its child's render resolution (#2153).
     galaxy_container->set_size(Vector2(viewport_size));
-    renderer->set_camera(camera);
+    // #9053: a layer takes a new size one at a time (LayerResizeStagger), at any aspect: a layer that waits draws with a
+    // covering camera (stale_layer_vertical_fov), so it never leaves an uncovered edge.
+    std::array<std::array<std::uint32_t, 2>, 4> own_sizes{};
+    for (std::size_t index = 0; index < scenes.size(); ++index) {
+        const Vector2i own = scenes[index].viewport->get_size();
+        own_sizes[index] = {static_cast<std::uint32_t>(own.x), static_cast<std::uint32_t>(own.y)};
+    }
     for (std::size_t index = 0; index < scenes.size(); ++index) {
         Layer& layer = scenes[index];
-        const Vector2i size(static_cast<int32_t>(camera.width), static_cast<int32_t>(camera.height));
-        if (layer.viewport->get_size() != size) layer.viewport->set_size(size);
-        layer.image->set_size(Vector2(static_cast<float>(camera.width), static_cast<float>(camera.height)));
-        if (index != 0) {
-            FixedCamera layer_camera = camera;
-            // WGP-01a in gc-presentation.md: the
-            // shared nonworld render temporarily uses this depth interval.
-            layer_camera.near_plane = 10.0F;
-            layer_camera.far_plane = 100000.0F;
-            layer.renderer->set_camera(layer_camera);
+        if (layer.viewport->get_size() != viewport_size && layer_resize.take(frames)) {
+            layer.viewport->set_size(viewport_size);
+            scene_refresh.invalidate(index); // its cached picture and the ones drawn over it come from the new target
         }
+    }
+    // Until a layer has the size it renders with a covering camera of its own size and its picture is scaled up to where the
+    // common camera puts the same points (stale_layer_scale, overflow cropped), so the layers, the HUD and picking agree on every frame. A layer's
+    // picture is drawn inside the viewport of the next layer of the chain (1, 2, 3, then 0, which is on the window):
+    // it is scaled by its own factor over that layer's, as the next layer's picture is scaled in turn.
+    constexpr std::array<std::size_t, 4> next_layer{0, 2, 3, 0}; // chain 1 -> 2 -> 3 -> 0; [0] is on the window
+    for (std::size_t index = 0; index < scenes.size(); ++index) {
+        const Vector2i own = scenes[index].viewport->get_size();
+        own_sizes[index] = {static_cast<std::uint32_t>(own.x), static_cast<std::uint32_t>(own.y)};
+    }
+    const auto picture_scales = galactic_view::layer_picture_scales(own_sizes, camera.width, camera.height);
+    for (std::size_t index = 0; index < scenes.size(); ++index) {
+        Layer& layer = scenes[index];
+        const Vector2i own = layer.viewport->get_size();
+        FixedCamera layer_camera = camera;
+        if (own != viewport_size) {
+            layer_camera = galactic_view::fixed_camera(seat_camera(), static_cast<std::uint32_t>(own.x),
+                static_cast<std::uint32_t>(own.y), galactic_view::stale_layer_vertical_fov(
+                    static_cast<std::uint32_t>(own.x), static_cast<std::uint32_t>(own.y), camera.width, camera.height));
+        }
+        // The picture is drawn into the viewport of the layer above it, or into the window (layer 0).
+        const Vector2 canvas = index == 0 ? Vector2(static_cast<float>(camera.width), static_cast<float>(camera.height))
+                                          : Vector2(scenes[next_layer[index]].viewport->get_size());
+        const Vector2 scale(picture_scales[index][0], picture_scales[index][1]);
+        layer.image->set_size(canvas * scale);
+        layer.image->set_position(canvas * (Vector2(1.0F, 1.0F) - scale) * 0.5F);
+        if (index == 0) {
+            renderer->set_camera(layer_camera);
+            continue;
+        }
+        // WGP-01a in gc-presentation.md: the
+        // shared nonworld render temporarily uses this depth interval.
+        layer_camera.near_plane = 10.0F;
+        layer_camera.far_plane = 100000.0F;
+        layer.renderer->set_camera(layer_camera);
     }
     capture_renderer->set_camera(camera);
     update_hud();
@@ -1155,6 +1234,11 @@ GalacticMode::Options GalacticMode::from_command_line() {
             options.proof_options_invalid |= value != "yes";
         }
         else if (argument == "--eawr-galactic-space-proof") options.space_cycle_proof = value;
+        else if (argument == "--eawr-galactic-battle-ready-delay-ms") {
+            std::uint32_t delay{};
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), delay);
+            if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && delay <= 600000U) options.battle_ready_delay_ms = delay;
+        }
         else if (argument == "--eawr-galactic-arrival-proof") options.arrival_proof = value;
         else if (argument == "--eawr-galactic-restore") options.restore_save = Options::RestoreSave{{}, value};
         else if (argument == "--eawr-galactic-save-dir" || argument == "--eawr-save-dir") options.save_directory = ViewerPath{value}.native();
@@ -1422,7 +1506,10 @@ bool GalacticMode::ready(Node3D& host) {
             const auto order = platform::battle_join_order(join_frame, sim::SeatId{owner->galaxy->local.seat}, conflict,
                 stay_out ? sim::galactic::BattleJoinSide::stay_out
                     : first ? sim::galactic::BattleJoinSide::first : sim::galactic::BattleJoinSide::second);
-            if (order) { owner->game->submit(*order); ++owner->submitted_orders; }
+            if (order) {
+                owner->game->submit(*order); ++owner->submitted_orders;
+                if (stay_out) { owner->watch_conflict = conflict; owner->watching_battle = true; }
+            }
             // #8802: the join click and the side it chose (the player team or the other side) are traced too.
             UtilityFunctions::print(String(galactic_view::VoteTrace::join_click(join_frame, sim::SeatId{owner->galaxy->local.seat},
                 owner->galaxy->local.player, conflict, !join_frame.battle_join || stay_out ? 0
@@ -2151,14 +2238,19 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
     // PS-05: the search owns text/navigation through the kit controls. The
     // window remains usable while paused, but never opens over a prompt/tour.
     if (state.planet_search && state.planet_search->pointer_inside()) return;
-    // #8803: Ctrl+P opens and closes the players list of a multiplayer galaxy map (the list's button does the same).
+    // The players list uses the shared, rebindable Player List action.
     if (const auto* key = Object::cast_to<InputEventKey>(event.ptr());
-        key && key->is_pressed() && !key->is_echo() && key->is_ctrl_pressed()
-        && !key->is_shift_pressed() && !key->is_alt_pressed() && !key->is_meta_pressed()
-        && key->get_keycode() == KEY_P && state.lan_roster.root && !state.lan_roster.ended && !state.tour && !state.camera_modal_open()) {
-        cancel_input();
-        state.toggle_lan_roster();
-        return;
+        key && key->is_pressed() && !key->is_echo() && !key->is_meta_pressed()
+        && state.lan_roster.root && !state.lan_roster.ended && !state.tour && !state.camera_modal_open()) {
+        const auto* settings = ActiveSettings::get();
+        static const presentation::ui::PlayerSettings defaults{};
+        const auto chord = presentation::ui::effective_key(settings ? *settings : defaults, "TOGGLE_PLAYER_LIST");
+        const auto focus = input_focus(*state.host->get_viewport());
+        if (chord && *chord == key_map_chord(*key) && !focus.text_focus && !focus.modal_open) {
+            cancel_input();
+            state.toggle_lan_roster();
+            return;
+        }
     }
     if (const auto* key = Object::cast_to<InputEventKey>(event.ptr());
         key && key->is_pressed() && !key->is_echo() && key->is_ctrl_pressed()
@@ -2195,6 +2287,7 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
     if (const auto* mouse = Object::cast_to<InputEventMouse>(event.ptr());
         mouse && !wheel && state.hud && pointer_over_panel(*state.hud, mouse->get_position())) {
         state.scrolling = state.orbiting = false;
+        state.right_click.cancel();
         state.scroll_hold.end();
         state.map_input.held_scroll = state.map_input.held_rotate = false;
         return;
@@ -2235,9 +2328,9 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
     }
     if (const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr())) {
         const auto index = button->get_button_index();
-        if (index == MOUSE_BUTTON_RIGHT && button->is_pressed() && state.selected_fleet
-            && state.displayed_snapshot) {
-            const auto position = button->get_position();
+        // #9286: the fleet order of a right CLICK is issued at release once the press proved to be no drag and no chord.
+        const auto submit_right_order = [&](const Vector2& position) {
+            if (!state.selected_fleet || !state.displayed_snapshot) return;
             if (const auto* picked = state.picked_planet(position.x, position.y)) {
                 const auto planets = state.input_planets();
                 // #3072: a selected whole card moves every fleet of its slot as one stack.
@@ -2250,16 +2343,28 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
                         }
                 if (const auto intent = galactic_view::fleet_destination_intent(*state.published_snapshot,
                         state.galaxy->local.player, state.selected_fleet, picked->id, planets, stack)) {
-                    if (stack.size() > 1 ? state.submit_fleet_stack(*intent, stack) : widget_drop(*intent)) {
-                        state.scrolling = state.map_input.held_scroll = false;
-                        state.scroll_hold.end();
-                        return;
-                    }
+                    static_cast<void>(stack.size() > 1 ? state.submit_fleet_stack(*intent, stack) : widget_drop(*intent));
                 }
             }
+        };
+        if (button->is_pressed()) {
+            if (index == MOUSE_BUTTON_RIGHT) {
+                const auto position = button->get_position();
+                const auto mask = static_cast<std::int64_t>(button->get_button_mask());
+                state.right_press_position = {position.x, position.y};
+                // A right press while another button is held is a chord, no click (left, middle: whatever the switches say).
+                state.right_click.press(state.selected_fleet && state.displayed_snapshot
+                    && (mask & (MOUSE_BUTTON_MASK_LEFT | MOUSE_BUTTON_MASK_MIDDLE)) == 0);
+            } else {
+                state.right_click.cancel(); // a second button pressed after the right one: no click either
+            }
         }
-        if (index == MOUSE_BUTTON_RIGHT) state.scrolling = button->is_pressed()
-            && flight.state() == galactic_view::CameraState::overview;
+        if (index == MOUSE_BUTTON_RIGHT) {
+            const auto* saved = ActiveSettings::get();
+            state.scrolling = ::eawr::viewer::galactic::right_drag_scrolls(button->is_pressed(),
+                flight.state() == galactic_view::CameraState::overview,
+                saved && saved->gameplay.alternate_mouse, saved && saved->gameplay.right_button_scroll);
+        }
         if (index == MOUSE_BUTTON_MIDDLE) {
             const bool was_orbiting = state.orbiting;
             state.orbiting = button->is_pressed();
@@ -2285,6 +2390,8 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
         state.map_input.held_scroll = state.scrolling;
         state.map_input.held_rotate = state.orbiting;
         if (!button->is_pressed()) {
+            if (index == MOUSE_BUTTON_RIGHT && state.right_click.release())
+                submit_right_order(Vector2(state.right_press_position[0], state.right_press_position[1]));
             if (index == MOUSE_BUTTON_LEFT) static_cast<void>(state.map_input.release_widget([](auto) {}));
             return;
         }
@@ -2322,7 +2429,7 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
         return;
     }
     if (const auto* motion = Object::cast_to<InputEventMouseMotion>(event.ptr())) {
-        if (!state.orbiting && !state.scrolling) return;
+        if (!state.orbiting && !state.scrolling && !state.right_click.armed()) return;
         // #5990 (WGUI-78): the cursor stays at its press point. The drag is the position's distance from
         // where the cursor was last known, not Godot's relative, which carries our own warp-back and merges
         // with real motion on a busy frame. The warp itself happens once per frame in process().
@@ -2334,6 +2441,8 @@ void GalacticMode::input(const Ref<InputEvent>& event) {
         }
         const float fx = relative.x / static_cast<float>(std::max(1U, state.camera.width));
         const float fy = relative.y / static_cast<float>(std::max(1U, state.camera.height));
+        state.right_click.moved(fx, fy); // #9286: a right press that travelled is a drag, not an order
+        if (!state.orbiting && !state.scrolling) return;
         if (state.orbiting && !state.scrolling) {
             state.orbit_travel[0] += fx;
             state.orbit_travel[1] += fy;
@@ -2361,6 +2470,7 @@ void GalacticMode::cancel_input() {
     state_->held.clear();
     state_->orbiting = false;
     state_->scrolling = false;
+    state_->right_click.cancel();
     state_->scroll_hold.end();
     state_->map_input.cancel_pointer();
     state_->ground_hud.pressed = 0; state_->ground_hud.double_release = false;
@@ -2379,6 +2489,7 @@ void GalacticMode::pointer_left() {
     if (state_->tactical) state_->tactical->pointer_left();
     state_->orbiting = false;
     state_->scrolling = false;
+    state_->right_click.cancel();
     state_->scroll_hold.end();
     state_->map_input.cancel_pointer();
     state_->ground_hud.pressed = 0; state_->ground_hud.double_release = false;
@@ -2480,9 +2591,18 @@ struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
         out.reveal = state.options.galactic_reveal;
         out.victory_pending = snapshot.victory() && snapshot.victory()->pending.has_value();
         std::map<sim::galactic::PlayerId, std::string> factions;
-        if (!state.galaxy->local.faction.empty()) factions[out.me] = state.galaxy->local.faction;
-        for (const auto& planet : state.galaxy->planets) if (planet.owner && !planet.owner_faction.empty()) factions.emplace(*planet.owner, planet.owner_faction);
-        for (const auto& marker : state.galaxy->fleets) if (!marker.faction.empty()) factions.emplace(marker.owner, marker.faction);
+        if (state.content) for (const auto& player : state.content->snapshot.players) {
+            std::string name = player.faction;
+            if (state.audio_catalog && state.battle_text && !name.empty()) {
+                auto faction = state.audio_catalog->resolve(name, data::Category::faction);
+                if (faction) if (const auto* key = faction.value().value("Text_ID")) {
+                    const auto caption = state.battle_text(key->value.raw_text);
+                    if (caption != key->value.raw_text && caption.find_first_not_of(" \t\r\n") != std::string::npos) name = caption;
+                }
+            }
+            factions.emplace(player.id, std::move(name));
+        }
+        if (state.battle_text) out.empty_faction_label = state.battle_text("TEXT_EAWR_CONSOLE_FACTION_EMPTY");
         std::map<sim::galactic::PlayerId, std::int64_t> tech;
         if (const auto& economy = snapshot.player_economy()) for (const auto& row : economy->players) tech[row.player] = row.current_tech;
         for (const auto& player : snapshot.players()) {

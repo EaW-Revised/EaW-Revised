@@ -203,7 +203,7 @@ and developers. Every game download needs your own Forces of Corruption installa
 
 | File | Who needs it |
 | --- | --- |
-| `eaw-revised-<version>-windows-x64-player.zip` | **Everyone who wants to play on Windows.** Extract into a writable folder and double-click `EAWR.exe`. Includes the bundled Godot 4.7.2 engine, game, mod launcher (`EAWR Mods.exe`), `eawr_loadcheck.exe` to check a mod chain. |
+| `eaw-revised-<version>-windows-x64-player.zip` | **Everyone who wants to play on Windows.** Extract into a writable folder and double-click `EAWR.exe`. Includes the bundled Godot 4.7.2 engine, game, mod launcher (`Revised Launcher.exe`), `eawr_loadcheck.exe` to check a mod chain. |
 | `eaw-revised-<version>-windows-x64-developer.zip` | **Modders and developers.** Eleven command-line simulation, asset/XML/scene/unit/sky scan, script check, HUD movie preparation and benchmark programs. See the archive's `README.md` for each program. Windows may need the Microsoft Visual C++ runtime. |
 | `eaw-revised-<version>-linux-x64-player.zip` | **Everyone who wants to play on Linux x64.** Extract with `unzip` (it keeps the executable bits) and run `./play.sh`. Includes the bundled patched Godot 4.7.2 engine and the game; no launcher or mod manager yet. Needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 or newer), OpenSSL 3, a Vulkan driver (or Mesa software rendering) and your own copy of the game. Tested with software rendering on Ubuntu 24.04; hardware reports welcome. |
 | `eaw-revised-<version>-linux-x64-developer.zip` | **Linux modders and developers.** The same eleven command-line tools built for Linux x64. See `README.md` inside. |
@@ -238,7 +238,7 @@ the Debug package is not published.
 
 Set `EAWR_REVISED_LAYER_DIR` or pass `--revised-layer <dir>` to provide the Revised layer source containing `Data/Audio` and `Data/XML`. It is copied to `Revised/Data` beside `EAWR.exe`; player and Debug packages require it; `--allow-missing-revised-layer` permits a preview without it and warns. `--public` requires the exact reviewed layer recorded in `tools/release/revised-layer-manifest.json`; missing, extra or changed files fail packaging. The advisor selection voices are included. The pool wrapper accepts `-RevisedLayer`, `-AllowMissingRevisedLayer`, and `-Public`. For a pool package produced with `-AllowMissingRevisedLayer`, run `python tools/release/add_revised_layer.py <extracted-player-folder> --revised-layer <dir> --zip <player.zip>` locally to add it and refresh the folder checksums and zip. Never commit layer content.
 
-The layer root also carries `revised.ico`, the Revised logo the launcher shows for the built-in Revised row (it looks in `Revised/`, then `Revised/Data`, an `.ico` first). The repository owns it like the layer XML templates (`tools/revised_icon/revised.ico`, a `REPO_LAYER_FILES` row with a reviewed manifest row), and the same file is the application icon of `EAWR.exe` and `EAWR Mods.exe`: to change the logo, replace that one file and refresh its manifest row and its `image_allowlist` digest in `tools/publish_scan/config.json`.
+The layer root also carries `revised.ico`, the Revised logo the launcher shows for the built-in Revised row (it looks in `Revised/`, then `Revised/Data`, an `.ico` first). The repository owns it like the layer XML templates (`tools/revised_icon/revised.ico`, a `REPO_LAYER_FILES` row with a reviewed manifest row), and the same file is the application icon of `EAWR.exe` and `Revised Launcher.exe`: to change the logo, replace that one file and refresh its manifest row and its `image_allowlist` digest in `tools/publish_scan/config.json`.
 
 `package_release.py --godot <Godot_v4.7.2-stable_win64.exe> --launcher <EAWR.exe>` also writes the player zip
 (Windows x64). These existing commands keep the normal layout and never fetch a manager pin.
@@ -246,9 +246,9 @@ Opt in to the manager with `--with-mods-manager --mods-service <eawr_mods_servic
 both pool-built executables and validates them and the pinned artifact before packaging. Use
 `--launcher-artifact <manager.zip>` for a local zip matching `config/launcher-pin.json`, or omit it to
 download and verify the pinned GitHub release with GitHub CLI. Manager mode adds `eawr_mods_service.exe`,
-`launcher/`, `launcher-pin.json` and `EAWR Mods.exe` (which starts `EAWR.exe --mods` without a console). Build the `eawr_mods_start`
+`launcher/`, `launcher-pin.json` and `Revised Launcher.exe` (which starts `EAWR.exe --mods` without a console). Build the `eawr_mods_start`
 target beside `EAWR.exe`; manager packaging requires both executables from the same launcher output folder.
-To install the optional desktop shortcut, run `"EAWR Mods.exe" --create-shortcut`.
+To install the optional desktop shortcut, run `"Revised Launcher.exe" --create-shortcut`.
 The native launcher is required by the player CLI; the former option to omit it has been removed.
 The normal layout is `EAWR.exe` (the native launcher) (legacy EAWR-3962) at the root; `godot/` with the pinned patched
 GUI runtime (the patched EAWR fork build, see `third_party/godot/README.md`: its SHA-256 must equal
@@ -370,7 +370,7 @@ different host in its own tree, holding one of the host's build slot locks. Both
 An owner test kit is built like a release but is local and unsigned, and published only to invited testers through the [private channel](#private-test-kits). Two rules (owner, 2026-11-03/04):
 
 - **Engine:** the kit takes its engine only through `tools/release/kit_engine.py` (`stage_engine`: the pinned patched player and console exe from `tools/engine_pins.json`, fail closed on anything else). Run `python tools/release/kit_engine.py verify <kit folder or zip>` before handing the kit over. Never copy `godot/*` from an older kit.
-- **Layout:** the kit is the player layout, the same file list as a release player folder: `EAWR.exe`, `EAWR Mods.exe`, `eawr_loadcheck.exe`, `eawr_mods_service.exe`, `godot/`, `launcher/`, `launcher-pin.json`, `project/`, `Revised/`, `runtime.json`, `SHA256SUMS`, `README.md` (plus `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/`). It is built by `tools/release/package_release.py --with-mods-manager` through `tools/release/pool_host/Package-OnHost.ps1`, from a root-tools build of the same commit (EAWR, EAWR Mods, the mods service, the load check and the tools). The old dev layout (`start_test.py`, `demo.py`, `start-*.cmd`) is not an owner kit. Compare the finished folder's file list with the last accepted kit before reporting it ready.
+- **Layout:** the kit is the player layout, the same file list as a release player folder: `EAWR.exe`, `Revised Launcher.exe`, `eawr_loadcheck.exe`, `eawr_mods_service.exe`, `godot/`, `launcher/`, `launcher-pin.json`, `project/`, `Revised/`, `runtime.json`, `SHA256SUMS`, `README.md` (plus `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses/`). It is built by `tools/release/package_release.py --with-mods-manager` through `tools/release/pool_host/Package-OnHost.ps1`, from a root-tools build of the same commit (EAWR, Revised Launcher, the mods service, the load check and the tools). The old dev layout (`start_test.py`, `demo.py`, `start-*.cmd`) is not an owner kit. Compare the finished folder's file list with the last accepted kit before reporting it ready.
 
 The cut also writes a hash-pinned `kit-manifest.json` (plan, host and finish sections) that `finish_kit.py` checks and delivers as
 a sidecar `<kit>.zip.manifest.json`; see the [owner kit runbook](../tools/release/KIT-RUNBOOK.md#the-kit-manifest). The manifest is
@@ -437,7 +437,7 @@ routes check their inputs with the same `host_package.py`.
 A cross-built Debug archive links the static release runtime (`EAWR_DEBUG_CRT=OFF`), so the host needs no Debug CRT
 or UCRT libraries (no `release-debug-crt` directory). Pass
 `--kit-debug --no-test --package-on-host <config.json>`; set `debug` to `true` in that config and add
-`local_inputs.release_dir` containing `EAWR.exe`, `EAWR Mods.exe`, `eawr_mods_service.exe` and
+`local_inputs.release_dir` containing `EAWR.exe`, `Revised Launcher.exe`, `eawr_mods_service.exe` and
 `eawr_loadcheck.exe` from the same commit's Release build. The packager checks the embedded identities and retains
 the Debug symbols. Verify the Debug archive with the Windows fresh-user gate before a release that includes it.
 
@@ -540,7 +540,7 @@ The details of each step follow.
 4. The maintainer fetches the result and runs `python tools/release/sign_release.py verify <release dir> --final <final dir> --subject <name>`
    (and the fresh-user gate on the signed bytes), uploads the final archives to the draft, and the rest of the recipe applies unchanged.
 
-What gets signed: `EAWR.exe`, `EAWR Mods.exe`, `eawr_mods_service.exe`, `eawr_loadcheck.exe`, the viewer DLL, the Bink helper
+What gets signed: `EAWR.exe`, `Revised Launcher.exe`, `eawr_mods_service.exe`, `eawr_loadcheck.exe`, the viewer DLL, the Bink helper
 and the headless tools, in the player, Debug, tools and viewer archives. **Not** the patched Godot exe: its SHA-256 is the
 engine pin (`tools/engine_pins.json`, `kit_engine.py verify`, `godot_sha256` in `runtime.json`), and signing it needs a pin
 change of its own. Run the clean-PC check below with Smart App Control on; if the unsigned engine is blocked there, that pin

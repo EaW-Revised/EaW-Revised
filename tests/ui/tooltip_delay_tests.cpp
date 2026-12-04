@@ -49,6 +49,9 @@ void test_malformed_keeps_reset() {
 }
 
 void test_gate_and_seconds() {
+    expect(ui::selected_tooltip_delay_ms(330, true) == 330, "enabled uses authored delay");
+    expect(ui::selected_tooltip_delay_ms(1250, true) == 1250, "enabled uses mod delay");
+    expect(ui::selected_tooltip_delay_ms(330, false) == 0, "disabled is immediate");
     expect(ui::tooltip_delay_gate_ms(330) == 330U, "positive gate");
     expect(ui::tooltip_delay_gate_ms(0) == 0U && ui::tooltip_delay_gate_ms(-2) == 0U, "nonpositive admits at once");
     expect(std::abs(ui::tooltip_delay_seconds(330) - 0.33) < 1e-12, "330 ms is 0.33 s");

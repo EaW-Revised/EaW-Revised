@@ -62,7 +62,8 @@ void style_takes_colours_from_data_and_pads() {
     expect(ui::flatten_edge({255, 255, 255, 0}, Rgba8{40, 50, 60, 255}) == Rgba8{40, 50, 60, 255},
         "#8601: a fully transparent edge shows the fill (the Remake mod's transparent frame art)");
     expect(style.edge_pixels == 1, "#8601: retail's edge is 1 reference pixel");
-    expect(style.padding_pixels == 5, "#8601: retail's 4 px of padding sit inside the 1 px edge");
+    expect(style.padding_pixels == 4,
+        "K1202: the 4 px of padding take the text factor (0.75: 3 px) and sit inside the 1 px edge");
 
     const Rgba8 recoloured{200, 30, 30, 255};
     const auto modded = ui::tooltip_panel_style(fill, recoloured, 768);
@@ -75,21 +76,54 @@ void style_takes_colours_from_data_and_pads() {
     expect(ui::tooltip_panel_style(fill, edge, 1080).edge_pixels == 1, "#8601: retail's edge is still 1 px at 1920x1080");
 
     const auto tall = ui::tooltip_panel_style(fill, edge, 1536);
-    expect(tall.edge_pixels == 2 && tall.padding_pixels == 10, "#8601: edge and padding scale with the screen height");
+    expect(tall.edge_pixels == 2 && tall.padding_pixels == 8, "#8601: edge and padding scale with the screen height");
     const auto tiny = ui::tooltip_panel_style(fill, edge, 100);
     expect(tiny.edge_pixels == 1 && tiny.padding_pixels >= 2, "#8601: the edge never vanishes on a small screen");
 
     const auto no_edge = ui::tooltip_panel_style(fill, std::nullopt, 768);
-    expect(!no_edge.edge && no_edge.edge_pixels == 0 && no_edge.padding_pixels == 4,
+    expect(!no_edge.edge && no_edge.edge_pixels == 0 && no_edge.padding_pixels == 3,
         "#8601: unreadable edge art draws no edge and invents no colour");
     const auto nothing = ui::tooltip_panel_style(std::nullopt, std::nullopt, 768);
     expect(!nothing.fill && !nothing.edge, "#8601: unreadable art invents no fill either");
+}
+
+// K1202: the owner's hover text size. One factor, applied once to a natural size read from the data.
+void text_factor_is_applied_once() {
+    expect(ui::tooltip_text_factor == 0.75, "K1202: the owner's factor is 0.75");
+    // Retail's tooltip face at 768 high: 9 pt = 15 px natural.
+    expect(ui::font_pixel_height(9, 768) == 15, "K1202: the natural 9 pt tooltip text is 15 px at 768 high");
+    expect(ui::tooltip_font_pixel_height(9, 768) == 11, "K1202: 15 px natural becomes 11 px (15 x 0.75 = 11.25)");
+    expect(ui::tooltip_font_pixel_height(9, 1080) == ui::tooltip_scaled_pixels(ui::font_pixel_height(9, 1080)),
+        "K1202: the helper is the natural size times the factor, nothing else");
+    // Pure in the point size and the screen: a tooltip built inside another tooltip (or the same one rebuilt) asks again
+    // for the same size and never gets a second shrink.
+    const auto first = ui::tooltip_font_pixel_height(9, 900);
+    const auto nested = ui::tooltip_font_pixel_height(9, 900);
+    expect(first == nested, "K1202: a nested or rebuilt tooltip gets the same size, not a second shrink");
+    expect(first == 14 && ui::font_pixel_height(9, 900) == 18, "K1202: one application of the factor (18 px natural -> 14)");
+    expect(ui::tooltip_font_pixel_height(0, 768) == 0, "K1202: no authored size stays no size");
+    expect(ui::tooltip_font_pixel_height(9, 100) >= 1, "K1202: a positive size never rounds to nothing");
+    expect(ui::tooltip_font_pixel_height(9, 768, true) == 7, "K1202: a static size (9 px) takes the factor too (6.75 -> 7)");
+
+    const auto plain = ui::tooltip_font_pixels({9, false, 1.0}, 768);
+    expect(plain.em_height == 11 && plain.glyph_height == 11 && plain.width_em == 11,
+        "K1202: the three pixel sizes of an unstretched face are scaled together");
+    const auto natural = ui::font_pixels({9, false, 2.0}, 768);
+    const auto stretched = ui::tooltip_font_pixels({9, false, 2.0}, 768);
+    expect(natural.glyph_height == 30 && stretched.glyph_height == 23 && stretched.em_height == 11 && stretched.width_em == 11,
+        "K1202: a stretched face keeps its shape (glyph x2 over the em), every size takes the factor once");
+
+    expect(ui::tooltip_scaled_pixels(16) == 12, "K1202: the engine's default 16 px tooltip text becomes 12 px");
+    expect(ui::tooltip_scaled_pixels(3) == 2 && ui::tooltip_scaled_pixels(1) == 1 && ui::tooltip_scaled_pixels(0) == 0,
+        "K1202: line gaps and margins scale, small ones stay at least 1 px");
+    expect(ui::tooltip_scaled_length(8.0F) == 6.0F, "K1202: viewer-drawn padding takes the same factor");
 }
 } // namespace
 
 int main() {
     art_comes_from_the_authored_component();
     style_takes_colours_from_data_and_pads();
+    text_factor_is_applied_once();
     if (test::ui::failures()) return 1;
     std::cout << "tooltip panel contracts passed\n";
     return 0;

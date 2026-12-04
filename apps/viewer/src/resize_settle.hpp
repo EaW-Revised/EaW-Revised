@@ -78,6 +78,34 @@ private:
     bool seen_{}, recent_{}, holding_{};
 };
 
+// #9053: once a drag settles (or a window is maximised) every full-size layer of the galaxy takes the new size. All of
+// them in one frame had the process hold the old and the new render targets of the whole set together (measured on the
+// rigs: +257 MiB at the first resize, a higher peak at every larger size, kept by the driver afterwards). One layer per
+// `gap_frames` frames lowers that peak to the new set plus about one old layer.
+// `gap_frames` is a MEASURED HEURISTIC, not a proven guarantee: nothing here knows when the engine has released the old
+// target (that happens on the render thread, after the frames still in flight, and a backlog can delay it). It was
+// picked from the rig runs (a laptop RTX 4060, GTX 970), where a gap of three frames removed the one-frame overlap;
+// if the engine frees later, the peak is higher than designed, never wrong on screen (the layers stay aligned while
+// they wait, stale_layer_vertical_fov and stale_layer_scale). Our own presentation choice, no retail counterpart.
+// Main thread only; no engine types, unit tested on the CPU (render_profile_tests.cpp).
+class LayerResizeStagger final {
+public:
+    static constexpr std::uint64_t gap_frames = 3;
+
+    // True when one more layer may take its new size on this frame (a monotonic frame counter). Call it only for a
+    // layer that does not have the size yet.
+    [[nodiscard]] constexpr bool take(const std::uint64_t frame) noexcept {
+        if (taken_ && frame - last_ < gap_frames) return false;
+        taken_ = true;
+        last_ = frame;
+        return true;
+    }
+
+private:
+    std::uint64_t last_{};
+    bool taken_{};
+};
+
 // #9087: a letterboxed canvas whose text is rasterised at its drawn scale (oversampling_with_scale) would rasterise
 // every glyph again, into new atlas textures, at every new window scale of a drag: one new glyph set per frame.
 // During a drag the canvas keeps following the window but its text is held at the viewport's level (stretched);

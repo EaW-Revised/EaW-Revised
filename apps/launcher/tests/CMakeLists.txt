@@ -36,6 +36,13 @@ set_tests_properties(launcher_smoke PROPERTIES TIMEOUT 300)
 
 
 
+add_executable(mods_start_shortcut_tests mods_start_shortcut_tests.cpp)
+target_link_libraries(mods_start_shortcut_tests PRIVATE eawr_launcher_core)
+set_target_properties(mods_start_shortcut_tests PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
+eawr_target_project_warnings(mods_start_shortcut_tests)
+add_test(NAME mods_start_shortcut_contracts COMMAND mods_start_shortcut_tests)
+set_tests_properties(mods_start_shortcut_contracts PROPERTIES TIMEOUT 120)
+
 add_test(NAME mods_start_smoke
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/mods_start_smoke.py"
             "$<TARGET_FILE:eawr_mods_start>" "$<TARGET_FILE:launcher_fake_godot>")

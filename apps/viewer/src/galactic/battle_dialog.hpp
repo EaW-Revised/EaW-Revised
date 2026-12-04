@@ -17,7 +17,7 @@ class BattleDialog final {
 public:
     struct Style {
         std::function<BuiltDialog(std::string_view, godot::Vector2)> dialog;
-        std::function<BuiltPendingBattleHud(godot::Vector2, bool, bool)> pending; // size, single button, passive (#8353)
+        std::function<BuiltPendingBattleHud(godot::Vector2, bool, bool, bool)> pending; // size, single, passive, join
         std::function<std::string(std::string_view)> text;
         std::function<godot::Ref<godot::Texture2D>(std::string_view)> texture;
         std::function<void(bool, bool)> pending_click_sound;
@@ -29,6 +29,8 @@ public:
     void service_layout();
     [[nodiscard]] bool visible() const;
     [[nodiscard]] bool blocks_world(godot::Vector2 point) const;
+    // The local watch control reuses an authored join-button rectangle.
+    [[nodiscard]] std::optional<presentation::ui::PixelRect> watch_rect() const;
     [[nodiscard]] const viewer::galactic::BattleDialogView& view() const { return view_; }
     [[nodiscard]] std::string report_json() const;
     void scroll(std::size_t side, double value);
@@ -40,7 +42,6 @@ public:
     void set_refused_press(std::function<void(std::uint64_t, viewer::galactic::BattleChoice, bool)> refused) { refused_ = std::move(refused); }
 private:
     void show_notice();
-    void add_stay_out_button();
     void rebuild();
     std::vector<BuiltGadget>& gadgets();
     const std::vector<BuiltGadget>& gadgets() const;

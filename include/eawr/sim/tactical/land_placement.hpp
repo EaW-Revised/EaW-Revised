@@ -90,6 +90,10 @@ struct LandPlacement {
 [[nodiscard]] math::Fixed land_placement_padding(math::Fixed radius, math::Fixed formation_spacing) noexcept;
 [[nodiscard]] LandPlacement land_find_open_position(const LandOccupancy& occupancy, const LandPlacementQuery& query);
 
+// WLPA-100: adjust an ordinary ground route end into the source's connected zone.
+[[nodiscard]] std::optional<math::Vec2> land_nearest_zone_position(const LandOccupancy& occupancy,
+    const LandZones& zones, math::Vec2 from, math::Vec2 desired);
+
 // WLPA-29: the base width of a formation of `count` members: the larger of ceil(sqrt(count)) rows of the
 // largest member plus a quarter, and sqrt(max(1, 1.8 * area_sum)). One member is just its extent. The
 // extents and the area sum come from the members' authored geometry.

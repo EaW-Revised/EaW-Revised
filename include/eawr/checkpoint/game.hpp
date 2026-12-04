@@ -37,7 +37,8 @@ namespace eawr::checkpoint {
 // v60: authored credit-siphon profiles and their live enabled/cancelled service state.
 // v61: the credit-siphon profile stores its authored respawn-time endpoints.
 // v62: each production reduction row stores the optional owner of the source it qualifies (WGEP-73/74).
-inline constexpr std::uint16_t galaxy_section_version = 62;
+// v63: the seat-control section carries the child-battle readiness gate rows (#8449).
+inline constexpr std::uint16_t galaxy_section_version = 63;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first

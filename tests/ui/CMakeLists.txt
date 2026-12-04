@@ -8,7 +8,7 @@ target_compile_features(ui_data_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_data_tests)
 add_test(NAME ui_data_contracts COMMAND ui_data_tests)
 
-add_executable(ui_model_tests model_main.cpp layout_tests.cpp font_tests.cpp hud_tests.cpp hud_shell_tests.cpp theme_tests.cpp story_summary_tests.cpp project_hud_tests.cpp)
+add_executable(ui_model_tests model_main.cpp layout_tests.cpp font_tests.cpp hud_tests.cpp hud_shell_tests.cpp hud_shell_animation_tests.cpp theme_tests.cpp story_summary_tests.cpp project_hud_tests.cpp)
 target_link_libraries(ui_model_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_model_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_model_tests)
@@ -118,6 +118,12 @@ target_compile_features(ui_build_tray_files_tests PRIVATE cxx_std_20)
 target_compile_definitions(ui_build_tray_files_tests PRIVATE EAWR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 eawr_target_project_warnings(ui_build_tray_files_tests)
 add_test(NAME ui_build_tray_files_contracts COMMAND ui_build_tray_files_tests)
+add_executable(ui_match_chat_window_tests match_chat_window_tests.cpp)
+target_link_libraries(ui_match_chat_window_tests PRIVATE eawr::ui_model eawr::sim)
+target_compile_features(ui_match_chat_window_tests PRIVATE cxx_std_20)
+target_compile_definitions(ui_match_chat_window_tests PRIVATE EAWR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+eawr_target_project_warnings(ui_match_chat_window_tests)
+add_test(NAME ui_match_chat_window_contracts COMMAND ui_match_chat_window_tests)
 # GIB-02, GIB-05..07: the planet income breakdown tooltip's Revised layer file and formatter (#6680).
 add_executable(ui_income_breakdown_tests income_breakdown_tests.cpp)
 target_link_libraries(ui_income_breakdown_tests PRIVATE eawr::ui_model eawr::sim)
@@ -273,6 +279,13 @@ target_compile_features(ui_team_dock_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_team_dock_tests)
 add_test(NAME ui_team_dock_contracts COMMAND ui_team_dock_tests)
 
+add_executable(ui_mp_roster_tests mp_roster_tests.cpp)
+target_link_libraries(ui_mp_roster_tests PRIVATE eawr::ui_model eawr::sim)
+target_compile_features(ui_mp_roster_tests PRIVATE cxx_std_20)
+target_compile_definitions(ui_mp_roster_tests PRIVATE EAWR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+eawr_target_project_warnings(ui_mp_roster_tests)
+add_test(NAME ui_mp_roster_contracts COMMAND ui_mp_roster_tests)
+
 add_executable(ui_cursor_tests cursor_tests.cpp)
 target_link_libraries(ui_cursor_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_cursor_tests PRIVATE cxx_std_20)
@@ -293,12 +306,14 @@ target_link_libraries(ui_key_map_tests PRIVATE eawr::ui_model)
 target_compile_features(ui_key_map_tests PRIVATE cxx_std_20)
 eawr_target_project_warnings(ui_key_map_tests)
 add_test(NAME ui_key_map_contracts COMMAND ui_key_map_tests)
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME ui_key_map_table_fresh
-        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/presentation/ui/generate_key_map_table.py" --check
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
-endif()
+# The freshness check is mandatory (PR 3): Python is required above (find_package REQUIRED), so the test never goes missing. It
+# compares the generated rows AND the doc's index table with the JSON; the second test proves the check fails on a drifted doc.
+add_test(NAME ui_key_map_table_fresh
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/presentation/ui/generate_key_map_table.py" --check
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+add_test(NAME ui_key_map_table_check_cases
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_key_map_table_check.py"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
 # #2935: the player profile record (defaults, round trip, damaged files, non-ASCII names and paths, write-back).
 add_executable(ui_player_profile_tests player_profile_tests.cpp)

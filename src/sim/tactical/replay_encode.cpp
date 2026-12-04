@@ -214,6 +214,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
     for (const auto& unit : replay.setup.units) {
         if (!unit.garrison_enabled) disabled_garrisons.push_back(unit.entity_id);
     }
+    std::vector<EntityId> marked_garrisons;
+    for (const auto& unit : replay.setup.units) if (unit.garrison_unit) marked_garrisons.push_back(unit.entity_id);
     // The total native header is wide; every other variable-size body still has a u16 length.
     const std::array narrow_bodies{
         std::pair{replay_extension_skirmish_setup, metadata.size()},
@@ -227,6 +229,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         std::pair{replay_extension_market_purchases, market_purchases.size()},
         std::pair{replay_extension_tactical_superweapon, tsw_bytes.size()},
         std::pair{replay_extension_carriers, carriers.size()},
+        std::pair{replay_extension_garrison_marked, 4U + 8U * marked_garrisons.size()},
         std::pair{replay_extension_cinematic_seats, 8U + 8U * replay.setup.cinematic_seats.size()},
         std::pair{replay_extension_attract_pool,
             replay.setup.attract_pool ? 8U + 8U * replay.setup.attract_pool->types.size() : std::size_t{}}};
@@ -241,7 +244,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         || !replay.setup.cinematic_seats.empty() || !identity.empty()
         || replay.setup.departure_policy.has_value() || !replay.setup.beacon_rules.empty()
         || replay.setup.attract_pool.has_value() || replay.setup.native_scene.has_value()
-        || !replay.object_turns.empty() || replay.setup.domain != BattleDomain::space || !controllers.empty() || !tsw_bytes.empty() || replay.setup.debug_permitted;
+        || !replay.object_turns.empty() || replay.setup.domain != BattleDomain::space || !controllers.empty() || !tsw_bytes.empty() || replay.setup.debug_permitted || !marked_garrisons.empty();
     const bool wide_header = replay.setup.native_scene.has_value();
     const auto header_size = replay_header_size + (wide_header ? 2U : 0U) + (extensions ? 4U : 0U)
         + (replay.setup.match_policy ? 8U : 0U) + (replay.setup.skirmish ? 4U + metadata.size() : 0U)
@@ -260,7 +263,8 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         + (controllers.empty() ? 0U : 4U + controllers.size())
         + (market_purchases.empty() ? 0U : 4U + market_purchases.size())
         + (tsw_bytes.empty() ? 0U : 4U + tsw_bytes.size())
-        + (replay.setup.debug_permitted ? 8U : 0U);
+        + (replay.setup.debug_permitted ? 8U : 0U)
+        + (marked_garrisons.empty() ? 0U : 8U + 8U * marked_garrisons.size());
     if (header_size > (wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max())) {
         return fail<Bytes>(diagnostic_codes::resource_limit, "encoded replay header size " + std::to_string(header_size) + " exceeds the "
             + std::to_string(wide_header ? replay_max_bytes : std::numeric_limits<std::uint16_t>::max()) + "-byte limit", {});
@@ -321,7 +325,7 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
             + (replay.object_turns.empty() ? 0U : 1U)
             + (replay.setup.domain == BattleDomain::space ? 0U : 1U) + (controllers.empty() ? 0U : 1U)
             + (market_purchases.empty() ? 0U : 1U) + (tsw_bytes.empty() ? 0U : 1U)
-            + (replay.setup.debug_permitted ? 1U : 0U));
+            + (replay.setup.debug_permitted ? 1U : 0U) + (marked_garrisons.empty() ? 0U : 1U));
     }
     if (replay.setup.match_policy) {
         sim::detail::append_u16(bytes, replay_extension_match_policy);
@@ -448,6 +452,12 @@ core::Result<std::vector<std::uint8_t>> write_replay(const TacticalReplay& repla
         sim::detail::append_u16(bytes, replay_extension_debug_permitted);
         sim::detail::append_u16(bytes, 4);
         sim::detail::append_u32(bytes, 1); // debug-permitted extension version
+    }
+    if (!marked_garrisons.empty()) {
+        sim::detail::append_u16(bytes, replay_extension_garrison_marked);
+        sim::detail::append_u16(bytes, static_cast<std::uint16_t>(4U + 8U * marked_garrisons.size()));
+        sim::detail::append_u32(bytes, 1); // escort-mark extension version
+        for (const auto id : marked_garrisons) sim::detail::append_u64(bytes, id);
     }
     for (const auto& player : replay.setup.players) {
         detail::append_player(bytes, player);

@@ -29,7 +29,7 @@ constexpr std::array<Row, 25> rows{{
     {S::main_menu, "IDC_LOAD_GAME_MAIN",
         {GadgetKind::open, S::load_game, {}}},
     {S::main_menu, "IDC_MAIN_MENU_RESUME_GAME",
-        {GadgetKind::disabled, S::main_menu, "There is no autosave to resume: autosaves are not written yet."}},
+        {GadgetKind::disabled, S::main_menu, "Resume from the main menu is not available yet."}},
     {S::main_menu, "IDC_MAIN_MENU_PLAY_DEMO", {GadgetKind::hidden, S::main_menu, {}}},
     // FES-06, single-player menu.
     {S::single_player, "IDC_SKIRMISH_GAMES_BUTTON", {GadgetKind::open, S::skirmish_setup, {}}},

@@ -428,6 +428,48 @@ void contracts() {
     expect(!campaign::conflict_entry_content(setup, wrong), "export rejects wrong map identity");
 }
 
+// Minimap squadron icons (round 3): a GC fleet holding a fighter squadron must enter the battle as ONE
+// squadron (container + registered members), both when deployed at the start and when it arrives later
+// from the reinforcement pool; otherwise every craft is its own unit (per-craft bars, per-craft minimap marks).
+void gc_fighter_squadron_registers_one_squadron() {
+    auto tables = synthetic_tables();
+    auto inputs = synthetic_inputs(tables);
+    inputs.map_extents = std::pair<std::uint32_t, std::uint32_t>{0x464b2000U, 0x464b2000U};
+    const auto fixture = fixture_for(inputs);
+    campaign::ConflictRecord record; record.id = 90; record.invader = 1; record.defender = 2;
+    record.map_identity = inputs.map; record.station = 45; record.station_type = skirmish::type_id("Station");
+    record.forces = {{7, skirmish::type_id("Squadron"), 1}, {21, skirmish::type_id("Ship"), 2},
+        {45, record.station_type, 2, 0, campaign::ForceRole::escort},
+        {79, skirmish::type_id("Squadron"), 1, 0, campaign::ForceRole::reinforcement}};
+    const std::vector<campaign::ForcePlacement> placements{{7, 1}, {21, 2}, {45, 3}};
+    auto built = campaign::build_conflict_entry(record, fixture, inputs, placements, 100, 11);
+    expect(static_cast<bool>(built), "GC fleet with a fighter squadron builds");
+    if (!built) { std::cerr << built.error().message << "\n"; return; }
+    const auto& entry = built.value();
+    const platform::ThreadWorkerAdapter executor(1);
+    auto session = tactical::TacticalSession::create(entry.conflict.tactical, entry.content);
+    expect(static_cast<bool>(session), "GC squadron battle session creates");
+    if (!session) return;
+    auto& live = session.value();
+    const auto registered = [&](const sim::EntityId container) {
+        for (const auto& squadron : live.squadrons())
+            if (squadron.container == container) return squadron.members.size();
+        return std::size_t{};
+    };
+    expect(registered(7) == 2, "a deployed GC squadron is one squadron of its two craft");
+    if (live.ledgers().empty()) { std::cerr << "GC squadron test: no economy ledger, reinforcement leg skipped" << std::endl; return; }
+    const auto pool = live.ledgers().front().pool_tokens;
+    expect(!pool.empty(), "the reserve squadron is offered by the reinforcement pool");
+    if (pool.empty()) return;
+    expect(static_cast<bool>(live.submit({{0, 1, 1}, {}, tactical::ReinforcePayload{skirmish::type_id("Squadron"),
+        {whole(-500), {}, {}}, pool.front()}})), "reinforcing the reserve squadron is accepted");
+    for (int tick = 0; tick < 8; ++tick) static_cast<void>(live.step(executor));
+    std::size_t reinforced_teams{}, craft_total{};
+    for (const auto& squadron : live.squadrons()) if (squadron.container != 7) { ++reinforced_teams; craft_total += squadron.members.size(); }
+    expect(reinforced_teams == 1 && craft_total == 2,
+        "a reinforced GC squadron registers as one squadron of its two craft, not as separate solo fighters");
+}
+
 void campaign_map_admission() {
     auto tables = synthetic_tables();
     for (const auto name : {"WorkHull", "MissionHull", "PermanentFrame"}) {
@@ -1144,6 +1186,6 @@ int main(const int argc, char** argv) {
         return galactic_test::failures == 0 ? 0 : 1;
     }
     if (argc == 3 || argc == 4) return export_installed(argv[1], argv[2], argc == 4 ? argv[3] : "");
-    contracts(); queued_pending_alerts(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); battle_choice_admission(); story_toggle_under_pending_battle();
+    contracts(); gc_fighter_squadron_registers_one_squadron(); queued_pending_alerts(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); battle_choice_admission(); story_toggle_under_pending_battle();
     return galactic_test::failures == 0 ? 0 : 1;
 }

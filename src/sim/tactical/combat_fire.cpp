@@ -151,7 +151,10 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         const WeaponBonePose* bones = posed_bones(slot);
         const auto& weapon = unmoved;
         const auto& muzzles = bones ? bones->muzzles : weapon.muzzles;
-        const auto bone_a = bones ? bones->fire_a : weapon.fire_a;
+        // LG-MUZZLE: a garrison supplies the origin for an occupant's own gun until host gun bones are available.
+        const bool host_origin = unit_.fires_from_garrison && weapon.hardpoint == object_weapon;
+        const auto bone_a = host_origin ? math::Vec3{} : (bones ? bones->fire_a : weapon.fire_a);
+        const bool has_fire_b = weapon.has_fire_b && !host_origin;
         const auto bone_b = bones ? bones->fire_b : weapon.fire_b;
         // WAD-31/39: a missing selected SPECIAL projectile produces no shot;
         // manual-only guns wait for their dedicated assignment consumer.
@@ -161,7 +164,7 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // muzzle. A team's target metadata alone is not an ordinary combat binding.
         // A hardpoint weapon takes a random craft of the team each attempt (WWP-19).
         const bool own_weapon = weapon.hardpoint == object_weapon;
-        const bool muzzled = own_weapon && !muzzles.empty();
+        const bool muzzled = own_weapon && !host_origin && !muzzles.empty();
         const auto muzzle_index = muzzled ? state_.weapons[slot].next_muzzle % muzzles.size() : std::size_t{0};
         const auto* parent = own_weapon ? world_.find(world_.container_of(unit_.id)) : nullptr;
         const auto reference = parent != nullptr && parent->combat != nullptr ? parent->position
@@ -188,7 +191,7 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
             return false;
         }
         const auto local_middle = !weapon.requires_manual_target && weapon.manual_turret && assignment
-            ? hardpoint_turret_position(weapon, *assignment, local_midpoint(weapon.has_fire_b, bone_a, bone_b)) : local_midpoint(weapon.has_fire_b, bone_a, bone_b);
+            ? hardpoint_turret_position(weapon, *assignment, local_midpoint(has_fire_b, bone_a, bone_b)) : local_midpoint(has_fire_b, bone_a, bone_b);
         const auto midpoint = world_point(unit_, local_middle);
         // WWP-47: the object weapon's next muzzle bone, else the unit's origin. The shot leaves it,
         // the lead starts there and the weapon's cone opens about the unit's facing there (WWP-53).
@@ -262,8 +265,8 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         // on its lead or cone (debug build), so a rejected shot still uses its muzzle up.
         if (muzzled) state_.weapons[slot].next_muzzle = static_cast<std::uint32_t>((muzzle_index + 1) % muzzles.size());
         auto origin = muzzled ? muzzles[muzzle_index] : bone_a;
-        const bool random_box = !own_weapon && weapon.has_fire_b && weapon.randomize_between_fire_bones;
-        if (!muzzled && weapon.has_fire_b && !random_box && random.uniform(0, 99) >= 50U) origin = bone_b;
+        const bool random_box = !own_weapon && has_fire_b && weapon.randomize_between_fire_bones;
+        if (!muzzled && has_fire_b && !random_box && random.uniform(0, 99) >= 50U) origin = bone_b;
         if (!weapon.requires_manual_target && weapon.manual_turret && assignment)
             origin = hardpoint_turret_position(weapon, *assignment, origin);
         if (muzzled && state_.weapons[slot].turret) origin = object_turret_muzzle(weapon, *state_.weapons[slot].turret, origin);
@@ -310,6 +313,7 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         events_.push_back(CombatEvent{world_.frame, CombatEventKind::weapon_fired, unit_.id, weapon.hardpoint,
             target->id, aim->hardpoint, muzzle, scattered,
             (ion ? (unit_.lucky_held ? fired_lucky_shot : fired_ability_shot) : barrage ? fired_barrage_shot : 0U) | (charged ? fired_charged_shot : 0U)});
+        if (muzzled) events_.back().presentation_muzzle = static_cast<std::uint32_t>(muzzle_index);
         events_.back().facing_only = facing_only;
         if (facing_only) {
             events_.back().launch = take(math::normalize(take(math::transform_vector(unit_.transform,
@@ -324,7 +328,7 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
                     axis = weapon.muzzle_axes[muzzle_index];
                     if (state_.weapons[slot].turret) axis = object_turret_muzzle(weapon, *state_.weapons[slot].turret, axis, true);
                 }
-            } else if (weapon.fire_axes) {
+            } else if (!host_origin && weapon.fire_axes) {
                 axis = (*weapon.fire_axes)[0];
                 if (!weapon.requires_manual_target && weapon.manual_turret && assignment)
                     axis = hardpoint_turret_position(weapon, *assignment, axis, true);

@@ -288,6 +288,7 @@ public:
             if (auto added = add_unit(selection.owner, selection.type, selection.role, *marker); !added)
                 return Result::failure(added.error());
             start_.units.back().state.garrison_enabled = selection.garrison_enabled;
+            start_.units.back().state.garrison_unit = selection.escort_object;
             const auto use = selection.role == UnitRole::station ? MarkerUse::station : MarkerUse::spawn;
             if (std::none_of(start_.markers.begin(), start_.markers.end(), [&](const auto& value) {
                 return value.record == selection.marker && value.player == selection.owner && value.use == use;

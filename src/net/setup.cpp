@@ -1,6 +1,7 @@
 #include "eawr/net/setup.hpp"
 #include "eawr/net/galactic_setup.hpp"
 #include "eawr/net/lan_directory.hpp"
+#include "eawr/net/match_chat.hpp"
 #include "eawr/core/sha256.hpp"
 
 #include <algorithm>
@@ -447,6 +448,10 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
         if (received.from >= transport->peer_count() || received.from == transport->self() || received.frame.empty())
             return fail(SetupReason::malformed, "invalid setup sender or empty frame");
         const auto& frame = received.frame;
+        // In-game chat (104..106) is out of sim: a peer that already started can send it before this one took the result
+        // (or before the driver chained the chat handler in front of this one). It is not a setup message and not an
+        // error: dropped here, and the guest's catch-up recovers the line.
+        if (MatchChatService::handles(frame.front())) return core::Result<void>::success();
         if (frame.front() == setup_refuse_kind) {
             auto value = decode_setup_refusal(frame);
             if (!value) return fail(SetupReason::malformed, value.error().message);

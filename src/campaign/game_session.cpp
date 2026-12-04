@@ -1602,6 +1602,10 @@ GalacticParentQueryFactory GameSession::conflict_parent_queries(BattleLayer laye
         return *queries ? (*queries)(record) : GalacticParentQuery{};
     };
 }
+void GameSession::set_child_globals(ChildGlobals globals) { *impl_->child_globals = std::move(globals); }
+std::function<std::shared_ptr<script::foc::CampaignGlobals>()> GameSession::child_globals() const {
+    return [globals = impl_->child_globals] { return globals->link; };
+}
 void GameSession::set_auto_resolver(AutoResolver resolve) { impl_->auto_resolver = std::move(resolve); }
 bool GameSession::has_auto_resolver() const noexcept { return static_cast<bool>(impl_->auto_resolver); }
 void GameSession::set_auto_resolve_checkpoint_services(AutoResolveStateWriter writer, AutoResolveStateReader reader) {

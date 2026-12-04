@@ -1,7 +1,9 @@
-# Galactic replay format v15 (EAWRGCR)
+# Galactic replay format v16 (EAWRGCR)
 
-Current compatibility identities are replay format 15, galactic rules 7 and state
-encoding 22 (hash domain `eawr-galactic-state-v14`); published snapshot encoding is 10.
+Current compatibility identities are replay format 16, galactic rules 7 and state
+encoding 26 (hash domain `eawr-galactic-state-v15`); published snapshot encoding is 10.
+Session command opcode 21, `BattleViewReady` (u64 conflict), reports a seat's loaded battle scene to the multiplayer readiness gate
+(legacy EAWR-8449), see docs/multiplayer-readiness.md; the seat-control state section carries the gate rows.
 Ability setup encoding 12 removes the campaign-wide tutorial corruption switch. Each live
 corruption planet row now retains two `u8` Boolean flags after its transition: restriction
 and success-hologram allowance (WGCH-200/201). Checkpoint galaxy section 59 stores both;
@@ -104,7 +106,7 @@ rewind and the return. A recording therefore replays the same identities as the 
 | Offset | Width | Field | Rule |
 |---:|---:|---|---|
 | 0 | 8 | magic | ASCII `EAWRGCR` followed by zero |
-| 8 | 2 | format_version | 14 |
+| 8 | 2 | format_version | 16 |
 | 10 | 2 | flags | bit 0: debug commands; bit 1: header extensions; bit 2: explicit transport; bit 3: networked transport (requires bit 2); other bits zero |
 | 12 | 4 | rules_version | the galactic rules version of the build, 7 |
 | 16 | 32 | content_identity | identity of the content tables the galaxy was built from |

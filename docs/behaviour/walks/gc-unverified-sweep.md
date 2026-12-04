@@ -189,7 +189,7 @@ those historical totals. Rule IDs below are scoped to [gc-story](gc-story.md).
 
 | Intake item | Disposition and sourced contract | Remaining read or runtime recipe |
 |---|---|---|
-| WST-U01 | **still open**: WST-20/21 and WST-74 distinguish trigger-stage order and reentrant reward feedback from hashed same-type/dependant traversal. | Recover the container order and log simultaneous tech-level spawns and recursively enabled dependants; do not replace it with document order by inference. |
+| WST-U01 | **resolved** (gc-story WST-99..101): the hashed same-type/dependant and sub-plot traversal is the retail build's table order; WST-20/21 and WST-74 keep the trigger-stage order and reentrant reward feedback. | A retail trace of simultaneous tech-level spawns would confirm the stock order (ORD-C3). |
 | WST-U02 | **still open**: parser-to-event transfer is checked, but not all generic value normalization consumers. | Trace the shared XML value/keyword reader, then compare lower/mixed-case and padded type/keyword fixtures. Exact objective/goal mutation matching is separately sourced by WST-66/68. |
 | WST-U03 | **settled** for original active-story selection by WST-11 and GFS-14/15; intra-frame mode changes are the frame schedule's GFS-U07 seam. | Preserve the existing schedule ownership; this residual audit adds no independent cadence trace. |
 | WST-U04 | **still open / capture-needed**: WST-27/28/62 source shared flag storage, not a process-wide session lifetime verdict. | Read the flag record bound, then set a flag, return to menu and launch a second campaign in the same process; compare a fresh-process control. |

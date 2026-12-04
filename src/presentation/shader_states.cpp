@@ -8,9 +8,44 @@
 #include <limits>
 #include <set>
 #include <span>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace eawr::presentation::shader_states {
+std::string_view field_name(const Field field) noexcept {
+    constexpr std::array<std::string_view, 31U> names{"depth_test", "depth_write", "depth_compare", "cull", "alpha_test",
+        "alpha_compare", "alpha_reference", "blend_enabled", "blend_source", "blend_destination", "blend_operation",
+        "separate_alpha", "alpha_source", "alpha_destination", "alpha_operation", "color_mask", "srgb_write", "depth_bias",
+        "slope_bias", "stencil_enabled", "address_u", "address_v", "address_w", "border_color", "min_filter", "mag_filter",
+        "mip_filter", "lod_bias", "max_mip", "anisotropy", "srgb_texture"};
+    const auto index = static_cast<std::size_t>(field);
+    return index < names.size() ? names[index] : "unknown";
+}
+
+std::string literal_text(const Literal& literal) {
+    constexpr std::array<std::string_view, 17U> factors{"zero", "one", "src_color", "inv_src_color", "src_alpha", "inv_src_alpha",
+        "dst_alpha", "inv_dst_alpha", "dst_color", "inv_dst_color", "src_alpha_sat", "both_src_alpha", "both_inv_src_alpha",
+        "constant", "inv_constant", "src1_color", "inv_src1_color"};
+    constexpr std::array<std::string_view, 5U> operations{"add", "subtract", "rev_subtract", "min", "max"};
+    constexpr std::array<std::string_view, 8U> compares{"never", "less", "equal", "less_equal", "greater", "not_equal", "greater_equal", "always"};
+    constexpr std::array<std::string_view, 3U> culls{"none", "cw", "ccw"};
+    const auto pick = [](const auto& names, const std::uint32_t value) -> std::string {
+        return value >= 1U && value <= names.size() ? std::string(names[value - 1U]) : "#" + std::to_string(value);
+    };
+    return std::visit([&](const auto& value) -> std::string {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, bool>) return value ? "true" : "false";
+        else if constexpr (std::is_same_v<T, std::uint32_t>) return std::to_string(value);
+        else if constexpr (std::is_same_v<T, float>) return std::to_string(value);
+        else if constexpr (std::is_same_v<T, DepthMode>) return std::to_string(static_cast<std::uint32_t>(value));
+        else if constexpr (std::is_same_v<T, Compare>) return pick(compares, static_cast<std::uint32_t>(value));
+        else if constexpr (std::is_same_v<T, Cull>) return pick(culls, static_cast<std::uint32_t>(value));
+        else if constexpr (std::is_same_v<T, BlendFactor>) return pick(factors, static_cast<std::uint32_t>(value));
+        else if constexpr (std::is_same_v<T, BlendOperation>) return pick(operations, static_cast<std::uint32_t>(value));
+        else return "#" + std::to_string(static_cast<std::uint32_t>(value));
+    }, literal);
+}
 namespace {
 using assets::EffectValueKind;
 using namespace diagnostic_codes;

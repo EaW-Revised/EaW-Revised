@@ -25,6 +25,7 @@ INPUT = "apps/viewer/src/battle_input.cpp"
 HUD = "src/presentation/godot/ui/tactical_hud.cpp"
 MAP_HUD = "apps/viewer/src/map_mode_hud.cpp"
 HANDOFF = "apps/viewer/src/galactic/galactic_handoff.cpp"
+FRAME = "apps/viewer/src/live_session_frame.cpp"
 MAP_READY = "apps/viewer/src/map_mode_ready.cpp"
 
 
@@ -91,7 +92,7 @@ class ViewOnlyGates(unittest.TestCase):
         self.assertIn("state.view_only ||", gift, "set_gift must not re-show the gift control in a watched view")
         hide = body(HUD, "void TacticalHud::set_view_only(", 900)
         for control in ("order_buttons", "special_button", "retreat_button", "beacon_button", "gift_button",
-                        "heroes", "abilities", "production"):
+                        "heroes", "abilities", "production", "pause_button", "fast_forward_button"):
             self.assertIn(control, hide)
         self.assertNotIn("state.cards,", hide)
         text = source_text(MAP_HUD)
@@ -99,6 +100,18 @@ class ViewOnlyGates(unittest.TestCase):
                           "void MapMode::State::sync_battle_hud() {"):
             self.assertIn("ViewOnlyApply<State>", body(MAP_HUD, signature, 200))
         self.assertIn("hud->set_view_only(true)", text)
+        self.assertIn("hud->set_time_view({!live_session->view_only() && time.paused()", text)
+
+    def test_spectator_clock_shortcuts_are_gated(self):
+        for signature in ("void LiveSessionView::press_pause()", "bool LiveSessionView::request_speed(",
+                          "void LiveSessionView::press_fast_forward()", "void LiveSessionView::resume()"):
+            with self.subTest(signature=signature):
+                self.assert_gated(FRAME, signature, 160)
+
+    def test_spectator_gets_no_battle_result_notice(self):
+        text = source_text(MAP_HUD)
+        self.assertIn("if (results_shown && !live_session->view_only())", text)
+        self.assertIn("if (!live_session->view_only())\n        hud->set_battle(", text)
 
     def test_only_a_spectating_seat_gets_a_view_only_battle(self):
         self.assertIn("map.borrowed_view_only = spectating;", source_text(HANDOFF))

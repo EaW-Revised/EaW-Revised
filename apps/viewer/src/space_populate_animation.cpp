@@ -19,6 +19,7 @@
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/animation/unit_clips.hpp"
 #include "eawr/presentation/ui/pads.hpp"
+#include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/sim/math/geometry.hpp"
 
@@ -859,14 +860,17 @@ std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_e
 std::optional<sim::math::Mat3x4> SpacePopulation::live_transform(const LivePose& pose) const {
     if (!live_ship_drawn(pose.ship) || live_retired_[pose.ship]) return std::nullopt;
     const scene::Placement& placement = scene_->placements[decisions_[*live_decisions_[pose.ship]].scene_ordinal];
-    auto transform = live_unit_transform(pose.position, pose.yaw_degrees, pose.pitch_degrees, pose.roll_degrees,
-                                         sim::math::Fixed::from_raw(placement.scale_raw));
+    const auto scale = ui::beacon_display_scale(sim::math::Fixed::from_raw(placement.scale_raw),
+                                                options_.placed_ships[pose.ship].beacon_model);
+    if (!scale) return std::nullopt;
+    auto transform = live_unit_transform(pose.position, pose.yaw_degrees, pose.pitch_degrees, pose.roll_degrees, *scale);
     if (!transform) return std::nullopt;
     return transform.value();
 }
 
 std::optional<SpacePopulation::LiveBoneFrame> SpacePopulation::live_bone_frame(
-    const sim::EntityId entity, const std::uint32_t bone, const std::span<const std::size_t> retiring) const {
+    const sim::EntityId entity, const std::uint32_t bone, const std::span<const std::size_t> retiring,
+    const LivePose* root_pose) const {
     const auto found = contact_live_ships_.find(entity);
     if (found == contact_live_ships_.end()) return std::nullopt;
     const std::size_t ship = found->second;
@@ -877,7 +881,10 @@ std::optional<SpacePopulation::LiveBoneFrame> SpacePopulation::live_bone_frame(
     const auto& posed = contact_bones_[ship][bone];
     const auto local = particles::fixed_model_frame(posed.model_asset, scene::fixed_from_binary32);
     if (!local) return std::nullopt;
-    const auto world = sim::math::compose(*live_transforms_[ship], *local);
+    if (root_pose && root_pose->ship != ship) return std::nullopt;
+    const auto root = root_pose ? live_transform(*root_pose) : live_transforms_[ship];
+    if (!root) return std::nullopt;
+    const auto world = sim::math::compose(*root, *local);
     if (!world) return std::nullopt;
     return LiveBoneFrame{world.value(), posed.visible};
 }

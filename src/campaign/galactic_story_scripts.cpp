@@ -456,13 +456,13 @@ void add_galactic_despawn_rule(GalacticWorldImmediateRules& rules) {
     });
 }
 
-void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, GalacticObjectQueryCatalog catalog,
+void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, std::shared_ptr<const GalacticObjectQueryCatalog> shared_catalog,
     const sim::PartitionExecutor& executor, std::shared_ptr<const GalacticObjectPerception> perception) {
     using Values = core::Result<auth::ValueList>;
     if (perception) {
         // GOL-17: the equation's value from the completed world. A name, player or lookup it cannot answer is a script error
         // of the asking thread, never a made-up number.
-        rules.queries.emplace("galactic.perception", [perception = std::move(perception), type_ids = catalog.names](const GalacticWorldBatch& batch,
+        rules.queries.emplace("galactic.perception", [perception = std::move(perception), shared_catalog](const GalacticWorldBatch& batch,
                                                                                            const auth::ValueList& args) -> Values {
             const auto* name = args.empty() ? nullptr : std::get_if<std::string>(&args[0].data);
             const auto* player = args.size() < 2 ? nullptr : std::get_if<auth::Handle>(&args[1].data);
@@ -485,7 +485,7 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, Galacti
             std::string why;
             std::uint64_t visited = 0;
             const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
-                batch.world().setup().seed, why, visited, nullptr, &type_ids);
+                batch.world().setup().seed, why, visited, nullptr, &shared_catalog->names);
             batch.note_query_work(visited * auth::host_record_visit_units);
             if (!value) {
                 auto error = problem("EvaluatePerception(" + *name + "): " + why);
@@ -495,7 +495,6 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, Galacti
             return Values::success({auth::Value::number(*value)});
         });
     }
-    const auto shared_catalog = std::make_shared<const GalacticObjectQueryCatalog>(std::move(catalog));
     add_galactic_despawn_rule(rules);
     for (const std::string name : {"galactic.object_find_all", "galactic.object_valid", "galactic.object_type",
                                    "galactic.object_owner", "galactic.object_planet"}) {

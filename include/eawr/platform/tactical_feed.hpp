@@ -69,6 +69,8 @@ public:
     [[nodiscard]] virtual std::vector<LiveStoryRequest> take_story_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() { return {}; }
     [[nodiscard]] virtual std::vector<LivePresentationCall> take_presentation_calls() { return {}; }
+    [[nodiscard]] virtual std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view) { return {}; }
+    virtual std::uint64_t take_presentation_drops() { return 0; }
     virtual void stop() = 0;
     [[nodiscard]] virtual std::vector<std::string> tick_hashes() const = 0;
     [[nodiscard]] virtual sim::tactical::TacticalReplay record() const = 0;
@@ -123,6 +125,7 @@ public:
     std::vector<LiveStoryRequest> take_story_requests() override { return session_->take_story_requests(); }
     std::vector<LiveStoryPresentationRequest> take_story_presentation_requests() override { return session_->take_story_presentation_requests(); }
     std::vector<LivePresentationCall> take_presentation_calls() override { return session_->take_presentation_calls(); }
+    std::vector<LivePresentationCall> take_presentation_calls_named(std::string_view name) override { return session_->take_presentation_calls_named(name); }
     void stop() override { session_->stop(); }
     bool request_save(LiveSession::SaveSink sink) override { session_->request_save(std::move(sink)); return true; }
     std::vector<std::string> tick_hashes() const override { return session_->tick_hashes(); }

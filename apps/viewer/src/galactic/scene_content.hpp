@@ -92,6 +92,9 @@ struct ProductionArt final {
     // The authored Text_ID. `text` becomes the display name once localized;
     // readers that need the key itself (battle summary WBF-45/46) use this.
     std::string text_id;
+    // #9399: the text key the income hover panels list this type's income under: the first Planet_Income_Bonus_Ability's
+    // Specific_Mod_Source_Text. Empty when the type authors none (the retail panel then prints its missing-text marker).
+    std::string income_source_text_id;
     // Tactical_Health: ranks the best ship of a fleet stack icon (GHUDL-16).
     std::optional<float> max_health;
     // WGUI-72..74: what the fleet panels need to type an enemy group (hero masking); ordinary ships are not heroes.
@@ -137,6 +140,7 @@ struct Affiliation final {
     std::string icon;
     bool present{};
     std::string tech_tree_dialog{}; // authored Tech_Tree_Dialog_Name, WGP-147
+    bool playable{};
 };
 void update_affiliation(Affiliation& current, const Affiliation* apparent, bool plain = false);
 
@@ -148,6 +152,8 @@ struct SceneContent final {
     std::map<PlayerId, std::string> leader_types{}; // authored Faction_Leader, WGUI-49
     std::map<ObjectId, std::string> route_styles;
     presentation::ui::SideNames side_names; // GameConstants Good/Evil/Corrupt_Side_Name (emblem entries 0..2)
+    std::optional<Rgb> player_colour, enemy_colour;
+    bool tutorial{};
     std::string fleet_model;
     float fleet_scale{1.0F}, fleet_layer_z{};
     bool fleet_pre_lit{};
@@ -165,6 +171,8 @@ struct SceneContent final {
 // The placement-owner adapter observes an unassigned owner as Neutral
 // (WGS-09 / WGUI-33). An unknown nonzero owner is a missing observation.
 [[nodiscard]] const Affiliation* affiliation_for_owner(const SceneContent& content, std::optional<PlayerId> owner);
+[[nodiscard]] Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& faction,
+    const Affiliation* local, bool simplified);
 // WGP-42: first authored home, then first matching resident object; no owner fallback.
 [[nodiscard]] const StubPlanet* initial_home(const SceneContent& content, PlayerId player);
 [[nodiscard]] sim::galactic::TypeId home_leader_type(const SceneContent&, PlayerId,

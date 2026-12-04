@@ -85,7 +85,7 @@ The following declarations record the existing XML application contract in
 
 | Rule | XML application | Evidence |
 |---|---|---|
-| CAMXML-01 | `Distance_Min` and `Distance_Max` bound the solved camera distance. Without splines, zoom linearly interpolates between them; the solved distance also normalizes pan speed over this range. | Tactical camera XML ranges; existing camera contract and `camera::solve`; project presentation policy. |
+| CAMXML-01 | `Distance_Min` and `Distance_Max` bound the solved camera distance. Without splines, zoom linearly interpolates between them; the solved distance also sets the held-key pan rate (pan rate section). | Tactical camera XML ranges; existing camera contract and `camera::solve`; project presentation policy. |
 | CAMXML-02 | `Use_Splines` selects `Distance_Spline` and `Pitch_Spline` evaluation at the current zoom. Clamp the resulting distance to the distance range; retain the spline pitch without the linear-mode pitch clamp. Disabled splines do not participate. | Tactical camera XML curves; existing camera solve contract; project presentation policy, retail spline fidelity unverified. |
 | CAMXML-03 | Initialize the solved field of view from `Fov_Default`, clamped to `Fov_Min` through `Fov_Max`. Projection interprets this angle under the field-of-view policy above. | Tactical camera XML defaults/ranges; existing camera contract; debug-build projection facts above. |
 
@@ -365,25 +365,54 @@ by a **displacement**, not a pan velocity.
 
 Nothing here claims the original game pans this way.
 
-## Land pan rate
+## Options > Game mouse choices (legacy EAWR-9031)
 
-Project policy from the owner's feel check on 2026-09-25: land panning was about twice
-too fast (space was fine). The same check found middle-drag rotation too fast; the
-[middle-button law](#middle-button-law-foc-pi-9) replaced that rate with FoC's.
+Four player options reach the battle camera through `camera_input::MouseOptions` (the adapter), all taken from the saved
+settings on every camera event. Defaults are the retail profile's (ST-G1). The binding table stays project-authored; the
+options only choose which physical controls feed its actions.
 
-- **Land pan.** The committed land map table (`map-camera-bindings.json`) sets
-  `"pan_speed_scale": 0.5`. The bounded controller multiplies the requested pan speed by
-  it, on top of the XML `Tactical_Min/Max_Scroll_Speed` interpolation and any push modifier.
-  Held keys and edge scroll share it. `Scroll_Acceleration_Factor` and
-  `Scroll_Deceleration_Factor` still set the ramp and release times, so travel and coast
-  are both halved, at any frame rate. The XML values and the reported `pan_speed` stay as
-  loaded; the reports' `input_defaults.pan_speed_scale` records the scale. The Alt drag
-  is a displacement and keeps its screen-matched scale.
-- **Space pan.** `space-map-camera-bindings.json` has no `pan_speed_scale`, so it is 1.
+| Option | Effect | Evidence |
+|---|---|---|
+| Scroll speed | The profile scale (stop 0..9 over 0..3) multiplies the held-key, edge and push pan speed, floored at 0.1. A pointer drag keeps its screen-matched scale. | WGUI-140 (galaxy already applied it) |
+| Absolute scrolling (default on) | On: a scroll drag translates by the pointer motion (the middle-button law). Off: the drag is a push: speed from the pointer's distance from the press beyond a dead region of 5 x `Tactical_Edge_Scroll_Region`, full at `Tactical_Offscreen_Scroll_Region` further out, times `Push_Scroll_Speed_Modifier`. | WGUI-140 and WGUI-141 give the dead region and the modifier; the speed curve between them is a project choice (unverified) |
+| Right-button scroll (default off) | The right button holds the scroll grab (plain middle drag). A right drag orders nothing and shows no compass; a right click still orders and never view-resets (only the middle click resets). | WGUI-139 (force-right-scroll chooses scroll tracking over the compass) |
+| Both buttons rotate (default off) | Left and right held together hold the Ctrl rotate grab: yaw from x, tilt from y. Either button's release ends it. The battle input drops the selection box and the order of that press. | project choice; the existing space both-buttons compass cancel (O-2) is the same gesture |
 
-The synthetic fixtures (`map-camera.xml`, `space-map-camera.xml`) use the same tables, so
-they move at these rates too. The free-flight fixture table and the host camera table
-(`camera-bindings.json`) are unchanged.
+Alternate mouse controls stays disabled: retail's alternate button layout is uncaptured (gc-ui-sensors U-04).
+
+### The galaxy map and these switches (legacy EAWR-9286)
+
+On the galaxy overview, the saved default mouse mapping admits a right drag for scrolling only when right-button scroll is on. The saved alternate mapping admits it regardless of that switch (WGUI-139); the alternate mapping option remains unavailable in the options screen. A plain middle drag pans and Ctrl tilts and yaws. The other galaxy switch behavior, including a nonabsolute push curve and mixed-button turns, remains unverified.
+
+A right click orders the selected fleet at release (project choice). Travel past the click threshold or a second button disarms the order, regardless of whether the right drag scrolls.
+
+## Pan rate: the original's scroll law (debug build)
+
+The held-key and edge pan rate is the original's, from its scroll request routine, its scroll service and its camera
+translate routine (debug build; the same request routine serves the galaxy with the strategic constants).
+
+- **Request.** In a window, a direction's speed is `Tactical_Min_Scroll_Speed` plus `Tactical_Max_Scroll_Speed` minus
+  the minimum, times the pointer's penetration beyond `Tactical_Edge_Scroll_Region` (zero is no scroll) over
+  `Tactical_Offscreen_Scroll_Region`, the penetration clamped to that region. A held key counts as full penetration, so
+  it requests the maximum. Fullscreen uses the midpoint of the two for any nonzero direction. Opposing directions
+  subtract. The pointer at the last window pixel penetrates by the edge region (stock 2 of 50): minimum plus 4 percent
+  of the range. The request already carries the frame's elapsed seconds (capped at one second) and the profile scroll
+  scale (floor 0.1, x1.0 at the default step).
+- **Movement.** The scroll service eases the request (CAMIN-REL-1 below) and moves the camera by the eased speed times
+  a fixed step factor 0.03 times the smoothed camera distance times a fixed distance unit 0.01. Both are literals in
+  the original's scroll service and camera translate routine, not `GameConstants` entries, so they are named once in
+  `camera.hpp` (`pan_step_factor`, `pan_distance_unit`).
+- **Rate.** A held key therefore pans `Tactical_Max_Scroll_Speed x 0.03 x distance / 100` world units per second; the
+  authored minimum matters only for the edge weighting. Stock at the opening distance 1200: 1440; at 1900: 2280; land at
+  460: 552. A mod with maximum 17250 at 1320: 6831. The remake's earlier rule interpolated the two speeds over the
+  distance range (stock 2765 at 1200, land 2000 after a 0.5 table scale): 1.9x the original for stock and 1.5x for an
+  AAW-like row. It is replaced; the land table's 0.5 `pan_speed_scale` was a correction for that rule and is removed
+  (the table key itself stays supported, absent is 1). The reported `pan_speed` is this rate at the live distance.
+- **Diagonals.** A request keeps its size up to one; only a diagonal beyond one is brought back to one (project choice:
+  the original adds the axes unnormalised; unverified whether the tactical caller normalises).
+- **Not wired (fidelity list).** The original multiplies the screen-vertical request by 1.2 (code literal); the push
+  scroll's penetration curve and the minimum-speed floor of a held key in a window are as above. Y x1.2 is not applied here.
+  The Alt drag is a displacement and keeps its screen-matched scale.
 
 ## CAMIN-REL-1: pan ramp and release
 
@@ -678,13 +707,30 @@ include an `input_defaults` ledger with:
 | edge scrolling (table flag) | `Tactical_Edge_Scroll_Region`, `Tactical_Offscreen_Scroll_Region`, both scroll speeds |
 | `rotate_grab`, `reset_view`, `free_toggle`, every free action | none (project policy or project `free_camera` settings) |
 
-Pan lists only the two speeds. The speed is interpolated on normalised distance, which in
-the linear modes is the zoom itself. Under `Use_Splines`, `Distance_Spline` and
-`Distance_Min/Max` also shape that normalisation (see `camera::solve`), so they change the
-pan speed at a given zoom there too.
+Pan reads the two speeds: the maximum gives the held-key rate (times the live distance, see
+[pan rate](#pan-rate-the-originals-scroll-law-debug-build)) and both weight the edge scroll. Under
+`Use_Splines` the distance at a zoom changes, so the rate at that zoom does too.
 
 Phase 2 can add an action by extending the action vocabulary and this ledger, without
 changing raw event types.
+
+## Battlecam shot catalogue and feel settings (legacy EAWR-9411)
+
+From a debug-build walk; not yet confirmed by capture.
+
+The automatic battle cinematic camera is configured in engine code, not in XML or Lua. XML supplies only the `Movie_Object` eligibility flag, the seven `Saliency_*` weights, `Glory_Cinematics` file lists, the letterbox height and `In_Game_Cinematics`. Each shot builds camera and target key frames (attached object, offset, frame, spline/linear/cut/rotation transition, ease in/out; see [the walk](walks/battlecam.md), BCAM-10..14) and then sets up to four per-shot feel settings, which our viewer does not implement yet:
+
+- **BCAM-24 camera lag.** Once per logical frame (30/s) the camera position becomes `previous*lag + key*(1-lag)`; the target is not smoothed. Chase uses lag 0.99 (time constant about 100 frames, 3.3 s): after 1, 2 and 3 s of a constant-speed subject the camera has covered about 26, 45 and 60 percent of the subject's displacement, so the camera sits nearly still and pans (a TV tracking shot). Hardpoint, circle, flyby, belly and frigate use 0.9; floating and the default use 0. Ours: each shot kind carries its lag in the shot table (`battlecam_shot_lag`, hardpoint `battlecam_hardpoint_lag`); the filter is stepped by the shot clock (`lag^(30 x seconds)`), so any render rate gives the same result, and the preview and authored sequences keep the exact eye.
+- **BCAM-25 shake (handheld).** A noise effect on chase, floating, hardpoint and frigate, lasting the shot (hardpoint and frigate: twice the shot length). Defaults: frequency 10 (noise travel of frequency/1000 per frame over the shot), 20 left/right and 20 up/down amplitude, ease-in 0, ease-out 0.1. The effect moves the camera by one tenth of its offset; the view is aimed at a point 1000 units along its direction (not at the tracked subject) and that point is moved by all of the offset, so the view turns by about amplitude/1000 radians times the noise for a subject of any size and distance (legacy EAWR-9497). A fighter 100 units away used to be displaced by the whole offset, up to about 12 degrees. The noise is the debug build's own: 3-octave gradient noise (octave positions scaled cumulatively by 1, 1.9, 1.9 again, values divided by those weights, so octave frequencies 1, 1.9 and 6.859), a fixed permutation table with no seed, the right axis sampled at (x, 0, 0) and the up axis at (x, 0, 100) with x = frames * frequency / 1000, so a shot starts at zero (legacy EAWR-9500). Ours: `battlecam_shake.hpp` (the same noise, no random stream) with the per-shot table in `battlecam_shots.hpp`; the offset is along the view's right and up, applied after the lag.
+- **BCAM-26 chase spiral.** A second noise effect on chase only: frequency 0.001 seeded by the camera's world position, amplitudes 10R, R and 10R (R as in BCAM-10), no easing. Its third axis pushes the camera in and out (the zoom). Axis meaning is not yet confirmed by capture. Ours: `battlecam_spiral.hpp`; the noise is read at camera world position x 0.001, the three axes are the view's right, up and forward (forward = the push in and out), and only the camera moves.
+- **BCAM-27 target overshoot.** Live in retail: the history is set up when a shot's first target key is added (outside the story mode), so it is ready before any shot turns the look-ahead on. Flyby (and belly), frigate, infantry and the flying shot turn it on (reaction 0.7 s, inertia 0.5 s defaults); chase, circle, hardpoint, floating and the rest aim at the exact target (the history is still kept, its result unused). The camera looks at the predicted point and the far aim point (the shake's far aim) is built from it too. Once per logical frame it keeps one second plus one frame of samples (newest first) of the true target, a smoothed copy (the mean of the last inertia-seconds of true samples, 15 at the defaults) and that copy's velocity and acceleration, all starting still at the first target. The aim is the smoothed copy from reaction-seconds ago (21 frames), plus the weighted mean velocity of the last 21 frames (weights grow with age, `i / samples + 1`) x (reaction + inertia / 2) x logical rate, plus the weighted mean acceleration. For a steady subject it leads by half a frame; a turning or accelerating one is looked at slightly early on the turn and late on the exit. Ours: `battlecam_overshoot.hpp` (stepped per elapsed logical frame, so any render rate gives the same result) with the per-shot choice in `battlecam_shots.hpp`; flyby, belly and frigate use it; infantry and flying arrive with the land shots.
+- **BCAM-28 unit preview drift (C key).** The preview is not still in retail: it starts the same drift effect as BCAM-25 (frequency 10, 20/20, ease-in 0, ease-out 0.1) with a length of 0x3fffffff frames, so the ease-out is never reached and the drift runs as long as the preview is on, and it sets the camera lag to 0.9 (BCAM-24). The normal battle camera has no such effect: the camera effects are only started by the cinematic initializers and by explosion jitter (death explosions and the tactical superweapon while a cinematic plays). Ours: `battlecam_preview_lag` and `battlecam_preview_shake` in `battlecam_shots.hpp`.
+- **BCAM-29 authored roll and shake keys.** A `.tec` file can carry two more key groups after the camera, target and field-of-view groups: group 3 holds roll keys (value keys like the field-of-view ones; the value is degrees; no key yet means 0, after the last key it stays on the last value, hold keys step) and group 6 holds shake keys (chunk 7 with the frame, duration in frames, frequency, up/down and left/right amplitude, ease-in and ease-out). Each shake key starts one BCAM-25 noise effect at its frame for its duration (noise travel frequency/1000 per frame), the camera moving by a tenth of its offset and the far aim point by all of it; several active keys add up. The camera is turned about its view axis by the roll, a positive roll tilting the camera's up vector towards its right (the sign is from the look-at code, not yet confirmed by a capture). Ours: `battlecam_tec.hpp` (`tec_roll`, `tec_shake_offset`; a malformed roll or shake group is dropped and the sequence still plays), the roll reaches the drawn camera through `live_camera_movie_roll`.
+- **BCAM-30 hardpoint auto field of view.** The hardpoint shot draws a mode of 0, 1 or 2 (after its 120..180 frame length). Mode 0 never touches the field of view. Mode 1 waits until half the shot has passed (in frames), mode 2 until five frames before that; at that frame, and only if more than 35 frames of the shot remain, it measures 2 x atan(target box half-extent length / camera-to-target distance) in degrees. If that is more than 10 degrees from the current game field of view, eased keys (0.1 in and out) are inserted: a key on the current value one frame later, then mode 1 reaches the measured angle (clamped to 25..55) 6 frames after that; mode 2 reaches three quarters of the way there 6 frames after that, holds until frame 22, and reaches the measured angle at frame 28 (all counted from the trigger frame). It decides once per shot and never again. The base is the game's field of view when the shot began (55 degrees if the camera cannot be read, BCAM-14). Ours: `battlecam_auto_fov.hpp`, wired in the hardpoint pose and `movie_fov`.
+- Chase variant A picks the vertical offset sign at random (both start and end); our chase always uses the positive sign.
+- Shots we lack: infantry, vehicle, building and flying shots on land maps, event cinematics (hero clash, bombing run, superweapons, base destroyed) and the GC arrival/retreat sets (see the GC docs).
+
+Planned PRs: land shots after land skirmish is enabled (and with them the infantry and flying overshoot).
 
 ## Known limits
 

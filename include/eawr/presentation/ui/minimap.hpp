@@ -41,6 +41,14 @@ inline constexpr std::string_view minimap_settings = "EAWR-UI-0330"; // a RadarM
 inline constexpr std::string_view coop_player_colours = "EAWR-UI-0331"; // PROVISIONAL (#8359): a faction's list is rejected
 } // namespace diagnostic_codes
 
+// Authored radar events share one model, lifetime and replacement policy.
+struct RadarEventData {
+    std::string name, model;
+    double scale{}, duration{};
+    bool singleton{};
+};
+[[nodiscard]] std::optional<RadarEventData> radar_event_data(const data::XmlNode* radar_map, std::string_view name);
+
 // MM-01, MM-05: RadarMap.xml's space settings and the GameConstants radar colours.
 struct MinimapSettings {
     data::ui::Rgba8 background{12, 30, 51, 255};    // MM-14: <Color name="space"> under RadarMapSettings
@@ -166,6 +174,8 @@ struct MinimapUnit {
     std::optional<MinimapCaptureColour> capture{};
     // MM-15: a squadron's live craft supply radar permission; its team type supplies style.
     std::optional<bool> team_radar_visible{};
+    bool beacon{}; // HCB-12: draw the beacon after ordinary blips
+    double beacon_age{};
 };
 
 // WNO-44: stored identity and transform, with no live admission/selection fields.
@@ -213,6 +223,8 @@ struct MinimapBlip {
     data::ui::Rgba8 colour{255, 255, 255, 255};
     std::uint32_t point_pixels{1}; // MM-16: only the truncated size 2 produces a 2x2 block
     bool remembered{};
+    bool beacon{};
+    double beacon_age{};
 };
 struct MinimapPixelRect {
     std::uint32_t x{}, y{}, width{}, height{};

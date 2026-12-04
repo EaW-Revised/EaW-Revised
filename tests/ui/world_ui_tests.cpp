@@ -278,6 +278,65 @@ void circles() {
     expect(!ui::selection_circle_side(0.0F, 1.0F), "no Select_Box_Scale, no circle (a squadron container)");
 }
 
+// #7191: the land circle is draped on the ground, so ground rising above a flat plane cannot cut it.
+void draped_circles() {
+    // A ramp rising 0.5 per unit of source x, and a bump at the corner that is off the sampled ground.
+    const auto ramp = [](const float x, const float y) -> std::optional<float> {
+        if (x > 40.0F && y > 40.0F) return std::nullopt;
+        return 0.5F * x;
+    };
+    const std::array<float, 3> centre{10.0F, 20.0F, 7.0F};
+    const auto circle = ui::draped_selection_circle(centre, 8.0F, 4, ramp, 0.25F);
+    expect(circle.positions.size() == 25 && circle.uvs.size() == 25, "a 4 x 4 grid has 5 x 5 vertices");
+    expect(circle.indices.size() == 4 * 4 * 6, "two triangles per cell");
+    bool on_ground = true;
+    bool inside_square = true;
+    for (const auto& p : circle.positions) {
+        on_ground = on_ground && close_to(p[1], 0.5F * p[0] + 0.25F);
+        inside_square = inside_square && p[0] >= 6.0F - 1e-4F && p[0] <= 14.0F + 1e-4F
+            && -p[2] >= 16.0F - 1e-4F && -p[2] <= 24.0F + 1e-4F;
+    }
+    expect(on_ground, "every vertex lies the lift above the ground at its own x, y");
+    expect(inside_square, "the grid covers the side x side square around the unit in the render basis (x, z, -y)");
+    expect(close_to(circle.positions.front()[1], 0.5F * 6.0F + 0.25F)
+        && close_to(circle.positions.back()[1], 0.5F * 14.0F + 0.25F), "the corners differ in height on the ramp");
+    expect(close_to(circle.uvs.front()[0], 0.0F) && close_to(circle.uvs.front()[1], 0.0F)
+        && close_to(circle.uvs.back()[0], 1.0F) && close_to(circle.uvs.back()[1], 1.0F), "uv spans the whole texture");
+    bool facing_up = true;
+    for (std::size_t n = 0; n + 2 < circle.indices.size(); n += 3) {
+        const auto& a = circle.positions[circle.indices[n]];
+        const auto& b = circle.positions[circle.indices[n + 1]];
+        const auto& c = circle.positions[circle.indices[n + 2]];
+        // Clockwise seen from above (x right, z toward the viewer): positive signed area in (x, z).
+        facing_up = facing_up && (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]) > 0.0F;
+    }
+    expect(facing_up, "every triangle faces up for Godot's clockwise front face");
+    // Off the sampled ground a vertex keeps the unit's own height.
+    const auto edge = ui::draped_selection_circle({50.0F, 50.0F, 3.0F}, 8.0F, 2, ramp, 0.25F);
+    expect(close_to(edge.positions.back()[1], 3.25F), "a vertex off the sampled ground uses the unit's height");
+    expect(ui::draped_selection_circle(centre, 8.0F, 0, [](float, float) { return std::optional<float>{}; }, 0.0F).positions.size() == 4,
+        "a zero grid is one quad");
+    expect(ui::draped_circle_segments(210.0F, 10.0F) == 42, "two segments per ground cell");
+    expect(ui::draped_circle_segments(5.0F, 10.0F) == 4 && ui::draped_circle_segments(1000.0F, 1.0F) == 64,
+        "the grid stays within 4 and 64 segments");
+    expect(ui::draped_circle_segments(10.0F, 0.0F) == 4, "no ground spacing falls back to the smallest grid");
+    const auto flat = ui::draped_selection_circle(centre, 8.0F, 4,
+        [](float, float) { return std::optional<float>{12.0F}; }, 0.25F);
+    expect(std::all_of(flat.positions.begin(), flat.positions.end(), [](const auto& p) { return close_to(p[1], 12.25F); }),
+        "flat terrain keeps every vertex at the same height");
+    // Eight moving rings stay in their sample cells for 99 frames: only the initial mesh is built.
+    std::array<ui::DrapedSampleCache, 8> caches{};
+    std::size_t rebuilds = 0;
+    for (int frame = 0; frame < 100; ++frame) {
+        for (std::size_t unit = 0; unit < caches.size(); ++unit) {
+            if (caches[unit].update(static_cast<float>(unit * 100) + 0.01F * frame, 2.0F, 8.0F, 10.0F)) ++rebuilds;
+        }
+    }
+    expect(rebuilds == 8, "moving group reuses meshes within terrain sample cells");
+    expect(ui::draped_sample_anchor(4.99F, -0.01F, 10.0F) != ui::draped_sample_anchor(5.01F, -0.01F, 10.0F),
+        "crossing a terrain sample cell updates the mesh");
+}
+
 void authored_world_ui() {
     test::ui::TempTree tree("world-ui-settings");
     const auto base = tree.root / "base";
@@ -294,10 +353,20 @@ void authored_world_ui() {
         "</GameConstants>");
     const std::array base_mounts{vfs::MountSpec{"base", base, "data", {}}};
     const std::array mod_mounts{vfs::MountSpec{"mod", mod, "data", {}}, vfs::MountSpec{"base", base, "data", {}}};
+    test::ui::write_text(base / "XML/ShadowBlobMaterials.xml", "<Materials>"
+        "<Material name='Custom'><Texture_Name>mask.tga</Texture_Name><Texture_Name_2>old.tga</Texture_Name_2></Material>"
+        "</Materials>");
+    test::ui::write_text(mod / "XML/ShadowBlobMaterials.xml", "<Materials>"
+        "<Material name='Custom'><Texture_Name>mask.tga</Texture_Name><Texture_Name_2>modded.tga</Texture_Name_2></Material>"
+        "<Material name='Incomplete'><Texture_Name>mask.tga</Texture_Name></Material></Materials>");
     auto stock = vfs::Vfs::mount(base_mounts);
     auto override = vfs::Vfs::mount(mod_mounts);
     expect(stock && override, "world UI mounts");
     if (!stock || !override) return;
+    expect(ui::selection_blob_texture(stock.value(), "custom") == "old.tga"
+        && ui::selection_blob_texture(override.value(), "CUSTOM") == "modded.tga", "custom material and override choose authored second texture");
+    expect(!ui::selection_blob_texture(override.value(), "Incomplete") && !ui::selection_blob_texture(override.value(), "missing"),
+        "missing material or visible texture remains unresolved");
     const auto a = ui::world_ui_settings(stock.value()), b = ui::world_ui_settings(override.value());
     expect(a.diagnostics.empty() && b.diagnostics.empty(), "valid world UI constants accepted");
     expect(a.health_bar_scale == 1500 && b.health_bar_scale == 3000 && b.min_health_bar_scale == 3,
@@ -757,6 +826,12 @@ void reticle_art_xml() {
         "<HardPoint_Target_Reticle_Enemy_Texture>HARD_POINT_WEAPON_LASER, i_hard_point_reticle_weapons</HardPoint_Target_Reticle_Enemy_Texture>"
         "</GameConstants>");
     const std::array base_mounts{vfs::MountSpec{"base", base, "data", {}}};
+    test::ui::write_text(base / "XML/ShadowBlobMaterials.xml", "<Materials>"
+        "<Material name='Custom'><Texture_Name>mask.tga</Texture_Name><Texture_Name_2>old.tga</Texture_Name_2></Material>"
+        "</Materials>");
+    test::ui::write_text(mod / "XML/ShadowBlobMaterials.xml", "<Materials>"
+        "<Material name='Custom'><Texture_Name>mask.tga</Texture_Name><Texture_Name_2>modded.tga</Texture_Name_2></Material>"
+        "<Material name='Incomplete'><Texture_Name>mask.tga</Texture_Name></Material></Materials>");
     auto stock = vfs::Vfs::mount(base_mounts);
     expect(stock && ui::hardpoint_reticle_art(stock.value()).at("HARD_POINT_WEAPON_LASER").enemy
         == std::vector<std::string>{"i_hard_point_reticle_weapons"}, "stock requests the same art as before");
@@ -894,6 +969,7 @@ int main() {
     bracket_garrison_flag();
     group_numbers();
     circles();
+    draped_circles();
     bars();
     authored_world_ui();
     candidates();

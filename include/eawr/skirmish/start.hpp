@@ -217,10 +217,14 @@ struct StartInputs final {
     std::shared_ptr<const script::foc::AiDifficultyTable> difficulty{};
     // RGC-112: registered names beyond the battle/render/production type closure.
     std::shared_ptr<const std::vector<std::pair<std::string, sim::tactical::TypeId>>> catalog_types{};
+    std::shared_ptr<const std::set<std::string>> sfx_event_names; // Frozen mounted sound-event names for tactical Lua.
     bool new_markers{true}; // WSS-19/54: authored map-header branch; synthetic team starts default to new.
     // SSU-02: explicit view seat for noninteractive fixtures; ordinary local starts use their human seat.
     std::optional<sim::tactical::PlayerId> local_player;
 };
+
+// Sound-event names from the same registry candidates covered by the match identity.
+[[nodiscard]] std::set<std::string> identity_sfx_event_names(const vfs::Vfs& filesystem);
 
 // Rebuild lobby/faction bindings from recorded players; human ownership remains
 // the caller's fixture contract, as for legacy replays.
@@ -470,6 +474,7 @@ struct SelectedStartUnit final {
     UnitRole role{UnitRole::fleet};
     std::uint32_t marker{};
     bool garrison_enabled{true};
+    bool escort_object{}; // WU-37 (#9433): marks the created unit as a garrison unit
 };
 // Optional admission after faction/player binding, before creation. Empty preserves skirmish.
 using MapObjectFilter = std::function<bool(const MapPlacement&, const StartFaction&,

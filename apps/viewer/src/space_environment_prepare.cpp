@@ -650,7 +650,7 @@ bool SpaceEnvironment::ready(Node3D& host, const assets::Map& map, const vfs::Vf
     if (state.options.fog) {
         state.fog_units.emplace();
         if (!state.fog_units->compose(*state.renderer, map, state.options.map_sha256, filesystem,
-                                      *state.options.catalog, state.options.fog_admit)) {
+                                      *state.options.catalog, state.options.fog_admit, state.options.mesh_detail)) {
             return state.give_up(state.fog_units->failure());
         }
     }

@@ -9,11 +9,85 @@
 #include "eawr/vfs/vfs.hpp"
 
 #include <array>
+#include <span>
 
 namespace eawr::platform {
 namespace {
 
 constexpr std::string_view key_domain = "eawr-model-facts-key/v1";
+constexpr std::string_view hash_key_domain = "eawr-file-hash-key/v1";
+
+// The winning source of a path with its key and stamp, or nothing when records for it cannot be trusted (missing file, a
+// preparation view that hides native locations).
+std::optional<ModelFactsProvider::Resolved> resolve_source(const vfs::Vfs& filesystem, const std::string_view path,
+                                                           const std::string_view domain) {
+    const auto record = filesystem.stat(path);
+    if (!record) return std::nullopt;
+    const auto stamp = filesystem.source_stamp(record.value());
+    if (!stamp) return std::nullopt;
+    ModelFactsProvider::Resolved resolved;
+    const std::array<std::string_view, 5> parts{record.value().canonical_path, vfs::to_string(record.value().origin),
+        record.value().layer_id, record.value().source_id, stamp->container};
+    resolved.key = derived_key(domain, parts);
+    resolved.stamp = {stamp->container_size, stamp->container_mtime, stamp->entry_offset, record.value().size};
+    resolved.source = assets::source_from(record.value());
+    return resolved;
+}
+
+std::string hex_of(const std::span<const std::uint8_t> bytes) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (const auto byte : bytes) {
+        text.push_back(digits[byte >> 4U]);
+        text.push_back(digits[byte & 15U]);
+    }
+    return text;
+}
+
+// scene::FileHashCache over the process store (kind 3 records). A record is served only for the stamp it was written under AND
+// for bytes whose content check equals the one stored beside the digest (the stamp is metadata only: a same-size, same-time
+// replacement passes it, not the check); a body of the wrong length is a miss, and the caller hashes the bytes as before.
+class StoreFileHashCache final : public scene::FileHashCache {
+public:
+    explicit StoreFileHashCache(std::shared_ptr<DerivedStore> store) : store_(std::move(store)) {}
+    std::string lookup(const vfs::Vfs& filesystem, const std::string_view logical_path,
+                       const std::span<const std::byte> bytes) override {
+        if (filesystem.has_content_contract()) return {};
+        const auto resolved = resolve_source(filesystem, logical_path, hash_key_domain);
+        if (!resolved) return {};
+        const auto body = store_->lookup(assets::file_hash_kind, resolved->key, resolved->stamp);
+        if (!body || body->size() != assets::file_hash_record_bytes) return {};
+        std::uint64_t check = 0;
+        for (std::size_t i = 0; i < assets::file_hash_check_bytes; ++i)
+            check |= static_cast<std::uint64_t>((*body)[assets::file_hash_body_bytes + i]) << (8U * i);
+        if (check != assets::file_content_check(bytes)) return {};
+        return hex_of(std::span<const std::uint8_t>(body->data(), assets::file_hash_body_bytes));
+    }
+    void record(const vfs::Vfs& filesystem, const std::string_view logical_path, const std::span<const std::byte> bytes,
+                const std::string_view sha256_hex) override {
+        if (filesystem.has_content_contract() || sha256_hex.size() != 2 * assets::file_hash_body_bytes) return;
+        const auto resolved = resolve_source(filesystem, logical_path, hash_key_domain);
+        if (!resolved) return;
+        std::array<std::uint8_t, assets::file_hash_record_bytes> body{};
+        for (std::size_t i = 0; i < assets::file_hash_body_bytes; ++i) {
+            std::uint8_t value = 0;
+            for (std::size_t half = 0; half < 2; ++half) {
+                const char c = sha256_hex[i * 2 + half];
+                if (c >= '0' && c <= '9') value = static_cast<std::uint8_t>((value << 4U) | static_cast<unsigned>(c - '0'));
+                else if (c >= 'a' && c <= 'f') value = static_cast<std::uint8_t>((value << 4U) | static_cast<unsigned>(c - 'a' + 10));
+                else return; // not a lower-case hex digest: nothing to remember
+            }
+            body[i] = value;
+        }
+        const auto check = assets::file_content_check(bytes);
+        for (std::size_t i = 0; i < assets::file_hash_check_bytes; ++i)
+            body[assets::file_hash_body_bytes + i] = static_cast<std::uint8_t>((check >> (8U * i)) & 0xffU);
+        (void)store_->put(assets::file_hash_kind, resolved->key, resolved->stamp, body);
+    }
+private:
+    std::shared_ptr<DerivedStore> store_;
+};
 
 } // namespace
 
@@ -116,20 +190,8 @@ ModelFactsProvider::Backend make_vfs_model_facts_backend(const vfs::Vfs& filesys
 ModelFactsProvider::Backend make_vfs_model_facts_backend(const vfs::Vfs& filesystem,
                                                          std::function<const assets::Model*(std::string_view)> decode) {
     ModelFactsProvider::Backend backend;
-    backend.resolve = [&filesystem](const std::string_view path) -> std::optional<ModelFactsProvider::Resolved> {
-        const auto record = filesystem.stat(path);
-        if (!record) return std::nullopt;
-        // A preparation view (a multiplayer content contract) hides native locations: records are never used there.
-        const auto stamp = filesystem.source_stamp(record.value());
-        if (!stamp) return std::nullopt;
-        ModelFactsProvider::Resolved resolved;
-        const std::array<std::string_view, 5> parts{record.value().canonical_path, vfs::to_string(record.value().origin),
-            record.value().layer_id, record.value().source_id, stamp->container};
-        resolved.key = derived_key(key_domain, parts);
-        resolved.stamp = {stamp->container_size, stamp->container_mtime, stamp->entry_offset, record.value().size};
-        resolved.source = assets::source_from(record.value());
-        return resolved;
-    };
+    // A preparation view (a multiplayer content contract) hides native locations: records are never used there.
+    backend.resolve = [&filesystem](const std::string_view path) { return resolve_source(filesystem, path, key_domain); };
     backend.decode = std::move(decode);
     return backend;
 }
@@ -159,8 +221,10 @@ void configure_model_facts_cache(const std::string& folder_utf8) {
     {
         std::lock_guard lock(store_mutex);
         previous = std::move(process_store);
-        process_store = std::move(store);
+        process_store = store;
     }
+    // The model receipt hash (kind 3) is served from the same store to every asset cache of the process.
+    scene::set_file_hash_cache(std::make_shared<StoreFileHashCache>(std::move(store)));
     if (previous) previous->finish();
 }
 
@@ -175,12 +239,19 @@ void shutdown_model_facts_cache() {
         std::lock_guard lock(store_mutex);
         store = std::move(process_store);
     }
+    scene::set_file_hash_cache(nullptr);
     if (store) store->finish();
 }
 
 ModelFactsScope::ModelFactsScope(const vfs::Vfs& filesystem, scene::VfsAssetCache& cache, const bool use_store)
     : fallback_(cache.access().model) {
-    if (!use_store) return;
+    if (!use_store) {
+        // A multiplayer load neither reads nor writes any record of the store, the model file hashes included.
+        hash_cache_ = &cache;
+        hash_cache_was_enabled_ = cache.file_hash_cache_enabled();
+        cache.set_file_hash_cache_enabled(false);
+        return;
+    }
     if (auto store = model_facts_store())
         provider_ = std::make_unique<ModelFactsProvider>(std::move(store), make_vfs_model_facts_backend(filesystem, cache));
 }
@@ -192,7 +263,10 @@ ModelFactsScope::ModelFactsScope(const vfs::Vfs& filesystem, units::ModelLookup 
         provider_ = std::make_unique<ModelFactsProvider>(std::move(store), make_vfs_model_facts_backend(filesystem, std::move(decode)));
 }
 
-ModelFactsScope::~ModelFactsScope() { finish(); }
+ModelFactsScope::~ModelFactsScope() {
+    finish();
+    if (hash_cache_) hash_cache_->set_file_hash_cache_enabled(hash_cache_was_enabled_);
+}
 
 units::ModelLookup ModelFactsScope::lookup() {
     if (!provider_) return fallback_;

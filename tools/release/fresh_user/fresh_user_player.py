@@ -94,7 +94,7 @@ class PlayerFreshUser(unittest.TestCase):
             return  # Manager is an optional package component.
         sys.path.insert(0, str(self.source / 'apps/launcher/tests'))
         from launcher_smoke import read_imports, ALLOWED_IMPORTS
-        stub = self.package / 'EAWR Mods.exe'
+        stub = self.package / 'Revised Launcher.exe'
         self.assertTrue(stub.is_file())
         imports, subsystem, machine = read_imports(stub)
         self.assertEqual(subsystem, 2)

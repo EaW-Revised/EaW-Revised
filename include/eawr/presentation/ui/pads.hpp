@@ -32,6 +32,14 @@ template <class Drawn>
     return neutralizing ? 1.0 - std::clamp(progress, 0.0, 1.0) : std::clamp(progress, 0.0, 1.0);
 }
 
+// #9390 (debug build capture service, hologram fill): the hologram's fill is the capture
+// progress toward the target owner, one minus it when the target is neutral; once the transition has ended the last
+// service writes the fill with the progress back at zero, so a point that ended owned shows 0 and one that ended
+// neutral shows 1.
+[[nodiscard]] inline double capture_hologram_fill(const double progress, const bool neutralizing) noexcept {
+    return progress > 0 ? capture_fill(progress, neutralizing) : (neutralizing ? 0.0 : 1.0);
+}
+
 // WBP-52: retain WBP-37's fade value, but bind it to the colourise constant.
 // At rest the current owner supplies the colour; a transition uses remaining
 // owner fill when neutralizing, and target fill when claiming a neutral pad.

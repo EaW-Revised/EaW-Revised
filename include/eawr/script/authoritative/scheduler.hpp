@@ -296,6 +296,7 @@ public:
     // instance, so a command's sequence can name what the command creates (#449).
     [[nodiscard]] virtual std::uint64_t command_sequence() const noexcept = 0;
     virtual void issue_command(std::string verb, ValueList arguments) = 0;
+    virtual void issue_presentation(std::string verb, ValueList arguments) = 0;
     // Read-only, calling-instance transaction only; invalidated by issue_command.
     [[nodiscard]] virtual std::span<const ScriptCommand> staged_commands() const noexcept { return {}; }
     // The calling instance's own newest staged GlobalValue.Set of `name` in its current transaction: outer empty when it has
@@ -356,6 +357,7 @@ struct ServiceObserverNotice {
 struct ServiceReport {
     std::uint64_t tick{};
     std::vector<ScriptCommand> commands;
+    std::vector<ScriptCommand> presentation; // Transient observer output, never saved or hashed.
     std::vector<ScriptDiagnostic> diagnostics; // ordered by instance, then occurrence
     std::vector<ServiceObserverNotice> observer_notices{};
     // `print` output (code script_log), ordered by instance, then occurrence. Rate limited per instance, dropped with a

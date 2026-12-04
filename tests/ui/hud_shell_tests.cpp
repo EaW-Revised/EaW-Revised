@@ -9,6 +9,7 @@
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/hud_flytext.hpp"
+#include "eawr/presentation/ui/objective_panel.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
 #include "eawr/presentation/ui/world_encyclopedia.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
@@ -199,6 +200,54 @@ data::ui::CommandBarCatalog synthetic_catalog() {
         data::ui::parse_command_bar_components(std::as_bytes(std::span(xml.data(), xml.size())), record, catalog, diagnostics);
     expect(parsed.has_value() && diagnostics.empty(), "synthetic command bar parses cleanly");
     return catalog;
+}
+
+// #9404: the Mission Objectives panel reads its look and place from the three authored components, and a campaign
+// battle's primary line is composed from the layer and the local side (debug build: Get_Sandbox_Primary_Objective).
+void objective_panel_model() {
+    const std::string xml = R"(<CommandBarComponents>
+<CommandBarComponent Name="objective_back"><Type>TextButton</Type><Blank_Texture_Name>i_tooltip_back.tga</Blank_Texture_Name>
+  <Icon_Alternate_Texture_Name>i_tooltip_rebel_frame.tga i_tooltip_empire_frame.tga</Icon_Alternate_Texture_Name>
+  <Color>255 255 255 80</Color><Size>266 14</Size><Default_Offset>383 -180</Default_Offset>
+  <Default_Offset_Widescreen>530 -350</Default_Offset_Widescreen><Offset>5 2</Offset></CommandBarComponent>
+<CommandBarComponent Name="objective_header_text"><Type>TextButton</Type><Font_Name>EmpireAtWar-Medium</Font_Name>
+  <Font_Point_Size>8</Font_Point_Size><Text_Color>255 255 255 255</Text_Color><Left_Justified>True</Left_Justified>
+  <Size>5 18</Size><Text_Outline>True</Text_Outline></CommandBarComponent>
+<CommandBarComponent Name="objective_text"><Type>TextButton</Type><Font_Name>Arial</Font_Name>
+  <Font_Point_Size>7</Font_Point_Size><Text_Color>255 255 255 255</Text_Color><Left_Justified>True</Left_Justified>
+  <Size>40 16</Size><Text_Outline>True</Text_Outline></CommandBarComponent></CommandBarComponents>)";
+    data::ui::CommandBarCatalog catalog;
+    std::vector<core::Diagnostic> diagnostics;
+    vfs::AssetRecord record;
+    record.canonical_path = "data/xml/commandbarcomponents.xml";
+    const auto parsed =
+        data::ui::parse_command_bar_components(std::as_bytes(std::span(xml.data(), xml.size())), record, catalog, diagnostics);
+    expect(parsed.has_value(), "#9404: the objective components parse");
+    const auto style = ui::objective_style(catalog);
+    expect(style && style->back_texture == "i_tooltip_back.tga" && style->frame_texture == "i_tooltip_rebel_frame.tga"
+            && style->back_colour == (data::ui::Rgba8{255, 255, 255, 80}) && near(style->size.x, 266.0) && near(style->offset.y, 2.0)
+            && style->header.face == "EmpireAtWar-Medium" && style->header.point_size == 8 && style->line.face == "Arial"
+            && near(style->header_size.y, 18.0) && near(style->line_size.y, 16.0),
+        "#9404: the panel takes its art, tint, size, margin and both fonts from the data");
+    expect(!ui::objective_style(data::ui::CommandBarCatalog{}), "#9404: a catalogue without the components draws no panel");
+    expect(ui::objective_primary_key(true, true) == "TEXT_TACTICAL_PRIMARY_SPACE_DEFEND"
+            && ui::objective_primary_key(true, false) == "TEXT_TACTICAL_PRIMARY_SPACE_ATTACK"
+            && ui::objective_primary_key(false, true) == "TEXT_TACTICAL_PRIMARY_LAND_DEFEND"
+            && ui::objective_primary_key(false, false) == "TEXT_TACTICAL_PRIMARY_LAND_ATTACK",
+        "#9404: the primary line key follows the layer and whether the local player defends");
+    // Height: header 18 + gap 5 + 16 per row + 2 x 2 margin; the placement hugs the right edge at the authored bottom.
+    expect(near(ui::objective_panel_height(*style, 3), 18 + 5 + 48 + 4), "#9404: the panel height follows the wrapped rows");
+    ui::ReferenceSpace space;
+    space.viewport = {1280, 720};
+    const auto narrow = ui::objective_panel_rect(*style, 75.0F, space);
+    ui::ReferenceSpace wide_space;
+    wide_space.viewport = {1920, 1080};
+    const auto wide = ui::objective_panel_rect(*style, 75.0F, wide_space);
+    // 4:3 offsets from an aspect below 1.75 are not used at 16:9: Default_Offset_Widescreen (530, -350) applies.
+    expect(near(wide.x + wide.width, 1920.0 / 2.0 + 530.0 * 1080.0 / 768.0 + 266.0 * 1080.0 / 768.0 / 2.0)
+            && near(wide.y + wide.height, 1080.0 / 2.0 + 350.0 * 1080.0 / 768.0)
+            && near(wide.width, 266.0 * 1080.0 / 768.0) && near(narrow.width, 266.0 * 720.0 / 768.0),
+        "#9404: the panel sits at the authored widescreen offset, scaled by the screen height");
 }
 
 // HCB-47: the Death Star switch keeps its authored slot, art, animation rate and three tooltip keys; its countdown
@@ -1454,6 +1503,7 @@ void hud_shell_contracts() {
            "WSW-28: absent HUD alternates stay absent");
     retreat_button();
     deathstar_switch();
+    objective_panel_model();
     shell_parts();
     organize_shell_alternates();
     allegiance_emblem_indices();

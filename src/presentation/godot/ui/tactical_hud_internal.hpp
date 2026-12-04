@@ -18,6 +18,8 @@
 #include "eawr/presentation/ui/screen_fade.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
+#include "eawr/presentation/ui/flash_wave.hpp"
+#include "eawr/presentation/ui/beacon_placement.hpp"
 #include "eawr/presentation/ui/icon_fit.hpp"
 #include "eawr/presentation/ui/project_hud.hpp"
 #include "eawr/presentation/ui/theme.hpp"
@@ -25,7 +27,9 @@
 #include <godot_cpp/classes/canvas_item_material.hpp>
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/texture_rect.hpp>
+#include <godot_cpp/classes/theme.hpp>
 #include <godot_cpp/classes/label.hpp>
+#include <godot_cpp/classes/nine_patch_rect.hpp>
 #include <godot_cpp/classes/scroll_container.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -246,7 +250,41 @@ public:
         connect("button_up", callable_mp(this, &EawrHudButton::refresh_special_overlay));
         refresh_special_overlay();
     }
-    void set_special_disabled(bool disabled) { set_disabled(disabled); refresh_special_overlay(); }
+    void set_cooldown(double seconds) {
+        if (!cooldown_label_) {
+            cooldown_label_ = memnew(Label);
+            cooldown_label_->set_mouse_filter(MOUSE_FILTER_IGNORE);
+            cooldown_label_->set_horizontal_alignment(HORIZONTAL_ALIGNMENT_CENTER);
+            cooldown_label_->set_vertical_alignment(VERTICAL_ALIGNMENT_CENTER);
+            add_child(cooldown_label_);
+            cooldown_label_->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
+        }
+        const auto display = model::beacon_cooldown_label(seconds);
+        cooldown_label_->set_visible(display.has_value());
+        if (display) cooldown_label_->set_text(String::num_int64(*display));
+    }
+    [[nodiscard]] bool cooldown_visible() const { return cooldown_label_ && cooldown_label_->is_visible_in_tree(); }
+    [[nodiscard]] String cooldown_text() const { return cooldown_label_ ? cooldown_label_->get_text() : String(); }
+    void set_special_disabled(bool disabled) { set_disabled(disabled); refresh_special_overlay(); sync_kit_face(); }
+    // #9260: a kit push button (the active mod's Button_Left/Middle/Right set) drawn over this control. This control keeps the
+    // hit rect, the press, the sounds and the state; the face never takes the pointer and is forced to the state drawn here.
+    void set_kit_face(EawrUiButton* face) {
+        kit_face_ = face;
+        face->set_mouse_filter(MOUSE_FILTER_IGNORE);
+        face->set_fit_to_rect(true);
+        add_child(face);
+        face->set_anchors_and_offsets_preset(PRESET_FULL_RECT);
+        for (const char* signal : {"mouse_entered", "mouse_exited", "button_down", "button_up"})
+            connect(signal, callable_mp(this, &EawrHudButton::sync_kit_face));
+        sync_kit_face();
+    }
+    [[nodiscard]] bool has_kit_face() const { return kit_face_ != nullptr; }
+    void set_kit_text(const String& text) { if (kit_face_) kit_face_->set_text(text); }
+    void sync_kit_face() {
+        if (!kit_face_) return;
+        kit_face_->set_forced_state(looks_disabled() ? KitState::disabled : order_selected_ || is_pressed() ? KitState::pressed
+            : is_hovered() ? KitState::hover : KitState::normal);
+    }
     // The Death Star switch: drawn as disabled (no hover art or hover sound) but still takes the click, so its handler can
     // answer a pull of the lever that cannot start anything (HCB-47).
     void set_special_soft_disabled(bool disabled) { soft_disabled_ = disabled; set_disabled(false); refresh_special_overlay(); }
@@ -326,6 +364,7 @@ public:
         cell_progress_ = std::move(progress); queue_redraw();
     }
     void _draw() override {
+        sync_kit_face();
         if (!portrait_cell_ || !order_icon_) return;
         if (cell_art_) {
             const auto texture = cell_state_texture();
@@ -373,7 +412,7 @@ public:
     void set_flashing(const bool on) {
         if (flashing_ == on) return;
         flashing_ = on;
-        flash_remaining_ = 0.5;
+        flash_wave_.reset();
         set_process(on);
         if (flash_ != nullptr) flash_->set_visible(on);
     }
@@ -381,9 +420,8 @@ public:
         if (what == NOTIFICATION_RESIZED) refit_icon();
         if (what != NOTIFICATION_PROCESS || !flashing_ || flash_ == nullptr) return;
         // TM-08: additive flash art fades every half second even while the sim is stopped.
-        flash_remaining_ -= get_process_delta_time();
-        while (flash_remaining_ <= 0.0) flash_remaining_ += 0.5;
-        const float level = static_cast<float>(flash_remaining_ / 0.5);
+        flash_wave_.advance(get_process_delta_time());
+        const float level = flash_wave_.level();
         flash_->set_self_modulate(Color(level, level, level, 1.0F));
     }
     // The interactive rect in the button's local coordinates.
@@ -434,6 +472,7 @@ private:
     }
     std::optional<float> special_overlay_scale_;
     TextureRect* special_overlay_{};
+    Label* cooldown_label_{};
     Ref<CanvasItemMaterial> special_additive_;
     Ref<CanvasItemMaterial> special_hover_additive_;
     Ref<Texture2D> special_hover_, special_selected_, special_disabled_;
@@ -463,8 +502,9 @@ private:
     int presses_{};
     TextureRect* flash_{};
     bool flashing_{};
-    double flash_remaining_{};
+    model::FlashWave flash_wave_;
     Rect2 hit_rect_;
+    EawrUiButton* kit_face_{};
     bool soft_disabled_{};
     [[nodiscard]] bool looks_disabled() const { return is_disabled() || soft_disabled_; }
     std::function<void()> action_;
@@ -532,6 +572,25 @@ struct TacticalHud::State final {
         std::optional<model::TeamDockRow> row;
     };
     std::vector<TeamDockCell> team_dock_cells;
+    // The multiplayer roster (mp_roster.hpp): text rows over the entry template's frame art, cut as a nine-patch.
+    std::optional<model::mp_roster::Layout> mp_roster_layout;
+    Ref<Texture2D> mp_roster_frame;
+    model::ResolvedFont mp_roster_entry_face, mp_roster_header_face;
+    KitTextStyle mp_roster_entry_text, mp_roster_header_text;
+    Control* mp_roster_group{};
+    NinePatchRect* mp_roster_back{};
+    EawrHudButton* mp_roster_header{};
+    struct MpRosterRow {
+        std::array<EawrHudButton*, 5> columns{};
+    };
+    std::vector<MpRosterRow> mp_roster_rows;
+    std::vector<model::mp_roster::Row> mp_roster_drawn;
+    std::map<std::string, Ref<Texture2D>, std::less<>> mp_roster_icons; // faction name -> authored icon (null: text fallback)
+    Vector2 mp_roster_viewport;
+    bool mp_roster_drawn_panel{};
+    std::string mp_roster_candidate;
+    Rect2 mp_roster_rect;
+    void build_mp_roster(const data::ui::CommandBarCatalog& catalog, const vfs::Vfs& filesystem);
     EawrHudButton* options_button{};
     EawrHudButton* movie_button{};
     EawrHudButton* gift_button{};
@@ -540,6 +599,12 @@ struct TacticalHud::State final {
     Vector2 gift_viewport{-1, -1};
     bool gift_drawn_enabled{}, gift_drawn_open{};
     struct GiftCell { EawrHudButton* button{}; Label* label{}; sim::SeatId seat{}; };
+    // #9260: how the Gift control is drawn: "kit" (the mod's push button), "authored" (EawrHud.xml art) or "stock" (command-bar blank).
+    const char* gift_look{"none"};
+    bool gift_kit_warning{};
+    std::function<Ref<Theme>(Vector2)> kit_theme; // the active mod's kit theme at a viewport size; empty without the dialog skin
+    Ref<Theme> gift_theme;
+    Vector2 gift_theme_size{-1, -1};
     std::vector<GiftCell> gift_cells;
     std::vector<model::ObserverOwner> gift_recipients;
     std::function<void(sim::SeatId)> gift_handler;
@@ -554,6 +619,7 @@ struct TacticalHud::State final {
     Control* movie_bands{};
     ColorRect* fade_rect{};          // TSC-11: a tactical script's screen fade
     model::ScreenFade script_fade;
+    bool interface_hidden{};         // TOGGLE_INTERFACE: the player hid the command bar and the radar
     bool story_gui_hidden{};         // TSC-01: a story cinematic is running
     std::optional<float> movie_height;
     std::function<void()> movie_handler;
@@ -630,6 +696,8 @@ struct TacticalHud::State final {
     EawrAbilityButtons* abilities{};
     // #530: the build queue, the credits and the reinforcement pane.
     EawrProductionPanel* production{};
+    // #9404: the Mission Objectives panel.
+    EawrObjectivePanel* objectives{};
     // #455: the minimap and its model state.
     EawrMinimap* minimap{};
     model::MinimapSettings minimap_settings;

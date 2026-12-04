@@ -53,7 +53,7 @@ bool BattleInput::special_weapon_click(LiveSessionView& live) {
     if (special_target_source_) { cancel_special_target("same button"); return true; }
     const auto button = special_weapon_button(live);
     if (!button.enabled()) { negative_feedback(); return false; }
-    beacon_targeting_ = false;
+    beacon_gate_.cancel();
     cancel_ability_target("special weapon");
     if (placing_) cancel_placement(live);
     if (auto* orders = live.order_input()) orders->cancel_mode();

@@ -32,6 +32,7 @@
 #include "ui/kit.hpp"
 #include "ui/minimap_view.hpp"
 #include "ui/production_view.hpp"
+#include "ui/objective_panel.hpp"
 #include "ui/unit_cards_view.hpp"
 
 #include "eawr/presentation/ui/hud.hpp"
@@ -40,6 +41,7 @@
 #include "eawr/presentation/ui/minimap.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
 #include "eawr/presentation/ui/team_dock.hpp"
+#include "eawr/presentation/ui/mp_roster.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/presentation/ui/retreat_button.hpp"
 #include "eawr/presentation/ui/superweapon_switch.hpp"
@@ -136,6 +138,9 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> alternate() const { return alternate_; }
     // The shell meshes as drawn (an opaque mesh's texture already without its gloss alpha), for art drawn to match.
     [[nodiscard]] const std::vector<Mesh>& meshes() const { return setup_.meshes; }
+    // Replaces the geometry of mesh `index` (its position in setup().meshes) and redraws that mesh alone: the shell clip
+    // that moves a bone's art (#9289). A shell-unit triangle list like Mesh::triangles; an index out of range is ignored.
+    void set_mesh_triangles(std::size_t index, std::vector<data::ui::ShellTriangle> triangles);
     // A caller's placement of its own shell-unit controls: run now and after every relayout with the placement and the
     // reference space (the Death Star readout, which has no button of its own).
     using LayoutHook = std::function<void(const presentation::ui::ShellPlacement&, const presentation::ui::ReferenceSpace&)>;
@@ -146,6 +151,7 @@ protected:
 
 private:
     void relayout();
+    void draw_mesh(std::size_t index, const presentation::ui::ShellPlacement& shell);
 
     Setup setup_;
     godot::TextureButton* options_{};
@@ -221,6 +227,11 @@ public:
     // #530: the build queue, the credits and the reinforcement pane; null before build() or when
     // the shell has none of them.
     [[nodiscard]] EawrProductionPanel* production() const noexcept;
+    // #9404: the Mission Objectives panel; null before build() or when the data lacks the three objective components.
+    [[nodiscard]] EawrObjectivePanel* objectives() const noexcept;
+    // The panel's primary line for a campaign battle: its master-text key (presentation::ui::objective_primary_key)
+    // resolved here, numbered "1. <text>" under the localized header. Empty text clears the panel.
+    void set_objective(std::string_view text_key);
     // #530 PU-62: a type's Tactical_Build_Cost_Multiplayer from the object catalog, for a build
     // button whose type the session does not build (price 0 in the menu).
     [[nodiscard]] std::optional<std::int64_t> listed_build_cost(const std::string& type) const;
@@ -232,6 +243,13 @@ public:
     [[nodiscard]] const std::string& ability_button_icon(const std::string& type, std::uint32_t ability);
     void set_ability_bar(const presentation::ui::AbilityBar& bar);
     [[nodiscard]] bool team_dock_hovered() const;
+    // The multiplayer roster strip and its P panel (presentation/ui/mp_roster.hpp). False when no layered
+    // Data/XML/RevisedMpRoster.xml (or a disabled one) exists, or the mounted skin lacks the entry template.
+    [[nodiscard]] bool mp_roster_available() const;
+    // Draws the rows (empty hides it). `shown` is the interface switch: the roster hides with the rest of the shell.
+    void set_mp_roster(std::span<const presentation::ui::mp_roster::Row> rows, bool panel_open, bool shown);
+    // Report path: what the roster drew last (rows, panel, placement, candidate used).
+    [[nodiscard]] std::string mp_roster_report_json() const;
     void set_team_dock(const presentation::ui::TeamResearchView& view,
         std::span<const sim::tactical::UpgradeProfile> upgrades,
         const std::map<sim::tactical::TypeId, std::string>& names);
@@ -256,6 +274,7 @@ public:
         bool fog{true};
     };
     void set_minimap(const MinimapView& view);
+    [[nodiscard]] presentation::ui::PixelRect ping_free_view() const;
     // What a left press or drag (look) and a right click (move) on the minimap do, in source X/Y.
     void set_minimap_handlers(std::function<void(double, double)> look, std::function<void(double, double, bool)> move);
     // MM-07: a faction's colour from Factions.xml, for owners without a lobby colour.
@@ -287,7 +306,7 @@ public:
     // Re-docks the Gift control when the hero tray, the production pane or the order row moved under it.
     void refresh_gift_layout();
     void set_beacon_handler(std::function<void()> handler);
-    void set_beacon(bool enabled, bool targeting);
+    void set_beacon(bool enabled, bool targeting, double cooldown);
     void set_movie_mode(bool on, bool immediate = false);
     void advance_movie_bands(double delta);
     // legacy #6634 (HCB-75): Letter_Box_In (on) / Letter_Box_Out (off) of a tactical script over `seconds` (0 = at once).
@@ -345,6 +364,10 @@ public:
     // tactical shell with everything on it and, while paused, the pause banner hide; the win/lose
     // message and the end panel stay (V-5e).
     void set_overview(bool on);
+    // TOGGLE_INTERFACE (retail index 88, owner 12-02; ui/interface_visibility.hpp): the command shell (command bar with its tray, and
+    // the radar inside it) hides while set. It composes with the overview and the cinematic reasons: it never un-hides what they
+    // hide, and clearing it leaves their hiding in place. The pause banner, the win/lose message and the end panel stay.
+    void set_interface_hidden(bool hidden);
     // Whether the shell and the pause banner draw this frame.
     [[nodiscard]] bool shell_shown() const;
     [[nodiscard]] bool pause_banner_shown() const;
@@ -356,6 +379,7 @@ public:
 
 private:
     void refresh_cinematic();
+    void apply_shell_visibility();
     struct State;
     std::unique_ptr<State> state_;
 };

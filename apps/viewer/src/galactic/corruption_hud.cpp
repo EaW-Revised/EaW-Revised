@@ -155,7 +155,7 @@ void GalacticMode::State::close_corruption() {
     if (corruption_menu.facts && corruption_menu.facts->preparation)
         corruption_menu.dismissed_preparation = corruption_menu.facts->preparation;
     if (!corruption_menu.fixture && game && corruption_menu.facts && corruption_menu.facts->preparation)
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
             sim::galactic::CancelGalacticAbility{corruption_menu.facts->actor, corruption_menu.facts->preparation}, {}});
     if (!corruption_menu.fixture && corruption_menu.facts && corruption_menu.facts->information_only) {
         corruption_menu.information_planet.reset(); corruption_menu.facts.reset(); corruption_menu.publication.reset();
@@ -169,7 +169,7 @@ void GalacticMode::State::choose_corruption(unsigned slot) {
     if (row == rows.end() || !admitted(*row)) return;
     if (!corruption_menu.fixture) {
         if (!game || !row->live_prepared) return;
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::ExecutePreparedAbility{*row->live_prepared}, {}});
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::ExecutePreparedAbility{*row->live_prepared}, {}});
     }
     static_cast<void>(map_input.hud_event()); corruption_menu.accepted_slot = slot;
     if (corruption_menu.facts->preparation) corruption_menu.dismissed_preparation = corruption_menu.facts->preparation;
@@ -231,7 +231,7 @@ void GalacticMode::State::update_corruption_hud() {
     // WGCH-121: opening either dialog emits once, never on a requirement refresh or resize.
     if (opening && !state.notified && !state.fixture && game) {
         state.notified = true;
-        game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
             sim::galactic::CorruptionDialogOpened{state.facts->planet}, {}});
         ++state.open_notices_submitted;
         state.blocker->set_meta("open_notices_submitted", static_cast<int64_t>(state.open_notices_submitted));

@@ -447,9 +447,11 @@ core::Result<LandStartInputs> read_land_start_inputs_impl(const Fixture& fixture
         const auto* cap = faction.value().value("Land_Skirmish_Unit_Cap_By_Player_Count");
         if (!cap) return Result::failure(invalid("missing land company cap curve for " + slot.faction));
         data::tag_trace::used(cap->value);
-        auto curve = sim::galactic::parse_income_curve(cap->value.raw_text);
+        auto curve = sim::galactic::parse_income_curve(cap->value.raw_text, true);
         if (!curve) return Result::failure(curve.error());
         if (curve.value().size() < 2) return Result::failure(invalid("land company cap needs a curve"));
+        row.company_cap_duplicate_x = std::adjacent_find(curve.value().begin(), curve.value().end(),
+            [](const auto& a, const auto& b) { return a.x == b.x; }) != curve.value().end();
         row.company_cap = std::move(curve).value();
         result.factions.push_back(std::move(row));
     }
@@ -723,6 +725,8 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
             [&](const auto& row) { return row.type == type; });
     };
     result.notes = bindings.static_notes;
+    for (const auto& faction : inputs.factions) if (faction.company_cap_duplicate_x)
+        result.notes.push_back("Faction " + faction.faction + " Land_Skirmish_Unit_Cap_By_Player_Count: duplicate x accepted; stable authored-order ties are a project fallback (WGEP-63/U-03).");
     std::vector<sim::EntityId> marker_pads;
     std::set<std::uint32_t> colours;
     // #3207 G1-c (WLAI-56): the lobby AI's land difficulty. Health, shield and damage scales go to the shared
@@ -1040,10 +1044,12 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
             if (row->additional_population_capacity != 0) land_rules.capacities.push_back({type, row->additional_population_capacity});
             if (row->reinforcement_prevention_radius && row->reinforcement_prevention_radius->raw() > 0)
                 land_rules.preventions.push_back({type, *row->reinforcement_prevention_radius, row->energy_pool});
-            if (!row->reinforcement_point) continue;
+            // #7192: every CAPTURE_POINT row carries a profile, not only the reinforcement points: a neutral structure of the
+            // map (secondary structures such as the sensor and the outfitter) changes owner by the same shared capture service.
+            if (!row->capture_point || !row->capture_radius || !row->capture_seconds) continue;
             // A map without a declared neutral player cannot hold a capture endpoint: its points stay owned (no match aborts).
             if (!neutral_declared) { result.notes.push_back(row->id + ": no neutral player is declared, capture is off"); continue; }
-            if (!row->capture_point || !row->capture_radius || !row->capture_seconds) continue;
+            if (std::any_of(pads.capture.begin(), pads.capture.end(), [&](const auto& seen) { return seen.type == type; })) continue;
             sim::tactical::CaptureProfile profile;
             profile.type = type; profile.radius = *row->capture_radius; profile.transition_seconds = *row->capture_seconds;
             for (const auto& faction : inputs.common.factions)
@@ -1062,6 +1068,10 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         land_rules.preventions.erase(std::unique(land_rules.preventions.begin(), land_rules.preventions.end(), same_type), land_rules.preventions.end());
         std::sort(pads.capture.begin(), pads.capture.end(), by_type);
         pads.capture.erase(std::unique(pads.capture.begin(), pads.capture.end(), same_type), pads.capture.end());
+        // #7192: a neutral build pad that is a CAPTURE_POINT (its affiliation is kept only then) is captured like any other point
+        // once the map declares the neutral player; the shared pad rules keep the stock faction pads, which are no capture points,
+        // inert.
+        if (neutral_declared) for (auto& profile : pads.capture) if (!profile.captures && !profile.affiliation.empty()) profile.captures = true;
         std::sort(pads.influence.begin(), pads.influence.end(), by_type);
         pads.influence.erase(std::unique(pads.influence.begin(), pads.influence.end(), same_type), pads.influence.end());
     }
@@ -1109,7 +1119,8 @@ core::Result<LandStart> build_land_start(const Fixture& fixture, const LandStart
         for (const auto& row : land_rules.caps) rules_identity += "k" + std::to_string(row.player) + ":" + std::to_string(row.value);
         for (const auto& row : result.content.economy.pads.capture)
             rules_identity += "t" + std::to_string(row.type) + ":" + std::to_string(row.radius.raw()) + ":"
-                + std::to_string(row.transition_seconds.raw()) + ":" + std::to_string(row.ownership_sticks);
+                + std::to_string(row.transition_seconds.raw()) + ":" + std::to_string(row.ownership_sticks)
+                + ":" + std::to_string(row.captures);
         for (const auto& row : result.content.economy.pads.influence)
             rules_identity += "i" + std::to_string(row.type) + ":" + std::to_string(row.influences);
         rules_identity += ";";

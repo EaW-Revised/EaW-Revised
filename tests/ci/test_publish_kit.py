@@ -26,7 +26,7 @@ from kit_manifest_cases import KitRepo  # noqa: E402
 REPO = "owner-x/private-y"
 TOP = "eaw-revised-0.3.6c-aaaaaaaa-windows-x64-player"
 FILES = {
-    "EAWR.exe": b"exe", "EAWR Mods.exe": b"mods", "eawr_mods_service.exe": b"svc", "eawr_loadcheck.exe": b"load",
+    "EAWR.exe": b"exe", "Revised Launcher.exe": b"mods", "eawr_mods_service.exe": b"svc", "eawr_loadcheck.exe": b"load",
     "launcher-pin.json": b"{}", "launcher/project.godot": b"l", "godot/Godot.exe": b"g", "project/project.godot": b"p",
     "Revised/Data/XML/a.xml": b"<x/>", "SHA256SUMS": b"sums",
 }

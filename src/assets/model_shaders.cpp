@@ -9,6 +9,7 @@ namespace {
 
 // Chunk types of the model container (src/assets/model.cpp reads the same ones in full).
 constexpr std::uint32_t mesh_chunk = 0x400;
+constexpr std::uint32_t mesh_name_chunk = 0x401;
 constexpr std::uint32_t mesh_info_chunk = 0x402;
 constexpr std::uint32_t submesh_material_chunk = 0x10100;
 constexpr std::uint32_t shader_name_chunk = 0x10101;
@@ -54,6 +55,7 @@ ModelShaderScan scan_model_shaders(const std::uint64_t size, const PositionalRea
             if (++meshes > max_meshes) { result.complete = false; return result; }
             bool visible = true;
             std::vector<std::string> shaders;
+            std::string mesh_name;
             std::uint64_t child = body;
             while (child + header_bytes <= end) {
                 Header header;
@@ -61,7 +63,13 @@ ModelShaderScan scan_model_shaders(const std::uint64_t size, const PositionalRea
                 const std::uint64_t child_body = child + header_bytes;
                 const std::uint64_t child_end = child_body + header.size;
                 if (child_end > end) { result.complete = false; return result; }
-                if (header.type == mesh_info_chunk && header.size >= hidden_word_offset + 4U) {
+                if (header.type == mesh_name_chunk && !header.group && child_body + header.size <= child_end) {
+                    std::array<std::byte, name_cap> raw{};
+                    const std::size_t count = std::min<std::size_t>(header.size, name_cap);
+                    if (count != 0U && !read(child_body, std::span(raw.data(), count))) { result.complete = false; return result; }
+                    const auto* text = reinterpret_cast<const char*>(raw.data());
+                    mesh_name.assign(text, static_cast<std::size_t>(std::find(text, text + count, '\0') - text));
+                } else if (header.type == mesh_info_chunk && header.size >= hidden_word_offset + 4U) {
                     std::uint32_t hidden{};
                     if (!read_u32(read, child_body + hidden_word_offset, hidden)) { result.complete = false; return result; }
                     visible = hidden == 0U;
@@ -82,7 +90,7 @@ ModelShaderScan scan_model_shaders(const std::uint64_t size, const PositionalRea
                 }
                 child = child_end;
             }
-            for (std::string& shader : shaders) result.meshes.push_back({std::move(shader), visible});
+            for (std::string& shader : shaders) result.meshes.push_back({std::move(shader), visible, mesh_name});
         }
         position = end;
     }

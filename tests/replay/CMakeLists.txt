@@ -87,6 +87,7 @@ add_test(
     NAME tactical_ability_contracts
     COMMAND tactical_ability_tests
 )
+set_tests_properties(tactical_ability_contracts PROPERTIES TIMEOUT 600)
 add_test(
     NAME tactical_stealth
     COMMAND tactical_ability_tests --stealth

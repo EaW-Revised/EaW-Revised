@@ -104,7 +104,7 @@ int main() {
         Host host(link);
         Session session;
         check(host.cheats().permitted && !host.cheats().used, "a single-player skirmish permits cheats from the start");
-        for (const char* word : {"money", "spawn", "kill", "reveal", "speed"})
+        for (const char* word : {"money", "spawn", "kill", "reveal", "speed", "selected"})
             check(offers(session, host, word), std::string("the completion row offers ") + word);
         {
             // The row the overlay draws (its first eight): the battle verbs lead it.
@@ -119,7 +119,7 @@ int main() {
         check(last_line(session) == "TEXT_EAWR_CONSOLE_CHEATS_PERMITTED", "cheats says permitted");
         session.execute("help", host);
         const auto& lines = session.output().lines();
-        check(std::any_of(lines.begin(), lines.end(), [](const auto& line) { return line.text.rfind("  money (cash)", 0) == 0; }),
+        check(std::any_of(lines.begin(), lines.end(), [](const auto& line) { return line.text.rfind("  money (cash, $)", 0) == 0; }),
             "help lists the battle commands");
         // Argument completion reaches the battle's names.
         const auto types = session.completion("spawn TY", host);
@@ -127,7 +127,7 @@ int main() {
 
         // money: one credit grant for the local player, queued on the order scheduler.
         session.execute("money 5000", host);
-        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED money 5000 FACTION_A", "money says what it sent: " + last_line(session));
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED money 5000 FACTION_A (p1)", "money says what it sent: " + last_line(session));
         auto taken = link.scheduler.take(0);
         check(taken.size() == 1 && taken.front().debug && taken.front().key.player_id == 1
             && std::holds_alternative<tactical::CreditGrantPayload>(taken.front().payload)
@@ -142,7 +142,7 @@ int main() {
 
         // spawn: three creations at the cursor, after the order, sequences ascending.
         session.execute("spawn TYPE_A 3", host);
-        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED spawn 3 TYPE_A FACTION_A", "spawn says what it sent: " + last_line(session));
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED spawn 3 TYPE_A FACTION_A (p1)", "spawn says what it sent: " + last_line(session));
         taken = link.scheduler.take(1);
         check(taken.size() == 4, "the order and three creations are taken");
         bool ascending = true;
@@ -154,10 +154,22 @@ int main() {
 
         // kill sel and reveal.
         session.execute("kill", host);
-        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED kill 10", "kill takes the selection: " + last_line(session));
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED kill 10 TYPE_A", "kill takes the selection: " + last_line(session));
         session.execute("reveal", host);
-        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED reveal FACTION_A", "reveal names the faction: " + last_line(session));
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED reveal FACTION_A (p1)", "reveal names the faction: " + last_line(session));
         check(link.scheduler.take(2).size() == 2, "kill and reveal are queued");
+        // #9157: `fow off` (also `reveal off`, false, 0) is the undo: the same command with its restore flag, for the same faction.
+        session.execute("fow off", host);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED reveal off FACTION_A (p1)", "reveal off names the faction: " + last_line(session));
+        const auto restored = link.scheduler.take(3);
+        check(restored.size() == 1 && std::holds_alternative<tactical::RevealAllPayload>(restored.front().payload)
+            && std::get<tactical::RevealAllPayload>(restored.front().payload).restore && restored.front().debug, "the restore is a debug reveal-all with its flag set");
+        session.execute("reveal false", host);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED reveal off FACTION_A (p1)" && link.scheduler.take(4).size() == 1, "false restores as well");
+        session.execute("reveal 0 p2", host);
+        check(last_line(session).rfind("TEXT_EAWR_CONSOLE_QUEUED reveal off ", 0) == 0 && link.scheduler.take(5).size() == 1, "0 restores, the faction after it");
+        session.execute("reveal on", host);
+        check(last_line(session) == "TEXT_EAWR_CONSOLE_QUEUED reveal FACTION_A (p1)" && link.scheduler.take(6).size() == 1, "on reveals again");
 
         // money for another faction: its key is not the local player's, so the path refuses it and queues nothing.
         session.execute("money 100 p2", host);
@@ -216,6 +228,169 @@ int main() {
         Host host(link);
         Session session;
         check(!host.cheats().permitted && host.mode_commands().empty() && !offers(session, host, "money"), "no battle, no battle commands");
+    }
+    // Display names: the faction rows read `N Name`, the unit types show the mod's name beside the id, and the echoes name both.
+    {
+        struct Sequences final : SequenceSource { std::uint64_t next(tactical::PlayerId) override { return count++; } std::uint64_t count{}; };
+        Sequences sequences;
+        BattleFacts facts;
+        facts.me = 1;
+        facts.unnamed_label = "Unused slot";
+        facts.players = {{1, "Empire", true, "Galactic Empire"}, {2, "Rebel", true, "Rebel Alliance"}, {7, "Underworld", false, "Underworld"},
+            {8, "", false, ""}};
+        facts.types = {{1, "TYPE_A", true, true, "Star Destroyer"}, {2, "TYPE_B", true, true, "Star Dreadnought"}, {3, "TYPE_C", true, true, "Corvette"}};
+        facts.units = {{10, "TYPE_A", "Star Destroyer", 1, 80}, {11, "TYPE_A", "Star Destroyer", 1, 100}, {12, "TYPE_C", "", 2, -1}};
+        facts.selection = {10, 11, 12};
+        facts.cursor = eawr::sim::math::Vec3{Fixed::from_raw(100 * Fixed::scale), Fixed::from_raw(200 * Fixed::scale), Fixed{}};
+        facts.permitted = true;
+        facts.sequences = &sequences;
+        const BattleNames names(facts);
+        const auto factions = names.names(ArgumentType::faction);
+        const auto row = [&](const std::uint64_t slot) {
+            for (const auto& name : factions) if (name.id == slot && name.name != "me") return name.display;
+            return std::string{};
+        };
+        check(row(1) == "1 Galactic Empire" && row(2) == "2 Rebel Alliance" && row(7) == "7 Underworld", "each slot's suggestion row reads `N Name`: " + row(1));
+        check(row(8) == "8 Unused slot", "a slot with no faction carries the host's label, never a bare number: " + row(8));
+        // The slot number, pN, the whole name and a unique prefix (any case) all resolve; an ambiguous one is refused with matches.
+        for (const char* spelling : {"7", "p7", "Underworld", "under", "UNDER"}) {
+            const auto result = execute_battle_line(std::string("reveal ") + spelling, facts);
+            check(!result.refused && result.commands.size() == 1, std::string("reveal takes ") + spelling);
+        }
+        check(execute_battle_line("reveal me", facts).commands.size() == 1, "me still names the local player");
+        auto crowded = facts;
+        crowded.players.push_back({9, "Underworld2", true, "Underworld Remnant"});
+        const auto ambiguous = execute_battle_line("reveal under", crowded);
+        check(ambiguous.refused && ambiguous.text.find("Underworld Remnant") != std::string::npos, "an ambiguous prefix is refused with its matches: " + ambiguous.text);
+        // Two slots of one faction (a 2v2 with two Empires): the whole name is ambiguous and lists both slots; the slot number picks one.
+        auto twin = facts;
+        twin.players[0].display = "Empire";
+        twin.players.push_back({3, "Empire", true, "Empire"});
+        const auto twins = execute_battle_line("reveal empire", twin);
+        check(twins.refused && twins.text.find("1 Empire") != std::string::npos && twins.text.find("3 Empire") != std::string::npos,
+            "a whole name two slots share is refused with both slots: " + twins.text);
+        check(execute_battle_line("reveal 3", twin).commands.size() == 1, "the slot number still picks one of two same-named slots");
+        const auto money = execute_battle_line("money 100 Rebel", facts);
+        check(!money.refused && money.commands.size() == 1, "money takes a faction name");
+        // Unit types: the id, a unique display prefix (any case) and the id substring work; two names sharing a prefix are refused.
+        const auto by_name = execute_battle_line("spawn corv", facts);
+        check(!by_name.refused && by_name.commands.size() == 1
+            && std::get<tactical::ScriptCreateObjectPayload>(by_name.commands.front().payload).type == 3, "spawn takes a unique display-name prefix");
+        check(!execute_battle_line("spawn TYPE_B", facts).refused, "spawn still takes the type id");
+        const auto shared = execute_battle_line("spawn star", facts);
+        check(shared.refused && shared.text.find("Star Destroyer") != std::string::npos && shared.text.find("Star Dreadnought") != std::string::npos,
+            "a prefix two names share is refused, listing both: " + shared.text);
+        const auto types = names.names(ArgumentType::type);
+        check(!types.empty() && types.front().name == "TYPE_A" && types.front().display == "Star Destroyer", "the suggestion carries the display name beside the id");
+        const auto found = complete("dread", types);
+        check(found.size() == 1 && found.front().name == "TYPE_B", "the live completion finds a type by its display name");
+
+        // Unit ids: `id Name (Faction)` in the suggestions, the selection listed, and `kill` naming every unit it takes.
+        const auto unit_rows = names.names(ArgumentType::unit);
+        check(unit_rows.size() == 3 && unit_rows[0].name == "10" && unit_rows[0].display == "Star Destroyer (Galactic Empire)"
+            && unit_rows[2].display == "TYPE_C (Rebel Alliance)", "unit suggestions read `id Name (Faction)`: " + (unit_rows.empty() ? std::string{} : unit_rows[0].display));
+        const auto listed = execute_battle_line("selected", facts);
+        check(!listed.refused && listed.listing == "10 Star Destroyer (Galactic Empire) 80%\n11 Star Destroyer (Galactic Empire) 100%\n12 TYPE_C (Rebel Alliance)",
+            "selected lists id, name, faction and health: " + listed.listing);
+        auto none_selected = facts;
+        none_selected.selection.clear();
+        check(execute_battle_line("selected", none_selected).refused, "selected with nothing selected says so");
+        // Bare `kill` is `kill sel`: with nothing selected it says so; an unknown id says what is valid (owner 12-02).
+        const auto nothing = execute_battle_line("kill", none_selected);
+        check(nothing.refused && nothing.key == "TEXT_EAWR_CONSOLE_ERROR_NO_SELECTION", "bare kill with nothing selected: " + nothing.key);
+        const auto unknown = execute_battle_line("kill 99", facts);
+        check(unknown.refused && unknown.key == "TEXT_EAWR_CONSOLE_ERROR_TARGET", "kill with an unknown id names the valid targets: " + unknown.key);
+        const auto one = execute_battle_line("kill 11", facts);
+        check(!one.refused && one.commands.size() == 1 && one.commands.front().units.size() == 1, "kill <id> takes that one unit");
+        check(execute_battle_line("kill sel", facts).commands.front().units.size() == 3, "kill sel takes every selected unit");
+        const auto all = execute_battle_line("kill", facts);
+        check(!all.refused && all.commands.size() == 1 && all.commands.front().units.size() == 3, "kill takes every selected unit in one command");
+
+        // The echoes through the console: `Name (pN)` and the unit's name.
+        struct EchoLink final : BattleLink {
+            EchoLink(const BattleFacts& value, Sequences& seq) : lent(value), seq_(seq) {}
+            bool facts(BattleFacts& out) override { out = lent; out.sequences = &seq_; return true; }
+            bool submit(std::vector<tactical::PlayerCommand>) override { return true; }
+            bool set_speed(std::uint32_t) override { return true; }
+            bool cheats_used() const override { return false; }
+            BattleFacts lent;
+            Sequences& seq_;
+        } echo_link(facts, sequences);
+        struct EchoHost final : ConsoleHost {
+            explicit EchoHost(BattleLink& link) : battle(link) {}
+            BattleConsole battle;
+            Context context() const override { return Context::skirmish; }
+            const NameIndex& names() const override { return battle.names(); }
+            std::string text(const std::string_view key) const override { return std::string(key); }
+            std::optional<bool> set_perf_overlay(std::optional<bool>) override { return std::nullopt; }
+            std::string version() const override { return "test"; }
+            bool game_active() const override { return true; }
+            CheatStatus cheats() const override { return battle.cheats(); }
+            bool multiplayer() const override { return false; }
+            bool host_cheats() const override { return false; }
+            const std::vector<Command>& mode_commands() const override { return battle.commands(); }
+            ModeOutcome run_mode_command(const std::string_view line) override { return battle.run(line, *this); }
+        } echo_host(echo_link);
+        Session echo_session;
+        echo_session.execute("spawn corv 2 rebel", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED spawn 2 Corvette (TYPE_C) Rebel Alliance (p2)", "spawn echoes the unit and the faction by name: " + last_line(echo_session));
+        echo_session.execute("reveal 8", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED reveal Unused slot (p8)", "an unnamed slot echoes the host's label: " + last_line(echo_session));
+        echo_session.execute("kill", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED kill 3 units: 10 Star Destroyer (Galactic Empire), 11 Star Destroyer (Galactic Empire), 12 TYPE_C (Rebel Alliance)",
+            "kill names the units it took: " + last_line(echo_session));
+        echo_session.execute("kill 12", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED kill 12 TYPE_C (Rebel Alliance)", "kill by id names the unit: " + last_line(echo_session));
+        echo_session.execute("selected", echo_host);
+        check(last_line(echo_session).find("12 TYPE_C (Rebel Alliance)") != std::string::npos, "selected prints through the console: " + last_line(echo_session));
+
+        // Retail batch B, the battle verbs that need the session: each is one journalled debug command with no unit list.
+        const auto cheat_of = [](const BattleResult& result) {
+            return result.commands.size() == 1 && result.commands.front().debug && result.commands.front().units.empty()
+                && std::holds_alternative<tactical::BattleCheatPayload>(result.commands.front().payload)
+                ? std::get<tactical::BattleCheatPayload>(result.commands.front().payload) : tactical::BattleCheatPayload{tactical::BattleCheatKind::remove_type, 99, 99};
+        };
+        const auto flip = execute_battle_line("damage", facts);
+        check(!flip.refused && cheat_of(flip).kind == tactical::BattleCheatKind::objects_damaged && cheat_of(flip).value == tactical::battle_cheat_flip,
+            "damage with no word asks the session to flip its own state");
+        check(cheat_of(execute_battle_line("damage", facts)).value == tactical::battle_cheat_flip, "the flip never depends on a state the console read");
+        check(cheat_of(execute_battle_line("damage on", facts)).value == 1 && cheat_of(execute_battle_line("damage off", facts)).value == 0, "damage takes on and off");
+        check(cheat_of(execute_battle_line("ObjectsDamaged off", facts)).value == 0 && execute_battle_line("objectsdamaged", facts).commands.size() == 1, "ObjectsDamaged is the retail name of damage");
+        check(!execute_battle_line("damage maybe", facts).commands.size() && execute_battle_line("damage maybe", facts).refused, "damage refuses a word that is no state");
+        const auto hold = execute_battle_line("ceasefire", facts);
+        check(!hold.refused && cheat_of(hold).kind == tactical::BattleCheatKind::cease_fire && cheat_of(hold).value == tactical::battle_cheat_flip, "ceasefire with no word asks the session to flip its own state");
+        check(cheat_of(execute_battle_line("CeaseFire", facts)).value == tactical::battle_cheat_flip && cheat_of(execute_battle_line("ceasefire on", facts)).value == 1,
+            "CeaseFire is the retail name; an explicit word keeps working");
+        const auto won = execute_battle_line("victory rebel", facts);
+        check(!won.refused && cheat_of(won).kind == tactical::BattleCheatKind::victory && cheat_of(won).value == 2, "victory names the winning faction");
+        check(execute_battle_line("Victory 2", facts).commands.size() == 1, "Victory is the retail name");
+        check(execute_battle_line("victory", facts).refused, "victory needs a faction");
+        check(execute_battle_line("victory 7", facts).refused && execute_battle_line("victory 8", facts).refused, "victory takes a playing faction only");
+        const auto ended = execute_battle_line("endbattle", facts);
+        check(!ended.refused && cheat_of(ended).kind == tactical::BattleCheatKind::end_battle && cheat_of(ended).value == 1, "endbattle defaults to the local player");
+        check(cheat_of(execute_battle_line("endgame p2", facts)).value == 2, "endgame is the retail name and takes the faction");
+        const auto removed = execute_battle_line("remove corv", facts);
+        check(!removed.refused && cheat_of(removed).kind == tactical::BattleCheatKind::remove_type && cheat_of(removed).type == 3 && cheat_of(removed).value == 0,
+            "remove carries the type, not a unit");
+        check(execute_battle_line("removeunit TYPE_B", facts).commands.size() == 1, "removeunit is the retail name");
+        check(execute_battle_line("remove star", facts).refused && execute_battle_line("remove", facts).refused && execute_battle_line("remove nothing", facts).refused,
+            "remove refuses an ambiguous, a missing and an unknown type");
+        auto land = facts;
+        land.space = false;
+        for (const char* line : {"damage", "ceasefire", "victory p2", "endbattle", "remove corv"}) {
+            const auto refused = execute_battle_line(line, land);
+            check(refused.refused && refused.key == "TEXT_EAWR_CONSOLE_ERROR_CONTEXT" && refused.commands.empty(), std::string(line) + " is refused in a land battle");
+        }
+        echo_session.execute("damage off", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED damage off", "damage echoes the new state: " + last_line(echo_session));
+        echo_session.execute("ceasefire", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED ceasefire toggled", "ceasefire with no word echoes a toggle: " + last_line(echo_session));
+        echo_session.execute("victory rebel", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED victory Rebel Alliance (p2)", "victory names the faction: " + last_line(echo_session));
+        echo_session.execute("endgame", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED endbattle Galactic Empire (p1)", "endgame names the faction: " + last_line(echo_session));
+        echo_session.execute("removeunit corv", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED remove Corvette (TYPE_C)", "remove names the type: " + last_line(echo_session));
     }
     if (failures == 0) std::cout << "console battle attachment: ok\n";
     return failures == 0 ? 0 : 1;
