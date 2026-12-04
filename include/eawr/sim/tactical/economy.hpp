@@ -521,6 +521,10 @@ struct ArrivalState {
     std::uint32_t frame{};
     math::Vec3 exit{};
     math::Vec3 direction{};
+    // #9461 TL-16: a Lua Cinematic_Hyperspace_In started this lane (not a reinforcement or opening arrival). Presentation only:
+    // the viewer's WR-37 light fade is for reinforcement arrivals. Checkpointed so a loaded session draws alike, NOT in the
+    // canonical state bytes (nothing the simulation reads depends on it), so replay and state hashes are unchanged.
+    bool scripted{};
     friend constexpr bool operator==(const ArrivalState&, const ArrivalState&) noexcept = default;
 };
 

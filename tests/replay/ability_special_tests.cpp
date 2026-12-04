@@ -1661,9 +1661,16 @@ void test_script_hide_arrival_show() {
             if (published) for (const auto& row : published->instances()) if (row.entity_id == id) return row.script_hidden;
             return false;
         };
+        // #9461: the snapshot marks an arrival that a script's Cinematic_Hyperspace_In started (the viewer skips the WR-37 light
+        // fade for it); a unit the script never sent in does not carry the mark.
+        const auto scripted = [](const tactical::TacticalSession& session, const eawr::sim::EntityId id) {
+            const auto published = session.snapshot();
+            if (published) for (const auto& row : published->instances()) if (row.entity_id == id) return row.arrival_scripted;
+            return false;
+        };
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         std::vector<std::string> hashes;
-        bool hidden_while_arriving = false, shown_at_frame = false, show_hide_kept = false;
+        bool hidden_while_arriving = false, shown_at_frame = false, show_hide_kept = false, scripted_marked = false;
         std::optional<std::uint64_t> landed_tick;
         for (unsigned frame = 0; frame < 190; ++frame) {
             const auto step = world.step(executor);
@@ -1675,12 +1682,15 @@ void test_script_hide_arrival_show() {
                 expect(mirrored && mirrored.value().state_sha256 == step.value().state_sha256,
                     "hide show: the checkpoint loaded mid-arrival steps to the same hashes");
                 expect(hidden(*loaded, 2) == hidden(world, 2), "hide show: the loaded session shows the ship at the same frame");
+                expect(scripted(*loaded, 2) == scripted(world, 2), "hide show (#9461): the checkpoint carries the scripted-arrival mark");
             }
             const auto next = world.completed_tick(); // the tick the next step runs
             const auto arriving = world.arrivals().find(2);
             if (arriving != world.arrivals().end()) {
                 const auto at_frame = arriving->second.frame;
                 if (at_frame < tactical::arrival_visible_frame && hidden(world, 2)) hidden_while_arriving = true;
+                scripted_marked = scripted_marked || scripted(world, 2);
+                expect(!scripted(world, 3), "hide show (#9461): a unit the script never sent in carries no scripted-arrival mark");
                 if (at_frame >= tactical::arrival_visible_frame) {
                     expect(!hidden(world, 2), "hide show: the arrival's show frame shows the ship the script hid");
                     shown_at_frame = shown_at_frame || at_frame == tactical::arrival_visible_frame;
@@ -1714,6 +1724,7 @@ void test_script_hide_arrival_show() {
             }
         }
         expect(hidden_while_arriving, "hide show: the ship is hidden while it arrives");
+        expect(scripted_marked, "hide show (#9461): a Cinematic_Hyperspace_In arrival is marked scripted in the snapshot");
         expect(shown_at_frame, "hide show: the hide clears at the show frame itself");
         expect(show_hide_kept, "hide show: a Hide(true) issued in the show frame stays");
         expect(landed_tick.has_value(), "hide show: the arrival ends");

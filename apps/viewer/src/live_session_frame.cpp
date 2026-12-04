@@ -1613,10 +1613,12 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
         const float opacity = fade_.opacity(pose.entity).value_or(1.0F) * retreat_flight_opacity(pose.entity)
             * (1.0F + nebula * (nebula_colour_.a / 255.0F - 1.0F)) * cloak_tint[3];
         population.set_live_opacity(renderer, *ship, opacity);
-        // WR-37: frame 35 starts a light fade lasting 115/(FPS*4) seconds.
+        // WR-37: frame 35 starts a light fade lasting 115/(FPS*4) seconds for a REINFORCEMENT arrival. A Lua
+        // Cinematic_Hyperspace_In arrival (#9461 TL-16, the eaw-layerz entry) shows the hull at full light: a retail capture of
+        // such a ship draws it at its normal brightness from its first visible frame, so it skips the fade.
         // Presentation time interpolates the logical counter; fog opacity stays independent.
         float light = 1.0F;
-        if (pose.instance != nullptr && pose.instance->arrival) {
+        if (pose.instance != nullptr && pose.instance->arrival && !pose.instance->arrival_scripted) {
             const double birth = static_cast<double>(latest->completed_tick()) - *pose.instance->arrival;
             light = static_cast<float>(std::clamp((presented_tick_ - birth - tactical::arrival_visible_frame)
                 / (static_cast<double>(tactical::arrival_sweep_frames) / 4.0), 0.0, 1.0));

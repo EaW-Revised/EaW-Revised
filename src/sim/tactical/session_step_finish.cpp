@@ -577,6 +577,7 @@ core::Result<void> session_detail::Tick::finalize_visibility(const std::vector<U
         auto& instance = instances[static_cast<std::size_t>(found - positions.begin())];
         instance.arrival = arrival.frame;
         instance.arrival_exit = arrival.exit;
+        instance.arrival_scripted = arrival.scripted;
         if (arrival.frame == arrival_visible_frame) {
             // WR-37: retain the authored cue's pose/visibility without changing simulation events.
             pending_economy_cues_.push_back({found->owner, found->type_id, tick,
