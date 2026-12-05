@@ -456,6 +456,13 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             return same(name, "DUMMY_STAR_BASE") || same(name, "DUMMY_ORBITAL_STRUCTURE");
         };
         const auto& behavior = type.footprint.hazard;
+        const auto buzz_behavior = [](const std::string& name) { return same(name, "BUZZ_DROIDS"); };
+        const auto ambient_behavior = [](const std::string& name) { return same(name, "AMBIENT_SFX"); };
+        sounds.ambient_locomotor = type.locomotion;
+        sounds.ambient_buzz_droids = std::any_of(behavior.behavior.begin(), behavior.behavior.end(), buzz_behavior)
+            || std::any_of(behavior.space_behavior.begin(), behavior.space_behavior.end(), buzz_behavior);
+        sounds.ambient_service = std::any_of(behavior.behavior.begin(), behavior.behavior.end(), ambient_behavior)
+            || std::any_of(behavior.space_behavior.begin(), behavior.space_behavior.end(), ambient_behavior);
         sounds.base = std::any_of(behavior.behavior.begin(), behavior.behavior.end(), base_behavior)
             || std::any_of(behavior.space_behavior.begin(), behavior.space_behavior.end(), base_behavior);
         const auto selectable_behavior = [](const std::string& name) { return same(name, "SELECTABLE"); };
@@ -485,11 +492,8 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
         sounds.unit_lost = event(tag(value, "SFXEvent_Unit_Lost"), where);
         sounds.spin_death = event(tag(value, "Spin_Away_On_Death_SFXEvent_Start_Die"), where);
         sounds.asteroid_damage = event(tag(value, "SFXEvent_Damaged_By_Asteroid"), where);
-        sounds.health_warning = {
-            event(tag(value, "SFXEvent_Health_Low_Warning"), where),
-            event(tag(value, "SFXEvent_Health_Critical_Warning"), where),
-            event(tag(value, "SFXEvent_Enemy_Damaged_Health_Low_Warning"), where),
-            event(tag(value, "SFXEvent_Enemy_Damaged_Health_Critical_Warning"), where)};
+        sounds.health_warning = audio::bind_health_warning_cues(
+            [&](const std::string_view key) { return event(tag(value, key), where); });
         sounds.all_weapons_lost = event(tag(value, "SFXEvent_Hardpoint_All_Weapons_Destroyed"), where);
         sounds.ambient_moving = event(tag(value, "SFXEvent_Ambient_Moving"), where);
         sounds.engine_idle = event(tag(value, "SFXEvent_Engine_Idle_Loop"), where);
@@ -876,6 +880,20 @@ void BattleAudio::prepare(const units::UnitTables& tables, const tactical::Comba
         types_.try_emplace(id, std::move(sounds));
     }
     prepare_unit_cues(tables, combat, first_types, spotted, generic_spotted, event, binding_unit, first_type);
+    // WHZ-14 / SND-33: field damage retains the field type as its source.
+    for (const units::ObstacleType& type : tables.obstacles) {
+        const auto id = battle::type_id(type.id);
+        if (types_.contains(id)) continue;
+        const auto object = catalog_->resolve(type.id, data::Category::game_object);
+        if (!object) continue;
+        first_type = first_types.contains(id);
+        TypeSounds sounds;
+        sounds.name = type.id;
+        sounds.health_warning = audio::bind_health_warning_cues([&](const std::string_view key) {
+            return event(tag(object.value(), key), type.id);
+        });
+        types_.emplace(id, std::move(sounds));
+    }
     // HCB-47: the Death Star switch's own press sound, named by the object's TSW_SFXEvent_GUI_Bttton_Press (sic) tag, for
     // every type with the behaviour. A missing or unknown event leaves the press silent (the refusal cue is the generic one).
     for (const auto& type : tables.units) {

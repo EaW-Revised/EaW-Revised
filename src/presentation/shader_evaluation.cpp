@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <functional>
 
 namespace eawr::presentation::shader_evaluation {
 namespace {
@@ -25,8 +26,11 @@ std::uint32_t word(std::span<const std::byte> bytes, std::size_t at) {
     for (unsigned i = 0U; i < 4U; ++i) bits |= std::to_integer<std::uint32_t>(bytes[at + i]) << (8U * i);
     return bits;
 }
+using ExpressionBuilder = std::function<std::shared_ptr<const ExpressionRun>(std::size_t)>;
+// expressions: only a state operand may be assigned from an effect expression; every other operand refuses it.
 Operand operand(const assets::EffectView& effect, std::size_t index,
-    std::optional<std::size_t> root, const shader_bindings::NumericShape& expected, Limits limits, Budget& budget) {
+    std::optional<std::size_t> root, const shader_bindings::NumericShape& expected, Limits limits, Budget& budget,
+    const ExpressionBuilder* expressions = nullptr) {
     Operand result; result.kind = expected.kind;
     const auto dependency = [&](std::size_t parameter) {
         budget.step();
@@ -66,8 +70,11 @@ Operand operand(const assets::EffectView& effect, std::size_t index,
         if (init.kind == assets::EffectInitializerKind::expression) {
             if (!init.expression || *init.expression >= effect.expressions.size() || init.parameter)
                 fail(descriptor, "numeric expression link is invalid", init.byte_offset);
-            fail(unsupported, "referenced expression arithmetic is not qualified; explicit fallback required",
-                effect.expressions[*init.expression].byte_offset);
+            if (!expressions || expected.rows != 1U || expected.columns != 1U || expected.elements != 1U)
+                fail(unsupported, "referenced expression arithmetic is not qualified; explicit fallback required",
+                    effect.expressions[*init.expression].byte_offset);
+            result.expression = (*expressions)(*init.expression);
+            return result;
         }
         if (init.kind != assets::EffectInitializerKind::parameter_reference || !init.parameter
             || *init.parameter >= effect.parameters.size() || init.expression)
@@ -128,12 +135,12 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
                 fail(unsupported, "dynamic shader expression requires explicit fallback", state.byte_offset);
         }
         Plan plan; plan.source = program.source.logical_path.empty() ? effect.source : program.source; plan.limits = limits;
-        const auto make_uniform = [&](const shader_bindings::ConstantBinding& binding) {
+        const auto make_uniform_at = [&](const shader_bindings::ConstantBinding& binding, std::size_t& total) {
             budget.step();
-            Uniform uniform; uniform.binding = binding; uniform.offset = plan.words;
+            Uniform uniform; uniform.binding = binding; uniform.offset = total;
             uniform.words = std::size_t{binding.register_count} * (binding.register_set == assets::EffectRegisterSet::boolean ? 1U : 4U);
-            if (uniform.words > limits.words - plan.words) fail(limit, "uniform output word budget exceeded");
-            plan.words += uniform.words;
+            if (uniform.words > limits.words - total) fail(limit, "uniform output word budget exceeded");
+            total += uniform.words;
             if (binding.parameter && !binding.engine_input) {
                 if (*binding.parameter >= effect.parameters.size()) fail(descriptor, "uniform parameter index is invalid");
                 uniform.operand = operand(effect, effect.parameters[*binding.parameter].value, binding.parameter, binding.shape, limits, budget);
@@ -142,6 +149,34 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
                 })) fail(unsupported, "engine skin-palette alias requires qualified input policy; explicit fallback required");
             }
             return uniform;
+        };
+        const auto make_uniform = [&](const shader_bindings::ConstantBinding& binding) { return make_uniform_at(binding, plan.words); };
+        // An effect expression assigned to a state: its input constants are bound like a stage preshader's, in words of its own.
+        const ExpressionBuilder build_expression = [&](std::size_t index) {
+            budget.step();
+            const auto& expression = effect.expressions[index];
+            assets::EffectProgram synthetic; synthetic.source = effect.source; synthetic.stage = program.stage;
+            synthetic.preshaders.push_back(expression);
+            auto expression_bindings = shader_bindings::make_program_bindings(effect, synthetic,
+                {.constants = limits.constants, .register_words = limits.words, .work = limits.work});
+            if (!expression_bindings) throw expression_bindings.error();
+            auto parsed = shader_preshader::parse(plan.source, expression);
+            if (!parsed) throw parsed.error();
+            auto run = std::make_shared<ExpressionRun>();
+            run->program = std::move(parsed).value(); run->byte_offset = expression.byte_offset;
+            for (const auto& binding : expression_bindings.value().expressions.at(0U).constants)
+                run->inputs.push_back(make_uniform_at(binding, run->words));
+            for (const auto element : run->program.read) {
+                const bool covered = std::any_of(run->inputs.begin(), run->inputs.end(), [&](const Uniform& input) {
+                    return input.binding.register_set == assets::EffectRegisterSet::floating4
+                        && element / 4U >= input.binding.first_register
+                        && element / 4U - input.binding.first_register < input.binding.register_count;
+                });
+                if (!covered) fail(descriptor, "state expression reads an input register no constant binds", run->byte_offset);
+            }
+            if (run->program.written.empty()) fail(descriptor, "state expression writes no result", run->byte_offset);
+            run->element = run->program.written.front();
+            return std::shared_ptr<const ExpressionRun>(std::move(run));
         };
         for (const auto& binding : bindings.value().constants) plan.uniforms.push_back(make_uniform(binding));
         if (bindings.value().expressions.size() != program.preshaders.size()) fail(descriptor, "preshader binding plan disagrees with the program");
@@ -205,7 +240,7 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
             // either the first or terminal parameter on each individual draw.
             shader_bindings::NumericShape scalar{assignment.source_kind, assets::EffectValueCategory::scalar, 1U, 1U, 1U};
             State state; state.assignment = assignment; state.byte_offset = effect.states[assignment.state].byte_offset;
-            state.operand = operand(effect, assignment.value, {}, scalar, limits, budget);
+            state.operand = operand(effect, assignment.value, {}, scalar, limits, budget, &build_expression);
             plan.states.push_back(std::move(state));
         }
         return core::Result<Plan>::success(std::move(plan));
@@ -218,6 +253,13 @@ core::Result<Plan> prepare(const assets::EffectView& effect, const assets::Effec
 Output make_output(const Plan& plan) {
     Output output; output.words.resize(plan.words); output.states.resize(plan.states.size());
     for (const auto& run : plan.preshaders) output.preshaders.push_back(shader_preshader::make_workspace(run.program));
+    output.state_words.resize(plan.states.size()); output.state_expressions.resize(plan.states.size());
+    output.state_results.resize(plan.states.size());
+    for (std::size_t i = 0U; i < plan.states.size(); ++i) {
+        const auto& run = plan.states[i].operand.expression;
+        if (!run) continue;
+        output.state_words[i].resize(run->words); output.state_expressions[i] = shader_preshader::make_workspace(run->program);
+    }
     return output;
 }
 core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
@@ -225,7 +267,8 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
     try {
         Budget budget{plan.limits.work};
         if (plan.version != policy_version || output.words.size() != plan.words || output.states.size() != plan.states.size()
-            || output.preshaders.size() != plan.preshaders.size())
+            || output.preshaders.size() != plan.preshaders.size() || output.state_words.size() != plan.states.size()
+            || output.state_expressions.size() != plan.states.size() || output.state_results.size() != plan.states.size())
             fail(descriptor, "numeric output storage or policy version mismatch");
         if (inputs.parameters.size() > plan.limits.inputs || inputs.engine.size() > plan.limits.inputs)
             fail(limit, "numeric input count budget exceeded");
@@ -239,12 +282,12 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
                 budget.step();
                 if (inputs.engine[i].input == inputs.engine[j].input) fail(descriptor, "duplicate engine input");
             }
-        const auto fill = [&](const Uniform& uniform) {
+        const auto fill = [&](const Uniform& uniform, std::vector<std::uint32_t>& target) {
             const auto& binding = uniform.binding;
             budget.step(uniform.words);
-            if (uniform.offset > output.words.size() || uniform.words > output.words.size() - uniform.offset)
+            if (uniform.offset > target.size() || uniform.words > target.size() - uniform.offset)
                 fail(descriptor, "uniform output range is invalid");
-            auto destination = std::span(output.words).subspan(uniform.offset, uniform.words);
+            auto destination = std::span(target).subspan(uniform.offset, uniform.words);
             if (binding.source == shader_bindings::ConstantSource::preshader) { std::fill(destination.begin(), destination.end(), 0U); return; }
             if (!binding.engine_input && binding.source == shader_bindings::ConstantSource::compiler_default) {
                 if (binding.default_words.size() != destination.size()) fail(descriptor, "compiler default size mismatch");
@@ -284,13 +327,13 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
                     destination[reg * stride + lane] = input.words[((reg / vectors) * shape.rows + row) * shape.columns + col];
                 }
         };
-        for (const auto& uniform : plan.uniforms) fill(uniform);
+        for (const auto& uniform : plan.uniforms) fill(uniform, output.words);
         for (std::size_t run_index = 0U; run_index < plan.preshaders.size(); ++run_index) {
             const auto& run = plan.preshaders[run_index];
             auto& workspace = output.preshaders[run_index];
             std::fill(workspace.input.begin(), workspace.input.end(), 0.0);
             for (const auto& input : run.inputs) {
-                fill(input);
+                fill(input, output.words);
                 if (input.binding.register_set != assets::EffectRegisterSet::floating4) continue;
                 for (std::size_t reg = 0U; reg < input.binding.register_count; ++reg)
                     for (std::size_t lane = 0U; lane < 4U; ++lane) {
@@ -311,7 +354,34 @@ core::Result<void> update(const Plan& plan, Inputs inputs, Output& output) {
         }
         for (std::size_t i = 0U; i < plan.states.size(); ++i) {
             budget.step(); const auto& state = plan.states[i];
-            const auto input = resolve(state.operand, inputs, budget);
+            NumericInput input;
+            if (const auto& run = state.operand.expression) {
+                auto& words = output.state_words[i]; auto& workspace = output.state_expressions[i];
+                std::fill(workspace.input.begin(), workspace.input.end(), 0.0);
+                for (const auto& source : run->inputs) {
+                    fill(source, words);
+                    if (source.binding.register_set != assets::EffectRegisterSet::floating4) continue;
+                    for (std::size_t reg = 0U; reg < source.binding.register_count; ++reg)
+                        for (std::size_t lane = 0U; lane < 4U; ++lane) {
+                            const auto element = (std::size_t{source.binding.first_register} + reg) * 4U + lane;
+                            if (element < workspace.input.size())
+                                workspace.input[element] = static_cast<double>(std::bit_cast<float>(words[source.offset + reg * 4U + lane]));
+                        }
+                }
+                budget.step(run->program.instructions.size());
+                auto ran = shader_preshader::evaluate(plan.source, run->program, workspace);
+                if (!ran) return ran;
+                const auto narrowed = static_cast<float>(workspace.output[run->element]);
+                if (!std::isfinite(narrowed)) fail(unsupported, "state expression result is not finite; explicit fallback required", run->byte_offset);
+                // The system effect runtime stores the expression's float result in the state as a truncated integer (recorded in
+                // preshader_oracle_state_cases.inc); a boolean state is that integer being nonzero.
+                if (std::fabs(narrowed) >= 2147483648.0F) fail(unsupported, "state expression result is outside the integer range; explicit fallback required", run->byte_offset);
+                const auto truncated = static_cast<std::int32_t>(narrowed);
+                output.state_results[i] = state.operand.kind == EffectValueKind::boolean ? (truncated != 0 ? 1U : 0U)
+                    : state.operand.kind == EffectValueKind::integer ? std::bit_cast<std::uint32_t>(truncated)
+                    : std::bit_cast<std::uint32_t>(narrowed);
+                input = {state.operand.kind, std::span<const std::uint32_t>(&output.state_results[i], 1U)};
+            } else input = resolve(state.operand, inputs, budget);
             check_numeric(input, state.operand.kind, 1U, budget);
             auto converted = shader_states::convert_scalar(plan.source, state.assignment, input.kind, input.words[0], state.byte_offset);
             if (!converted) return core::Result<void>::failure(converted.error());

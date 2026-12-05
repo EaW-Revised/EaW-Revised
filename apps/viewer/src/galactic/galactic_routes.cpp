@@ -27,10 +27,12 @@ constexpr std::string_view strip_shader = R"GODOT(
 shader_type spatial;
 render_mode unshaded, cull_disabled, blend_add, depth_draw_never;
 uniform sampler2D line_texture : filter_linear;
+// The original's additive prim pass blends ONE/ONE (debug build, additive render mode): the texture and
+// vertex alpha never weight the colour. blend_add multiplies by ALPHA, so keep it at 1.
 void fragment() {
     vec4 texel = texture(line_texture, UV);
     ALBEDO = texel.rgb * COLOR.rgb;
-    ALPHA = texel.a * COLOR.a;
+    ALPHA = 1.0;
 }
 )GODOT";
 
@@ -326,6 +328,7 @@ bool GalacticMode::State::update_routes() {
     route_quads = 0;
     spark_quads = 0;
     fleet_line_quads = 0;
+    fleet_line_colours.clear();
     fleet_preview_quads = 0;
     const bool service = route_animation_updates != animation_updates;
     const auto& flight = seat_flight();
@@ -380,8 +383,13 @@ bool GalacticMode::State::update_routes() {
         if (destination == galaxy->planets.end()) continue;
         const auto chosen = planet_models.at(destination->id);
         if (!chosen) continue; // A model extent is required; never substitute the pick radius.
+        // Legacy #9305, WGUI-187: the route line takes the owner's resolved faction colour; the marker's own colour stays
+        // while the simplified-colours option and the tutorial are off.
+        auto line_colour = marker.colour;
+        if (content && (simplified_faction_colours() || content->tutorial))
+            if (const auto resolved = owner_display_colour(marker.owner)) line_colour = *resolved;
         const auto line = galactic_view::fleet_line(marker.position, true, destination->position,
-            destination->position, models[*chosen].x_extent * destination->scale, true, marker.colour);
+            destination->position, models[*chosen].x_extent * destination->scale, true, line_colour);
         if (!line) continue;
         const Vector3 a = point(line->a), b = point(line->b);
         const Vector3 side = (b - a).normalized().cross(eye - (a + b) * 0.5F).normalized();
@@ -392,6 +400,7 @@ bool GalacticMode::State::update_routes() {
         const bool ready = displayed_snapshot && fleet != fleets.end() && fleet->id == marker.fleet
             && presentation::galactic_departure_ready(*displayed_snapshot, *fleet);
         const float shade = ready ? 0.55F : 1.0F;
+        fleet_line_colours[marker.fleet] = {line->colour.r * shade, line->colour.g * shade, line->colour.b * shade};
         batches[route_styles->fleet_texture].push_back(quad(a, b, side,
             {line->colour.r * shade, line->colour.g * shade, line->colour.b * shade, 1.0F}));
         ++fleet_line_quads;

@@ -45,6 +45,15 @@ void health_warnings() {
     audio::SfxEvent low, critical, enemy_low, enemy_critical;
     const audio::HealthWarningCues target{&low, &critical, nullptr, nullptr};
     const audio::HealthWarningCues source{nullptr, nullptr, &enemy_low, &enemy_critical};
+    const auto obstacle = audio::bind_health_warning_cues([&](const std::string_view key) -> const audio::SfxEvent* {
+        if (key == "SFXEvent_Enemy_Damaged_Health_Low_Warning") return &enemy_low;
+        if (key == "SFXEvent_Enemy_Damaged_Health_Critical_Warning") return &enemy_critical;
+        return nullptr;
+    });
+    expect(audio::health_warning_cue(1.0, 0.3, 0.33, 0.1, false, true, target, obstacle) == &enemy_low,
+        "owned obstacle uses its authored enemy low warning");
+    expect(audio::health_warning_cue(1.0, 0.05, 0.33, 0.1, false, true, target, obstacle) == &enemy_critical,
+        "owned obstacle uses its authored enemy critical warning");
     const auto cue = [&](double before, double after, bool own = true, bool attacker = false,
                          double low_limit = 0.33, double critical_limit = 0.10) {
         return audio::health_warning_cue(before, after, low_limit, critical_limit, own, attacker, target, source);
@@ -1443,6 +1452,12 @@ int main() {
         expect(started.result == Result::playing && !audio::Voices::is_3d_voice(started.voice),
             "missing spatial settings keep playback in the 2D pool");
         problems.clear();
+        expect(audio::ambient_movement_eligible(false, false, true, true), "SND-46: droids without a locomotor qualify");
+        expect(!audio::ambient_movement_eligible(false, false, false, true), "SND-46: other non-locomotors do not qualify");
+        expect(!audio::ambient_movement_eligible(false, false, true, false), "SND-46: droids without the ambient behavior stay silent");
+        expect(!audio::ambient_movement_eligible(true, true, false, false), "SND-46: movement without the ambient behavior stays silent");
+        expect(!audio::ambient_movement_eligible(true, false, true, true), "SND-46: locomotor takes precedence over droid behavior");
+        expect(audio::ambient_movement_eligible(true, true, false, true), "SND-46: a moving locomotor qualifies");
         const auto defaults = audio::ambient_moving_delays("", "", "unit", problems);
         expect(defaults && *defaults == std::array{150, 300} && problems.empty(),
             "SND-46: missing ambient delays use sourced defaults without diagnostics");

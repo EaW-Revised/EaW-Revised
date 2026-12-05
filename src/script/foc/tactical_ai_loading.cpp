@@ -66,6 +66,7 @@ core::Result<void> load_contrast(Host& host, const std::map<std::string, std::st
     }
     if (auto added = manifest.add(contrast_loader_path, contrast_loader); !added) return added;
     authoritative::SessionConfig config;
+    config.preserve_output_on_lua_error = true;
     config.seed = host.setup.seed;
     config.tick_duration = authoritative::TickDuration{tactical::tick_numerator, tactical::tick_denominator};
     config.script_directories = contrast_script_directories();
@@ -184,6 +185,7 @@ core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const std
         }
     }
     authoritative::SessionConfig config;
+    config.preserve_output_on_lua_error = true;
     config.seed = host->setup.seed;
     config.tick_duration = authoritative::TickDuration{tactical::tick_numerator, tactical::tick_denominator};
     config.script_directories = {"Data/Scripts/Library/", std::string(mode.script_directory)};
@@ -480,6 +482,7 @@ core::Result<std::vector<PlanInspection>> inspect_plans(const AiSetup& setup,
         if (auto added = manifest.add(path, bytes); !added) return InspectResult::failure(added.error());
     }
     authoritative::SessionConfig config;
+    config.preserve_output_on_lua_error = true;
     config.seed = setup.seed;
     config.tick_duration = authoritative::TickDuration{tactical::tick_numerator, tactical::tick_denominator};
     config.script_directories = {"Data/Scripts/Library/", std::string(ai::ai_mode(setup.domain).script_directory)};

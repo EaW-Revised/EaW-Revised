@@ -159,6 +159,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
             unit.kind == units::UnitKind::squadron;
         type.cancels_hyperspace = unit.cancels_hyperspace;
         type.star_base = unit.star_base;
+        type.dummy = unit.ai_dummy;
         type.selectable = unit.selectable;
         type.space_special_weapon = unit.planetary_weapon.has_value();
         type.targeting = unit.targeting;

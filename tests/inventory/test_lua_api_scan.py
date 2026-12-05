@@ -131,6 +131,27 @@ list.Value = 1
 
 
 class CommittedBaselineTests(unittest.TestCase):
+    def test_cancel_ability_is_tactical_only(self):
+        config = scan.load_config(CONFIG)
+        read = bindings.read_all(ROOT, config["hosts"], config["follow"])
+        self.assertTrue(read["tactical_object"].knows_member("Cancel_Ability"))
+        self.assertFalse(read["galactic_object"].knows_member("Cancel_Ability"))
+
+    def test_face_immediate_is_tactical_only(self):
+        config = scan.load_config(CONFIG)
+        read = bindings.read_all(ROOT, config["hosts"], config["follow"])
+        for host in ("tactical_object", "tactical_story"):
+            self.assertTrue(read[host].knows_member("Face_Immediate"), host)
+        self.assertFalse(read["galactic_object"].knows_member("Face_Immediate"))
+
+    def test_campaign_game_is_tactical_only_in_shared_binding_table(self):
+        config = scan.load_config(CONFIG)
+        read = bindings.read_all(ROOT, config["hosts"], config["follow"])
+        for host in ("tactical_object", "tactical_story", "tactical_plan_space", "tactical_evaluators"):
+            self.assertTrue(read[host].knows_global("Is_Campaign_Game"), host)
+        for host in ("galactic_ai", "galactic_evaluators"):
+            self.assertFalse(read[host].knows_global("Is_Campaign_Game"), host)
+
     def test_committed_baseline_is_well_formed_and_current_with_the_config(self):
         data = json.loads((ROOT / "tools/lua_api_scan/baseline.json").read_text(encoding="utf-8"))
         keys = data["unbound"]

@@ -131,6 +131,8 @@ struct RecipeMemoryProbe final {
 };
 } // namespace detail
 
+void GodotRenderer::set_async_texture_verify(const bool on) { detail::TextureRecipe::set_async_verify(on); }
+
 void GodotRenderer::set_texture_loader(detail::TextureLoader loader) {
     impl_->set_texture_loader(std::move(loader));
 }
@@ -430,8 +432,8 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     if (resident && !play_uploads_) {
         // Verification of the kept CPU snapshots against their sources, then their release (texture re-decode, model digest).
         core::load_profile::DetailScope verify(core::load_profile::Phase::upload_verify);
-        resource.recipe->texture->uploaded();
-        for (const auto& binding : resource.recipe->bindings) binding.second->uploaded();
+        resource.recipe->texture->uploaded(verify_pool());
+        for (const auto& binding : resource.recipe->bindings) binding.second->uploaded(verify_pool());
         resource.recipe->model.uploaded(model_stats_, [this](const auto& model) { return model_digest(model); });
     }
     resources_.emplace(asset_id, std::move(resource));
@@ -557,8 +559,8 @@ bool GodotRenderer::Impl::admit_resource(RenderingServer& rendering, const sim::
     if (const auto fog = fog_consumers_.find(asset); fog != fog_consumers_.end()) {
         if (const auto problem = attach_fog_consumer(asset, fog->second)) diagnostics_.push(*problem);
     }
-    recipe.texture->uploaded();
-    for (const auto& binding : recipe.bindings) binding.second->uploaded();
+    recipe.texture->uploaded(verify_pool());
+    for (const auto& binding : recipe.bindings) binding.second->uploaded(verify_pool());
     recipe.model.uploaded(model_stats_, [this](const auto& model) { return model_digest(model); });
     residency_.resident(asset, true);
     ++upload_generation_;

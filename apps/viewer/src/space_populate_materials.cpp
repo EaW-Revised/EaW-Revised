@@ -109,7 +109,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         const assets::Submesh& submesh = source_mesh.submeshes[submesh_index];
         const bool effect_missing = selector.program == scene::missing_effect_selector().program;
         std::optional<core::load_profile::Scope> profile;  // one phase at a time through this function
-        profile.emplace(core::load_profile::Phase::surface_texture_prepare);
+        profile.emplace(core::load_profile::Phase::surface_texture_base);
         // The held copy is shared, not copied: the renderer reads it for the upload and keeps its own.
         std::shared_ptr<const assets::Texture> texture;
         if (!effect_missing && !texture_path.empty()) {
@@ -141,7 +141,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
             std::erase_if(material.bindings, [](const MaterialBinding& binding) { return ieq(binding.name, "Colorization"); });
             material.bindings.push_back({"Colorization", scene::colorization_binding(material.program, *colour)});
         }
-        profile.emplace(core::load_profile::Phase::surface_texture_prepare);
+        profile.emplace(core::load_profile::Phase::surface_texture_bindings);
         // #5989, #6725: the declared textures of the family's sampled bindings with the chain each gets: the normal chain
         // for the flat-normal bindings, the plain chain for gloss, specular, wave, distortion and cloud textures.
         std::vector<std::pair<std::string, scene::TextureProcessing>> binding_chains;
@@ -265,7 +265,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
             skipped = "plan " + std::string(space::to_string(plan.status)) + ": " + plan.detail;
             return std::nullopt;
         }
-        profile.emplace(core::load_profile::Phase::surface_texture_prepare);
+        profile.emplace(core::load_profile::Phase::surface_texture_planet);
         // Every environment texture takes the plain colour chain (the backdrop and galaxy planets do too).
         std::shared_ptr<const assets::Texture> primary;
         std::vector<GodotRenderer::BindingTexture> extra;

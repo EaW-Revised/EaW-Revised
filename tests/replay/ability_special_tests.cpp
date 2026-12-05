@@ -1501,8 +1501,10 @@ void test_script_layering() {
             expect(static_cast<bool>(world.submit(command(tick, player, sequence++, unit, std::move(payload)))), "layering: command submits");
         };
         submit(0, 1, 1, tactical::MovePayload{at(-3000, 0)});
+        submit(2, 1, 2, tactical::ScriptFaceImmediatePayload{at(2400, 2200, 40)});
         submit(4, 1, 1, tactical::ScriptTeleportPositionPayload{at(100, 200, 50)});
         submit(5, 1, 99, tactical::ScriptTeleportPositionPayload{at(1, 2, 3)});
+        submit(10, 1, 2, tactical::ScriptFaceImmediatePayload{at(2400, 1200)});
         submit(14, 1, 3, tactical::ScriptHyperspaceInPayload{10});
         submit(16, 1, 2, tactical::ScriptHyperspaceInPayload{10});
         submit(16, 1, 1, tactical::ScriptHyperspaceInPayload{10});
@@ -1518,6 +1520,16 @@ void test_script_layering() {
             expect(static_cast<bool>(step), "layering: step succeeds");
             if (!step) break;
             hashes.push_back(step.value().state_sha256);
+            if (frame == 2) {
+                const auto faced = world.unit_state(2);
+                expect(faced && faced->position == at(2400, 1200)
+                           && faced->rotation.y.raw() != 0 && faced->rotation.z.raw() != 0,
+                    "Face_Immediate: rotates toward an elevated point without moving");
+            }
+            if (frame == 10) {
+                const auto faced = world.unit_state(2);
+                expect(faced && faced->rotation == math::identity_quat(), "Face_Immediate: coincident point resets facing");
+            }
             if (frame == 8) {
                 const auto moved = world.unit_state(1);
                 expect(moved && moved->position == at(100, 200, 50), "layering: Teleport lands on the point with its z and stops there");
@@ -1593,16 +1605,19 @@ void test_script_layering() {
         expect(static_cast<bool>(bytes), "layering: the replay with opcodes 44 to 50 writes");
         if (bytes) {
             const auto parsed = tactical::parse_replay(bytes.value());
-            bool point = false, hide = false, selectable = false, hyperspace = false, prevent = false;
+            bool point = false, hide = false, selectable = false, hyperspace = false, prevent = false, face = false;
             if (parsed) for (const auto& recorded : parsed.value().commands) {
                 if (const auto* payload = std::get_if<tactical::ScriptTeleportPositionPayload>(&recorded.payload))
                     point = point || payload->position == at(100, 200, 50);
+                if (const auto* payload = std::get_if<tactical::ScriptFaceImmediatePayload>(&recorded.payload))
+                    face = face || payload->position == at(2400, 2200, 40);
                 if (const auto* payload = std::get_if<tactical::ScriptHidePayload>(&recorded.payload)) hide = hide || payload->hidden;
                 if (const auto* payload = std::get_if<tactical::ScriptSelectablePayload>(&recorded.payload)) selectable = selectable || !payload->selectable;
                 if (const auto* payload = std::get_if<tactical::ScriptPreventAiPayload>(&recorded.payload)) prevent = prevent || payload->excluded;
                 if (const auto* payload = std::get_if<tactical::ScriptHyperspaceInPayload>(&recorded.payload)) hyperspace = hyperspace || payload->frames == 10U;
             }
             expect(point && hide && selectable && hyperspace && prevent, "layering: opcodes 44, 45, 47, 48 and 50 round-trip through the replay writer and parser");
+            expect(face, "Face_Immediate: opcode 61 preserves the three-dimensional target in replay");
         }
         {
             // Opcode 46 is reserved and unused: a body carrying it is refused.

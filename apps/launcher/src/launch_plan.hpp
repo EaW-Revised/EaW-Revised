@@ -22,6 +22,7 @@ struct LaunchInputs {
     bool allow_unknown_build = false; // --eawr-allow-unknown-build: accept a game build the viewer has not verified
     std::optional<bool> safe_render_thread;  // Explicit CLI override: true Safe, false Separate
     std::optional<fs::path> mod_profile; // selected by the manager loop
+    std::optional<fs::path> mod_names_file; // optional launch-profile display names
     std::optional<fs::path> save_dir;    // instance n >= 2: --eawr-save-dir (the primary's saves, shared)
     std::optional<fs::path> digest_cache; // instance n >= 2: shared content digest cache
     std::optional<fs::path> font_cache;  // instance n >= 2: --eawr-font-cache (the primary's fonts, shared)

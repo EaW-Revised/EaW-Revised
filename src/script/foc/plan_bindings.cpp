@@ -219,7 +219,7 @@ Binding taskforce_produce(HostPtr host) {
 void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors) {
     const auto method = [&](std::string_view name, Binding binding) {
         if (name == "Withdraw_Units") binding = [host, call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
-            if (host->in_object_turn) return fail("object turn dynamic-read tripwire: Withdraw_Units");
+            if (host->in_object_turn) return fail_turn_read("object turn dynamic-read tripwire: Withdraw_Units");
             return call(context, arguments);
         };
         if (auto added = scripts.register_method(ai::handle_taskforce, name, std::move(binding)); !added) errors.push_back(added.error());
@@ -1027,7 +1027,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     const auto add = [&](std::string_view name, Binding binding) {
         if (name == "FindTarget" || name == "FindTarget.Reachable_Target") {
             binding = [host, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
-                if (host->in_object_turn) return fail("object turn dynamic-read tripwire: " + name);
+                if (host->in_object_turn) return fail_turn_read("object turn dynamic-read tripwire: " + name);
                 return call(context, arguments);
             };
         }

@@ -86,6 +86,118 @@ auth::ScriptedGalacticSession session(bool throttled = false) {
     return hosted;
 }
 
+void scoring_precedes_mode() {
+    const eawr::sim::InlineExecutor executor;
+    std::int64_t seen_by_mode = -1;
+    auth::ScriptedGalacticSession* hosted = nullptr;
+    auto world = galactic::GalacticSession::create(setup()).value();
+    world.set_timeline_service([&](const auto&) {
+        const auto value = hosted->story_scheduler().read_global(2, "Count");
+        if (value && value.value()) {
+            if (const auto* number = std::get_if<LuaNumber>(&value.value()->data))
+                seen_by_mode = eawr::script::numeric::binary64::to_int64_truncate(number->repr);
+        }
+        return eawr::core::Result<void>::success();
+    });
+    auto host = auth::ScriptedGalacticSession::create(std::move(world),
+        scheduler(1, std::string(loop)), scheduler(2, "ServiceRate = 0\n" + std::string(loop))).value();
+    hosted = &host;
+    wire(host);
+    host.set_story_resident_instances({2});
+    expect(bool(host.step(executor)) && seen_by_mode == 1,
+        "GFS-02: the first due scoring pump is visible to the same frame's mode service");
+    expect(bool(host.step(executor)) && seen_by_mode == 2,
+        "L-29: a zero-rate scorer pumps once on the next admitted frame");
+    auto world_bytes = host.world().save_checkpoint_state();
+    auto scripts = host.save_scripts();
+    expect(bool(world_bytes) && bool(scripts), "scoring service checkpoint saves at the barrier");
+    if (world_bytes && scripts) {
+        auto restored_world = galactic::GalacticSession::create(setup()).value();
+        expect(bool(restored_world.load_checkpoint_state(world_bytes.value())), "scoring world restores");
+        auto restored = auth::ScriptedGalacticSession::restore(std::move(restored_world),
+            scheduler(1, std::string(loop)), scheduler(2, "ServiceRate = 0\n" + std::string(loop)), scripts.value());
+        expect(bool(restored), "scoring scheduler restores");
+        if (restored) {
+            auto& resumed = restored.value();
+            wire(resumed);
+            resumed.set_story_resident_instances({2});
+            expect(bool(resumed.step(executor)), "restored scoring session advances");
+            const auto resumed_value = resumed.story_scheduler().read_global(2, "Count");
+            const auto* resumed_count = resumed_value && resumed_value.value()
+                ? std::get_if<LuaNumber>(&resumed_value.value()->data) : nullptr;
+            expect(resumed_count && resumed_count->repr == LuaNumber(3).repr,
+                "the restored scorer continues rather than restarting main");
+        }
+    }
+    auto idle_world = galactic::GalacticSession::create(setup()).value();
+    auth::ScriptedGalacticSession* idle_host = nullptr;
+    std::shared_ptr<const galactic::GalacticSnapshot> previous_snapshot;
+    bool idle_snapshot_reused = false;
+    idle_world.set_timeline_service([&](const auto&) {
+        if (previous_snapshot) idle_snapshot_reused = idle_host->world().snapshot() == previous_snapshot;
+        return eawr::core::Result<void>::success();
+    });
+    auto no_rate = auth::ScriptedGalacticSession::create(std::move(idle_world),
+        scheduler(1, std::string(loop)), scheduler(2, std::string(loop))).value();
+    idle_host = &no_rate;
+    wire(no_rate);
+    no_rate.set_story_resident_instances({2});
+    expect(bool(no_rate.step(executor)), "unthrottled scoring fixture starts");
+    previous_snapshot = no_rate.world().snapshot();
+    expect(bool(no_rate.step(executor)), "unthrottled scoring fixture advances");
+    expect(idle_snapshot_reused, "an idle scoring gate does not publish a pre-mode snapshot");
+    const auto value = no_rate.story_scheduler().read_global(2, "Count");
+    const auto* count = value && value.value() ? std::get_if<LuaNumber>(&value.value()->data) : nullptr;
+    expect(count && count->repr == LuaNumber(0).repr, "L-29: a scorer without a numeric ServiceRate does not pump");
+    auth::ScriptEvent change_rate;
+    change_rate.key = {no_rate.story_scheduler().completed_tick() + 1, 100, 2, 0};
+    change_rate.target = 2;
+    change_rate.kind = auth::ScriptEvent::Kind::assign;
+    change_rate.name = "ServiceRate";
+    change_rate.parameter = auth::Value::number(LuaNumber(0));
+    expect(bool(no_rate.story_scheduler().submit_event(std::move(change_rate))), "queue scorer rate change");
+    expect(bool(no_rate.step(executor)), "queued scorer event runs before the gate");
+    const auto changed = no_rate.story_scheduler().read_global(2, "Count");
+    const auto* changed_count = changed && changed.value() ? std::get_if<LuaNumber>(&changed.value()->data) : nullptr;
+    expect(changed_count && changed_count->repr == LuaNumber(1).repr, "queued rate change opens the gate on the same frame");
+    auto strict = auth::ScriptedGalacticSession::create(galactic::GalacticSession::create(setup()).value(),
+        scheduler(1, std::string(loop)), scheduler(2, "ServiceRate = 1.0000000521540642\n" + std::string(loop))).value();
+    wire(strict);
+    strict.set_story_resident_instances({2});
+    expect(bool(strict.step(executor)), "strict scoring fixture starts");
+    for (int frame = 0; frame < 30; ++frame) expect(bool(strict.step(executor)), "strict scoring fixture advances");
+    auto at_boundary = strict.story_scheduler().read_global(2, "Count");
+    const auto* boundary_count = at_boundary && at_boundary.value() ? std::get_if<LuaNumber>(&at_boundary.value()->data) : nullptr;
+    expect(boundary_count && boundary_count->repr == LuaNumber(1).repr, "L-29: equality with ServiceRate does not pump");
+    expect(bool(strict.step(executor)), "strict scoring fixture passes the boundary");
+    auto after_boundary = strict.story_scheduler().read_global(2, "Count");
+    const auto* after_count = after_boundary && after_boundary.value() ? std::get_if<LuaNumber>(&after_boundary.value()->data) : nullptr;
+    expect(after_count && after_count->repr == LuaNumber(2).repr, "L-29: the first frame past ServiceRate pumps");
+    auto fractional = auth::ScriptedGalacticSession::create(galactic::GalacticSession::create(setup()).value(),
+        scheduler(1, std::string(loop)), scheduler(2, "ServiceRate = 0.100000004; LastService = 0\n" + std::string(loop))).value();
+    wire(fractional);
+    fractional.set_story_resident_instances({2});
+    for (int frame = 0; frame < 3; ++frame) expect(bool(fractional.step(executor)), "fractional fixture advances before frame 3");
+    auto before_fractional = fractional.story_scheduler().read_global(2, "Count");
+    const auto* before_fractional_count = before_fractional && before_fractional.value()
+        ? std::get_if<LuaNumber>(&before_fractional.value()->data) : nullptr;
+    expect(before_fractional_count && before_fractional_count->repr == LuaNumber(0).repr, "clock gate stays closed before frame 3");
+    expect(bool(fractional.step(executor)), "fractional fixture serves frame 3");
+    auto at_fractional = fractional.story_scheduler().read_global(2, "Count");
+    const auto* fractional_count = at_fractional && at_fractional.value()
+        ? std::get_if<LuaNumber>(&at_fractional.value()->data) : nullptr;
+    expect(fractional_count && fractional_count->repr == LuaNumber(1).repr,
+        "L-29: frame 3 uses frame times binary32 1/30, without rounding the product to binary32");
+    auto finished = auth::ScriptedGalacticSession::create(galactic::GalacticSession::create(setup()).value(),
+        scheduler(1, std::string(loop)), scheduler(2, "ServiceRate=0\nfunction main() end\nCreate_Thread('main')")).value();
+    wire(finished);
+    finished.set_story_resident_instances({2});
+    expect(bool(finished.step(executor)) && bool(finished.step(executor)), "finished scoring session advances");
+    const auto remaining = finished.story_scheduler().instances();
+    expect(std::find(remaining.begin(), remaining.end(), 2) == remaining.end(),
+        "L-29: a finished scorer detaches and does not restart on a later frame");
+}
+
 void pause_clocks_and_throttle() {
     const eawr::sim::InlineExecutor executor;
     auto host = session();
@@ -1134,6 +1246,27 @@ void object_scheduler_barrier() {
     expect(host.object_scheduler()->state_revision() != object_revision, "object service invalidates its scheduler hash");
     expect(first && first.value().objects && first.value().objects->commands.size() == 1,
         "the object scheduler contributes to the galactic barrier");
+    struct GlobalObjectEngine final : auth::GalacticObjectScriptEngine {
+        eawr::core::Result<auth::ServiceReport> service(const eawr::sim::PartitionExecutor&,
+            galactic::GalacticSession&, auth::ScriptScheduler&) override {
+            auth::ServiceReport report;
+            report.commands.push_back({1, 3, 0, std::string(auth::global_value_command),
+                {auth::Value::text("object_key"), auth::Value::number(LuaNumber(7))}});
+            return eawr::core::Result<auth::ServiceReport>::success(std::move(report));
+        }
+    };
+    auto global_host = auth::ScriptedGalacticSession::create(galactic::GalacticSession::create(setup()).value(),
+        scheduler(1, std::string(loop)), scheduler(2, std::string(loop)), scheduler(3, std::string(loop))).value();
+    wire(global_host);
+    bool object_write_committed = false;
+    global_host.set_global_value_committer([&](auth::ServiceReport& report) {
+        for (const auto& command : report.commands)
+            if (command.issuer == 3 && command.verb == auth::global_value_command) object_write_committed = true;
+        std::erase_if(report.commands, [](const auto& command) { return command.verb == auth::global_value_command; });
+    });
+    expect(bool(global_host.set_object_engine(std::make_shared<GlobalObjectEngine>())), "global object engine installed");
+    expect(bool(global_host.step(executor)) && object_write_committed,
+        "object GlobalValue writes reach the campaign committer");
     auto changed_objects = auth::ScriptedGalacticSession::create(galactic::GalacticSession::create(setup()).value(),
         scheduler(1, std::string(loop)), scheduler(2, std::string(loop)), scheduler(3, std::string(loop))).value();
     wire(changed_objects);
@@ -1455,6 +1588,7 @@ void binding_upgrade_restore() {
 } // namespace
 
 int main() {
+    scoring_precedes_mode();
     binding_upgrade_restore();
     hash_reuse_mutations();
     hash_reuse_mutator_misses();

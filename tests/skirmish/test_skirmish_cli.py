@@ -17,15 +17,16 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
 FIXTURE = "m2-start.eawr-replay"
-FIXTURE_SHA256 = "fc54531719dab9545b9c05769ea2180c66eef8110503e74bfc66dcabe1c514ad"
-TICK_ZERO_STATE = "99748629f945fe86401c714cfce594d7dc6a39fc4a3abbf2607af68c442716f8"
-CONTENT_IDENTITY = "cd4ea020e8d2655ea64a488252a3609e41b1cfd07b572fcc991a88ed83c8625d"
+FIXTURE_SHA256 = "a7f88ae18855d006c3cfa6e16635b0e124e62335a6162f628997ae0374dd056e"
+TICK_ZERO_STATE = "4d268afad0e001943418e7dd520e6c023072881379bd0cc1be6c89219b1c77cf"
+CONTENT_IDENTITY = "18cbf09dd41eb1bef0cf275b7f180785e0ffaa11476802e5a83d8063d744d605"
 FINAL_TICKS = 30
 
 
@@ -208,7 +209,7 @@ def sim_fields(census: dict) -> dict:
         "tactical_rules_version": census["tactical_rules_version"],
         "seed": census["seed"],
         "content_identity": census["content_identity"],
-        "tick_zero": {key: census["tick_zero"][key] for key in ("state_sha256", "next_entity_id")},
+        "tick_zero": {"next_entity_id": census["tick_zero"]["next_entity_id"]},
         "players": [{key: row[key] for key in player_keys} for row in census["players"]],
         "units": [{key: row[key] for key in unit_keys} for row in census["units"]],
     }
@@ -262,7 +263,7 @@ def check_replay_runs(program: str, fixtures: pathlib.Path, work: pathlib.Path,
     if metadata and not root:
         print("FoC MTID replay: skipped (set EAWR_EAW_GAME_ROOT for content verification)")
         return errors, None
-    game_arguments = ("--game-root", root) if metadata else ()
+    game_arguments = ("--game-root", root) if root else ()
     for workers in ("1", "2", "4"):
         hashes, snapshots, census = (work / f"{name}-{workers}.{ext}" for name, ext in
                                      (("hashes", "csv"), ("snapshots", "csv"), ("census", "json")))
@@ -280,16 +281,46 @@ def check_replay_runs(program: str, fixtures: pathlib.Path, work: pathlib.Path,
     if hash_rows[0] != "tick,sha256" or len(hash_rows) != FINAL_TICKS + 1:
         errors.append("hash output has a header and 30 rows")
     census = json.loads(outputs["1"][2])
-    if census["source"] != "replay" or census["tick_zero"]["state_sha256"] != expected_state:
-        errors.append(f"the replay census carries the tick-zero hash (found {census['tick_zero']['state_sha256']})")
-    if census["tick_zero"]["sensor_profiles"] != 0:
-        errors.append("a replay run binds no sensor table")
+    if census["source"] != "replay":
+        errors.append("the census source is replay")
+    if not root and census["tick_zero"]["state_sha256"] != expected_state:
+        errors.append(f"the content-free replay census carries the tick-zero hash (found {census['tick_zero']['state_sha256']})")
+    if root and census["tick_zero"]["sensor_profiles"] == 0:
+        errors.append("installed replay census must bind sensor profiles")
     snapshot_rows = outputs["1"][1].decode("utf-8").splitlines()
-    # MTID playback binds installed sensors/fog; census describes the unbound setup.
-    # Both modes still compare every snapshot byte across workers and sim_fields
-    # against the installed fixture in check_game; legacy bindings also match here.
-    if not metadata and snapshot_rows[1] != f"0,{census['tick_zero']['snapshot_sha256']}":
+    if snapshot_rows[1] != f"0,{census['tick_zero']['snapshot_sha256']}":
         errors.append("the census snapshot digest is row 0 of the snapshot output")
+    print("replay census and snapshot assertions reached")
+    repo = pathlib.Path(__file__).resolve().parents[2]
+    if root and fixtures.resolve() != repo / "tests" / "skirmish" / "fixtures":
+        print("installed evidence comparator skipped: alternate fixtures")
+    if root and len(outputs) == 3 and fixtures.resolve() == repo / "tests" / "skirmish" / "fixtures":
+        replay_fixtures = repo / "tests" / "replay" / "fixtures"
+        evidence = work / "evidence" / "replay-evidence-installed"
+        evidence.mkdir(parents=True)
+        (evidence / "target.txt").write_text("installed\n", encoding="utf-8", newline="\n")
+        for workers in ("1", "2", "4"):
+            for name, ext in (("hashes", "csv"), ("snapshots", "csv"), ("census", "json")):
+                shutil.copyfile(work / f"{name}-{workers}.{ext}",
+                                evidence / f"skirmish-workers-{workers}.{name}.{ext}")
+            cases = (
+                ("original-v1", ["--hash-out", str(evidence / f"workers-{workers}.csv")]),
+                ("tactical-v2", [arg for kind, flag in (("hashes", "--hash-out"),
+                    ("events", "--events-out"), ("snapshots", "--snapshot-out"))
+                    for arg in (flag, str(evidence / f"tactical-v2-workers-{workers}.{kind}.csv"))]),
+            )
+            for name, output_args in cases:
+                result = run(program, "--replay", str(replay_fixtures / f"{name}.eawr-replay"),
+                             "--workers", workers, *output_args)
+                if result.returncode:
+                    errors.append(f"{name} workers {workers}: {result.stdout}")
+        comparator = repo / "tools" / "compare_replay_hashes.py"
+        result = subprocess.run([sys.executable, str(comparator), "--evidence-root", str(evidence.parent),
+                                 "--target", "installed", "--audit", str(replay_fixtures / "original-v1.audit.json"),
+                                 "--tactical-fixtures", str(replay_fixtures)], text=True, capture_output=True)
+        print(result.stdout, end="")
+        if result.returncode:
+            errors.append(f"installed evidence comparator failed: {result.stderr}")
     return errors, census
 
 

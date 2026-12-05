@@ -206,7 +206,8 @@ core::Result<void> validate_replay(const GalacticReplay& replay) {
     return core::Result<void>::success();
 }
 
-core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& replay, OfferPool* const pool) {
+core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& replay, OfferPool* const pool,
+    std::vector<std::uint8_t>* const standalone_copy) {
     using Bytes = std::vector<std::uint8_t>;
     if (auto valid = validate_replay(replay); !valid) return core::Result<Bytes>::failure(valid.error());
     const auto& setup = replay.setup;
@@ -260,12 +261,25 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
         detail::put_u16(bytes, fiscal_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
+    // The pooled and standalone encodings differ only in this extension. All validation,
+    // command encoding and other setup extensions can be shared when a capture needs both.
+    Bytes standalone_prefix;
+    std::size_t common_suffix = 0;
     if (setup.production) {
         Bytes payload;
+        if (pool && standalone_copy) {
+            standalone_prefix = bytes;
+            detail::encode_production(payload, *setup.production);
+            detail::put_u16(standalone_prefix, production_tag);
+            detail::put_u32(standalone_prefix, static_cast<std::uint32_t>(payload.size()));
+            detail::put_bytes(standalone_prefix, payload);
+            payload.clear();
+        }
         if (pool) detail::encode_production_pooled(payload, *setup.production, *pool);
         else detail::encode_production(payload, *setup.production);
         detail::put_u16(bytes, production_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
+        if (pool && standalone_copy) common_suffix = bytes.size();
     }
     if (setup.control) {
         Bytes payload; detail::encode_control(payload, *setup.control);
@@ -358,6 +372,13 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
     }
     if (bytes.size() > galactic_replay_max_bytes) {
         return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
+    }
+    if (standalone_copy) {
+        const auto suffix_size = bytes.size() - common_suffix;
+        if (standalone_prefix.size() > galactic_replay_max_bytes - suffix_size)
+            return fail<Bytes>(diagnostic_codes::replay_resource_limit, "the replay exceeds the size limit");
+        standalone_prefix.insert(standalone_prefix.end(), bytes.begin() + static_cast<std::ptrdiff_t>(common_suffix), bytes.end());
+        *standalone_copy = std::move(standalone_prefix);
     }
     return core::Result<Bytes>::success(std::move(bytes));
 }

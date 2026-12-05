@@ -4,6 +4,7 @@
 
 #include "tactical_ai_internal.hpp"
 #include "discrete_distribution.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -148,12 +149,70 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
         return one(authoritative::Value{std::move(planets)});
     });
 
+    // Retail ignores arguments and shortens every running recharge countdown to one frame.
+    method("Reset_Ability_Counter", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        context.issue_command(std::string(verb_reset_ability_counter),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], number(LuaNumber(0))});
+        return none();
+    });
+
+    // The retail event switches an owned ability off; it does not restart its recharge.
+    method("Cancel_Ability", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        if (arguments.size() != 2) return object_call_error("Cancel_Ability", "expected exactly one ability name");
+        const auto* name = as_text(arguments[1]);
+        if (name == nullptr) return object_call_error("Cancel_Ability", "expected a string ability name");
+        const auto known = tactical::land_ability_kind(*name);
+        if (known == tactical::AbilityKind::none) return object_call_error("Cancel_Ability", "unknown ability " + *name);
+        const auto normalized = upper(*name);
+        if (!authored_ability(*host, *unit, normalized)) {
+            context.report(authoritative::codes::script_warning, "Cancel_Ability: object does not have ability " + normalized);
+            return none();
+        }
+        const auto kind = tactical::ability_kind(normalized);
+        if (kind == tactical::AbilityKind::none) {
+            context.report(authoritative::codes::unsupported_api, "Cancel_Ability(" + normalized + ") is not modelled");
+            return none();
+        }
+        const auto view = ability_view(*host, *unit, kind);
+        if (!view.has) {
+            context.report(authoritative::codes::unsupported_api, "Cancel_Ability(" + normalized + ") has no modelled ability slot");
+            return none();
+        }
+        if (host->in_object_turn && !tactical::object_turn_supports(kind)) {
+            if (view.active) context.report(authoritative::codes::unsupported_api, "Cancel_Ability(" + normalized + ") is not admitted at the object-turn seam");
+            return none();
+        }
+        // Do not filter inactive slots here: a prior activation in this same turn must be cancelled in order.
+        context.issue_command(std::string(verb_ability),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0],
+             number(LuaNumber(static_cast<std::int64_t>(kind))),
+             number(LuaNumber(static_cast<std::int64_t>(tactical::AbilityAction::deactivate)))});
+        return none();
+    });
+
 
     // TL-04: a script error in every battle; the call is valid only on an object owned by the galactic mode. A dead
     // object answers nothing (the receiver check comes first).
     method("Get_Planet_Location", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         if (live_object(*host, arguments[0]) == nullptr) return none();
         return object_call_error("Get_Planet_Location", "this function is only valid on galactic mode objects.");
+    });
+
+    // A position or object supplies the target; extra arguments are ignored (debug build).
+    method("Face_Immediate", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        if (arguments.size() < 2) return object_call_error("Face_Immediate", "missing required position or game object");
+        const auto point = position_of(*host, arguments[1]);
+        if (!point) return object_call_error("Face_Immediate", "could not extract a position from parameter 1");
+        context.issue_command(std::string(verb_face_immediate),
+            {number(LuaNumber(static_cast<std::int64_t>(unit->owner))), arguments[0], number(numeric::from_fixed(point->x)),
+             number(numeric::from_fixed(point->y)), number(numeric::from_fixed(point->z))});
+        return none();
     });
 
     // TL-05: Play_SFX_Event(name[, number]) starts a sound event on the object (audio presentation only).

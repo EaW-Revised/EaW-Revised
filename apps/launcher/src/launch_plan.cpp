@@ -51,7 +51,7 @@ bool player_start_requested(const std::vector<std::wstring>& extra) {
     constexpr std::wstring_view player_switches[] = {
         L"--eawr-render-profile", L"--eawr-depth-prepass", L"--eawr-allow-unknown-build", L"--eawr-engine-unverified",
         L"--eawr-audio", L"--eawr-mod-profile", L"--eawr-save-dir", L"--eawr-digest-cache", L"--eawr-game-root",
-        L"--eawr-front-end", L"--eawr-aa",
+        L"--eawr-front-end", L"--eawr-aa", L"--eawr-mod-names-file",
         // Frame diagnostics only record (no per-frame render-thread sync), so the player's settings still apply.
         // --eawr-frame-diag-calibrate is not listed: it reads the main-thread getters per frame and stalls the render thread.
         L"--eawr-frame-diag", L"--eawr-frame-diag-csv",
@@ -79,6 +79,9 @@ std::vector<std::wstring> godot_arguments(const LaunchInputs& inputs) {
     args.insert(args.end(), {L"--eawr-report", inputs.report.wstring()});
     if (inputs.depth_prepass_off) args.insert(args.end(), {L"--eawr-depth-prepass", L"off"});
     if (inputs.mod_profile) args.insert(args.end(), {L"--eawr-mod-profile", inputs.mod_profile->wstring()});
+    std::error_code names_error;
+    if (inputs.mod_names_file && fs::is_regular_file(*inputs.mod_names_file, names_error))
+        args.insert(args.end(), {L"--eawr-mod-names-file", inputs.mod_names_file->wstring()});
     if (inputs.save_dir) args.insert(args.end(), {L"--eawr-save-dir", inputs.save_dir->wstring()});
     if (inputs.digest_cache) args.insert(args.end(), {L"--eawr-digest-cache", inputs.digest_cache->wstring()});
     if (inputs.font_cache) args.insert(args.end(), {L"--eawr-font-cache", inputs.font_cache->wstring()});

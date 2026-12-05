@@ -176,6 +176,16 @@ std::optional<std::array<std::uint8_t, 3>> LiveSessionView::owner_ui_colour(cons
     return std::array<std::uint8_t, 3>{faction->r, faction->g, faction->b};
 }
 
+std::optional<std::array<std::uint8_t, 3>> LiveSessionView::drag_box_colour() const {
+    // Legacy #9305, WGUI-187: no controllable local faction (an observer) takes the ordinary colour. The tutorial player
+    // (also an input of the rule) is not modelled in the tactical view yet; the option alone drives it here.
+    const auto* saved = ActiveSettings::get();
+    const bool simplified = saved && saved->gameplay.simplified_faction_colours;
+    const auto colour = ui::select_box_colour(faction_colours_, local_faction(), simplified);
+    if (!colour) return std::nullopt;
+    return std::array<std::uint8_t, 3>{colour->r, colour->g, colour->b};
+}
+
 void LiveSessionView::ensure_gc_seat_colours() const {
     if (!options_.borrowed_battle || !start_ || team_of_player_.empty()) return;
     // GCC-08: who is #1 of a side follows the battle's shared controller policy (a seat that left turns inactive on every peer

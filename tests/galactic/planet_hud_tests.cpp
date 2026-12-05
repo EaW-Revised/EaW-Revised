@@ -834,6 +834,17 @@ int case_galactic_planet_hud_tests() {
         assert(planet_info_weather_picture("Weather_Storm.tga") == "loadher_Storm.tga");
         assert(planet_info_weather_picture("ab") == "load");
         assert(planet_info_weather_picture("").empty());
+        // #9397: the planet ring (`g_planet_ring`) takes the owner's colour (Neutral while ownership is unknown, which the
+        // observed name colour already encodes) and the authored colour's alpha times the overview fade; no owner or no alpha draws nothing.
+        {
+            const Rgb ring_owner{0.9F, 0.1F, 0.2F};
+            const auto ring = planet_ring_style(&ring_owner, 200, 0.5F);
+            assert(ring.visible && ring.tint.r == ring_owner.r && ring.tint.g == ring_owner.g && ring.tint.b == ring_owner.b);
+            assert(ring.alpha > 0.39F && ring.alpha < 0.40F);
+            assert(!planet_ring_style(nullptr, 255, 1.0F).visible);
+            assert(!planet_ring_style(&ring_owner, 0, 1.0F).visible);
+            assert(!planet_ring_style(&ring_owner, 255, 0.0F).visible);
+        }
         // A ring stays first and the name stays last regardless of creation order.
         {
             const auto create = [](std::vector<std::string>& group, const std::string& name, bool ring) {

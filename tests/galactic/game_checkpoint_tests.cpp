@@ -918,6 +918,8 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
         outcome.result.conflict = record.id; outcome.result.winner = record.defender;
         return eawr::core::Result<Outcome>::success(std::move(outcome));
     };
+    // #9324: the registry reset an auto-resolve runs at initiation; counted across the original and every restored session of one trial.
+    int resets = 0;
     // Everything a session needs to hold this conflict, installed on fresh and restored sessions alike.
     const auto services = [&](campaign::GameSession& session) {
         session.set_conflict_service([](const auto&, const auto&, auto) {
@@ -931,6 +933,7 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
                 return solver(record, snapshot, executor, arbitration);
             });
             session.set_auto_resolve_progress_reader([progress] { return std::optional(*progress); });
+            session.set_auto_resolve_registry_reset([&resets]() { ++resets; return eawr::core::Result<void>::success(); });
             session.set_auto_resolve_checkpoint_services([progress] {
                 galactic::checkpoint_detail::Writer out; out(*progress);
                 return eawr::core::Result<Bytes>::success(std::move(out.bytes));
@@ -1004,6 +1007,7 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
     for (const auto workers : {std::size_t{1}, std::size_t{4}}) {
         const eawr::platform::ThreadWorkerAdapter pool(workers);
         for (int barrier = 0; barrier <= last_barrier; ++barrier) {
+            resets = 0;
             auto original = make(); for (int tick = 0; tick < barrier; ++tick) (void)take(original.step(pool));
             // A barrier inside the window really is paused with the AI host ahead of the galaxy.
             if (barrier > 0 && paused[static_cast<std::size_t>(barrier) - 1]) {
@@ -1028,6 +1032,7 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
                 expect(player.session.auto_resolve_progress() && player.session.auto_resolve_progress()->initiated,
                     "explicit player-load prologue retains the initiated resolver");
                 while (player.session.completed_tick() < horizon) (void)take(player.session.step(pool));
+                expect(resets == 1, "a restore mid-solve never repeats the registry reset (#9324)");
                 expect(!player.session.pending_conflict() && !paused_now(player.session),
                     "player load during auto-resolve progress resolves and can continue");
             }
@@ -1036,6 +1041,7 @@ void pending_conflict_barriers(const std::uint64_t resolve_tick, const bool paus
                 const auto tick = restored.session.completed_tick();
                 expect(take(restored.session.step(pool)).state_hash.get() == hashes[tick], "restored session runs equal to the uninterrupted one");
             }
+            if (published_progress) expect(resets == 1, "the registry reset runs once per conflict across a save and restore (#9324)");
             if (paused_now(restored.session) && lead(restored.session) >= 1) ++resaved_windowed;
             const auto resaved = take(cp::save_game_checkpoint(restored.session, identities));
             auto again = take(cp::load_game_checkpoint(resaved, identities, options, pool));
@@ -2556,6 +2562,16 @@ void offer_pool_recording_contracts() {
     galactic::OfferPool pool;
     const auto pooled = take(galactic::write_replay(replay, &pool));
     const auto inline_form = take(galactic::write_replay(replay));
+    galactic::OfferPool paired_pool;
+    Bytes standalone;
+    expect(take(galactic::write_replay(replay, &paired_pool, &standalone)) == pooled
+        && standalone == inline_form && paired_pool.encode() == pool.encode(),
+        "one recording write reproduces both encodings and the same offer pool");
+    galactic::GalacticReplay plain; plain.setup = setup();
+    const auto plain_bytes = take(galactic::write_replay(plain));
+    galactic::OfferPool plain_pool;
+    expect(take(galactic::write_replay(plain, &plain_pool, &standalone)) == plain_bytes && standalone == plain_bytes,
+        "a recording without production shares its whole byte stream");
     expect(pooled.size() < inline_form.size(), "the pooled recording is smaller than the standalone replay");
     const auto parsed = take(galactic::parse_replay(pooled, {}, &pool));
     expect(take(galactic::write_replay(parsed, &pool)) == pooled && parsed.setup.production->planets.size() == config.production->planets.size(),

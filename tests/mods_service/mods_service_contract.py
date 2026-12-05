@@ -1089,6 +1089,14 @@ class ServiceContract(unittest.TestCase):
             user, alias = base / "fresh user data", base / "alias"
             user.mkdir()
             subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(user)], check=True, capture_output=True)
+            try:
+                # Windows can refuse junctions in a restricted session before the service sees them.
+                alias.stat()
+            except OSError as exc:
+                if exc.winerror == 448:  # ERROR_UNTRUSTED_MOUNT_POINT
+                    alias.rmdir()
+                    self.skipTest("Windows refused to traverse the test junction (untrusted mount point)")
+                raise
             client = Interactive(args=["--user-data", str(alias)])
             try:
                 client.send(hello()); self.assertIn("result", client.receive())

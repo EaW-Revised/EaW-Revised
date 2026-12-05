@@ -725,6 +725,14 @@ void GodotRenderer::clear_unit_colorization(const sim::EntityId entity_id) {
     impl_->clear_unit_colorization(entity_id);
 }
 
+GodotRenderer::UploadedInstanceParameters GodotRenderer::uploaded_instance_parameters(const sim::EntityId entity_id) const {
+    return impl_->uploaded_instance_parameters(entity_id);
+}
+
+void GodotRenderer::set_distance_fade(const sim::EntityId entity_id, const float fade) {
+    impl_->set_distance_fade(entity_id, fade);
+}
+
 void GodotRenderer::set_beacon_style(const sim::EntityId entity_id, const std::array<float, 3>& rgb) {
     impl_->set_beacon_style(entity_id, rgb);
 }

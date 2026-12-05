@@ -321,6 +321,48 @@ void land_fallback() {
     expect(!explicit_refused && explicit_refused.error().code == campaign::unavailable_conflict_tactical,
         "an explicit scheduler cannot bypass the layer capability");
 }
+// #9324: an auto-resolve runs the campaign owner's registry reset once per conflict, when the solver initiates it (its progress
+// says so; a solver still waiting out a delay does not); a child battle never does.
+void auto_resolve_registry_reset() {
+    const sim::InlineExecutor executor;
+    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    setup.seats[1].kind = gc::SeatKind::ai;
+    setup.seats[1].human_side_id = 0;
+    for (const bool refused_reset : {false, true}) {
+        auto game = take(Game::create(setup));
+        game.set_vote_progress([](const auto&, const auto&) { return core::Result<std::optional<bool>>::success(true); });
+        Calls space_calls;
+        check(game.install_conflict_layer(Layer::space, provider(Layer::space, space_calls)));
+        Game::ConflictLayerServices land;
+        land.tactical_refusal = "land tactical provider is unavailable";
+        check(game.install_conflict_layer(Layer::land, std::move(land)));
+        unsigned resets{}, resolved{}, resolved_at_reset{}, resets_before_initiation{};
+        campaign::AutoResolveProgress progress;
+        game.set_auto_resolve_progress_reader([&] { return progress.initiated ? std::optional(progress) : std::nullopt; });
+        game.set_auto_resolve_registry_reset([&]() -> core::Result<void> {
+            ++resets; resolved_at_reset = resolved;
+            if (!refused_reset) return core::Result<void>::success();
+            core::Diagnostic refusal; refusal.code = "EAWR-TEST-RESET"; refusal.message = "the registry refuses the reset";
+            return core::Result<void>::failure(std::move(refusal));
+        });
+        game.set_auto_resolver([&](const auto& record, const auto&, const auto&, const auto&) {
+            // The first solver call waits out a delay (no initiation); the second initiates; later ones go on.
+            if (!progress.initiated) resets_before_initiation += resets;
+            if (++resolved >= 2) { progress.conflict = record.id; progress.initiated = true; }
+            return core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
+        });
+        check(game.queue_conflict(conflict(setup, Layer::land), {campaign::ConflictRoute::tactical, false}));
+        bool failed = false;
+        for (int step = 0; step < 10; ++step) if (!game.step(executor)) failed = true;
+        if (refused_reset) {
+            expect(failed && resets == 1 && resolved_at_reset == 2, "a refused reset fails the service that initiated the auto-resolve");
+            continue;
+        }
+        expect(!failed && resolved >= 3 && resets_before_initiation == 0, "a solver call that has not initiated the conflict runs no reset");
+        expect(resets == 1 && resolved_at_reset == 2, "the registry reset runs once, at initiation, however many services follow");
+        expect(!game.battle() && space_calls == Calls{}, "an auto-resolve never enters a child battle");
+    }
+}
 // #4546 item 2: with no land provider and nothing to auto-resolve, a land request is refused by name at admission.
 void land_admission_refusal() {
     const auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
@@ -731,7 +773,7 @@ void third_human_sees_passive_alert_and_cannot_vote() {
 }
 }
 int case_galactic_conflict_dispatch_tests() {
-    try { layer_hooks(); land_fallback(); land_admission_refusal(); land_recording(); land_vote_route(); vote_tag_defaults(); coop_vote_route(); uninvolved_human_never_blocks_vote(); third_human_sees_passive_alert_and_cannot_vote(); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence(); }
+    try { layer_hooks(); land_fallback(); auto_resolve_registry_reset(); land_admission_refusal(); land_recording(); land_vote_route(); vote_tag_defaults(); coop_vote_route(); uninvolved_human_never_blocks_vote(); third_human_sees_passive_alert_and_cannot_vote(); entry_failure_falls_back(); entry_failure_checkpoint(false); entry_failure_checkpoint(true); automatic_persistence(); child_persistence(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

@@ -242,6 +242,9 @@ private:
         bool type_sighted{};
         const audio::SfxEvent* spotted{};
         bool squadron{};
+        bool ambient_locomotor{};
+        bool ambient_buzz_droids{};
+        bool ambient_service{};
         bool base{};
         bool selectable{}; // the type authors the SELECTABLE behaviour: a team container is then itself a selected speaker (BA-24)
         bool community_property{};

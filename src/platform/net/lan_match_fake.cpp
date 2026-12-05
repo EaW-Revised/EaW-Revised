@@ -122,6 +122,7 @@ class FakeLanMatch final : public LanMatch {
 public:
     explicit FakeLanMatch(std::string_view state) {
         online_nine_ = state == "online-nine";
+        roster_factions_ = state == "roster_factions";
         roster_left_ = state == "roster_left"; // fixture: the second seat has left (a durable departed seat in the roster)
         view_.phase = LanPhase::setup;
         view_.connected = true;
@@ -131,6 +132,8 @@ public:
         else if (state == "paused") { view_.phase = LanPhase::running; view_.clock_paused = true;
             view_.pause_actor = sim::SeatId{2}; view_.pause_name = "Leia"; pause_fixture_ = true; fixture_hold_after_ = 2; }
         else if (state == "roster_left") { view_.phase = LanPhase::running; view_.human_owners = {1, 2, 3}; }
+        else if (state == "roster_four") { view_.phase = LanPhase::running; view_.human_owners = {1, 2, 101, 102}; }
+        else if (state == "roster_factions") { view_.phase = LanPhase::running; view_.human_owners = {1, 2, 3, 101}; }
         else if (state == "joined") { view_.host = false; view_.read_only = true; view_.start_enabled = false; }
         else if (state == "review") { view_.host = false; view_.read_only = true; view_.start_enabled = false; view_.accept_enabled = true;
             view_.setup_summary = "Host setup: Coruscant\nSeed 42 | Victory: eliminate opponents | Credits 10000 | Tech 1/5\nHeroes on | Superweapons on | Starting units on | Base on | Events off\nSlot 1 Rebel Human | Team 1 | Red | Fleet: X-Wing\nSlot 2 Empire Human | Team 2 | Blue | Fleet: TIE Fighter\nSlot 3 Rebel AI | Team 1 | Green | Fleet: Z-95\nBuild: presentation fixture\nContent: fixture identity"; }
@@ -185,6 +188,11 @@ public:
             row.player = view_.human_owners[index];
             row.name = std::string(names[index % names.size()]);
             row.faction = index % 2 == 0 ? "Rebel" : "Empire"; // the faction names of the faction data
+            if (roster_factions_) {
+                if (index == 0 || index == 3) row.faction.clear();
+                else row.faction = "Rebel"; // stale for seat 2; seat 3 collides with a non-lobby player
+            }
+            row.colour = static_cast<std::uint32_t>(index);
             row.team = static_cast<std::uint32_t>(index % 2 + 1);
             row.local = index == view_.seat;
             row.departed = roster_left_ && index == 1;
@@ -273,6 +281,7 @@ private:
     bool failed_driver_{};
     bool pause_fixture_{};
     bool roster_left_{};
+    bool roster_factions_{};
     std::atomic_bool fixture_paused_{false};
     std::atomic_int fixture_hold_after_{};
     bool online_nine_{};

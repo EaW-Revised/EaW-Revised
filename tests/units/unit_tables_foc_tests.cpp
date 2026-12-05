@@ -93,6 +93,10 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
     expect(static_cast<bool>(loaded), "FoC unit tables load");
     if (!loaded) return;
     const auto& tables = loaded.value();
+    auto without_dummy_metadata = tables;
+    for (auto& unit : without_dummy_metadata.units) unit.ai_dummy = false;
+    expect(eawr::units::content_identity(tables) == eawr::units::content_identity(without_dummy_metadata),
+        "DCL-01: stock runtime dummy metadata preserves the existing content identity");
     for (const auto& unit : tables.units) for (const auto& hardpoint : unit.hardpoints) {
         if (!hardpoint.destroyable) continue;
         expect(hardpoint.health && hardpoint.health->raw() > 0,

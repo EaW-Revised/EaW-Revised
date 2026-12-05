@@ -555,6 +555,14 @@ void real(const std::filesystem::path &path) {
         if (i == 2U)
             check(!decoded.artifact->reflection.combined_samplers.empty(),
                   "texture/sampler relationships retained");
+        if (i == 2U)
+            for (const auto& relation : decoded.artifact->reflection.combined_samplers) {
+                // The synthesized combined variable is reflected under the name the GLSL declares it with.
+                const auto& combined = decoded.artifact->reflection.resources[relation.combined];
+                check(!combined.emitted_name.empty()
+                          && decoded.artifact->glsl.find("uniform sampler2D " + combined.emitted_name + ";") != std::string::npos,
+                      "a combined sampler resource carries the name its GLSL declaration uses");
+            }
         const auto d = summarize_dialect(decoded.artifact->glsl);
         std::cout << "dialect control=" << i
                   << " package="

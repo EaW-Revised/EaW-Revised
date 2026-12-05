@@ -121,7 +121,7 @@ core::Result<std::uint8_t> find_static_collision(const std::vector<TrackedLeaf>&
 }
 
 core::Result<std::uint8_t> find_dual_collision(
-    const CollisionWorld& world, const SpaceLayer layer, const LinearQuery& query) {
+    const CollisionWorld& world, const SpaceLayer layer, const LinearQuery& query, const Fixed static_bonus) {
     Calc calc;
     PathSearchStats stats;
     Boxes boxes;

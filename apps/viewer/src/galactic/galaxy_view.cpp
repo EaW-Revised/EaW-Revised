@@ -553,6 +553,7 @@ bool PlanetCamera::zoom_in(const PlanetView& planet, const bool renderable, cons
     target_ = planet.position;
     radius_ = renderable ? focus_radius_factor * planet.scale : 0.0F; // WGUI-60: fixed radius factor times Scale_Factor.
     planet_ = planet.id;
+    battle_.reset(); // #9377: the player's own zoom takes the camera over from the conflict zoom-in
     state_ = CameraState::inward;
     ++zoom_flights_;
     alpha_ = 0.0F;
@@ -573,6 +574,7 @@ bool PlanetCamera::zoom_out(const ZoomGates gates) {
         state_ = CameraState::overview; // WGUI-61: reset does not clear target or alpha.
         return false;
     }
+    battle_.reset();
     state_ = CameraState::outward;
     ++zoom_flights_;
     alpha_ = 0.0F;
@@ -600,12 +602,44 @@ bool PlanetCamera::refocus(const PlanetView& planet, const bool renderable) {
     target_ = planet.position;
     radius_ = renderable ? focus_radius_factor * planet.scale : 0.0F; // WGUI-60: refocus uses the same Scale_Factor radius.
     planet_ = planet.id;
+    battle_.reset();
     state_ = CameraState::focused;
     alpha_ = 1.0F;
     return true;
 }
 
+float PlanetCamera::battle_progress(const float a) noexcept {
+    const float t = std::clamp(a, 0.0F, 1.0F);
+    return t <= 0.25F ? 1.6F * t : (-1.0F + 32.0F * t - 16.0F * t * t) / 15.0F;
+}
+
+bool PlanetCamera::begin_battle_zoom(const PlanetView& planet) {
+    if (state_ != CameraState::overview) return false;
+    BattleZoom zoom;
+    zoom.from = pose();
+    zoom.to = {planet.position.x, planet.position.y, scroll_.z};
+    battle_ = zoom;
+    ++zoom_flights_;
+    return true;
+}
+
+float PlanetCamera::battle_fade() const noexcept {
+    if (!battle_) return 0.0F;
+    const float duration = 0.75F * constants_.battle_fade_seconds;
+    const float start = constants_.battle_zoom_seconds - constants_.battle_fade_seconds;
+    if (!(duration > 0.0F) || battle_->elapsed_seconds < start) return 0.0F;
+    return std::clamp((battle_->elapsed_seconds - start) / duration, 0.0F, 1.0F);
+}
+
 void PlanetCamera::service(const std::uint64_t wall_milliseconds) {
+    if (battle_) {
+        if (!battle_->start) battle_->start = wall_milliseconds;
+        const auto elapsed = wall_milliseconds >= *battle_->start ? wall_milliseconds - *battle_->start : 0;
+        battle_->elapsed_seconds = static_cast<float>(elapsed) / 1000.0F;
+        battle_->progress_input = constants_.battle_zoom_seconds > 0.0F
+            ? std::clamp(battle_->elapsed_seconds / constants_.battle_zoom_seconds, 0.0F, 1.0F) : 1.0F;
+        return;
+    }
     if (state_ != CameraState::inward && state_ != CameraState::outward) return;
     if (!start_) start_ = wall_milliseconds;
     const auto elapsed = wall_milliseconds >= *start_ ? wall_milliseconds - *start_ : 0;
@@ -647,6 +681,14 @@ bool PlanetCamera::zoom_overview(const float direction) {
 }
 
 OrbitCamera PlanetCamera::pose() const {
+    if (battle_) {
+        // WGUI-129: remaining travel = initial distance x (1 - progress); position = target - remaining along the direction.
+        const float p = battle_progress(battle_->progress_input);
+        const auto& from = battle_->from;
+        return {lerp(from.target, battle_->to, p), from.yaw_degrees,
+                from.pitch_degrees + (0.25F * from.pitch_degrees - from.pitch_degrees) * p,
+                from.distance + (0.25F * from.distance - from.distance) * p};
+    }
     float blend = 0.0F;
     if (state_ == CameraState::focused) blend = 1.0F;
     else if (state_ == CameraState::inward || state_ == CameraState::outward) {

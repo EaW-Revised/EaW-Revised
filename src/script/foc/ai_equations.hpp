@@ -27,6 +27,9 @@ using Real = numeric::LuaNumber;
 // Single-precision + - * / of single operands equal to_single() of the binary64 result.
 [[nodiscard]] Real to_single(Real value) noexcept;
 [[nodiscard]] Real real(std::int64_t value) noexcept;
+[[nodiscard]] inline Real game_age(std::uint64_t frame, std::uint32_t logical_fps) noexcept {
+    return logical_fps ? to_single(real(static_cast<std::int64_t>(frame)) / real(logical_fps)) : Real{};
+}
 // The binary32 encoding of to_single(value), and its exact binary64 value back.
 [[nodiscard]] std::uint32_t binary32_bits(Real value) noexcept;
 [[nodiscard]] Real binary32_value(std::uint32_t bits) noexcept;

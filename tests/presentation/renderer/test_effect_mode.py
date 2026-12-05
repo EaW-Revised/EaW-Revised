@@ -154,6 +154,7 @@ class EffectModeStructure(unittest.TestCase):
 
     def test_adapter_uses_versioned_material_gate_and_one_conversion(self):
         adapter = (ROOT / "src/presentation/godot/particle_adapter.cpp").read_text(encoding="utf-8")
+        adapter += (ROOT / "src/presentation/godot/particle_program.cpp").read_text(encoding="utf-8")
         self.assertIn("validate_material(material)", adapter)
         self.assertIn("MaterialRoute::modern_spatial", adapter)
         self.assertIn("eawr_compile_probe", adapter)

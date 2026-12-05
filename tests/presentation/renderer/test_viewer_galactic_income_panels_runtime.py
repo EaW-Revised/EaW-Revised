@@ -136,6 +136,7 @@ class GalacticIncomePanelsRuntime(unittest.TestCase):
             self.assertEqual(int(total_row[1]), int(re.sub(r"\D", "", bar["income"])), (total_row, bar["income"]))
             self.assertTrue(all(indent == 0 for _label, _amount, indent, _gap in rows), "the faction panel is not indented")
         else:
+            self.assertFalse(total_row[1].startswith("+"), "a positive planetary total has no plus sign")
             listed = rows[:rows.index(total_row)]
             indents = [indent for _label, _amount, indent, _gap in listed]
             self.assertTrue(indents[:1] == [0] and all(indent == 1 for indent in indents[1:]),
@@ -156,6 +157,15 @@ class GalacticIncomePanelsRuntime(unittest.TestCase):
         chain = [str(workshop / item) for item in REMAKE_CHAIN]
         for width, height in SIZES:
             self.check("remake40", width, height, "GC_Full_Web_Way_Imperial", chain=chain)
+
+    @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires Remake 4.0")
+    def test_remake_missing_source_key_uses_object_text(self):
+        workshop = pathlib.Path(os.environ["EAWR_REMAKE_MOD_ROOT"]).parent
+        bar = self.run_viewer("remake-source", "Text_Day_Credits", 1600, 900,
+                              "GC_Mini_Web_Way_Imperial", chain=[str(workshop / "1770851727")])
+        labels = [row[0] for row in bar["hover_panel"]["rows"]]
+        self.assertIn("Commercial Trading Hub", labels)
+        self.assertNotIn("E_Trade_Hub", labels)
 
 
 if __name__ == "__main__":

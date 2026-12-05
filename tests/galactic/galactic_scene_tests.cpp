@@ -1,5 +1,6 @@
 #include "galactic/scene_content.hpp"
 #include "galactic/scene_refresh.hpp"
+#include "galactic/distance_fade.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/diagnostic.hpp"
@@ -189,7 +190,7 @@ void campaign_art_is_data_driven() {
       <Planet Name="Backdrop"><Behavior>IDLE</Behavior><Galactic_Position>0,0,0</Galactic_Position><Galactic_Model_Name>galaxy.alo</Galactic_Model_Name>
       <Scale_Factor>1</Scale_Factor><In_Background>Yes</In_Background><Loop_Idle_Anim_00>Yes</Loop_Idle_Anim_00></Planet>
       <Planet Name="Alpha"><Behavior>PLANET</Behavior><Galactic_Position>12,34,10</Galactic_Position><Galactic_Model_Name>Alpha</Galactic_Model_Name>
-      <Scale_Factor>2.5</Scale_Factor><Show_Name>Yes</Show_Name><Name_Adjust>1,2,3</Name_Adjust><Idle_Anim_00_Rate_Mod>2.5</Idle_Anim_00_Rate_Mod>
+      <Scale_Factor>2.5</Scale_Factor><Exclude_From_Distance_Fade>Yes</Exclude_From_Distance_Fade><Show_Name>Yes</Show_Name><Name_Adjust>1,2,3</Name_Adjust><Idle_Anim_00_Rate_Mod>2.5</Idle_Anim_00_Rate_Mod>
       <Special_Structures_Land>8</Special_Structures_Land><Max_Space_Base>4</Max_Space_Base>
       <Mouse_Collide_Override_Sphere_Radius>17</Mouse_Collide_Override_Sphere_Radius><Text_ID>ALPHA</Text_ID>
       <Planet_Ability_Name>BASE_NAME</Planet_Ability_Name><Planet_Ability_Description>BASE_DESCRIPTION</Planet_Ability_Description>
@@ -348,6 +349,8 @@ void campaign_art_is_data_driven() {
         && scene.snapshot.planets[2].ability.icon == "mod_bonus.tga");
     assert(scene.art.at(1).layer == SceneLayer::background);
     assert(scene.art.at(1).loop_idle);
+    // WGP-02b: the type flag that bypasses the distance fade is read from the data, and a variant inherits it.
+    assert(!scene.art.at(1).exclude_distance_fade && scene.art.at(2).exclude_distance_fade && scene.art.at(3).exclude_distance_fade);
     // Idle_Anim_00_Rate_Mod reaches the planet's idle clock: the authored 2.5 as the exact fraction 5/2, the variant inherits it,
     // and a planet that does not author it keeps rate 1.
     assert(scene.art.at(2).idle_rate == (presentation::animation::RateMod{5, 2}));
@@ -580,7 +583,56 @@ void retained_layer_refresh_work() {
     assert(refresh.begin_frame(true) == world);
 }
 
+// WGP-02b: the object distance fade. Half-extent length E, distance d from the eye to the object origin minus the camera's near depth:
+// smoothstep(0, E / 2, d) * 0.9 + 0.1.
+void galactic_distance_fade_rule() {
+    const Vec3 origin{0.0F, 40.0F, -28.0F};
+    const std::array<float, 3> half{1215.0F, 1215.0F, 1215.0F};
+    const float length = std::sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
+    // Up to and beyond the lower edge the fade holds its 0.1 floor; from half the extent outward it is 1.
+    assert(galactic_distance_fade({0.0F, 40.0F, 10.0F}, origin, 38.0F, half) == 0.1F);
+    assert(galactic_distance_fade({0.0F, 40.0F, 100000.0F}, origin, 10.0F, half) == 1.0F);
+    const Vec3 at_half{0.0F, 40.0F, -28.0F + 10.0F + 0.5F * length};
+    assert(std::abs(galactic_distance_fade(at_half, origin, 10.0F, half) - 1.0F) < 1.0e-5F);
+    // A quarter of the extent from the origin (d = E/4): t = 0.5, smoothstep 0.5, fade 0.55.
+    const Vec3 quarter{0.0F, 40.0F, -28.0F + 10.0F + 0.25F * length};
+    assert(std::abs(galactic_distance_fade(quarter, origin, 10.0F, half) - 0.55F) < 1.0e-4F);
+    // Overview-like (700 away) keeps most of the backdrop, a camera tens of units from the origin keeps a tenth.
+    const float overview = galactic_distance_fade({0.0F, -606.0F, 322.0F}, origin, 10.0F, half);
+    assert(overview > 0.6F && overview < 0.9F);
+    assert(galactic_distance_fade({0.0F, 20.0F, 17.0F}, origin, 10.0F, half) < 0.11F);
+    // Scope: the world scene (layer 0) uses the camera's own near depth, every nonworld layer the fixed 10 (WGP-01a), so a world object
+    // whose distance minus its near is within half its extent fades too.
+    assert(scene_near_plane(0, 1.0F) == 1.0F && scene_near_plane(1, 1.0F) == 10.0F && scene_near_plane(3, 99.0F) == 10.0F);
+    const std::array<float, 3> planet{2.0F, 2.0F, 2.0F}; // a planet-sized object, extent ~3.5
+    const Vec3 planet_origin{100.0F, 100.0F, 10.0F};
+    assert(galactic_distance_fade({100.0F, 100.0F, 11.5F}, planet_origin, scene_near_plane(0, 1.0F), planet) < 0.55F);
+    assert(galactic_distance_fade({100.0F, 100.0F, 40.0F}, planet_origin, scene_near_plane(0, 1.0F), planet) == 1.0F);
+    // Additive vs opaque: an additive surface takes the alpha as colour times alpha, a shield surface reads no light scale, an opaque
+    // surface of the background pass is left unfaded and an opaque surface elsewhere multiplies its alpha.
+    // The additive programs scale their colour by the fade through the light scale, the shield program through its own channel; every other surface (opaque, gloss, alpha, planet) blends it.
+    assert(distance_fade_surface_kind("MeshAdditive.fx") == DistanceFadeSurface::additive);
+    assert(distance_fade_surface_kind("MeshShield.fxo") == DistanceFadeSurface::shield);
+    assert(distance_fade_surface_kind("MeshGloss.fx") == DistanceFadeSurface::alpha);
+    assert(distance_fade_surface_kind("MeshAlpha.fx") == DistanceFadeSurface::alpha);
+    assert(distance_fade_surface_kind("Planet.fx") == DistanceFadeSurface::alpha);
+    // Transition: along a zoom path from the overview eye to the focused eye the fade falls monotonically with no pop (every 1/400 step
+    // changes it by less than 0.02).
+    float previous = galactic_distance_fade({0.0F, -606.0F, 322.0F}, origin, 10.0F, half);
+    for (int step = 1; step <= 400; ++step) {
+        const float t = static_cast<float>(step) / 400.0F;
+        const float smooth = t * t * (3.0F - 2.0F * t);
+        const Vec3 eye{0.0F, -606.0F + (20.0F + 606.0F) * smooth, 322.0F + (17.0F - 322.0F) * smooth};
+        const float now = galactic_distance_fade(eye, origin, 10.0F, half);
+        assert(now <= previous + 1.0e-6F && previous - now < 0.02F);
+        previous = now;
+    }
+    // A model without a finite extent is never faded.
+    assert(galactic_distance_fade({0.0F, 0.0F, 0.0F}, origin, 10.0F, {0.0F, 0.0F, 0.0F}) == 1.0F);
+}
+
 int main(int argc, char** argv) {
+    galactic_distance_fade_rule();
     retained_layer_refresh_work();
     if (argc > 1 && std::string_view(argv[1]) == "--stock-colours") {
         try { return stock_faction_colours(); }

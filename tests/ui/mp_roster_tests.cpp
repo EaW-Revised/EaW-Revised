@@ -3,6 +3,7 @@
 
 #include "eawr/data/xml.hpp"
 #include "eawr/presentation/ui/mp_roster.hpp"
+#include "eawr/presentation/ui/compact_player_roster.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "ui_test_support.hpp"
 #include "../support/runtime_path.hpp"
@@ -274,6 +275,49 @@ void test_the_shipped_file() {
     expect(result.value && *result.value == expected, "the shipped file states the built-in defaults plus its Back_Component");
 }
 
+void test_compact_widths() {
+    using eawr::presentation::ui::CompactPlayerRow;
+    std::array<CompactPlayerRow, 2> rows{};
+    rows[0].columns = {"Ada", "", "Team 1", "You", ""};
+    rows[1].columns = {"Longer name", "Faction", "Team 2", "", ""};
+    const auto measure = [](const std::string& value) { return static_cast<float>(value.size()); };
+    auto widths = eawr::presentation::ui::compact_player_widths(std::span<const CompactPlayerRow>(rows), measure);
+    expect(widths[0] == 11 && widths[1] == 7 && widths[4] == 0, "columns fit the longest content and omit absent ping");
+    rows[1].columns[4] = "42 ms";
+    widths = eawr::presentation::ui::compact_player_widths(std::span<const CompactPlayerRow>(rows), measure);
+    expect(widths[4] == 5, "a measured ping creates only its content width");
+}
+
+void test_start_factions() {
+    struct Player { tactical::Player player{}; std::string faction; bool lobby{}; };
+    std::vector<roster::Row> rows(4);
+    rows[0].player = 1; rows[1].player = 2; rows[2].player = 3;
+    rows[3].player = 1; rows[3].spectator = true;
+    rows[1].faction = "stale";
+    std::vector<Player> start(2);
+    start[0].player.player_id = 1; start[0].faction = "FactionA"; start[0].lobby = true;
+    start[1].player.player_id = 2; start[1].faction = "FactionB"; start[1].lobby = true;
+    start.push_back({}); start.back().player.player_id = 3; start.back().faction = "Neutral";
+    roster::apply_start_factions(rows, start);
+    expect(rows[0].faction == "FactionA" && rows[1].faction == "FactionB" && rows[2].faction.empty() && rows[3].faction.empty(),
+        "battle start supplies human factions by player and leaves unknown seats and spectators alone");
+}
+
+void test_battle_visibility() {
+    namespace ui = eawr::presentation::ui;
+    expect(!ui::player_roster_available(false, false, true), "single-player space and land have no match roster");
+    expect(ui::player_roster_available(true, false, true), "multiplayer skirmish space and land allow the roster");
+    expect(ui::player_roster_available(false, true, true), "multiplayer campaign space and land allow the roster");
+    expect(!ui::player_roster_available(true, false, false), "a missing skin disables the roster");
+    auto view = ui::PlayerRosterView::hidden;
+    view = ui::advance_player_roster(view, 1);
+    expect(view == ui::PlayerRosterView::full, "the first press opens the full list");
+    view = ui::advance_player_roster(view, 1);
+    expect(view == ui::PlayerRosterView::compact, "the second press opens the compact list");
+    view = ui::advance_player_roster(view, 1);
+    expect(view == ui::PlayerRosterView::hidden, "the third press hides the list");
+}
+
 } // namespace
 
 int main() {
@@ -288,6 +332,9 @@ int main() {
     test_layout();
     test_layers();
     test_the_shipped_file();
+    test_compact_widths();
+    test_battle_visibility();
+    test_start_factions();
     eawr::testing::remove_temp_directory(scratch_root());
     if (eawr::test::ui::failures() != 0) {
         std::cerr << eawr::test::ui::failures() << " mp roster check(s) failed\n";

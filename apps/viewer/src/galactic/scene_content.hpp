@@ -43,6 +43,8 @@ struct PlanetArt final {
     std::string idle_animation;
     std::string land_tactical_map;
     bool loop_idle{};
+    // Exclude_From_Distance_Fade: the type bypasses the object distance fade of WGP-02b.
+    bool exclude_distance_fade{};
     // Idle_Anim_00_Rate_Mod: the planet's idle clip plays at this rate (1 when absent or when the authored text is refused).
     presentation::animation::RateMod idle_rate{};
     bool show_name{};
@@ -93,7 +95,7 @@ struct ProductionArt final {
     // readers that need the key itself (battle summary WBF-45/46) use this.
     std::string text_id;
     // #9399: the text key the income hover panels list this type's income under: the first Planet_Income_Bonus_Ability's
-    // Specific_Mod_Source_Text. Empty when the type authors none (the retail panel then prints its missing-text marker).
+    // Specific_Mod_Source_Text. Empty when the type authors none; the hover panel then uses text_id.
     std::string income_source_text_id;
     // Tactical_Health: ranks the best ship of a fleet stack icon (GHUDL-16).
     std::optional<float> max_health;

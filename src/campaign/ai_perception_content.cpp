@@ -1,4 +1,5 @@
 #include "eawr/campaign/ai_perception_content.hpp"
+#include "eawr/campaign/starting_forces.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/data/retail_values.hpp"
@@ -38,6 +39,10 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
     using Result = core::Result<std::shared_ptr<const ai::GalacticPerceptionSetup>>;
     try {
         auto out = std::make_shared<ai::GalacticPerceptionSetup>();
+        const auto relations = required(prepare_initial_campaign_relations(data, plan.player_bindings()));
+        out->enemy_relations.emplace();
+        for (const auto& relation : relations.placement)
+            out->enemy_relations->push_back({relation.player, relation.other, relation.enemy});
         const auto* campaign = data.campaign(plan.campaign_name());
         if (!campaign) throw std::runtime_error("stock perception campaign unavailable");
         out->is_story_campaign = campaign->is_story_campaign.value_or(false); // WGS-10 / WGA-423.

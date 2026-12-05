@@ -66,6 +66,18 @@ struct ObjectTurnUse {
     friend bool operator==(const ObjectTurnUse&, const ObjectTurnUse&) = default;
 };
 
+inline constexpr auto object_turn_reset_all_counters = static_cast<AbilityAction>(5);
+
+[[nodiscard]] constexpr bool valid_object_turn_use(const ObjectTurnUse& use) noexcept {
+    if (use.unit == invalid_entity_id) return false;
+    if (use.action == object_turn_reset_all_counters)
+        return use.ability == AbilityKind::none && use.target == invalid_entity_id && !use.position;
+    return use.ability != AbilityKind::none
+        && static_cast<std::uint8_t>(use.ability) <= static_cast<std::uint8_t>(AbilityKind::lucky_shot)
+        && static_cast<std::uint8_t>(use.action) >= static_cast<std::uint8_t>(AbilityAction::activate)
+        && static_cast<std::uint8_t>(use.action) <= static_cast<std::uint8_t>(AbilityAction::autofire_off);
+}
+
 // The replay form of a use: the tick that applied it. Replays carry them in strictly increasing
 // (tick, unit, sequence) order, so a replay without a provider applies the same uses at the same seam.
 struct ObjectTurnRecord {

@@ -304,6 +304,10 @@ constexpr std::string_view constants_xml = R"xml(<GameConstants>
   <SpacePathFailureMaxExpansionsCoefficient> 1.7 </SpacePathFailureMaxExpansionsCoefficient>
   <SpacePathFailureRotationExpansionIncrement> .5 </SpacePathFailureRotationExpansionIncrement>
   <SpacePathFailureForwardExpansionIncrement> .5 </SpacePathFailureForwardExpansionIncrement>
+  <SpacePathfindFrameDelayDelta> 2 </SpacePathfindFrameDelayDelta>
+  <SpaceStaticObstacleAvoidanceBonusDistance> 0 </SpaceStaticObstacleAvoidanceBonusDistance>
+  <MinimumStoppedVsStoppedOverlapCoefficient> .15 </MinimumStoppedVsStoppedOverlapCoefficient>
+  <CloseEnoughAngleForMoveStart> 180 </CloseEnoughAngleForMoveStart>
   <SpacePathfindMaxExpansions> 3500 </SpacePathfindMaxExpansions>
   <SpacePathingTries> 6 </SpacePathingTries>
   <SpaceObjectTrackingInterval> 90 </SpaceObjectTrackingInterval>

@@ -334,12 +334,23 @@ std::optional<Real> GalacticWorld::force_token(const GalacticQueryKey& key, Read
     }
     if (key.tokens.size() != 3 || (key.tokens.front() != "VARIABLE_TARGET" && key.tokens.front() != "GAME")) return {};
     const bool friendly = key.tokens[1] == "FRIENDLYFORCE";
-    const auto matches = [&](tactical::PlayerId owner) {
+    const auto* enemy_relations = bound().snapshot_->production() && bound().snapshot_->production()->nested_creation
+        ? &bound().snapshot_->production()->nested_creation->relations
+        : setup_.enemy_relations ? &*setup_.enemy_relations : nullptr;
+    const auto matches = [&](tactical::PlayerId owner) -> std::optional<bool> {
         if (!player(owner)) return false;
+        if (!friendly) {
+            if (!enemy_relations) return {};
+            const auto relation = std::find_if(enemy_relations->begin(), enemy_relations->end(), [&](const auto& row) {
+                return row.player == key.player && row.other == owner;
+            });
+            if (relation == enemy_relations->end()) return {};
+            return relation->enemy;
+        }
         if (bound().snapshot_->control()) for (const auto& relation : bound().snapshot_->control()->relations) if (relation.player == key.player && relation.other == owner)
-            return friendly ? relation.allied : !relation.allied;
-        return friendly ? allied(key.player, owner) : !allied(key.player, owner);
-    }; // WGA-181: copied explicit relation; typed team fixture otherwise
+            return relation.allied;
+        return allied(key.player, owner);
+    }; // WGA-181 / WGS-89: directed enemy relation; never infer it from alliance.
     const auto mask = category(key.bindings);
     const bool space = token.find("SPACE") != std::string::npos;
     const bool starbase = token == "STARBASETOTALUNNORMALIZED";
@@ -347,21 +358,23 @@ std::optional<Real> GalacticWorld::force_token(const GalacticQueryKey& key, Read
         if (!row.forces_available) return {};
         Real result{};
         const auto& forces = starbase ? row.starbase : space ? row.space : row.ground;
-        for (const auto& force : forces) if (matches(force.owner) && (starbase || (force.categories & mask) != 0)) result += force.power;
+        for (const auto& force : forces) {
+            const auto match = matches(force.owner); if (!match) return {};
+            if (*match && (starbase || (force.categories & mask) != 0)) result += force.power;
+        }
         if (!friendly && !space && !starbase && Real{} < result) {
             if (row.facts.indigenous_potential) {
                 // WGA-273/274: authored type qualifies once if any explicitly
                 // enemy player has an affiliated faction; neutral is not !ally.
                 for (const auto& potential : *row.facts.indigenous_potential) {
-                    if (!bound().snapshot_->production() || !bound().snapshot_->production()->nested_creation) return {};
-                    const auto& relations = bound().snapshot_->production()->nested_creation->relations;
                     bool enemy{};
                     for (const auto affiliation : potential.affiliations) {
                         if (!player(affiliation)) return {};
-                        const auto relation = std::find_if(relations.begin(), relations.end(), [&](const auto& candidate) {
-                            return candidate.player == key.player && candidate.other == affiliation;
+                        if (!enemy_relations) return {};
+                        const auto relation = std::find_if(enemy_relations->begin(), enemy_relations->end(), [&](const auto& row) {
+                            return row.player == key.player && row.other == affiliation;
                         });
-                        if (relation == relations.end()) return {};
+                        if (relation == enemy_relations->end()) return {};
                         enemy = enemy || relation->enemy;
                     }
                     if (enemy && (potential.categories & mask) != 0) result += to_single(potential.power);
@@ -381,9 +394,45 @@ std::optional<Real> GalacticWorld::force_token(const GalacticQueryKey& key, Read
         return total; // WGA-189
     }
     if (!at) return {};
+    if (token == "GROUNDBASETOTALUNNORMALIZED") { // WGA-505
+        const auto* control = bound().snapshot_->control();
+        if (!control) return {};
+        const auto state = std::find_if(control->state.begin(), control->state.end(),
+            [&](const auto& row) { return row.planet == at->planet.id; });
+        if (state == control->state.end()) return {};
+        const auto match = matches(state->current_player); if (!match) return {};
+        if (!*match) return Real{};
+        if (!at->production) return {};
+        const auto surface = std::find_if(control->planets.begin(), control->planets.end(),
+            [&](const auto& row) { return row.planet == at->planet.id; });
+        if (surface == control->planets.end()) return {};
+        const auto power = [&](tactical::TypeId id) -> std::optional<Real> {
+            const auto found = std::lower_bound(setup_.force_types.begin(), setup_.force_types.end(), id,
+                [](const auto& row, auto type) { return row.type < type; });
+            if (found == setup_.force_types.end() || found->type != id) return {};
+            return to_single(found->power);
+        };
+        Real result{}, built{};
+        for (const auto& object : at->production->objects)
+            if (object.domain == galactic::ProductionDomain::ground && object.kind == galactic::ProductionKind::structure) {
+                const auto value = power(object.type); if (!value) return {};
+                result += *value;
+            }
+        for (const auto& record : surface->built_structures) {
+            const auto found = std::lower_bound(setup_.force_types.begin(), setup_.force_types.end(), record.type,
+                [](const auto& row, auto type) { return row.type < type; });
+            if (found == setup_.force_types.end() || found->type != record.type) return {};
+            if (!found->categories) continue;
+            const auto value = power(record.type); if (!value) return {};
+            built = to_single(built + *value);
+        }
+        return result + built;
+    }
     if (token == "HASSPACEFORCE" || token == "HASGROUNDFORCE") {
         const auto& owners = space ? at->space_presence : at->ground_presence;
-        for (const auto owner : owners) if (matches(owner)) {
+        for (const auto owner : owners) {
+            const auto match = matches(owner); if (!match) return {};
+            if (!*match) continue;
             if (!has_parameter(key.bindings, "PARAMETER_FACTION")) return real(1);
             const auto* who = player(owner); if (who && text_match(key.bindings, "PARAMETER_FACTION", who->faction)) return real(1);
         }
@@ -399,7 +448,9 @@ std::optional<Real> GalacticWorld::force_token(const GalacticQueryKey& key, Read
         if (names.size() + categories.size() == 0 || names.size() + categories.size() > 32) return {};
         std::uint32_t bits{};
         const auto& units = space ? at->space_units : at->ground_units;
-        for (const auto& unit : units) if (matches(unit.owner)) {
+        for (const auto& unit : units) {
+            const auto match = matches(unit.owner); if (!match) return {};
+            if (!*match) continue;
             const auto found = std::lower_bound(setup_.types.begin(), setup_.types.end(), unit.type, [](const auto& row, auto id) { return row.type_id < id; });
             if (found == setup_.types.end() || found->type_id != unit.type) return {};
             for (std::size_t i = 0; i < names.size(); ++i) if (upper_case(found->name) == names[i]) { bits |= std::uint32_t{1} << i; break; }

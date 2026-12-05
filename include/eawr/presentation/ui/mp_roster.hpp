@@ -4,6 +4,7 @@
 #include "eawr/sim/tactical/snapshot.hpp"
 
 #include <cstdint>
+#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -52,8 +53,24 @@ struct Row final {
     Link link{Link::connected};
     std::optional<double> ping_ms;       // nullopt: unknown
     std::optional<std::int64_t> credits; // only for allies, only in skirmish (display filter)
+    std::optional<std::array<std::uint8_t, 3>> colour;
+    bool host{};
+    bool ai{};
+    std::uint32_t seat_id{}; // campaign seat identity, zero when unavailable
     friend bool operator==(const Row&, const Row&) = default;
 };
+
+// The battle start is the authoritative faction assignment for each tactical player.
+// Lobby selections may be absent or stale by the time the battle is running.
+template <class Players>
+void apply_start_factions(std::span<Row> rows, const Players& players) {
+    for (auto& row : rows)
+        if (!row.spectator) for (const auto& player : players)
+            if (player.lobby && player.player.player_id == row.player && !player.faction.empty()) {
+                row.faction = player.faction;
+                break;
+            }
+}
 
 // The snapshot-side facts the model reads. The caller owns the spans for the duration of the call.
 struct Input final {

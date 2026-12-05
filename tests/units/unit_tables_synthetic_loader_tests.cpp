@@ -28,6 +28,49 @@
 namespace unit_tables_test_support {
 namespace {
 
+void dummy_freestore_metadata() {
+    for (const bool team_dummy : {false, true}) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const auto add = [&](const std::string_view opening, const std::string_view tags) {
+            const auto at = xml.find(opening);
+            expect(at != std::string::npos, "DCL-01: dummy fixture names an existing type");
+            if (at != std::string::npos) xml.insert(at + opening.size(), tags);
+        };
+        add("<SpaceUnit Name=\"Test_Frigate\">", "<Is_Dummy>Yes</Is_Dummy>");
+        add("<Squadron Name=\"Test_Squadron\">", "<Is_Dummy>Yes</Is_Dummy>");
+        if (team_dummy) add("<Container Name=\"Team\">", "<Is_Dummy>Yes</Is_Dummy>");
+        add("<Container Name=\"Test_Pair_Base_Container\">", "<Is_Dummy>Yes</Is_Dummy>");
+        if (team_dummy) add("<Container Name=\"Test_Pair_Container\">", "<Is_Dummy>No</Is_Dummy>");
+        write_fixture(tree.root, xml);
+        const auto loaded = load(tree.root, models(-40.0F));
+        expect(loaded.tables.has_value(), "DCL-01: dummy metadata fixture loads");
+        if (!loaded.tables) continue;
+        const auto setup = eawr::skirmish::ai_setup({}, {}, *loaded.tables);
+        for (const auto& [name, expected] : std::array{
+                std::pair{"Test_Frigate", true}, std::pair{"Test_Fighter", false},
+                std::pair{"Test_Squadron", team_dummy}, std::pair{"Test_Squadron_Pair", !team_dummy}}) {
+            const auto* type = loaded.tables->find(name);
+            const auto ai_type = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+                [&](const auto& row) { return row.type_id == eawr::skirmish::type_id(name); });
+            expect(type && type->ai_dummy == expected && ai_type != setup.content.types.end() && ai_type->dummy == expected,
+                "DCL-01: physical/default and runtime-container inheritance/override metadata reaches AI");
+        }
+        auto cleared = *loaded.tables;
+        for (auto& unit : cleared.units) unit.ai_dummy = false;
+        expect(eawr::units::content_identity(cleared) != eawr::units::content_identity(*loaded.tables),
+            "DCL-01: a moving dummy ship changes bound content identity");
+        for (auto& unit : cleared.units) {
+            unit.movement.max_speed.reset();
+            if (unit.kind == UnitKind::squadron) unit.kind = UnitKind::ship;
+        }
+        auto inactive = cleared;
+        for (auto& unit : inactive.units) unit.ai_dummy = true;
+        expect(eawr::units::content_identity(cleared) == eawr::units::content_identity(inactive),
+            "DCL-01: a flag on types already excluded from freestore adds no identity domain");
+    }
+}
+
 void template_durability_tables() {
     // SG-CLS-02: a mod label does not interrupt inherited body health or armor.
     for (const bool override_values : {false, true}) {
@@ -690,6 +733,7 @@ void duplicate_hangar_starting_counts() {
 }
 
 void synthetic_tables() {
+    dummy_freestore_metadata();
     space_body_collision_bound_tables();
     space_ai_class_consumers();
     space_bribe_and_sale_class_consumers();
@@ -2328,7 +2372,7 @@ void synthetic_tables() {
                "the object weapon scatters by Targeting_Fire_Inaccuracy, not the unit's Fire_Inaccuracy_Distance (DG-24)");
     }
 
-    expect(tables.constants.scalars.size() == 51, "every required combat scalar has a row");
+    expect(tables.constants.scalars.size() == 53, "every required combat scalar has a row");
     for (const auto& constant : tables.constants.scalars) {
         // Diminishing_Firepower is a list: it keeps its text (#74).
         expect(constant.value.has_value() || constant.tag == "Diminishing_Firepower", constant.tag);
@@ -2727,6 +2771,56 @@ void synthetic_tables() {
             if (const auto rebound = eawr::units::motion_table(*reloaded.tables)) got = rebound.value().rules.max_waypoints;
         }
         expect(got == capacity, std::string{"HCB-58: authored text '"} + text + "' loads as the retail unsigned queue capacity");
+    }
+    // HC-01: stock and mod GameConstants reach both space consumers; omission uses the debug-build initializer.
+    for (const auto& [delay, bonus, expected_delay, expected_bonus] : {
+             std::tuple{"2", "0", 2U, "0"}, std::tuple{"7", "13.5", 7U, "13.5"},
+             std::tuple{"", "", 2U, "50"}}) {
+        TempTree tree;
+        write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto path = tree.root / "XML" / "GameConstants.xml";
+        std::ifstream in(path, std::ios::binary);
+        std::string xml{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        in.close();
+        for (const auto& [tag, value] : {std::pair{"SpacePathfindFrameDelayDelta", delay},
+                                         std::pair{"SpaceStaticObstacleAvoidanceBonusDistance", bonus}}) {
+            const std::string start = std::string("<") + tag + ">";
+            const std::string end = std::string("</") + tag + ">";
+            const auto first = xml.find(start), last = xml.find(end, first);
+            if (first == std::string::npos || last == std::string::npos) continue;
+            xml.replace(first, last + end.size() - first, *value ? start + value + end : "");
+        }
+        { std::ofstream out(path, std::ios::binary | std::ios::trunc); out << xml; }
+        const auto loaded = load(tree.root, models(-40.0F));
+        const auto bound = loaded.tables ? eawr::units::motion_table(*loaded.tables)
+                                         : eawr::units::motion_table(eawr::units::UnitTables{});
+        expect(loaded.tables && bound && bound.value().avoidance
+            && bound.value().avoidance->pathfind_frame_delay == expected_delay
+            && bound.value().avoidance->static_obstacle_bonus == Fixed::from_decimal(expected_bonus).value(),
+            "HC-01: authored or absent space constants bind the effective rules");
+    }
+    // HC-01: the land tags survive the XML loader, including a mod override.
+    for (const auto& [overlap, angle] : {std::pair{".15", "180"}, std::pair{"1", "90"}}) {
+        TempTree tree; write_fixture(tree.root, units_xml("3600", "Unit_Select_Test"));
+        const auto path = tree.root / "XML" / "GameConstants.xml";
+        std::ifstream in(path, std::ios::binary);
+        std::string xml{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()}; in.close();
+        for (const auto& [tag, value] : {std::pair{"MinimumStoppedVsStoppedOverlapCoefficient", overlap},
+                                         std::pair{"CloseEnoughAngleForMoveStart", angle}}) {
+            const std::string start = std::string("<") + tag + ">", end = std::string("</") + tag + ">";
+            const auto first = xml.find(start), last = xml.find(end, first);
+            if (first != std::string::npos && last != std::string::npos)
+                xml.replace(first, last + end.size() - first, start + value + end);
+        }
+        { std::ofstream out(path, std::ios::binary | std::ios::trunc); out << xml; }
+        const auto loaded = load(tree.root, models(-40.0F), "Normal_Default", eawr::sim::tactical::BattleDomain::land);
+        for (const auto& [tag, value] : {std::pair{"MinimumStoppedVsStoppedOverlapCoefficient", overlap},
+                                         std::pair{"CloseEnoughAngleForMoveStart", angle}}) {
+            bool found = false;
+            if (loaded.tables) for (const auto& row : loaded.tables->constants.scalars)
+                if (row.tag == tag && row.value == Fixed::from_decimal(value).value()) found = true;
+            expect(found, std::string("HC-01: land XML constant ") + tag);
+        }
     }
     // Zero wait legs remain valid; negative values degrade with a note.
     for (const auto& [frames, cost, valid] : {std::tuple{"0", "0.0", true}, std::tuple{"0", "0.8", true},

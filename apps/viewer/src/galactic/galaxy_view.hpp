@@ -223,6 +223,9 @@ struct CameraConstants final {
     float focused_pullback{3.0F};
     Vec3 focused_offset{0.0F, 0.0F, 1.05F};
     float zoom_seconds{0.65F};
+    // WGUI-129: GMC_Battle_Zoom_Time / GMC_Battle_Fade_Time, the conflict zoom-in's own scroll (loaded from GameConstants).
+    float battle_zoom_seconds{1.0F};
+    float battle_fade_seconds{0.5F};
     float focused_light{0.5F};
     Vec3 out_angles{0.0F, 160.0F, 58.0F};
     Vec3 in_angles{0.0F, 235.0F, 18.0F};
@@ -260,6 +263,18 @@ public:
     bool toggle(const PlanetView& planet, bool renderable, ZoomGates gates = {});
     bool refocus(const PlanetView& planet, bool renderable);
     void service(std::uint64_t wall_milliseconds);
+    // #9377 / WGUI-129: the conflict zoom-in. A separate scroll from the ordinary planet flight (overview only): position
+    // moves to the planet, pullback and pitch to 0.25x their start, along WGUI-129's progress curve over
+    // GMC_Battle_Zoom_Time. It holds its end pose until end_battle_zoom(). False when the camera is not in the overview.
+    bool begin_battle_zoom(const PlanetView& planet);
+    void end_battle_zoom() noexcept { battle_.reset(); }
+    [[nodiscard]] bool battle_zoom_active() const noexcept { return battle_.has_value(); }
+    [[nodiscard]] bool battle_zoom_done() const noexcept { return battle_ && battle_->progress_input >= 1.0F; }
+    // WGUI-129: the fade starts when elapsed + GMC_Battle_Fade_Time reaches the zoom time and lasts 0.75x the fade time.
+    // Returns the fade amount 0..1 (0 before it starts or without a battle zoom).
+    [[nodiscard]] float battle_fade() const noexcept;
+    // WGUI-129 progress for the normalised time a in [0,1]: 1.6a through a=0.25, then (-1+32a-16a^2)/15.
+    [[nodiscard]] static float battle_progress(float a) noexcept;
     // #5601/#5617: Ctrl+middle-drag tilt. Fractional viewport motion (dragging down raises the pitch, inverted by
     // #5617); overview only; the resulting overview pitch is clamped to orbit_min_pitch..orbit_max_pitch and fades
     // out in the focused planet view.
@@ -300,6 +315,14 @@ private:
     float yaw_offset_{};
     float overview_zoom_{1.0F};
     std::uint64_t zoom_flights_{};
+    struct BattleZoom final {
+        OrbitCamera from;
+        Vec3 to;
+        std::optional<std::uint64_t> start;
+        float progress_input{};  // a: elapsed / GMC_Battle_Zoom_Time, clamped
+        float elapsed_seconds{};
+    };
+    std::optional<BattleZoom> battle_;
 };
 
 // WGUI-90: centred radar-local coordinates, independent of camera bounds.

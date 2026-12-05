@@ -170,6 +170,8 @@ enum class OrderKind : std::uint8_t {
     script_targeting_set = 47, // Lua Set_Targeting_Priorities(set): replay opcode 54, no unit order.
     script_garrison_spawn = 48, // Lua Set_Garrison_Spawn(flag): replay opcode 56, no unit order.
     battle_cheat = 49, // debug console battle verbs (ObjectsDamaged, CeaseFire, Victory, endgame, removeunit): replay opcode 57.
+    script_face_immediate = 53, // Lua Face_Immediate: replay opcode 61; 50-52 reserved by another change.
+    script_reset_ability_counter = 54, // Lua Reset_Ability_Counter: replay opcode 62.
 };
 
 // The order a unit last accepted: a move or face keeps its point in `destination`, an attack its
@@ -621,6 +623,15 @@ struct ScriptTeleportPositionPayload {
     friend constexpr bool operator==(const ScriptTeleportPositionPayload&, const ScriptTeleportPositionPayload&) noexcept = default;
 };
 
+struct ScriptFaceImmediatePayload {
+    math::Vec3 position{};
+    friend constexpr bool operator==(const ScriptFaceImmediatePayload&, const ScriptFaceImmediatePayload&) noexcept = default;
+};
+
+struct ScriptResetAbilityCounterPayload {
+    friend constexpr bool operator==(const ScriptResetAbilityCounterPayload&, const ScriptResetAbilityCounterPayload&) noexcept = default;
+};
+
 // Lua `Hide(flag)`: hides or shows each listed unit's model and attached sound. A presentation flag only.
 struct ScriptHidePayload {
     bool hidden{};
@@ -714,7 +725,7 @@ struct BattleCheatPayload {
 using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, DamagePayload, FacePayload,
     AttackMovePayload, GuardPayload, AbilityPayload, BuyPayload, CancelPayload, ReinforcePayload, PadBuildPayload,
     CreditGrantPayload, QuitPayload, PadSellPayload, AreaAbilityPayload, ManualTargetPayload, RevealAllPayload,
-    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload>;
+    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload>;
 
 // Whether a command acts on the issuer's economy (#530) rather than on units.
 [[nodiscard]] constexpr bool economy_command(const CommandPayload& payload) noexcept {
@@ -734,7 +745,8 @@ using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, Dam
         || std::holds_alternative<ScriptCreateObjectPayload>(payload) || std::holds_alternative<ScriptDespawnPayload>(payload)
         || std::holds_alternative<DamagePayload>(payload) || std::holds_alternative<ScriptInvulnerablePayload>(payload)
         || std::holds_alternative<ScriptChangeOwnerPayload>(payload) || std::holds_alternative<ScriptTeleportPayload>(payload)
-        || std::holds_alternative<ScriptTeleportPositionPayload>(payload) || std::holds_alternative<BattleCheatPayload>(payload);
+        || std::holds_alternative<ScriptTeleportPositionPayload>(payload) || std::holds_alternative<BattleCheatPayload>(payload)
+        || std::holds_alternative<ScriptFaceImmediatePayload>(payload);
 }
 
 // What a battle's debug commands (DC-4 #8372) amount to: read off the commands the battle has executed, never stored as
@@ -784,6 +796,8 @@ struct PlayerCommand {
     if (std::holds_alternative<ScriptGarrisonSpawnPayload>(payload)) return OrderKind::script_garrison_spawn;
     if (std::holds_alternative<ScriptChangeOwnerPayload>(payload)) return OrderKind::script_change_owner;
     if (std::holds_alternative<ScriptTeleportPositionPayload>(payload)) return OrderKind::script_teleport_position;
+    if (std::holds_alternative<ScriptFaceImmediatePayload>(payload)) return OrderKind::script_face_immediate;
+    if (std::holds_alternative<ScriptResetAbilityCounterPayload>(payload)) return OrderKind::script_reset_ability_counter;
     if (std::holds_alternative<ScriptHidePayload>(payload)) return OrderKind::script_hide;
     if (std::holds_alternative<ScriptHyperspaceInPayload>(payload)) return OrderKind::script_hyperspace_in;
     if (std::holds_alternative<ScriptSelectablePayload>(payload)) return OrderKind::script_selectable;

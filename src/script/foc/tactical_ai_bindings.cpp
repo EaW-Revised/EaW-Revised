@@ -150,7 +150,7 @@ core::Result<ValueList> find_nearest(const Host& host, BindingContext& context, 
         }
     }
     if (host.in_object_turn && player_filter)
-        return fail("object turn dynamic-read tripwire: Find_Nearest raw fog");
+        return fail_turn_read("object turn dynamic-read tripwire: Find_Nearest raw fog");
     const ViewUnit* nearest = nullptr;
     std::optional<math::Fixed> best;
     for (const ViewPlayer& player : host.view->players) {
@@ -271,8 +271,9 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         // Dynamic manager/parent queries still depend on a completed barrier.
         // Fail before entering their transitive world/snapshot readers in a turn.
         if (name == "EvaluatePerception" || name == "Evaluate_In_Galactic_Context") {
-            binding = [host, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
-                if (host->in_object_turn) return fail("object turn dynamic-read tripwire: " + name);
+            binding = [host, tactical_world_queries, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
+                if (host->in_object_turn && (name != "Evaluate_In_Galactic_Context" || !tactical_world_queries || host->setup.perception.campaign_game))
+                    return fail_turn_read("object turn dynamic-read tripwire: " + name);
                 return call(context, arguments);
             };
         }
@@ -356,6 +357,13 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const auto domain = host->world != nullptr ? host->world->domain() : tactical::BattleDomain::space;
         return one(Value::text(domain == tactical::BattleDomain::land ? "Land" : "Space"));
     });
+    // L-51: a tactical battle is a campaign game only when it has a galactic parent.
+    const auto add_tactical = [&](std::string_view name, Binding binding) {
+        if (tactical_world_queries) add(name, std::move(binding));
+    };
+    add_tactical("Is_Campaign_Game", [host](BindingContext&, const ValueList&) {
+        return one(boolean(host->setup.perception.campaign_game));
+    });
     add("Find_Nearest", [host](BindingContext& context, const ValueList& arguments) { return find_nearest(*host, context, arguments); });
     // legacy #1713 (RGC-119): the first live object whose current type is the named one, any owner. The view lists
     // objects in ascending identity (creation order; the retail active-object order is unverified), so the first match
@@ -371,13 +379,18 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
         return evaluate_perception(*host, context, arguments);
     });
     // WGA-80/81: preserve skirmish bindings when no real parent was supplied.
-    if (host->setup.evaluate_in_galactic_context) {
-        add("Evaluate_In_Galactic_Context", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    if (tactical_world_queries || host->setup.evaluate_in_galactic_context) {
+        add("Evaluate_In_Galactic_Context", [host, tactical_world_queries](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+            if (tactical_world_queries && !host->setup.perception.campaign_game) {
+                context.report(authoritative::codes::script_warning,
+                    "Evaluate_In_Galactic_Context is only available in tactical games spawned from campaign mode");
+                return none();
+            }
             if (arguments.size() != 2 || as_text(arguments[0]) == nullptr)
                 return fail("Evaluate_In_Galactic_Context expects an equation name and player");
             const auto* player = as_handle(arguments[1], handle_player);
             if (!player) return fail("Evaluate_In_Galactic_Context: parameter 2 is not a player");
-            const auto value = host->setup.perception.campaign_game
+            const auto value = host->setup.perception.campaign_game && host->setup.evaluate_in_galactic_context
                 ? host->setup.evaluate_in_galactic_context(*as_text(arguments[0]), static_cast<tactical::PlayerId>(player->id))
                 : std::nullopt;
             if (!value) {
@@ -510,7 +523,7 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
 void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors, bool install_type_lists) {
     const auto guard_dynamic_read = [host](std::string_view name, Binding binding) -> Binding {
         return [host, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
-            if (host->in_object_turn) return fail("object turn dynamic-read tripwire: " + name);
+            if (host->in_object_turn) return fail_turn_read("object turn dynamic-read tripwire: " + name);
             return call(context, arguments);
         };
     };
@@ -1520,7 +1533,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (amount.value().raw() < 0) {
             // WGA-100: a negative amount is a debit with no affordability test, floored at zero credits.
             // Ordered command resolution clamps this request against earlier barrier wallet changes.
-            if (host->in_object_turn) return fail("object turn dynamic-read tripwire: Give_Money");
+            if (host->in_object_turn) return fail_turn_read("object turn dynamic-read tripwire: Give_Money");
             context.issue_command(std::string(pending_debit), {number(LuaNumber(static_cast<std::int64_t>(player))),
                 handle(handle_game_object, 0), arguments[1]});
             return none();

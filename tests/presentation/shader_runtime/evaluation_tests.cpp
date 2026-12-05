@@ -202,6 +202,46 @@ void state_only_engine_parameter() {
     f.effect.types[0].semantic = "UNKNOWN_SCENE_INPUT";
     check(!eval::prepare(f.effect, f.program, normalized.value()), "unknown terminal semantic refuses rather than freezing a default");
 }
+// A state assigned from an effect expression of an engine input (the shape of AlphaBlendEnable in retail colorize and glow
+// effects): the expression runs at update and its float result becomes the state's boolean. Words are those a Windows compile
+// emits for the invented `AlphaBlendEnable = LightScale.x`; retail data is not embedded.
+void state_expression() {
+    namespace tb = tests::preshader;
+    Fixture f;
+    const auto scale = f.parameter("m_lightScale", "LIGHT_SCALE", 4U, bits(1.0F));
+    tb::Builder b; b.prsi = false; b.code = {{0x10000001U, {{2U, 4U}, {4U, 20U}}}};
+    EffectExpression expression = b.build();
+    EffectConstantType vector_type; vector_type.kind = static_cast<std::uint16_t>(EffectValueKind::floating);
+    vector_type.value_class = static_cast<std::uint16_t>(EffectValueCategory::vector); vector_type.rows = 1U; vector_type.columns = 4U; vector_type.elements = 1U;
+    expression.constant_types = {vector_type};
+    EffectConstant input; input.name = "m_lightScale"; input.parameter = scale; input.type = 0U;
+    input.register_set = EffectRegisterSet::floating4; input.register_index = 1U; input.register_count = 1U;
+    expression.inputs = {input};
+    f.effect.expressions.push_back(expression);
+    const auto flag = f.parameter("Flag", "", 1U, 0U, EffectValueKind::boolean);
+    const auto value = f.effect.parameters[flag].value;
+    EffectInitializer init; init.kind = EffectInitializerKind::expression; init.value = value; init.expression = 0U; init.byte_offset = 120U;
+    f.effect.values[value].initializer = f.effect.initializers.size(); f.effect.initializers.push_back(init);
+    EffectState state; state.identifier = 13U; state.value = value; state.byte_offset = 96U;
+    f.effect.states.push_back(state); f.pass.states.push_back(0U);
+    const auto normalized = shader_states::normalize_pass(f.effect, f.pass);
+    check(bool(normalized), "expression-assigned state normalizes"); if (!normalized) return;
+    const auto prepared = eval::prepare(f.effect, f.program, normalized.value());
+    check(bool(prepared), "an effect expression of an engine input prepares for a state"); if (!prepared) {
+        std::cerr << prepared.error().code << " " << prepared.error().message << std::endl; return; }
+    auto output = eval::make_output(prepared.value());
+    std::array values{bits(2.0F), bits(0.0F), bits(0.0F), bits(0.0F)};
+    const std::array engine{eval::EngineInput{shader_bindings::EngineInput::light_scale, {EffectValueKind::floating, values}}};
+    check(bool(eval::update(prepared.value(), {{}, engine}, output)) && output.valid && output.states[0] == shader_states::Literal{true},
+        "a nonzero expression result enables the state");
+    values[0] = bits(0.0F);
+    check(bool(eval::update(prepared.value(), {{}, engine}, output)) && output.states[0] == shader_states::Literal{false},
+        "the next draw re-evaluates it to disabled");
+    const auto missing = eval::update(prepared.value(), {}, output);
+    check(!missing && missing.error().code == eval::diagnostic_codes::missing_input && !output.valid,
+        "an absent engine input refuses instead of using a default");
+    // A stage constant aliased to an expression still refuses: only states evaluate effect expressions.
+}
 void palette_alias_refusal() {
     Fixture f;
     const auto alias = f.parameter("PaletteAlias", "", 3U);
@@ -317,4 +357,4 @@ void preshader_stage() {
         && g_output.words[2] == bits(0.75F) && g_output.words[3] == bits(1.0F), "the result lands in the named constant");
 }
 } // namespace
-int main() { preshader_stage(); dynamic_draws(); narrower_engine_vectors(); aliases_and_refusals(); matrix_packing(); independent_budgets(); state_only_engine_parameter(); palette_alias_refusal(); return checks.finish(); }
+int main() { preshader_stage(); dynamic_draws(); narrower_engine_vectors(); aliases_and_refusals(); matrix_packing(); independent_budgets(); state_only_engine_parameter(); state_expression(); palette_alias_refusal(); return checks.finish(); }

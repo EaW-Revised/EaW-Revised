@@ -147,6 +147,8 @@ struct PendingConflictView {
     std::vector<std::pair<sim::galactic::PlayerId, bool>> votes;
     std::vector<sim::galactic::PlayerId> required;
     std::optional<std::uint64_t> vote_started;
+    // #9377: announced and waiting for the presentation's conflict zoom-in (ConflictZoomDone) before arbitration.
+    bool zoom_wait{};
 };
 [[nodiscard]] core::Result<Arbitration> arbitrate_conflict(const ArbitrationInputs& inputs);
 

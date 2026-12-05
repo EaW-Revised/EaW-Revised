@@ -803,6 +803,17 @@ void LiveSessionView::write_report_light_effects(std::ostream& output) const {
            << ", \"order_flashes\": " << order_flashes_started_
            << ", \"order_flash_samples\": " << order_flash_samples_
            << ", \"max_order_flash_multiplier\": " << max_order_flash_multiplier_
+           << ", \"uploaded_light_scale_samples\": " << uploaded_light_scale_samples_.size()
+           << ", \"uploaded_light_scales\": [" << [&] {
+                  std::ostringstream samples;
+                  for (std::size_t index = 0; index < uploaded_light_scale_samples_.size(); ++index) {
+                      const auto& sample = uploaded_light_scale_samples_[index];
+                      samples << (index ? "," : "") << "{\"piece\": " << sample.piece << ", \"requested\": [" << sample.requested[0]
+                              << ',' << sample.requested[1] << ',' << sample.requested[2] << "], \"uploaded\": [" << sample.uploaded[0]
+                              << ',' << sample.uploaded[1] << ',' << sample.uploaded[2] << "]}";
+                  }
+                  return samples.str();
+              }() << "]"
            << ", \"order_flash_level\": " << order_flash_constants_.level
            << ", \"order_flash_pulse_seconds\": " << order_flash_constants_.pulse_seconds
            << ", \"max_shield_flash_scale\": [" << max_shield_flash_scale_[0] << ','

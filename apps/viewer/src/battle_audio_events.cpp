@@ -800,7 +800,8 @@ void BattleAudio::ambient_moving(const tactical::TacticalSnapshot& snapshot, con
         ++ambient_due_;
         const auto* path = member == nullptr ? &instance
             : space::find_instance(snapshot, member->second.container);
-        const bool moving = path && path->has_movement_path;
+        const bool moving = audio::ambient_movement_eligible(sounds.ambient_locomotor,
+            path && path->has_movement_path, sounds.ambient_buzz_droids, sounds.ambient_service);
         const bool hidden = !std::binary_search(visible.begin(), visible.end(), instance.entity_id);
         if (ambient_rows_.size() < log_limit) ambient_rows_.push_back({now, instance.entity_id, moving, hidden});
         if (moving) {

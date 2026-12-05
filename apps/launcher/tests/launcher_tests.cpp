@@ -962,6 +962,8 @@ void test_flow_launch_loop() {
     write_file(f.package / "launcher/project.godot", "manager");
     write_file(f.package / "eawr_mods_service.exe", "service");
     const auto request = f.user_data / "launcher/next-action.json";
+    const auto names_file = f.user_data / "launcher/mod-names.json";
+    write_file(names_file, "{}");
     const auto profile = f.user_data / "mods" / "profiles" / "sample.json";
     const auto profile_json = [](const std::string& render) {
         return "{\"format\":\"eawr-mod-profile\",\"version\":1,\"id\":\"sample\","
@@ -979,8 +981,11 @@ void test_flow_launch_loop() {
         const auto& args = f.runner.args;
         if (f.runner.calls == 1) {
             CHECK(std::find(args.begin(), args.end(), L"--eawr-launch-loop") != args.end());
-            write_file(request, R"({"action":"launch-profile","profile":"sample"})");
+            write_file(request, "{\"action\":\"launch-profile\",\"profile\":\"sample\",\"mod_names_file\":" + json_quote(path_to_utf8(names_file)) + "}");
         } else if (f.runner.calls >= 2 && f.runner.calls <= 4) {
+            const auto names = std::find(args.begin(), args.end(), L"--eawr-mod-names-file");
+            if (f.runner.calls == 2) CHECK(names != args.end() && names + 1 != args.end() && *(names + 1) == names_file.wstring());
+            else CHECK(names == args.end());
             auto flag = std::find(args.begin(), args.end(), L"--eawr-mod-profile");
             CHECK(flag != args.end() && flag + 1 != args.end() && *(flag + 1) == profile.wstring());
             auto render = std::find(args.begin(), args.end(), L"--render-thread");
@@ -2434,6 +2439,11 @@ void test_launch_plan_instance_flags() {
     inputs.game_root = L"G";
     inputs.report = L"R";
     const auto plain = godot_arguments(inputs);
+    CHECK(std::find(plain.begin(), plain.end(), L"--eawr-mod-names-file") == plain.end());
+    inputs.mod_names_file = fs::temp_directory_path() / "eawr-missing-mod-names-test.json";
+    const auto missing = godot_arguments(inputs);
+    CHECK(std::find(missing.begin(), missing.end(), L"--eawr-mod-names-file") == missing.end());
+    inputs.mod_names_file.reset();
     for (const wchar_t* flag : {L"--eawr-save-dir", L"--eawr-font-cache", L"--eawr-digest-cache", L"--eawr-lan-game-port"})
         CHECK(std::find(plain.begin(), plain.end(), std::wstring(flag)) == plain.end());   // instance 1 is unchanged
     inputs.mod_profile = fs::path(L"M\\p.json");
@@ -2455,6 +2465,9 @@ void test_flow_instance_two() {
     options.game_root = f.game;
     options.instance = 2;
     options.profile = "sample";
+    const auto names_file = f.user_data / "launcher/mod-names.json";
+    write_file(names_file, "{}");
+    options.extra = {L"--eawr-mod-names-file", names_file.wstring()};
     write_file(f.user_data / "mods/profiles/sample.json", kSampleProfile);
     write_file(f.viewer_data / "eawr-settings.cfg", "eawr-settings 1\nvideo.windowed=0\n");
     write_file(f.viewer_data / "eawr-profile.cfg", "eawr-profile 1\nplayer.name=Cy\n");
@@ -2495,6 +2508,7 @@ void test_flow_instance_two() {
     CHECK(flag_value(L"--eawr-digest-cache") == (f.viewer_data / "mods" / "cache" / "content").wstring());
     CHECK(flag_value(L"--eawr-lan-game-port") == L"47626");
     CHECK(fs::path(flag_value(L"--eawr-mod-profile")) == f.user_data / "mods/profiles/sample.json");
+    CHECK(fs::path(flag_value(L"--eawr-mod-names-file")) == names_file);
     CHECK(flag_value(L"--eawr-report") == (state / "front-end-report.json").wstring());
     CHECK(std::count(args.begin(), args.end(), std::wstring(L"--eawr-save-dir")) == 1);
 

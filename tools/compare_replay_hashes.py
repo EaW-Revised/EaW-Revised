@@ -106,9 +106,10 @@ def compare_bundle(evidence: pathlib.Path, fixtures: pathlib.Path, targets: tupl
                         snapshot = census["tick_zero"]["snapshot_sha256"]
                     except (ValueError, KeyError, TypeError) as error:
                         raise ValueError(f"{path}: invalid tick-zero census: {error}") from error
-                    # Frozen EAWRTST setup hash, independently checked by the skirmish CLI test.
-                    if state != "99748629f945fe86401c714cfce594d7dc6a39fc4a3abbf2607af68c442716f8":
-                        raise ValueError(f"{path}: skirmish tick-zero state differs from frozen setup")
+                    # Loaded content can contribute to the initial state. Validate the digest's
+                    # shape here; the loaded-session regression checks its provenance.
+                    if len(state) != 64 or any(c not in "0123456789abcdef" for c in state):
+                        raise ValueError(f"{path}: invalid skirmish tick-zero state digest")
                     rows = required_bytes(directory / f"skirmish-workers-{workers}.snapshots.csv").splitlines()
                     if len(rows) < 2 or rows[1] != f"0,{snapshot}".encode():
                         raise ValueError(f"{path}: skirmish tick-zero snapshot is missing or inconsistent")

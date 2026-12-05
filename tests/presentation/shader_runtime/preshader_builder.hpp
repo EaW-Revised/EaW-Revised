@@ -23,13 +23,14 @@ public:
     std::uint32_t version{0x46580201U};
     bool terminator{true};
     std::size_t prsi_dwords{11U};
+    bool prsi{true}; // effect-level expressions (state initializers) carry no PRSI block
     std::uint32_t first_tag{0x42415443U}; // CTAB
 
     assets::EffectExpression build() {
         bytes_.clear();
         assets::EffectExpression result; result.version = version; result.byte_offset = 444U;
         section(result, first_tag == 0x42415443U ? assets::EffectCommentKind::constant_table : assets::EffectCommentKind::unknown, first_tag, {});
-        section(result, assets::EffectCommentKind::unknown, 0x49535250U, std::vector<std::uint32_t>(prsi_dwords, 0U));
+        if (prsi) section(result, assets::EffectCommentKind::unknown, 0x49535250U, std::vector<std::uint32_t>(prsi_dwords, 0U));
         std::vector<std::uint32_t> clit{static_cast<std::uint32_t>(literals.size())};
         for (const auto value : literals) {
             std::uint64_t raw; std::memcpy(&raw, &value, sizeof raw);

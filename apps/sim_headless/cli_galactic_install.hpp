@@ -28,6 +28,7 @@ struct InstalledCampaignRequest {
     std::uint64_t seed{42};
     std::size_t workers{1};
     std::string report_path;
+    std::string save_loop_directory; // Save and verify every fifth tick in this directory.
 };
 
 [[nodiscard]] int run_installed_campaign(const InstalledCampaignRequest& request);

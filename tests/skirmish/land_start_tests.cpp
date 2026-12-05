@@ -525,6 +525,17 @@ void contracts() {
     expect(authored_start.content.land.companies.front().members.front().locomotion.maximum_speed
         == Fixed::from_decimal("37.5").value(), "L3 overload builds authored profiles from loaded land tables");
     const std::array<std::string, 1> selected{company.id};
+    // HC-01: stock and mod values from the loaded table override the retail initializer.
+    for (const auto& [overlap, angle] : {std::pair{".15", "180"}, std::pair{"1", "90"}}) {
+        auto authored_tables = tables;
+        authored_tables.constants.scalars.push_back({"MinimumStoppedVsStoppedOverlapCoefficient", Fixed::from_decimal(overlap).value(), overlap});
+        authored_tables.constants.scalars.push_back({"CloseEnoughAngleForMoveStart", Fixed::from_decimal(angle).value(), angle});
+        const auto bound = take(skirmish::build_land_bindings(authored_tables, selected, authored_inputs));
+        expect(bound.land.contacts.stopped_overlap == Fixed::from_decimal(overlap).value(), "HC-01: land overlap reads GameConstants");
+        expect(bound.land.companies.front().members.front().locomotion.close_enough_angle
+            == sim::math::divide(Fixed::from_decimal(angle).value(), whole(360)).value(),
+            "HC-01: land move angle reads GameConstants");
+    }
     compare(fixture, inputs, take(skirmish::build_land_bindings(tables, selected, authored_inputs)));
     // LC-02/06: fail creation of the non-team first member. The first survivor forms
     // a team and must use the converted team speed, never its raw frame-unit value.

@@ -162,6 +162,13 @@ line of the story's speech queue finishes or cannot start; at its tick the line 
 the queue only if it is still the front line, so a late or duplicate report changes
 nothing (`docs/gc-story-engine.md`, "Story speech").
 
+Session opcode 65 (`conflict_zoom_done`, WGM-43..47) carries one uint64 nonzero conflict
+ID and nothing else. In the recorded solo viewer policy (`interactive_seat`) an announced
+space conflict that involves a human side waits for the camera's zoom-in to the contested
+planet (WGM-43/47, GFS-18); the viewer sends this when that zoom finished or had nothing to
+do. At its tick it releases the waiting conflict only (a late, duplicate or foreign report
+changes nothing). Headless and multiplayer sessions never wait and never send it.
+
 ## Native effect journal (tag 16)
 
 The project reconstruction journal records direct native owner admissions separately from

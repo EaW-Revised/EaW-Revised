@@ -231,6 +231,11 @@ void encode(Encoder& out, const UnitType& unit) {
     out.fixed(movement.layer_z_adjust);
     out.text(unit.targeting_priority_set);
     if (unit.unit_ai) out.text("unit-ai-retaliation-v1"); // WTA-29: effective behavior is content
+    // DCL-01: bind the new refusal only where it can change freestore admission.
+    // Purchase-template, immobile and special-weapon flags do not change that result.
+    if (unit.ai_dummy && !unit.star_base && !unit.planetary_weapon &&
+        (unit.kind == UnitKind::squadron || (unit.kind == UnitKind::ship && movement.max_speed && unit.locomotion)))
+        out.text("ai-dummy-freestore-v1");
     if (unit.attack_category_restrictions != 0) {
         out.text("unit-ai-category-restrictions-v1");
         out.u64(unit.attack_category_restrictions);

@@ -67,6 +67,8 @@ struct GalacticReplay {
 // Reading a pooled recording without its pool, or an inline one with a pool, is malformed.
 [[nodiscard]] core::Result<GalacticReplay> parse_replay(
     std::span<const std::uint8_t> bytes, std::string_view logical_path = {}, const OfferPool* pool = nullptr);
-[[nodiscard]] core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& replay, OfferPool* pool = nullptr);
+// A checkpoint can request the standalone frontier input at the same time. Both forms share validation and common bytes.
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& replay, OfferPool* pool = nullptr,
+    std::vector<std::uint8_t>* standalone_copy = nullptr);
 
 } // namespace eawr::sim::galactic

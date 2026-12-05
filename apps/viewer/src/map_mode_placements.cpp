@@ -140,7 +140,7 @@ void bind_team_colour(MaterialDescription& material, const std::array<std::uint8
     const vfs::Vfs& filesystem, const std::string_view logical_path, const scene::TextureProcessing processing) {
     auto loaded = assets::load_texture(filesystem, logical_path);
     if (loaded) {
-        core::load_profile::Scope scope(core::load_profile::Phase::texture);
+        core::load_profile::Scope scope(core::load_profile::Phase::texture_chain_placement);
         apply_galactic_chain(loaded.value(), processing);
     }
     return loaded;

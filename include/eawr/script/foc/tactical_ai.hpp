@@ -80,6 +80,8 @@ inline constexpr std::string_view verb_set_targeting_set = "foc.set_targeting_se
 inline constexpr std::string_view verb_despawn = "foc.despawn"; // issuer, unit (#7886)
 inline constexpr std::string_view verb_teleport_and_face = "foc.teleport_and_face"; // issuer, unit, target unit
 inline constexpr std::string_view verb_teleport_position = "foc.teleport_position"; // issuer, unit, x, y, z (Lua Teleport)
+inline constexpr std::string_view verb_face_immediate = "foc.face_immediate"; // issuer, unit, x, y, z
+inline constexpr std::string_view verb_reset_ability_counter = "foc.reset_ability_counter"; // issuer, unit
 inline constexpr std::string_view verb_hide = "foc.hide"; // issuer, unit, hidden
 inline constexpr std::string_view verb_hide_sub_object = "foc.hide_sub_object"; // object, hidden, mesh name; presentation only
 inline constexpr std::string_view verb_hide_sound = "foc.hide_sound"; // object, hidden; presentation only
@@ -144,6 +146,7 @@ struct AiType {
     bool locomotor{};                 // BEHAVIOR_LOCO: it has a motion profile or is a squadron
     bool cancels_hyperspace{};        // TL-17: fighter or simple space locomotor
     bool star_base{};                 // BEHAVIOR_DUMMY_STAR_BASE
+    bool dummy{};                     // DCL-01: current runtime type's Is_Dummy
     bool selectable{};                // WSU-21: SELECTABLE behaviour in the battle domain (Is_Selectable)
     bool space_special_weapon{};     // WSW-47: existing planetary source, available for attachment
     // Goal system and perception inputs (#449).

@@ -482,6 +482,7 @@ public:
     // The clock; clock.session_tick mirrors completed_tick in every published copy.
     GalacticClock clock;
     GalacticSession::TimelineService timeline_service;
+    GalacticSession::PreModeService pre_mode_service;
     // Terminal liveness only: partition joins publish the staged data. Keep
     // every existing boolean use relaxed without making caller error paths
     // perform shared non-atomic writes during independent player decisions.

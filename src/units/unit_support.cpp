@@ -222,6 +222,7 @@ constexpr std::string_view combat_scalars[] = {
     "FormationMinimumSideError",          // #599
     "FormationMaximumSideError",          // #599
     "SpaceIdleMovementSpeed",             // WSQ-05 (#8117)
+    "SpacePathfindFrameDelayDelta", "SpaceStaticObstacleAvoidanceBonusDistance",
 };
 
 // LMF-02..LMF-05: the game constants a land group move reads (docs/behaviour/walks/land-pathing.md). Land tables only, and
@@ -229,6 +230,7 @@ constexpr std::string_view combat_scalars[] = {
 constexpr std::string_view land_formation_scalars[] = {
     "Max_Formation_Area", "VehicleFormationRecruitmentDistance", "InfantryFormationRecruitmentDistance",
     "BetweenFormationSpacing", "Destination_Collision_Query_Extension",
+    "MinimumStoppedVsStoppedOverlapCoefficient", "CloseEnoughAngleForMoveStart",
 };
 
 // LC-102: the factor an occupant's weapon ranges grow by while it is inside a garrison structure. Land tables only; an
@@ -246,7 +248,7 @@ constexpr std::string_view land_ability_scalars[] = {"Force_Ability_Disable_Time
 constexpr std::string_view integer_constants[] = {
     "SpacePathfindMaxExpansions", "SpacePathingTries", "SpaceObjectTrackingInterval", "SpaceObjectTrackingTreeCount",
     "MovementReevaluationFrameCount", "MaxWaypointsPerPath", "MP_Default_Credits", "MP_Default_Start_Tech_Level",
-    "MP_Default_Max_Tech_Level",
+    "MP_Default_Max_Tech_Level", "SpacePathfindFrameDelayDelta",
 };
 
 constexpr std::string_view constants_path = "data/xml/gameconstants.xml";
@@ -873,7 +875,9 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
                 || std::none_of(tables.units.begin(), tables.units.end(), [](const auto& unit) { return unit.under_construction; })))
             continue; // WCC-41: no affected recipient in this content selection; preserve its identity.
         // WSQ-05: only the space craft idle reads it; land content keeps its identity.
-        if (space_tag == "SpaceIdleMovementSpeed" && tables.domain != sim::tactical::BattleDomain::space) continue;
+        if ((space_tag == "SpaceIdleMovementSpeed" || space_tag == "SpacePathfindFrameDelayDelta"
+             || space_tag == "SpaceStaticObstacleAvoidanceBonusDistance")
+            && tables.domain != sim::tactical::BattleDomain::space) continue;
         const auto tag = domain_variant(tables.domain, space_tag); // BF-2: land reads its own multipliers
         NamedConstant constant{std::string(tag), std::nullopt, {}};
         const auto* node = last_child(root, tag);
@@ -902,7 +906,8 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
         }
         if (node == nullptr && (tag == "MP_Default_Start_Tech_Level" || tag == "MP_Default_Max_Tech_Level"
             || tag == "Credit_Cap_Per_Planet" || tag == "Space_Station_Destruction_Forces_Retreat"
-            || tag == "SpaceIdleMovementSpeed")) continue; // WSQ-05: optional; the debug build's initializer is 1
+            || tag == "SpaceIdleMovementSpeed" || tag == "SpacePathfindFrameDelayDelta"
+            || tag == "SpaceStaticObstacleAvoidanceBonusDistance")) continue; // WSQ-05: optional; the debug build's initializer is 1
         if (node == nullptr) {
             report.missing("GameConstants", constant.tag, {}, "required constant is absent");
         } else {

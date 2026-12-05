@@ -5,6 +5,7 @@
 #include "eawr/core/text.hpp"
 
 #include "eawr/data/retail_values.hpp"
+#include "eawr/presentation/ui/faction_colour.hpp"
 #include "eawr/presentation/ui/hud_shell.hpp"
 #include "eawr/data/ui/text_database.hpp"
 
@@ -282,9 +283,13 @@ const Affiliation* affiliation_for_owner(const SceneContent& content, std::optio
 
 Rgb resolved_faction_colour(const SceneContent& content, const Affiliation& faction,
     const Affiliation* local, bool simplified) {
-    if (!local || !(simplified || content.tutorial)) return faction.primary;
-    if (folded(faction.faction) == folded(local->faction)) return content.player_colour.value_or(faction.primary);
-    if (faction.playable && folded(faction.faction) != "neutral") return content.enemy_colour.value_or(faction.primary);
+    // WGUI-187: one rule for every faction colour surface (presentation/ui/faction_colour.hpp).
+    switch (presentation::ui::faction_colour_role(faction.faction, local ? std::string_view(local->faction) : std::string_view{},
+                faction.playable, simplified || content.tutorial)) {
+    case presentation::ui::FactionColourRole::player: return content.player_colour.value_or(faction.primary);
+    case presentation::ui::FactionColourRole::enemy: return content.enemy_colour.value_or(faction.primary);
+    case presentation::ui::FactionColourRole::ordinary: break;
+    }
     return faction.primary;
 }
 
@@ -525,6 +530,7 @@ core::Result<SceneContent> load_scene_content(const vfs::Vfs& filesystem, const 
         else if (fields.flag("In_Midground")) art.layer = SceneLayer::midground;
         else if (fields.flag("In_Midforeground")) art.layer = SceneLayer::midforeground;
         art.loop_idle = fields.flag("Loop_Idle_Anim_00");
+        art.exclude_distance_fade = fields.flag("Exclude_From_Distance_Fade");
         if (const auto authored = fields.text("Idle_Anim_00_Rate_Mod"); !authored.empty()) {
             if (const auto rate = presentation::animation::parse_rate_mod(authored)) art.idle_rate = *rate;
             else result.diagnostics.push_back("location " + location + " has Idle_Anim_00_Rate_Mod \"" + authored

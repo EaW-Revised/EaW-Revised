@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "eawr/presentation/shader_bindings.hpp"
 #include "eawr/presentation/shader_preshader.hpp"
 #include "eawr/presentation/shader_states.hpp"
@@ -26,12 +28,15 @@ struct ParameterDependency final {
     std::size_t parameter{};
     std::optional<shader_bindings::EngineInput> engine_input;
 };
+struct ExpressionRun;
 struct Operand final {
     assets::EffectValueKind kind{};
     // Root first: a supplied material override wins; a reached engine identity
     // requires its authoritative provider, matching P3's stage-constant policy.
     std::vector<ParameterDependency> parameters;
     std::vector<std::uint32_t> defaults; // logical row order
+    // A state assigned from an effect expression: its preshader runs at update; the result is converted to `kind`.
+    std::shared_ptr<const ExpressionRun> expression;
 };
 struct Uniform final {
     shader_bindings::ConstantBinding binding;
@@ -64,10 +69,20 @@ struct Plan final {
 // empty. A preshader result register that no stage constant names becomes a Uniform with ConstantSource::preshader.
 [[nodiscard]] core::Result<Plan> prepare(const assets::EffectView& effect,
     const assets::EffectProgram& program, const shader_states::Plan& states = {}, Limits limits = {});
+struct ExpressionRun final {
+    shader_preshader::Program program;
+    std::vector<Uniform> inputs;
+    std::size_t words{}, byte_offset{};
+    std::uint32_t element{};
+};
 struct Output final {
     std::vector<std::uint32_t> words;
     std::vector<shader_states::Literal> states;
     std::vector<shader_preshader::Workspace> preshaders; // one per plan preshader, sized once by make_output
+    // Per plan state: an expression-assigned state keeps its input words, workspace and converted result (others stay empty).
+    std::vector<std::vector<std::uint32_t>> state_words;
+    std::vector<shader_preshader::Workspace> state_expressions;
+    std::vector<std::uint32_t> state_results;
     std::size_t work{};
     bool valid{};
 };

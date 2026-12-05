@@ -2,6 +2,7 @@
 
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/input_routing.hpp"
+#include "eawr/presentation/ui/mp_roster.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/sim/galactic/types.hpp"
 
@@ -179,7 +180,9 @@ public:
         bool loading_begin_barrier{true};
         // ADR-019: compose the ordinary tactical presentation over the retained child.
         bool observer_multiplayer{};
+        std::function<std::vector<presentation::ui::mp_roster::Row>()> shared_roster{};
         sim::SeatId controller_seat{};
+        std::vector<std::pair<std::uint32_t, sim::SeatId>> chat_seats{};
         std::vector<std::pair<sim::SeatId, std::string>> controller_names;
         std::vector<sim::galactic::Seat> colour_seats{};
         std::vector<sim::galactic::TeamLead> colour_teams{};

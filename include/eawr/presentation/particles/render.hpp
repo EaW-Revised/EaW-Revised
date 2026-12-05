@@ -85,6 +85,9 @@ struct EmitterRenderPlan final {
     // built by hand may leave them false: the family alone then decides the geometry.
     bool kite_geometry{};   // build kite quads (family kites, or a heat emitter with 0x41)
     bool world_plane{};     // ordinary quads and the kite zero-motion fallback lie in world XY
+    // Galaxy backdrop kites only (SystemDefinition::base_level_sampling): the sprite samples the base texture level. Tactical
+    // kites leave it false and keep the mip chain.
+    bool base_level_sampling{};
     bool legacy_kite_motion{};
     bool legacy_slot_order{};
     bool inherit_emitter_motion{};

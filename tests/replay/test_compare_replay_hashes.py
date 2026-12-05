@@ -99,7 +99,7 @@ def main() -> int:
             return 1
         write_target(root, "beta", hashes)
         fixtures = pathlib.Path(__file__).parent / "fixtures"
-        state = "99748629f945fe86401c714cfce594d7dc6a39fc4a3abbf2607af68c442716f8"
+        state = "4d268afad0e001943418e7dd520e6c023072881379bd0cc1be6c89219b1c77cf"
         snapshot = "d" * 64
         census = json.dumps({"tick_zero": {"state_sha256": state, "snapshot_sha256": snapshot}}) + "\n"
         for target in targets:
@@ -138,14 +138,14 @@ def main() -> int:
                 print(f"mutated {name} accepted")
                 return 1
             path.write_bytes(original)
-        # Identical-but-wrong tick zero across every lane must not pass by consensus.
+        # An invalid tick-zero digest across every lane must not pass by consensus.
         for target in targets:
             for workers in (1, 2, 4):
                 write_lf_text(root / f"replay-evidence-{target}" / f"skirmish-workers-{workers}.census.json",
-                              census.replace(state, "f" * 64))
+                              census.replace(state, "not-a-sha256"))
         result = invoke(args.tool, root, audit, targets, golden)
-        if result.returncode == 0 or "tick-zero state differs" not in result.stdout:
-            print(f"wrong tick zero accepted: {result.stdout}")
+        if result.returncode == 0 or "invalid skirmish tick-zero state digest" not in result.stdout:
+            print(f"invalid tick zero accepted: {result.stdout}")
             return 1
     return 0
 

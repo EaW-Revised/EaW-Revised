@@ -539,9 +539,14 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
                     const auto missing_category = std::any_of(plan.required_categories.begin(), plan.required_categories.end(), [&](auto category_bits) {
                         return (info->category_bits & category_bits) && std::none_of(force_categories.begin(), force_categories.end(), [&](auto present) { return (present & category_bits) != 0; });
                     });
-                    if (!(current_cost < input->minimum_cost) && !eligible_unclassified && !missing_category
+                    // Retail: the zero-weight escapes apply only once the classified breakdown of this force kind
+                    // is met in every attempted domain; otherwise the candidate is rejected outright.
+                    bool kind_breakdown_met = true;
+                    for (const auto channel : {gc::ProductionDomain::ground, gc::ProductionDomain::space})
+                        if (attempted[static_cast<std::size_t>(channel)] && !breakdown_met(force.escort, channel)) kind_breakdown_met = false;
+                    if (!kind_breakdown_met || (!(current_cost < input->minimum_cost) && !eligible_unclassified && !missing_category
                         && !(!team.percentage_based && allocated.count < team.min_count)
-                        && !(force_size[allocated.force] < force.minimum_size) && !(force_power[allocated.force] < force.minimum_force))
+                        && !(force_size[allocated.force] < force.minimum_size) && !(force_power[allocated.force] < force.minimum_force)))
                         contrast_weight = gg::rejected_estimate();
                 }
             }

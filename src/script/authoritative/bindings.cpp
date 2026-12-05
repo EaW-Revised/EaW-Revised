@@ -354,7 +354,7 @@ public:
                     const char* message = lua_tostring(state_, -1);
                     const ::std::string text = message != nullptr ? message : "proximity callback failed";
                     add_lua_error(instance_, text.find(codes::missing_api) != ::std::string::npos ? codes::missing_api : codes::script_error, text);
-                    instance_.rollback(mark);
+                    if (!instance_.shared->config.preserve_output_on_lua_error) instance_.rollback(mark);
                 }
                 lua_settop(state_, top);
                 if (instance_.outcome == InstanceOutcome::faulted) return core::Result<void>::success();
@@ -411,10 +411,13 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
     // budget, and so do the results a binding hands back.
     instance.sandbox->charge_host_work(list_units(arguments));
     InstanceContext context(instance, state, local_handler);
+    const Mark mark = instance.mark();
     auto results = entry.binding(context, arguments);
     if (context.quota_exhausted) return quota_raised;
     if (results) instance.sandbox->charge_host_work(list_units(results.value()));
     if (!results) {
+        if (results.error().code == fatal_binding_failure) instance.outcome = InstanceOutcome::faulted;
+        if (instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
         const ::std::string message = results.error().code + ": " + entry.name + ": " + results.error().message + call_site(state);
         lua_pushlstring(state, message.data(), message.size());
         return error_raised;
@@ -1195,15 +1198,19 @@ core::Diagnostic global_value_error(::std::string message) {
     core::Diagnostic out; out.code = ::std::string(codes::invalid_request); out.message = ::std::move(message); return out;
 }
 }
-core::Result<void> register_shared_global_values(ScriptScheduler& scripts, GlobalValueReader reader) {
-    if (auto added = scripts.register_binding("GlobalValue.Get", [reader = ::std::move(reader)](
+core::Result<void> register_shared_global_values(ScriptScheduler& scripts, GlobalValueReader reader, GlobalValueInstanceReader scoped_reader) {
+    if (auto added = scripts.register_binding("GlobalValue.Get", [reader = ::std::move(reader), scoped_reader = ::std::move(scoped_reader)](
             BindingContext& context, const ValueList& args) {
         const auto* key = args.empty() ? nullptr : ::std::get_if<::std::string>(&args[0].data);
         // The instance's own staged write wins over the committed registry (#7188: the stock attack-continuation check
         // sets its baseline and reads it back in one call).
         if (key) if (const auto own = context.staged_global_value(*key))
             return core::Result<ValueList>::success(*own ? ValueList{**own} : ValueList{});
-        const auto found = key && reader ? reader(*key) : ::std::nullopt;
+        ::std::optional<Value> found;
+        if (key) {
+            if (scoped_reader) found = scoped_reader(context.instance(), *key);
+            else if (reader) found = reader(*key);
+        }
         return core::Result<ValueList>::success(found ? ValueList{*found} : ValueList{});
     }); !added) return added;
     return scripts.register_binding("GlobalValue.Set", [](BindingContext& context, const ValueList& args) {

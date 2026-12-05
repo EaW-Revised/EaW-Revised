@@ -99,7 +99,7 @@ struct Mapped {
         query.x_extent = r;
         query.y_extent = r;
         query.ignore_group = bucket_ids;
-        const auto hits = find_dual_collision(world, member.layer, query);
+        const auto hits = find_dual_collision(world, member.layer, query, rules.static_obstacle_bonus);
         if (!hits) {
             failure = hits.error();
             return anchor;
@@ -249,7 +249,7 @@ core::Result<std::vector<FormationSlot>> map_group_move(const std::span<const Fo
                 speed = calc.mul(speed, std::clamp(calc.div(times[index], slowest), Fixed{}, whole(1)));
             }
             slots.push_back(FormationSlot{members[index].entity, destination[index], speed,
-                static_cast<std::uint32_t>(order) * pathfind_frame_delay});
+                static_cast<std::uint32_t>(order) * rules.pathfind_frame_delay});
         }
     }
     if (!calc.ok()) return Slots::failure(calc.error("group move"));

@@ -195,7 +195,13 @@ struct Archive {
         v.reveal_range, v.weapons, v.weapon_damage, v.squadron, v.craft, v.squadron_units,
         v.squadron_unit, v.capture_point, v.build_pad, v.initial_state_visible_under_fow,
         v.last_state_visible_under_fow, v.tactical_cost, v.unit_ai, v.previous_base_levels, v.upgrade_object,
-        v.tactical_campaign_cost); }
+        v.tactical_campaign_cost);
+        // DCL-01: immutable type configuration binds the effective refusal, with
+        // unchanged bytes for types whose freestore admission cannot change.
+        if (v.dummy && v.locomotor && !v.star_base && !v.space_special_weapon) {
+            std::string tag{"ai-dummy-freestore-v1"}; fields(tag, v.dummy);
+        }
+    }
     void item(GoalFunction& v) { fields(v.goal, v.function); }
     void item(Node& v) { fields(v.kind, v.value, v.text, v.lookup); }
     void item(Lookup& v) { fields(v.tokens, v.parameters); }

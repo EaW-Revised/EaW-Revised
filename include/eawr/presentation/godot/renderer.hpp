@@ -103,6 +103,8 @@ public:
     // Install before uploading. Captured mounted content must outlive renderer
     // recipes; each recipe freezes its loader, including across later changes.
     // Only a byte-identical reload permits releasing the CPU texture snapshot.
+    // Load-time prototype (opt-in, off by default): verify uploaded texture snapshots on the identity pool, not the caller.
+    static void set_async_texture_verify(bool on);
     void set_texture_loader(std::function<std::optional<assets::Texture>(const assets::Source&)> loader);
     // Same contract for model geometry: after admission the recipe keeps only the source and a
     // content digest; re-admission reloads and fails (counted) if the digest differs.
@@ -366,6 +368,20 @@ public:
     // is absent and applies when its instance is (re)created; 1 (fully opaque) ends it. Applied as
     // smooth geometry transparency, shared by hull and attachment materials (FW-19).
     void set_unit_opacity(sim::EntityId entity_id, float alpha);
+    // Presentation-only: the entity's distance fade (WGP-02b, the galactic map's camera-distance fade of a model object), multiplied
+    // into the colour of its MeshShield surfaces through their per-instance eawr_distance_fade. It is a channel of its own, not the
+    // light scale, because the tactical scene sets the light scale of shield pieces (nebula, arrival, cloak, flash) and tactical
+    // shields stay as they were. It holds while the entity is absent and applies when its instance is (re)created; 1 ends it.
+    void set_distance_fade(sim::EntityId entity_id, float fade);
+    // Evidence: the per-instance shader parameters the rendering server holds for the entity's instance (read back from the server,
+    // not the renderer's own bookkeeping). `instance` is false while the entity has no instance.
+    struct UploadedInstanceParameters final {
+        bool instance{};
+        std::array<float, 3> light_scale{1.0F, 1.0F, 1.0F};
+        float distance_fade{1.0F};
+        float opacity{1.0F};
+    };
+    [[nodiscard]] UploadedInstanceParameters uploaded_instance_parameters(sim::EntityId entity_id) const;
     // Presentation-only beacon fill and silhouette; retained while the instance is absent.
     void set_beacon_style(sim::EntityId entity_id, const std::array<float, 3>& rgb);
 

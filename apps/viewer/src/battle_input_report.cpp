@@ -182,8 +182,12 @@ void BattleInput::draw() {
         const ui::ScreenRect rect = ui::drag_rect(left_->start, left_->end);
         const float width = std::max(3.0F, rect.max_x - rect.min_x);
         const float height = std::max(3.0F, rect.max_y - rect.min_y);
-        const Color fill(200.0F / 255.0F, 50.0F / 255.0F, 50.0F / 255.0F, 50.0F / 255.0F);
-        const Color border(200.0F / 255.0F, 50.0F / 255.0F, 50.0F / 255.0F, 1.0F);
+        // Legacy #9305: both colours come from the data (the local faction's resolved colour or the neutral UI colour);
+        // the fill is drawn at alpha 0.2. Without a faction colour the box is not drawn.
+        const auto box = live_ ? live_->drag_box_colour() : std::nullopt;
+        if (!box) return;
+        const Color fill((*box)[0] / 255.0F, (*box)[1] / 255.0F, (*box)[2] / 255.0F, ui::select_box_fill_alpha);
+        const Color border((*box)[0] / 255.0F, (*box)[1] / 255.0F, (*box)[2] / 255.0F, 1.0F);
         rendering->canvas_item_add_rect(canvas_item_, Rect2(rect.min_x + 1.0F, rect.min_y + 1.0F, width - 1.0F, height - 1.0F), fill);
         const Vector2 a(rect.min_x, rect.min_y), b(rect.min_x + width, rect.min_y), c(rect.min_x + width, rect.min_y + height),
             d(rect.min_x, rect.min_y + height);
@@ -200,6 +204,11 @@ void BattleInput::write_report(std::ostream& output, const BattleCamera& space) 
         << ", \"invalid\": " << special_invalid_ << ", \"targeting\": " << (special_target_source_ ? "true" : "false") << '}';
     output << ", \"cursor\": ";
     cursor_.write_report(output);
+    // Legacy #9305: the colour the drag-select box draws in (null: no faction colour, no box).
+    output << ", \"drag_box_colour\": ";
+    if (const auto box = live_ ? live_->drag_box_colour() : std::nullopt)
+        output << '[' << static_cast<int>((*box)[0]) << ", " << static_cast<int>((*box)[1]) << ", " << static_cast<int>((*box)[2]) << ']';
+    else output << "null";
     output << ", \"cursor_samples\": [";
     const auto& samples = cursor_history_.samples();
     for (std::size_t index = 0; index < samples.size(); ++index) {

@@ -390,7 +390,7 @@ core::Result<void> Manager::replace_player_type(gc::PlayerId player, std::string
     fresh.active_templates.resize(impl_->data.players.at(name).galactic_templates.size());
     *row = std::move(fresh);
     impl_->policy_changed(player);
-    impl_->update_record(); mark_state_changed();
+    impl_->update_record(player); mark_state_changed();
     return core::Result<void>::success();
 }
 std::vector<core::LoadNote> Manager::retirement_notes() const {

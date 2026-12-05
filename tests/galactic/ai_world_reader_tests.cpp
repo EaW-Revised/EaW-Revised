@@ -38,6 +38,9 @@ ai::GalacticPerceptionSetup setup(bool fog_traits) {
     out.maximum_ground_level = out.maximum_space_level = real(5);
     out.players = {{1, 1, "Empire", "Normal", false, true, false, 10},
         {2, 2, "Rebel", "Normal", false, false, true, 20}, {3, 3, "Pirates", "Normal", true, false, false, 0}};
+    out.enemy_relations.emplace();
+    for (const auto player : {1U, 2U, 3U}) for (const auto other : {1U, 2U, 3U})
+        out.enemy_relations->push_back({player, other, player != other});
     for (const std::uint64_t id : {10, 20, 30, 40, 50, 60}) {
         ai::GalacticPlanetFacts facts; facts.planet = id; facts.name = "P" + std::to_string(id); facts.type = id * 10;
         out.planets.push_back(facts);

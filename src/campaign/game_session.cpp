@@ -620,6 +620,15 @@ core::Result<void> GameSession::Impl::forward_story_calls() {
     return forward_galactic_story_calls(scripts->story_scheduler(), *story_scripts, story_engine->definitions(), calls, story_call_sequence);
 }
 
+bool GameSession::Impl::has_scoring_script() const noexcept { return scripts && story_scripts && story_scripts->scoring_instance() != 0; }
+
+// #9324: the scoring script's resident instance in the story scheduler gets the call; it runs in the next story service, against the
+// campaign's registry, and its commands take the story service's normal commit.
+core::Result<void> GameSession::Impl::call_scoring_reset() {
+    if (!has_scoring_script() || reconstructing_native_notices) return core::Result<void>::success();
+    return submit_galactic_scoring_call(scripts->story_scheduler(), *story_scripts, "Reset_Tactical_Stats", {}, story_call_sequence);
+}
+
 // WGEP-130/147: the assigned level reaches the story before the unlocks it causes. Not a UI notice.
 core::Result<void> GameSession::Impl::tech_assigned(galactic::PlayerId player, std::int64_t level) {
     if (!story_engine) return core::Result<void>::success();
@@ -1602,6 +1611,7 @@ GalacticParentQueryFactory GameSession::conflict_parent_queries(BattleLayer laye
         return *queries ? (*queries)(record) : GalacticParentQuery{};
     };
 }
+void GameSession::set_auto_resolve_registry_reset(AutoResolveRegistryReset reset) { impl_->auto_resolve_reset = std::move(reset); }
 void GameSession::set_child_globals(ChildGlobals globals) { *impl_->child_globals = std::move(globals); }
 std::function<std::shared_ptr<script::foc::CampaignGlobals>()> GameSession::child_globals() const {
     return [globals = impl_->child_globals] { return globals->link; };
@@ -1638,19 +1648,34 @@ void GameSession::set_auto_resolve_tags(const bool vote_default_tactical, const 
     impl_->vote_default_tactical = vote_default_tactical; impl_->bypass_auto_resolve = bypass_auto_resolve;
 }
 void GameSession::set_conflict_gate(ConflictGate gate) { impl_->conflict_gate = std::move(gate); }
+// #9377: the single-player pending-battle Begin starts the camera flight for either local side.
+bool GameSession::Impl::conflict_zoom_applies(const ConflictRecord& conflict) const {
+    if (multiplayer_vote_timeout || conflict.layer != BattleLayer::space) return false;
+    return human_side(conflict.invader) || human_side(conflict.defender);
+}
+bool GameSession::Impl::conflict_zoom_waiting() const {
+    // The recorded Begin choice and route survive a checkpoint; an unfinished camera flight runs again after restore.
+    if (!interactive_seat.value || !admission || !conflict_pause || zoom_released == admission->conflict.id
+        || admission->arbitration.route != ConflictRoute::tactical || !conflict_zoom_applies(admission->conflict)) return false;
+    const auto* local = seat(interactive_seat);
+    if (!local) return false;
+    const auto vote = votes.find(local->player);
+    return vote != votes.end() && vote->second;
+}
 const ConflictRecord* GameSession::pending_conflict() const noexcept { return impl_->admission ? &impl_->admission->conflict : nullptr; }
 std::optional<PendingConflictView> GameSession::pending_conflict_view(galactic::SeatId observer) const {
     if (!impl_->admission) return std::nullopt;
     const auto route = impl_->admission->arbitration.route;
     const bool choice_ready = impl_->conflict_pause
         && (route == ConflictRoute::pending_tactical || route == ConflictRoute::vote);
-    PendingConflictView view{impl_->admission->conflict, impl_->admission->arbitration, choice_ready, {}, {}, {}, {}};
+    PendingConflictView view{impl_->admission->conflict, impl_->admission->arbitration, choice_ready, {}, {}, {}, {}, false};
     // WAR-08: AlwaysBypassAutoResolve shows the single-button alert (a presentation fact; the recorded arbitration is untouched).
     if (impl_->bypass_auto_resolve) view.arbitration.forced_tactical = true;
     for (const auto& [player, choice] : impl_->votes) view.votes.emplace_back(player, choice);
     for (const auto owner : {view.conflict.invader, view.conflict.defender})
         if (impl_->human_side(owner)) view.required.push_back(owner);
     view.vote_started = impl_->vote_started;
+    view.zoom_wait = impl_->conflict_zoom_waiting();
     if (impl_->pending_alert) if (const auto inputs = impl_->pending_alert(view.conflict)) {
         const auto vote = impl_->votes.find(inputs->local);
         view.alert = pending_battle_alert_view(view.conflict, *inputs, choice_ready,

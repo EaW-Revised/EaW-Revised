@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cassert>
 #include <atomic>
+#include <bit>
 #include <limits>
 
 namespace eawr::script::foc::ai {
@@ -754,7 +755,7 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
         if (token == "TIMELINE") return bound().economy_runtime_ && bound().economy_runtime_->timeline
             && bound().economy_runtime_->completed_tick == bound().snapshot_->completed_tick()
             ? std::optional{real(*bound().economy_runtime_->timeline)} : std::nullopt; // WGA-295/#2701
-        if (token == "AGE") return fraction(real(static_cast<std::int64_t>(bound().snapshot_->clock().galactic_frame)), real(setup_.logical_fps));
+        if (token == "AGE") return game_age(bound().snapshot_->clock().galactic_frame, setup_.logical_fps);
         if (token == "ISCAMPAIGNGAME") return real(1);
         if (token == "ISSTORYCAMPAIGN") return setup_.is_story_campaign
             ? std::optional{boolean_value(*setup_.is_story_campaign)} : std::nullopt; // WGA-423.
@@ -1037,10 +1038,15 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
     if (token == "OPENCOMPANYSLOTSUNNORMALIZED") return real(production->maximum_ground_forces - production->landed_transports); // WGA-62 raw, including negatives
     if (token == "STRUCTURECOUNT" || token == "HASSTRUCTURE"
         || token == "HASSTARBASEOFLEVEL" || token == "HASGROUNDBASEOFLEVEL") return target_economy_token(key, token);
-    if (token == "OPENSTRUCTURESLOTS") {
+    if (token == "OPENSTRUCTURESLOTS" || token == "OPENSTRUCTURESLOTSUNNORMALIZED") {
         std::int64_t count{};
         for (const auto& object : production->objects) if (object.kind == galactic::ProductionKind::structure && object.domain == galactic::ProductionDomain::ground) {
             ++count;
+        }
+        if (token == "OPENSTRUCTURESLOTSUNNORMALIZED") { // WGA-506
+            const auto used = production->ground_level > 0 ? static_cast<std::uint32_t>(count) : 0U;
+            const auto remaining = static_cast<std::uint32_t>(production->ground_slots) - used;
+            return real(std::bit_cast<std::int32_t>(remaining));
         }
         return production->ground_slots == 0 ? Real{} : to_single(real(1) - fraction(real(count), real(production->ground_slots))); // WGA-62
     }

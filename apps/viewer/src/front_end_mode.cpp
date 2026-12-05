@@ -1579,10 +1579,20 @@ std::optional<int> FrontEndMode::State::run_test() {
             log_behind("online_setup");
             if (auto* lobby = setup->online_lobby()) {
                 UtilityFunctions::print("EAWR online service lobby source: ", text(lobby->snapshot().source));
+                const auto shot = lobby->snapshot();
+                UtilityFunctions::print("EAWR online profile: ", text(shot.name), "; colour ", static_cast<int64_t>(shot.colour));
                 capture("online_service_lobby");
+                if (options.online_profile_edit_test) {
+                    static_cast<void>(lobby->run_action("name:Commander"));
+                    static_cast<void>(lobby->run_action("colour:3"));
+                }
             }
             break;
-        case 26: if (auto* lobby = setup->online_lobby()) static_cast<void>(lobby->run_action("cancel")); break;
+        case 26:
+            if (options.online_profile_edit_test) capture("online_profile_edited");
+            else if (auto* lobby = setup->online_lobby()) static_cast<void>(lobby->run_action("cancel"));
+            break;
+        case 27: if (options.online_profile_edit_test) if (auto* lobby = setup->online_lobby()) static_cast<void>(lobby->run_action("cancel")); break;
         case 28:
             capture("online_cancel");
             root->hide(); overlay->hide();
@@ -2081,6 +2091,7 @@ FrontEndMode::Options FrontEndMode::from_command_line(const std::filesystem::pat
         if (argument == data::ui::skip_intros_argument) options.skip_intros = true;
         if (argument == "--eawr-front-end-test") options.test = true;
         if (argument == "--eawr-front-end-test-online") { options.test = true; options.online_routes_test = true; }
+        if (argument == "--eawr-front-end-test-online-profile-edit") { options.test = true; options.online_routes_test = true; options.online_profile_edit_test = true; }
         if (argument == "--eawr-settings-file" && i + 1 < arguments.size()) options.settings_file = ViewerPath{utf8(arguments[i + 1])}.native();
         if (argument == "--eawr-front-end-test-quit-open") { options.test = true; options.quit_with_options_open = true; }
         if (argument == "--eawr-front-end-test-battle") { options.test = true; options.battle_round_trip = true; }

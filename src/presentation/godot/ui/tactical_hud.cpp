@@ -568,7 +568,7 @@ void TacticalHud::set_time_view(const TimeView& view) {
         const float tint = view.fast_forward_enabled ? 1.0F : 128.0F / 255.0F;
         state.fast_forward_button->set_self_modulate(Color(tint, tint, tint, 1.0F));
     }
-    if (state.overlay != nullptr) state.overlay->show_paused(view.paused && !state.overview);
+    apply_pause_visibility();
 }
 
 void TacticalHud::set_overview(const bool on) {
@@ -577,7 +577,7 @@ void TacticalHud::set_overview(const bool on) {
     state.overview = on;
     // V-5b: the hit mask carries the shell and everything placed on it; hidden, it takes no input.
     apply_shell_visibility();
-    if (state.overlay != nullptr) state.overlay->show_paused(state.time_view.paused && !on);
+    apply_pause_visibility();
 }
 
 void TacticalHud::set_interface_hidden(const bool hidden) {
@@ -585,6 +585,14 @@ void TacticalHud::set_interface_hidden(const bool hidden) {
     if (state.interface_hidden == hidden) return;
     state.interface_hidden = hidden;
     apply_shell_visibility();
+    apply_pause_visibility();
+}
+
+void TacticalHud::apply_pause_visibility() {
+    State& state = *state_;
+    if (state.overlay != nullptr) {
+        state.overlay->show_paused(state.time_view.paused && !state.overview && !state.interface_hidden);
+    }
 }
 
 // One place decides whether the shell draws: every reason that hides it is read here (ui/interface_visibility.hpp).
@@ -737,6 +745,7 @@ void TacticalHud::set_minimap(const MinimapView& view) {
                                state.minimap_fog.passes());
     }
     EawrMinimap::Frame frame;
+    frame.backgrounds = view.backgrounds;
     for (const auto& warning : view.warnings) {
         frame.warnings.push_back({model::minimap_point(view.extents, warning.x, warning.y), warning.age});
     }

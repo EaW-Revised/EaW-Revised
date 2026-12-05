@@ -43,8 +43,6 @@ constexpr Fixed nine_tenths = ratio(9, 10);
 constexpr Fixed probe_step = whole(10);
 constexpr Fixed probe_limit = whole(180);
 constexpr Fixed degrees_per_radian_turn = whole(360); // turns -> degrees
-// SpaceStaticObstacleAvoidanceBonusDistance: no retail XML sets it; its default is 0.
-constexpr Fixed static_bonus{};
 // PC-06 (project, #520): the bounded search's cap on FoC's first try, the try from which its
 // estimate is weighted (FoC's third) and that weight.
 constexpr std::uint32_t bounded_first_expansions = 500;

@@ -287,7 +287,7 @@ def run_builder(argv):
 class BuilderTestCase(unittest.TestCase):
     def setUp(self):
         self._temporary = tempfile.TemporaryDirectory()
-        self.root = pathlib.Path(self._temporary.name)
+        self.root = pathlib.Path(self._temporary.name).resolve()
 
     def tearDown(self):
         self._temporary.cleanup()

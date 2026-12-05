@@ -4,6 +4,7 @@
 
 #include "eawr/sim/tactical/formation.hpp"
 #include "eawr/sim/tactical/pathfind.hpp"
+#include "eawr/sim/tactical/tsw.hpp"
 #include "eawr/sim/math/trig.hpp"
 
 #include "../math/wide.hpp"
@@ -1018,6 +1019,15 @@ core::Result<void> session_detail::Tick::commands() {
             }
             continue;
         }
+        if (std::holds_alternative<ScriptResetAbilityCounterPayload>(command.payload)) {
+            for (const auto id : command.units) {
+                const auto found = staged.find(id);
+                if (found == staged.end() || !found->second.abilities) continue;
+                for (auto& slot : found->second.abilities->slots)
+                    if (slot.ready_tick > tick) slot.ready_tick = tick + 1;
+            }
+            continue;
+        }
         if (const auto* selectable = std::get_if<ScriptSelectablePayload>(&command.payload)) {
             // Lua Set_Selectable(flag): the unit refuses player selection while it is false. Same group rules as Hide.
             const auto apply = [&](const EntityId id) {
@@ -1063,6 +1073,19 @@ core::Result<void> session_detail::Tick::commands() {
         if (const auto* to_point = std::get_if<ScriptTeleportPositionPayload>(&command.payload)) {
             for (const auto id : command.units) {
                 if (auto moved = lanes.scripted_teleport_position(*to_point, id); !moved) return moved;
+            }
+            continue;
+        }
+        if (const auto* face = std::get_if<ScriptFaceImmediatePayload>(&command.payload)) {
+            for (const auto id : command.units) {
+                const auto found = staged.find(id);
+                if (found == staged.end()) continue;
+                auto facing = tsw_facing(found->second.state.position, face->position);
+                if (!facing) return core::Result<void>::failure(facing.error());
+                // The original resets all facing angles to zero when both points coincide.
+                found->second.state.rotation = facing.value().value_or(math::identity_quat());
+                found->second.placement_cache.reset();
+                found->second.banked_placement_cache.reset();
             }
             continue;
         }

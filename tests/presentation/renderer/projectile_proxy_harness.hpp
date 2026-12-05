@@ -59,7 +59,7 @@ public:
         std::map<sim::EntityId, Pending> skin_poses_;
         std::map<sim::EntityId, render_categories::Role> category_roles_;
         std::map<sim::EntityId, int> diagnostic_owners_;
-        std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_;
+        std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_;
         std::set<sim::AssetId> non_casting_;
         struct Reservations {
             PayloadBudget fallback;
@@ -73,6 +73,7 @@ public:
             light_scales_[target] = 1;
             colorizations_[target] = 1;
             opacities_[target] = 1;
+            distance_fades_[target] = 1;
         }
         static void bind_instance_skin(RenderingServer& server, Instance& instance, const Resource& resource, const Pending*) {
             if (resource.skinned && resource.bone_count) instance.skeleton = server.skeleton_create();
@@ -120,7 +121,7 @@ int main() {
     result = renderer.reserve_proxy_instances(proxies, [&] { return ++attempts < 3; });
     assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
     assert(renderer.impl_->instances_.empty() && renderer.impl_->skin_poses_.empty());
-    assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty());
+    assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty());
     assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
     // A backend RID failure (separate from budget pressure) rolls back too.
     server->fail_on = server->serial + 4; // second proxy's skeleton

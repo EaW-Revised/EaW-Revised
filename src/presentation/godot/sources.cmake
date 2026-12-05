@@ -11,4 +11,5 @@ set(EAWR_GODOT_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/renderer_mesh_upload.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/fog_adapter.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/particle_adapter.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/particle_program.cpp"
 )

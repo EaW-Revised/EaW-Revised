@@ -23,7 +23,7 @@ namespace eawr::presentation::godot_backend {
                                                                             std::string_view logical_path) {
     auto loaded = assets::load_texture(filesystem, logical_path);
     if (loaded) {
-        core::load_profile::Scope scope(core::load_profile::Phase::texture);
+        core::load_profile::Scope scope(core::load_profile::Phase::texture_chain_environment);
         assets::extend_mip_chain(loaded.value(), assets::ChainKind::colour);
     }
     return loaded;

@@ -260,12 +260,12 @@ void Window::update(const SnapshotIn& snapshot, const std::uint64_t now_ms, cons
         }
         const auto colour = line.sender < snapshot.seats.size() ? snapshot.seats[line.sender].colour_index : line.sender;
         for (auto& piece : wrap(format_line(line, snapshot, style_, text_of), wrap_pixels, measure))
-            append(Row{std::move(piece), colour, false, now_ms + style_.expiry_ms}, now_ms);
+            append(Row{std::move(piece), colour, false, now_ms + style_.expiry_ms, line.sender}, now_ms);
     }
 }
 
 void Window::notice(std::string text, const std::uint64_t now_ms, const double wrap_pixels, const Measure& measure) {
-    for (auto& piece : wrap(text, wrap_pixels, measure)) append(Row{std::move(piece), 0, true, now_ms + style_.expiry_ms}, now_ms);
+    for (auto& piece : wrap(text, wrap_pixels, measure)) append(Row{std::move(piece), 0, true, now_ms + style_.expiry_ms, 0}, now_ms);
 }
 
 std::string notice_key(const SendResult result, const WindowStyle& style) {

@@ -3653,9 +3653,32 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
         expect(joined != frame.conflict->seats.end() && joined->player == expected_player,
             label + "the bystander is bound as it chose (or as the default says) on every peer");
     }
+    // #9283: the same seat also gives an independent galaxy order while the battle runs. It applies at once on every peer (the galaxy
+    // stays frozen for its clock), peers inside and outside the battle keep equal digests, and the returned galaxy has it.
+    // #9545: it is given as soon as the battle runs (the fighters have reported), not at the end of the fixed 20-tick step: the battle
+    // lasts about 28 ticks from the join, so an order given then lands within the input delay with the battle still running.
+    std::optional<std::pair<eawr::sim::EntityId, std::uint8_t>> stay_out_slot;
+    std::uint64_t stay_out_frozen{};
+    bool stay_out_checked = false;
     const bool bystander_mounts = expected_player != 0;
     if (!bystander_mounts) {
-        expect(peers.run_to(peers.lives[0]->frame().session_tick + 20), label + "fighters report after the join resolves");
+        if (mode == BystanderJoin::stay_out) {
+            for (unsigned step = 0; step < 20; ++step) {
+                const auto now = peers.lives[2]->frame(bystander);
+                if (now.battle && now.battle->completed_tick() > 0 && now.battle_join && now.battle_join->ready_resolved) break;
+                expect(peers.run_to(peers.lives[0]->frame().session_tick + 1), label + "fighters report after the join resolves");
+            }
+            const auto fleets = peers.lives[2]->frame().latest->fleets();
+            const auto own = std::find_if(fleets.begin(), fleets.end(), [](const auto& fleet) { return fleet.owner == 3; });
+            expect(own != fleets.end(), label + "the stay-out seat's faction has a fleet to order");
+            if (own != fleets.end()) {
+                const auto slot = static_cast<std::uint8_t>((own->orbit_slot + 1) % 3);
+                stay_out_frozen = peers.lives[0]->frame().latest->completed_tick();
+                peers.order(2, galactic::SetFleetOrbitSlot{own->id, slot});
+                stay_out_slot = std::pair{own->id, slot};
+            }
+        }
+        expect(peers.run_to(peers.lives[0]->frame().session_tick + (stay_out_slot ? 2 : 20)), label + "fighters report after the join resolves");
         const auto frame = peers.lives[2]->frame(bystander);
         expect(frame.battle && frame.battle->completed_tick() > 0 && frame.battle_join->ready_resolved
             && !eawr::platform::battle_ready_order(frame, bystander, conflict),
@@ -3672,6 +3695,18 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
             expect(eawr::viewer::galactic::battle_seat_view(view, bystander, true)
                 == eawr::viewer::galactic::BattleSeatView({true, view.battle_join ? view.battle_join->first_player : 0, false}),
                 label + "watching is a view-only perspective");
+            // Exercise the same handoff selection with each watched side as the defender.
+            auto objective_frame = view;
+            auto objective_conflict = std::make_shared<eawr::campaign::ConflictRecord>(*view.conflict);
+            objective_frame.conflict = objective_conflict;
+            const auto watched = view.battle_join->first_player;
+            const std::vector<eawr::sim::tactical::Player> sides{{watched, 42, 0, 0}, {99, 73, 0, 0}};
+            objective_conflict->defender = watched;
+            expect(eawr::viewer::galactic::handoff_objective_defender(objective_frame, bystander, true, sides),
+                label + "a stay-out spectator watching the defending side gets DEFEND");
+            objective_conflict->defender = 99;
+            expect(!eawr::viewer::galactic::handoff_objective_defender(objective_frame, bystander, true, sides),
+                label + "a stay-out spectator watching the attacking side gets ATTACK");
             auto feed = peers.lives[2]->battle_feed(conflict, bystander, true);
             expect(bool(feed), label + "a stay-out seat can borrow a spectator feed");
             if (feed) {
@@ -3713,24 +3748,7 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
     std::uint64_t tick = peers.lives[0]->frame().session_tick;
     // Step 1: a seat that stays out keeps the galaxy HUD, so its own galactic order (a speed change) is still agreed and applied.
     if (!bystander_mounts) peers.order(2, galactic::SetSpeed{false, double_speed});
-    // #9283: the same seat also gives an independent galaxy order while the battle runs. It applies at once on every peer (the galaxy
-    // stays frozen for its clock), peers inside and outside the battle keep equal digests, and the returned galaxy has it.
-    std::optional<std::pair<eawr::sim::EntityId, std::uint8_t>> stay_out_slot;
-    std::uint64_t stay_out_frozen{};
-    bool stay_out_checked = false;
-    unsigned stay_out_waits{};
-    // The chosen stay-out only: the deadline default ends its battle within a few ticks of the join, too soon to observe an order.
-    if (!bystander_mounts && mode == BystanderJoin::stay_out) {
-        const auto fleets = peers.lives[2]->frame().latest->fleets();
-        const auto own = std::find_if(fleets.begin(), fleets.end(), [](const auto& fleet) { return fleet.owner == 3; });
-        expect(own != fleets.end(), label + "the stay-out seat's faction has a fleet to order");
-        if (own != fleets.end()) {
-            const auto slot = static_cast<std::uint8_t>((own->orbit_slot + 1) % 3);
-            stay_out_frozen = peers.lives[0]->frame().latest->completed_tick();
-            peers.order(2, galactic::SetFleetOrbitSlot{own->id, slot});
-            stay_out_slot = std::pair{own->id, slot};
-        }
-    }
+    std::array<bool, 3> stay_out_landed{};
     auto fighter_feed = peers.lives[0]->battle_feed(conflict, peers.humans[0]);
     auto other_fighter_feed = peers.lives[1]->battle_feed(conflict, peers.humans[1]);
     std::vector<std::string> battle_hashes;
@@ -3746,17 +3764,27 @@ BystanderRun multiplayer_battle_join_three_peers(const std::array<std::size_t, 3
             }
         }
         expect(peers.run_to(++tick), label + "the battle advances through agreed ticks");
-        if (stay_out_slot && !stay_out_checked && ++stay_out_waits >= 4) {
-            // The order was agreed on its stamped tick: it is in every peer's galaxy while the battle still runs, the clock frozen.
-            stay_out_checked = true;
+        if (stay_out_slot && !stay_out_checked) {
+            // The order lands on its stamped tick (the submitting peer's tick plus the input delay), not after a fixed number of
+            // steps (#9545): wait on the agreed tick. The final digest and replay comparisons below prove every peer applied it at the same tick.
             for (net::PeerIndex peer = 0; peer < 3; ++peer) {
+                if (stay_out_landed[peer]) continue;
                 const auto frame = peers.lives[peer]->frame();
                 const auto now = frame.latest->fleets();
                 const auto moved = std::find_if(now.begin(), now.end(), [&](const auto& fleet) { return fleet.id == stay_out_slot->first; });
-                expect(frame.conflict && moved != now.end() && moved->orbit_slot == stay_out_slot->second
-                    && frame.latest->completed_tick() == stay_out_frozen,
-                    label + "the stay-out order applied during the battle on every peer, the galaxy clock frozen");
+                stay_out_landed[peer] = moved != now.end() && moved->orbit_slot == stay_out_slot->second;
+                if (stay_out_landed[peer])
+                    expect(frame.conflict && frame.latest->completed_tick() == stay_out_frozen,
+                        label + "the stay-out order applied during the battle on every peer, the galaxy clock frozen");
             }
+            stay_out_checked = stay_out_landed[0] && stay_out_landed[1] && stay_out_landed[2];
+        }
+        // #9545 edge: the seat keeps giving orders until the battle is over. The last ones are given inside the input delay of its end,
+        // so they are stamped for a tick after it: each applies on the galaxy after the return (the final slot below is the last one
+        // given, on every peer), none is dropped.
+        if (stay_out_slot && stay_out_checked && peers.lives[0]->frame().conflict) {
+            stay_out_slot->second = static_cast<std::uint8_t>((stay_out_slot->second + 1) % 3);
+            peers.order(2, galactic::SetFleetOrbitSlot{stay_out_slot->first, stay_out_slot->second});
         }
     }
     if (stay_out_slot) expect(stay_out_checked, label + "the stay-out order was checked while the battle ran");
@@ -3827,11 +3855,23 @@ void multiplayer_auto_resolve_opens_no_join() {
 void battle_seat_view_contracts() {
     using eawr::viewer::galactic::BattleSeatView;
     using eawr::viewer::galactic::battle_seat_view;
+    using eawr::viewer::galactic::battle_objective_defender;
+    const std::vector<eawr::sim::tactical::Player> objective_players{{11, 42, 0, 0}, {12, 42, 0, 0},
+                                                                    {21, 73, 0, 0}, {22, 73, 0, 0}};
+    expect(battle_objective_defender(objective_players, 11, 11), "solo defender gets DEFEND");
+    expect(!battle_objective_defender(objective_players, 21, 11), "solo attacker gets ATTACK");
+    expect(battle_objective_defender(objective_players, 12, 11), "defending co-op partner gets DEFEND");
+    expect(!battle_objective_defender(objective_players, 22, 11), "attacking co-op partner gets ATTACK");
+    expect(!battle_objective_defender(objective_players, 0, 11), "observer without a perspective is not a defender");
     auto record = std::make_shared<eawr::campaign::ConflictRecord>();
     record->seats = {{eawr::sim::SeatId{1}, 1}, {eawr::sim::SeatId{2}, 0}, {eawr::sim::SeatId{3}, 2}};
     eawr::platform::LiveGameFrame frame;
     expect(battle_seat_view(frame, eawr::sim::SeatId{1}) == BattleSeatView{}, "no battle, no battle view");
     frame.conflict = record;
+    record->defender = 11;
+    record->seats.push_back({eawr::sim::SeatId{4}, 12});
+    expect(eawr::viewer::galactic::handoff_objective_defender(frame, eawr::sim::SeatId{4}, false, objective_players),
+        "handoff gives a joined defender's teammate DEFEND from the resolved battle seat");
     expect(battle_seat_view(frame, eawr::sim::SeatId{1}) == BattleSeatView({true, 1, true}), "a seat with a battle player commands its side");
     expect(battle_seat_view(frame, eawr::sim::SeatId{3}) == BattleSeatView({true, 2, true}), "a seat that joined the other side commands it");
     expect(battle_seat_view(frame, eawr::sim::SeatId{2}) == BattleSeatView{}, "a seat with no battle player (an open join) has no battle view");

@@ -263,6 +263,39 @@ void GalacticMode::State::write_report_phases(std::ostringstream& output) const 
 }
 
 void GalacticMode::State::write_report_corruption(std::ostringstream& output) const {
+    std::size_t model_particle_effects{};
+    std::uint64_t model_particle_count{};
+    for (const auto& owner : model_particles) if (owner) {
+        model_particle_effects += owner->model_particle_effects();
+        model_particle_count += owner->model_particle_count();
+    }
+    output << ",\n  \"model_particles\": {\"effects\": " << model_particle_effects
+           << ", \"particles\": " << model_particle_count << "}";
+    // WGP-02b: what the distance fade gave each model object (the last camera pose applied).
+    output << ",\n  \"distance_fade\": [";
+    for (std::size_t index = 0; index < distance_fade_report.size(); ++index) {
+        const DistanceFadeEntry& entry = distance_fade_report[index];
+        output << (index ? ",\n    " : "\n    ") << "{\"id\": " << entry.id << ", \"layer\": " << entry.layer << ", \"model\": "
+               << json(entry.model) << ", \"excluded\": " << (entry.excluded ? "true" : "false") << ", \"fade\": " << entry.fade
+               << ", \"additive_surfaces\": " << entry.additive_surfaces << ", \"alpha_surfaces\": " << entry.alpha_surfaces
+               << ", \"shield_surfaces\": " << entry.shield_surfaces
+               << ", \"light_scale\": [" << entry.light_scale[0] << ", " << entry.light_scale[1] << ", " << entry.light_scale[2] << "]";
+        // What the rendering server holds for the first piece of each kind (read back, not the sums above).
+        GodotRenderer& target = const_cast<State*>(this)->planet_renderer(entry.id);
+        if (entry.additive_piece) {
+            const auto uploaded = target.uploaded_instance_parameters(*entry.additive_piece);
+            output << ", \"uploaded_additive_light_scale\": [" << uploaded.light_scale[0] << ", " << uploaded.light_scale[1] << ", "
+                   << uploaded.light_scale[2] << "]";
+        }
+        if (entry.shield_piece) {
+            const auto uploaded = target.uploaded_instance_parameters(*entry.shield_piece);
+            output << ", \"uploaded_shield_fade\": " << uploaded.distance_fade << ", \"uploaded_shield_light_scale\": ["
+                   << uploaded.light_scale[0] << ", " << uploaded.light_scale[1] << ", " << uploaded.light_scale[2] << "]";
+        }
+        if (entry.alpha_piece) output << ", \"uploaded_alpha_opacity\": " << target.uploaded_instance_parameters(*entry.alpha_piece).opacity;
+        output << "}";
+    }
+    output << (distance_fade_report.empty() ? "]" : "\n  ]");
     std::size_t corruption_effects{}, corruption_resources{}, corruption_reserved{}, corruption_refused{};
     std::uint64_t corruption_particle_count{}, one_shots_started{};
     std::size_t one_shots{};
@@ -804,7 +837,10 @@ void GalacticMode::State::write_report_galaxy(std::ostringstream& output) const 
                    << ", \"fleets\": " << marker.fleets << ", \"members\": "
                    << marker.members << ", \"colour\": " << rgb(marker.colour) << ", \"position\": "
                    << point(marker.position) << ", \"destination\": " << marker.destination
-                   << ", \"facing\": " << point(marker.facing) << "}";
+                   << ", \"facing\": " << point(marker.facing);
+            if (const auto line = fleet_line_colours.find(marker.fleet); line != fleet_line_colours.end())
+                output << ", \"line_colour\": " << rgb(line->second);
+            output << "}";
         }
         output << "]";
     }
@@ -835,6 +871,21 @@ void GalacticMode::State::write_report_planet_hud(std::ostringstream& output) co
                << ", \"colour\": [" << byte(colour.r) << ", " << byte(colour.g) << ", " << byte(colour.b) << "]"
                << ", \"alpha\": " << label->get_modulate().a
                << ", \"sibling_index\": " << label->get_index();
+        if (const auto anchor = hud_planet_anchors.find(id); anchor != hud_planet_anchors.end())
+            output << ", \"anchor\": [" << anchor->second.x << ", " << anchor->second.y << "]";
+        output << "}";
+    }
+    // #9397: the ring (`g_planet_ring`) of each planet and its place among the group's controls: the original draws it first.
+    output << "], \"planet_rings\": [";
+    std::size_t rings_written = 0;
+    for (const auto& [id, ring] : planet_rings) {
+        const auto rect = ring->get_global_rect();
+        const auto* parent = ring->get_parent();
+        output << (rings_written++ ? ", " : "") << "{\"planet\": " << id
+               << ", \"visible\": " << (ring->is_visible() ? "true" : "false")
+               << ", \"index\": " << ring->get_index()
+               << ", \"siblings\": " << (parent ? parent->get_child_count() : 0)
+               << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]";
         if (const auto anchor = hud_planet_anchors.find(id); anchor != hud_planet_anchors.end())
             output << ", \"anchor\": [" << anchor->second.x << ", " << anchor->second.y << "]";
         output << "}";
@@ -880,6 +931,9 @@ void GalacticMode::State::write_report_planet_hud(std::ostringstream& output) co
                << ", \"apparent_allegiance_owner\": " << optional_number(facts.apparent_allegiance_owner)
                << ", \"apparent_allegiance_none\": " << (facts.apparent_allegiance_none ? "true" : "false")
                << ", \"faction\": " << json(facts.observed_faction)
+               // Legacy #9305: the planet display's resolved faction colour (0..255), the simplified-colours option's effect.
+               << ", \"name_colour\": [" << std::lround(facts.name_colour.r * 255.0F) << ", " << std::lround(facts.name_colour.g * 255.0F)
+               << ", " << std::lround(facts.name_colour.b * 255.0F) << "]"
                << ", \"ground\": " << optional_number(facts.ground_level)
                << ", \"space\": " << optional_number(facts.space_level)
                << ", \"structures\": " << optional_number(facts.structures)

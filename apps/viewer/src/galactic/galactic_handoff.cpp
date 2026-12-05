@@ -62,6 +62,7 @@ void copy_colour_roster(MapMode::Options& map, const sim::galactic::GalacticSnap
 GalacticMode::State::~State() {
     disconnect_scene_refresh(); // No pre-draw callback may outlive this state or its viewports.
     for (auto& particles : corruption_particles) particles.reset(); // Resources precede scene hosts.
+    for (auto& particles : model_particles) particles.reset();
     corruption_lines.reset(); corruption_paths.reset();
     corruption_uploaded_quads.clear(); corruption_quads.clear(); corruption_particle_layers.clear();
     save_controls.reset();
@@ -693,7 +694,8 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         map.corruption_mission = frame.conflict->corruption_mission;
         // #9404: a campaign battle shows the Mission Objectives panel; its primary line depends on the layer and the local side.
         map.campaign_objective = MapMode::Options::CampaignObjective{frame.conflict->layer == campaign::BattleLayer::space,
-            frame.conflict->defender == galaxy->local.player};
+            galactic_view::handoff_objective_defender(frame, sim::SeatId{galaxy->local.seat},
+                watching_battle && watch_conflict == frame.conflict->id, prepared->replay.setup.players)};
         map.populate = true; map.interactive = true;
         map.content = battle_content;
         map.shaders = shaders; // The session's cache: the battle reuses the galaxy's programs instead of compiling its own.
@@ -709,7 +711,9 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         if (frame.latest) { copy_colour_roster(map, *frame.latest); map.colour_looks = match_colour_looks(map.colour_seats); }
         for (const auto& identity : options.lan_players)
             map.controller_names.emplace_back(identity.seat, identity.player);
+        map.chat_seats = viewer::galactic::battle_chat_seats(options.lan_players);
         map.observer_multiplayer = options.lan_match != nullptr;
+        if (options.lan_match) map.shared_roster = [this] { return battle_roster(); };
         // #5130: the player fallback remains faction-wide; mobile names use the
         // separate observer seat identities when controller policy is enabled.
         for (const auto& binding : frame.conflict->seats) {
@@ -1063,7 +1067,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         map.content = battle_content;
         map.shaders = shaders;
         map.campaign_objective = MapMode::Options::CampaignObjective{entry->layer == campaign::BattleLayer::space,
-            entry->defender == galaxy->local.player}; // #9404
+            galactic_view::battle_objective_defender(prepared->replay.setup.players, battle_player, entry->defender)}; // #9404
         // The handoff owns its loading screen. MapMode's externally supplied
         // screen requires a manual Begin, while this transition begins on ready.
         map.borrowed_battle = prepared;
@@ -1073,6 +1077,8 @@ bool GalacticMode::State::process_handoff(double delta) {
         if (handoff_frame.latest) { copy_colour_roster(map, *handoff_frame.latest); map.colour_looks = match_colour_looks(map.colour_seats); }
         for (const auto& identity : options.lan_players)
             map.controller_names.emplace_back(identity.seat, identity.player);
+        if (options.lan_match) map.shared_roster = [this] { return battle_roster(); };
+        map.chat_seats = viewer::galactic::battle_chat_seats(options.lan_players);
         if (options.lan_match) map.shared_pause_notice = [match = options.lan_match, players = options.lan_players,
                                                           notice = viewer::galactic::BattlePauseNotice{}]() mutable -> const std::string& {
             return notice.refresh(match->pause_notice_revision(), [&] { return match->view(); }, players);

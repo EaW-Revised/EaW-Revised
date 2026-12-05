@@ -1136,6 +1136,17 @@ void synthetic_start() {
                && sensed.value().snapshot()->sha256() != blind.value().snapshot()->sha256(),
            "the sensor table feeds the snapshot, not the state");
 
+    if (sensed && blind) {
+        // Supply loaded content independently of the sensor count argument: the census
+        // must read every tick-zero value from the actual session.
+        const skirmish::CensusTickZero tick_zero{sensed.value().completed_tick(), sensed.value().state_sha256(),
+            sensed.value().snapshot()->sha256(), sensed.value().next_entity_id()};
+        const auto loaded_census = skirmish::census_json(start.setup, nullptr, {}, &tick_zero);
+        expect(loaded_census && loaded_census.value().find(sensed.value().snapshot()->sha256()) != std::string::npos
+                   && loaded_census.value().find(sensed.value().state_sha256()) != std::string::npos,
+               "census uses the loaded session tick-zero snapshot and state");
+    }
+
     // The census with and without the start agree on everything the setup holds.
     const auto named = skirmish::census_json(start.setup, &start);
     const auto bare = skirmish::census_json(start.setup, nullptr);

@@ -667,6 +667,17 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     };
     inputs.quit_after = options.quit_after;
     inputs.extra = options.extra;
+    // An additional instance is started directly rather than through a launch-profile action.
+    // Consume its names path here so the same existence check applies before forwarding it.
+    for (auto it = inputs.extra.begin(); it != inputs.extra.end();) {
+        if (*it != L"--eawr-mod-names-file") { ++it; continue; }
+        it = inputs.extra.erase(it);
+        if (it != inputs.extra.end() && !it->starts_with(L"--")) {
+            const fs::path path(*it);
+            if (path.is_absolute()) inputs.mod_names_file = path;
+            it = inputs.extra.erase(it);
+        }
+    }
     if (multi) {
         // Saves and the font cache stay shared with the first instance; the host port is this instance's own.
         inputs.save_dir = primary_viewer / "saves";
@@ -716,7 +727,13 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         return true;
     };
     const auto select_profile = [&](const JsonValue& action) {
-        return select_profile_id(action.string_member("profile"));
+        inputs.mod_names_file.reset();
+        if (!select_profile_id(action.string_member("profile"))) return false;
+        if (const auto* names = action.string_member("mod_names_file"); names && !names->empty()) {
+            const auto path = path_from_utf8(*names);
+            if (path.is_absolute()) inputs.mod_names_file = path;
+        }
+        return true;
     };
     // Instance n >= 2: the game's user:// follows APPDATA, set only for the game child (never the manager).
     const auto game_environment = [&](bool on) {

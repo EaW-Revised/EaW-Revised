@@ -554,7 +554,8 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     // The session section stores the recording in its pooled form: the production offer tables go to `pool`, written as
     // the offer-pool section once the production state and the owner barrier have added theirs.
     gc::OfferPool pool;
-    auto replay = gc::write_replay(recorded.value().commands, &pool);
+    Bytes standalone_bytes;
+    auto replay = gc::write_replay(recorded.value().commands, &pool, &standalone_bytes);
     if (!replay) return core::Result<Checkpoint>::failure(replay.error());
     clock.lap(&GameCaptureTimings::replay_us);
     auto state = galaxy_sections(session, pool);
@@ -566,12 +567,9 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     // the window holds none.
     // The digest chains the standalone replay bytes (tables inline), exactly what GameSession::history_frontier()
     // seals during play, so a peer or a later save derives the same boundary whatever form its save stores.
-    auto sealed = [&] {
-        core::work::bump(core::work::Kind::history_frontier);
-        auto standalone = gc::write_replay(recorded.value().commands);
-        if (!standalone) return core::Result<campaign::HistoryBoundary>::failure(standalone.error());
-        return campaign::history_frontier_of(recorded.value(), standalone.value(), session.completed_tick());
-    }();
+    core::work::bump(core::work::Kind::history_frontier);
+    auto sealed = campaign::history_frontier_of(recorded.value(), standalone_bytes, session.completed_tick());
+    Bytes{}.swap(standalone_bytes);
     if (!sealed) return core::Result<Checkpoint>::failure(sealed.error());
     if (probe.frontier) *probe.frontier = sealed.value();
     clock.lap(&GameCaptureTimings::frontier_us);
@@ -809,13 +807,19 @@ core::Result<mods::ModDescription> inspect_game_mods(const Checkpoint& saved) {
     if (!description) return fail<mods::ModDescription>("malformed mod-list section");
     return core::Result<mods::ModDescription>::success(std::move(*description));
 }
+core::Result<Checkpoint> capture_save_sections(const campaign::GameSession& session, const Identities& build,
+    std::span<const std::uint8_t> hints, const mods::ModDescription& description) {
+    if (hints.size() > max_bytes) return fail<Checkpoint>("presentation hints exceed the byte limit", {}, diagnostic_codes::resource_limit);
+    auto captured = capture(session, build, description);
+    if (!captured) return captured;
+    if (!hints.empty()) captured.value().sections.push_back({static_cast<std::uint16_t>(SectionId::presentation_hints), 1, false, Bytes(hints.begin(), hints.end())});
+    return captured;
+}
 core::Result<Bytes> save_game_checkpoint(const campaign::GameSession& session, const Identities& build,
     std::span<const std::uint8_t> hints, const mods::ModDescription& description) {
-    if (hints.size() > max_bytes) return fail<Bytes>("presentation hints exceed the byte limit", {}, diagnostic_codes::resource_limit);
-    auto captured = capture(session, build, description);
-    if (!captured) return core::Result<Bytes>::failure(captured.error());
-    if (!hints.empty()) captured.value().sections.push_back({static_cast<std::uint16_t>(SectionId::presentation_hints), 1, false, Bytes(hints.begin(), hints.end())});
-    return write_checkpoint(captured.value());
+    auto saved = capture_save_sections(session, build, hints, description);
+    if (!saved) return core::Result<Bytes>::failure(saved.error());
+    return write_checkpoint(saved.value());
 }
 // The agreed capture: the container, its bytes and the proof digests come from one pass. The digests are the ones the resume
 // section binds (the same values inspect_game_resume would read back from the bytes), so the capturing peer neither parses its

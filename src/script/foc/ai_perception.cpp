@@ -790,6 +790,17 @@ std::optional<Real> Engine::pad_count(const tactical::PlayerId player,
     for (const auto& name : names) {
         const auto found = host_->types_by_name.find(name);
         if (found == host_->types_by_name.end()) {
+            // WAS-11 accepts object types even when this battle did not materialize
+            // them. Their catalog identity can still be compared with pad menus.
+            if (open && host_->setup.content.catalog_types) {
+                const auto& catalog = *host_->setup.content.catalog_types;
+                const auto entry = std::lower_bound(catalog.begin(), catalog.end(), name,
+                    [](const auto& row, const std::string& value) { return row.first < value; });
+                if (entry != catalog.end() && entry->first == name) {
+                    types.push_back(entry->second);
+                    continue;
+                }
+            }
             // WAS-10: an unknown built-count type contributes nothing; the
             // remaining filters still count. Open-pad validation is separate.
             if (open) return std::nullopt;

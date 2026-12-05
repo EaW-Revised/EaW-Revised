@@ -226,13 +226,8 @@ void GalacticMode::State::service_planet_hover() {
     if (separator.is_valid()) image(separator,
         Rect2(Vector2(panel.get_center().x - separator->get_width() * scale * 0.5F,at.y),separator->get_size() * scale), Color(1,1,1,1));
     at.y += separator_height;
-    auto tint = facts.name_colour;
-    if (simplified_faction_colours() || content->tutorial) {
-        if (const auto* faction = galactic_view::affiliation_for_owner(*content, facts.observed_owner)) {
-            const auto* local = galaxy->local.player ? galactic_view::affiliation_for_owner(*content, galaxy->local.player) : nullptr;
-            tint = galactic_view::resolved_faction_colour(*content, *faction, local, simplified_faction_colours());
-        }
-    }
+    // Legacy #9305: name_colour is already the resolved faction colour (WGUI-187).
+    const auto tint = facts.name_colour;
     const Color owner(tint.r,tint.g,tint.b,1);
     for (unsigned row = 0; row < pip_art.size(); ++row) {
         if (pip_art[row].is_null()) continue;

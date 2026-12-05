@@ -84,6 +84,7 @@ CommandLayer layer_of(const CommandPayload& payload) noexcept {
                           [](const CorruptionDialogOpened&) { return CommandLayer::session; },
                           [](const DebugConsoleCommand&) { return CommandLayer::session; },
                           [](const StorySpeechDone&) { return CommandLayer::session; },
+                          [](const ConflictZoomDone&) { return CommandLayer::session; },
                           [](const ProductionCommand&) { return CommandLayer::galactic; },
                           [](const SellObject&) { return CommandLayer::galactic; },
                           [](const ObserverCommand&) { return CommandLayer::galactic; },
@@ -138,6 +139,7 @@ std::uint16_t opcode_of(const CommandPayload& payload) noexcept {
                           [](const CorruptionDialogOpened&) { return session_opcodes::corruption_dialog_opened; },
                           [](const DebugConsoleCommand&) { return session_opcodes::debug_console; },
                           [](const StorySpeechDone&) { return session_opcodes::story_speech_done; },
+                          [](const ConflictZoomDone&) { return session_opcodes::conflict_zoom_done; },
                           [](const ProductionCommand&) { return galactic_opcodes::production; },
                           [](const SellObject&) { return galactic_opcodes::sell_object; },
                           [](const ObserverCommand&) { return galactic_opcodes::observer_intelligence; },
@@ -191,6 +193,7 @@ std::vector<std::uint8_t> encode_payload(const CommandPayload& payload) {
                        bytes.insert(bytes.end(), command.args.begin(), command.args.end());
                    },
                    [&](const StorySpeechDone& command) { detail::put_u64(bytes, command.line); },
+                   [&](const ConflictZoomDone& command) { detail::put_u64(bytes, command.conflict); },
                    [&](const GuiClick& command) {
                        if (command.component.empty() || command.component.size() > max_gui_component_name) return;
                        for (const unsigned char c : command.component) if (c <= 0x20 || c >= 0x7F) return;
@@ -334,6 +337,11 @@ std::optional<CommandPayload> decode_payload(
         if (opcode == session_opcodes::story_speech_done) {
             StorySpeechDone command;
             if (!reader.read_u64(command.line) || !command.line || reader.remaining()) return std::nullopt;
+            return CommandPayload{command};
+        }
+        if (opcode == session_opcodes::conflict_zoom_done) {
+            ConflictZoomDone command;
+            if (!reader.read_u64(command.conflict) || !command.conflict || reader.remaining()) return std::nullopt;
             return CommandPayload{command};
         }
         if (opcode == session_opcodes::gui_click) {

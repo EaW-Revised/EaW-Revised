@@ -1030,6 +1030,7 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
     assign("AITarget", target != nullptr ? std::optional<Value>(Value{authoritative::Handle{handle_ai_target, target->id}})
                                          : std::nullopt);
     std::int64_t thread = 0;
+    std::vector<std::string> empty_taskforces;
     for (std::size_t index = 0; index < definition.taskforces.size(); ++index) {
         const TaskForceDef& tf_def = definition.taskforces[index];
         auto thread_function = scripts.read_global(instance, tf_def.name + "_Thread");
@@ -1057,7 +1058,10 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
         }
         // PL-40: no selected live or reinforcement units means no optional TaskForce,
         // and therefore no coroutine that could abort the other forces' plan.
-        if (tf.types.empty() && !tf_def.required) continue;
+        if (tf.types.empty()) {
+            empty_taskforces.push_back(tf_def.name);
+            if (!tf_def.required) continue;
+        }
         tf.id = allocate_taskforce_id(player).value();
         tf.thread = thread++;
         assign(tf_def.name, Value{authoritative::Handle{handle_taskforce, tf.id}});
@@ -1079,6 +1083,8 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
     if (player.running.emplace(id, std::move(plan)).second) {
         index_runtime(runtime_index_.plans, id, player.player);
     }
+    for (const auto& name : empty_taskforces)
+        record(&player.running.at(id), player.player, "empty_taskforce", name);
     std::string started = std::to_string(goal.potential->units.size()) + " units, desire " + show(goal.desire);
     if (host_->setup.journal && !player.galactic && target != nullptr && target->object != 0) {
         // Observe retained selection and current view fields only. Re-evaluating an

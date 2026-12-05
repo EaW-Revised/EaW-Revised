@@ -7,6 +7,7 @@
 #include "eawr/presentation/lighting/lighting.hpp"
 
 #include <godot_cpp/classes/canvas_layer.hpp>
+#include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/environment.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/shader.hpp>
@@ -90,6 +91,22 @@ bool GalacticMode::State::build_scenes() {
         layer.image->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
         if (index == 0) renderer = std::make_unique<GodotRenderer>(*layer.host, shaders);
         else layer.renderer = std::make_unique<GodotRenderer>(*layer.host, shaders);
+        if (!previous) {
+            // The first pass has nothing under it: the game clears it to black, so a faded (blended) surface of this pass
+            // blends over black instead of over a transparent backing.
+            auto* underlay = memnew(CanvasLayer);
+            underlay->set_layer(-1);
+            layer.viewport->add_child(underlay);
+            auto* black = memnew(ColorRect);
+            black->set_color(Color(0.0F, 0.0F, 0.0F, 1.0F));
+            black->set_size(Vector2(static_cast<float>(camera.width), static_cast<float>(camera.height)));
+            black->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+            underlay->add_child(black);
+            Ref<Environment> environment(memnew(Environment));
+            environment->set_background(Environment::BG_CANVAS);
+            environment->set_canvas_max_layer(-1);
+            layer.host->get_world_3d()->set_environment(environment);
+        }
         if (previous) {
             auto* underlay = memnew(CanvasLayer);
             underlay->set_layer(-1);
@@ -172,7 +189,7 @@ void GalacticMode::State::refresh_scenes() {
     // pixels also need clearing when a load or another teardown removes them.
     std::array<bool, 4> dynamic_owners{};
     for (std::size_t index = 1; index < scenes.size(); ++index)
-        dynamic_owners[index] = bool(corruption_particles[index]);
+        dynamic_owners[index] = bool(corruption_particles[index]) || bool(model_particles[index]);
     if (corruption_lines && content && audio_catalog)
         dynamic_owners.at(static_cast<std::size_t>(galactic_view::galactic_particle_layer(
             *audio_catalog, content->corruption_style.line_particle))) = true;
@@ -217,10 +234,13 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
         const auto& planet = objects[index];
         const auto chosen = planet_models.at(planet.id);
         if (!chosen) continue;
-        const auto& surfaces = models[*chosen].surfaces;
+        const auto& model = models[*chosen];
+        const auto& surfaces = model.surfaces;
         const auto idle = std::find_if(surfaces.begin(), surfaces.end(),
             [](const auto& surface) { return surface.idle.has_value(); });
-        if (idle == surfaces.end()) continue;
+        const animation::Player* player = idle == surfaces.end() ? (model.proxy_player ? &*model.proxy_player : nullptr)
+                                                                  : &*idle->idle;
+        if (!player) continue;
         bool loop = true;
         presentation::animation::RateMod rate{};
         if (content) {
@@ -231,7 +251,7 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
         const double clock = viewer::galactic::idle_rate_clock(
             planet.id == selection_cursor_id ? animation_time - selection_cursor.started : animation_time, rate);
         auto sample_timer = measure_frame(FramePhase::sample);
-        auto pose = idle->idle->sample({static_cast<float>(clock),
+        auto pose = player->sample({static_cast<float>(clock),
             loop ? animation::PlaybackMode::loop : animation::PlaybackMode::clamp, 0.0F});
         sample_timer.finish();
         if (!pose) {
@@ -239,6 +259,33 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
             return false;
         }
         poses[index] = std::move(pose.value());
+    }
+    std::array<std::vector<GalacticModelParticle>, 4> model_effects;
+    for (std::size_t index = 0; index < objects.size(); ++index) {
+        const auto& object = objects[index];
+        const auto chosen = planet_models.at(object.id);
+        if (!chosen || !poses[index]) continue;
+        const auto& model = models[*chosen];
+        if (model.layer == 0) continue;
+        for (const auto& proxy : model.proxies) {
+            if (proxy.bone >= poses[index]->bones.size() || !poses[index]->bones[proxy.bone].visible
+                || !galactic_view::surface_drawn(proxy.alternate, 0)) continue;
+            const auto& m = poses[index]->bones[proxy.bone].model_asset;
+            const float scale = object.scale;
+            particles::EmitterFrame frame;
+            frame.origin = {object.position.x + scale * m[12], object.position.y + scale * m[13],
+                            object.position.z + scale * m[14]};
+            frame.basis = {{scale*m[0], scale*m[1], scale*m[2]},
+                           {scale*m[4], scale*m[5], scale*m[6]},
+                           {scale*m[8], scale*m[9], scale*m[10]}};
+            model_effects[model.layer].push_back({object.id, proxy.ordinal, model.logical_path, proxy.effect, frame});
+        }
+    }
+    for (std::size_t layer = 1; layer < scenes.size(); ++layer) {
+        auto& owner = model_particles[layer];
+        if (!owner && !model_effects[layer].empty() && scenes[layer].host && filesystem)
+            owner = std::make_unique<CorruptionParticles>(*scenes[layer].host, filesystem);
+        if (owner && !owner->service_model_particles(model_effects[layer], camera, step, failure)) return false;
     }
     for (std::size_t index = 0; index < scenes.size(); ++index)
         (index == 0 ? *renderer : *scenes[index].renderer).begin_skin_batch(false);

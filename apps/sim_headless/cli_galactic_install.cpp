@@ -474,6 +474,7 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
                 std::cerr << eawr::core::format_diagnostic(eawr::core::load_note_diagnostic(note)) << '\n';
         };
         live_options.workers = request.workers;
+        live_options.saves.directory = request.save_loop_directory;
         live_options.pacing = eawr::platform::LiveGameSession::Pacing::driven;
         // WST-53: what the sub-plot scripts ran into, once per distinct fault (the tick is dropped from the text).
         std::mutex script_mutex;
@@ -491,6 +492,42 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
         };
         auto live = eawr::platform::LiveGameSession::start(std::move(prepared).value(), live_options);
         if (!live) return fail("live-start", live.error());
+        if (!request.save_loop_directory.empty()) {
+            auto& game = *live.value();
+            const auto seats = before->seats();
+            const auto human = std::find_if(seats.begin(), seats.end(), [](const auto& seat) {
+                return seat.active && seat.kind == gc::SeatKind::human;
+            });
+            if (human == seats.end()) { report.note("save-loop", false, "no active human seat"); return finish(3); }
+            eawr::sim::EntityId answered{};
+            const auto advance = [&](std::uint64_t tick) {
+                return eawr::platform::advance_unattended(game, tick, std::chrono::minutes(10), answered).reached;
+            };
+            for (std::uint64_t at = 5; at < request.live_ticks; at += 5) {
+                if (!advance(at)) { report.note("save-loop", false, "advance refused before save"); return finish(3); }
+                eawr::platform::LiveSaveRequest save;
+                save.seat = human->seat_id;
+                save.name = "prof-" + std::to_string(at);
+                const auto token = game.request_save(save);
+                if (!advance(at + 1) || !game.wait_save(token, std::chrono::minutes(10))) {
+                    report.note("save-loop", false, "save did not finish: " + save.name); return finish(3);
+                }
+                const auto outcome = game.terminal_save_outcome(token);
+                if (!outcome || outcome->phase != eawr::platform::LiveSavePhase::completed) {
+                    if (outcome && outcome->diagnostic) return fail("save-loop", *outcome->diagnostic);
+                    report.note("save-loop", false, "save failed: " + save.name); return finish(3);
+                }
+                auto loaded = game.prepare_load(save.name, false);
+                if (!loaded) return fail("save-loop-restore", loaded.error());
+                const auto hashes = game.tick_hashes();
+                const bool equal = !hashes.empty() && loaded.value()->completed_tick() == at + 1
+                    && loaded.value()->state_sha256() == hashes.back();
+                report.note("save-loop", equal, save.name + " tick=" + std::to_string(at + 1)
+                    + " restored=" + loaded.value()->state_sha256());
+                if (!equal) return finish(3);
+            }
+            return finish(0);
+        }
         const auto memory_checkpoint = [&](std::uint64_t tick) {
             if (!eawr::diagnostics::GcMemory::enabled()) return;
             constexpr std::array<std::uint64_t, 6> ticks{0, 600, 1800, 3600, 7200, 14400};

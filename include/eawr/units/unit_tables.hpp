@@ -265,6 +265,7 @@ struct UnitType final {
     std::vector<SpecialUnlock> special_unlocks{}; // WSW-10/46: space-automatic battlefield effects.
     bool consume_after_special_fire{}; // WSW-09: authored marker, independent of unlock kind.
     bool star_base{}; // effective DUMMY_STAR_BASE behavior
+    bool ai_dummy{}; // DCL-01: current runtime type's Is_Dummy; a squadron uses its team container
     bool unit_ai{}; // WTA-29: damage retaliation belongs to the type, regardless of owner
     bool targeting{}; // EX-31: effective TARGETING behavior; AI attack blocks give such movers the attack order
     std::uint64_t attack_category_restrictions{}; // WTA-29: type gate, distinct from weapon restrictions

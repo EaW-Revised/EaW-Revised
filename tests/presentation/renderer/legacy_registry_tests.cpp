@@ -448,6 +448,10 @@ void source_contracts() {
         check(source.find("CUSTOM0.y + eawr_edge_brightness") != std::string_view::npos
                   && source.find("NORMAL.y") == std::string_view::npos,
             "the shield edge term reads the carried normal, not the skinned one");
+        check(source.find("instance uniform float eawr_distance_fade = 1.0") != std::string_view::npos
+                  && source.find("eawr_vertex_color * eawr_distance_fade") != std::string_view::npos
+                  && source.find("eawr_unit_light_scale") == std::string_view::npos,
+            "the shield colour takes the galactic distance fade through its own channel and still ignores the light scale");
     }
     check(legacy::bone_space_normals(shield) && !legacy::bone_space_normals(selector(legacy::mesh_shield::farseer_family, RenderPass::transparent)),
         "the shield edge term reads the normal in the mesh's authored space; the rim family reads the uploaded one");

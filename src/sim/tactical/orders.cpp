@@ -127,7 +127,7 @@ core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slo
         if (!filter) return Result::failure(filter.error());
         query.start = query.end = {candidate.x, candidate.y};
         if (candidates != nullptr) ++*candidates;
-        const auto collision = find_dual_collision(world, footprint.layer, query);
+        const auto collision = find_dual_collision(world, footprint.layer, query, rules.static_obstacle_bonus);
         if (!collision) return Result::failure(collision.error());
         if ((collision.value() & filter.value()) == 0) return Result::success(candidate);
         if (dx.raw() == 0 && dy.raw() == 0) break;

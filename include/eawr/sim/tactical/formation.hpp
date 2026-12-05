@@ -15,10 +15,6 @@
 // functions of Q24 values: no clock, thread or host input.
 namespace eawr::sim::tactical {
 
-// gameconstants.xml SpacePathfindFrameDelayDelta (FM-08): frames between two ships of one layer
-// planning their paths.
-inline constexpr std::uint32_t pathfind_frame_delay = 2;
-
 // A ship of a group move as the mapping sees it at the order's frame.
 struct FormationMember {
     EntityId entity{};

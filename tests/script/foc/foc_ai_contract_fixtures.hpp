@@ -331,6 +331,7 @@ public:
 void equations();
 void random_and_hash();
 void game_random_forms();
+void campaign_game_binding();
 void plan_scan_is_charged();
 void capture_target_application();
 void forced_object_fog();
@@ -439,6 +440,7 @@ void native_object_script_ownership();
 void object_turn_cadence_pins();
 void production_object_turns();
 void object_script_contracts();
+void despawn_then_exit_contracts();
 void ai_difficulty_levels();
 
 } // namespace foc_contract

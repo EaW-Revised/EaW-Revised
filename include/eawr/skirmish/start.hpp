@@ -483,15 +483,24 @@ using MapObjectFilter = std::function<bool(const MapPlacement&, const StartFacti
     const StartInputs& inputs, std::span<const SelectedStartUnit> selected, bool map_first = false,
     const MapObjectFilter& map_filter = {});
 
+struct CensusTickZero final {
+    std::uint64_t completed_tick{};
+    std::string state_sha256;
+    std::string snapshot_sha256;
+    std::uint64_t next_entity_id{};
+};
+
 // The tick-zero census as UTF-8 JSON (LF lines, no BOM). With `start`, it also
 // lists names, markers, colours, powers and launches; without it, it lists only
 // what the setup holds, so a census from a replay header alone can be compared
 // with the census of the start that wrote it. `sensors` feeds the tick-zero
-// snapshot's visibility; the state hash does not depend on it.
+// snapshot visibility when no session is supplied. Supplied values must come from the
+// session created from the same setup and sensors, before it advances.
 [[nodiscard]] core::Result<std::string> census_json(
     const sim::tactical::TacticalSetup& setup,
     const SkirmishStart* start,
-    std::span<const sim::tactical::SensorProfile> sensors = {});
+    std::span<const sim::tactical::SensorProfile> sensors = {},
+    const CensusTickZero* tick_zero = nullptr);
 
 namespace diagnostic_codes {
 inline constexpr std::string_view input = "EAWR-SKIRMISH-0001";

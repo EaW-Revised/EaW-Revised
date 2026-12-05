@@ -581,6 +581,11 @@ BonusIconStyle planet_bonus_icon_style(const bool layer_visible, const std::stri
         owner_colour ? *owner_colour : Rgb{grey, grey, grey}};
 }
 
+PlanetRingStyle planet_ring_style(const Rgb* owner_colour, const int component_alpha, const float fade) noexcept {
+    const float alpha = static_cast<float>(std::clamp(component_alpha, 0, 255)) / 255.0F * fade;
+    return {owner_colour && alpha > 0.0F, owner_colour ? *owner_colour : Rgb{}, alpha};
+}
+
 BonusIconRect planet_bonus_icon_rect(const double anchor_x, const double anchor_y, const double offset_x,
     const double offset_y, const double ui_scale, const double texture_width, const double texture_height,
     const double component_scale) noexcept {

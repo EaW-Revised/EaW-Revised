@@ -174,6 +174,13 @@ struct ModelUpload final {
     float body_radius{};
     std::optional<galactic_view::Vec3> station_anchor;
     std::optional<animation::Player> authored_idle_probe;
+    struct Proxy final {
+        std::size_t ordinal{}, bone{};
+        std::string effect;
+        int alternate{-1};
+    };
+    std::vector<Proxy> proxies;
+    std::optional<animation::Player> proxy_player;
     std::vector<sim::AssetId> effect_clock_assets;
     struct Surface final {
         std::string mesh;
@@ -275,6 +282,7 @@ struct GalacticMode::State final {
     galactic_view::CorruptionIndex<galactic_view::CorruptionPlanetFact> corruption_fact_index;
     std::map<std::string, std::size_t, std::less<>> corruption_particle_layers;
     std::array<std::unique_ptr<CorruptionParticles>, 4> corruption_particles;
+    std::array<std::unique_ptr<CorruptionParticles>, 4> model_particles;
     std::map<sim::galactic::TypeId, galactic_view::DestructionEffectArt> destruction_effect_art;
     std::uint64_t effect_event_cursor{}, destruction_effect_events{};
     std::unique_ptr<CorruptionParticles> corruption_lines;
@@ -363,6 +371,13 @@ struct GalacticMode::State final {
         std::uint64_t builds{};
         // The factions' colour data and the lobby palette behind the chips of a shared side, read once (defined in galactic_lan_hud.cpp).
         mutable std::shared_ptr<const LanRosterColourSource> colour_source;
+        std::vector<presentation::ui::mp_roster::Row> battle_rows;
+        std::uint64_t battle_signature{};
+        bool battle_rows_built{};
+        std::uint64_t chat_colour_signature{};
+        const void* chat_colour_target{};
+        const void* chat_colour_hub{};
+        bool chat_colour_in_battle{};
     } lan_roster;
     // The kit theme at a reference size (the dialogs' own theme), for panels the retail dialogs do not author.
     std::function<godot::Ref<godot::Theme>(godot::Vector2)> kit_theme_builder;
@@ -372,6 +387,7 @@ struct GalacticMode::State final {
     void service_lan_roster_fixture();
     void toggle_lan_roster();
     [[nodiscard]] std::vector<galactic_view::LanRosterRow> lan_roster_view(const GalacticLanView& view) const;
+    [[nodiscard]] std::vector<presentation::ui::mp_roster::Row> battle_roster();
     // The factions' colour data and the lobby palette (read once) and the look of every player of the saved seats: the inputs of one
     // colour per player for the whole match (the Players list chips and the battle handoff).
     [[nodiscard]] const LanRosterColourSource* colour_source() const;
@@ -527,7 +543,7 @@ struct GalacticMode::State final {
     godot::Ref<godot::Shader> planet_ui_occluder_shader;
     float planet_ui_body_scale{}; // published for the GPU contract only when it changes
     [[nodiscard]] godot::Control* planet_ui_group(galactic_view::ObjectId planet);
-    void add_planet_overlay(galactic_view::ObjectId planet, godot::Control* control);
+    void add_planet_overlay(galactic_view::ObjectId planet, godot::Control* control, bool ring = false);
     void stack_planet_ui(const galactic_view::PlanetUiDepthPlan& plan);
     // #8158: the world radius of the planet's drawn body (what hides the controls of planets behind it).
     [[nodiscard]] float planet_body_radius(const galactic_view::PlanetView& planet) const;
@@ -696,6 +712,8 @@ struct GalacticMode::State final {
     std::map<std::pair<galactic_view::ObjectId, std::uint8_t>, godot::TextureRect*> status_effect_icons;
     // #2987 / WGFI-1: the weather icon of each planet, drawn with the same filter bit as the bonus icon.
     std::map<galactic_view::ObjectId, godot::TextureRect*> planet_weather_icons;
+    // #9397: the owner-coloured ring (`g_planet_ring`) around each overview planet.
+    std::map<galactic_view::ObjectId, godot::TextureRect*> planet_rings;
     // #2987 / WGFI-3: the corruption transition text of each planet (`g_corruption_text`).
     std::map<galactic_view::ObjectId, godot::Label*> planet_corruption_labels;
     std::map<galactic_view::ObjectId, godot::TextureRect*> planet_bonus_icons; // Filtered bonus icon per planet (GHUDL-18).
@@ -1154,6 +1172,7 @@ struct GalacticMode::State final {
     std::uint64_t hud_offer_index_builds{};
     void update_planet_levels(galactic_view::ObjectId id, godot::Vector2 anchor, float scale, float alpha);
     void update_planet_bonus_icon(galactic_view::ObjectId id, const std::string& icon, godot::Vector2 anchor, float scale, float alpha);
+    void update_planet_ring(galactic_view::ObjectId id, godot::Vector2 anchor, float scale, float alpha);
     void update_planet_weather_icon(galactic_view::ObjectId id, const std::string& icon, godot::Vector2 anchor, float scale, float alpha);
     void update_planet_corruption_text(galactic_view::ObjectId id, godot::Vector2 anchor, float scale, float alpha);
     void update_planet_status_icons(galactic_view::ObjectId id, godot::Vector2 anchor, float scale, float alpha);
@@ -1325,6 +1344,7 @@ struct GalacticMode::State final {
     std::map<galactic_view::ObjectId, galactic_view::RouteLine> route_lines;
     std::map<std::string, std::unique_ptr<galactic_detail::RouteGeometry>> route_geometry;
     std::size_t route_quads{}, spark_quads{}, fleet_line_quads{};
+    std::map<galactic_view::ObjectId, galactic_view::Rgb> fleet_line_colours;
     std::uint64_t route_animation_updates{};
     std::map<galactic_view::ObjectId, std::uint64_t> spark_services;
     godot::Node3D* host{};
@@ -1406,6 +1426,12 @@ struct GalacticMode::State final {
     std::uint64_t audio_event_gaps{};
     // WST-108..110: plays the story's speech lines and reports each finished one to the session.
     void service_story_speech();
+    // #9377 / WGM-43, GFS-18: the single-player conflict zoom-in. A waiting space conflict (PendingConflictView::zoom_wait)
+    // flies the galaxy camera to the contested planet; the ConflictZoomDone order goes out once the camera is there.
+    void service_conflict_zoom();
+    sim::EntityId conflict_zoom_started{}, conflict_zoom_reported{};
+    godot::Control* conflict_zoom_fade{}; // #9377 WGUI-129: the full-screen fade node of the battle zoom (alpha = PlanetCamera::battle_fade)
+    void apply_conflict_zoom_fade(float alpha);
     std::uint64_t story_speech_reported{}; // without audio: the newest line already reported finished
     std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech_seen; // the publication last handed to the audio
     // WGUI-66: the advisor text queue. Urgent lines go to the front and cut the removal delay; ordinary lines append.
@@ -1541,6 +1567,9 @@ struct GalacticMode::State final {
     // #9031: Accept in the in-game Options changed the galactic speed step: the running game takes it now (clock-bar order).
     void apply_options_galactic_speed(int before, int after);
     [[nodiscard]] bool simplified_faction_colours() const;
+    // Legacy #9305, WGUI-187: the colour the game's faction colour resolver gives `owner` under the saved option (the
+    // faction's ordinary Color, or the local/enemy colour of the simplified-colours option); none without a faction record.
+    [[nodiscard]] std::optional<galactic_view::Rgb> owner_display_colour(galactic_view::PlayerId owner) const;
     void apply_options_faction_colours();
     void toggle_pause(); // a press on what the pause button shows (the request in flight, else the agreed state)
     // WST-37: raises a clicked HUD component to this seat's story plots as STORY_CLICK_GUI.
@@ -1645,6 +1674,23 @@ struct GalacticMode::State final {
     [[nodiscard]] std::size_t planet_layer(galactic_view::ObjectId planet) const;
     [[nodiscard]] bool build_overlay();
     [[nodiscard]] bool refresh_model_instances();
+    // WGP-02b: the camera-distance fade of authored layer objects (the galaxy backdrop), applied to their light scale.
+    void apply_distance_fade();
+    // WGP-02b diagnostics: what the last apply_distance_fade gave each object (reported as "distance_fade").
+    struct DistanceFadeEntry {
+        galactic_view::ObjectId id{};
+        std::size_t layer{};
+        std::string model;
+        bool excluded{};
+        float fade{1.0F};
+        std::size_t additive_surfaces{};
+        std::size_t alpha_surfaces{};
+        std::size_t shield_surfaces{};
+        std::array<float, 3> light_scale{1.0F, 1.0F, 1.0F};
+        // The first piece of each kind, whose uploaded instance parameters the report reads back from the renderer.
+        std::optional<sim::EntityId> additive_piece, shield_piece, alpha_piece;
+    };
+    std::vector<DistanceFadeEntry> distance_fade_report;
     [[nodiscard]] bool build_routes();
     [[nodiscard]] bool update_routes();
     // WGUI-99/100: a trade line shows once both endpoints are discovered and

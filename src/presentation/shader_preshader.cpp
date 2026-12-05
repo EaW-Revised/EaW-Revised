@@ -53,6 +53,8 @@ bool decode(std::uint32_t word_value, Opcode& out) {
         switch (number) {
         case 0x000U: return two(Operation::minimum);
         case 0x010U: return two(Operation::maximum);
+        case 0x020U: return two(Operation::less);
+        case 0x030U: return two(Operation::greater_equal);
         case 0x040U: return two(Operation::add);
         case 0x050U: return two(Operation::multiply);
         default: return false;
@@ -72,15 +74,20 @@ core::Result<Program> parse(const assets::Source& source, const assets::EffectEx
     std::size_t at_offset = expression.byte_offset;
     try {
         const auto& sections = expression.sections;
-        if (sections.size() != 4U || sections[0].kind != EffectCommentKind::constant_table || sections[1].tag != tag_prsi
-            || sections[2].kind != EffectCommentKind::literal_table || sections[3].kind != EffectCommentKind::expression_code)
-            fail(structure, "preshader sections are not CTAB, PRSI, CLIT, FXLC in order", at_offset);
+        // A stage preshader carries PRSI between its constant table and literals; an effect-level expression (a state or
+        // parameter initializer) has the same envelope without it.
+        const bool stage_form = sections.size() == 4U;
+        const std::size_t clit_index = stage_form ? 2U : 1U, code_index = stage_form ? 3U : 2U;
+        if ((sections.size() != 4U && sections.size() != 3U) || sections[0].kind != EffectCommentKind::constant_table
+            || (stage_form && sections[1].tag != tag_prsi) || sections[clit_index].kind != EffectCommentKind::literal_table
+            || sections[code_index].kind != EffectCommentKind::expression_code)
+            fail(structure, "preshader sections are not CTAB, [PRSI,] CLIT, FXLC in order", at_offset);
         if (expression.version != version_a && expression.version != version_b)
             fail(unsupported, "preshader version is unsupported", at_offset);
-        if (sections[1].bytes.size() != prsi_bytes) fail(structure, "preshader PRSI block has an unexpected size", sections[1].byte_offset);
+        if (stage_form && sections[1].bytes.size() != prsi_bytes) fail(structure, "preshader PRSI block has an unexpected size", sections[1].byte_offset);
         Program program;
         // CLIT: tag, count, count doubles; nothing else.
-        const auto clit = sections[2].bytes; const auto clit_at = sections[2].byte_offset;
+        const auto clit = sections[clit_index].bytes; const auto clit_at = sections[clit_index].byte_offset;
         if (clit.size() < 8U) fail(structure, "preshader literal table is truncated", clit_at);
         const auto literals = std::size_t{word(clit, 4U)};
         if (literals > limits.literals) fail(diagnostic_codes::limit, "preshader literal budget exceeded", clit_at);
@@ -92,7 +99,7 @@ core::Result<Program> parse(const assets::Source& source, const assets::EffectEx
             program.literals.push_back(value);
         }
         // FXLC: tag, count, instructions, the two terminator dwords; nothing else.
-        const auto code = sections[3].bytes; const auto code_at = sections[3].byte_offset;
+        const auto code = sections[code_index].bytes; const auto code_at = sections[code_index].byte_offset;
         if (code.size() < 8U) fail(structure, "preshader code is truncated", code_at);
         const auto count = std::size_t{word(code, 4U)};
         if (count > limits.instructions) fail(diagnostic_codes::limit, "preshader instruction budget exceeded", code_at);
@@ -197,11 +204,13 @@ core::Result<void> evaluate(const assets::Source& source, const Program& program
             case Operation::fraction: result[lane] = a - std::floor(a); break;
             case Operation::exp2: result[lane] = std::exp2(a); break;
             case Operation::log2: result[lane] = std::log2(a); break;
-            case Operation::reciprocal_square_root: result[lane] = 1.0 / std::sqrt(a); break;
+            case Operation::reciprocal_square_root: result[lane] = 1.0 / std::sqrt(std::fabs(a)); break;
             case Operation::sine: result[lane] = std::sin(a); break;
             case Operation::cosine: result[lane] = std::cos(a); break;
             case Operation::minimum: result[lane] = std::min(a, b); break;
             case Operation::maximum: result[lane] = std::max(a, b); break;
+            case Operation::less: result[lane] = a < b ? 1.0 : 0.0; break;
+            case Operation::greater_equal: result[lane] = a >= b ? 1.0 : 0.0; break;
             case Operation::add: result[lane] = a + b; break;
             case Operation::multiply: result[lane] = a * b; break;
             case Operation::select: result[lane] = a >= 0.0 ? b : value[2][lane]; break;

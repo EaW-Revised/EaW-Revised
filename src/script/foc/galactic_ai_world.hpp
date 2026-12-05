@@ -123,6 +123,8 @@ struct GalacticPerceptionSetup {
     bool uses_fog{};
     std::optional<Real> maximum_ground_level, maximum_space_level;
     std::vector<GalacticPlayerFacts> players;
+    // WGS-89 directed setup relation, derived from authored faction lists.
+    std::optional<std::vector<galactic::NestedCreationRelation>> enemy_relations;
     std::vector<GalacticPlanetFacts> planets;
     std::vector<AiType> types; // original campaign type IDs, not tactical deployment IDs
     // WGA-65: absent interval means uncached; do not invent a common timeout.

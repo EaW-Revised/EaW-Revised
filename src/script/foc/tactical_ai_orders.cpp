@@ -94,7 +94,7 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             return bad("malformed issuer");
         return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::ScriptDespawnPayload{}});
     }
-    if (command.verb == verb_teleport_position) {
+    if (command.verb == verb_teleport_position || command.verb == verb_face_immediate) {
         if (arguments.size() != 5) return bad("expects issuer, unit and three coordinates");
         const auto* issuer = std::get_if<LuaNumber>(&arguments[0].data);
         const Handle* unit = as_handle(arguments[1], handle_game_object);
@@ -111,6 +111,8 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             if (!fixed) return bad("coordinate out of range");
             *axes[axis] = fixed.value();
         }
+        if (command.verb == verb_face_immediate)
+            return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::ScriptFaceImmediatePayload{point}});
         return OrderResult::success({static_cast<tactical::PlayerId>(player.value()), {unit->id}, tactical::ScriptTeleportPositionPayload{point}});
     }
     if (arguments.size() < 3) return bad("too few arguments");
@@ -177,6 +179,11 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
         const auto* selectable = std::get_if<bool>(&arguments[2].data);
         if (selectable == nullptr) return bad("malformed selectable flag");
         return OrderResult::success(make_order({unit->id}, tactical::ScriptSelectablePayload{*selectable}));
+    }
+    if (command.verb == verb_reset_ability_counter) {
+        if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())
+            return bad("expects issuer and unit");
+        return OrderResult::success(make_order({unit->id}, tactical::ScriptResetAbilityCounterPayload{}));
     }
     if (command.verb == verb_cancel_hyperspace) {
         if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())

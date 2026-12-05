@@ -186,6 +186,9 @@ public:
     // Check_Story_Flag's clear): run after the service, in command order, and it removes what it consumed from the report
     // so those commands are never routed as seat orders. A failure ends the step like any other story fault.
     void set_story_command_committer(std::function<core::Result<void>(ServiceReport&)>);
+    // #9324: story instances that stay resident without a live thread (the scoring script: the engine calls its handlers by name for
+    // the whole campaign). The story service neither pumps nor removes them. A host policy, rebound after a restore; not saved.
+    void set_story_resident_instances(std::vector<std::uint64_t> instances);
     [[nodiscard]] core::Result<ScriptedGalacticTick> step(const sim::PartitionExecutor& executor,
         std::span<const sim::galactic::GameCommand> input = {}, bool local_conflict_pending = false);
 

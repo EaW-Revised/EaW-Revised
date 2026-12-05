@@ -1166,6 +1166,18 @@ core::Result<GalacticTick> GalacticSession::step(const PartitionExecutor& execut
     auto committed = impl.commit_tick_commands(executor, executing, events, pending_local_conflict);
     impl.prebattle_autosave_window = false; // one step only: session controls during a child never see it
     if (!committed) return core::Result<GalacticTick>::failure(committed.error());
+    // GFS-02: scoring is an outer service after admitted commands, before the active mode.
+    if (impl.pre_mode_service) {
+        bool published = false;
+        const auto publish = [&] {
+            if (!published) { impl.snapshot = impl.make_snapshot(events, &executor, {}, false); published = true; }
+        };
+        if (auto result = impl.pre_mode_service(executor, publish); !result) {
+            impl.failed = true;
+            return core::Result<GalacticTick>::failure(result.error());
+        }
+        if (published) events.assign(impl.snapshot->events().begin(), impl.snapshot->events().end());
+    }
     // GFD-23 / GFSC-13: discovery reads prior committed presence before movement.
     // WGUI-01: paused passes reset orbit counters; allied/corruption reveal still qualifies.
     if (auto result = gc_profile::timed(gc_profile::Phase::tick_discovery, [&] { return impl.service_discovery(executor, executing, events); }); !result) {
@@ -1919,6 +1931,7 @@ core::Result<void> GalacticSession::restore_planet_access(std::span<const std::u
 }
 
 void GalacticSession::set_timeline_service(TimelineService service) { impl_->timeline_service = std::move(service); }
+void GalacticSession::set_pre_mode_service(PreModeService service) { impl_->pre_mode_service = std::move(service); }
 void GalacticSession::scramble_storage_for_testing() { impl_->rebuild(true); }
 
 } // namespace eawr::sim::galactic

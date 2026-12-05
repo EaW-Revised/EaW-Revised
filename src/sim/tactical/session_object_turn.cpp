@@ -106,10 +106,7 @@ core::Result<void> TacticalSession::submit_object_turn(const ObjectTurnRecord& r
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             context + ": submitted during an object-turn provider call"));
     }
-    if (record.use.unit == invalid_entity_id || record.use.ability == AbilityKind::none
-        || static_cast<std::uint8_t>(record.use.ability) > static_cast<std::uint8_t>(AbilityKind::lucky_shot)
-        || static_cast<std::uint8_t>(record.use.action) < static_cast<std::uint8_t>(AbilityAction::activate)
-        || static_cast<std::uint8_t>(record.use.action) > static_cast<std::uint8_t>(AbilityAction::autofire_off)) {
+    if (!valid_object_turn_use(record.use)) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             context + ": names no unit, ability or action"));
     }
@@ -216,10 +213,7 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
                 const auto& use = uses[index];
                 const auto label = "object-turn use (tick " + std::to_string(tick) + ", unit " + std::to_string(use.unit)
                     + ", sequence " + std::to_string(use.sequence) + ")";
-                if (use.unit == invalid_entity_id || use.ability == AbilityKind::none
-                    || static_cast<std::uint8_t>(use.ability) > static_cast<std::uint8_t>(AbilityKind::lucky_shot)
-                    || static_cast<std::uint8_t>(use.action) < static_cast<std::uint8_t>(AbilityAction::activate)
-                    || static_cast<std::uint8_t>(use.action) > static_cast<std::uint8_t>(AbilityAction::autofire_off)) {
+                if (!valid_object_turn_use(use)) {
                     return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
                         label + " names no unit, ability or action"));
                 }
@@ -253,6 +247,11 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
     auto& moving = gather_.value().moving.value();
     LiveUnit* unit = live_unit(moving, use.unit);
     if (unit == nullptr) return Result::success(RejectReason::unit_not_live);
+    if (use.action == object_turn_reset_all_counters) {
+        if (unit->abilities) for (auto& slot : unit->abilities->slots)
+            if (slot.ready_tick > tick) slot.ready_tick = tick + 1;
+        return Result::success(RejectReason::none);
+    }
     const auto original_order = unit->state.order;
     const auto release_cloak_team = [&](LiveUnit& container) {
         auto& team_minds = *craft_prep_->minds;
@@ -301,6 +300,9 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
             if (!index) continue;
             const auto& ability = profile->abilities[*index];
             const auto& slot = live->abilities->slots[*index];
+            // Retail refuses the entire team request while a member has corrupt systems.
+            if (use.action == AbilityAction::deactivate && live->corrupt)
+                return Result::success(RejectReason::none);
             if (use.action == AbilityAction::activate
                 && (slot.active || !ability_ready(ability, slot, impl_->ability_gate(*live, tick), tick)))
                 return Result::success(RejectReason::ability_unavailable);
@@ -338,6 +340,10 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
     if (!index || !object_turn_supports(use.ability)) return Result::success(RejectReason::ability_unavailable);
     const auto& ability = profile->abilities[*index];
     auto& slot = unit->abilities->slots[*index];
+    // Is_Unit_Ability_Enabled checks CORRUPT_SYSTEMS even when switching off;
+    // an already active mode stays on until that status has ended.
+    if (use.action == AbilityAction::deactivate && unit->corrupt)
+        return Result::success(RejectReason::none);
     if (use.ability == AbilityKind::lucky_shot) {
         if (use.action == AbilityAction::activate) {
             const auto* target = live_unit(moving, use.target);

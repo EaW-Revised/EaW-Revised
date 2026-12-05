@@ -9,6 +9,7 @@
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/json_text.hpp"
 #include "galactic_mode_internal.hpp"
+#include "distance_fade.hpp"
 #include "battle_content.hpp"
 #include "family_textures.hpp"
 #include "galactic_texture_chain.hpp"
@@ -528,6 +529,8 @@ bool GalacticMode::State::load_camera_constants() {
         else if (ieq(tag, "GMC_ZoomedPullbackPlanetRadiusFraction")) scalar = &loaded.focused_pullback;
         else if (ieq(tag, "GMC_ZoomedPositionOffsetPlanetRadiusFractions")) vector = &loaded.focused_offset;
         else if (ieq(tag, "GMC_ZoomTime")) scalar = &loaded.zoom_seconds;
+        else if (ieq(tag, "GMC_Battle_Zoom_Time")) scalar = &loaded.battle_zoom_seconds;
+        else if (ieq(tag, "GMC_Battle_Fade_Time")) scalar = &loaded.battle_fade_seconds;
         else if (ieq(tag, "Galactic_Zoom_Light_Level")) scalar = &loaded.focused_light;
         else if (ieq(tag, "Galactic_Zoom_In_Light_Angle")) vector = &loaded.in_angles;
         else if (ieq(tag, "Galactic_Zoom_In_Station_Rotation")) scalar = &orbit_hud.rotation_rate;
@@ -782,6 +785,24 @@ bool GalacticMode::State::upload_models() {
             }
             synchronize_zoom_rotation(*idle_clip);
         }
+        // Layer models may attach authored particle systems to their bones.
+        // Resolve every proxy through the same asset rule as map attachments.
+        if (upload.layer != 0 && !model.proxies.empty()) {
+            scene::AssetAccess access{};
+            access.exists = [&](const std::string_view path) { return static_cast<bool>(filesystem->stat(path)); };
+            const auto effects = scene::model_proxy_effects(access, model);
+            for (std::size_t ordinal = 0; ordinal < model.proxies.size(); ++ordinal) {
+                const auto& proxy = model.proxies[ordinal];
+                if (!proxy.visible || proxy.bone >= model.bones.size() || effects[ordinal].resolved.empty()
+                    || !viewer::galactic::surface_uploaded(proxy.name, levels.lod)) continue;
+                upload.proxies.push_back({ordinal, proxy.bone, effects[ordinal].resolved,
+                    eawr::viewer::model_preview::mesh_levels(proxy.name).alt});
+            }
+            if (!upload.proxies.empty()) {
+                if (idle_clip) upload.proxy_player = degraded.bind(*filesystem, model, *idle_clip, idle_path);
+                if (!upload.proxy_player && bind_player) upload.proxy_player.emplace(std::move(bind_player.value()));
+            }
+        }
         for (const space::SceneSurface& surface : space::scene_surfaces(model)) {
             if (!viewer::galactic::surface_uploaded(surface.mesh_name, levels.lod)) continue;
             ModelUpload::Surface item;
@@ -1005,7 +1026,60 @@ bool GalacticMode::State::refresh_model_instances() {
     });
     for (auto& scene : scenes)
         std::erase_if(scene.applied_visibility, [this](const auto& entry) { return !instance_planets.contains(entry.first); });
+    apply_distance_fade();
     return true;
+}
+
+// WGP-02b: every submitted model object is drawn with a light-scale alpha equal to the camera-distance fade of its model, unless its
+// type sets Exclude_From_Distance_Fade (fleet markers, stations and the cursor author no such type here, so they are not excluded).
+// Blended and opaque meshes multiply their alpha by it (the unit opacity); the additive and shield programs draw their colour times the
+// light-scale RGB and alpha (A-04), so the fade scales their light scale on top of the object's own tint (the selection cursor's faction
+// colour); the shield program takes the fade through its own channel, because the tactical scene sets the light scale of shield pieces and
+// tactical shields stay as they were. Each scene uses its own near depth: 10 for the nonworld passes (WGP-01a), the camera's own for the world scene. At normal
+// zooms only the galaxy backdrop is visibly affected: a planet, fleet marker or station fades only while the camera is within half its
+// own extent of it.
+void GalacticMode::State::apply_distance_fade() {
+    if (!galaxy || !content || !renderer) return;
+    const auto eye_source = space::source_from_render(camera.eye);
+    const galactic_view::Vec3 eye{eye_source.x, eye_source.y, eye_source.z};
+    distance_fade_report.clear();
+    for (const galactic_view::PlanetView& planet : render_objects()) {
+        const std::size_t layer = planet_layer(planet.id);
+        const auto art = content->art.find(planet.id);
+        const bool excluded = art != content->art.end() && art->second.exclude_distance_fade;
+        const auto chosen = planet_models.find(planet.id);
+        if (chosen == planet_models.end() || !chosen->second) continue;
+        const auto& model = models[*chosen->second];
+        float fade = 1.0F;
+        if (!excluded && model.model_bounds) {
+            const auto& box = *model.model_bounds;
+            const std::array<float, 3> half{std::abs(box[3] - box[0]) * 0.5F * planet.scale,
+                std::abs(box[4] - box[1]) * 0.5F * planet.scale, std::abs(box[5] - box[2]) * 0.5F * planet.scale};
+            fade = galactic_view::galactic_distance_fade(eye, planet.position, galactic_view::scene_near_plane(layer, camera.near_plane), half);
+        }
+        const std::array<float, 3> tint = planet.id == selection_cursor_id ? selection_cursor.tint : std::array<float, 3>{1.0F, 1.0F, 1.0F};
+        DistanceFadeEntry entry{planet.id, layer, model.logical_path, excluded, fade, 0, 0, 0, {tint[0] * fade, tint[1] * fade, tint[2] * fade}, std::nullopt, std::nullopt, std::nullopt};
+        for (const ModelUpload::Surface& surface : model.surfaces) {
+            if (surface.status != "drawn") continue;
+            const auto piece = piece_entities.find({planet.id, surface.asset});
+            if (piece == piece_entities.end()) continue;
+            const auto kind = galactic_view::distance_fade_surface_kind(surface.shader);
+            if (kind == galactic_view::DistanceFadeSurface::additive) {
+                planet_renderer(planet.id).set_light_scale(piece->second, entry.light_scale);
+                ++entry.additive_surfaces;
+                if (!entry.additive_piece) entry.additive_piece = piece->second;
+            } else if (kind == galactic_view::DistanceFadeSurface::shield) {
+                planet_renderer(planet.id).set_distance_fade(piece->second, fade);
+                ++entry.shield_surfaces;
+                if (!entry.shield_piece) entry.shield_piece = piece->second;
+            } else {
+                planet_renderer(planet.id).set_unit_opacity(piece->second, fade);
+                ++entry.alpha_surfaces;
+                if (!entry.alpha_piece) entry.alpha_piece = piece->second;
+            }
+        }
+        distance_fade_report.push_back(std::move(entry));
+    }
 }
 
 bool GalacticMode::State::build_overlay() {
@@ -1267,6 +1341,7 @@ void GalacticMode::State::service_selection_cursor() {
         instance.fixed_transform = selection_cursor.matrix;
         renderer->set_light_scale(instance.entity_id, selection_cursor.tint);
     }
+    apply_distance_fade(); // the tint above replaced the faded light scale of the cursor's additive pieces
     for (auto& instance : instances)
         if (instance_planets.at(instance.entity_id) == selection_cursor_id) instance.fixed_transform = selection_cursor.matrix;
     renderer->submit(std::make_shared<const sim::RenderSnapshot>(galaxy->tick, scenes[0].instances));

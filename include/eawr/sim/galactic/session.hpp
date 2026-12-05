@@ -449,6 +449,8 @@ public:
     // Every admitted shared-mode invocation, including mode pause.
     using TimelineService = std::function<core::Result<void>(const std::optional<PlayerEconomySetup>&)>;
     void set_timeline_service(TimelineService);
+    using PreModeService = std::function<core::Result<void>(const PartitionExecutor&, const std::function<void()>&)>;
+    void set_pre_mode_service(PreModeService);
     struct TechnologyNotice {
         enum class Kind : std::uint8_t { assigned, new_options };
         Kind kind{};

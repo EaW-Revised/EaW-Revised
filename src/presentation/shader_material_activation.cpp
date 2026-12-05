@@ -117,7 +117,7 @@ bool validate_refusal(std::span<const std::uint8_t> bytes) {
 } // namespace
 shader_cache::Key source_stage_cache_key(const shader_cache::Key& input, std::string_view entry,
     std::string_view profile, const runtime::CompilerIdentity& compiler) {
-    return key("material-source-stage/3", input.sha256,
+    return key("material-source-stage/5", input.sha256,
         std::to_string(entry.size()) + ":" + std::string(entry) + ":" + std::string(profile)
         + ":" + std::string(runtime::source_compiler_contract()) + ":"
         + hex(compiler.package_lock_sha256) + hex(compiler.capability_manifest_sha256)
@@ -143,7 +143,7 @@ runtime::StageResult Compiler::stage(const activation::Input& input, const asset
         + hex(compiler.package_lock_sha256) + hex(compiler.capability_manifest_sha256)
         + hex(compiler.public_c_abi.manifest_sha256) + ":" + std::to_string(compiler.result_schema_version)
         + ":" + std::to_string(compiler.options_manifest_version);
-    const auto cache_key = input.cache_key ? std::optional{key("material-stage/1", input.cache_key->sha256, identity)} : std::nullopt;
+    const auto cache_key = input.cache_key ? std::optional{key("material-stage/3", input.cache_key->sha256, identity)} : std::nullopt;
     const auto refusal_key = input.cache_key ? std::optional{key("material-stage-refusal/1", input.cache_key->sha256, identity)} : std::nullopt;
     const auto validate = [&](std::span<const std::uint8_t> bytes) {
         return runtime::decode_stage_result(std::as_bytes(bytes), current).artifact.has_value();

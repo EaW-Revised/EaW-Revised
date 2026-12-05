@@ -131,6 +131,9 @@ ai::GalacticPerceptionSetup fixture_setup() {
     setup.maximum_ground_level = real(5); setup.maximum_space_level = real(5);
     setup.players = {{1, 1, "Empire", "Normal", false, true, false, 10},
         {2, 2, "Rebel", "Hard", false, false, true, 20}, {3, 3, "Pirates", "Easy", true, false, false, 0}};
+    setup.enemy_relations.emplace();
+    for (const auto player : {1U, 2U, 3U}) for (const auto other : {1U, 2U, 3U})
+        setup.enemy_relations->push_back({player, other, player != other});
     setup.planets = {{10, "ALPHA", 1000, {}, {}, {}, {}, {}}, {20, "BETA", 2000, {}, {}, {}, {}, {}}, {30, "GAMMA", 3000, {}, {}, {}, {}, {}}};
     foc::AiType structure; structure.type_id = 100; structure.name = "A"; setup.types.push_back(structure);
     structure.type_id = 200; structure.name = "B"; setup.types.push_back(structure);

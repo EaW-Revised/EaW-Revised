@@ -67,6 +67,10 @@ void arithmetic() {
         check(run(b, {4, 4, 2.75, 3, 8, 9}, out) && near(out[0], 0.5) && near(out[1], 0.25) && near(out[2], 0.75) && near(out[3], 8.0)
             && near(out[4], std::log2(3.0)) && near(out[5], 8) && near(out[6], 9) && near(out[7], -8), "unary operations, move width and negate");
     }
+    { // the reciprocal square root takes the magnitude, as the system effect runtime does (recorded in preshader_oracle_cases.inc)
+        tb::Builder b; b.code = {{0x10700001U, {{input, 0U}, {output, 0U}}}};
+        check(run(b, {-4.0}, out) && near(out[0], 0.5), "reciprocal square root of a negative reads its magnitude");
+    }
     { // sin and cos of the reduced angle
         tb::Builder b; b.code = {{0x10800001U, {{input, 0U}, {output, 0U}}}, {0x10900001U, {{input, 0U}, {output, 1U}}}};
         check(run(b, {1.0}, out) && near(out[0], std::sin(1.0)) && near(out[1], std::cos(1.0)), "sine and cosine");

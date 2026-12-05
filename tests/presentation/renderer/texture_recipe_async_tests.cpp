@@ -1,0 +1,239 @@
+// Load-time G5: the opt-in asynchronous post-upload verification (--eawr-async-verify) must give every recipe the same
+// outcome as the serial path, keep the snapshot whenever the serial path would, and still refuse changed content.
+#include "../../support/check.hpp"
+#include "texture_recipe.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <thread>
+
+using namespace eawr;
+using namespace eawr::presentation::godot_backend::detail;
+
+namespace {
+
+assets::Texture make_texture(const std::uint8_t fill, const std::size_t levels = 1, const std::size_t authored = 0) {
+    assets::Texture texture;
+    texture.source.logical_path = "data/art/textures/t" + std::to_string(fill) + ".dds";
+    texture.source.authored_levels = authored;
+    std::uint32_t size = 1U << (levels - 1);
+    texture.width = texture.height = size;
+    for (std::size_t level = 0; level < levels; ++level, size >>= 1U) {
+        texture.mips.push_back({size, size, size * 4U, std::vector<std::byte>(size * size * 4U, std::byte{fill})});
+    }
+    return texture;
+}
+
+enum class Kind { same, changed_bytes, unresolvable, chained_same, chained_changed, no_loader };
+
+struct Case {
+    Kind kind;
+    assets::Texture snapshot;
+    assets::Texture disk;
+    std::shared_ptr<std::atomic<bool>> available = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<std::atomic<unsigned>> delay_us = std::make_shared<std::atomic<unsigned>>(0);
+};
+
+Case make_case(const Kind kind, const std::uint8_t fill) {
+    Case made;
+    made.kind = kind;
+    made.snapshot = make_texture(fill);
+    made.disk = made.snapshot;
+    if (kind == Kind::changed_bytes) made.disk.mips[0].bytes[0] = std::byte{255};
+    if (kind == Kind::unresolvable) made.available->store(false);
+    if (kind == Kind::chained_same || kind == Kind::chained_changed) {
+        made.snapshot = make_texture(fill, 3, 1);
+        made.disk = make_texture(fill, 3, 1);
+        made.disk.mips.resize(1);
+        made.disk.width = made.disk.height = 4;
+        made.disk.source.authored_levels = 0;
+        if (kind == Kind::chained_changed) made.disk.mips[0].bytes[0] = std::byte{255};
+    }
+    return made;
+}
+
+TextureLoader loader_of(const Case& made) {
+    if (made.kind == Kind::no_loader) return {};
+    return [disk = std::make_shared<assets::Texture>(made.disk), available = made.available,
+               delay = made.delay_us](const assets::Source&) -> std::optional<assets::Texture> {
+        if (const auto wait = delay->load()) std::this_thread::sleep_for(std::chrono::microseconds(wait));
+        if (!available->load()) return std::nullopt;
+        return *disk;
+    };
+}
+
+} // namespace
+
+int main() {
+    testing::Checker checks;
+    const auto check = [&](const bool value, const char* message) { checks.check(value, message, std::cerr); };
+    UploadIdentityPool pool(3);
+    const Kind kinds[] = {Kind::same, Kind::changed_bytes, Kind::unresolvable, Kind::chained_same, Kind::chained_changed,
+                          Kind::no_loader};
+
+    // 1. The same outcome as the serial path for every kind, with jittered worker delays and interleaved submission.
+    struct Pair {
+        Case made;
+        std::unique_ptr<TextureRecipe> serial, async;
+    };
+    std::vector<Pair> pairs;
+    for (unsigned round = 0; round < 12; ++round) {
+        for (const Kind kind : kinds) {
+            Pair pair;
+            pair.made = make_case(kind, static_cast<std::uint8_t>(10 + pairs.size()));
+            pair.made.delay_us->store(((round * 7U + static_cast<unsigned>(pairs.size())) % 5U) * 400U);
+            pairs.push_back(std::move(pair));
+        }
+    }
+    TextureRecipe::set_async_verify(false);
+    const auto flag_off_before = pool.stats().peak_pending;
+    for (auto& pair : pairs) {
+        pair.serial = std::make_unique<TextureRecipe>(pair.made.snapshot, loader_of(pair.made), texture_item(pair.made.snapshot));
+        pair.serial->uploaded(&pool); // flag off: must stay synchronous even with a pool
+        check(pair.serial->retained() == nullptr || pair.made.kind == Kind::changed_bytes
+                  || pair.made.kind == Kind::unresolvable || pair.made.kind == Kind::chained_changed
+                  || pair.made.kind == Kind::no_loader,
+              "flag off verifies synchronously: a reproduced snapshot is released at once");
+    }
+    check(pool.stats().peak_pending == flag_off_before, "flag off submits no jobs");
+    TextureRecipe::set_async_verify(true);
+    for (auto& pair : pairs) {
+        pair.async = std::make_unique<TextureRecipe>(pair.made.snapshot, loader_of(pair.made), texture_item(pair.made.snapshot));
+        pair.async->uploaded(&pool);
+    }
+    TextureRecipe::settle_all();
+    for (auto& pair : pairs) {
+        const bool kept_serial = pair.serial->retained() != nullptr;
+        check((pair.async->retained() != nullptr) == kept_serial, "async verdict keeps or releases the snapshot exactly as the serial path");
+        const auto serial_read = pair.serial->read();
+        const auto async_read = pair.async->read();
+        check(static_cast<bool>(serial_read) == static_cast<bool>(async_read), "async read succeeds exactly when the serial read does");
+        if (serial_read && async_read) {
+            check(serial_read->mips.size() == async_read->mips.size() && serial_read->mips[0].bytes == async_read->mips[0].bytes,
+                  "async read returns the same bytes as the serial read");
+        }
+        check(pair.async->source().logical_path == pair.serial->source().logical_path, "source survives the verdict unchanged");
+    }
+
+    // 2. The changed-content guard: an unverified (changed) texture keeps its snapshot and serves it; a verified one
+    // refuses content that changes later.
+    {
+        auto changed = make_case(Kind::changed_bytes, 77);
+        TextureRecipe recipe(changed.snapshot, loader_of(changed), texture_item(changed.snapshot));
+        recipe.uploaded(&pool);
+        TextureRecipe::settle_all();
+        check(recipe.retained() != nullptr, "changed content keeps the exact upload snapshot");
+        const auto served = recipe.read();
+        check(served && served->mips[0].bytes == changed.snapshot.mips[0].bytes, "and serves it, not the changed file");
+        auto good = make_case(Kind::same, 78);
+        auto disk = std::make_shared<assets::Texture>(good.disk);
+        TextureRecipe verified(good.snapshot, [disk](const assets::Source&) { return std::optional<assets::Texture>(*disk); },
+                               texture_item(good.snapshot));
+        verified.uploaded(&pool);
+        TextureRecipe::settle_all();
+        check(verified.retained() == nullptr, "reproduced content releases the snapshot");
+        check(verified.read() != nullptr, "and re-reads identical bytes");
+        disk->mips[0].bytes[0] = std::byte{3};
+        check(verified.read() == nullptr, "content that changes after verification is refused, not re-admitted");
+    }
+
+    // 3. A recipe destroyed while its verification is still running neither crashes nor leaks a registry entry, and a
+    // pending recipe still reports its snapshot (the in-flight state is never observable as released).
+    {
+        auto slow = make_case(Kind::same, 90);
+        slow.delay_us->store(20000);
+        {
+            TextureRecipe recipe(slow.snapshot, loader_of(slow), texture_item(slow.snapshot));
+            recipe.uploaded(&pool);
+            check(recipe.retained() != nullptr || recipe.read() != nullptr, "an in-flight recipe still serves its snapshot");
+        }
+        TextureRecipe::settle_all();
+    }
+    {
+        UploadIdentityPool ordered_pool(2);
+        auto first = make_texture(101), second = make_texture(102);
+        std::promise<void> release, started, second_done;
+        auto gate = release.get_future().share();
+        TextureRecipe a(first, [&](const assets::Source&) { started.set_value(); gate.wait(); return std::optional<assets::Texture>(first); }, texture_item(first));
+        TextureRecipe b(second, [&](const assets::Source&) { second_done.set_value(); return std::optional<assets::Texture>(second); }, texture_item(second));
+        a.uploaded(&ordered_pool);
+        started.get_future().wait();
+        b.uploaded(&ordered_pool);
+        second_done.get_future().wait();
+        auto fence = ordered_pool.submit_job([] { return UploadIdentity{}; }, 0);
+        fence.wait(); // The only free worker has published the second verdict.
+        check(b.retained() != nullptr, "later verdict waits for first submission");
+        release.set_value();
+        TextureRecipe::settle_all();
+        check(!a.retained() && !b.retained(), "ordered verdicts eventually commit");
+    }
+    {
+        auto tex = make_texture(103);
+        auto throwing = [](const assets::Source&) -> std::optional<assets::Texture> { throw std::runtime_error("loader failed"); };
+        TextureRecipe::set_async_verify(false);
+        TextureRecipe serial(tex, throwing, texture_item(tex));
+        bool serial_threw = false, async_threw = false;
+        try { serial.uploaded(&pool); } catch (const std::runtime_error& e) { serial_threw = std::string(e.what()) == "loader failed"; }
+        TextureRecipe::set_async_verify(true);
+        TextureRecipe async(tex, throwing, texture_item(tex));
+        try { async.uploaded(&pool); TextureRecipe::settle_all(); }
+        catch (const std::runtime_error& e) { async_threw = std::string(e.what()) == "loader failed"; }
+        check(serial_threw && async_threw, "loader exception type and diagnostic propagate");
+        check(serial.retained() != nullptr && async.retained() != nullptr,
+              "throwing verification leaves the snapshot in both paths");
+    }
+    {
+        auto tex = make_texture(104), disk = tex;
+        std::promise<void> release, started;
+        auto gate = release.get_future().share();
+        std::atomic<unsigned> calls{0};
+        TextureRecipe recipe(tex, [&](const assets::Source&) {
+            if (calls.fetch_add(1) == 0) { auto copy = disk; started.set_value(); gate.wait(); return std::optional<assets::Texture>(copy); }
+            return std::optional<assets::Texture>(disk);
+        }, texture_item(tex));
+        recipe.uploaded(&pool);
+        started.get_future().wait();
+        disk.mips[0].bytes[0] = std::byte{1};
+        std::promise<void> reading;
+        auto result = std::async(std::launch::async, [&] { reading.set_value(); return recipe.read(); });
+        reading.get_future().wait();
+        check(result.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout,
+              "read waits while verification is gated");
+        release.set_value();
+        check(!result.get(), "pending read refuses content changed after verification");
+    }
+    {
+        auto tex = make_texture(105);
+        std::promise<void> release, started;
+        auto gate = release.get_future().share();
+        auto recipe = std::make_unique<TextureRecipe>(tex, [&](const assets::Source&) { started.set_value(); gate.wait(); return std::optional<assets::Texture>(tex); }, texture_item(tex));
+        recipe->uploaded(&pool);
+        started.get_future().wait();
+        std::thread settling([] { TextureRecipe::settle_all(); });
+        std::thread destroying([&] { recipe.reset(); });
+        release.set_value();
+        settling.join();
+        destroying.join();
+        TextureRecipe::settle_all();
+        check(true, "concurrent destruction and settlement complete");
+    }
+    {
+        auto tex = make_texture(106);
+        std::promise<void> release, started;
+        auto gate = release.get_future().share();
+        auto recipe = std::make_unique<TextureRecipe>(tex, [&](const assets::Source&) -> std::optional<assets::Texture> {
+            started.set_value(); gate.wait(); throw std::runtime_error("destroyed loader failed");
+        }, texture_item(tex));
+        recipe->uploaded(&pool);
+        started.get_future().wait();
+        recipe.reset();
+        release.set_value();
+        bool threw = false;
+        try { TextureRecipe::settle_all(); }
+        catch (const std::runtime_error& e) { threw = std::string(e.what()) == "destroyed loader failed"; }
+        check(threw, "destroyed recipe retains its ordered exception");
+    }
+    TextureRecipe::set_async_verify(false);
+    return checks.finish();
+}

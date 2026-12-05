@@ -287,6 +287,22 @@ class FrontEndGpu(unittest.TestCase):
             self.assertIn("EAWR online service options page: network", result.stdout)
             self.assertNotIn("ERROR:", result.stdout)
 
+    def test_online_lobby_profile_survives_restart(self):
+        with tempfile.TemporaryDirectory(prefix="front-end-online-profile-") as temporary:
+            output = Path(temporary).resolve()
+            profile = output / "profile.cfg"
+            profile.write_text("eawr-profile 1\nplayer.name=Fallback\n", encoding="utf-8")
+            common = ("--eawr-setup-profile", str(profile), "--eawr-settings-file", str(output / "settings.cfg"))
+            first, _ = run_front_end(output, "profile-first", (*common, "--eawr-front-end-test-online-profile-edit"))
+            self.assertEqual(first.returncode, 0, first.stdout[-6000:])
+            self.assertIn("EAWR online profile: Fallback; colour 0", first.stdout)
+            saved = profile.read_text(encoding="utf-8")
+            self.assertIn("player.network_name=Commander", saved)
+            self.assertIn("player.lobby_colour=3", saved)
+            second, _ = run_front_end(output, "profile-second", (*common, "--eawr-front-end-test-online"))
+            self.assertEqual(second.returncode, 0, second.stdout[-6000:])
+            self.assertIn("EAWR online profile: Commander; colour 3", second.stdout)
+
     def test_front_end_unwritable_report_exits_two_on_both_quit_routes(self):
         with tempfile.TemporaryDirectory(prefix="front-end-report-failure-") as temporary:
             output = Path(temporary).resolve()

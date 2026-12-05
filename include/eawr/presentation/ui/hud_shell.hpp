@@ -461,6 +461,9 @@ struct UnitCardLooks {
     std::optional<data::ui::Rgba8> icon_back_tint;
     float icon_scale{}; // header icon scale; 0 keeps the encyclopedia_icon Size X
     std::vector<Cell> cells;
+    enum class RowStyle : std::uint8_t { body, planet_income, total_income };
+    RowStyle row_style{RowStyle::body};
+    std::optional<data::ui::Rgba8> row_accent;
     // #9399: a two-column list under the description (the income hover panels): the label at the left edge indented by
     // `indent` steps, the amount right-aligned; `gap_before` leaves one blank line first (the total row).
     struct Row {
@@ -468,6 +471,7 @@ struct UnitCardLooks {
         std::string amount;
         std::uint8_t indent{};
         bool gap_before{};
+        bool faction_colour{};
         friend bool operator==(const Row&, const Row&) = default;
     };
     std::vector<Row> rows;

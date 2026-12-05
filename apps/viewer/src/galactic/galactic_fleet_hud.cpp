@@ -527,10 +527,10 @@ presentation::ui::UnitCardLooks GalacticMode::State::fleet_stack_looks(const Fle
         faction = owner->second.faction;
         display = faction_display_name(badge.owner);
         display_name = display;
-        if (owner->second.present) looks.icon_back_tint = data::ui::Rgba8{
-            static_cast<std::uint8_t>(std::lround(std::clamp(owner->second.primary.r, 0.0F, 1.0F) * 255.0F)),
-            static_cast<std::uint8_t>(std::lround(std::clamp(owner->second.primary.g, 0.0F, 1.0F) * 255.0F)),
-            static_cast<std::uint8_t>(std::lround(std::clamp(owner->second.primary.b, 0.0F, 1.0F) * 255.0F)), 255};
+        if (const auto tint = owner_display_colour(badge.owner)) looks.icon_back_tint = data::ui::Rgba8{
+            static_cast<std::uint8_t>(std::lround(std::clamp(tint->r, 0.0F, 1.0F) * 255.0F)),
+            static_cast<std::uint8_t>(std::lround(std::clamp(tint->g, 0.0F, 1.0F) * 255.0F)),
+            static_cast<std::uint8_t>(std::lround(std::clamp(tint->b, 0.0F, 1.0F) * 255.0F)), 255};
     }
     looks.name = galactic_view::fleet_popup_title(faction, content ? content->side_names : presentation::ui::SideNames{},
         display_name, badge.ground_planet, battle_text);
@@ -724,8 +724,8 @@ void GalacticMode::State::rebuild_ground_badges() {
             Color tint(1, 1, 1, 1);
             // Lit: the local player's faction colour at alpha 128/255 (the held-stack empty look), else the owner's.
             const auto colour_owner = lit ? galaxy->local.player : icon->owner;
-            if (content) if (const auto owner = content->factions.find(colour_owner); owner != content->factions.end() && owner->second.present)
-                tint = Color(owner->second.primary.r, owner->second.primary.g, owner->second.primary.b, lit ? 128.0F / 255.0F : 1.0F);
+            if (const auto resolved = owner_display_colour(colour_owner))
+                tint = Color(resolved->r, resolved->g, resolved->b, lit ? 128.0F / 255.0F : 1.0F);
             badge.button->set_self_modulate(tint);
         }
         visible_fleet_badges[planet.id].push_back(badge.button);
@@ -944,9 +944,7 @@ void GalacticMode::State::rebuild_fleet_projection() {
         if (badge.shown_owner.set(icon.owner)) {
             // Background: the owner faction's colour (debug build stack icon colouring).
             Color tint(1, 1, 1, 1);
-            if (content) if (const auto owner = content->factions.find(icon.owner); owner != content->factions.end()
-                && owner->second.present) tint = Color(owner->second.primary.r, owner->second.primary.g,
-                    owner->second.primary.b, 1.0F);
+            if (const auto resolved = owner_display_colour(icon.owner)) tint = Color(resolved->r, resolved->g, resolved->b, 1.0F);
             badge.button->set_self_modulate(tint);
         }
         visible_fleet_badges[planet].push_back(badge.button);
@@ -1487,6 +1485,7 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
     for (const auto& [key, badge] : fleet_badges) {
         if (!badge.shown) continue;
         const auto rect = badge.button->get_global_rect();
+        const auto tint = badge.button->get_self_modulate();
         output << (written++ ? ", " : "") << "{\"planet\": " << key.first << ", \"owner\": " << badge.owner
             << ", \"ground\": " << (badge.ground_planet ? "true" : "false")
             << ", \"icon\": " << static_cast<int>(key.second) << ", \"stack_texture\": " << badge.texture
@@ -1503,6 +1502,7 @@ void GalacticMode::State::write_fleet_report(std::ostream& output) const {
             << ", \"display_type\": " << (badge.best ? std::to_string(*badge.best) : "null")
             << ", \"name\": " << json(galactic_detail::utf8(badge.button->get_name()))
             << ", \"visible\": " << (badge.button->is_visible_in_tree() ? "true" : "false")
+            << ", \"tint\": [" << tint.r << ", " << tint.g << ", " << tint.b << "]"
             << ", \"rect\": [" << rect.position.x << ", " << rect.position.y << ", " << rect.size.x << ", " << rect.size.y << "]"
             << ", \"contents\": [";
         for (std::size_t index = 0; index < badge.contents.size(); ++index) {

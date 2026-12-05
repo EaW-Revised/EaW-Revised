@@ -436,10 +436,10 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
         if (text != "on" && text != "off") error = "--eawr-land-vehicles-only expects on or off";
         options.land_vehicles_only = text == "on";
     } else if (name == "--eawr-live-lan-test") {
-        if (text != "waiting" && text != "paused" && text != "roster_left" && text != "desync" && text != "result" && text != "result_join" && text != "loss"
+        if (text != "waiting" && text != "paused" && text != "roster_left" && text != "roster_four" && text != "roster_factions" && text != "desync" && text != "result" && text != "result_join" && text != "loss"
             && text != "barrier" && text != "peer_left" && text != "failed_peer" && text != "reconnecting" && text != "resyncing" && text != "held" && text != "catching_up" && text != "proving"
             && text != "desync_paused" && text != "recovered" && text != "recovery_failed" && text != "rejoin_failed" && text != "recovery_barrier" && text != "recovery_disabled") {
-            error = "--eawr-live-lan-test expects waiting, paused, roster_left, desync, result, result_join, loss, barrier, peer_left, failed_peer, reconnecting, resyncing, held, catching_up, proving, desync_paused, recovered, recovery_failed, rejoin_failed, recovery_barrier or recovery_disabled";
+            error = "--eawr-live-lan-test expects waiting, paused, roster_left, roster_four, roster_factions, desync, result, result_join, loss, barrier, peer_left, failed_peer, reconnecting, resyncing, held, catching_up, proving, desync_paused, recovered, recovery_failed, rejoin_failed, recovery_barrier or recovery_disabled";
         } else { options.lan = make_fake_lan_match(text); options.begin_barrier = false; }
     } else if (name == "--eawr-skirmish-map") {
         options.skirmish.map = lower_path(text);

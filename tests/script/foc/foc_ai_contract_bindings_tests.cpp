@@ -125,6 +125,49 @@ void random_and_hash() {
 }
 
 
+void campaign_game_binding() {
+    World world;
+    auth::ModuleManifest manifest;
+    expect(manifest.add("CAMPAIGN.LUA", "function Run() result = Is_Campaign_Game() end "
+        "function NoParent() empty = Evaluate_In_Galactic_Context(); continued = true end").has_value(),
+        "campaign mode: fixture loads");
+    auth::SessionConfig config;
+    auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+    if (!scripts) { expect(false, "campaign mode: scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "CAMPAIGN.LUA").has_value(),
+        "campaign mode: production bindings register");
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    for (const bool campaign : {false, true}) {
+        world.host->setup.perception.campaign_game = campaign;
+        auth::ScriptEvent event;
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Run";
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "campaign mode: call queues");
+        const auto report = scripts.value().service(executor);
+        const auto result = scripts.value().read_global(1, "result");
+        expect(report && report.value().diagnostics.empty() && result && result.value()
+            && std::get_if<bool>(&result.value()->data) && std::get<bool>(result.value()->data) == campaign,
+            "campaign mode: skirmish returns false and a campaign child returns true");
+    }
+    world.host->setup.perception.campaign_game = false;
+    world.host->in_object_turn = true;
+    auth::ScriptEvent event;
+    event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+    event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "NoParent";
+    expect(scripts.value().submit_event(std::move(event)).has_value(), "campaign mode: no-parent call queues");
+    const auto report = scripts.value().service(executor);
+    const auto continued = scripts.value().read_global(1, "continued");
+    const auto empty = scripts.value().read_global(1, "empty");
+    expect(report && report.value().diagnostics.size() == 1
+        && report.value().diagnostics.front().code == auth::codes::script_warning
+        && continued && continued.value() && std::get_if<bool>(&continued.value()->data)
+        && std::get<bool>(continued.value()->data) && empty && empty.value()
+        && std::holds_alternative<std::monostate>(empty.value()->data),
+        "campaign mode: no parent warns before argument checks, returns nil and continues in an object turn");
+}
+
 void game_random_forms() {
     const std::string source = R"(
 function Run()
@@ -502,6 +545,31 @@ void forced_object_fog() {
 // FH-11, AI-08 (#782): the freestore's unit service skips the units a goal has reserved for its
 // plan, as well as those a TaskForce holds, until the plan's Produce_Force takes them.
 void freestore_unit_service() {
+    {
+        World dummy_world;
+        auto& type = dummy_world.host->setup.content.types.front();
+        const auto baseline = foc::tactical_ai_detail::native_configuration(dummy_world.host->setup);
+        ai::Engine dummy_engine(dummy_world.host, {}, {});
+        dummy_world.host->engine = &dummy_engine;
+        const auto& unit = dummy_world.view->units.front();
+        expect(dummy_engine.in_freestore(unit, 2), "DCL-01: ordinary moving type is admitted");
+        type.dummy = true;
+        expect(!dummy_engine.in_freestore(unit, 2) && !dummy_engine.unit_service(unit, 2),
+            "DCL-01: current-type Is_Dummy excludes the unit from freestore and unit service");
+        const auto changed = foc::tactical_ai_detail::native_configuration(dummy_world.host->setup);
+        expect(baseline && changed && baseline.value() != changed.value(),
+            "DCL-01: effective dummy refusal changes immutable AI configuration identity");
+        type.space_special_weapon = true;
+        type.locomotor = false;
+        expect(dummy_engine.in_freestore(unit, 2), "DCL-01: special weapon bypasses dummy and locomotor refusals");
+        const auto exempt = foc::tactical_ai_detail::native_configuration(dummy_world.host->setup);
+        type.dummy = false;
+        const auto exempt_control = foc::tactical_ai_detail::native_configuration(dummy_world.host->setup);
+        expect(exempt && exempt_control && exempt.value() == exempt_control.value(),
+            "DCL-01: the exempt dummy flag adds no AI configuration domain");
+        type.space_special_weapon = false;
+        expect(!dummy_engine.in_freestore(unit, 2), "DCL-01: an ordinary immobile type remains excluded");
+    }
     World world;
     const auto initial = world.view->units.front();
     world.view->units.clear();
@@ -3220,6 +3288,39 @@ void named_team_authored_order() {
 // decide nothing. The engine reads content.types as the table; ai_setup builds it from the tables'
 // table_order, so a type-id sort of either reverses the list here.
 void category_team_table_order() {
+    {
+        // The retail variety pass mutates candidates in order: when both are
+        // exactly half, rejecting the first leaves the second eligible.
+        World tied;
+        auto second = tied.host->setup.content.types.front();
+        second.type_id = 2;
+        second.name = "BOMBER";
+        tied.host->setup.content.types.push_back(second);
+        tied.host->types.clear();
+        tied.host->types_by_name.clear();
+        for (const auto& type : tied.host->setup.content.types) {
+            tied.host->types.emplace(type.type_id, &type);
+            tied.host->types_by_name.emplace(type.name, &type);
+        }
+        const auto prototype = tied.view->units.front();
+        tied.view->units.clear();
+        for (std::uint64_t index = 0; index < 8; ++index) {
+            auto unit = prototype;
+            unit.id = 10 + index;
+            unit.type = index < 4 ? 1 : 2;
+            tied.view->units.push_back(unit);
+        }
+        ai::TeamDef fighter; fighter.types = {1}; fighter.min_count = 1; fighter.max_count = 4;
+        ai::TeamDef bomber; bomber.types = {2}; bomber.min_count = 4; bomber.max_count = 4;
+        ai::TaskForceDef force; force.teams = {fighter, bomber};
+        ai::PlanDef plan; plan.ignore_target = true; plan.taskforces.push_back(std::move(force));
+        ai::Engine engine(tied.host, {}, {plan});
+        ai::PlayerAi player; player.player = 2;
+        ai::PotentialPlan potential;
+        expect(ai::EngineContractAccess::selection(engine, player, potential, 7)
+                && std::count(potential.units.begin(), potential.units.end(), 2) == 4,
+            "PL-20: tied variety candidates retain one proposal and satisfy the bomber minimum");
+    }
     // PL-20: logical purchase types keep their authored tech in ai_setup, and
     // that metadata changes the existing selector's winner, not its proposal order.
     for (const auto later_level : {0U, 8U}) {
@@ -3581,6 +3682,10 @@ void optional_taskforce_startup() {
                 std::uint64_t sequence = 0;
                 expect(ai::EngineContractAccess::attach(engine, player, goal, scripts.value(), sequence).has_value(),
                     "PL-40: selected plan attaches through the production path");
+                const auto& records = engine.records();
+                expect(std::count_if(records.begin(), records.end(), [](const auto& row) {
+                    return row.event == "empty_taskforce" && row.plan == "Startup" && row.detail == "EscortForce";
+                }) == (scenario == 0 ? 0 : 1), "PL-40: an empty attached taskforce is reported once");
                 for (const auto& event : ai::EngineContractAccess::attachment_events(engine)) {
                     expect(scripts.value().submit_event(event).has_value(), "PL-40: ordinary attachment event submits");
                 }
@@ -4522,7 +4627,10 @@ void layering_object_bindings() {
     const auto q = [](std::int64_t value) { return eawr::sim::math::Fixed::from_integer(value).value(); };
     world.host->setup.content.types.front().selectable = true; // the SELECTABLE behaviour Set_Selectable needs
     world.host->setup.content.types.front().cancels_hyperspace = true;
+    world.host->setup.content.types.front().abilities = {"TURBO", "WEAKEN_ENEMY", "SHIELD_FLARE"};
     world.view->units.front().position = {q(100), q(-200), q(30)};
+    world.view->units.front().abilities = {{t::AbilityKind::turbo, false, true, false},
+        {t::AbilityKind::weaken_enemy, false, false, false}};
     const std::string source = R"LUA(
         function Read(ship)
             local p = ship.Get_Position()
@@ -4553,6 +4661,15 @@ void layering_object_bindings() {
             late_x = ship.Get_Position().Get_XYZ()
         end
         function Objects(ship, other) ship.Teleport(other) object_teleport = true end
+        function FacePoint(ship) ship.Face_Immediate(Create_Position(9, 8, 7), 'ignored') faced = true end
+        function FaceObject(ship, other) ship.Face_Immediate(other) end
+        function FaceNone(ship) ship.Face_Immediate() end
+        function FaceBad(ship) ship.Face_Immediate('nowhere') end
+        function CancelAbility(ship, name) ship.Cancel_Ability(name) end
+        function CancelAbilityNone(ship) ship.Cancel_Ability() end
+        function CancelAbilityTwo(ship) ship.Cancel_Ability('TURBO', 1) end
+        function ResetCounters(ship) ship.Reset_Ability_Counter('ignored') end
+        function ActivateThenCancel(ship) ship.Activate_Ability('TURBO', true) ship.Cancel_Ability('TURBO') end
         function TeleportNone(ship) ship.Teleport() end
         function TeleportTwo(ship) ship.Teleport(Create_Position(1, 2, 3), 4) end
         function TeleportBad(ship) ship.Teleport('nowhere') end
@@ -4588,6 +4705,7 @@ void layering_object_bindings() {
     std::vector<eawr::core::Diagnostic> errors;
     foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
     foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+    foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), world.host, errors);
     foc::tactical_ai_detail::register_tactical_presentation(scripts.value(), world.host, errors);
     expect(errors.empty(), "layering: production bindings register");
     // A second object that cannot move.
@@ -4664,6 +4782,7 @@ void layering_object_bindings() {
             std::vector<eawr::core::Diagnostic> restore_errors;
             foc::tactical_ai_detail::register_globals(fresh.value(), world.host, restore_errors);
             foc::tactical_ai_detail::register_methods(fresh.value(), world.host, restore_errors);
+            foc::tactical_ai_detail::register_battle_object_bindings(fresh.value(), world.host, restore_errors);
             foc::tactical_ai_detail::register_tactical_presentation(fresh.value(), world.host, restore_errors);
             expect(fresh.value().load(bytes.value()).has_value(), "layering: the scheduler restores");
             const auto back = fresh.value().read_global(read.instance, "kept");
@@ -4746,6 +4865,47 @@ void layering_object_bindings() {
     bad("TeleportNone", {ship}, "Teleport", "layering: Teleport needs one argument");
     bad("TeleportTwo", {ship}, "Teleport", "layering: Teleport takes exactly one argument");
     bad("TeleportBad", {ship}, "Teleport", "layering: Teleport needs something it can read a position from");
+    bad("FaceNone", {ship}, "Face_Immediate", "immediate facing needs a position");
+    bad("FaceBad", {ship}, "Face_Immediate", "immediate facing rejects a non-position");
+    {
+        const auto outcome = call("ResetCounters", {ship});
+        expect(outcome.diagnostics.empty() && outcome.commands.size() == 1, "reset counters ignores extra arguments and queues one command");
+        if (outcome.commands.size() == 1) {
+            const auto translated = foc::tactical_ai_detail::translate_order(outcome.commands.front());
+            expect(translated && std::holds_alternative<t::ScriptResetAbilityCounterPayload>(translated.value().payload),
+                "reset counters translates to the script-only command");
+        }
+    }
+    bad("CancelAbilityNone", {ship}, "Cancel_Ability", "ability cancel requires one name");
+    bad("CancelAbilityTwo", {ship}, "Cancel_Ability", "ability cancel rejects extra arguments");
+    bad("CancelAbility", {ship, auth::Value{true}}, "Cancel_Ability", "ability cancel requires a string");
+    bad("CancelAbility", {ship, auth::Value::text("NO_SUCH_ABILITY")}, "Cancel_Ability", "ability cancel rejects an unknown name");
+    {
+        const auto missing = call("CancelAbility", {ship, auth::Value::text("DEFEND")});
+        expect(missing.diagnostics.size() == 1 && missing.commands.empty(), "ability cancel warns when a known ability is absent");
+        const auto unmodelled = call("CancelAbility", {ship, auth::Value::text("SHIELD_FLARE")});
+        expect(unmodelled.diagnostics.size() == 1 && unmodelled.commands.empty(), "ability cancel reports an authored unmodelled ability");
+        const auto outcome = call("ActivateThenCancel", {ship});
+        expect(outcome.diagnostics.empty() && outcome.commands.size() == 2, "ability cancel follows an activation in the same turn");
+        if (outcome.commands.size() == 2) {
+            const auto first = foc::tactical_ai_detail::translate_order(outcome.commands[0]);
+            const auto second = foc::tactical_ai_detail::translate_order(outcome.commands[1]);
+            const auto* on = first ? std::get_if<t::AbilityPayload>(&first.value().payload) : nullptr;
+            const auto* off = second ? std::get_if<t::AbilityPayload>(&second.value().payload) : nullptr;
+            expect(on && off && on->ability == t::AbilityKind::turbo && off->ability == t::AbilityKind::turbo
+                && on->action == t::AbilityAction::activate && off->action == t::AbilityAction::deactivate,
+                "ability cancel preserves the activation and deactivation order");
+        }
+    }
+    for (const auto& [name, args, expected] : std::vector<std::tuple<const char*, auth::ValueList, eawr::sim::math::Vec3>>{
+            {"FacePoint", {ship}, {q(9), q(8), q(7)}}, {"FaceObject", {ship, fixed}, {q(5), q(6), q(7)}}}) {
+        const auto outcome = call(name, args);
+        expect(outcome.diagnostics.empty() && outcome.commands.size() == 1, "immediate facing queues one command");
+        if (outcome.commands.size() != 1) continue;
+        const auto translated = foc::tactical_ai_detail::translate_order(outcome.commands.front());
+        const auto* payload = translated ? std::get_if<t::ScriptFaceImmediatePayload>(&translated.value().payload) : nullptr;
+        expect(payload && payload->position == expected, "immediate facing preserves all target coordinates");
+    }
     bad("HideNone", {ship}, "Hide", "layering: Hide needs its flag");
     bad("HideBad", {ship}, "Hide", "layering: Hide needs a boolean");
     {

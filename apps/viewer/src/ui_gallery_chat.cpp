@@ -90,6 +90,10 @@ void UiGalleryMode::State::build_chat_page(Node3D& parent) {
     harness->hub->attach(harness->transport, 0);
     net::ActiveMatchChat::publish(harness->hub);
     harness->chat = EawrMatchChat::make_for_harness(parent, *filesystem, ViewerPath::utf8(options.font_cache));
+    // Synthetic seat colours for the picture harness; live matches supply their own roster colours.
+    harness->chat->set_seat_colours({std::array<std::uint8_t, 3>{220, 220, 220},
+        std::array<std::uint8_t, 3>{240, 80, 80}, std::array<std::uint8_t, 3>{80, 160, 240},
+        std::array<std::uint8_t, 3>{220, 190, 80}});
     // The lines of a few seconds of play: an ally, an enemy, a team line, an enemy team line (hidden from this seat).
     request(*harness, 1, net::ChatChannel::all, "Form up on the Corellian cruiser");
     request(*harness, 2, net::ChatChannel::all, "You will not hold that sector");

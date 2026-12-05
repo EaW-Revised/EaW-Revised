@@ -20,6 +20,7 @@
 #include <deque>
 #include <utility>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -125,8 +126,34 @@ struct Row final {
     std::uint32_t colour_index{};   // the sender's lobby colour index; the window maps it to the data's colour
     bool notice{};                  // a local notice (rate cap, refused send): drawn in the notice colour
     std::uint64_t expires_ms{};
+    std::uint32_t sender{};          // peer position, used to resolve the current match colour
     friend bool operator==(const Row&, const Row&) = default;
 };
+
+using SeatColour = std::optional<std::array<std::uint8_t, 3>>;
+struct PeerColour final { bool active{}; SeatColour colour; };
+
+// Match-chat sender IDs index peers, while a campaign battle assigns colours by seat.
+// Keep the last active colour when a seat leaves the controller policy.
+template <class Bindings, class Resolve>
+void update_peer_colours(std::vector<SeatColour>& colours, const Bindings& bindings, const Resolve& resolve) {
+    for (const auto& [peer, seat] : bindings) {
+        if (peer >= colours.size()) colours.resize(static_cast<std::size_t>(peer) + 1);
+        const auto value = resolve(seat);
+        if (value.active || !colours[peer]) colours[peer] = value.colour;
+    }
+}
+
+template <class Roster, class Resolve>
+[[nodiscard]] std::vector<SeatColour> roster_peer_colours(const Roster& roster, const Resolve& resolve) {
+    std::vector<SeatColour> colours;
+    colours.reserve(roster.size());
+    for (const auto& seat : roster) colours.push_back(resolve(seat.player));
+    return colours;
+}
+[[nodiscard]] inline SeatColour row_seat_colour(const Row& row, std::span<const SeatColour> colours) {
+    return !row.notice && row.sender < colours.size() ? colours[row.sender] : std::nullopt;
+}
 
 // The message window. Wall time only (not sim time, not the pause state). Feed it the hub's snapshot; it adds each line it
 // has not shown, wrapped, one row per wrapped line (WGUI-151); removes expired rows from the oldest end (WGUI-85) and evicts
@@ -149,7 +176,6 @@ private:
     std::deque<Row> rows_;
     std::vector<std::uint64_t> shown_;   // sequences already shown (bounded by the snapshot's history)
     std::vector<std::uint32_t> shown_system_;
-    std::uint64_t lost_shown_{};
     bool dirty_{};
 };
 

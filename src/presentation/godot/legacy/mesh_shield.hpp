@@ -22,6 +22,9 @@ uniform float eawr_base_scroll = 1.0;
 uniform float eawr_wave_scroll = 1.0;
 uniform float eawr_distort_scroll = 1.0;
 uniform float eawr_effect_time = 0.0;
+// The galactic map's distance fade of the object (GodotRenderer::set_distance_fade, WGP-02b). The light scale is not read here: the
+// tactical scene sets it on shield pieces and tactical shields are unchanged.
+instance uniform float eawr_distance_fade = 1.0;
 varying vec2 eawr_base_uv;
 varying vec2 eawr_wave_uv;
 varying vec2 eawr_distort_uv;
@@ -46,7 +49,7 @@ void fragment() {
     vec2 distortion = texture(DistortionTexture, eawr_wave_uv).rg;
     vec3 energy = texture(BaseTexture, eawr_base_uv + 0.25 * distortion).rgb;
     vec3 wave = texture(WaveTexture, eawr_distort_uv).rgb;
-    vec3 stored_rgb = energy * wave * eawr_vertex_color;
+    vec3 stored_rgb = energy * wave * eawr_vertex_color * eawr_distance_fade;
     ALBEDO = eawr_stored_albedo(stored_rgb);
 }
 )GODOT";

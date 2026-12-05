@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <limits>
@@ -175,6 +176,7 @@ struct ScriptedGalacticSession::Impl {
     }();
     std::function<void(ServiceReport&)> global_value_committer;
     std::function<core::Result<void>(ServiceReport&)> story_command_committer;
+    std::set<std::uint64_t> story_resident; // #9324: neither pumped nor removed for want of a thread
     bool stepped{};
     // Async AI step 2c-3 (R3): the sim-side copy of the AI scheduler's instance ids for the per-tick disjointness checks. The AI scheduler
     // owns its instance set; it changes only inside the AI service (window body), at load and when a host creates or removes an instance,
@@ -287,6 +289,7 @@ struct ScriptedGalacticSession::Impl {
             // paused step that still serves the story widens the gap, so the pump phase differs after a game's first pause.
             const auto now = time_at_tick(scripts.completed_tick() + 1, scripts.tick_duration());
             for (const auto id : ids) {
+                if (story_resident.contains(id)) continue;
                 auto rate = scripts.read_global(id, "ServiceRate");
                 auto last = scripts.read_global(id, "LastService");
                 if (!rate) return core::Result<ServiceReport>::failure(rate.error());
@@ -328,6 +331,7 @@ struct ScriptedGalacticSession::Impl {
         }
         if (is_story) {
             for (const auto id : scripts.instances()) {
+                if (story_resident.contains(id)) continue;
                 auto slots = scripts.thread_slots(id);
                 if (!slots) return core::Result<ServiceReport>::failure(slots.error());
                 if (std::any_of(slots.value().begin(), slots.value().end(), [](bool live) { return live; })) continue;
@@ -599,6 +603,70 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
     }
     try {
         ScriptedGalacticTick out;
+        std::vector<ServiceReport> scoring_reports;
+        if (!impl.story_resident.empty()) impl.world.set_pre_mode_service([&](const sim::PartitionExecutor& workers, const std::function<void()>& publish) -> core::Result<void> {
+            std::vector<std::uint64_t> ended;
+            for (const auto id : impl.story_resident) {
+                const auto ids = impl.story.instances();
+                if (!std::binary_search(ids.begin(), ids.end(), id)) { ended.push_back(id); continue; }
+                if (auto clock = impl.story.set_galactic_frame(impl.world.clock().galactic_frame); !clock) return clock;
+                const auto run = [&]() -> core::Result<void> {
+                    ServiceOptions options;
+                    options.early_instance = id;
+                    options.host_paced = [](std::uint64_t) { return true; };
+                    options.time_tick = impl.world.clock().galactic_frame;
+                    auto report = impl.story.service(workers, options);
+                    if (!report) return core::Result<void>::failure(report.error());
+                    if (impl.story_engine) if (auto taken = impl.story_engine->after_service(report.value()); !taken) return taken;
+                    if (impl.global_value_committer) impl.global_value_committer(report.value());
+                    if (impl.story_command_committer) if (auto committed = impl.story_command_committer(report.value()); !committed) return committed;
+                    impl.world.add_runtime_load_notes(report.value().load_notes);
+                    scoring_reports.push_back(std::move(report).value());
+                    return core::Result<void>::success();
+                };
+                // Deliver startup and synchronous calls before testing the authored pump gate.
+                if (impl.story.has_due_events(id)) {
+                    publish();
+                    if (auto served = run(); !served) return served;
+                }
+                const auto live = impl.story.instances();
+                if (!std::binary_search(live.begin(), live.end(), id)) { ended.push_back(id); continue; }
+                auto rate = impl.story.read_global(id, "ServiceRate");
+                auto last = impl.story.read_global(id, "LastService");
+                if (!rate) return core::Result<void>::failure(rate.error());
+                if (!last) return core::Result<void>::failure(last.error());
+                const auto* r = rate.value() ? std::get_if<numeric::LuaNumber>(&rate.value()->data) : nullptr;
+                const auto* l = last.value() ? std::get_if<numeric::LuaNumber>(&last.value()->data) : nullptr;
+                const auto now = numeric::LuaNumber(impl.story.completed_tick())
+                    * numeric::round_to_single(numeric::LuaNumber(1) / numeric::LuaNumber(gc::galactic_frames_per_second));
+                if (!r || (l && b64::less_equal(b64::subtract(now.repr, l->repr), r->repr))) continue;
+                publish();
+                ScriptEvent pump;
+                pump.key = {impl.story.completed_tick() + 1, galactic_story_producer, id, 0};
+                pump.target = id; pump.kind = ScriptEvent::Kind::pump;
+                if (auto posted = impl.story.submit_event(std::move(pump)); !posted) return posted;
+                if (auto served = run(); !served) return served;
+                const auto after = impl.story.instances();
+                if (!std::binary_search(after.begin(), after.end(), id)) { ended.push_back(id); continue; }
+                auto slots = impl.story.thread_slots(id);
+                if (!slots) return core::Result<void>::failure(slots.error());
+                if (std::none_of(slots.value().begin(), slots.value().end(), [](bool value) { return value; })) {
+                    if (auto removed = impl.story.remove_instance(id); !removed) return removed;
+                    scoring_reports.back().removed_instances.push_back(id);
+                    ended.push_back(id);
+                    continue;
+                }
+                ScriptEvent stamp;
+                stamp.key = {impl.story.completed_tick() + 1, galactic_story_producer, id, 1};
+                stamp.target = id; stamp.kind = ScriptEvent::Kind::assign; stamp.name = "LastService";
+                stamp.parameter = Value::number(now);
+                if (auto posted = impl.story.submit_event(std::move(stamp)); !posted) return posted;
+                if (auto served = run(); !served) return served;
+            }
+            for (const auto id : ended) impl.story_resident.erase(id);
+            return core::Result<void>::success();
+        });
+        struct ClearPreMode { gc::GalacticSession& world; ~ClearPreMode() { world.set_pre_mode_service({}); } } clear_pre_mode{impl.world};
         for (const auto& command : input) {
             if (auto admitted = impl.world.submit(command); !admitted) out.refused_input.push_back(admitted.error());
             else impl.accepted(command.key);
@@ -645,6 +713,14 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
         auto serviced = gc_profile::timed(gc_profile::Phase::tick_story_service, [&] { return impl.service(executor, out.world, impl.story, impl.story_engine, true); });
         if (!serviced) return abort(serviced.error());
         out.story = std::move(serviced).value();
+        for (auto& scoring : scoring_reports) {
+            const auto append = [](auto& dst, auto& src) { dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end())); };
+            append(out.story.commands, scoring.commands); append(out.story.presentation, scoring.presentation);
+            append(out.story.diagnostics, scoring.diagnostics); append(out.story.observer_notices, scoring.observer_notices);
+            append(out.story.log, scoring.log); append(out.story.removed_instances, scoring.removed_instances);
+            append(out.story.loads, scoring.loads); append(out.story.managed_releases, scoring.managed_releases);
+            append(out.story.load_notes, scoring.load_notes); append(out.story.thread_failures, scoring.thread_failures);
+        }
         // The one provisional service-order assumption is recorded in the
         // galactic object-script host design; no binding chooses its own phase.
         if (impl.objects && out.world.work.serviced) {
@@ -653,6 +729,7 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
                 return impl.object_engine->service(executor, impl.world, *impl.objects); });
             if (!object_result) return abort(object_result.error());
             out.objects = std::move(object_result).value();
+            if (impl.global_value_committer) impl.global_value_committer(*out.objects);
             if (impl.story_command_committer) {
                 if (auto committed = impl.story_command_committer(*out.objects); !committed) return abort(committed.error());
             }
@@ -702,6 +779,10 @@ core::Result<ScriptedGalacticTick> ScriptedGalacticSession::step(
 
 void ScriptedGalacticSession::set_global_value_committer(std::function<void(ServiceReport&)> committer) {
     impl_->global_value_committer = std::move(committer);
+}
+
+void ScriptedGalacticSession::set_story_resident_instances(std::vector<std::uint64_t> instances) {
+    impl_->story_resident = std::set<std::uint64_t>(instances.begin(), instances.end());
 }
 
 void ScriptedGalacticSession::set_story_command_committer(std::function<core::Result<void>(ServiceReport&)> committer) {

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "galactic_lan_match.hpp"
+#include "eawr/presentation/ui/match_chat_window.hpp"
+#include "eawr/sim/tactical/types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +23,31 @@ struct LanPlayer {
     // The lobby supplies the configured fallback (including a remaining co-op human).
     std::string departure_control;
 };
+
+// Used by both campaign handoff paths and the battle HUD: peer IDs belong to
+// chat, seat IDs belong to the controller policy and its colour table.
+[[nodiscard]] inline std::vector<std::pair<std::uint32_t, sim::SeatId>> battle_chat_seats(std::span<const LanPlayer> players) {
+    std::vector<std::pair<std::uint32_t, sim::SeatId>> result;
+    for (const auto& player : players) result.emplace_back(player.peer, player.seat);
+    return result;
+}
+
+template <class ColourOf>
+void update_battle_chat_colours(std::vector<presentation::ui::match_chat::SeatColour>& colours,
+        const std::vector<std::pair<std::uint32_t, sim::SeatId>>& peers,
+        const sim::tactical::BattleControllerPolicy* policy, std::span<const sim::galactic::Seat> seats,
+        const ColourOf& colour_of) {
+    namespace chat = presentation::ui::match_chat;
+    chat::update_peer_colours(colours, peers, [&](sim::SeatId seat) {
+        sim::tactical::PlayerId owner{};
+        bool active = false;
+        if (policy) for (const auto& binding : policy->seats)
+            if (binding.seat == seat && binding.active) { owner = binding.player; active = true; break; }
+        if (!owner) for (const auto& binding : seats)
+            if (binding.seat_id == seat) { owner = binding.player; break; }
+        return chat::PeerColour{active, owner ? colour_of(seat, owner) : chat::SeatColour{}};
+    });
+}
 
 // A refused recovery names its reason in plain words (#6040). The codes come from net::galactic_recovery_reason.
 [[nodiscard]] inline std::string lan_recovery_refusal_line(const std::string& code) {

@@ -18,6 +18,10 @@ using assets::EffectValueKind;
 constexpr std::uint32_t texture_state_identifier = 164U;
 struct Failure final { std::string_view code; const char* message; };
 [[noreturn]] void fail(std::string_view code, const char* message) { throw Failure{code, message}; }
+// A message built from numbers (evidence in refusal text); the text outlives the throw on this thread.
+[[noreturn]] void fail_text(std::string_view code, std::string text) {
+    static thread_local std::string kept; kept = std::move(text); throw Failure{code, kept.c_str()};
+}
 std::string echoed_name(std::string_view name) {
     std::string result("'");
     for (std::size_t i = 0U; i < name.size() && i < 48U; ++i) {
@@ -297,11 +301,17 @@ class Planner final {
                 const auto& sampler = value(index);
                 const auto& sampler_type = type(sampler.type);
                 const auto elements = std::max<std::uint32_t>(1U, reflected.elements);
-                if (static_cast<std::uint32_t>(sampler_type.kind) != reflected.kind
+                // An effect sampler declared without a dimension (`sampler Name = sampler_state{...}`) takes the dimension of the
+                // stage sampler register that uses it; a declared dimension must match.
+                if ((static_cast<std::uint32_t>(sampler_type.kind) != reflected.kind && sampler_type.kind != EffectValueKind::sampler)
                     || sampler_type.value_class != EffectValueCategory::object
                     || std::max(1U, sampler_type.array_count) != elements
                     || sampler.sampler_elements.size() != elements || constant.register_count > elements)
-                    fail(diagnostic_codes::descriptor, "sampler parameter shape disagrees with its constant");
+                    fail_text(diagnostic_codes::descriptor, std::string("sampler parameter shape disagrees with its constant (constant kind ")
+                        + std::to_string(reflected.kind) + " elements " + std::to_string(elements) + " registers " + std::to_string(constant.register_count)
+                        + "; parameter kind " + std::to_string(static_cast<std::uint32_t>(sampler_type.kind)) + " class "
+                        + std::to_string(static_cast<std::uint32_t>(sampler_type.value_class)) + " array " + std::to_string(sampler_type.array_count)
+                        + " elements " + std::to_string(sampler.sampler_elements.size()) + ")");
                 SamplerBinding binding;
                 binding.name = constant.name; binding.first_register = constant.register_index;
                 binding.register_count = constant.register_count; binding.parameter = *linked; binding.value = index;

@@ -130,6 +130,9 @@ public:
     std::shared_ptr<const GalacticStoryScripts> story_scripts;
     std::uint64_t story_call_sequence{};
     core::Result<void> forward_story_calls();
+    // #9324: whether the campaign runs a scoring script, and the engine's call of its Reset_Tactical_Stats by name when an auto-resolve begins.
+    bool has_scoring_script() const noexcept;
+    core::Result<void> call_scoring_reset();
     core::Result<void> tech_assigned(galactic::PlayerId player, std::int64_t level);
     core::Result<void> service_story();
     static std::string with_story(const std::string& base, const std::string& story);
@@ -200,6 +203,7 @@ public:
     std::shared_ptr<sim::StateHasher> hasher;
     sim::StateHashPolicy hash_policy{sim::StateHashPolicy::always}; // #8432
     HeroDefeatResolver hero_resolver;
+    GameSession::AutoResolveRegistryReset auto_resolve_reset; // #9324
     std::shared_ptr<GameSession::ChildGlobals> child_globals = std::make_shared<GameSession::ChildGlobals>(); // #8532
     galactic::HeroPlacement hero_placement;
     galactic::HeroStructureResolver hero_structures;
@@ -216,6 +220,12 @@ public:
     VoteProgress vote_progress;
     PendingBattleAlertReader pending_alert;
     ConflictGate conflict_gate;
+    // #9377 / GFS-18: the single-player conflict zoom-in. `zoom_released` is the conflict the presentation reported done
+    // (ConflictZoomDone, a recorded command; not saved: a restored waiting conflict is zoomed and reported again).
+    sim::EntityId zoom_released{};
+    // Multiplayer is excluded until its separate two-peer capture; solo Begin can zoom either human side.
+    [[nodiscard]] bool conflict_zoom_applies(const ConflictRecord& conflict) const;
+    [[nodiscard]] bool conflict_zoom_waiting() const;
     bool conflict_services{};
     std::optional<RecordedAdmission> admission;
     std::vector<RecordedAdmission> queued_admissions, waiting_admissions;

@@ -11,6 +11,15 @@ struct HealthWarningCues {
     const SfxEvent* enemy_critical{};
 };
 
+// Resolve the same authored cues for every object type that can cause damage.
+template <typename Resolve>
+[[nodiscard]] HealthWarningCues bind_health_warning_cues(Resolve&& resolve) {
+    return {resolve("SFXEvent_Health_Low_Warning"),
+            resolve("SFXEvent_Health_Critical_Warning"),
+            resolve("SFXEvent_Enemy_Damaged_Health_Low_Warning"),
+            resolve("SFXEvent_Enemy_Damaged_Health_Critical_Warning")};
+}
+
 // SND-33 / WCC-54: ordinary hull fractions at one damage delivery, not displayed
 // hardpoint health. No retained flag: healing above a threshold re-arms it.
 [[nodiscard]] inline const SfxEvent* health_warning_cue(const double before, const double after,

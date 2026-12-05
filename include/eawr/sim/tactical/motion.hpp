@@ -103,6 +103,9 @@ struct AvoidanceRules {
     // expansions each of its slices may count before that. At least 1 each.
     std::uint64_t search_delay{4};
     std::uint64_t search_slice{1500};
+    // HC-01: absent GameConstants values initialized by the debug build.
+    std::uint32_t pathfind_frame_delay{2};
+    math::Fixed static_obstacle_bonus{math::Fixed::from_raw(50 * math::Fixed::scale)};
     friend constexpr bool operator==(const AvoidanceRules&, const AvoidanceRules&) noexcept = default;
 };
 

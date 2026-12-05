@@ -357,8 +357,8 @@ threads; `Reset` takes no key, ignores any argument, clears every thread's value
 works outside threads (debug build, L-28; Focumentation: Lua Commands describes a one-key reset,
 which FoC does not do).
 
-**Uncaught errors in the GC profile.** An uncaught Lua error ends the thread or call that raised it, rolls back that
-transaction's output and leaves a diagnostic. The instance itself keeps running: AI providers, story and object scripts
+**Uncaught errors in the GC profile.** An uncaught Lua error ends the thread or call that raised it, keeps the engine calls that
+resume already made (only the failing call's own output is discarded) and leaves a diagnostic. The instance itself keeps running: AI providers, story and object scripts
 alike end only the failing thread or call, so a handler that calls one unimplemented function, or indexes one nil value,
 costs that call, not every later one, and never stops a player's AI (owner rule, 2026-11-24). An AI plan whose last
 thread ended this way has no live thread and ends at its next pump (PL-42); its goal system picks other plans.
@@ -388,8 +388,11 @@ events addressed to them.
 
 **Transactions.** Every resume, handler call and timer delivery is a transaction over the
 instance's host state: staged commands, posts, timers, their sequence counters and the
-random draw index. A Lua error rolls them back and reports `EAWR-SCRIPT-0211`; the thread
-ends, as in FoC. The Lua heap is not rolled back.
+random draw index. By default a Lua error rolls them back and reports `EAWR-SCRIPT-0211`.
+The tactical and galactic hosts (AI plans, story and object scripts) instead retain output from successful calls before the
+error, as the original applies each engine call when it is made (retail Lua console check: Give_Money and Despawn
+followed by an error in the same chunk both stayed applied); a failing
+binding rolls back its own output. The thread ends, as in FoC. The Lua heap is not rolled back.
 
 **Budget and quotas** (session settings; defaults): 4,000,000 instructions per instance
 and service, checked every 128 instructions; 65,536 identities; 4,096 thread slots;

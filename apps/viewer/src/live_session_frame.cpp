@@ -544,6 +544,7 @@ core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population
     std::erase_if(last_poses_, [this](const auto& entry) { return !unit_frames_.contains(entry.first); });
     std::erase_if(pad_tints_, [this](const auto& entry) { return !unit_frames_.contains(entry.first); });
     std::erase_if(pad_hologram_fills_, [this](const auto& entry) { return !unit_frames_.contains(entry.first); });
+    std::erase_if(pad_capture_progress_, [this](const auto& entry) { return !unit_frames_.contains(entry.first); });
     std::erase_if(pad_empty_since_, [this](const auto& entry) { return snapshot_index_.instance(entry.first) == nullptr; });
     const std::size_t seen = options_.reveal ? poses.size() : visible_now.size();
     visible_units_ = seen;
@@ -1280,17 +1281,32 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                         clip_poses.push_back({*ship, {static_cast<std::uint64_t>(frame * subdivisions), subdivisions}, 0.0F});
                     }
                 }
-                const bool neutralizing = pose.owner != economy_.pads.neutral;
+                // #9390 (debug build capture service): a point shows its owner's colour at rest and, while a capture runs,
+                // the owner's colour moving to the target's by the transition. A neutral point shows the neutral
+                // faction's own colour once a capture has touched it; a point nobody has touched keeps its authored look.
                 const double progress = static_cast<double>(pad->state.progress.raw()) / sim::math::Fixed::scale;
-                const auto owner = progress > 0 && !neutralizing ? pad->state.target : pose.owner;
-                const auto colour = model_colour_of_type(owner, pose.instance ? pose.instance->type_id : sim::tactical::TypeId{})
-                    .value_or(std::array<std::uint8_t, 3>{255, 255, 255});
-                pad_tints_[pose.entity] = ui::capture_colorization(progress, neutralizing, colour);
-                // #9390 (debug build capture service): the hologram takes the colour the model's
-                // colorization gets and the fill, target fill while a capture runs and its end value after it
-                // (1 on a neutral point, 0 on an owned one); a point nobody has touched keeps its authored look.
-                if (progress > 0 || pad_hologram_fills_.contains(pose.entity))
-                    pad_hologram_fills_[pose.entity] = static_cast<float>(ui::capture_hologram_fill(progress, neutralizing));
+                const bool touched = progress > 0 || pad_hologram_fills_.contains(pose.entity);
+                const auto type_id = pose.instance ? pose.instance->type_id : sim::tactical::TypeId{};
+                const auto colour_of = [&](const tactical::PlayerId player) {
+                    if (player == economy_.pads.neutral && touched) {
+                        const auto neutral = ui::neutral_faction_colour(faction_colours_);
+                        return std::array<std::uint8_t, 3>{neutral.r, neutral.g, neutral.b};
+                    }
+                    return model_colour_of_type(player, type_id).value_or(std::array<std::uint8_t, 3>{255, 255, 255});
+                };
+                const auto from = colour_of(pose.owner);
+                pad_tints_[pose.entity] = ui::capture_colour(progress, from, progress > 0 ? colour_of(pad->state.target) : from);
+                // The hologram takes the colour the model's colorization gets and the fill: the transition, one minus it
+                // when the owner the service moves the point toward this step is neutral (the target while the capture
+                // advances, the point's own owner while it falls back), and its end value after it.
+                auto& direction = pad_capture_progress_[pose.entity];
+                if (progress > direction.last) direction.advancing = true;
+                else if (progress < direction.last) direction.advancing = false;
+                direction.last = progress;
+                if (touched) {
+                    const bool toward_neutral = (direction.advancing ? pad->state.target : pose.owner) == economy_.pads.neutral;
+                    pad_hologram_fills_[pose.entity] = static_cast<float>(ui::capture_hologram_fill(progress, toward_neutral));
+                }
             }
             if (const auto* construction = pad_construction(pose.entity)) {
                 if (pose.instance && pose.instance->durability && pose.instance->durability->max_hull.raw() > 0) {
@@ -1659,6 +1675,10 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
                     renderer.set_unit_hologram(piece, pad->second, fill->second);
             }
             renderer.set_light_scale(piece, scale);
+            if (uploaded_light_scale_samples_.size() < 8U && scale != std::array<float, 3>{1.0F, 1.0F, 1.0F}) {
+                const auto uploaded = renderer.uploaded_instance_parameters(piece);
+                if (uploaded.instance) uploaded_light_scale_samples_.push_back({piece, scale, uploaded.light_scale});
+            }
         }
     }
 }
@@ -1747,6 +1767,10 @@ void LiveSessionView::apply_frame_shield_flashes(BattleScene& population,
             }
             for (const sim::EntityId entity : population.live_hull_entities(ship->second)) {
                 renderer.set_light_scale(entity, scale);
+                if (uploaded_light_scale_samples_.size() < 8U && scale != std::array<float, 3>{1.0F, 1.0F, 1.0F}) {
+                    const auto uploaded = renderer.uploaded_instance_parameters(entity);
+                    if (uploaded.instance) uploaded_light_scale_samples_.push_back({entity, scale, uploaded.light_scale});
+                }
             }
         }
         flash = running ? std::next(flash) : shield_flash_start_.erase(flash);

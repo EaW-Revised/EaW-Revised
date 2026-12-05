@@ -8,8 +8,17 @@
 #include "eawr/vfs/vfs.hpp"
 
 #include <memory>
+#include <string_view>
 
 namespace eawr::presentation::godot_backend {
+
+struct GalacticModelParticle final {
+    viewer::galactic::ObjectId object{};
+    std::size_t ordinal{};
+    std::string_view model;
+    std::string_view effect;
+    particles::EmitterFrame frame;
+};
 
 // WGP-19: the registry and backend live in the midground scene. This owner
 // consumes admitted attachment facts; it never queries a simulation owner.
@@ -27,6 +36,8 @@ public:
     [[nodiscard]] bool service_effects(std::span<const viewer::galactic::GalacticEffectFact>,
         const data::Catalog&, std::size_t layer, std::uint64_t logical_frame,
         const FixedCamera&, double elapsed, std::string& failure);
+    [[nodiscard]] bool service_model_particles(std::span<const GalacticModelParticle>,
+        const FixedCamera&, double elapsed, std::string& failure);
     [[nodiscard]] std::size_t live_effects() const { return registry_->live_effects(); }
     [[nodiscard]] std::size_t resources() const { return registry_->live_backend_resources(); }
     [[nodiscard]] std::uint64_t particle_count() const { return particle_count_; }
@@ -34,6 +45,8 @@ public:
     [[nodiscard]] std::size_t refused_effects() const { return budget_.refused(); }
     [[nodiscard]] std::size_t one_shots() const { return one_shots_.size(); }
     [[nodiscard]] std::uint64_t one_shots_started() const { return one_shots_started_; }
+    [[nodiscard]] std::size_t model_particle_effects() const { return model_particles_.size(); }
+    [[nodiscard]] std::uint64_t model_particle_count() const { return model_particle_count_; }
 private:
     [[nodiscard]] const assets::Texture* texture(std::string_view name);
     struct Live final { particles::EffectHandle handle{}; std::uint64_t generation{}; };
@@ -54,6 +67,10 @@ private:
     std::map<viewer::galactic::ObjectId, Live> live_;
     std::map<std::uint64_t, Line> lines_;
     std::map<std::uint64_t, OneShot> one_shots_;
+    struct ModelParticle final { particles::EffectHandle handle{}; std::string model; std::string effect; };
+    std::map<std::pair<viewer::galactic::ObjectId, std::size_t>, ModelParticle> model_particles_;
+    std::map<std::string, std::optional<particles::SystemDefinition>, std::less<>> model_systems_;
+    std::uint64_t model_particle_count_{};
     std::uint64_t one_shots_started_{};
     std::map<std::string, std::optional<particles::SystemDefinition>, std::less<>> systems_;
     std::map<std::string, std::size_t, std::less<>> layers_;

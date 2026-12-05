@@ -1540,6 +1540,33 @@ void planet_flights_follow_wall_time_and_stock_transforms() {
     assert(same(missing.pose().distance, 0.0F)); // No model/renderable -> radius zero (WGUI-60).
 }
 
+void battle_zoom_follows_wgui_129() {
+    // #9377 / WGUI-129: the conflict zoom-in scroll: 1.6a through a=0.25, then (-1+32a-16a^2)/15; pullback and pitch end at
+    // 0.25x their start; the camera reaches the planet; the fade starts at zoom time - fade time and lasts 0.75x the fade time.
+    assert(same(PlanetCamera::battle_progress(0.0F), 0.0F) && same(PlanetCamera::battle_progress(0.25F), 0.4F)
+        && same(PlanetCamera::battle_progress(1.0F), 1.0F) && same(PlanetCamera::battle_progress(2.0F), 1.0F));
+    const auto view = *build_view(synthetic_galaxy(), 1).view;
+    const auto& selected = planet(view, 101);
+    PlanetCamera camera;
+    const auto start = camera.pose();
+    assert(!camera.battle_zoom_active() && !camera.battle_zoom_done() && same(camera.battle_fade(), 0.0F));
+    assert(camera.begin_battle_zoom(selected) && camera.battle_zoom_active() && camera.zoom_flights() == 1);
+    camera.service(0);
+    assert(same(camera.pose().distance, start.distance) && !camera.battle_zoom_done());
+    camera.service(250);
+    assert(!camera.battle_zoom_done());
+    camera.service(1000);
+    const auto end = camera.pose();
+    assert(camera.battle_zoom_done() && same(end.distance, 0.25F * start.distance) && same(end.pitch_degrees, 0.25F * start.pitch_degrees));
+    assert(same(end.target.x, selected.position.x) && same(end.target.y, selected.position.y));
+    assert(camera.battle_fade() > 0.99F);
+    camera.end_battle_zoom();
+    assert(!camera.battle_zoom_active() && same(camera.pose().distance, start.distance));
+    PlanetCamera focused;
+    assert(focused.zoom_in(selected, true));
+    assert(!focused.begin_battle_zoom(selected)); // already flying into a planet view: no battle zoom
+}
+
 void planet_flights_are_counted_for_the_cue() {
     // #4440 / WGP-194: the presenter plays the zoom cue once for each new flight, in or out, from any input.
     const auto view = *build_view(synthetic_galaxy(), 1).view;
@@ -2003,6 +2030,7 @@ int main() {
     overview_wheel_zoom_out_extends_the_pullback_and_keeps_the_zoom_in_limit();
     overview_pan_follows_the_yaw();
     planet_flights_follow_wall_time_and_stock_transforms();
+    battle_zoom_follows_wgui_129();
     planet_flights_are_counted_for_the_cue();
     radar_camera_rectangle_follows_zoom_and_pan();
     radar_fit_keeps_the_default_and_expands_only_when_requested();

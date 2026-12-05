@@ -156,6 +156,11 @@ struct TestLabels final : gib::Labels {
         if (type == 9) return std::pair<std::string, std::string>{"Mining_Facility_Upgraded", "Mining Facility"};
         return std::nullopt;
     }
+    std::string object_key(sim::galactic::TypeId type) const override {
+        if (type == 7) return "TEXT_MINE_A";
+        if (type == 9) return "TEXT_MINE_B";
+        return {};
+    }
 };
 const TestLabels test_labels{};
 
@@ -236,6 +241,38 @@ void test_aggregate() {
         "same-label rows are added, with no count suffix; the total is signed");
 }
 
+void test_hover_order() {
+    sim::galactic::PlanetIncomeForecast planet;
+    planet.actual = f(42);
+    planet.breakdown = std::vector<Line>{{Line::Kind::source, 7, f(10)}, {Line::Kind::base, 0, f(40)},
+        {Line::Kind::source, 8, f(-8)}, {Line::Kind::trade, 0, f(0)}};
+    auto inputs = inputs_for(planet);
+    inputs.preserve_row_order = true;
+    auto definition = *parse_text(with("<Merge_Same_Type>False</Merge_Same_Type><Hide_Zero_Rows>False</Hide_Zero_Rows>")).value;
+    const auto planet_tooltip = gib::build_tooltip(definition, inputs);
+    expect(planet_tooltip && planet_tooltip->rows == std::vector<gib::Row>{{"Mining Facility", "+10"},
+        {"TEXT_EAWR_INCOME_BASE", "+40"}, {"Casino", "-8"}}
+        && planet_tooltip->total.amount == "42", "hover preserves published row order, hides zero and omits the positive total sign");
+    planet.breakdown->push_back({Line::Kind::source, 7, f(5)});
+    definition.merge_same_type = true;
+    const auto unmerged = gib::build_tooltip(definition, inputs);
+    expect(unmerged && unmerged->rows.size() == 4 && unmerged->rows.back() == gib::Row{"Mining Facility", "+5"},
+        "planet hover keeps separate source entries even when the general tooltip merges them");
+    inputs.sum_same_label = true;
+    const auto total = gib::build_tooltip(definition, inputs);
+    expect(total && total->rows == std::vector<gib::Row>{{"Mining Facility", "+15"},
+        {"TEXT_EAWR_INCOME_BASE", "+40"}, {"Casino", "-8"}} && total->total.amount == "+42",
+        "total rows group equal labels at first occurrence and retain a signed total");
+    planet.breakdown->push_back({Line::Kind::source, 9, f(3)});
+    const auto distinct = gib::build_tooltip(definition, inputs);
+    expect(distinct && distinct->rows.size() == 4 && distinct->rows.back() == gib::Row{"Mining Facility", "+3"},
+        "different source keys stay separate even when their translated labels match");
+    planet.breakdown->push_back({Line::Kind::source, 7, f(-15)});
+    const auto cancelled = gib::build_tooltip(definition, inputs);
+    expect(cancelled && cancelled->rows.front() == gib::Row{"Mining Facility", "+0"},
+        "a total group remains visible when nonzero sources cancel");
+}
+
 // #9399 (GC review): the total is the APPLIED income. An observer who holds income-breakdown intelligence on an enemy planet
 // still sees only the owned planets' rows, a corruption row, an adjustment row (positive multiplier / credit cap), and a
 // total that equals the credits the economy pays per month (EconomyForecast::adjusted_payment).
@@ -273,6 +310,25 @@ void test_applied_total() {
     const auto flat = gib::build_tooltip(definition, plain);
     expect(flat && flat->rows.size() == 2 && flat->total == gib::Row{"TEXT_EAWR_INCOME_TOTAL", "+50"},
         "a zero corruption or adjustment is not a row");
+
+    auto retail = inputs_for(*owned_only);
+    retail.preserve_row_order = true;
+    retail.sum_same_label = true;
+    retail.corruption = f(12); // 7 corruption + 5 piracy + 3 incoming - 3 outgoing
+    retail.applied = f(62);
+    retail.retail_extras = gib::Inputs::RetailExtras{true, f(5), f(3), f(3)};
+    const auto split = gib::build_tooltip(definition, retail);
+    expect(split && split->rows.size() == 6
+        && split->rows[2] == gib::Row{"TEXT_INCOME_SMUGGLER", "-3"}
+        && split->rows[3] == gib::Row{"TEXT_ECONOMY_SMUGGLING", "+3"}
+        && split->rows[4] == gib::Row{"TEXT_ENCYCLOPEDIA_PLANET_CORRUPTION_INCOME", "+7", true}
+        && split->rows[5] == gib::Row{"TEXT_INCOME_PIRACY:", "+5", true},
+        "the total panel splits siphon, corruption and positive piracy without changing payment");
+    retail.corruption = f(0); retail.applied = f(50);
+    retail.retail_extras = gib::Inputs::RetailExtras{true, {}, {}, {}};
+    const auto zero = gib::build_tooltip(definition, retail);
+    expect(zero && zero->rows.size() == 3 && zero->rows.back().label == "TEXT_ENCYCLOPEDIA_PLANET_CORRUPTION_INCOME"
+        && zero->rows.back().amount == "+0", "corruption beneficiaries see a signed zero corruption row but no zero piracy row");
 }
 
 } // namespace
@@ -284,6 +340,7 @@ int main() {
     test_format();
     test_rows();
     test_aggregate();
+    test_hover_order();
     test_applied_total();
     eawr::testing::remove_temp_directory(scratch_root());
     if (eawr::test::ui::failures() != 0) {

@@ -64,6 +64,8 @@ inline ai::GalacticPerceptionSetup setup(const Shape& shape) {
     ai::GalacticPerceptionSetup result; result.seed = shape.seed;
     result.players = {{shape.first, 1, shape.first_faction, "Normal", false, true, false, 10},
         {shape.second, 2, shape.second_faction, "Normal", false, true, false, 20}};
+    result.enemy_relations = std::vector<gc::NestedCreationRelation>{{shape.first, shape.first, false},
+        {shape.first, shape.second, true}, {shape.second, shape.first, true}, {shape.second, shape.second, false}};
     result.planets = {{10, "ALPHA", 1000, {}, {}, {}, {}, {}}, {20, "BETA", 2000, {}, {}, {}, {}, {}}};
     foc::AiType type; type.type_id = 100; type.name = "UNIT"; result.types.push_back(type);
     return result;

@@ -582,6 +582,7 @@ struct TacticalHud::State final {
     EawrHudButton* mp_roster_header{};
     struct MpRosterRow {
         std::array<EawrHudButton*, 5> columns{};
+        ColorRect* chip{};
     };
     std::vector<MpRosterRow> mp_roster_rows;
     std::vector<model::mp_roster::Row> mp_roster_drawn;

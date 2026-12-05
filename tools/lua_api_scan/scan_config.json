@@ -416,7 +416,8 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member"
+            "register_method": "member",
+            "add_tactical": "global"
           }
         },
         {
@@ -591,7 +592,8 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member"
+            "register_method": "member",
+            "add_tactical": "global"
           }
         },
         {
@@ -683,7 +685,8 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member"
+            "register_method": "member",
+            "add_tactical": "global"
           }
         },
         {
@@ -783,7 +786,8 @@
             "type": "member",
             "object": "member",
             "position": "member",
-            "register_method": "member"
+            "register_method": "member",
+            "add_tactical": "global"
           }
         },
         {

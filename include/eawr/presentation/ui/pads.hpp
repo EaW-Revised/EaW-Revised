@@ -32,23 +32,23 @@ template <class Drawn>
     return neutralizing ? 1.0 - std::clamp(progress, 0.0, 1.0) : std::clamp(progress, 0.0, 1.0);
 }
 
-// #9390 (debug build capture service, hologram fill): the hologram's fill is the capture
-// progress toward the target owner, one minus it when the target is neutral; once the transition has ended the last
-// service writes the fill with the progress back at zero, so a point that ended owned shows 0 and one that ended
-// neutral shows 1.
-[[nodiscard]] inline double capture_hologram_fill(const double progress, const bool neutralizing) noexcept {
-    return progress > 0 ? capture_fill(progress, neutralizing) : (neutralizing ? 0.0 : 1.0);
+// #9390 (debug build capture service, hologram fill): the hologram's fill is the transition, one minus it when the owner
+// the service moves the point toward this step is neutral (the target while a capture advances, the point's own owner
+// while it falls back); once the transition has ended the last service writes the fill with the transition back at zero,
+// so a point that ended owned shows 0 and one that ended neutral shows 1.
+[[nodiscard]] inline double capture_hologram_fill(const double progress, const bool toward_neutral) noexcept {
+    return progress > 0 ? capture_fill(progress, toward_neutral) : (toward_neutral ? 1.0 : 0.0);
 }
 
-// WBP-52: retain WBP-37's fade value, but bind it to the colourise constant.
-// At rest the current owner supplies the colour; a transition uses remaining
-// owner fill when neutralizing, and target fill when claiming a neutral pad.
-[[nodiscard]] inline std::array<float, 3> capture_colorization(const double progress,
-    const bool neutralizing, const std::array<std::uint8_t, 3>& colour) noexcept {
-    const double fill = progress > 0 ? capture_fill(progress, neutralizing) : 1.0;
+// #9390 (debug build capture service): the colour a capture point shows is the old owner's colour moving to the new
+// owner's by the transition (0 to 1); a point at rest shows its owner's colour. The model's colourise constant and the
+// hologram's Color take the same value. A neutral point's colour is the neutral faction's own, not white.
+[[nodiscard]] inline std::array<float, 3> capture_colour(const double progress, const std::array<std::uint8_t, 3>& from,
+    const std::array<std::uint8_t, 3>& to) noexcept {
+    const double fraction = std::clamp(progress, 0.0, 1.0);
     std::array<float, 3> result{};
     for (std::size_t index = 0; index < result.size(); ++index) {
-        result[index] = static_cast<float>(1.0 - fill + fill * colour[index] / 255.0);
+        result[index] = static_cast<float>((from[index] + (to[index] - static_cast<double>(from[index])) * fraction) / 255.0);
     }
     return result;
 }
