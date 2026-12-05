@@ -78,6 +78,32 @@ void append_quad(VertexStream& stream, const Particle& particle, const Vec3 axis
     stream.bounds_valid = true;
 }
 
+// Instanced form of the ordinary (non-kite, non-triangle) append_quad: the same refusals of nonfinite inputs, the
+// quad kept as its inputs. append_quad also refuses a quad whose computed corners or bounds overflow to infinity;
+// with finite inputs that needs coordinates near FLT_MAX, and the row's bounds check below refuses those.
+void append_row(VertexStream& stream, const Particle& particle, const Vec3 axis_x, const Vec3 axis_y,
+                const bool world_plane) {
+    const Vec4 uv = particle.texcoords;
+    if (!std::isfinite(particle.rotation) || !finite(axis_x) || !finite(axis_y) ||
+        !finite(particle.color) || !finite(uv) || !std::isfinite(uv.x + uv.z) || !std::isfinite(uv.y + uv.w)) return;
+    const float radius = std::abs(particle.size) * 1.41421356F; // the quad at any rotation
+    const Vec3 low = particle.position - Vec3{radius, radius, radius};
+    const Vec3 high = particle.position + Vec3{radius, radius, radius};
+    if (!finite(low) || !finite(high)) return;
+    if (stream.rows.empty()) {
+        stream.bounds_min = low;
+        stream.bounds_max = high;
+    } else {
+        stream.bounds_min = {std::min(stream.bounds_min.x, low.x), std::min(stream.bounds_min.y, low.y),
+                             std::min(stream.bounds_min.z, low.z)};
+        stream.bounds_max = {std::max(stream.bounds_max.x, high.x), std::max(stream.bounds_max.y, high.y),
+                             std::max(stream.bounds_max.z, high.z)};
+    }
+    stream.rows.push_back({particle.position, particle.size, uv, particle.color, particle.rotation, world_plane});
+    stream.instanced_rows = stream.rows.size();
+    stream.bounds_valid = true;
+}
+
 void mix_hash(std::uint64_t& hash, const std::uint32_t value) {
     for (unsigned shift = 0; shift < 32; shift += 8) {
         hash ^= (value >> shift) & 0xffU;
@@ -128,6 +154,9 @@ void VertexStream::clear() {
     sort_candidates = 0;
     bounds_min = bounds_max = {};
     bounds_valid = false;
+    rows.clear();
+    instanced_rows = 0;
+    row_camera = {};
 }
 
 ParticleBounds particle_bounds(const std::span<const EmitterRenderPlan> plans,
@@ -171,11 +200,22 @@ bool intersects(const ParticleBounds& bounds, const CullingFrame& frame) noexcep
     return true;
 }
 
-template<class ParticleAt>
+bool instanceable_plan(const EmitterRenderPlan& plan) noexcept {
+    return plan.drawable && (plan.blend == Blend::additive || plan.blend == Blend::alpha)
+        && (plan.family == RenderFamily::billboard || plan.family == RenderFamily::xy_aligned)
+        && !plan.kite_geometry && !plan.triangles;
+}
+
+// Rows = false: quads (build_stream). Rows = true: one InstanceRow per particle (build_rows), same order and skips.
+template<bool Rows, class ParticleAt>
 void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle_count,
                        const ParticleAt& particle_at, const CameraFrame& camera, VertexStream& stream,
                        StreamBuildTimings* const timing) {
     if (!plan.drawable) return;
+    if constexpr (Rows) {
+        stream.row_camera = camera;
+        if (!instanceable_plan(plan)) return;
+    }
     const bool xy = plan.family == RenderFamily::xy_aligned || plan.world_plane;
     const bool kite = plan.family == RenderFamily::kites || plan.kite_geometry;
     stream.sorted_particles.clear();
@@ -316,22 +356,40 @@ void build_stream_impl(const EmitterRenderPlan& plan, const std::size_t particle
         }
         const Vec3 axis_x = xy ? Vec3{1.0F, 0.0F, 0.0F} : camera.right;
         const Vec3 axis_y = xy ? Vec3{0.0F, 1.0F, 0.0F} : camera.up;
-        append_quad(stream, particle, axis_x, axis_y,
-            {{{-size, size}, {-size, -size}, {size, size}, {size, -size}}},
-            particle.rotation, plan.triangles); // PS-29: CPU orientation is already radians.
+        if constexpr (Rows) {
+            append_row(stream, particle, axis_x, axis_y, xy);
+        } else {
+            append_quad(stream, particle, axis_x, axis_y,
+                {{{-size, size}, {-size, -size}, {size, size}, {size, -size}}},
+                particle.rotation, plan.triangles); // PS-29: CPU orientation is already radians.
+        }
     }
 }
 
 void build_stream(const EmitterRenderPlan& plan, const std::span<const Particle> particles,
                   const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
-    build_stream_impl(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
+    build_stream_impl<false>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
         return particles[index];
     }, camera, stream, timing);
 }
 
 void build_stream_subset(const EmitterRenderPlan& plan, const std::span<const Particle* const> particles,
                          const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
-    build_stream_impl(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
+    build_stream_impl<false>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
+        return *particles[index];
+    }, camera, stream, timing);
+}
+
+void build_rows(const EmitterRenderPlan& plan, const std::span<const Particle> particles,
+                const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
+    build_stream_impl<true>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
+        return particles[index];
+    }, camera, stream, timing);
+}
+
+void build_rows_subset(const EmitterRenderPlan& plan, const std::span<const Particle* const> particles,
+                       const CameraFrame& camera, VertexStream& stream, StreamBuildTimings* const timing) {
+    build_stream_impl<true>(plan, particles.size(), [&](const std::size_t index) -> const Particle& {
         return *particles[index];
     }, camera, stream, timing);
 }
@@ -347,6 +405,16 @@ std::uint64_t stream_hash(const VertexStream& stream, std::uint64_t seed) {
         mix_hash(hash, vertex.u); mix_hash(hash, vertex.v);
     }
     for (const std::uint32_t index : stream.indices) mix_hash(hash, index);
+    // Instanced streams: their rows (empty for quad streams, so a quad stream's hash is unchanged).
+    for (const InstanceRow& row : stream.rows) {
+        mix_hash(hash, row.position.x); mix_hash(hash, row.position.y); mix_hash(hash, row.position.z);
+        mix_hash(hash, row.size);
+        mix_hash(hash, row.texcoords.x); mix_hash(hash, row.texcoords.y);
+        mix_hash(hash, row.texcoords.z); mix_hash(hash, row.texcoords.w);
+        mix_hash(hash, row.color.x); mix_hash(hash, row.color.y); mix_hash(hash, row.color.z); mix_hash(hash, row.color.w);
+        mix_hash(hash, row.rotation);
+        mix_hash(hash, static_cast<std::uint32_t>(row.world_plane ? 1U : 0U));
+    }
     return hash;
 }
 

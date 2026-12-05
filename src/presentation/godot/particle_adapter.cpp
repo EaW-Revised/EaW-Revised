@@ -17,6 +17,8 @@
 
 #include "eawr/presentation/lighting/lighting.hpp"
 
+#include "eawr/presentation/particles/instance_packer.hpp"
+
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/os.hpp>
@@ -28,6 +30,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
@@ -56,6 +59,7 @@
 using namespace godot;
 
 namespace eawr::presentation::godot_backend {
+namespace packing = particles::packing;  // the instanced rows' packer (instance_packer.hpp)
 namespace {
 using UploadClock = std::chrono::steady_clock;
 thread_local bool measure_uploads{};
@@ -122,6 +126,54 @@ private:
     return std::nullopt;
 }
 
+// Instanced particles (set_instanced). The vertex stage that turns one instance row into append_quad's quad. The
+// MultiMesh's TRANSFORM_3D rows carry data, not a transform: row 0 = centre (render basis) and size, row 1 = the UV
+// cell (u0, v0, du, dv); INSTANCE_CUSTOM.x = rotation (radians), .y = 1 for a world-plane quad. COLOR is the
+// instance colour (the 8-bit value the quad's vertices would carry). Corners (-s, s) (-s, -s) (s, s) (s, -s) rotated by
+// the angle, along the camera axes the CPU builder used (eawr_instanced_right/up, set per frame) or the particle basis
+// X and Y for the world plane, with the texture-coordinate corners (u0, v0) (u0, v0+dv) (u0+du, v0) (u0+du, v0+dv).
+constexpr std::string_view instanced_vertex_stage = R"GODOT(
+uniform vec3 eawr_instanced_right = vec3(1.0, 0.0, 0.0);
+uniform vec3 eawr_instanced_up = vec3(0.0, 1.0, 0.0);
+void vertex() {
+    vec4 row0 = vec4(MODEL_MATRIX[0][0], MODEL_MATRIX[1][0], MODEL_MATRIX[2][0], MODEL_MATRIX[3][0]);
+    vec4 row1 = vec4(MODEL_MATRIX[0][1], MODEL_MATRIX[1][1], MODEL_MATRIX[2][1], MODEL_MATRIX[3][1]);
+    vec2 unit = VERTEX.xy;
+    vec2 corner = unit * row0.w;
+    float c = cos(INSTANCE_CUSTOM.x);
+    float s = sin(INSTANCE_CUSTOM.x);
+    float x = corner.x * c - corner.y * s;
+    float y = corner.x * s + corner.y * c;
+    bool world_plane = INSTANCE_CUSTOM.y > 0.5;
+    vec3 axis_x = world_plane ? vec3(1.0, 0.0, 0.0) : eawr_instanced_right;
+    vec3 axis_y = world_plane ? vec3(0.0, 0.0, -1.0) : eawr_instanced_up;
+    VERTEX = (VIEW_MATRIX * vec4(row0.xyz + axis_x * x + axis_y * y, 1.0)).xyz;
+    UV = vec2(unit.x < 0.0 ? row1.x : row1.x + row1.z, unit.y > 0.0 ? row1.y : row1.y + row1.w);
+}
+)GODOT";
+
+// The instanced program of a blend policy's program: the same render state (plus skip_vertex_transform: the vertex
+// stage writes view-space positions) and the same fragment stage, so the colour and blend equations are unchanged.
+// Empty when the program has no render_mode or fragment stage, or already has a vertex stage (fog programs).
+[[nodiscard]] std::string instanced_program(const std::string& program) {
+    std::string source = program;
+    if (source.find("void vertex()") != std::string::npos) return {};
+    const std::size_t mode = source.find("render_mode ");
+    if (mode == std::string::npos) return {};
+    const std::size_t mode_end = source.find(';', mode);
+    if (mode_end == std::string::npos) return {};
+    source.insert(mode_end, ", skip_vertex_transform");
+    const std::size_t fragment = source.find("void fragment()");
+    if (fragment == std::string::npos) return {};
+    source.insert(fragment, instanced_vertex_stage);
+    return source;
+}
+
+// The colour a quad's vertices carry: pack_particle_vertex's 8-bit truncation, read back as the GPU's unorm value.
+[[nodiscard]] float instanced_colour_channel(const float value) {
+    return static_cast<float>(static_cast<std::uint8_t>(std::clamp(static_cast<double>(value) * 255.0, 0.0, 255.0))) / 255.0F;
+}
+
 } // namespace
 
 class GodotParticleBackend::Impl final {
@@ -134,6 +186,7 @@ public:
         detail::GpuItem item{};
     };
     struct Group;
+    struct IGroup;
     struct Emitter final {
         std::uint64_t category_submit_frame{~std::uint64_t{0}};
         particles::EmitterRenderPlan plan;
@@ -195,6 +248,11 @@ public:
         AABB bounds;
         detail::ParticleSubmissionCache<AABB> submission;
         Array arrays;
+        // Instanced emitters (set_instanced) own no draw resources either; see IGroup. `rows` is the copy of the
+        // stream's rows the worker-side prepare made; the frame's flush packs it.
+        IGroup* igroup{};
+        std::vector<particles::InstanceRow> rows;
+        bool in_ilive{};
     };
 
     Impl(Node3D& host, TextureResolver resolver, GodotParticleBackend::FogCallbacks fog,
@@ -228,6 +286,10 @@ public:
         release_warm();
         while (!emitters_.empty()) destroy(emitters_.begin()->first);
         std::erase(merge_backends_, this);
+        std::erase(instanced_backends_, this);
+        if (quad_mesh_.is_valid()) {
+            if (RenderingServer* rendering = RenderingServer::get_singleton()) free_rid(*rendering, quad_mesh_);
+        }
     }
 
     render_churn::Owner churn_owner_{render_churn::Owner::particle};
@@ -738,6 +800,265 @@ public:
     std::vector<Group*> group_order_;
     static inline std::vector<Impl*> merge_backends_;
 
+    // ---- Instanced particles (set_instanced) --------------------------------------------------
+    // Registry emitters with an instanceable plan share ONE MultiMesh per (program, colour texture, render priority),
+    // the key the additive merge uses, so no draw crosses a priority the per-emitter draws respect. Each particle is one
+    // instance row; the unit quad is expanded in the vertex stage (instanced_program). The worker-side prepare copies
+    // the stream's rows into the emitter; flush_instanced packs every live emitter's rows straight into the groups'
+    // buffers (particle-packer, in parallel) and sends one buffer per group. Alpha groups keep the per-emitter draw
+    // order: emitter blocks farthest first by their bounds centre, each emitter's own rows in the order it built them.
+    struct IGroup final {
+        std::string key;
+        RID material, multimesh, instance;
+        std::int32_t priority{};
+        std::size_t refs{};
+        bool alpha{};
+        int capacity{};
+        PackedFloat32Array buffer;
+        detail::ParticleSubmissionCache<AABB> submission;
+        Vector3 right, up;
+        bool axes_sent{};
+        std::map<std::uint64_t, Emitter*> live;
+    };
+
+    [[nodiscard]] bool instanceable(const particles::EmitterRenderPlan& plan) const {
+        return instanced_ && particles::instanceable_plan(plan) && !fog_.register_material
+            && !render_categories::enabled && render_categories::ablation == "off";
+    }
+
+    RID ensure_quad_mesh(RenderingServer& rendering) {
+        if (quad_mesh_.is_valid()) return quad_mesh_;
+        // The unit quad, corners in append_quad's order (-1, 1) (-1, -1) (1, 1) (1, -1), indices 0-1-2 2-1-3.
+        PackedVector3Array positions;
+        positions.push_back(Vector3(-1, 1, 0));
+        positions.push_back(Vector3(-1, -1, 0));
+        positions.push_back(Vector3(1, 1, 0));
+        positions.push_back(Vector3(1, -1, 0));
+        PackedInt32Array indices;
+        for (const int index : {0, 1, 2, 2, 1, 3}) indices.push_back(index);
+        Array arrays;
+        arrays.resize(RenderingServer::ARRAY_MAX);
+        arrays[RenderingServer::ARRAY_VERTEX] = positions;
+        arrays[RenderingServer::ARRAY_INDEX] = indices;
+        quad_mesh_ = rendering.mesh_create();
+        if (quad_mesh_.is_valid())
+            rendering.mesh_add_surface_from_arrays(quad_mesh_, RenderingServer::PRIMITIVE_TRIANGLES, arrays);
+        return quad_mesh_;
+    }
+
+    // 0 when the plan cannot join an instanced group (the caller then creates an ordinary emitter).
+    std::uint64_t create_instanced(const particles::EmitterRenderPlan& plan) {
+        RenderingServer* rendering = RenderingServer::get_singleton();
+        if (rendering == nullptr || !scenario_.is_valid() || !resolver_) return 0;
+        const MaterialDescription material = GodotParticleBackend::material_for(plan, false);
+        if (const auto valid = validate_material(material); !valid) return 0;
+        const std::string program = instanced_program(material.program);
+        if (program.empty()) return 0;
+        const RID quad = ensure_quad_mesh(*rendering);
+        if (!quad.is_valid()) return 0;
+        const assets::Texture* texture = resolver_(plan.texture);
+        if (texture == nullptr) return 0;
+        const auto texture_rid = acquire_texture(*rendering, plan.texture, *texture);
+        if (!texture_rid) return 0;
+        const auto shader = acquire_shader(*rendering, program);
+        if (!shader) {
+            release_texture(*rendering, plan.texture);
+            return 0;
+        }
+        const auto priority = render_pass_priority(material.pass)
+            + static_cast<std::int32_t>(std::min<std::uint32_t>(plan.order_in_phase, 7U));
+        const std::string key = program + '\n' + plan.texture + '\n' + std::to_string(priority);
+        auto found = igroups_.find(key);
+        if (found == igroups_.end()) {
+            auto group = std::make_unique<IGroup>();
+            group->key = key;
+            group->priority = priority;
+            group->alpha = plan.blend == particles::Blend::alpha;
+            group->material = rendering->material_create();
+            group->multimesh = rendering->multimesh_create();
+            group->instance = rendering->instance_create();
+            if (!group->material.is_valid() || !group->multimesh.is_valid() || !group->instance.is_valid()) {
+                if (group->instance.is_valid()) free_rid(*rendering, group->instance);
+                if (group->multimesh.is_valid()) free_rid(*rendering, group->multimesh);
+                if (group->material.is_valid()) free_rid(*rendering, group->material);
+                release_shader(*rendering, program);
+                release_texture(*rendering, plan.texture);
+                return 0;
+            }
+            rendering->material_set_shader(group->material, *shader);
+            rendering->material_set_render_priority(group->material, priority);
+            rendering->material_set_param(group->material, StringName("eawr_particle_texture"), *texture_rid);
+            rendering->multimesh_set_mesh(group->multimesh, quad);
+            rendering->instance_set_base(group->instance, group->multimesh);
+            rendering->instance_set_scenario(group->instance, scenario_);
+            rendering->instance_geometry_set_material_override(group->instance, group->material);
+            rendering->instance_geometry_set_cast_shadows_setting(
+                group->instance, RenderingServer::SHADOW_CASTING_SETTING_OFF);
+            rendering->instance_set_visible(group->instance, false);
+            igroup_order_.push_back(group.get());
+            found = igroups_.emplace(key, std::move(group)).first;
+        }
+        IGroup& group = *found->second;
+        Emitter emitter;
+        emitter.texture_key = plan.texture;
+        emitter.shader_key = program;
+        emitter.emitter_index = plan.emitter_index;
+        emitter.priority = priority;
+        emitter.plan = plan;
+        emitter.igroup = &group;
+        ++group.refs;
+        const auto id = next_id_++;
+        emitters_.emplace(id, std::move(emitter));
+        return id;
+    }
+
+    std::uint64_t create_row(const particles::EmitterRenderPlan& plan) {
+        if (instanceable(plan)) {
+            if (const auto id = create_instanced(plan); id != 0) return id;
+        }
+        return create(plan);
+    }
+
+    void leave_igroup(const std::uint64_t id, Emitter& emitter) {
+        if (emitter.igroup == nullptr || !emitter.in_ilive) return;
+        emitter.igroup->live.erase(id);
+        emitter.in_ilive = false;
+    }
+
+    void free_igroup(RenderingServer* rendering, IGroup& group) {
+        if (rendering != nullptr) {
+            if (group.instance.is_valid()) free_rid(*rendering, group.instance);
+            if (group.multimesh.is_valid()) free_rid(*rendering, group.multimesh);
+            if (group.material.is_valid()) free_rid(*rendering, group.material);
+        }
+        std::erase(igroup_order_, &group);
+        const std::string key = group.key;
+        igroups_.erase(key);
+    }
+
+    // Caller thread, once per upload of an instanced emitter.
+    void stage_instanced(const std::uint64_t id, Emitter& emitter, const particles::VertexStream& stream) {
+        if (emitter.rows.empty()) {
+            leave_igroup(id, emitter);
+            return;
+        }
+        emitter.quads = emitter.rows.size();
+        if (!emitter.in_ilive) {
+            emitter.igroup->live.emplace(id, &emitter);
+            emitter.in_ilive = true;
+        }
+        frame_camera_ = stream.row_camera;
+    }
+
+    // Once per frame (flush_merged), after every particle update: pack every live instanced emitter's rows into its
+    // group's buffer, then one buffer, count, bounds and camera axes per group.
+    void flush_instanced() {
+        RenderingServer* rendering = RenderingServer::get_singleton();
+        if (rendering == nullptr || igroup_order_.empty()) return;
+        flush_emitters_.clear();
+        flush_specs_.clear();
+        for (std::size_t g = 0; g < igroup_order_.size(); ++g) {
+            const IGroup& group = *igroup_order_[g];
+            flush_specs_.push_back(packing::BatchSpec{false, group.alpha});
+            for (const auto& [id, emitter] : group.live) {
+                static_cast<void>(id);
+                flush_emitters_.emplace_back(emitter, static_cast<std::uint32_t>(g));
+            }
+        }
+        struct Source final {
+            const std::vector<std::pair<Emitter*, std::uint32_t>>& emitters;
+            [[nodiscard]] std::size_t emitter_count() const { return emitters.size(); }
+            [[nodiscard]] std::uint32_t batch_of(const std::size_t e) const { return emitters[e].second; }
+            [[nodiscard]] std::size_t count(const std::size_t e) const { return emitters[e].first->rows.size(); }
+            void write(const std::size_t e, packing::Row* out, packing::Bounds& bounds) const {
+                for (const particles::InstanceRow& in : emitters[e].first->rows) {
+                    packing::Row& row = *out++;
+                    // the documented asset-to-render conversion (x, y, z) -> (x, z, -y)
+                    row.r0[0] = in.position.x; row.r0[1] = in.position.z; row.r0[2] = -in.position.y; row.r0[3] = in.size;
+                    row.r1[0] = in.texcoords.x; row.r1[1] = in.texcoords.y; row.r1[2] = in.texcoords.z; row.r1[3] = in.texcoords.w;
+                    row.r2[0] = row.r2[1] = row.r2[2] = row.r2[3] = 0.0F;
+                    row.color[0] = instanced_colour_channel(in.color.x);
+                    row.color[1] = instanced_colour_channel(in.color.y);
+                    row.color[2] = instanced_colour_channel(in.color.z);
+                    row.color[3] = instanced_colour_channel(in.color.w);
+                    row.custom[0] = in.rotation;
+                    row.custom[1] = in.world_plane ? 1.0F : 0.0F;
+                    row.custom[2] = row.custom[3] = 0.0F;
+                    packing::include_row(bounds, row);
+                }
+            }
+        } source{flush_emitters_};
+        // Rows go straight into each group's PackedFloat32Array (ptrw() makes it unique first, so a buffer the render
+        // thread still holds is never written). Capacity grows by half and never shrinks.
+        struct Target final : packing::RowTarget {
+            Impl& impl;
+            RenderingServer& rendering;
+            Target(Impl& i, RenderingServer& r) : impl(i), rendering(r) {}
+            packing::Row* rows(const std::size_t batch, const std::size_t count) override {
+                IGroup& group = *impl.igroup_order_[batch];
+                if (static_cast<int>(count) > group.capacity) {
+                    group.capacity = std::max(static_cast<int>(count), group.capacity + group.capacity / 2);
+                    rendering.multimesh_allocate_data(group.multimesh, group.capacity,
+                        RenderingServer::MULTIMESH_TRANSFORM_3D, true, true);
+                    group.buffer.resize(static_cast<int64_t>(group.capacity) * 20);
+                }
+                return reinterpret_cast<packing::Row*>(group.buffer.ptrw());
+            }
+        } target{*this, *rendering};
+        const particles::Vec3 eye = frame_camera_.position;
+        const float camera[3] = {eye.x, eye.z, -eye.y};
+        packer_.pack(source, flush_specs_, camera, executor_, &target);
+        const Vector3 right = axis_convert(frame_camera_.right), up = axis_convert(frame_camera_.up);
+        std::uint64_t groups = 0, rows = 0;
+        for (std::size_t g = 0; g < igroup_order_.size(); ++g) {
+            IGroup& group = *igroup_order_[g];
+            const packing::Batch& batch = packer_.batches()[g];
+            const auto set_visible = [&](const bool value) {
+                group.submission.visibility.apply(value, [&](const bool shown) {
+                    rendering->instance_set_visible(group.instance, shown);
+                });
+            };
+            if (batch.count == 0) {
+                set_visible(false);
+                continue;
+            }
+            rendering->multimesh_set_buffer(group.multimesh, group.buffer);
+            rendering->multimesh_set_visible_instances(group.multimesh, static_cast<int32_t>(batch.count));
+            const Vector3 low(batch.bounds.min[0], batch.bounds.min[1], batch.bounds.min[2]);
+            const Vector3 high(batch.bounds.max[0], batch.bounds.max[1], batch.bounds.max[2]);
+            const AABB bounds(low, (high - low).max(Vector3(0.00001F, 0.00001F, 0.00001F)));
+            group.submission.bounds.apply(bounds, [&](const AABB& value) {
+                rendering->multimesh_set_custom_aabb(group.multimesh, value);
+            });
+            if (!group.axes_sent || group.right != right || group.up != up) {
+                rendering->material_set_param(group.material, StringName("eawr_instanced_right"), right);
+                rendering->material_set_param(group.material, StringName("eawr_instanced_up"), up);
+                group.right = right;
+                group.up = up;
+                group.axes_sent = true;
+            }
+            set_visible(true);
+            ++groups;
+            rows += batch.count;
+        }
+        if (measure_uploads) {
+            upload_work.instanced_groups += groups;
+            upload_work.instanced_emitters += flush_emitters_.size();
+            upload_work.instanced_rows += rows;
+        }
+    }
+
+    bool instanced_{};
+    const particles::StepExecutor* executor_{};
+    std::map<std::string, std::unique_ptr<IGroup>> igroups_;
+    std::vector<IGroup*> igroup_order_;
+    std::vector<std::pair<Emitter*, std::uint32_t>> flush_emitters_;
+    std::vector<packing::BatchSpec> flush_specs_;
+    packing::Packer packer_;
+    particles::CameraFrame frame_camera_{};
+    RID quad_mesh_;
+    static inline std::vector<Impl*> instanced_backends_;
+
     std::uint64_t create(const particles::EmitterRenderPlan& plan, const bool allow_merge = true) {
         if (allow_merge && mergeable(plan)) {
             if (const auto merged = create_merged(plan); merged != 0) return merged;
@@ -856,6 +1177,11 @@ public:
 
     void empty(const std::uint64_t id, const bool terminal) {
         const auto found = emitters_.find(id);
+        if (found != emitters_.end() && found->second.igroup != nullptr) {
+            found->second.rows.clear();
+            leave_igroup(id, found->second);
+            return;
+        }
         if (found != emitters_.end() && found->second.group != nullptr) {
             found->second.live_vertices = 0;
             found->second.committed_vertices = 0;
@@ -985,15 +1311,18 @@ public:
         if (fog_.register_material && (plan.blend == particles::Blend::heat_distortion || !plan.depth_test)) return refuse();
         const auto material = GodotParticleBackend::material_for(plan, static_cast<bool>(fog_.register_material));
         if (!validate_material(material)) return refuse();
+        // An instanceable plan draws with the instanced program, so that is the one to compile now.
+        const std::string instanced = instanceable(plan) ? instanced_program(material.program) : std::string{};
+        const std::string& program = instanced.empty() ? material.program : instanced;
         // Program identity is independent of texture bindings and render priority.
-        if (warm_program_budget_.contains(material.program)) {
+        if (warm_program_budget_.contains(program)) {
             ++warm_program_work_.duplicate_requests;
             return true;
         }
-        if (!warm_program_budget_.admits(material.program)) return refuse();
+        if (!warm_program_budget_.admits(program)) return refuse();
         RenderingServer* const rendering = RenderingServer::get_singleton();
-        if (rendering == nullptr || !acquire_shader(*rendering, material.program)) return refuse();
-        warm_program_budget_.commit(material.program);
+        if (rendering == nullptr || !acquire_shader(*rendering, program)) return refuse();
+        warm_program_budget_.commit(program);
         warm_program_work_.programs = std::max(warm_program_work_.programs, warm_program_budget_.size());
         return true;
     }
@@ -1026,6 +1355,12 @@ public:
         const auto found = emitters_.find(id);
         if (found == emitters_.end()) return;
         Emitter& emitter = found->second;
+        if (emitter.igroup != nullptr) {
+            // Instanced: this emitter's own copy of the rows (its capacity is reused); the flush packs them.
+            emitter.prepared = true;
+            emitter.rows.assign(stream.rows.begin(), stream.rows.end());
+            return;
+        }
         // Tasks own their timing slots; update() folds an emitter's slot into the frame's totals when it
         // commits that emitter (which may be before the other tasks have finished).
         emitter.preparation_ms = 0.0;
@@ -1143,6 +1478,10 @@ public:
         }
         if (measure_uploads) upload_work.conversion_ms += emitter.preparation_ms;
         emitter.prepared = false;
+        if (emitter.igroup != nullptr) {
+            stage_instanced(id, emitter, stream);
+            return;
+        }
         if (emitter.group != nullptr) {
             stage_merged(id, emitter, stream);
             return;
@@ -1261,6 +1600,13 @@ public:
         if (found == emitters_.end()) return;
         if (measure_uploads) ++upload_work.retire_destroys;
         RenderingServer* rendering = RenderingServer::get_singleton();
+        if (IGroup* const group = found->second.igroup) {
+            leave_igroup(id, found->second);
+            release_emitter(found->second, rendering);
+            emitters_.erase(found);
+            if (--group->refs == 0) free_igroup(rendering, *group);
+            return;
+        }
         if (Group* const group = found->second.group) {
             leave_group(id, found->second);
             release_emitter(found->second, rendering);
@@ -1613,6 +1959,14 @@ GodotParticleBackend::FrameWork GodotParticleBackend::frame_work() { return uplo
 std::uint64_t GodotParticleBackend::create_emitter(const particles::EmitterRenderPlan& plan) {
     return impl_->create(plan);
 }
+std::uint64_t GodotParticleBackend::create_row_emitter(const particles::EmitterRenderPlan& plan) {
+    return impl_->create_row(plan);
+}
+// Read by registry workers: the map topology is immutable during a worker batch (as for prepare_emitter).
+bool GodotParticleBackend::instanced(const std::uint64_t resource) const noexcept {
+    const auto found = impl_->emitters_.find(resource);
+    return found != impl_->emitters_.end() && found->second.igroup != nullptr;
+}
 void GodotParticleBackend::set_churn_owner(const render_churn::Owner owner) noexcept {
     impl_->churn_owner_ = owner;
 }
@@ -1709,6 +2063,16 @@ bool GodotParticleBackend::uses_fog_callbacks() const noexcept {
 void GodotParticleBackend::add_frame_work(const FrameWork& work) { upload_work.merge(work, measure_uploads); }
 void GodotParticleBackend::set_emitter_visible(const std::uint64_t resource, const bool visible) {
     const auto found = impl_->emitters_.find(resource);
+    if (found != impl_->emitters_.end() && found->second.igroup != nullptr) {
+        auto& emitter = found->second;
+        if (!visible) {
+            impl_->leave_igroup(resource, emitter);
+        } else if (!emitter.in_ilive && !emitter.rows.empty()) {
+            emitter.igroup->live.emplace(resource, &emitter);
+            emitter.in_ilive = true;
+        }
+        return;
+    }
     if (found != impl_->emitters_.end() && found->second.group != nullptr) {
         auto& emitter = found->second;
         if (!visible) {
@@ -1757,9 +2121,33 @@ void GodotParticleBackend::set_merge_additive(const bool enabled) {
     else std::erase(Impl::merge_backends_, impl_.get());
 }
 void GodotParticleBackend::flush_merged() {
-    if (Impl::merge_backends_.empty()) return;
-    UploadTimer timer(upload_work.merge_flush_ms);
-    for (Impl* const backend : Impl::merge_backends_) backend->flush_groups();
+    if (!Impl::merge_backends_.empty()) {
+        UploadTimer timer(upload_work.merge_flush_ms);
+        for (Impl* const backend : Impl::merge_backends_) backend->flush_groups();
+    }
+    if (!Impl::instanced_backends_.empty()) {
+        UploadTimer timer(upload_work.instanced_flush_ms);
+        for (Impl* const backend : Impl::instanced_backends_) backend->flush_instanced();
+    }
+}
+
+namespace {
+std::atomic<bool> instanced_default_value{true};
+}
+void GodotParticleBackend::set_instanced_default(const bool enabled) noexcept {
+    instanced_default_value.store(enabled, std::memory_order_relaxed);
+}
+bool GodotParticleBackend::instanced_default() noexcept {
+    return instanced_default_value.load(std::memory_order_relaxed);
+}
+void GodotParticleBackend::set_instanced(const bool enabled) {
+    if (enabled == impl_->instanced_) return;
+    impl_->instanced_ = enabled;
+    if (enabled) Impl::instanced_backends_.push_back(impl_.get());
+    else std::erase(Impl::instanced_backends_, impl_.get());
+}
+void GodotParticleBackend::set_executor(const particles::StepExecutor* const executor) noexcept {
+    impl_->executor_ = executor;
 }
 GodotParticleBackend::BumpLighting GodotParticleBackend::default_bump_lighting() noexcept {
     // The renderer's hemisphere fallback split for a per-pixel sun, as the

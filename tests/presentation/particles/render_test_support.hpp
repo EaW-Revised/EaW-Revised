@@ -291,6 +291,11 @@ void test_death_burst_ignores_parent_velocity();
 void test_parent_link_rejection();
 void test_plan_policy();
 void test_quad_geometry();
+// Instanced particles (render_instanced_tests.cpp).
+void test_instanced_rows_match_quads();
+void test_instanced_plan_refusals();
+void test_instanced_stream_bookkeeping();
+void test_instance_packer();
 void test_finite_rotation_boundary();
 void test_billboard_radian_rotation();
 void test_stream_validation();
