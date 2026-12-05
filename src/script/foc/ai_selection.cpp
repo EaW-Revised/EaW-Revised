@@ -388,7 +388,8 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         }
         // PL-24: unit variety. A type holding half the selection yields while another can go in.
         if (!potential.units.empty()) {
-            std::vector<Real> varied = weights;
+            // Retail updates proposal weights in order, so a later candidate sees
+            // earlier variety rejections and the last viable candidate survives.
             for (std::size_t index = 0; index < proposals.size(); ++index) {
                 if (!(-huge < weights[index])) continue;
                 bool other = false;
@@ -396,9 +397,8 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                     other = other || (alternative != index && -huge < weights[alternative]);
                 }
                 const auto count = std::count(potential.units.begin(), potential.units.end(), proposals[index]);
-                if (other && static_cast<std::size_t>(count) * 2 >= potential.units.size()) varied[index] = -huge;
+                if (other && static_cast<std::size_t>(count) * 2 >= potential.units.size()) weights[index] = -huge;
             }
-            weights = std::move(varied);
         }
         std::size_t pick = proposals.size();
         for (std::size_t index = 0; index < proposals.size(); ++index) {

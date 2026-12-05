@@ -71,6 +71,8 @@ constexpr tactical::TypeId frigate_type = 2012;
     table.avoidance = tactical::AvoidanceRules{units(24), decimal("0.2"), units(100), decimal("0.8"), units(15),
         decimal("0.66"), decimal("1.2"), decimal("0.25"), decimal("1.7"), decimal("0.5"), decimal("0.5"), 3500, 6, 90, 45,
         units(50)};
+    // This FoC fixture pins the stock XML value, not the absent-tag initializer.
+    table.avoidance->static_obstacle_bonus = units(0);
     table.footprints = {
         {corvette_type, tactical::SpaceLayer::corvette, decimal("17.755"), decimal("41.822"), decimal("41.822"), false},
         {frigate_type, tactical::SpaceLayer::frigate, decimal("23.48"), decimal("109.949"), decimal("109.949"), false},

@@ -161,6 +161,29 @@ void stock_scoring_definitions(const std::filesystem::path& root) {
     const auto* value = flag == content->initial_globals().end() ? nullptr : std::get_if<eawr::script::numeric::LuaNumber>(&flag->second.data);
     expect(content->initial_globals().size() == 1 && value && value->repr == eawr::script::numeric::LuaNumber(1).repr,
         "the stock scoring module's definitions set exactly Allow_AI_Controlled_Fog_Reveal to 1 as the story scripts' starting value");
+    // #9324: the module's Reset_Tactical_Stats (the engine calls it by name when an auto-resolve begins, retail trace) runs on the
+    // campaign's resident scoring instance: the flag returns to 1 and nothing else is written.
+    cpn::GalacticStoryPlayers live_players;
+    live_players.campaign_name = "Test_Campaign";
+    auto live_scripts = must(cpn::create_galactic_story_scheduler(*content, config, false, live_players));
+    std::vector<std::string> live_notes;
+    must(cpn::start_galactic_story_scripts(live_scripts, *content, live_notes, live_players.campaign_name));
+    const eawr::sim::InlineExecutor live_executor;
+    auth::ServiceOptions live_options; live_options.time_tick = 1;
+    must(live_scripts.service(live_executor, live_options));
+    std::uint64_t sequence = 0;
+    must(cpn::submit_galactic_scoring_call(live_scripts, *content, "Reset_Tactical_Stats", {}, sequence));
+    live_options.time_tick = 2;
+    const auto live = must(live_scripts.service(live_executor, live_options));
+    std::size_t resets{}, other{};
+    for (const auto& command : live.commands) {
+        if (command.verb != auth::global_value_command || command.arguments.size() != 2) continue;
+        const auto* name = std::get_if<std::string>(&command.arguments[0].data);
+        const auto* number = std::get_if<eawr::script::numeric::LuaNumber>(&command.arguments[1].data);
+        if (name && *name == "Allow_AI_Controlled_Fog_Reveal" && number && number->repr == eawr::script::numeric::LuaNumber(1).repr) ++resets;
+        else ++other;
+    }
+    expect(resets == 1 && other == 0, "the stock scoring module's statistics reset sets exactly Allow_AI_Controlled_Fog_Reveal to 1 (retail capture: an auto-resolve returns it to 1)");
     const auto again = must(cpn::GalacticStoryScripts::load(files, std::vector<st::SubPlotDef>{plot}));
     must(cpn::create_galactic_story_scheduler(*again, config));
     expect(again->fingerprint() == content->fingerprint() && again->initial_globals().size() == 1, "loading the same data twice gives the same content identity and values");

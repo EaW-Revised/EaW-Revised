@@ -23,8 +23,7 @@ struct LandContactSettings {
     std::uint64_t complexity_quota{};
     std::uint32_t reset_interval{};
     math::Fixed prediction_seconds{}, minimum_prediction_distance{};
-    // WLPA-95: two idle bodies overlap when their oriented boxes intersect by more than this coefficient. The debug
-    // build's constant is 0.15; like the other contact settings it is an unverified default until the adapter reads the authored value.
+    // HC-01: defaults from the debug build; authored GameConstants override them.
     math::Fixed stopped_overlap{math::Fixed::from_raw(15 * math::Fixed::scale / 100)};
     friend bool operator==(const LandContactSettings&, const LandContactSettings&) = default;
 };

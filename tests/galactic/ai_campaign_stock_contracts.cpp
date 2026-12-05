@@ -10,12 +10,16 @@
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/platform/degradation_summary.hpp"
 #include "eawr/platform/live_story_feed.hpp"
+#include "eawr/campaign/galactic_story_scripts.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "../../apps/viewer/src/galactic/story_text_state.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <new>
@@ -1013,6 +1017,8 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore) {
         auto content = std::make_shared<eawr::script::foc::ai::GalacticSelectionContent>(); setup->content = content;
         setup->immediate_instances = setup->immediate_requests = 16; setup->content_identity = std::string(64, 'a');
         setup->perception.seed = 42; setup->perception.players = {{1, 1, "A", "NORMAL", false, true, false, 0}, {2, 2, "B", "NORMAL", false, false, false, 0}};
+        setup->perception.enemy_relations = std::vector<galactic::NestedCreationRelation>{{1, 1, false}, {1, 2, true},
+            {2, 1, true}, {2, 2, false}};
         for (const auto& planet : layout.planets) setup->perception.planets.push_back({planet.id, "P" + std::to_string(planet.id), planet.id, {}, {}, {}, {}, {}});
         setup->perception.cache_intervals.emplace("ENEMYFORCE.SPACETOTALUNNORMALIZED", eawr::script::foc::ai::real(0));
         eawr::script::foc::AiType budget_type; budget_type.type_id = 500; budget_type.name = "BUDGET_TYPE";
@@ -1167,6 +1173,13 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore) {
         expect(worlds.back()->evaluate_read_only(*engines.back(), "Timeline", 1, nullptr) == eawr::script::foc::ai::real(0),
             "fresh runtime publishes explicit global constructor timeline before manager initialization");
         const auto before_manager = must(game.save_galactic_ai());
+        {
+            const auto manager = std::const_pointer_cast<ga::Manager>(game_manager.lock());
+            must(manager->replace_player_type(1, "Fixture2"));
+            expect(must(manager->record_sync_hash()) == must(manager->record_sync_hash(true)),
+                "replacing an AI player type refreshes that player's retained synchronization record");
+            must(game.restore_galactic_ai(before_manager));
+        }
         auto uninitialized = before_manager;
         auto constructor = must(ga::decode_funding_state(uninitialized.state->components.at("funding")));
         expect(constructor.empty(), "pre-manager funding snapshot has no initialized ledger");
@@ -1376,6 +1389,89 @@ void real_factory_contracts(bool configured_cadence, bool invalid_freestore) {
             expect(opened && opened.value(), "a refused outer scheduler releases its barrier before the failed game is destroyed");
             if (opened && opened.value()) {
                 must(opened.value()->begin_tail()); must(opened.value()->commit());
+            }
+            {
+            // Exercise the real live-preparation binding after it has created both the plot and resident scoring instances.
+            const auto directory = std::filesystem::temp_directory_path() / ("eawr-scoring-bound-" + std::to_string(workers));
+            std::filesystem::remove_all(directory);
+            const auto write = [&](const std::filesystem::path& path, const std::string& value) {
+                std::filesystem::create_directories(path.parent_path());
+                std::ofstream out(path, std::ios::binary); out << value;
+            };
+            write(directory / "xml" / "gameconstants.xml",
+                "<GameConstants><Game_Scoring_Script_Name>BoundScoring</Game_Scoring_Script_Name></GameConstants>");
+            write(directory / "scripts" / "miscellaneous" / "BoundScoring.lua",
+                "function Base_Definitions() ServiceRate=0 end\nfunction main() while true do coroutine.yield(true) end end\n");
+            write(directory / "scripts" / "story" / "BoundPlot.lua",
+                "function Base_Definitions() end\nfunction main() end\nfunction unused() Spawn_Unit() end\n");
+            eawr::vfs::MountSpec mount; mount.layer_id = "scoring-bound-live"; mount.data_root = directory;
+            const auto files = must(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+            namespace st = eawr::sim::galactic::story;
+            st::SubPlotDef plot; plot.name = "Bound.xml"; plot.owner = 1; plot.script = "BoundPlot";
+            const std::vector<st::SubPlotDef> plots{plot};
+            setup->story_scripts = must(cp::GalacticStoryScripts::load(files, plots));
+            setup->story_players.factions = {"Alpha", "Beta"};
+            setup->story_players.players = {{1, "Alpha"}, {2, "Beta"}};
+            auto prepared_game = must(cp::GameSession::create(layout));
+            st::Config story_config; story_config.factions = {{"ALPHA", 1}, {"BETA", 2}};
+            must(prepared_game.install_story(story_config, {{1, "plot.xml"}}, plots));
+            const auto prepared = configuration->configure_native_ai(prepared_game);
+            expect(prepared && setup->story_scripts->uses_immediate_effects()
+                && prepared_game.galactic_scripts()->story_scheduler().instances().size() == 2,
+                "live preparation binds an immediate-effects plot and resident scorer with room for both");
+            if (prepared) expect(bool(prepared_game.step(*executor)), "the prepared scorer and plot service their first frame");
+            std::filesystem::remove_all(directory);
+            setup->story_scripts.reset();
+            }
+            {
+            // A scoring pump's Story_Event must reach the plot and the installed AI control switch.
+            // Keep the scorer and the native manager real; the reward adapter below only forwards the
+            // authored SWITCH_CONTROL parameters to the same runtime slot as the production adapter.
+            const auto directory = std::filesystem::temp_directory_path() / ("eawr-scoring-ai-" + std::to_string(workers));
+            std::filesystem::remove_all(directory);
+            const auto write = [&](const std::filesystem::path& path, const std::string& value) {
+                std::filesystem::create_directories(path.parent_path());
+                std::ofstream out(path, std::ios::binary); out << value;
+            };
+            write(directory / "xml" / "gameconstants.xml",
+                "<GameConstants><Game_Scoring_Script_Name>InitScoring</Game_Scoring_Script_Name></GameConstants>");
+            write(directory / "scripts" / "miscellaneous" / "InitScoring.lua",
+                "function Base_Definitions() ServiceRate=0 end\n"
+                "function main() Story_Event('INITIALIZE_AI'); while true do coroutine.yield(true) end end\n");
+            eawr::vfs::MountSpec mount; mount.layer_id = "scoring-ai-fixture"; mount.data_root = directory;
+            const auto files = must(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+            namespace st = eawr::sim::galactic::story;
+            st::EventDef initialize; initialize.name = "INIT"; initialize.type = "STORY_AI_NOTIFICATION";
+            initialize.params[1] = {"INITIALIZE_AI"}; initialize.reward_type = "SWITCH_CONTROL";
+            initialize.reward_params[0] = {"Alpha"}; initialize.reward_params[1] = {"Fixture2"};
+            st::SubPlotDef plot; plot.name = "Init.xml"; plot.owner = 1; plot.events = {initialize};
+            const std::vector<st::SubPlotDef> plots{plot};
+            setup->story_scripts = must(cp::GalacticStoryScripts::load(files, plots));
+            setup->story_players.factions = {"Alpha", "Beta"};
+            setup->story_players.players = {{1, "Alpha"}, {2, "Beta"}};
+            setup->story_players.campaign_name = "Fixture_Campaign";
+            auto initialized_game = must(cp::GameSession::create(layout));
+            st::Config story_config; story_config.factions = {{"ALPHA", 1}, {"BETA", 2}};
+            must(initialized_game.install_story(story_config, {{1, "plot.xml"}}, plots));
+            must(configuration->configure_native_ai(initialized_game));
+            const auto initialized_manager = managers.back();
+            unsigned deliveries = 0;
+            initialized_game.set_story_rewards([&](auto&, const st::Triggered& record, const auto&)
+                    -> eawr::core::Result<cp::GameSession::StoryRewardOutcome> {
+                if (record.reward_type != "SWITCH_CONTROL") return eawr::core::Result<cp::GameSession::StoryRewardOutcome>::success({false, {}});
+                ++deliveries;
+                const auto switched = (*initialized_game.ai_control_switch_slot())(1, record.reward_params[1].front());
+                if (!switched) return eawr::core::Result<cp::GameSession::StoryRewardOutcome>::failure(switched.error());
+                return eawr::core::Result<cp::GameSession::StoryRewardOutcome>::success({switched.value().empty(), switched.value()});
+            });
+            expect(initialized_manager.lock()->player_type(1) == "FIXTURE", "fixture AI starts with its original type");
+            must(initialized_game.step(*executor));
+            expect(deliveries == 1 && initialized_manager.lock()->player_type(1) == "FIXTURE2",
+                "GFS-02: the first scoring pump delivers INITIALIZE_AI and changes the native AI type in the same frame");
+            expect(must(initialized_manager.lock()->record_sync_hash()) == must(initialized_manager.lock()->record_sync_hash(true)),
+                "the immediate AI type switch updates the retained player record used by synchronization");
+            std::filesystem::remove_all(directory);
+            setup->story_scripts.reset();
             }
         }
     }

@@ -759,6 +759,8 @@ void spending_pad_states() {
         for (const auto& type : host->setup.content.types) {
             host->types.emplace(type.type_id, &type); host->types_by_name.emplace(type.name, &type);
         }
+        using CatalogNames = std::vector<std::pair<std::string, t::TypeId>>;
+        host->setup.content.catalog_types = std::make_shared<const CatalogNames>(CatalogNames{{"CATALOG_ONLY", 99}});
         host->setup.players = {{1, "EMPIRE", false, false, "", true}, {2, "EMPIRE", false, true, ""},
             {3, "REBEL", false, true, ""}, {4, "NEUTRAL", true, false, ""}};
         for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
@@ -778,6 +780,8 @@ void spending_pad_states() {
             "<Menu>Variable_Self.OpenBuildPadCount{Parameter_Type=\"UC_E\"}</Menu>"
             "<Multiple>Variable_Self.OpenBuildPadCount{Parameter_Type=\"PAD\", Parameter_Type=\"UC_E\", Parameter_Type=\"PAD\"}</Multiple>"
             "<WrongMenu>Variable_Self.OpenBuildPadCount{Parameter_Type=\"UC_R\"}</WrongMenu>"
+            "<CatalogOnly>Variable_Self.OpenBuildPadCount{Parameter_Type=\"PAD\", Parameter_Type=\"CATALOG_ONLY\"}</CatalogOnly>"
+            "<CatalogMiss>Variable_Self.OpenBuildPadCount{Parameter_Type=\"CATALOG_ONLY\"}</CatalogMiss>"
             "<Unknown>Variable_Self.TacticalBuiltStructureCount{Parameter_Type=\"UNKNOWN\"}</Unknown>"
             "<MixedResources>Variable_Self.TacticalBuiltStructureCount{Parameter_Type=\"UNKNOWN\", Parameter_Type=\"MINE_E\", Parameter_Type=\"MINE_R\", Parameter_Type=\"MINE_U\"}</MixedResources>"
             "<Savings>(Function_Menu.Evaluate > 0) * (Variable_Self.CreditsUnnormalized < 1500)</Savings>"
@@ -808,6 +812,8 @@ void spending_pad_states() {
         expect(value("Open") == ai::real(1) && value("Menu") == ai::real(1)
             && value("Multiple") == ai::real(1) && value("WrongMenu") == Real{},
             "WAS-11: eligible human ally matches faction menu once, hostile/neutral/cooldown pads do not");
+        expect(value("CatalogOnly") == ai::real(1) && value("CatalogMiss") == Real{},
+            "WAS-11: catalog-only filters resolve without hiding a matching loaded pad");
         expect(value("Savings") == ai::real(1), "WAS-12: allied menu-capable open pad enables refinery savings");
         expect(value("AllStructures") == Real{}, "WAS-10: an unfiltered empty pad census is zero");
         expect(!foreign(), "WAS-10: foreign built-count context rejects an allied player too");

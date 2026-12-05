@@ -52,6 +52,7 @@ inline constexpr std::uint16_t last_reserved = 61;
 inline constexpr std::uint16_t debug_set_planet_owner = 62;
 inline constexpr std::uint16_t debug_set_fleet_orbit = 63;
 inline constexpr std::uint16_t story_speech_done = 64; // WST-109: a story speech line finished (GC allocation 12-01; 20 is debug_console)
+inline constexpr std::uint16_t conflict_zoom_done = 65; // #9377 WGM-43..47: SP conflict zoom-in finished (GC allocation 12-04)
 } // namespace session_opcodes
 
 // Galactic-layer opcodes, coordinator-reserved as one block: additions below, remaining IDs kept for the
@@ -352,6 +353,14 @@ struct StorySpeechDone {
     friend bool operator==(const StorySpeechDone&, const StorySpeechDone&) = default;
 };
 
+// #9377 / WGM-43, GFS-18: a single-player space conflict waits for the camera's zoom-in to the contested planet before the
+// arbitration tail runs. The presentation sends this when that zoom finished (or has nothing to do); the conflict is released
+// at the agreed tick only while it is still the waiting one, so a late, duplicate or foreign report changes nothing.
+struct ConflictZoomDone {
+    EntityId conflict{};
+    friend bool operator==(const ConflictZoomDone&, const ConflictZoomDone&) = default;
+};
+
 struct PrepareBlackMarket {
     EntityId buyer{};
     PlanetId planet{};
@@ -417,7 +426,7 @@ using CommandPayload =
         ProductionCommand, SellObject, SeatLeave, SeatRejoin, JoinBattleSide, BattleViewReady, RecheckOrbit, MoveFleet, LandFleet, BattleChoice, AutoResolveWithdraw, ObserverCommand,
         PrepareBlackMarket, BuyBlackMarket, PrepareGalacticAbility, ExecutePreparedAbility, CancelGalacticAbility,
         LaunchFromSurface, LaunchFleet, TransferSurface, SetFleetPathfinder, TransferFleetMembers, BattleSummaryAcknowledge, InvasionAccept, DeployGroundAbility, SetGroundLayout, LandUnits, GuiClick, CorruptionDialogOpened, DebugConsoleCommand,
-        StorySpeechDone>;
+        StorySpeechDone, ConflictZoomDone>;
 
 struct CommandOrderKey {
     std::uint64_t tick{};

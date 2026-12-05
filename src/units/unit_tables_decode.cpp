@@ -260,6 +260,7 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         unit.valid_target = flag(*object, "Is_Valid_Target", false).value_or(true);
         unit.special_weapon = has_behavior(*object, "SPECIAL_WEAPON");
         unit.star_base = has_behavior(*object, "DUMMY_STAR_BASE");
+        unit.ai_dummy = flag(*object, "Is_Dummy", false).value_or(false);
         unit.unit_ai = has_behavior(*object, "UNIT_AI"); // WTA-29
         unit.targeting = has_behavior(*object, "TARGETING"); // EX-31
         unit.consume_after_special_fire = has_behavior(*object, "DUMMY_DESTROY_AFTER_SPECIAL_WEAPON_FIRED");

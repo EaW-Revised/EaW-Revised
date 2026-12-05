@@ -51,6 +51,10 @@ using assets::EffectValueKind;
 using namespace diagnostic_codes;
 struct Failure final { std::string_view code; const char* message; };
 [[noreturn]] void fail(std::string_view code, const char* message) { throw Failure{code, message}; }
+// Evidence text built from the field and value; it outlives the throw on this thread.
+[[noreturn]] void fail_text(std::string_view code, std::string text) {
+    static thread_local std::string kept; kept = std::move(text); throw Failure{code, kept.c_str()};
+}
 struct Rule final { std::uint32_t identifier; Field field; Domain domain; };
 // S-19: serialized FX identifiers independently measured from one own-source
 // pass/parameter per field. These are not D3D render/sampler enum ordinals.
@@ -94,7 +98,8 @@ Literal literal(Field field, Domain domain, EffectValueKind kind, std::uint32_t 
     if (kind == EffectValueKind::boolean && domain != Domain::boolean && domain != Domain::depth)
         fail(unsupported, "boolean is not a state enumeration or integer");
     const auto range = [&](std::uint32_t first, std::uint32_t last) {
-        if (bits < first || bits > last) fail(unsupported, "state literal is outside its documented domain");
+        if (bits < first || bits > last) fail_text(unsupported, "state literal is outside its documented domain: "
+            + std::string(field_name(field)) + "=" + std::to_string(bits));
     };
     switch (domain) {
     case Domain::boolean:
@@ -115,7 +120,7 @@ Literal literal(Field field, Domain domain, EffectValueKind kind, std::uint32_t 
         if (bits == 0U) fail(unsupported, "maximum anisotropy must be positive");
         return bits;
     case Domain::filter:
-        if (field == Field::mip_filter) range(0U, 2U);
+        if (field == Field::mip_filter) range(0U, 3U); // the filter enumeration up to ANISOTROPIC
         else if (bits != 1U && bits != 2U && bits != 3U && bits != 6U && bits != 7U && bits != 8U)
             fail(unsupported, "unsupported minification or magnification filter");
         return static_cast<Filter>(bits);

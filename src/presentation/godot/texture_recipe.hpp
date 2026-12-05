@@ -3,6 +3,14 @@
 #include "eawr/assets/assets.hpp"
 #include "upload_identity.hpp"
 #include "gpu_memory_ledger.hpp"
+#include "upload_identity_pool.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <future>
+#include <mutex>
+#include <vector>
 
 #include <functional>
 #include <memory>
@@ -20,50 +28,122 @@ namespace eawr::presentation::godot_backend::detail {
 using TextureLoader = std::function<std::optional<assets::Texture>(const assets::Source&)>;
 
 class TextureRecipe final {
+    struct State {
+        std::shared_ptr<const assets::Texture> retained;
+        TextureLoader loader;
+        assets::Source source;
+        UploadIdentity identity{};
+        std::shared_future<UploadIdentity> verify;
+        std::shared_ptr<std::atomic<bool>> verdict;
+    };
 public:
     TextureRecipe(const assets::Texture& texture, TextureLoader loader, const GpuItem item)
-        : retained_(std::make_shared<const assets::Texture>(texture)), loader_(std::move(loader)), item_(item) {}
+        : state_(std::make_shared<State>()), item_(item) { state_->retained = std::make_shared<const assets::Texture>(texture); state_->loader = std::move(loader); }
+
+    TextureRecipe(const TextureRecipe&) = delete;
+    TextureRecipe& operator=(const TextureRecipe&) = delete;
+    ~TextureRecipe() = default;
+
+    // Asynchronous verification runs the post-upload reload/compare/identity on the
+    // upload identity pool instead of the uploading thread. The snapshot stays until the verdict is applied.
+    [[nodiscard]] static std::atomic<bool>& async_verify_flag() {
+        static std::atomic<bool> on{true};
+        return on;
+    }
+    [[nodiscard]] static bool async_verify_enabled() { return async_verify_flag().load(std::memory_order_relaxed); }
+    static void set_async_verify(const bool on) { async_verify_flag().store(on, std::memory_order_relaxed); }
 
     [[nodiscard]] const GpuItem& item() const { return item_; }
 
-    [[nodiscard]] const assets::Texture* retained() const { return retained_.get(); }
+    [[nodiscard]] const assets::Texture* retained() const { settle_ready(); return state_->retained.get(); }
     // The retained snapshot, shared (null once released after a verified upload).
-    [[nodiscard]] const std::shared_ptr<const assets::Texture>& snapshot() const { return retained_; }
+    [[nodiscard]] const std::shared_ptr<const assets::Texture>& snapshot() const { settle_ready(); return state_->retained; }
 
     // The stored item, but only for the retained snapshot it was made from. A re-read after upload gives the authored
     // levels alone (see above), whose pixels hash differently from a generated chain: it must be keyed by its own item.
     [[nodiscard]] const GpuItem* item_for(const assets::Texture* read) const {
-        return read != nullptr && read == retained_.get() ? &item_ : nullptr;
+        return read != nullptr && read == state_->retained.get() ? &item_ : nullptr;
     }
 
     // Where the pixels came from, also after the CPU snapshot was released (texture census).
-    [[nodiscard]] const assets::Source& source() const { return retained_ ? retained_->source : source_; }
+    [[nodiscard]] const assets::Source& source() const { settle_ready(); return state_->retained ? state_->retained->source : state_->source; }
 
     // Called only after successful GPU admission. Verify once, without retaining
     // the decoded control, then release every mip allocation of the snapshot.
-    void uploaded() {
-        if (verified_ || !retained_) return;
+    void uploaded(UploadIdentityPool* pool = nullptr) {
+        if (verified_ || !state_->retained) return;
         verified_ = true;
-        if (!loader_ || retained_->source.logical_path.empty()) { loader_ = {}; return; }
-        auto decoded = loader_(retained_->source);
-        const std::size_t levels = retained_->source.authored_levels != 0 ? retained_->source.authored_levels : retained_->mips.size();
-        if (!decoded || !same_content(*retained_, *decoded, levels)) { loader_ = {}; return; }
-        source_ = retained_->source;
-        identity_ = identity(*decoded);
-        retained_.reset();
+        if (!state_->loader || state_->retained->source.logical_path.empty()) { state_->loader = {}; return; }
+        if (pool != nullptr && async_verify_enabled()) {
+            submit_verify(*pool);
+            settle_ready();
+            return;
+        }
+        auto decoded = state_->loader(state_->retained->source);
+        const std::size_t levels = state_->retained->source.authored_levels != 0 ? state_->retained->source.authored_levels : state_->retained->mips.size();
+        if (!decoded || !same_content(*state_->retained, *decoded, levels)) { state_->loader = {}; return; }
+        state_->source = state_->retained->source;
+        state_->identity = identity(*decoded);
+        state_->retained.reset();
     }
 
     [[nodiscard]] std::shared_ptr<const assets::Texture> read() const {
-        if (retained_) return retained_;
-        if (!loader_) return {};
-        auto decoded = loader_(source_);
+        settle_through(this);
+        if (state_->retained) return state_->retained;
+        if (!state_->loader) return {};
+        auto decoded = state_->loader(state_->source);
         // Loose content can change after loading. Fail admission rather than
         // silently restore different pixels under the original upload identity.
-        if (!decoded || identity(*decoded) != identity_) return {};
+        if (!decoded || identity(*decoded) != state_->identity) return {};
         return std::make_shared<const assets::Texture>(std::move(*decoded));
     }
 
+    // The registry lock protects recipe lifetime and serializes ordered commits, including destruction.
+    static void settle_ready() { settle_ordered({}, false); }
+    static void settle_all() { settle_ordered({}, true); }
+
 private:
+    static std::mutex& registry_mutex() { static std::mutex m; return m; }
+    static std::vector<std::shared_ptr<State>>& registry() { static std::vector<std::shared_ptr<State>> r; return r; }
+    static void settle_through(const TextureRecipe* target) { settle_ordered(target->state_, true); }
+    static void settle_ordered(const std::shared_ptr<State>& target, const bool block) {
+        std::unique_lock lock(registry_mutex());
+        auto& r = registry();
+        // If this recipe has no pending verdict, don't wait for unrelated work.
+        if (target && std::find(r.begin(), r.end(), target) == r.end()) return;
+        while (!r.empty()) {
+            auto recipe = r.front();
+            if (!block && recipe->verify.wait_for(std::chrono::seconds(0)) != std::future_status::ready) break;
+            r.erase(r.begin());
+            apply_verdict(*recipe);
+            if (recipe == target) break;
+        }
+    }
+    void submit_verify(UploadIdentityPool& pool) {
+        const std::size_t levels = state_->retained->source.authored_levels != 0 ? state_->retained->source.authored_levels : state_->retained->mips.size();
+        std::size_t cost = 0;
+        for (const auto& mip : state_->retained->mips) cost += mip.bytes.size();
+        state_->verdict = std::make_shared<std::atomic<bool>>(false);
+        // Serialize admission and registration so concurrent submissions have the same order in both queues.
+        std::lock_guard lock(registry_mutex());
+        state_->verify = pool.submit_job([loader = state_->loader, snap = state_->retained, verdict = state_->verdict, levels] {
+            auto decoded = loader(snap->source);
+            if (!decoded || !same_content(*snap, *decoded, levels)) return UploadIdentity{};
+            verdict->store(true, std::memory_order_release);
+            return identity(*decoded);
+        }, cost, true);
+        registry().push_back(state_);
+    }
+    // Remove the future before get: exceptions propagate without leaving a stale registry entry.
+    static void apply_verdict(State& state) {
+        auto future = std::move(state.verify);
+        const auto verdict = std::move(state.verdict);
+        const auto id = future.get();
+        if (!verdict->load(std::memory_order_acquire)) { state.loader = {}; return; }
+        state.source = state.retained->source;
+        state.identity = id;
+        state.retained.reset();
+    }
     [[nodiscard]] static UploadIdentity identity(const assets::Texture& texture) {
         UploadIdentityWriter writer;
         write_texture(writer, texture);
@@ -90,10 +170,7 @@ private:
         return true;
     }
 
-    std::shared_ptr<const assets::Texture> retained_;
-    TextureLoader loader_;
-    assets::Source source_;
-    UploadIdentity identity_{};
+    std::shared_ptr<State> state_;
     GpuItem item_;
     bool verified_{};
 };

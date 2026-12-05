@@ -523,6 +523,9 @@ public:
     void apply_unit_hologram(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void apply_unit_colorization(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void set_unit_opacity(sim::EntityId entity_id, float alpha);
+    void set_distance_fade(sim::EntityId entity_id, float fade);
+    [[nodiscard]] GodotRenderer::UploadedInstanceParameters uploaded_instance_parameters(sim::EntityId entity_id) const;
+    void apply_distance_fade(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void set_beacon_style(sim::EntityId entity_id, const std::array<float, 3>& rgb);
     void apply_beacon_style(RenderingServer& rendering, sim::EntityId entity_id, Instance& instance);
     void copy_instance_pose(sim::EntityId source, sim::EntityId target, float light_factor);
@@ -775,6 +778,12 @@ private:
     stored_output::Compositor stored_compositor_;
     // Declared before resources so it also outlives their digest futures.
     std::unique_ptr<detail::UploadIdentityPool> upload_identity_pool_;
+    // The pool used for async texture verification; null leaves it synchronous.
+    [[nodiscard]] detail::UploadIdentityPool* verify_pool() {
+        if (!detail::TextureRecipe::async_verify_enabled()) return nullptr;
+        if (!upload_identity_pool_) upload_identity_pool_ = std::make_unique<detail::UploadIdentityPool>();
+        return upload_identity_pool_.get();
+    }
     std::map<sim::AssetId, Resource> resources_;
     std::map<std::string, RID> shared_textures_;
     std::vector<detail::GpuItem> shared_gpu_items_;
@@ -848,6 +857,8 @@ private:
     // Per-entity opacity (set_unit_opacity); absent means 1. Geometry transparency shares the
     // smooth blend across every material (space-fog-presentation.md FW-18, FW-19).
     std::unordered_map<sim::EntityId, float> opacities_;
+    // Per-entity distance fade (set_distance_fade); absent means 1.
+    std::unordered_map<sim::EntityId, float> distance_fades_;
     std::unordered_map<sim::EntityId, std::array<float, 3>> beacon_colours_;
     RID beacon_fill_shader_, beacon_fill_material_, beacon_outline_shader_, beacon_outline_material_;
     detail::MissingAssetWaits missing_waits_;

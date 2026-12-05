@@ -336,6 +336,8 @@ void queued_pending_alerts() {
         live->stop();
     }
 }
+void conflict_zoom_hold();
+
 void contracts() {
     auto tables = synthetic_tables();
     tables.units.back().footprint.space_obstacle = true;
@@ -618,7 +620,7 @@ std::unique_ptr<Handoff> make_handoff(const bool fiscal_enabled) {
         campaign::ConflictRecord record; record.id = next; record.planet = event.value;
         record.map_identity = fixture.map;
         record.invader = presence.value().invader; record.defender = presence.value().defender;
-        record.seats = {{{1}, 1}, {{2}, 2}};
+        for (const auto& seat : snapshot.seats()) record.seats.push_back({seat.seat_id, seat.player});
         std::vector<campaign::ForcePlacement> placements;
         for (const auto* rows : {&presence.value().invading_forces, &presence.value().orbital_forces}) for (const auto& row : *rows) {
             record.forces.push_back(row.force); placements.push_back({row.force.id, row.force.owner == 1 ? 1U : 2U});
@@ -630,6 +632,139 @@ std::unique_ptr<Handoff> make_handoff(const bool fiscal_enabled) {
         return Result::success(campaign::RecordedAdmission{0, entry.value().conflict, campaign::arbitrate_conflict(arbitration).value()});
     };
     return handoff;
+}
+
+
+// #9377: the alert precedes the player's Begin; the solo camera holds child entry until its report.
+void conflict_zoom_hold() {
+    namespace gc = sim::galactic;
+    const auto handoff = make_handoff(false);
+    for (const bool human_attacks : {true, false}) {
+      std::vector<std::string> reference;
+      for (const auto workers : std::array<std::size_t, 4>{1, 2, 4, 8}) {
+        const platform::ThreadWorkerAdapter executor(workers);
+        auto galaxy = handoff->galaxy;
+        if (!human_attacks) { galaxy.seats[0].player = 2; galaxy.seats[1].player = 1; }
+        auto game = campaign::GameSession::create(galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        expect(bool(game.set_interactive_seat(gc::SeatId{1})), "the solo viewer policy installs");
+        const gc::SeatId mover{human_attacks ? 1U : 2U};
+        expect(bool(game.submit({{0, mover, 1}, gc::MoveFleet{10, {1, 2}, {}}})), "the invading fleet moves");
+        bool alert = false;
+        for (int i = 0; i < 30 && !alert; ++i) {
+            auto step = game.step(executor);
+            expect(bool(step), "the conflict admission steps");
+            if (!step) return;
+            for (const auto& event : step.value().conflict_events)
+                if (event.kind == gc::GalacticEventKind::conflict_pending) alert = true;
+            if (const auto view = game.pending_conflict_view(); view) expect(!view->zoom_wait, "arrival never starts the battle zoom");
+        }
+        expect(alert && game.pending_conflict() && !game.battle(), "the alert is published before Begin");
+        if (!alert || !game.pending_conflict()) return;
+        const auto id = game.pending_conflict()->id;
+        expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::BattleChoice{id, true}})), "Begin is submitted");
+        auto choice = game.step(executor);
+        expect(bool(choice), "the Begin choice steps");
+        if (!choice) return;
+        auto view = game.pending_conflict_view();
+        expect(view && view->zoom_wait && !view->choice_ready && !game.battle(), "Begin starts the zoom and holds child entry");
+        if (workers == 1) {
+            const auto identities = checkpoint::game_identities(galaxy);
+            const auto saved = checkpoint::save_game_checkpoint(game, identities);
+            expect(bool(saved), "the pending camera flight can be saved");
+            if (!saved) return;
+            checkpoint::GameLoadOptions options;
+            options.script_requirement = campaign::ScriptRequirement::none;
+            options.content = handoff->content;
+            options.conflict_service = handoff->service;
+            auto loaded = checkpoint::load_game_checkpoint(saved.value(), identities, options, executor);
+            expect(bool(loaded), "the pending camera flight can be restored");
+            if (!loaded) return;
+            auto& restored = loaded.value().session;
+            expect(bool(restored.set_interactive_seat(gc::SeatId{1})), "the viewer policy reinstalls after restore");
+            const auto restored_view = restored.pending_conflict_view();
+            expect(restored_view && restored_view->zoom_wait && !restored.battle(), "restore restarts the pending flight");
+            expect(bool(restored.submit({{restored.completed_tick(), {1}, 3}, gc::ConflictZoomDone{id}})), "the restored flight reports completion");
+            auto resumed = restored.step(executor);
+            if (!resumed) std::cerr << "restored camera release: " << resumed.error().message << '\n';
+            else if (!restored.battle()) {
+                std::cerr << "restored camera release: no child; diagnostics=";
+                for (const auto& diagnostic : resumed.value().diagnostics) std::cerr << diagnostic.message << "; ";
+                std::cerr << '\n';
+            }
+            expect(bool(resumed) && restored.battle(), "the restored flight releases the tactical child");
+        }
+        std::vector<std::string> hashes{choice.value().state_hash.get()};
+        for (int i = 0; i < 3; ++i) {
+            auto held = game.step(executor);
+            expect(bool(held), "the camera hold steps");
+            if (!held) return;
+            const auto held_view = game.pending_conflict_view();
+            expect(!game.battle() && held_view && held_view->zoom_wait, "child entry stays held until the camera reports");
+            hashes.push_back(held.value().state_hash.get());
+        }
+        expect(bool(game.submit({{game.completed_tick(), {1}, 3}, gc::ConflictZoomDone{id}})), "camera completion is submitted");
+        auto released = game.step(executor);
+        if (!released) std::cerr << "camera release: " << released.error().message << '\n';
+        else if (!game.battle()) {
+            std::cerr << "camera release: no child; diagnostics=";
+            for (const auto& diagnostic : released.value().diagnostics) std::cerr << diagnostic.message << "; ";
+            std::cerr << '\n';
+        }
+        expect(bool(released) && game.battle(), "camera completion releases the tactical child");
+        if (!released) return;
+        hashes.push_back(released.value().state_hash.get());
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "post-Begin zoom hashes agree on 1/2/4/8 workers");
+      }
+    }
+    for (const bool fight : {true, false}) {
+        const platform::ThreadWorkerAdapter executor(1);
+        auto game = campaign::GameSession::create(handoff->galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        if (!fight) expect(bool(game.set_interactive_seat(gc::SeatId{1})), "the viewer policy installs for auto-resolve");
+        expect(bool(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}}})), "the fleet moves for the unheld path");
+        for (int i = 0; i < 30; ++i) {
+            const auto view = game.pending_conflict_view();
+            if (view && view->choice_ready) break;
+            if (!game.step(executor)) { expect(false, "the unheld conflict reaches its alert"); return; }
+        }
+        const auto pending = game.pending_conflict_view();
+        expect(pending && pending->choice_ready, "the unheld path presents its choice");
+        if (!pending) return;
+        const auto id = pending->conflict.id;
+        expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::BattleChoice{id, fight}})), "the unheld choice is submitted");
+        const auto selected = game.step(executor);
+        expect(bool(selected), "the unheld choice steps");
+        if (!selected) return;
+        const auto after = game.pending_conflict_view();
+        expect(!after || !after->zoom_wait, "headless tactical entry and auto-resolve never start a camera hold");
+        if (fight) expect(game.battle(), "headless Begin enters tactical without a presentation report");
+    }
+    {
+        const platform::ThreadWorkerAdapter executor(1);
+        auto galaxy = handoff->galaxy;
+        galaxy.networked_transport = true;
+        auto game = campaign::GameSession::create(galaxy).value();
+        game.set_conflict_service(handoff->service, handoff->content, {}, campaign::ScriptRequirement::none);
+        expect(bool(game.configure_multiplayer_votes(30)), "multiplayer voting is configured");
+        expect(bool(game.set_interactive_seat(gc::SeatId{1})), "a multiplayer observer is accepted without a solo camera policy");
+        expect(bool(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}}})), "the multiplayer fleet moves");
+        for (int i = 0; i < 30; ++i) {
+            const auto view = game.pending_conflict_view();
+            if (view && view->choice_ready) break;
+            if (!game.step(executor)) { expect(false, "the multiplayer conflict reaches its alert"); return; }
+        }
+        const auto pending = game.pending_conflict_view();
+        expect(pending && pending->choice_ready && !pending->zoom_wait, "multiplayer reaches its alert without a camera hold");
+        if (!pending) return;
+        expect(bool(game.submit({{game.completed_tick(), {1}, 2}, gc::BattleChoice{pending->conflict.id, true}})), "the multiplayer vote is submitted");
+        const auto selected = game.step(executor);
+        expect(bool(selected), "the multiplayer vote steps");
+        if (!selected) return;
+        const auto after = game.pending_conflict_view();
+        expect(!after || !after->zoom_wait, "multiplayer voting never waits for a solo camera report");
+    }
 }
 
 void handoff_corpus(bool fiscal_enabled = false) {
@@ -1186,6 +1321,6 @@ int main(const int argc, char** argv) {
         return galactic_test::failures == 0 ? 0 : 1;
     }
     if (argc == 3 || argc == 4) return export_installed(argv[1], argv[2], argc == 4 ? argv[3] : "");
-    contracts(); gc_fighter_squadron_registers_one_squadron(); queued_pending_alerts(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); battle_choice_admission(); story_toggle_under_pending_battle();
+    contracts(); gc_fighter_squadron_registers_one_squadron(); queued_pending_alerts(); conflict_zoom_hold(); native_content_selection(); native_rocket_selection(); native_script_lookup_selection(); native_script_lookup_admission(); battle_choice_admission(); story_toggle_under_pending_battle();
     return galactic_test::failures == 0 ? 0 : 1;
 }

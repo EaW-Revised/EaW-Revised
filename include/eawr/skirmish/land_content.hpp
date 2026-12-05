@@ -252,6 +252,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             result.land.formation.minimum_side_error = *side_min;
             result.land.formation.maximum_side_error = *side_max;
         }
+        if (const auto overlap = constant("MinimumStoppedVsStoppedOverlapCoefficient")) result.land.contacts.stopped_overlap = *overlap;
         // LC-102: the loader validated the decimal; an unauthored constant leaves the optional empty.
         result.land.garrisoned_range_multiplier = constant("Garrisoned_Max_Attack_Distance_Multiplier");
         // WLAB-13: a positive coefficient only; anything else leaves the spacing as authored.
@@ -278,8 +279,8 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         [](const auto& a, const auto& b) { return a.type < b.type; });
     result.bounds = inputs.bounds;
     result.last_known_capacity = inputs.last_known_capacity;
-    if (inputs.contacts.prediction_seconds < Fixed{} || inputs.contacts.minimum_prediction_distance < Fixed{}
-        || inputs.contacts.stopped_overlap < Fixed{} || inputs.contacts.stopped_overlap > Fixed::from_raw(Fixed::scale))
+    if (result.land.contacts.prediction_seconds < Fixed{} || result.land.contacts.minimum_prediction_distance < Fixed{}
+        || result.land.contacts.stopped_overlap < Fixed{} || result.land.contacts.stopped_overlap > Fixed::from_raw(Fixed::scale))
         return fail("land content", "contacts", "negative prediction settings or a stopped-pair overlap outside 0..1");
     std::uint32_t assigned_bits{};
     std::vector<std::string> bit_names;
@@ -467,11 +468,13 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             p.walk_transition = authored.walk_transition;
             p.collision_class = authored.collision_class;
             // WLPA-90/91: a negative or unauthored fraction is the type default 0 (never stop to turn); one is the most. An
-            // unauthored or non-positive move-start angle is the game constant (stock gameconstants: 180 degrees, not read
-            // from the constants file yet); the authored angle is degrees.
+            // unauthored or non-positive move-start angle uses the game constant; the authored angle is degrees.
             p.min_speed_fraction_for_turn = std::clamp(authored.min_speed_fraction_for_turn.value_or(Fixed{}), Fixed{}, Fixed::from_raw(Fixed::scale));
+            auto game_angle = Fixed::from_raw(45 * Fixed::scale); // HC-01: debug-build initializer
+            for (const auto& value : tables.constants.scalars)
+                if (equal(value.tag, "CloseEnoughAngleForMoveStart") && value.value) game_angle = *value.value;
             const auto close_enough = authored.close_enough_angle && *authored.close_enough_angle > Fixed{}
-                ? *authored.close_enough_angle : Fixed::from_raw(180 * Fixed::scale);
+                ? *authored.close_enough_angle : game_angle;
             if (!sim::math::try_divide(close_enough, Fixed::from_raw(360 * Fixed::scale), p.close_enough_angle))
                 return fail(member.type, "Close_Enough_Angle_For_Move_Start", "angle conversion overflows");
             // LR13-17 (#6115): a Walk_Transition member holds the walk until its MOVESTART clip is almost finished: the clip
@@ -670,8 +673,9 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     fixed(result.land.formation.between_spacing); fixed(result.land.formation.query_extension);
     number(result.land.formation.speed_authored); fixed(result.land.formation.minimum_side_error);
     fixed(result.land.formation.maximum_side_error);
-    number(inputs.contacts.complexity_quota); number(inputs.contacts.reset_interval);
-    fixed(inputs.contacts.prediction_seconds); fixed(inputs.contacts.minimum_prediction_distance); fixed(inputs.contacts.stopped_overlap);
+    number(result.land.contacts.complexity_quota); number(result.land.contacts.reset_interval);
+    fixed(result.land.contacts.prediction_seconds); fixed(result.land.contacts.minimum_prediction_distance);
+    fixed(result.land.contacts.stopped_overlap);
     number(inputs.occupations.size());
     for (const auto& row : inputs.occupations) {
         number(row.object); number(row.primary_passability); number(row.secondary_passability);

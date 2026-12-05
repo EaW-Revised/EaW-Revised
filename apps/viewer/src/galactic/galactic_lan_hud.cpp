@@ -1,14 +1,18 @@
 #include "galactic_mode_internal.hpp"
 #include "galactic_lan_hud.hpp"
+#include "../match_chat_overlay.hpp"
 #include "ui/tactical_hud_internal.hpp"
 #include "ui/battle_overlay.hpp"
 #include "ui/kit.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/presentation/ui/compact_player_roster.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/skirmish/start.hpp"
 #include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/font.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/texture_rect.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <cmath>
@@ -19,6 +23,30 @@ void GalacticMode::State::service_lan_hud() {
     if (!host) return;
     if (!options.lan_match) { service_lan_roster_fixture(); return; }
     const auto view = options.lan_match->view();
+    if (auto* chat = EawrMatchChat::active(); chat && displayed_snapshot && galaxy && battle_text) {
+        if (!lan_roster.words_loaded) {
+            lan_roster.words = galactic_view::lan_roster_words(battle_text);
+            lan_roster.words_loaded = true;
+        }
+        const auto signature = galactic_view::lan_roster_signature(displayed_snapshot->seats(), view,
+            sim::SeatId{galaxy->local.seat});
+        const auto hub = net::ActiveMatchChat::current();
+        const bool in_battle = static_cast<bool>(tactical);
+        if (chat != lan_roster.chat_colour_target || hub.get() != lan_roster.chat_colour_hub
+            || signature != lan_roster.chat_colour_signature || in_battle != lan_roster.chat_colour_in_battle) {
+            const auto rows = lan_roster_view(view);
+            std::vector<EawrMatchChat::SeatColour> colours(options.lan_players.size());
+            for (const auto& identity : options.lan_players) {
+                const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& item) { return item.seat == identity.seat; });
+                if (row != rows.end() && identity.peer < colours.size()) colours[identity.peer] = row->colour;
+            }
+            chat->set_seat_colours(std::move(colours));
+            lan_roster.chat_colour_target = chat;
+            lan_roster.chat_colour_hub = hub.get();
+            lan_roster.chat_colour_signature = signature;
+            lan_roster.chat_colour_in_battle = in_battle;
+        }
+    }
     for (const auto& refusal : view.clock_refusals) {
         if (refusal.seat == options.lan_match->local_seat() && refusal.completed_tick > lan_clock_refusal_seen) {
             lan_clock_refusal_seen = refusal.completed_tick;
@@ -134,6 +162,23 @@ std::vector<galactic_view::LanRosterRow> GalacticMode::State::lan_roster_view(co
         sim::SeatId{galaxy->local.seat}, faction_of, lan_roster.words, seat_colours);
 }
 
+std::vector<presentation::ui::mp_roster::Row> GalacticMode::State::battle_roster() {
+    if (!options.lan_match || !battle_text || !displayed_snapshot || !galaxy) return {};
+    if (!lan_roster.words_loaded) {
+        lan_roster.words = galactic_view::lan_roster_words(battle_text);
+        lan_roster.words_loaded = true;
+    }
+    const auto view = options.lan_match->view();
+    const auto signature = galactic_view::lan_roster_signature(displayed_snapshot->seats(), view, sim::SeatId{galaxy->local.seat});
+    if (!lan_roster.battle_rows_built || signature != lan_roster.battle_signature) {
+        const auto rows = lan_roster_view(view);
+        lan_roster.battle_rows = galactic_view::battle_roster_rows(rows);
+        lan_roster.battle_signature = signature;
+        lan_roster.battle_rows_built = true;
+    }
+    return lan_roster.battle_rows;
+}
+
 // True when the list on screen already matches the signature and HUD size.
 bool GalacticMode::State::lan_roster_current(const std::uint64_t signature, const bool ended) {
     lan_roster.ended = ended;
@@ -227,6 +272,23 @@ void GalacticMode::State::show_lan_roster(const std::vector<galactic_view::LanRo
         const auto lines = galactic_view::lan_roster_lines(rows);
         const float indent = px(14);
         float name_w = 0, faction_w = 0, state_w = 0;
+        std::map<std::string, godot::Ref<godot::Texture2D>> icons;
+        float icon_w = 0;
+        for (const auto& row : rows) {
+            if (icons.contains(row.faction)) continue;
+            godot::Ref<godot::Texture2D> icon;
+            if (audio_catalog) {
+                if (const auto faction = audio_catalog->resolve(row.faction, data::Category::faction)) {
+                    if (const auto* tag = faction.value().value("Multiplayer_Map_Preview_Icon")) {
+                        const auto name = core::trim(tag->value.raw_text, core::xml_whitespace);
+                        if (!name.empty()) icon = command_texture(name);
+                    }
+                }
+            }
+            if (icon.is_valid() && icon->get_height() > 0)
+                icon_w = std::max(icon_w, row_h * icon->get_width() / icon->get_height());
+            icons.emplace(row.faction, icon);
+        }
         const auto text_style = kit_text_style(*lan_roster.root, "Global_Default");
         const auto font = text_style.font;
         const auto font_size = text_style.size;
@@ -234,25 +296,36 @@ void GalacticMode::State::show_lan_roster(const std::vector<galactic_view::LanRo
             return font.is_valid() ? std::ceil(font->get_string_size(String::utf8(value.c_str()), godot::HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x)
                                    : px(static_cast<float>(value.size()) * 8.0F);
         };
-        // A faction line spans the name and faction columns; its faction name is as wide as a name column entry may be.
+        std::vector<presentation::ui::CompactPlayerRow> compact;
+        compact.reserve(lines.size());
         for (const auto& line : lines) {
             const auto& row = rows[line.row];
             using Kind = presentation::ui::RosterLineKind;
+            presentation::ui::CompactPlayerRow entry;
+            entry.faction_icon = row.faction;
+            entry.colour = line.kind == Kind::header ? row.faction_colour : row.colour;
+            entry.dimmed = row.state == galactic_view::LanRosterState::left || row.state == galactic_view::LanRosterState::left_quit
+                || row.state == galactic_view::LanRosterState::left_lost;
             if (line.kind != Kind::header) {
                 const float shift = line.kind == Kind::member ? indent : 0.0F;
-                name_w = std::max(name_w, shift + width(galactic_view::lan_roster_clip(row.name, 22)));
-                state_w = std::max(state_w, width(galactic_view::lan_roster_clip(galactic_view::lan_roster_status_text(row, lan_roster.words), 16)));
+                entry.columns[0] = row.name;
+                entry.columns[3] = galactic_view::lan_roster_status_text(row, lan_roster.words);
+                name_w = std::max(name_w, shift + width(entry.columns[0]));
             }
-            if (line.kind != Kind::member) faction_w = std::max(faction_w, width(galactic_view::lan_roster_clip(row.faction, 16)));
+            if (line.kind != Kind::member) entry.columns[1] = row.faction;
+            compact.push_back(std::move(entry));
         }
+        const auto widths = presentation::ui::compact_player_widths(std::span<const presentation::ui::CompactPlayerRow>(compact), width);
+        faction_w = widths[1]; state_w = widths[3];
         // Fit narrow windows too; labels already clip text within their columns.
-        const float available = std::max(0.0F, size.x - 2 * margin - 2 * pad - swatch - 3 * gap);
+        const float icon_gap = icon_w > 0 ? gap : 0;
+        const float available = std::max(0.0F, size.x - 2 * margin - 2 * pad - swatch - 3 * gap - icon_w - icon_gap);
         const float columns = name_w + faction_w + state_w;
         if (columns > available && columns > 0) {
             const float factor = available / columns;
             name_w *= factor; faction_w *= factor; state_w *= factor;
         }
-        const float panel_w = pad * 2 + swatch + gap + name_w + gap + faction_w + gap + state_w;
+        const float panel_w = pad * 2 + swatch + gap + icon_w + icon_gap + name_w + gap + faction_w + gap + state_w;
         const float panel_h = pad * 2 + row_h * static_cast<float>(lines.size());
         auto* panel = memnew(EawrUiFrame);
         panel->set_name("GalacticLanRosterPanel");
@@ -281,7 +354,7 @@ void GalacticMode::State::show_lan_roster(const std::vector<galactic_view::LanRo
             // the viewer's own faction, whose match colour differs from the others' (#9309).
             const bool chip_shown = line.kind != Kind::member || row.match_colour;
             if (chip_shown) {
-                const auto& colour = line.kind == Kind::header ? row.faction_colour : row.colour;
+                const auto& colour = *compact[at].colour;
                 auto* chip = memnew(godot::ColorRect);
                 chip->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
                 chip->set_color(godot::Color(colour[0] / 255.0F, colour[1] / 255.0F, colour[2] / 255.0F, alpha));
@@ -302,13 +375,26 @@ void GalacticMode::State::show_lan_roster(const std::vector<galactic_view::LanRo
                 if (dim) label->set_ink(godot::Color(0.7F, 0.7F, 0.7F, 1.0F));
                 panel->add_child(label);
             };
-            float x = pad + swatch + gap;
+            const auto icon = icons.find(compact[at].faction_icon);
+            if (line.kind != Kind::member && icon != icons.end() && icon->second.is_valid()) {
+                auto* picture = memnew(godot::TextureRect);
+                picture->set_name("GalacticLanRosterFactionIcon");
+                picture->set_texture(icon->second);
+                picture->set_expand_mode(godot::TextureRect::EXPAND_IGNORE_SIZE);
+                picture->set_stretch_mode(godot::TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
+                picture->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+                picture->set_position({pad + swatch + gap, y});
+                picture->set_size({icon_w, row_h});
+                picture->set_modulate(godot::Color(1, 1, 1, alpha));
+                panel->add_child(picture);
+            }
+            float x = pad + swatch + gap + icon_w + icon_gap;
             if (line.kind == Kind::header) {
-                text(galactic_view::lan_roster_clip(row.faction, 16), x, name_w + gap + faction_w, gone);
+                text(compact[at].columns[1], x, name_w + gap + faction_w, gone);
             } else {
-                text(galactic_view::lan_roster_clip(row.name, 22), x + shift, name_w - shift, gone);
-                if (line.kind == Kind::single) text(galactic_view::lan_roster_clip(row.faction, 16), x + name_w + gap, faction_w, gone);
-                text(galactic_view::lan_roster_clip(galactic_view::lan_roster_status_text(row, lan_roster.words), 16),
+                text(compact[at].columns[0], x + shift, name_w - shift, gone);
+                if (line.kind == Kind::single) text(compact[at].columns[1], x + name_w + gap, faction_w, gone);
+                text(compact[at].columns[3],
                     x + name_w + gap + faction_w + gap, state_w, gone);
             }
             y += row_h;

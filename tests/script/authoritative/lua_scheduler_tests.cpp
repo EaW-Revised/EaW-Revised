@@ -636,6 +636,20 @@ std::int64_t unit_word(std::uint64_t tick_key, std::uint64_t id, std::uint64_t d
 void object_turn_contracts() {
     const eawr::sim::InlineExecutor executor;
     {
+        auto config = default_config(); config.galactic_clock = true;
+        Session session = make_session({{"Main.lua", "Count=0\nfunction main() while true do Count=Count+1; coroutine.yield(true) end end\nCreate_Thread('main')"}}, config);
+        expect(bool(session.scheduler->create_instance(1, "Main.lua")) && bool(session.scheduler->create_instance(2, "Main.lua")),
+            "early GC service fixtures start");
+        auth::ServiceOptions early; early.early_instance = 1;
+        auto first = session.scheduler->service(executor, early);
+        expect(first && session.scheduler->completed_tick() == 0 && global_number(session, 1, "Count") == 1
+            && global_number(session, 2, "Count") == 0, "early GC service advances only its instance");
+        auth::ServiceOptions barrier; barrier.host_paced = [](std::uint64_t id) { return id == 1; };
+        auto second = session.scheduler->service(executor, barrier);
+        expect(second && session.scheduler->completed_tick() == 1 && global_number(session, 1, "Count") == 1
+            && global_number(session, 2, "Count") == 1, "story barrier advances the same tick without pumping scoring twice");
+    }
+    {
         // SSU-05: a handle is a physical object ID or a direct-creation reference; nothing between is accepted.
         const std::uint64_t creation = std::uint64_t{1} << 63;
         Session session = make_object_session({3});
@@ -1215,6 +1229,28 @@ function Read() Test_Report(hidden, shared.value) end
         Session reference = script_session("function Good() Test_Report('good', Test_Random()) end\nCreate_Thread('Good')\n");
         expect(run_script(reference, 1).empty(), "rollback reference");
         expect(session.commands == reference.commands, "rolled-back draw is reused\n" + joined(reference.commands));
+    }
+
+    // Tactical policy keeps prior successful calls, but a failed binding's own
+    // staged output is discarded even when Lua catches the error.
+    {
+        auto config = default_config();
+        config.preserve_output_on_lua_error = true;
+        Session session = make_session({{"Main.lua",
+            "function Bad() Test_Report('first') Test_Fail() end\n"
+            "function Good() Test_Report('last') end\n"
+            "Create_Thread('Bad') Create_Thread('Good')\n"}}, config);
+        expect(session.scheduler->register_binding("Test_Fail", [](auth::BindingContext& context, const auth::ValueList&) {
+            context.issue_command("discard", {});
+            eawr::core::Diagnostic failure;
+            failure.code = "test";
+            failure.message = "failed";
+            return eawr::core::Result<auth::ValueList>::failure(std::move(failure));
+        }).has_value(), "register failing binding");
+        expect(session.scheduler->create_instance(1, "Main.lua").has_value(), "preserve instance");
+        step(session, eawr::sim::InlineExecutor{}, 1);
+        expect(session.commands == std::vector<std::string>{"1#0 report first", "1#1 report last"},
+            "successful calls retain their order and failed binding output is discarded\n" + joined(session.commands));
     }
 
     // Quota failure: the instance is removed and none of its tick output is

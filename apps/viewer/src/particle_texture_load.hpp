@@ -34,7 +34,7 @@ static_assert(!assets::renormalize_normal_chains,
                                                                          std::string_view logical_path) {
     auto loaded = assets::load_texture(filesystem, logical_path);
     if (loaded) {
-        core::load_profile::Scope scope(core::load_profile::Phase::texture);
+        core::load_profile::Scope scope(core::load_profile::Phase::texture_chain_particle);
         const auto start = std::chrono::steady_clock::now();
         if (assets::extend_mip_chain(loaded.value(), assets::ChainKind::colour)) {
             auto& counters = particle_chain_counters();

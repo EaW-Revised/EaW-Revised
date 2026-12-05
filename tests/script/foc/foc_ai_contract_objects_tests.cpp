@@ -2062,6 +2062,108 @@ end
         else expect(reference == hashes, "SOS-42/43: 1/2/4/8 and reverse partitions produce equal turn states");
     }
     {
+        // A cancellation follows a same-turn activation through the production object seam and its replay.
+        auto cancel_config = config;
+        cancel_config.content.types.front().abilities = {"INVULNERABILITY"};
+        const std::map<std::string,std::string> cancel_modules{
+            {"Data/Scripts/GameObject/RENAMED_TURN_PROBE.lua",
+                "function Base_Definitions() ServiceRate=0; LastService=0 end\n"
+                "function main() Object.Activate_Ability('INVULNERABILITY',true); "
+                "Object.Cancel_Ability('INVULNERABILITY'); coroutine.yield(true) end"},
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+        std::vector<std::string> cancel_reference;
+        for (const unsigned workers : {1U,2U,4U,8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto session = foc::create_session(std::move(fresh_world()).value(), cancel_config, cancel_modules);
+            expect(session.has_value(), "ability cancel: production object session creates");
+            if (!session) return;
+            std::vector<std::string> hashes;
+            for (unsigned frame = 0; frame < 5; ++frame) {
+                auto tick = session.value().step(executor);
+                expect(tick.has_value(), "ability cancel: object turn steps");
+                if (!tick) return;
+                expect(tick.value().scripts.diagnostics.empty(), "ability cancel: no binding diagnostic");
+                hashes.push_back(tick.value().world.state_sha256);
+                if (frame == 1) {
+                    const auto state = session.value().world().ability_state(10);
+                    expect(tick.value().world.object_turn.size() == 2 && state && !state->slots.front().active,
+                        "ability cancel: same-turn activation then cancellation leaves the slot inactive");
+                }
+            }
+            auto replay = tactical::TacticalSession::from_replay(session.value().record(), {}, {}, {}, std::nullopt, {}, {}, abilities);
+            expect(replay.has_value(), "ability cancel: replay creates");
+            if (!replay) return;
+            for (const auto& hash : hashes) {
+                const auto tick = replay.value().step(executor);
+                expect(tick && tick.value().state_sha256 == hash, "ability cancel: replay preserves every world hash");
+            }
+            if (cancel_reference.empty()) cancel_reference = hashes;
+            else expect(cancel_reference == hashes, "ability cancel: 1/2/4/8 workers agree");
+        }
+    }
+    {
+        auto reset_abilities = abilities;
+        auto& profile = reset_abilities.profiles.front().abilities.front();
+        profile.expiration_frames = 30;
+        profile.recharge_frames = 90;
+        tactical::AbilityProfile turbo;
+        turbo.kind = tactical::AbilityKind::turbo;
+        turbo.expiration_frames = 1;
+        turbo.recharge_frames = 90;
+        reset_abilities.profiles.front().abilities.push_back(turbo);
+        auto reset_config = config;
+        reset_config.content.types.front().abilities = {"INVULNERABILITY", "TURBO"};
+        const std::map<std::string,std::string> reset_modules{
+            {"Data/Scripts/GameObject/RENAMED_TURN_PROBE.lua",
+                "function Base_Definitions() ServiceRate=0; LastService=0 end\n"
+                "function main() Object.Activate_Ability('INVULNERABILITY',true); "
+                "Object.Reset_Ability_Counter(); coroutine.yield(true) end"},
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+        std::vector<std::string> reference_reset;
+        for (const unsigned workers : {1U,2U,4U,8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = tactical::TacticalSession::create(setup, {}, {}, {}, std::nullopt, {}, {}, reset_abilities);
+            expect(world.has_value(), "reset counters: world creates");
+            if (!world) return;
+            const tactical::PlayerCommand activate{{0,1,0}, {10},
+                tactical::AbilityPayload{tactical::AbilityKind::turbo, tactical::AbilityAction::activate}};
+            expect(world.value().submit(activate).has_value(), "reset counters: cooldown setup submits");
+            auto session = foc::create_session(std::move(world).value(), reset_config, reset_modules);
+            expect(session.has_value(), "reset counters: object session creates");
+            if (!session) return;
+            std::vector<std::string> hashes;
+            for (unsigned frame = 0; frame < 4; ++frame) {
+                auto result = session.value().step(executor);
+                expect(result.has_value(), "reset counters: object turn steps");
+                if (!result) return;
+                expect(result.value().scripts.diagnostics.empty(), "reset counters: no script fault");
+                hashes.push_back(result.value().world.state_sha256);
+                if (frame == 1) {
+                    const auto state = session.value().world().ability_state(10);
+                    expect(result.value().world.object_turn.size() == 2 && state && state->slots.front().active
+                        && state->slots[1].ready_tick == 2,
+                        "reset counters: same-turn reset preserves active mode and leaves one frame");
+                    expect(state && !state->slots[1].active && !tactical::ability_ready(turbo, state->slots[1], {}, 1),
+                        "reset counters: an inactive ability is not ready in the reset frame");
+                }
+                if (frame == 2) {
+                    const auto state = session.value().world().ability_state(10);
+                    expect(state && tactical::ability_ready(turbo, state->slots[1], {}, 2),
+                        "reset counters: the inactive ability is ready on the next frame");
+                }
+            }
+            auto replay = tactical::TacticalSession::from_replay(session.value().record(), {}, {}, {}, std::nullopt, {}, {}, reset_abilities);
+            expect(replay.has_value(), "reset counters: replay creates");
+            if (!replay) return;
+            for (const auto& hash : hashes) {
+                const auto tick = replay.value().step(executor);
+                expect(tick && tick.value().state_sha256 == hash, "reset counters: replay preserves every world hash");
+            }
+            if (reference_reset.empty()) reference_reset = hashes;
+            else expect(reference_reset == hashes, "reset counters: worker counts agree");
+        }
+    }
+    {
         foc::detail::Host host;
         auto world=fresh_world();host.world=&world.value();host.snapshot=world.value().snapshot();
         host.view=foc::detail::build_view(world.value(),*host.snapshot);
@@ -2406,6 +2508,82 @@ end
             "SOS-40: unsupported module diagnoses once");
         auto retry = scripts.reconcile_objects({{{1, 51}, 1, pump.target+1, "Absent.lua"}});
         expect(retry && retry.value().empty() && scripts.instances().empty(), "SOS: rejected attachment does not retry each tick");
+    }
+}
+
+// SOS-47 (legacy #9130): an object script that despawns its object at its first service and then ends. The Remake orbital
+// dummy (a galactic stand-in of a station structure) is the canary: in a space battle its State_Init calls Object.Despawn(),
+// then ScriptExit(), then keeps running until its next yield, where a galactic-only call raises a script error. The original
+// removes the object at the Despawn call; nothing later in the script undoes that. Each variant requires a library first,
+// as the mod's script does. Variant "yield" reaches its yield cleanly; variant "error" raises the error before it.
+void despawn_then_exit_contracts() {
+    const std::string library = "function ScriptExit() _ScriptExit() end\n";
+    const auto module = [](bool error) {
+        return std::string("require(\"ProbeOrbitLib\")\n"
+            "function Base_Definitions() ServiceRate=0 end\n"
+            "function main()\n"
+            "    if Get_Game_Mode() == \"Space\" then\n"
+            "        Object.Despawn()\n"
+            "        ScriptExit()\n"
+            "    end\n")
+            + (error ? "    error('after despawn')\n" : "")
+            + "    coroutine.yield(true)\n"
+            "    after_exit = true\n"
+            "end\n";
+    };
+    for (const bool error : {false, true}) {
+        const std::string variant = error ? "error" : "yield";
+        tactical::TacticalSetup initial;
+        initial.seed = 9130;
+        initial.players = {{1, 1, 1, tactical::player_flag_commandable}};
+        initial.units = {{10, 100, 1}, {20, 101, 1}};
+        foc::AiSetup config;
+        config.seed = initial.seed;
+        config.players = {{1, "FIRST", false, false, ""}};
+        foc::AiType dummy; dummy.type_id = 100; dummy.name = "PROBE_ORBITAL_DUMMY"; dummy.lua_script = "Probe_Orbital_Unit";
+        foc::AiType control; control.type_id = 101; control.name = "CONTROL";
+        config.content.types = {dummy, control};
+        const std::map<std::string, std::string> modules{
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={} FriendlyContrastTypes={} end"},
+            {"Data/Scripts/Library/ProbeOrbitLib.lua", library},
+            {"Data/Scripts/GameObject/Probe_Orbital_Unit.lua", module(error)}};
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto world = tactical::TacticalSession::create(initial);
+            expect(world.has_value(), "SOS-47: synthetic world creates");
+            if (!world) return;
+            auto prepared = foc::prepare_session(config, modules);
+            expect(prepared && prepared.value().load_notes.empty(), "SOS-47 " + variant + ": the object root and its library load");
+            if (!prepared) return;
+            auto session = auth::ScriptedTacticalSession::create(std::move(world).value(), std::move(prepared.value().scripts));
+            if (!session) { expect(false, "SOS-47: scripted session creates"); return; }
+            expect(prepared.value().bind(session.value()).has_value(), "SOS-47: session binds");
+            std::vector<std::string> hashes;
+            std::vector<std::string> faults;
+            std::optional<std::uint64_t> gone_at;
+            for (std::uint64_t frame = 0; frame < 8; ++frame) {
+                auto tick = session.value().step(executor);
+                expect(tick.has_value(), "SOS-47: step completes");
+                if (!tick) { std::cerr << tick.error().message << '\n'; return; }
+                for (const auto& row : tick.value().scripts.diagnostics) faults.push_back(row.code + " " + row.message);
+                hashes.push_back(tick.value().state_sha256);
+                const auto units = session.value().world().units();
+                const bool dummy_live = std::any_of(units.begin(), units.end(), [](const auto& unit) { return unit.entity_id == 10; });
+                if (!dummy_live && !gone_at) gone_at = frame;
+                expect(std::any_of(units.begin(), units.end(), [](const auto& unit) { return unit.entity_id == 20; }),
+                    "SOS-47 " + variant + ": the unscripted control stays");
+            }
+            if (workers == 1) {
+                std::cout << "SOS-47," << variant << ",gone_at=" << (gone_at ? std::to_string(*gone_at) : std::string("never"))
+                          << ",faults=" << faults.size() << '\n';
+                for (const auto& fault : faults) std::cout << "SOS-47," << variant << ",fault," << fault << '\n';
+            }
+            expect(gone_at.has_value(), "SOS-47 " + variant + ": Despawn in the first service removes the object");
+            expect(!error || !faults.empty(), "SOS-47 error: the later script error is still reported");
+            if (reference.empty()) reference = hashes;
+            else expect(reference == hashes, "SOS-47 " + variant + ": 1/2/4/8 workers give equal states");
+        }
     }
 }
 

@@ -72,7 +72,8 @@ struct ObjectiveStyle final {
 }
 
 // Primary objective (debug build): "TEXT_TACTICAL_PRIMARY_" + (SPACE in a space battle, else LAND) +
-// (_DEFEND when the local player is the sandbox's defender, else _ATTACK). No faction is composed into the key.
+// (_DEFEND when the local player is the sandbox's defender, else _ATTACK). #9404 (the debug build) compares the
+// player identities; #9475 extends this to the defending battle team for Revised co-op. No faction is composed into the key.
 // Seam: a hero-leader battle replaces the line with PROTECT/KILL_<side>_LEADER, and weather, planet-bonus and spawn
 // objectives add numbered lines (Set_Sandbox_Objectives); none of those is built yet.
 [[nodiscard]] inline std::string objective_primary_key(const bool space, const bool defender) {

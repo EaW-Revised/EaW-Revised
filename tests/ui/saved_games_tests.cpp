@@ -8,6 +8,7 @@
 #include "../../apps/viewer/src/checkpoint_lobby_model.hpp"
 
 #include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/mods/display_names.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "../../src/platform/galactic/live_save_transport.hpp"
 #include "../../src/platform/galactic/save_repository.hpp"
@@ -865,6 +866,43 @@ void checkpoint_screen_reconciles_by_peer() {
     }
 }
 
+// #8999: the name resolver behind installed_mod_name, one test per step of modinfo > launcher > folder > id.
+void mod_display_name_order() {
+    namespace mods = eawr::mods;
+    const auto launcher = mods::parse_launcher_mod_names(
+        R"({"version":1,"names":{"workshop:111":"Launcher One","222":"Launcher Two","workshop:333":"  ","444":5,"workshop:555":"Workshop item 555"}})");
+    expect(launcher.size() == 2 && launcher.at("workshop:111") == "Launcher One" && launcher.at("workshop:222") == "Launcher Two",
+        "launcher names parse: bare ids become workshop keys, blank, non-text and placeholder names are dropped");
+    expect(mods::parse_launcher_mod_names("not json").empty() && mods::parse_launcher_mod_names("[1]").empty(), "malformed launcher names are ignored");
+    expect(mods::parse_launcher_mod_names(R"({"version":2,"names":{"111":"A"}})").empty()
+        && mods::parse_launcher_mod_names(R"({"names":{"111":"A"}})").empty(), "another or missing version is ignored");
+    {
+        const auto file = fs::temp_directory_path() / "eawr-mod-names-8999.json";
+        { std::ofstream out(file, std::ios::binary); out << R"({"version":1,"names":{"workshop:7":"Seven"}})"; }
+        const auto read = mods::read_launcher_mod_names_file(mods::steam::path_to_utf8(file));
+        expect(read.size() == 1 && read.at("workshop:7") == "Seven", "the names file is read");
+        std::error_code ec; fs::remove(file, ec);
+        expect(mods::read_launcher_mod_names_file(mods::steam::path_to_utf8(file)).empty(), "a missing names file is ignored");
+    }
+    expect(mods::parse_launcher_mod_names("{\"version\":1,\"names\":{\"111\":\"" + std::string(mods::max_launcher_names_bytes, 'x') + "\"}").empty(), "an oversized launcher argument is ignored whole");
+    expect(mods::resolve_display_name("workshop:111", "Modinfo One", launcher, "111") == "Modinfo One", "modinfo name wins over the launcher name");
+    expect(mods::resolve_display_name("workshop:111", "Workshop item 111", launcher, "111") == "Launcher One",
+        "no modinfo name (placeholder): the launcher name");
+    expect(mods::resolve_display_name("workshop:999", "Workshop item 999", launcher, "999").empty(),
+        "a Workshop mod with neither name stays unnamed, so the row shows the id (a Workshop folder is only the id)");
+    expect(mods::resolve_display_name("mods:My Mod", "", launcher, "My Mod") == "My Mod", "a local mod falls back to its folder name");
+    expect(mods::resolve_display_name("mods:x", "", {}, "").empty(), "nothing known: empty, the id is the caller's last resort");
+    expect(mods::clean_display_name("a\nb  ") == "a b", "control characters become spaces and the ends are trimmed");
+    // The Load Game rows: the three owner mods now read by name, an unnamed one by id.
+    mods::DescriptionEntry e; e.kind = mods::DescriptionKeyKind::workshop; e.version = "1"; e.checksum = std::array<std::uint8_t, 32>{};
+    auto row = [&](const std::string& id) { auto r = e; r.key = "workshop:" + id; r.name = "Workshop item " + id; return r; };
+    const mods::ModDescription saved{true, {row("111"), row("222"), row("999")}};
+    const auto installed = [&](const std::string& key) { return mods::resolve_display_name(key, "", launcher, ""); };
+    const auto text = eawr::viewer::saved_game_mod_details(saved, saved, installed);
+    expect(text.find("- Launcher One (installed)\n- Launcher Two (installed)\n- 999 (installed)") != std::string::npos,
+        "rows show the launcher names and fall back to the Workshop id");
+}
+
 void saved_mod_details() {
     namespace mods = eawr::mods;
     mods::DescriptionEntry a; a.kind = mods::DescriptionKeyKind::workshop; a.key = "workshop:a"; a.name = "Alpha";
@@ -1291,6 +1329,7 @@ int main() {
     load_list_layer_is_above_the_lobby();
     checkpoint_apply_uses_background_restore();
     saved_mod_details();
+    mod_display_name_order();
     singleplayer_mod_block();
     saved_mod_load_review();
     concurrent_repository_access();

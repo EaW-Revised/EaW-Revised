@@ -197,6 +197,47 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
     };
     Tooltip out;
     out.header = definition.header.empty() ? inputs.fallback_header : label(definition.header);
+    if (inputs.preserve_row_order) {
+        struct Merged { std::string caption, group; Fixed income; };
+        std::vector<Merged> merged;
+        for (const auto& line : lines) {
+            // The forecast contains zero-valued synthetic mechanisms even when no modifier exists.
+            if (line.income.raw() == 0) continue;
+            const auto key = kind_key(line.kind);
+            if (!key) continue;
+            const bool per_object = line.kind == Kind::source || line.kind == Kind::gambling;
+            std::string caption = label(*key);
+            std::string group(*key);
+            if (per_object) {
+                const auto object = inputs.labels ? inputs.labels->object(line.source_type)
+                                                  : std::optional<std::pair<std::string, std::string>>{};
+                std::string name = object ? object->second : std::string{};
+                group = inputs.labels ? inputs.labels->object_key(line.source_type) : std::string{};
+                if (object) {
+                    const auto custom = std::find_if(definition.object_labels.begin(), definition.object_labels.end(),
+                        [&](const auto& item) { return core::iequals(item.type, object->first); });
+                    if (custom != definition.object_labels.end()) { name = label(custom->text_key); group = custom->text_key; }
+                }
+                if (name.empty()) name = object ? object->first : "#" + std::to_string(line.source_type);
+                if (group.empty()) group = object ? object->first : "#" + std::to_string(line.source_type);
+                caption = substitute(caption, name);
+            }
+            auto at = inputs.sum_same_label
+                ? std::find_if(merged.begin(), merged.end(), [&](const auto& row) { return core::iequals(row.group, group); })
+                : merged.end();
+            Fixed sum;
+            if (at == merged.end() || !sim::math::try_add(at->income, line.income, sum))
+                merged.push_back({std::move(caption), std::move(group), line.income});
+            else at->income = sum;
+        }
+        for (auto& row : merged) {
+            if (!inputs.sum_same_label && row.income.raw() == 0) continue;
+            const auto amount = inputs.sum_same_label && row.income.raw() == 0
+                ? "+" + format_amount(row.income, definition.decimals, false)
+                : format_amount(row.income, definition.decimals, true);
+            out.rows.push_back({std::move(row.caption), amount});
+        }
+    } else {
     // Rows keep the definition's order; per-object rows keep the summing order within their kind.
     std::vector<Kind> order;
     for (const auto& row : definition.lines) order.push_back(row.kind);
@@ -241,10 +282,30 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
             out.rows.push_back({std::move(row.caption), format_amount(row.income, definition.decimals, true)});
         }
     }
+    }
     // The faction panel's total is what the economy pays; the planets' rows, the corruption row and the adjustment row
     // (the positive multiplier and the credit cap) add up to it.
     Fixed explained = inputs.planet->actual.value_or(Fixed{});
-    if (inputs.corruption && inputs.corruption->raw() != 0 && sim::math::try_add(explained, *inputs.corruption, explained))
+    if (inputs.corruption && inputs.retail_extras) {
+        const auto& extras = *inputs.retail_extras;
+        Fixed corruption, remaining, expense;
+        const auto piracy = extras.benefits_from_corruption ? extras.piracy : Fixed{};
+        if (sim::math::try_subtract(*inputs.corruption, piracy, remaining)
+            && sim::math::try_subtract(remaining, extras.siphon_income, remaining)
+            && sim::math::try_add(remaining, extras.siphon_expense, corruption)
+            && sim::math::try_subtract(Fixed{}, extras.siphon_expense, expense)) {
+            if (expense.raw()) out.rows.push_back({label("TEXT_INCOME_SMUGGLER"), format_amount(expense, definition.decimals, true)});
+            if (extras.siphon_income.raw()) out.rows.push_back({label("TEXT_ECONOMY_SMUGGLING"), format_amount(extras.siphon_income, definition.decimals, true)});
+            if (extras.benefits_from_corruption)
+                out.rows.push_back({label("TEXT_ENCYCLOPEDIA_PLANET_CORRUPTION_INCOME"), corruption.raw() == 0
+                    ? "+" + format_amount(corruption, definition.decimals, false) : format_amount(corruption, definition.decimals, true), true});
+            else if (corruption.raw())
+                out.rows.push_back({label(definition.adjustment), format_amount(corruption, definition.decimals, true)});
+            if (piracy.raw() > 0)
+                out.rows.push_back({label("TEXT_INCOME_PIRACY") + ":", format_amount(piracy, definition.decimals, true), true});
+            if (!sim::math::try_add(explained, *inputs.corruption, explained)) return std::nullopt;
+        }
+    } else if (inputs.corruption && inputs.corruption->raw() != 0 && sim::math::try_add(explained, *inputs.corruption, explained))
         out.rows.push_back({label(definition.corruption), format_amount(*inputs.corruption, definition.decimals, true)});
     Fixed total = explained;
     if (inputs.applied) {
@@ -253,7 +314,7 @@ std::optional<Tooltip> build_tooltip(const Definition& definition, const Inputs&
         if (total.raw() != explained.raw() && sim::math::try_subtract(total, explained, rest))
             out.rows.push_back({label(definition.adjustment), format_amount(rest, definition.decimals, true)});
     }
-    out.total = {label(definition.total), format_amount(total, definition.decimals, true)};
+    out.total = {label(definition.total), format_amount(total, definition.decimals, !inputs.preserve_row_order || inputs.sum_same_label)};
     // GIB-07: the view player's multiplier applies to the faction's positive net, not to this planet alone.
     if (inputs.credit_multiplier && inputs.credit_multiplier->raw() != Fixed::scale)
         out.footer.push_back({label(definition.multiplier), "x" + format_amount(*inputs.credit_multiplier, 2, false)});

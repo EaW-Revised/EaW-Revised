@@ -65,6 +65,14 @@ struct MinimapSettings {
     // MM-07: Factions.xml `Color` per faction name, for owners without a lobby colour.
     std::vector<std::pair<std::string, data::ui::Rgba8>> faction_colours;
     std::vector<std::pair<std::string, data::ui::Rgba8>> faction_no_colorization;
+    // Legacy #9305, WGUI-187: Factions.xml `Is_Playable` per faction name (a non-playable faction keeps its ordinary
+    // colour under the simplified-colours option) and the GameConstants colours the option swaps in.
+    std::vector<std::pair<std::string, bool>> faction_playable;
+    std::optional<data::ui::Rgba8> player_colour;   // Player_Color
+    std::optional<data::ui::Rgba8> enemy_colour;    // Enemy_Color
+    // Use_Neutral_UI_Color / Neutral_UI_Color: the tactical selection box takes this colour instead of a faction's.
+    bool use_neutral_ui{};
+    std::optional<data::ui::Rgba8> neutral_ui; // Neutral_UI_Color; absent or malformed has no override.
     // PROVISIONAL (#8359): Factions.xml `Coop_Player_Colours` per faction name, the colour order of the local side's
     // team mates in a campaign battle (1st mate first). Only factions with a valid, non-empty list have an entry.
     std::vector<std::pair<std::string, std::vector<data::ui::Rgba8>>> faction_coop_colours;
@@ -77,6 +85,23 @@ struct MinimapSettings {
 // A faction's colour (any case), or nothing.
 [[nodiscard]] std::optional<data::ui::Rgba8> faction_colour(const MinimapSettings& settings, std::string_view faction,
     bool no_colorization = false);
+
+// The neutral faction's own colour (Factions.xml `Color` of the Neutral faction), the engine's gray when the table has none
+// (#9390: also the colour a neutral capture point shows once a capture has touched it).
+[[nodiscard]] data::ui::Rgba8 neutral_faction_colour(const MinimapSettings& settings);
+
+// WGUI-187 (legacy #9305): the colour the faction colour resolver returns for `faction` (any case) when the local
+// player's faction is `local_faction` (empty: no controllable local player). With the profile option or the tutorial
+// (`simplified_or_tutorial`) the local faction takes Player_Color and another playable non-neutral faction Enemy_Color;
+// anything else, and any role whose constant is absent, keeps the faction's ordinary Color. Nothing when the faction
+// has no Color.
+[[nodiscard]] std::optional<data::ui::Rgba8> resolved_faction_colour(const MinimapSettings& settings, std::string_view faction,
+    std::string_view local_faction, bool simplified_or_tutorial);
+// The tactical drag-select box (retail: the local faction's resolved colour, replaced by Neutral_UI_Color while
+// Use_Neutral_UI_Color is on); its fill is drawn at alpha 0.2.
+[[nodiscard]] std::optional<data::ui::Rgba8> select_box_colour(const MinimapSettings& settings, std::string_view local_faction,
+    bool simplified_or_tutorial);
+inline constexpr float select_box_fill_alpha = 0.2F;
 
 // PROVISIONAL (#8359): a faction's co-op mate colours (any case); empty when it has no valid list.
 [[nodiscard]] std::span<const data::ui::Rgba8> faction_coop_colours(const MinimapSettings& settings, std::string_view faction);
@@ -95,6 +120,8 @@ struct MinimapTypeLooks {
     bool draw_to_scale{};                            // MM-17: Radar_Draw_To_Scale (default No)
     double space_scale{2.0};                         // Radar_Icon_Scale_Space
     bool hazard{};                                  // WHZ-70: field, storm or nebula
+    bool background{};                              // In_Background
+    bool register_foreground{};                     // Radar_Register_As_Foreground_Object
     std::uint8_t hazard_kind{};                      // presentation report: field 1, storm 2, nebula 4
     bool visible_when_fogged{};                     // WNO-41: only the two early presentation gates
     std::optional<data::ui::Rgba8> no_colorization;
@@ -226,6 +253,15 @@ struct MinimapBlip {
     bool beacon{};
     double beacon_age{};
 };
+// Static background objects use the reference camera rather than the live unit path.
+struct MinimapBackground {
+    std::string icon;
+    std::array<double, 3> position{}; // render basis
+    double half_extent{};
+};
+[[nodiscard]] std::optional<MinimapBlip> minimap_background(
+    const MinimapBackground& object, const std::array<double, 3>& reference,
+    const FixedCamera& camera, const MinimapExtents& extents);
 struct MinimapPixelRect {
     std::uint32_t x{}, y{}, width{}, height{};
     friend constexpr bool operator==(const MinimapPixelRect&, const MinimapPixelRect&) noexcept = default;

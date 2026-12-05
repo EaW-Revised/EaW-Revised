@@ -2,6 +2,7 @@
 #include "../../support/check.hpp"
 #include "../../../src/presentation/godot/upload_winding.hpp"
 
+#include <deque>
 #include <iostream>
 #include <bit>
 #include <array>
@@ -221,12 +222,9 @@ void contracts() {
     alpha.fragment.glsl = "layout(location=0) in vec2 uv; layout(location=0) out vec4 result;"
         "void main(){result=vec4(uv,0.0,uv.x);}";
     const auto dynamic_alpha = alpha.assemble();
-    check(!dynamic_alpha && dynamic_alpha.error().code == material::diagnostic_codes::state
-        && dynamic_alpha.error().message.find("alpha is not proven one") != std::string::npos,
-        "opaque programs cannot silently drop dynamic authored alpha");
-    alpha.fragment.glsl = "layout(location=0) in vec2 uv; layout(location=0) out vec4 result;"
-        "void main(){result=vec4(uv,0.0,1.0);result.a=0.5;}";
-    check(!alpha.assemble(), "overwriting previously proven opaque alpha refuses");
+    check(dynamic_alpha && dynamic_alpha.value().material.pass == presentation::RenderPass::opaque
+        && dynamic_alpha.value().material.program.find("ALPHA") == std::string::npos,
+        "an opaque pass does not carry its output alpha: nothing realized reads the alpha channel");
     Fixture cleanup; cleanup.pass.cleanup = true;
     check(!cleanup.assemble(), "cleanup is never uploaded as geometry");
     // #3824: render-state variants of the translated material.
@@ -268,7 +266,8 @@ void contracts() {
         auto fx4 = blended(BlendFactor::source_alpha, BlendFactor::inverse_source_alpha);
         set_state(fx4, Field::blend_enabled, false);
         const auto disabled = fx4.assemble();
-        check(!disabled && disabled.error().message.find("alpha is not proven one") != std::string::npos,
+        check(disabled && disabled.value().material.pass == presentation::RenderPass::opaque
+                && disabled.value().material.program.find("blend_") == std::string::npos,
             "factors set while blending is off stay opaque and do not turn the stage alpha into a blend");
         Fixture opaque_factors;
         set_state(opaque_factors, Field::blend_source, BlendFactor::source_alpha);
@@ -480,15 +479,33 @@ void contracts() {
         && sampled_program.value().textures[0U].parameter == "Image" && sampled_program.value().textures[0U].default_name == "invented"
         && sampled_program.value().material.program.find("filter_nearest, repeat_enable") != std::string::npos,
         "sampler binding follows its actual texture parameter and normalized state");
+    { // ANISOTROPIC min/mag/mip (as retail effects declare with MaxAnisotropy 16) is the viewer's anisotropic sampling.
+        Fixture aniso; aniso.sampler();
+        std::deque<std::vector<std::byte>> words;
+        const auto add = [&](std::uint32_t id, std::uint32_t word) {
+            assets::EffectType type; type.kind = assets::EffectValueKind::integer; type.value_class = assets::EffectValueCategory::row_matrix;
+            type.rows = type.columns = 1U;
+            auto& data = words.emplace_back();
+            for (unsigned i = 0U; i < 4U; ++i) data.push_back(static_cast<std::byte>((word >> (8U * i)) & 255U));
+            assets::EffectValue item; item.type = aniso.effect.types.size(); item.bytes = data;
+            aniso.effect.types.push_back(type); aniso.effect.values.push_back(item);
+            aniso.effect.states.push_back({id, 256U, aniso.effect.values.size() - 1U, {}, 0U});
+            aniso.effect.values[0U].sampler_elements[0U].states.push_back(aniso.effect.states.size() - 1U);
+        };
+        add(170U, 3U); add(169U, 3U); add(171U, 3U); add(174U, 16U);
+        const auto program = aniso.assemble();
+        check(program && program.value().material.program.find("filter_linear_mipmap_anisotropic, repeat_enable") != std::string::npos,
+            "an anisotropic sampler maps to the viewer's anisotropic sampling");
+        if (!program) std::cerr << program.error().message << '\n';
+    }
     sampled.fragment.reflection.combined_samplers.clear();
     check(!sampled.assemble(), "unassociated combined sampler refuses");
     Fixture unbound; unbound.sampler(); unbound.effect.values[1U].object_slots[0U] = 0U;
     unbound.effect.source.logical_path = "data/art/shaders/invented.fxo";
     const auto missing_texture = unbound.assemble();
-    check(!missing_texture && missing_texture.error().code == material::diagnostic_codes::resource
-        && missing_texture.error().logical_path == unbound.effect.source.logical_path
-        && missing_texture.error().message.find("texture resource is unbound") != std::string::npos,
-        "slot-zero texture sentinel refuses rather than silently sampling a default");
+    check(missing_texture && missing_texture.value().textures.size() == 1U && missing_texture.value().textures[0U].parameter == "Image"
+        && missing_texture.value().textures[0U].default_name.empty(),
+        "a texture without an effect default is supplied by its material parameter at draw, not refused at admission");
     unbound.effect.types[1U].semantic = "FOW_TEXTURE";
     const auto engine_texture = unbound.assemble();
     check(engine_texture && engine_texture.value().textures[0U].engine == presentation::shader_bindings::EngineInput::fog_texture,

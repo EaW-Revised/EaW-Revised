@@ -3,6 +3,7 @@
 #include "galactic_lan_hud.hpp"
 #include "eawr/presentation/ui/gc_battle_colours.hpp"
 #include "eawr/presentation/ui/roster_groups.hpp"
+#include "eawr/presentation/ui/mp_roster.hpp"
 #include "eawr/sim/galactic/types.hpp"
 
 #include <algorithm>
@@ -50,30 +51,52 @@ struct LanRosterRow {
     bool human{};
     bool you{};
     bool host{};
+    std::uint32_t team{}; // human side; zero means unavailable
     LanRosterState state{LanRosterState::present};
     friend bool operator==(const LanRosterRow&, const LanRosterRow&) = default;
 };
+
+[[nodiscard]] inline std::vector<presentation::ui::mp_roster::Row> battle_roster_rows(std::span<const LanRosterRow> rows) {
+    namespace roster = presentation::ui::mp_roster;
+    std::vector<roster::Row> result;
+    result.reserve(rows.size());
+    for (const auto& source : rows) {
+        roster::Row row;
+        row.player = source.player;
+        row.seat_id = source.seat.value;
+        row.name = source.name;
+        row.faction = source.faction;
+        row.local = source.you;
+        row.host = source.host;
+        row.ai = source.state == LanRosterState::ai;
+        row.colour = source.colour;
+        if (source.state == LanRosterState::left || source.state == LanRosterState::left_quit
+            || source.state == LanRosterState::left_lost) row.link = roster::Link::departed;
+        result.push_back(std::move(row));
+    }
+    return result;
+}
 
 // The words of the list. Each one is a key of the text table (the project's TEXT_EAWR_ROSTER_* keys in the built-in table; a
 // mounted language or mod table overrides them): the original's string table has no such words (its lobby rows are lines of the
 // lobby dialog). The model holds the keys, the viewer resolves them once; no wording lives in the drawing code.
 struct LanRosterWords {
-    std::string you, host, waiting, left_quit, left_lost, left, ai;
+    std::string you, host, waiting, left_quit, left_lost, left, ai, team;
     std::string computer;     // the name of an AI row
     std::string player;       // "Player" + " N": a seat the lobby did not name, a faction the map cannot name
 };
 
-inline constexpr std::array<std::string_view, 9> lan_roster_word_keys{
+inline constexpr std::array<std::string_view, 10> lan_roster_word_keys{
     "TEXT_EAWR_ROSTER_YOU", "TEXT_EAWR_ROSTER_HOST",
     "TEXT_EAWR_ROSTER_WAITING", "TEXT_EAWR_ROSTER_LEFT_QUIT", "TEXT_EAWR_ROSTER_LEFT_LOST", "TEXT_EAWR_ROSTER_LEFT",
-    "TEXT_EAWR_ROSTER_AI", "TEXT_EAWR_ROSTER_COMPUTER", "TEXT_EAWR_ROSTER_PLAYER"};
+    "TEXT_EAWR_ROSTER_AI", "TEXT_EAWR_ROSTER_COMPUTER", "TEXT_EAWR_ROSTER_PLAYER", "TEXT_EAWR_ROSTER_TEAM"};
 
 // `text(key)` returns the table's text for a key (a missing key renders as the key, so a gap shows up in the list).
 template <class Text>
 [[nodiscard]] inline LanRosterWords lan_roster_words(const Text& text) {
     LanRosterWords words;
     std::string* const fields[]{&words.you, &words.host, &words.waiting, &words.left_quit,
-        &words.left_lost, &words.left, &words.ai, &words.computer, &words.player};
+        &words.left_lost, &words.left, &words.ai, &words.computer, &words.player, &words.team};
     for (std::size_t index = 0; index < lan_roster_word_keys.size(); ++index) {
         std::string value = text(lan_roster_word_keys[index]);
         *fields[index] = value.empty() ? std::string(lan_roster_word_keys[index]) : std::move(value);
@@ -88,6 +111,7 @@ template <class Text>
     const auto add = [&](const std::string& part) { text += (text.empty() ? "" : ", "); text += part; };
     if (row.you) add(words.you);
     if (row.host) add(words.host);
+    if (row.team != 0) add(words.team + " " + std::to_string(row.team));
     switch (row.state) {
     case LanRosterState::waiting: add(words.waiting); break;
     case LanRosterState::left_quit: add(words.left_quit); break;
@@ -106,7 +130,8 @@ template <class Seats, class View>
     std::uint64_t hash = 1469598103934665603ULL;
     const auto mix = [&hash](const std::uint64_t value) { hash = (hash ^ value) * 1099511628211ULL; };
     for (const auto& seat : seats) {
-        mix(seat.seat_id.value); mix(seat.player); mix(static_cast<std::uint64_t>(seat.kind)); mix(seat.lobby_slot); mix(seat.active ? 1U : 0U);
+        mix(seat.seat_id.value); mix(seat.player); mix(static_cast<std::uint64_t>(seat.kind)); mix(seat.lobby_slot);
+        mix(seat.active ? 1U : 0U); mix(seat.human_side_id);
     }
     mix(0xA5); for (const auto& id : view.departed) mix(id.value);
     mix(0xA6); for (const auto& id : view.departed_quit) mix(id.value);
@@ -160,6 +185,7 @@ template <class FactionOf>
     std::vector<LanRosterRow> rows;
     const auto fill = [&](LanRosterRow& row, const sim::galactic::Seat& seat) {
         row.seat = seat.seat_id; row.player = seat.player;
+        row.team = seat.human_side_id;
         const std::optional<LanRosterFaction> faction = faction_of(seat.player);
         row.faction = faction ? faction->name : words.player + " " + std::to_string(seat.player);
         if (faction) row.colour = faction->colour;
@@ -227,6 +253,7 @@ template <class FactionOf>
         row.faction_colour = row.colour;
         row.state = samples[index].state; row.you = samples[index].you; row.host = samples[index].host;
         row.human = row.state != LanRosterState::ai;
+        if (row.human) row.team = static_cast<std::uint32_t>(index % 2 + 1);
         rows.push_back(std::move(row));
     }
     return rows;
@@ -263,6 +290,7 @@ template <class FactionOf>
         row.faction = sample.faction; row.colour = sample.colour; row.state = sample.state;
         row.faction_colour = sample.own ? Rgb{20, 130, 255} : sample.colour; row.match_colour = sample.own;
         row.you = sample.you; row.host = sample.host; row.human = sample.state != LanRosterState::ai;
+        if (row.human) row.team = sample.player;
         rows.push_back(std::move(row));
     }
     return rows;

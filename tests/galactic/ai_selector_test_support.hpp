@@ -351,6 +351,20 @@ struct EngineContractAccess {
         e.host_->types.clear(); for (const auto& type : types) e.host_->types.emplace(type.type_id, &type);
         e.host_->contrast[1] = {{0, 200, real(1)}};
     }
+    // The parent type has a positive matrix weight against the category (so the domain counts as attempted) but zero power.
+    static void attempted_zero_power_fixture(Engine& e) { e.host_->contrast[1] = {{0, 200, real(1)}, {0, 100, real(1)}}; }
+    static void isolated_zero_escape(Engine& e, unsigned escape) {
+        auto& plan = e.plans_.front();
+        auto& force = plan.taskforces.front();
+        auto& team = force.teams.front();
+        team.min_count = 0; team.max_count = 1;
+        force.minimum_size = 0; force.minimum_force = Real{};
+        plan.required_categories.clear();
+        e.host_->setup.content.types.front().category_bits = 1;
+        if (escape == 1) plan.required_categories = {1};
+        if (escape == 2) team.min_count = 1;
+        if (escape == 3) force.minimum_force = real(1);
+    }
     static void total_force_fixture(Engine& e, bool attempted) {
         auto& definition = e.plans_.front();
         definition.ignore_target = false;

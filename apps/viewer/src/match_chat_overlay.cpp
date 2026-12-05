@@ -17,7 +17,6 @@
 #include "eawr/presentation/ui/key_map.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/theme.hpp"
-#include "eawr/skirmish/start.hpp"
 #include "eawr/vfs/vfs.hpp"
 
 #include <godot_cpp/classes/base_button.hpp>
@@ -99,7 +98,7 @@ chat::SendResult adapt(const net::ChatPostResult result) {
 }
 } // namespace
 
-// Everything built from the content: the catalogue, the skin, the fonts, the text, the data file, the lobby colours,
+// Everything built from the content: the catalogue, the skin, the fonts, the text, the data file,
 // the window and input models, and the Godot nodes of the current layout.
 struct EawrMatchChat::Resources {
     data::ui::DialogCatalog dialogs;
@@ -109,7 +108,6 @@ struct EawrMatchChat::Resources {
     std::optional<data::ui::TextDatabase> text_database;
     std::optional<data::ui::TextLookup> text;
     chat::WindowStyle style;
-    std::vector<std::array<std::uint8_t, 3>> colours;
     chat::Window window;
     chat::Input input;
     // The layout of the current viewport size.
@@ -142,6 +140,11 @@ EawrMatchChat::~EawrMatchChat() {
     if (g_active == this) g_active = nullptr;
 }
 EawrMatchChat* EawrMatchChat::active() noexcept { return g_active; }
+void EawrMatchChat::set_seat_colours(std::vector<SeatColour> colours) {
+    if (seat_colours_ == colours) return;
+    seat_colours_ = std::move(colours);
+    if (resources_) resources_->rows_dirty = true;
+}
 
 void EawrMatchChat::_bind_methods() {
     ClassDB::bind_method(D_METHOD("test_setup", "game_root", "layer_root", "font_cache"), &EawrMatchChat::test_setup);
@@ -273,8 +276,6 @@ bool EawrMatchChat::build_resources() {
         resources->text.emplace(*resources->text_database);
     }
     // The sender's colour: the lobby slot's colour index into the data's MP_Color_* list (WGUI-151).
-    if (auto colours = skirmish::read_lobby_colours(files))
-        for (const auto& colour : colours.value()) resources->colours.push_back(colour.rgb);
     resources_ = std::move(resources);
     return true;
 }
@@ -346,8 +347,8 @@ void EawrMatchChat::refresh_rows() {
         label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
         Color colour(1, 1, 1, 1);
         if (row.notice) colour = Color(r.style.notice_rgba[0] / 255.0F, r.style.notice_rgba[1] / 255.0F, r.style.notice_rgba[2] / 255.0F, r.style.notice_rgba[3] / 255.0F);
-        else if (!r.colours.empty()) {
-            const auto& rgb = r.colours[std::min<std::size_t>(row.colour_index, r.colours.size() - 1)];
+        else if (const auto seat_colour = chat::row_seat_colour(row, seat_colours_)) {
+            const auto& rgb = *seat_colour;
             colour = Color(rgb[0] / 255.0F, rgb[1] / 255.0F, rgb[2] / 255.0F, 1.0F);
         }
         if (r.font.is_valid()) label->add_theme_font_override("font", r.font);
@@ -535,7 +536,11 @@ std::string EawrMatchChat::report_json() const {
         for (const auto& row : resources_->window.rows()) {
             out << (first ? "" : ", ") << "{\"notice\": " << (row.notice ? "true" : "false") << ", \"text\": \"";
             for (const char c : row.text) { if (c == '"' || c == '\\') out << '\\'; out << c; }
-            out << "\"}";
+            out << "\", \"sender\": " << row.sender;
+            if (const auto rgb = chat::row_seat_colour(row, seat_colours_))
+                out << ", \"colour\": [" << static_cast<unsigned>((*rgb)[0]) << ", " << static_cast<unsigned>((*rgb)[1])
+                    << ", " << static_cast<unsigned>((*rgb)[2]) << "]";
+            out << "}";
             first = false;
         }
         out << "]";

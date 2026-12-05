@@ -1241,7 +1241,7 @@ struct MapMode::State::ReadyLoad final {
                 -> std::optional<assets::Texture> {
                 auto texture = lookup_texture(declared);
                 if (texture) {
-                    core::load_profile::Scope scope(core::load_profile::Phase::texture);
+                    core::load_profile::Scope scope(core::load_profile::Phase::texture_chain_water);
                     assets::extend_mip_chain(*texture, assets::ChainKind::colour);
                 }
                 return texture;

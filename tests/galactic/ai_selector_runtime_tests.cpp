@@ -578,6 +578,8 @@ std::string sparse_force_work_contract(const eawr::sim::PartitionExecutor& execu
     ai::GalacticPerceptionSetup perception;
     perception.players = {{1, 1, "Empire", "Normal", false, true, false, 1},
         {2, 2, "Rebel", "Normal", false, true, false, 2}};
+    perception.enemy_relations = std::vector<gc::NestedCreationRelation>{{1, 1, false}, {1, 2, true},
+        {2, 1, true}, {2, 2, false}};
     perception.maximum_fleet_distance = ai::real(2000);
     perception.cache_intervals["ENEMYFORCE.SPACETOTALUNNORMALIZED"] = ai::real(-1);
     auto queries = data();
@@ -1633,11 +1635,32 @@ int main() {
                     "actual Engine goal release clears its own holds without removing native pool actors");
             }
             {
+                for (unsigned escape = 0; escape != 4; ++escape) {
+                    for (const bool breakdown_met : {false, true}) {
+                        auto session = must(gc::GalacticSession::create(setup())); Owner witness(session, executor);
+                        ai::EngineContractAccess::contrast_fixture(*witness.engine, false);
+                        ai::EngineContractAccess::attempted_zero_power_fixture(*witness.engine);
+                        ai::EngineContractAccess::isolated_zero_escape(*witness.engine, escape);
+                        witness.facts->minimum_cost = escape == 0 ? ai::real(1) : ai::Real{};
+                        witness.facts->contrast = {{gc::ProductionDomain::space, 1, breakdown_met ? ai::Real{} : ai::real(10), false},
+                            {gc::ProductionDomain::space, 0, ai::Real{}, false}};
+                        must(witness.engine->allocate_galactic_goal(1, 0, witness.engine->target_of_object(10)->id));
+                        (void)ai::EngineContractAccess::selected_reservation(*witness.engine);
+                        const auto& units = ai::EngineContractAccess::player(*witness.engine).proposed.front().potential->units;
+                        expect(breakdown_met ? units.size() == 1 : units.empty(),
+                            "each isolated zero-contrast escape admits only after the classified breakdown is met");
+                    }
+                }
+            }
+            {
                 auto contrast_session = must(gc::GalacticSession::create(setup())); Owner contrast(contrast_session, executor);
                 ai::EngineContractAccess::contrast_fixture(*contrast.engine, false);
                 contrast.facts->contrast = {{gc::ProductionDomain::space, 1, ai::real(10), false}, {gc::ProductionDomain::space, 0, ai::real(10), false}};
                 must(contrast.engine->allocate_galactic_goal(1, 0, contrast.engine->target_of_object(10)->id));
+                ai::EngineContractAccess::attempted_zero_power_fixture(*contrast.engine);
                 expect(!ai::EngineContractAccess::selected_reservation(*contrast.engine), "zero-power parent cannot satisfy classified contrast alone");
+                expect(ai::EngineContractAccess::player(*contrast.engine).proposed.front().potential->units.empty(),
+                    "zero-contrast escapes (team minimum, minimum cost, required category) need the classified breakdown met; an unmet breakdown rejects the candidate");
                 contrast.facts->types.at(100).garrisons = {{200, gc::ProductionDomain::space, ai::real(10), ai::real(1)}};
                 expect(ai::EngineContractAccess::selected_reservation(*contrast.engine), "qualified garrison preference and chosen deficit reduction satisfy contrast");
                 const auto& selected = *ai::EngineContractAccess::player(*contrast.engine).proposed.front().potential;

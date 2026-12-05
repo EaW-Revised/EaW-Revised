@@ -68,6 +68,9 @@ struct LuaNumber {
     }
 };
 
+// Round a binary64 value to binary32 and retain its exact binary64 representation.
+[[nodiscard]] LuaNumber round_to_single(LuaNumber value) noexcept;
+
 static_assert(std::is_trivial_v<LuaNumber>);
 static_assert(std::is_standard_layout_v<LuaNumber>);
 static_assert(sizeof(LuaNumber) == 8);

@@ -357,8 +357,25 @@ core::Result<void> GameSession::select_pending_battle(bool fight, const sim::Par
     }
     if (!fight) {
         if (!impl.auto_resolver) return core::Result<void>::success(); // #2023/2024 solver/return seam
+        // #9324: initiation of a strategic auto-resolve runs the scoring module's tactical-statistics reset on the campaign's
+        // registry (retail capture). Initiation is the solver's first call that does not wait out a dialog delay; the saved solver
+        // state (the progress it publishes) says whether that already happened, so a checkpoint taken mid-solve never repeats it.
+        const auto initiated_before = [&] {
+            const auto progress = auto_resolve_progress();
+            return progress && progress->initiated && progress->conflict == entry.conflict.id;
+        }();
         auto result = impl.auto_resolver(entry.conflict, *impl.world().snapshot(), executor, entry.arbitration);
         if (!result) return core::Result<void>::failure(result.error());
+        if ((impl.auto_resolve_reset || impl.has_scoring_script()) && !initiated_before) {
+            const auto progress = auto_resolve_progress();
+            if (result.value() || (progress && progress->initiated && progress->conflict == entry.conflict.id)) {
+                if (impl.auto_resolve_reset) {
+                    auto reset = impl.auto_resolve_reset();
+                    if (!reset) return reset;
+                }
+                if (auto called = impl.call_scoring_reset(); !called) return called;
+            }
+        }
         if (!result.value()) return core::Result<void>::success();
         const auto& application = *result.value();
         const auto& resolved = application.result;
@@ -380,7 +397,7 @@ core::Result<void> GameSession::select_pending_battle(bool fight, const sim::Par
         impl.conflict_pause = false;
     }
     impl.entry_fallback.erase(entry.conflict.id);
-    impl.admission.reset(); impl.votes.clear(); impl.vote_started.reset(); impl.withdrawing_player = 0;
+    impl.admission.reset(); impl.zoom_released = 0; impl.votes.clear(); impl.vote_started.reset(); impl.withdrawing_player = 0;
     impl.refresh_system_hold();
     return core::Result<void>::success();
 }
@@ -620,8 +637,12 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                     else if (!route.value())
                         impl.admission->arbitration.route = ConflictRoute::instant_auto;
                     else {
-                        auto selection = select_pending_battle(true, executor);
-                        if (!selection) out.diagnostics.push_back(selection.error());
+                        if (impl.interactive_seat.value && impl.conflict_zoom_applies(conflict))
+                            impl.admission->arbitration.route = ConflictRoute::tactical;
+                        else {
+                            auto selection = select_pending_battle(true, executor);
+                            if (!selection) out.diagnostics.push_back(selection.error());
+                        }
                     }
                 }
             }
@@ -678,6 +699,14 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                     if (!told) { impl.failure = told.error(); return core::Result<void>::failure(*impl.failure); }
                 }
             }
+        } else if (const auto* zoomed = std::get_if<galactic::ConflictZoomDone>(&command.payload)) {
+            // #9377: the seat's camera finished the conflict zoom-in. Only the waiting conflict is released; anything else
+            // (a late or duplicate report, a conflict that already retired, a seat without a presentation) changes nothing.
+            const auto* issuer = impl.seat(command.key.seat);
+            if (!issuer || !issuer->active || issuer->kind != galactic::SeatKind::human)
+                out.diagnostics.push_back(fail<void>("conflict zoom report from a seat without a presentation").error());
+            else if (command.key.seat == impl.interactive_seat && impl.conflict_zoom_waiting()
+                && impl.admission->conflict.id == zoomed->conflict) impl.zoom_released = zoomed->conflict;
         } else if (const auto* withdraw = std::get_if<galactic::AutoResolveWithdraw>(&command.payload)) {
             const auto* issuer = impl.seat(command.key.seat);
             const auto progress = auto_resolve_progress();
@@ -1252,7 +1281,7 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
             }
             const auto route = impl.admission->arbitration.route;
             const auto automatic = route == ConflictRoute::instant_auto || route == ConflictRoute::dialog_auto;
-            if (automatic || route == ConflictRoute::tactical) {
+            if (automatic || (route == ConflictRoute::tactical && !impl.conflict_zoom_waiting())) {
                 auto selected = select_pending_battle(!automatic, executor);
                 if (!selected) { impl.failure = selected.error(); return core::Result<void>::failure(*impl.failure); }
             }

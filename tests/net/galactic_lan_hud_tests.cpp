@@ -2,7 +2,9 @@
 #include "galactic_lan_roster.hpp"
 #include "eawr/platform/live_game_lockstep.hpp"
 #include "eawr/net/galactic_clock_policy.hpp"
+#include "eawr/presentation/ui/match_chat_window.hpp"
 #include "fake_transport.hpp"
+#include "lan_match.hpp"
 #include "eawr/campaign/synthetic.hpp"
 #include <array>
 #include <atomic>
@@ -419,12 +421,27 @@ void players_list() {
     // The words come from the text table (spelled here as the built-in table has them): a changed table changes the list.
     gv::LanRosterWords words;
     words.you = "You"; words.host = "Host"; words.waiting = "Waiting"; words.left_quit = "Left the game"; words.left_lost = "Lost connection";
-    words.left = "Left"; words.ai = "AI"; words.computer = "Computer"; words.player = "Player";
-    expect(gv::lan_roster_word_keys.size() == 9 && gv::lan_roster_words([](std::string_view) { return std::string(); }).you == "TEXT_EAWR_ROSTER_YOU",
+    words.left = "Left"; words.ai = "AI"; words.computer = "Computer"; words.player = "Player"; words.team = "Team";
+    expect(gv::lan_roster_word_keys.size() == 10 && gv::lan_roster_words([](std::string_view) { return std::string(); }).you == "TEXT_EAWR_ROSTER_YOU",
         "a word the table lacks shows as its key");
     lan::GalacticLanView view;
     view.phase = lan::GalacticLanPhase::running;
     auto rows = gv::lan_roster_rows(seats, players, view, SeatId{2}, faction_of, words);
+    auto team_row = rows[0];
+    team_row.team = 2;
+    expect(gv::lan_roster_status_text(team_row, words) == "Host, Team 2", "the available human side is shown as the team");
+    auto team_seats = seats;
+    team_seats[2].human_side_id = 2;
+    const auto team_rows = gv::lan_roster_rows(team_seats, players, view, SeatId{2}, faction_of, words);
+    expect(team_rows[0].team == 2, "the team follows the admitted seat's human side");
+    const auto battle_rows = gv::battle_roster_rows(rows);
+    expect(battle_rows.size() == rows.size() && battle_rows[0].host && battle_rows[1].local && battle_rows[1].seat_id == 2 && battle_rows[3].ai,
+        "campaign battle roster carries the match seats and their identity tags");
+    for (std::size_t index = 0; index < rows.size(); ++index)
+        expect(battle_rows[index].faction == rows[index].faction,
+            "campaign battle rows retain every human and AI faction for icon lookup");
+    expect(battle_rows[1].colour && *battle_rows[1].colour == rows[1].colour && battle_rows[1].faction == rows[1].faction,
+        "campaign battle roster carries each seat colour and faction");
     expect(rows.size() == 5, "five rows: three humans and two AI factions; neutral and script seats are not listed");
     expect(rows[0].name == "Host" && rows[1].name == "Guest B" && rows[2].name == "Guest C", "humans first, in lobby order");
     expect(rows[3].state == gv::LanRosterState::ai && rows[4].state == gv::LanRosterState::ai && rows[3].seat == SeatId{7}
@@ -487,6 +504,9 @@ void players_list() {
         const auto list = gv::lan_roster_rows(match, players, view, SeatId{21}, home_faction_of, words, list_colours);
         const auto battle_match = ui::gc_match_colours(match, galaxy_looks, palette);
         const auto battle = ui::gc_side_colours(match, policy, 2, galaxy_looks, teams, false, palette, battle_match);
+        const auto battle_list = gv::battle_roster_rows(list);
+        expect(battle_list.size() == 4 && battle_list[2].seat_id == 23 && battle.seats.contains(SeatId{battle_list[2].seat_id}),
+            "the multiplayer campaign battle overview retains the seat used by the battle colour table");
         expect(list.size() == 4 && list[2].seat == SeatId{23} && list[2].colour == orange,
             "the joiner's list chip is its home faction colour");
         expect(list[0].colour == battle.seats.at(SeatId{21}) && list[1].colour == battle.seats.at(SeatId{22}),
@@ -494,6 +514,43 @@ void players_list() {
         expect(battle.seats.at(SeatId{23}) != orange && battle.seats.at(SeatId{23}) != battle.seats.at(SeatId{21})
                 && battle.seats.at(SeatId{23}) != battle.seats.at(SeatId{22}),
             "the joiner's battle colour is the next free colour of the joined side, not its home colour");
+        namespace chat = eawr::presentation::ui::match_chat;
+        const std::vector<gv::LanPlayer> identities{{2, SeatId{21}, "host", "", ""},
+            {0, SeatId{22}, "mate", "", ""}, {3, SeatId{23}, "joiner", "", ""}};
+        const auto peers = gv::battle_chat_seats(identities);
+        std::vector<chat::SeatColour> chat_colours;
+        auto colour_of = [&](SeatId seat_id, eawr::sim::tactical::PlayerId owner) -> chat::SeatColour {
+            if (owner == 2) return battle.seats.at(seat_id);
+            return orange;
+        };
+        gv::update_battle_chat_colours(chat_colours, peers, &policy, match, colour_of);
+        chat::Row chat_line{};
+        chat_line.sender = 3;
+        const auto joiner_colour = chat_colours[3];
+        expect(joiner_colour && *joiner_colour == battle.seats.at(SeatId{23}) && *joiner_colour != orange
+                && chat::row_seat_colour(chat_line, chat_colours) == joiner_colour,
+            "a joining co-op player's chat follows the battle seat colour rather than the home faction");
+        policy.seats[2].active = false;
+        gv::update_battle_chat_colours(chat_colours, peers, &policy, match, colour_of);
+        expect(chat::row_seat_colour(chat_line, chat_colours) == joiner_colour,
+            "the departure notice and previous lines retain the remote joiner's last battle colour");
+        std::vector<chat::SeatColour> empty_cache;
+        SeatId resolved_seat{};
+        eawr::sim::tactical::PlayerId resolved_owner{};
+        gv::update_battle_chat_colours(empty_cache, peers, &policy, match,
+            [&](SeatId seat_id, eawr::sim::tactical::PlayerId owner) -> chat::SeatColour {
+                if (seat_id == SeatId{23}) { resolved_seat = seat_id; resolved_owner = owner; }
+                return colour_of(seat_id, owner);
+            });
+        expect(resolved_seat == SeatId{23} && resolved_owner == 3 && chat::row_seat_colour(chat_line, empty_cache) == orange,
+            "a departed remote sender without a cached battle colour resolves its original seat owner and fallback colour");
+        policy.seats[2].active = true;
+        std::array<lan::LanRosterSeat, 3> skirmish{};
+        skirmish[0].player = 22; skirmish[1].player = 21; skirmish[2].player = 23;
+        const auto skirmish_colours = chat::roster_peer_colours(skirmish,
+            [&](eawr::sim::tactical::PlayerId player) -> chat::SeatColour { return battle.seats.at(SeatId{player}); });
+        expect(skirmish_colours[0] == battle.seats.at(SeatId{22}) && skirmish_colours[2] == joiner_colour,
+            "skirmish chat indexes colours by roster peer position");
         // Differing battle looks never reach the list or the battle: both are built from the galaxy's looks, so changing a
         // fighter's battle-only look cannot move either result (the battle takes `options_.colour_looks` as handed over).
         auto other = galaxy_looks;

@@ -5,6 +5,7 @@
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/ui/key_map.hpp"
+#include "eawr/presentation/ui/compact_player_roster.hpp"
 // The tactical HUD over a map (P2-20a, #83): `--eawr-hud tactical` draws the
 // space HUD shell for `--eawr-hud-faction <empire|rebel|underworld>` (default
 // rebel), laid out by `--eawr-hud-rules <aspect|retail>` (default aspect, D4).
@@ -17,12 +18,14 @@
 #include "bink_load_notes.hpp"
 #include "bink_child.hpp"
 #include "map_mode_internal.hpp"
+#include "match_chat_overlay.hpp"
 #include "memory_attribution.hpp"
 #include "texture_census_journal.hpp"
 #include "menu_timeline.hpp"
 #include "viewer_path.hpp"
 #include "skirmish_save_hints.hpp"
 #include "galactic/planet_hud.hpp"
+#include "galactic/galactic_lan_hud.hpp"
 #include "ui/kit.hpp"
 
 #include "eawr/platform/saved_games.hpp"
@@ -667,18 +670,46 @@ void MapMode::State::sync_cards() {
         ? hud->production()->hovered_entry() : nullptr;
     hud->set_production_hover(production_hover);
     if (live_session) {
+        if (auto* chat = EawrMatchChat::active()) {
+            if (live_session->multiplayer()) {
+                const auto view = live_session->lan_view();
+                chat->set_seat_colours(presentation::ui::match_chat::roster_peer_colours(view.roster,
+                    [&](const auto player) { return live_session->player_colour(player); }));
+            } else if (!options.chat_seats.empty()) {
+                const auto* policy = live_session->roster_policy();
+                viewer::galactic::update_battle_chat_colours(battle_chat_colours, options.chat_seats, policy, options.colour_seats,
+                    [&](const auto seat, const auto owner) { return live_session->participant_colour(seat, owner); });
+                chat->set_seat_colours(battle_chat_colours);
+            }
+        }
         const auto research = live_session->team_research_view();
         // Name lookup is shared with production; no unit/world census for the dock.
         fill_type_names();
         hud->set_team_dock(research, live_session->economy().upgrades, minimap_type_names);
-        // The multiplayer roster strip (display only). It follows the interface switch (interface_switch.hpp): hidden with the shell.
-        if (hud->mp_roster_available() && live_session->multiplayer()) {
+        // The multiplayer roster follows the interface switch and starts hidden.
+        if (ui::player_roster_available(live_session->multiplayer(), static_cast<bool>(options.shared_roster), hud->mp_roster_available())) {
             if (battle && battle->player_list_presses() != roster_presses_seen) {
+                const auto presses = battle->player_list_presses() - roster_presses_seen;
                 roster_presses_seen = battle->player_list_presses();
-                roster_panel_open = !roster_panel_open;
+                roster_display_state = ui::advance_player_roster(roster_display_state, presses);
             }
-            const auto rows = live_session->roster_rows();
-            hud->set_mp_roster(rows, roster_panel_open, !InterfaceSwitch::instance().hidden());
+            auto rows = options.shared_roster ? options.shared_roster() : live_session->roster_rows();
+            if (options.shared_roster) {
+                const auto& snapshot = live_session->battle_frame().latest;
+                const auto* policy = live_session->roster_policy();
+                for (auto& row : rows) {
+                    const sim::SeatId seat{row.seat_id};
+                    auto owner = row.player;
+                    if (policy) for (const auto& binding : policy->seats)
+                        if (binding.seat == seat && binding.active) { owner = binding.player; break; }
+                    if (const auto colour = live_session->participant_colour(seat, owner)) row.colour = colour;
+                    if (snapshot) for (const auto& player : snapshot->players()) {
+                        if (player.player_id == owner) { row.team = player.team_id; row.has_team = !player.neutral; break; }
+                    }
+                }
+            }
+            hud->set_mp_roster(rows, roster_display_state == ui::PlayerRosterView::full,
+                roster_display_state != ui::PlayerRosterView::hidden && !InterfaceSwitch::instance().hidden());
         }
     }
     if (live_session && live_session->order_input()) {
@@ -1437,6 +1468,37 @@ std::string MapMode::State::minimap_outline_report_json() const {
     return output.str();
 }
 
+void MapMode::State::collect_minimap_background(const scene::Placement& placement, const assets::Model& model,
+    const assets::Map& map, const FixedCamera& camera) {
+    if (!live_session || !catalog || !placement.transform || placement.object_id.empty()) return;
+    if (placement.record_ordinal >= map.placements.size() || !map.placements[placement.record_ordinal].position) return;
+    const auto looks = presentation::ui::minimap_type_looks(placement.object_id, catalog.get());
+    if (!looks.visible || !looks.background || looks.register_foreground || looks.hazard || looks.icon.empty()) return;
+    const auto frames = units::bind_frames(model);
+    double low{}, high{};
+    bool first = true;
+    for (const auto& mesh : model.meshes) for (unsigned corner = 0; corner < 8; ++corner) {
+        const std::array<double, 3> local{(corner & 1U) ? mesh.bounds_max.x : mesh.bounds_min.x,
+            (corner & 2U) ? mesh.bounds_max.y : mesh.bounds_min.y,
+            (corner & 4U) ? mesh.bounds_max.z : mesh.bounds_min.z};
+        double z = local[2];
+        if (frames && mesh.bone >= 0 && static_cast<std::size_t>(mesh.bone) < frames.value().size()) {
+            const auto& frame = frames.value()[static_cast<std::size_t>(mesh.bone)];
+            z = to_double(frame.rows[2][3]) + to_double(frame.rows[2][0]) * local[0]
+                + to_double(frame.rows[2][1]) * local[1] + to_double(frame.rows[2][2]) * local[2];
+        }
+        low = first ? z : std::min(low, z);
+        high = first ? z : std::max(high, z);
+        first = false;
+    }
+    if (first) return;
+    const double extent = (high - low) * 0.5 * to_double(sim::math::Fixed::from_raw(placement.scale_raw));
+    const auto& position = *map.placements[placement.record_ordinal].position;
+    minimap_backgrounds.push_back({looks.icon,
+        {position.x, position.z, -position.y}, extent});
+    if (!minimap_background_camera) minimap_background_camera = camera;
+}
+
 void MapMode::State::sync_minimap() {
     if (!hud || !live_session || !battle || !space || hud->minimap() == nullptr) return;
     // V-5c: the radar's contents stop updating while either overview level is on.
@@ -1479,6 +1541,11 @@ void MapMode::State::sync_minimap() {
         }
     }
     view.extents = presentation::ui::minimap_extents(bounds->min_x, bounds->max_x, bounds->min_y, bounds->max_y);
+    if (minimap_background_camera) for (const auto& background : minimap_backgrounds) {
+        if (auto blip = presentation::ui::minimap_background(background, minimap_background_reference,
+                                                              *minimap_background_camera, view.extents))
+            view.backgrounds.push_back(std::move(*blip));
+    }
     if (const auto& cells = live.battle_frame().fog) {
         const auto& rules = cells->rules;
         view.cells = presentation::ui::MinimapFogCells{to_double(rules.map_left), to_double(rules.map_top),

@@ -22,7 +22,10 @@
 #include <godot_cpp/variant/dictionary.hpp>
 
 #include <memory>
+#include <array>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace eawr::presentation::godot_backend {
 
@@ -40,6 +43,8 @@ public:
     // the match's content filesystem, held until the chat ends. A second call while one is alive only refreshes the hold.
     static void ensure(std::shared_ptr<const vfs::Vfs> files, std::string font_cache_utf8);
     [[nodiscard]] static EawrMatchChat* active() noexcept;
+    using SeatColour = std::optional<std::array<std::uint8_t, 3>>;
+    void set_seat_colours(std::vector<SeatColour> colours);
     // The picture harness (`--eawr-match-chat`, ui_gallery_chat.cpp): a presenter under `parent` over a borrowed
     // filesystem that outlives it, for the hub the harness publishes. It is never freed by the idle rule.
     [[nodiscard]] static EawrMatchChat* make_for_harness(godot::Node& parent, const vfs::Vfs& files, std::string font_cache_utf8);
@@ -86,6 +91,7 @@ private:
     std::string font_cache_; // UTF-8; empty finds the default cache
     std::unique_ptr<Resources> resources_;
     std::shared_ptr<net::MatchChatHub> hub_;
+    std::vector<SeatColour> seat_colours_;
     std::uint64_t seen_revision_{};
     bool seen_hub_{}, failed_{}, hidden_{};
     struct Follower final : InterfaceFollower {

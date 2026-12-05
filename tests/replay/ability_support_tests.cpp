@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,6 +21,15 @@
 
 namespace ability_tests {
 
+class CancelCorruptedMode final : public tactical::ObjectTurnService {
+public:
+    [[nodiscard]] bool due(std::uint64_t tick) override { return tick == 2 || tick == 371; }
+    [[nodiscard]] eawr::core::Result<std::vector<tactical::ObjectTurnUse>> run(
+        const eawr::sim::PartitionExecutor&, const tactical::ObjectTurnView&) override {
+        return eawr::core::Result<std::vector<tactical::ObjectTurnUse>>::success({
+            {3, 0, tactical::AbilityKind::turbo, tactical::AbilityAction::deactivate}});
+    }
+};
 
 
 void test_corrupt_scatter() {
@@ -128,17 +138,21 @@ void test_corrupt_systems() {
         command(1, 1, 2, 1, payload),
         command(2, 1, 3, 1, payload),
         command(2, 2, 1, 3, tactical::AbilityPayload{Kind::defend, tactical::AbilityAction::activate}),
-        command(10, 1, 4, 7, payload)};
+        command(2, 2, 2, 3, tactical::ScriptResetAbilityCounterPayload{}),
+        command(10, 1, 4, 7, payload),
+        command(371, 2, 3, 3, tactical::ScriptResetAbilityCounterPayload{})};
     std::vector<std::string> reference;
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         auto created = tactical::TacticalSession::create(scene, {}, health, movement, std::nullopt, combat, {}, table);
         expect(static_cast<bool>(created), "WHE-33: area-status session creates");
         if (!created) return;
         auto session = std::move(created).value();
+        expect(static_cast<bool>(session.set_object_turn_service(std::make_shared<CancelCorruptedMode>())),
+            "WHE-65: cancellation test provider installs");
         for (const auto& entry : commands) expect(static_cast<bool>(session.submit(entry)), "WHE-33: valid wire payload is admitted");
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         std::vector<std::string> hashes;
-        for (std::uint64_t tick = 0; tick <= 371; ++tick) {
+        for (std::uint64_t tick = 0; tick <= 372; ++tick) {
             auto stepped = session.step(executor);
             expect(static_cast<bool>(stepped), "WHE-33: area-status tick succeeds");
             if (!stepped) return;
@@ -175,6 +189,13 @@ void test_corrupt_systems() {
                 expect(state->slots[0].active && state->slots[0].ready_tick == 0 && state->slots[1].ready_tick == 2170,
                     "WHE-34: only a recharged slot starts full recharge; an expiration countdown is preserved");
             }
+            if (tick == 371) {
+                const auto state = session.ability_state(3);
+                expect(!state->slots[0].active, "WHE-65: cancellation works after corrupt status expires");
+                expect(state->slots[1].ready_tick == 372, "reset counters: running recharge is one frame");
+            }
+            if (tick == 372) expect(session.ability_state(3)->slots[1].ready_tick == 372,
+                "reset counters: the countdown has elapsed on the next tick");
         }
         if (workers == 1) reference = hashes;
         else expect(hashes == reference, "WHE-33/34: state hashes match at every worker count");

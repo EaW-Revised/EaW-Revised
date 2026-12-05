@@ -565,7 +565,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
                 for (const auto& player : players.players)
                     rules.credit_multipliers.emplace(player.id, sim::math::Fixed::from_raw(sim::math::Fixed::scale));
                 rules.executor = [&executor] { return &executor; };
-                campaign::add_galactic_object_world_rules(rules, query_catalog, executor, perception);
+                campaign::add_galactic_object_world_rules(rules, query_catalog, executor, perception, players.logical_fps);
                 return core::Result<std::shared_ptr<script::authoritative::ImmediateEffectHost>>::success(
                     campaign::make_galactic_world_immediate_host(world, std::move(rules), galactic::galactic_max_objects));
             };
@@ -1163,7 +1163,9 @@ public:
     void write_disk_save(const auto& job) {
         const auto disk_from = Clock::now();
         try {
-            const auto written = save_detail::write(options_.saves.directory, job.request.name, job.bytes, job.request.overwrite);
+            const auto bytes = checkpoint::write_checkpoint(job.snapshot);
+            const auto written = bytes ? save_detail::write(options_.saves.directory, job.request.name, bytes.value(), job.request.overwrite)
+                                       : core::Result<void>::failure(bytes.error());
             finish_write_times(job.times, disk_from);
             const std::lock_guard lock(mutex_);
             auto& outcome = save_outcomes_.at(job.token);
@@ -1699,21 +1701,19 @@ public:
 
     // #8807: a local save of this peer's last agreed state, for a match that ended without the other players. Caller holds
     // state_mutex_ (the simulation thread is between steps or gone) and not mutex_: the capture is a full checkpoint.
-    core::Result<std::vector<std::uint8_t>> capture_local_save(const LiveSaveRequest& request) {
-        if (!session_) return core::Result<std::vector<std::uint8_t>>::failure(
+    core::Result<checkpoint::Checkpoint> capture_local_save(const LiveSaveRequest& request) {
+        if (!session_) return core::Result<checkpoint::Checkpoint>::failure(
             diagnostic("EAWR-SAVE-0104", "Ended campaign has no live save owner."));
         const auto identities = checkpoint::game_identities(session_->galaxy().setup());
         const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
-        auto captured = checkpoint::save_game_checkpoint(*session_, identities, request.presentation_hints, mounted);
-        if (!captured) return captured;
-        auto saved = checkpoint::parse_checkpoint(captured.value());
-        if (!saved) return core::Result<std::vector<std::uint8_t>>::failure(saved.error());
+        auto saved = checkpoint::capture_save_sections(*session_, identities, request.presentation_hints, mounted);
+        if (!saved) return saved;
         if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
             saved.value().sections.push_back(save_detail::encode_campaign(*identity));
         const auto build = core::build_identity();
         saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
             std::vector<std::uint8_t>(build.begin(), build.end())});
-        return checkpoint::write_checkpoint(saved.value());
+        return saved;
     }
 
     void publish_agreed_save(AgreedGameSave saved) {
@@ -1768,11 +1768,9 @@ public:
             static_cast<std::uint16_t>(checkpoint::SectionId::presentation_hints), 1, false, request.presentation_hints});
         if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
             container.value().sections.push_back(save_detail::encode_campaign(*identity));
-        auto bytes = checkpoint::write_checkpoint(container.value());
-        if (!bytes) { settle_times(false); outcome.phase = LiveSavePhase::failed; outcome.diagnostic = bytes.error(); return; }
         outcome.phase = LiveSavePhase::captured;
         settle_times(true);
-        disk_saves_.push_back({token, std::move(request), std::move(bytes).value(), times}); disk_wake_.notify_one();
+        disk_saves_.push_back({token, std::move(request), std::move(container).value(), times}); disk_wake_.notify_one();
     }
 
     // Called under both session and publication locks, after the admitted save tick.
@@ -1795,44 +1793,33 @@ public:
             }
             auto identities = checkpoint::game_identities(session_->galaxy().setup());
             const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
-            auto captured = checkpoint::save_game_checkpoint(*session_, identities, request.presentation_hints, mounted);
-            if (captured) {
-                auto saved = checkpoint::parse_checkpoint(captured.value());
-                if (!saved) {
-                    outcome.phase = LiveSavePhase::failed; outcome.diagnostic = saved.error();
-                    continue;
+            auto saved = checkpoint::capture_save_sections(*session_, identities, request.presentation_hints, mounted);
+            if (!saved) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = saved.error(); continue; }
+            save_detail::Input input{orders, commands};
+            input.orders.insert(input.orders.end(), order_inbox_.begin(), order_inbox_.end());
+            input.commands.insert(input.commands.end(), command_inbox_.begin(), command_inbox_.end());
+            // Already-late transport packets can only produce local refusals; they
+            // are not admitted future input and claim no authoritative cursor.
+            std::erase_if(input.orders, [&](const auto& order) { return order.tick && *order.tick < tick.completed_tick; });
+            std::erase_if(input.commands, [&](const auto& command) { return command.key.tick < tick.completed_tick; });
+            if (!input.orders.empty() || !input.commands.empty()) {
+                // The section's recordings reference the checkpoint's own offer pool instead of repeating the tables.
+                auto pool = save_detail::read_offer_pool(saved.value());
+                auto encoded = pool ? save_detail::encode_input(session_->galaxy().setup(), tick.completed_tick, input, &pool.value())
+                                    : core::Result<checkpoint::Section>::failure(pool.error());
+                if (!encoded) {
+                    outcome.phase = LiveSavePhase::failed; outcome.diagnostic = encoded.error(); continue;
                 }
-                save_detail::Input input{orders, commands};
-                input.orders.insert(input.orders.end(), order_inbox_.begin(), order_inbox_.end());
-                input.commands.insert(input.commands.end(), command_inbox_.begin(), command_inbox_.end());
-                // Already-late transport packets can only produce local refusals; they
-                // are not admitted future input and claim no authoritative cursor.
-                std::erase_if(input.orders, [&](const auto& order) { return order.tick && *order.tick < tick.completed_tick; });
-                std::erase_if(input.commands, [&](const auto& command) { return command.key.tick < tick.completed_tick; });
-                bool extended = false;
-                if (!input.orders.empty() || !input.commands.empty()) {
-                    // The section's recordings reference the checkpoint's own offer pool instead of repeating the tables.
-                    auto pool = save_detail::read_offer_pool(saved.value());
-                    auto encoded = pool ? save_detail::encode_input(session_->galaxy().setup(), tick.completed_tick, input, &pool.value())
-                                        : core::Result<checkpoint::Section>::failure(pool.error());
-                    if (!encoded) captured = core::Result<std::vector<std::uint8_t>>::failure(encoded.error());
-                    else { saved.value().sections.push_back(std::move(encoded).value()); extended = true; }
-                }
-                // #3035: ascending after the queued input section; outside every state hash.
-                if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat);
-                    captured && identity) { saved.value().sections.push_back(save_detail::encode_campaign(*identity)); extended = true; }
-                // #8648: which build wrote the save, so a refusal later can say "another version" instead of blaming mods. Last: id 0x8003.
-                if (captured) {
-                    const auto build = core::build_identity();
-                    saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
-                        std::vector<std::uint8_t>(build.begin(), build.end())});
-                    extended = true;
-                }
-                if (captured && extended) captured = checkpoint::write_checkpoint(saved.value());
+                saved.value().sections.push_back(std::move(encoded).value());
             }
-            if (!captured) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = captured.error(); }
-            else { outcome.phase = LiveSavePhase::captured;
-                disk_saves_.push_back({token, std::move(request), std::move(captured).value()}); disk_wake_.notify_one(); }
+            if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
+                saved.value().sections.push_back(save_detail::encode_campaign(*identity));
+            const auto build = core::build_identity();
+            saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
+                std::vector<std::uint8_t>(build.begin(), build.end())});
+            outcome.phase = LiveSavePhase::captured;
+            disk_saves_.push_back({token, std::move(request), std::move(saved).value()});
+            disk_wake_.notify_one();
         }
     }
 
@@ -2369,7 +2356,7 @@ public:
     bool settle_switch_{};                                                 // the host refused a campaign switch (WST-95)
     std::shared_ptr<const campaign::CampaignSwitchRequest> campaign_switch_pub_; // the request frame() publishes until settled
     std::thread thread_;
-    struct DiskSave { std::uint64_t token{}; LiveSaveRequest request; std::vector<std::uint8_t> bytes; std::shared_ptr<SaveWriteTimes> times{}; };
+    struct DiskSave { std::uint64_t token{}; LiveSaveRequest request; checkpoint::Checkpoint snapshot; std::shared_ptr<SaveWriteTimes> times{}; };
     std::thread disk_thread_;
     std::condition_variable disk_wake_;
     bool disk_stopping_{};
@@ -2828,7 +2815,7 @@ LiveGameSession::~LiveGameSession() { stop(); }
 std::uint64_t LiveGameSession::request_save(LiveSaveRequest request) {
     // #8807: after a lost match this peer may still write its last agreed state. Take the simulation owner first (lock order:
     // state_mutex_ before mutex_) and capture before the publication lock, so the UI never waits on it for the capture.
-    std::optional<core::Result<std::vector<std::uint8_t>>> local;
+    std::optional<core::Result<checkpoint::Checkpoint>> local;
     std::uint64_t local_tick{};
     const auto& driver = impl_->options_.step_driver;
     // A save already in flight, or a stopping session, refuses the request below: do not pay for a capture it would discard.

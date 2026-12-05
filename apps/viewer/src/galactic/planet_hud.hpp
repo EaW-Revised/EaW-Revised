@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-
 #include "galaxy_view.hpp"
 
 #include "eawr/sim/galactic/commands.hpp"
@@ -504,6 +503,12 @@ inline constexpr std::string_view corruption_information_tooltip_key = "TEXT_TOO
 struct BonusIconStyle final { bool visible{}; Rgb tint{}; };
 [[nodiscard]] BonusIconStyle planet_bonus_icon_style(bool layer_visible, const std::string& icon, bool in_command_atlas,
     float alpha, const Rgb* owner_colour) noexcept;
+
+// #9397: the ring drawn around each overview planet (`g_planet_ring`): the owner's colour (Neutral while ownership is
+// unknown: the caller passes the observed name colour) and the component's authored colour alpha (0..255) times the overview
+// fade. The authored RGB is not used.
+struct PlanetRingStyle final { bool visible{}; Rgb tint{}; float alpha{}; };
+[[nodiscard]] PlanetRingStyle planet_ring_style(const Rgb* owner_colour, int component_alpha, float fade) noexcept;
 
 // #6756 (same rule as #6053): every command-bar icon component (the planet bonus icon, the weather icon on the opened map
 // and in the planet card header) is set from the command-bar mega texture, so a name that is not an entry of it draws

@@ -183,9 +183,11 @@ void failure_controls() {
     for (const auto& pair : {std::pair{0U,3U}, {9U,0U}, {8U,4U}, {6U,18U}, {75U,0U}, {10U,256U}, {73U,16U}}) {
         Fixture f; f.state(pair.first,pair.second); refusal(normalize_pass(f.effect,f.pass),codes::unsupported);
     }
-    for (const auto& pair : {std::pair{165U,6U}, {169U,0U}, {170U,5U}, {171U,3U}, {174U,0U}}) {
+    for (const auto& pair : {std::pair{165U,6U}, {169U,0U}, {170U,5U}, {171U,4U}, {174U,0U}}) {
         Fixture f; f.state(pair.first,pair.second,true); refusal(normalize_sampler(f.effect,f.sampler),codes::unsupported);
     }
+    // MIPFILTER accepts the whole filter enumeration up to ANISOTROPIC; its representability is the material's decision.
+    { Fixture f; f.state(171U,3U,true); const auto plan = normalize_sampler(f.effect,f.sampler); check(bool(plan), "ANISOTROPIC mip filter normalizes"); }
     { Fixture f; f.state(98U,0x7fc00000U,false,EffectValueKind::floating); refusal(normalize_pass(f.effect,f.pass),codes::unsupported); }
     { Fixture f; f.state(98U,0U); refusal(normalize_pass(f.effect,f.pass),codes::unsupported); }
     { Fixture f; f.state(10U,0U,false,EffectValueKind::floating); refusal(normalize_pass(f.effect,f.pass),codes::unsupported); }

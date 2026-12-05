@@ -58,6 +58,7 @@ int main() {
     test_hero_glow();
     test_catchup_defer_predicate();
     test_batch_matches_serial();
+    test_kite_program_sampling();
     test_attachment_batch_matches_serial();
     test_attachment_batch_requires_stats();
     test_batch_hashes_on_request();

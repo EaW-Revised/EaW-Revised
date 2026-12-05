@@ -146,6 +146,7 @@ struct GalacticOptions {
     std::string tick_trace; // --gc-tick-trace: per-tick phase series of the live run (#6933), diagnostic only
     bool fingerprint{}; // --live-fingerprint on: one SHA-256 of the live run's end state, for A/B equality of two builds (#6933)
     std::optional<std::uint64_t> seed;
+    std::string save_loop_directory;
     std::uint64_t goals_every{}; // --live-goals: print the native AI's goals every n ticks (0 = off)
     std::size_t workers{1};
 };
@@ -203,6 +204,8 @@ struct GalacticOptions {
             if (value != "on" && value != "off") return std::nullopt;
             options.live_ai = value == "on";
             options.live_ai_given = true;
+        } else if (argument == "--live-save-loop") {
+            options.save_loop_directory = value;
         } else if (argument == "--live-perception") {
             options.perception_trace = value;
         } else if (argument == "--gc-tick-trace") {
@@ -247,6 +250,7 @@ struct GalacticOptions {
     }
     if (options.replay_path.empty() == options.campaign_path.empty()) return std::nullopt;
     // --play, --live and --live-ai belong to an installed campaign by name; elsewhere they would be accepted and ignored.
+    if (!options.save_loop_directory.empty() && options.live_ticks < 6) return std::nullopt;
     const bool installed_only = options.seed.has_value() || options.lobby_prepare || options.play_ticks || options.live_ticks || options.live_ai_given || options.goals_every || !options.perception_trace.empty() || !options.tick_trace.empty() || options.fingerprint;
     if (!options.replay_path.empty()) {
         if (installed_only) return std::nullopt;
@@ -509,6 +513,7 @@ int run_galactic(const int argc, const char* const argv[]) {
         request.live_ai = options->live_ai;
         request.lobby_prepare = options->lobby_prepare;
         request.goals_every = options->goals_every;
+        request.save_loop_directory = options->save_loop_directory;
         request.fingerprint = options->fingerprint;
         request.perception_trace = options->perception_trace;
         request.workers = options->workers;

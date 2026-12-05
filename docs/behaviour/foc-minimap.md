@@ -170,6 +170,20 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
   discovery. Field/storm/nebula types remain environmental layers, never ordinary blips.
   The rule uses effective inherited data, including mod overrides, without a type-name list.
 
+- MM-19 (debug build static collection and textured radar geometry; object XML). A radar-visible
+  `In_Background` object with a nonempty `Radar_Icon_Name` is collected separately from live
+  unit icons, unless `Radar_Register_As_Foreground_Object` is set. Field, storm and nebula
+  types use WHZ-72 instead. At collection, the object's position is transformed by the tactical
+  camera orientation with the camera located at the space map bounds' centre. Its quad uses
+  the model bounding box's Z half extent on both axes, multiplied by `Scale_Factor`; the
+  command-bar atlas supplies the icon. It is white and drawn over the background colour but
+  beneath fog, hazard and grid layers. Collection is static, not a fog-gated live unit pass.
+  The remake uses the centred declared map bounds as its reference centre, following its existing
+  map-bounds policy (WDF U-02); unusual maps whose retail bounds differ remain unverified. A stock
+  Coruscant debug-build observation reads the background planet at the TED position before
+  `Layer_Z_Adjust`; the radar copy uses that authored position rather than the scene's adjusted
+  model transform. Other background creation paths have not been independently observed.
+
 ## Cases
 
 - K-1. The M2 Coruscant start, Rebel local player: the Rebel station and fleet blips in the Rebel
@@ -184,13 +198,13 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
 ## Unverified / fidelity list
 
 - Exact live-versus-memory overlap during asteroid-base hide/fade transitions remains UN-04;
-  initially known build-pad radar identities follow MM-18. Other Neutral objects (grey icons,
-  including the planet star) are visible through fog in the retail still; their unobserved
-  radar admission remains open beyond the build-pad category and is not claimed fixed here.
+  initially known build-pad radar identities follow MM-18. Other Neutral object admission beyond the build-pad category remains open; background-scene
+  icons follow the separate MM-19 path.
 - A mod combining initial fog knowledge with `Radar_Draw_To_Scale` needs model bounds before
   the first visible pose; the initial radar copy currently has bounds only when a posed box
   exists. Stock initial icons use fixed sizes, and the stock inventory authors no draw-to-scale
   override (MM-17).
+
 - Fog reads the local player's fog cells that the live session publishes with each tick (world fog rendering, the
   grid of [space-visibility.md](space-visibility.md) V-11 to V-19): a texel is fogged where its cell
   is zero, so it lingers and is quantised as FoC's is, and it matches the fog drawn in the world
@@ -201,7 +215,7 @@ Output: the minimap image inside the radar mesh; camera moves and move orders fr
 - The stock team's retail size/style remains an open visual comparison (legacy EAWR-1369); its default
   textured icon must not be replaced with guessed points or unconditional space scaling.
 - Damage flashes, reinforcement and
-  shield range icons, background objects (the planet icon), asteroid field fill
+  shield range icons
   and the double click's tether release are not drawn.
 - The world square follows the project's camera bounds, not FoC's own space camera bounds.
 

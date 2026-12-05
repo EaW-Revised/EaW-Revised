@@ -207,8 +207,15 @@ void test_the_window() {
     expect(left.rows().size() == 1 && left.rows()[0].text == "Cy has left the game", "the left-the-game line shows once");
     // The sender's lobby colour index travels with the row; a notice is its own kind.
     expect(window.rows().front().colour_index == 2 && !window.rows().front().notice, "rows carry the sender's colour index");
+    expect(window.rows().front().sender == 2, "wrapped rows retain the sender seat");
+    std::vector<chat::SeatColour> colours(3);
+    colours[2] = std::array<std::uint8_t, 3>{1, 2, 3};
+    expect(chat::row_seat_colour(window.rows().front(), colours) == colours[2], "the whole line uses its sender's seat colour");
+    colours[2] = std::array<std::uint8_t, 3>{4, 5, 6};
+    expect(chat::row_seat_colour(window.rows().front(), colours) == colours[2], "an existing line follows a changed seat colour");
     window.notice("Slow down.", 12000, 80, width);
     expect(window.rows().back().notice, "a notice row is flagged");
+    expect(!chat::row_seat_colour(window.rows().back(), colours), "local notices keep their authored colour");
     expect(window.take_dirty() && !window.take_dirty(), "a redraw flag is taken once");
 }
 

@@ -93,7 +93,7 @@ void dispatch(Instance& instance, const ScriptEvent& event) {
             const ::std::string text = error_text(state);
             add_lua_error(instance, error_code(text), "dispatch " + event.name + ": " + text);
             lua_settop(state, 0);
-            instance.rollback(mark);
+            if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
             return;
         }
         if (generation == instance.mutation_generation) completed.push_back(handler_id);
@@ -138,7 +138,7 @@ void call_global(Instance& instance, const ScriptEvent& event) {
     if (status != 0) {
         const ::std::string text = error_text(state);
         add_lua_error(instance, error_code(text), "call " + event.name + ": " + text);
-        instance.rollback(mark);
+        if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
     }
     lua_settop(state, 0);
 }
@@ -206,7 +206,7 @@ void pump_threads(Instance& instance) {
         if (status != 0) {
             const ::std::string text = error_text(thread);
             add_lua_error(instance, error_code(text), "thread " + ::std::to_string(index) + ": " + text);
-            instance.rollback(mark);
+            if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
         } else {
             lua_Debug activation;
             const bool returned = lua_getstack(thread, 0, &activation) == 0;
@@ -888,6 +888,10 @@ core::Result<ServiceReport> ScriptScheduler::service(
         return core::Result<ServiceReport>::failure(detail::make_error(codes::invalid_request, "ordered native instance bound exceeded"));
     const ::std::uint64_t tick = impl_->completed_tick + 1;
     const auto& config = impl_->shared->config;
+    if (options.early_instance && !config.galactic_clock)
+        return core::Result<ServiceReport>::failure(detail::make_error(codes::invalid_request, "early service requires the galactic clock"));
+    if (options.early_instance && !impl_->instances.contains(*options.early_instance))
+        return core::Result<ServiceReport>::failure(detail::make_error(codes::invalid_request, "early service requires one live instance"));
     if (config.query_clock && (!options.time_tick || *options.time_tick >= max_script_tick
         || *options.time_tick < impl_->galactic_frame)) {
         return core::Result<ServiceReport>::failure(detail::make_error(codes::invalid_request,
@@ -904,10 +908,13 @@ core::Result<ServiceReport> ScriptScheduler::service(
     ::std::vector<::std::uint64_t> deferred_ids;
     ordered.reserve(impl_->instances.size());
     for (auto& [id, instance] : impl_->instances) {
-        if (!options.defer_instance || !options.defer_instance(id)) {
+        const bool early_deferred = options.early_instance && id != *options.early_instance;
+        const bool deferred_by_host = options.defer_instance && options.defer_instance(id);
+        if (!early_deferred && !deferred_by_host) {
             ordered.push_back(instance.get());
         } else {
-            if (!impl_->objects.contains(id) || config.galactic_clock || config.query_clock || impl_->immediate_host)
+            if (deferred_by_host && !early_deferred &&
+                (!impl_->objects.contains(id) || config.galactic_clock || config.query_clock || impl_->immediate_host))
                 return core::Result<ServiceReport>::failure(detail::make_error(codes::invalid_request,
                     "deferral requires a default-profile object instance without immediate effects"));
             deferred.push_back(instance.get());
@@ -959,7 +966,7 @@ core::Result<ServiceReport> ScriptScheduler::service(
             // A deferred VM does no Lua work, but its serialized clock still
             // reaches this barrier. Its callbacks retain their original keys
             // in pending until the next subset service, rather than inbox.
-            const auto deferred_range = sim::partition_range(partition, deferred.size());
+            const auto deferred_range = sim::partition_range(partition, options.early_instance ? 0 : deferred.size());
             for (auto index = deferred_range.begin; index < deferred_range.end; ++index) {
                 auto& instance = *deferred[index];
                 const auto draws = instance.tick == tick ? instance.random.draws() : 0;
@@ -1126,7 +1133,7 @@ core::Result<ServiceReport> ScriptScheduler::service(
             const bool clean = impl_->managed_handles && ::std::all_of(ordered.begin(), ordered.end(), [](const auto* instance) {
                 return instance->outcome != InstanceOutcome::faulted && !instance->rolled_back;
             });
-            if (impl_->managed_handles && clean && tick % impl_->managed_handles->interval == 0) try {
+            if (!options.early_instance && impl_->managed_handles && clean && tick % impl_->managed_handles->interval == 0) try {
                 const sim::tactical::DiagnosticTimer census_timer;
                 const auto& policy = *impl_->managed_handles;
                 auto inventory = shadow->query(policy.inventory_query, {});
@@ -1270,7 +1277,7 @@ core::Result<ServiceReport> ScriptScheduler::service(
     for (auto iterator = impl_->pending.begin(); iterator != impl_->pending.end();) {
         iterator = impl_->instances.contains(iterator->second.target) ? ::std::next(iterator) : impl_->pending.erase(iterator);
     }
-    impl_->completed_tick = tick;
+    if (!options.early_instance) impl_->completed_tick = tick;
     if (config.query_clock) impl_->galactic_frame = time_tick;
     if (service_timer) report.managed_handles.service_nanoseconds = service_timer->elapsed_nanoseconds();
     impl_->managed_work = report.managed_handles;
@@ -1332,8 +1339,10 @@ core::Result<ServiceReport> ScriptScheduler::service_turn(
                 core::tick_profile::JobScope instance_job_scope("job.object-instance", ordered[index]->id);
                 detail::service_instance_guarded(*ordered[index], tick, true, time_tick);
                 if (::std::any_of(ordered[index]->staging.diagnostics.begin(), ordered[index]->staging.diagnostics.end(),
-                        [](const auto& diagnostic) { return diagnostic.code != codes::unsupported_api
-                            && diagnostic.code != codes::script_warning; })) {
+                        [&](const auto& diagnostic) { return diagnostic.code != codes::unsupported_api
+                            && diagnostic.code != codes::script_warning
+                            && !(config.preserve_output_on_lua_error && (diagnostic.code == codes::script_error
+                                || diagnostic.code == codes::missing_api)); })) {
                     ordered[index]->outcome = InstanceOutcome::faulted;
                 }
                 used[index] = config.quotas.instructions_per_service - ordered[index]->sandbox->budget()
@@ -1394,6 +1403,17 @@ core::Result<ServiceReport> ScriptScheduler::service_turn(
         iterator = impl_->instances.contains(iterator->second.target) ? ::std::next(iterator) : impl_->pending.erase(iterator);
     }
     return Result::success(::std::move(report));
+}
+
+bool ScriptScheduler::has_due_events(const ::std::uint64_t instance) const {
+    const auto found = impl_->instances.find(instance);
+    if (found == impl_->instances.end()) return false;
+    if (!found->second->inbox.empty()) return true;
+    for (const auto& [key, event] : impl_->pending) {
+        if (key.tick > impl_->completed_tick + 1) break;
+        if (event.target == instance) return true;
+    }
+    return false;
 }
 
 core::Result<::std::optional<Value>> ScriptScheduler::read_global(

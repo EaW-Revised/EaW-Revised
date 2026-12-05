@@ -153,7 +153,7 @@ class MapParticlesStructure(unittest.TestCase):
         self.assertEqual(composite(background, source, 0.3, 255, "opaque"), source)
         self.assertEqual(composite(background, source, 0.3, 255, "alpha"),
                          tuple(d * 0.7 + s * 0.3 for d, s in zip(background, source)))
-        shader = (ROOT / "src/presentation/godot/particle_adapter.cpp").read_text(encoding="utf-8")
+        shader = (ROOT / "src/presentation/godot/particle_program.cpp").read_text(encoding="utf-8")
         self.assertIn("render_mode unshaded, cull_disabled, blend_mul", shader)
         self.assertIn("ALBEDO *= eawr_particle_fog();", shader)
         self.assertIn("ALPHA = 1.0;", shader)

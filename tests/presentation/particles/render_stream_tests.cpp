@@ -1,5 +1,6 @@
 #include "render_test_support.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "eawr/presentation/particles/prewarmed_capacity.hpp"
 #include "../../../apps/viewer/src/galactic/corruption_budget.hpp"
 
 #include <atomic>
@@ -62,6 +63,19 @@ void test_corruption_actual_reservation_budget() {
     const auto recovered = tiny.spawn(registry, system, 3);
     expect(recovered && recovered.value() && tiny.refused() == 0, "freed budget admits effects on the next frame");
     if (recovered && recovered.value()) expect(bool(tiny.release(registry, *recovered.value())), "recovered effect releases");
+    particles::SystemDefinition dense;
+    dense.version = particles::AloParticleVersion::legacy_v1;
+    auto emitter = drawable_emitter();
+    emitter.particles_per_interval = 1000;
+    emitter.spawn_interval = 1;
+    emitter.stop_time = 0;
+    dense.emitters.push_back(emitter);
+    const auto requested = particles::continuous_capacity(dense, 4096);
+    const auto dense_spawn = budget.spawn(registry, dense, 77, requested);
+    expect(dense_spawn && dense_spawn.value() && registry.reserved_particles(*dense_spawn.value()) > 4096,
+        "a data-sized layer attachment can reserve more than the ordinary corruption cap");
+    if (dense_spawn && dense_spawn.value()) expect(bool(budget.release(registry, *dense_spawn.value())),
+        "a dense layer attachment releases its actual reservation");
     for (const bool leave : {false, true}) {
         system.leave_particles = leave;
         const auto spawned = budget.spawn(registry, system, 99);

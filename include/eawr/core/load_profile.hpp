@@ -87,7 +87,9 @@ enum class Phase : std::size_t {
     // the decoded model (all bones, collidable meshes) that the table readers see.
     model_projection,
     // Inside unit_tables: the scan of the mounted scripts for the type names they look up (SSU-09).
-    script_type_scan, count
+    script_type_scan, texture_chain_environment, texture_chain_particle, texture_chain_placement,
+    texture_chain_water, texture_chain_fallback, surface_texture_base, surface_texture_bindings,
+    surface_texture_planet, count
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::count)> names{
     "vfs_mount_index", "xml_catalog", "unit_tables", "map_decode", "session_setup_first_frame",
@@ -109,7 +111,9 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "mesh_add_surface", "mesh_surface_count", "texture_read", "texture_parse", "texture_wait",
     "slot_prologue", "slot_launch_slot", "slot_death_clone", "slot_ship_meta", "slot_append", "append_cache_setup",
     "finish_piece_index", "finish_refresh_instances", "finish_lighting", "finish_attached_effects",
-    "data_identity", "live_ai_validate", "model_projection", "script_type_scan"};
+    "data_identity", "live_ai_validate", "model_projection", "script_type_scan", "texture_chain_environment",
+    "texture_chain_particle", "texture_chain_placement", "texture_chain_water", "texture_chain_fallback",
+    "surface_texture_base", "surface_texture_bindings", "surface_texture_planet"};
 // Work counters (scan steps, sizes) for the load-check report: added to, never read, by the load path.
 enum class Counter : std::size_t {
     bone_lookups, bone_scan_steps, unit_index_scans, unit_index_steps, projectile_index_scans, projectile_index_steps,
@@ -167,6 +171,14 @@ struct Census final {
     std::map<std::string, std::uint64_t> slots_by_source, slots_by_type, spawned_by_type, grown_by_source;
 };
 struct Recording final {
+    struct TimelineEvent final {
+        std::int64_t steady_ns{};
+        Phase phase{};
+        bool begin{};
+    };
+    bool timeline_enabled{};
+    std::int64_t timeline_utc_offset_ns{};
+    std::vector<TimelineEvent> timeline;
     // Opt-in sub-timers and per-model compose/upload costs; off = one flag test where they would be taken.
     bool detailed{};
     std::array<Cost, names.size()> costs{};
@@ -268,13 +280,20 @@ inline thread_local Scope* parent{};
 class Scope final {
 public:
     explicit Scope(Phase phase) : recording_(active), phase_(phase) {
-        if (recording_) { parent_ = parent; parent = this; start_ = Clock::now(); }
+        if (recording_) {
+            parent_ = parent; parent = this; start_ = Clock::now();
+            if (recording_->timeline_enabled) recording_->timeline.push_back({
+                std::chrono::duration_cast<std::chrono::nanoseconds>(start_.time_since_epoch()).count(), phase_, true});
+        }
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
     ~Scope() {
         if (!recording_) return;
-        const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+        const auto end = Clock::now();
+        if (recording_->timeline_enabled) recording_->timeline.push_back({
+            std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count(), phase_, false});
+        const double elapsed = std::chrono::duration<double, std::milli>(end - start_).count();
         auto& cost = recording_->costs[static_cast<std::size_t>(phase_)];
         cost.exclusive_ms += elapsed - children_ms_;
         cost.inclusive_ms += elapsed;

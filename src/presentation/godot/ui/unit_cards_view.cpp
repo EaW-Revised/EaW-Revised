@@ -513,7 +513,28 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
     header.font = setup.popup_header_font;
     header.size = model::tooltip_font_pixels({setup.popup_header_points, false, 1.0}, model::font_screen_height(space)).glyph_height;
     header.top = header.bottom = Color(1, 1, 1, 1);
-    const float row = std::max(setup.tooltip_size.y * scale, static_cast<float>(body.font->get_height(body.size)));
+    if (popup_content_.row_style != model::UnitCardLooks::RowStyle::body && setup.income_header_font.is_valid()) {
+        header.font = setup.income_header_font;
+        header.top = header.bottom = setup.income_header_colour;
+        header.top.a = header.bottom.a = 1.0F;
+    }
+    KitTextStyle row_label = body, row_amount = body;
+    const auto set_income_style = [&](KitTextStyle& style, const Ref<Font>& font, int points, const Color& colour) {
+        if (font.is_null()) return;
+        style.font = font;
+        style.size = model::tooltip_font_pixels({points, false, 1.0}, model::font_screen_height(space)).glyph_height;
+        style.top = style.bottom = colour;
+        style.top.a = style.bottom.a = 1.0F;
+    };
+    if (popup_content_.row_style == model::UnitCardLooks::RowStyle::planet_income) {
+        set_income_style(row_label, setup.income_planet_font, setup.income_planet_points, setup.income_planet_colour);
+        row_amount = row_label;
+    } else if (popup_content_.row_style == model::UnitCardLooks::RowStyle::total_income) {
+        set_income_style(row_label, setup.income_label_font, setup.income_label_points, setup.income_label_colour);
+        set_income_style(row_amount, setup.income_amount_font, setup.income_amount_points, setup.income_amount_colour);
+    }
+    const float row = std::max({setup.tooltip_size.y * scale, static_cast<float>(body.font->get_height(body.size)),
+        static_cast<float>(row_label.font->get_height(row_label.size)), static_cast<float>(row_amount.font->get_height(row_amount.size))});
     const float header_row = std::max(setup.popup_header_size.y * scale, static_cast<float>(header.font->get_height(header.size)));
     const auto art_size = [&](const std::string& name) {
         const auto texture = setup.texture ? setup.texture(name) : Ref<Texture2D>();
@@ -636,9 +657,15 @@ void EncyclopediaPopupRenderer::update(const EncyclopediaPopupStyle& setup,
             const auto& item = popup_content_.rows[index];
             if (item.gap_before) row_y += row;
             const float shift = indent_step * static_cast<float>(item.indent);
-            popup_row_text_[index * 2]->draw(*popup_text_owner_, body, string(item.label),
+            KitTextStyle label_style = row_label, amount_style = row_amount;
+            if (item.faction_colour && popup_content_.row_accent) {
+                const auto& c = *popup_content_.row_accent;
+                const Color ink(c.r / 255.0F, c.g / 255.0F, c.b / 255.0F, 1.0F);
+                label_style.top = label_style.bottom = amount_style.top = amount_style.bottom = ink;
+            }
+            popup_row_text_[index * 2]->draw(*popup_text_owner_, label_style, string(item.label),
                 Rect2(Vector2(at.x + shift, row_y), Vector2(std::max(0.0F, inner - shift), row)), HORIZONTAL_ALIGNMENT_LEFT, false, false, scale, 1.0F);
-            popup_row_text_[index * 2 + 1]->draw(*popup_text_owner_, body, string(item.amount),
+            popup_row_text_[index * 2 + 1]->draw(*popup_text_owner_, amount_style, string(item.amount),
                 Rect2(Vector2(at.x, row_y), Vector2(inner, row)), HORIZONTAL_ALIGNMENT_RIGHT, false, false, scale, 1.0F);
             row_y += row;
         }
@@ -948,6 +975,17 @@ void fill_encyclopedia_popup(EncyclopediaPopupStyle& setup, const data::ui::Comm
         // CARD-19: command-bar text requests bold independently of Font_Name.
         return fonts.font(fonts.resolve({std::string(component.text(data::ui::Field::font_name)), points}, language), true);
     };
+    const auto income_face = [&](const char* name, Ref<Font>& font, std::int32_t& points, Color& ink) {
+        if (const auto* component = catalog.find(name)) {
+            points = component->integer(data::ui::Field::font_point_size).value_or(0);
+            font = fonts.font(fonts.resolve({std::string(component->text(data::ui::Field::font_name)), points}, language));
+            ink = colour(component->color(data::ui::Field::text_color).value_or(data::ui::Rgba8{255, 255, 255, 255}));
+        }
+    };
+    income_face("tooltip_left_text", setup.income_planet_font, setup.income_planet_points, setup.income_planet_colour);
+    income_face("encyclopedia_text", setup.income_label_font, setup.income_label_points, setup.income_label_colour);
+    income_face("encyclopedia_right_text", setup.income_amount_font, setup.income_amount_points, setup.income_amount_colour);
+    income_face("encyclopedia_header_text", setup.income_header_font, setup.popup_header_points, setup.income_header_colour);
     if (const auto* back = catalog.find("encyclopedia_back")) {
         setup.tooltip_size = back->vec2(data::ui::Field::size).value_or(data::ui::Vec2{});
         const auto backgrounds = back->list(data::ui::Field::blank_texture_name);

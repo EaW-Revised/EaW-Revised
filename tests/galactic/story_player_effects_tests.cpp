@@ -7,6 +7,7 @@
 #include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/vfs/vfs.hpp"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -149,6 +150,97 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
     out.trail += std::to_string(declines);
     return out;
 }
+
+// #9324 (review r3): the scoring script's reset reaches the session. A campaign with a scoring script and no plot Lua, one land
+// auto-resolve: the reset runs once on the resident instance, and what it issues that is not a GlobalValue write (a story effect) is
+// applied through the session's ordered commit, as the reward of its name.
+void scoring_reset_applied(const std::filesystem::path& root) {
+    using Layer = cpn::BattleLayer;
+    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    setup.seats[1].kind = gc::SeatKind::ai;
+    setup.seats[1].human_side_id = 0;
+    const auto folder = root / "scoring-reset";
+    std::filesystem::remove_all(folder);
+    write(folder / "loose" / "xml" / "gameconstants.xml",
+        "<GameConstants><Game_Scoring_Script_Name>MyScoring</Game_Scoring_Script_Name></GameConstants>");
+    write(folder / "loose" / "scripts" / "miscellaneous" / "MyScoring.lua",
+        "function Base_Definitions() ServiceRate = 0 end\n"
+        "function main() while true do coroutine.yield(true) end end\n"
+        "function Reset_Tactical_Stats() Find_Player(\"Alpha\").Set_Tech_Level(4) end\n");
+    eawr::vfs::MountSpec mount; mount.layer_id = "scoring-reset"; mount.data_root = folder / "loose";
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    // One plot with no Lua (the story engine, and with it the commit path of story effects, needs a plot); no plot names a script.
+    st::SubPlotDef plain; plain.name = "Plain.xml"; plain.owner = 1;
+    const std::vector<st::SubPlotDef> subs{plain};
+    const auto content = take(cpn::GalacticStoryScripts::load(files, subs));
+    expect(content->entries().empty() && content->scoring_instance() != 0, "the campaign names a scoring script and no plot script");
+
+    st::Config config;
+    config.factions = {{"ALPHA", 1}, {"BETA", 2}};
+    cpn::GalacticStoryPlayers players;
+    players.factions = {"Alpha", "Beta"};
+    players.players = {{1, "Alpha"}, {2, "Beta"}};
+    players.campaign_name = "Test_Campaign";
+    auth::SessionConfig scheduler_config;
+    scheduler_config.seed = setup.seed; scheduler_config.galactic_clock = true; scheduler_config.tick_duration = {1, 30};
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    auto reference_world = take(gc::GalacticSession::create(setup));
+    const auto published = reference_world.snapshot();
+    auto ai = take(auth::ScriptScheduler::create(scheduler_config, {}));
+    auto story = take(cpn::create_galactic_story_scheduler(*content, scheduler_config, false, players, [published] { return published; }, {}, link));
+    std::vector<std::string> notes;
+    take(cpn::start_galactic_story_scripts(story, *content, notes, players.campaign_name));
+    expect(notes.empty(), "the scoring script starts");
+
+    const eawr::sim::InlineExecutor executor;
+    auto game = take(cpn::GameSession::create(setup));
+    take(game.install_story(config, {{1, "plot.xml"}}, subs));
+    take(game.install_galactic_scripts(std::move(ai), std::move(story)));
+    game.galactic_scripts()->set_story_resident_instances({content->scoring_instance()});
+    game.bind_story_scripts(content);
+    take(game.connect_story_link(link));
+    std::vector<std::string> applied;
+    game.set_story_rewards([&applied](gc::GalacticSession&, const st::Triggered& record, const eawr::sim::PartitionExecutor&)
+            -> eawr::core::Result<cpn::GameSession::StoryRewardOutcome> {
+        applied.push_back(record.reward_type + "|" + std::to_string(record.owner) + "|"
+            + (record.reward_params[0].empty() ? std::string{} : record.reward_params[0].front()));
+        return eawr::core::Result<cpn::GameSession::StoryRewardOutcome>::success({true, {}});
+    });
+    game.set_vote_progress([](const auto&, const auto&) { return eawr::core::Result<std::optional<bool>>::success(true); });
+    game.set_conflict_service([](const auto&, const auto&, auto) {
+        return eawr::core::Result<std::optional<cpn::RecordedAdmission>>::success({});
+    }, [](const auto&) { return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({}); }, {}, cpn::ScriptRequirement::none);
+    cpn::GameSession::ConflictLayerServices land;
+    land.tactical_refusal = "land tactical provider is unavailable";
+    take(game.install_conflict_layer(Layer::land, std::move(land)));
+    cpn::AutoResolveProgress progress;
+    unsigned solves{};
+    game.set_auto_resolve_progress_reader([&] { return progress.initiated ? std::optional(progress) : std::nullopt; });
+    game.set_auto_resolver([&](const auto& record, const auto&, const auto&, const auto&) {
+        if (++solves >= 2) { progress.conflict = record.id; progress.initiated = true; }
+        return eawr::core::Result<std::optional<cpn::AutoResolveOutcomeApplication>>::success({});
+    });
+    cpn::ConflictRecord record;
+    record.id = take(gc::GalacticSession::create(setup)).next_entity_id();
+    record.planet = setup.planets.front().id; record.invader = 1; record.defender = 2; record.layer = Layer::land;
+    record.tactical.content_identity = setup.content_identity;
+    record.tactical.first_free_entity_id = record.id + 1;
+    record.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
+    for (const auto& fleet : setup.fleets) {
+        const auto& member = fleet.members.front();
+        record.forces.push_back({member.id, member.type, fleet.owner, fleet.id});
+        eawr::sim::tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = fleet.owner;
+        record.tactical.units.push_back(unit);
+    }
+    std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    std::sort(record.tactical.units.begin(), record.tactical.units.end(), [](const auto& a, const auto& b) { return a.entity_id < b.entity_id; });
+    for (const auto& seat : setup.seats) record.seats.push_back({seat.seat_id, seat.player});
+    take(game.queue_conflict(record, {cpn::ConflictRoute::tactical, false}));
+    for (int step = 0; step < 12; ++step) take(game.step(executor));
+    expect(solves >= 3 && progress.initiated, "the auto-resolve was initiated");
+    expect(applied == std::vector<std::string>{"SET_TECH_LEVEL|1|Alpha"},
+        "the reset on the resident scoring instance runs once and its story effect is applied through the session's commit");
+}
 } // namespace
 
 int case_galactic_story_player_effects_tests(int argc, char** argv) {
@@ -156,6 +248,7 @@ int case_galactic_story_player_effects_tests(int argc, char** argv) {
         const auto root = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-player-effects");
         Outcome reference;
         bool first = true;
+        scoring_reset_applied(root);
         run(1, root, true);
         for (const auto workers : eawr::platform::determinism_worker_counts()) {
             const auto result = run(workers, root, false);

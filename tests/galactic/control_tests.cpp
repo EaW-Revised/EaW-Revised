@@ -2755,6 +2755,41 @@ Create_Thread('main')
         && std::any_of(world.snapshot()->actor_records().begin(), world.snapshot()->actor_records().end(),
             [](const auto& actor) { return actor.id == 20; }),
         "a fault after Despawn discards the private removal without an AI loss notification");
+    // #9552: the galactic host keeps engine calls made before a Lua error in the same resume.
+    {
+        auto world = take(gc::GalacticSession::create(native_force_fixture()));
+        std::vector<gc::GalacticSession::NativeActorChange> delivered;
+        world.set_native_actor_changes_handler([&](const auto&, auto changes) {
+            delivered.insert(delivered.end(), changes.begin(), changes.end());
+            return eawr::core::Result<void>::success();
+        });
+        campaign::GalacticWorldImmediateRules rules;
+        rules.credit_multipliers.emplace(1, f(1));
+        rules.ai_players.insert(1);
+        campaign::add_galactic_object_world_rules(rules, std::make_shared<const campaign::GalacticObjectQueryCatalog>(), executor);
+        auto host = campaign::make_galactic_world_immediate_host(world, std::move(rules), 32);
+        auth::SessionConfig config; config.galactic_clock = true; config.retire_on_lua_error = false; config.preserve_output_on_lua_error = true;
+        auth::ModuleManifest modules;
+        require(modules.add("Kept.lua", R"LUA(
+    function main()
+        Object().Despawn()
+        error('kept')
+    end
+    Create_Thread('main')
+    )LUA"));
+        auto scripts = take(auth::ScriptScheduler::create(config, std::move(modules)));
+        require(campaign::register_galactic_object_bindings(scripts, {}));
+        require(scripts.register_binding("Object", [](auth::BindingContext&, const auth::ValueList&) {
+            return eawr::core::Result<auth::ValueList>::success({auth::Value{auth::Handle{eawr::script::foc::handle_game_object, 20}}});
+        }));
+        require(scripts.set_immediate_effect_host(host, 1));
+        require(scripts.create_instance(7, "Kept.lua"));
+        auth::ServiceOptions options; options.time_tick = 1;
+        const auto report = take(scripts.service(executor, options));
+        expect(!report.diagnostics.empty() && std::none_of(world.snapshot()->actor_records().begin(), world.snapshot()->actor_records().end(),
+                [](const auto& actor) { return actor.id == 20; }),
+            "#9552: under the galactic host policy a Lua error after Despawn keeps the removal, as the original applies it at call time");
+    }
     auto invalid = take(host->capture());
     const auth::Value player{auth::Handle{eawr::script::foc::handle_player, 1}};
     require(invalid->apply("galactic.give_money", {player, auth::Value::number(eawr::script::numeric::LuaNumber(50))}));
@@ -3810,6 +3845,10 @@ end
 function main()
     local human = Human()
     local ai = Computer()
+    local owner = Object().Get_Owner()
+    if owner.Get_Faction_Name() ~= human.Get_Faction_Name() then error('owner faction mismatch') end
+    if human.Get_Faction_Name() ~= 'REBEL' or ai.Get_Faction_Name() ~= 'EMPIRE' then error('faction names mismatch') end
+    if owner.Is_Neutral() or human.Get_Difficulty() ~= 'Normal' then error('player facts mismatch') end
     if human.Is_Human() ~= true then error('the human seat answered ' .. tostring(human.Is_Human())) end
     if ai.Is_Human() ~= false then error('the AI seat answered ' .. tostring(ai.Is_Human())) end
     local has_higher_level = Check_For_Higher_Level(human, 'TEXT_BUILDING_ABORTED_MINING_COMPANY')

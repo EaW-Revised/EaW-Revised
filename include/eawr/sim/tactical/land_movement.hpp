@@ -28,10 +28,9 @@ struct LandLocomotionProfile {
     units::LandCollisionGroup collision_class{units::LandCollisionGroup::none};
     // WLPA-90/91: `Min_Speed_Fraction_For_Turn` (a corner slower than this fraction of the top speed stops to turn; the
     // type default 0 never does) and the effective `Close_Enough_Angle_For_Move_Start` in turns. The retail type value
-    // falls back to the game constant (stock 180 degrees) when unauthored. The land content adapter fills both from the
-    // tags; a hand-built profile keeps the stock constant, half a turn, which any heading error is within.
+    // falls back to the game constant when unauthored. HC-01: the debug build initializes it to 45 degrees.
     math::Fixed min_speed_fraction_for_turn{};
-    math::Fixed close_enough_angle{math::Fixed::from_raw(math::Fixed::scale / 2)};
+    math::Fixed close_enough_angle{math::Fixed::from_raw(math::Fixed::scale / 8)};
     // LR13-17 (#6115): the start transition clock. A `Walk_Transition` member plays its MOVESTART clip from standing and
     // the walk is held until that clip is almost finished. `start_clock` says the land content adapter has read the clip
     // (or found none), so the movement opens the start gate itself; false (a hand-built profile) leaves the gate to

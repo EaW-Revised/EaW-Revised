@@ -181,12 +181,13 @@ struct RenderVariant final {
         return blend != Blend::none ? RenderPass::transparent : alpha_test ? RenderPass::alpha_tested : RenderPass::opaque;
     }
 };
-// Blending chosen by a parameter alone (a bool or int effect parameter assigned to AlphaBlendEnable): the one dynamic state
+// Blending chosen by a parameter or an effect expression (a bool or int effect parameter, or an expression of engine inputs,
+// assigned to AlphaBlendEnable): the one dynamic state
 // with a translated pair of variants. The returned index is the position among the pass's evaluated state assignments.
 std::optional<std::size_t> blend_choice_state(const shader_techniques::PassBoundary& pass) {
     for (const auto& state : pass.render_state) {
-        if (state.field != shader_states::Field::blend_enabled || !state.assigned || state.assigned->literal || !state.assigned->parameter
-            || state.assigned->expression) continue;
+        if (state.field != shader_states::Field::blend_enabled || !state.assigned || state.assigned->literal
+            || (!state.assigned->parameter && !state.assigned->expression)) continue;
         // Duplicate assignments are retained in file order; the last one is the effective state.
         for (std::size_t i = pass.assignments.assignments.size(); i-- > 0U;) {
             const auto& item = pass.assignments.assignments[i];
@@ -198,7 +199,25 @@ std::optional<std::size_t> blend_choice_state(const shader_techniques::PassBound
     return {};
 }
 // blend_override: realize a blend_enabled that a parameter sets as this fixed choice (one of the two variants).
-RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::optional<bool> blend_override = {}) {
+// What a dynamic state is assigned from, as fixed text for refusal evidence: the parameter or expression identity and, for an
+// expression, its input constant names. Never shader source.
+std::string dynamic_source(const assets::EffectView* effect, const shader_techniques::EffectiveState& state) {
+    if (!state.assigned) return "[unassigned]";
+    const auto& assigned = *state.assigned;
+    std::string text = std::string("[kind=") + std::to_string(static_cast<int>(assigned.source_kind));
+    if (assigned.parameter) text += ",parameter=" + std::to_string(*assigned.parameter);
+    if (assigned.expression) {
+        text += ",expression=" + std::to_string(*assigned.expression);
+        if (effect && *assigned.expression < effect->expressions.size()) {
+            const auto& expression = effect->expressions[*assigned.expression];
+            text += ",bytes=" + std::to_string(expression.bytes.size()) + ",inputs=";
+            for (std::size_t i = 0; i < expression.inputs.size(); ++i) text += (i ? "|" : "") + std::string(expression.inputs[i].name);
+        }
+    }
+    return text + "]";
+}
+RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::optional<bool> blend_override = {},
+    const assets::EffectView* effect = nullptr) {
     using shader_states::Field;
     require(!pass.cleanup, "cleanup cannot be admitted as a geometry pass", diagnostic_codes::state);
     const auto defaults = shader_states::render_defaults(true);
@@ -213,7 +232,7 @@ RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::o
         require(baseline != defaults.end() && fields.insert(state.field).second, "unknown or duplicate render state", diagnostic_codes::state);
         const auto& current = state.assigned ? state.assigned->literal : state.initial;
         if (!current && state.field == Field::blend_enabled && blend_override) { value.emplace(state.field, *blend_override); continue; }
-        if (!current) { dynamic += (dynamic.empty() ? "" : ",") + std::string(shader_states::field_name(state.field)) + "~dyn"; continue; }
+        if (!current) { dynamic += (dynamic.empty() ? "" : ",") + std::string(shader_states::field_name(state.field)) + "~dyn" + dynamic_source(effect, state); continue; }
         value.emplace(state.field, *current);
     }
     require(dynamic.empty() && (blend_override || !pass.assignments.requires_evaluation), "effective render state is dynamic: " + dynamic, diagnostic_codes::state);
@@ -317,8 +336,9 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
             } else {
                 require(port.layout.location == 0U && port.type == lower::Type{lower::Scalar::floating, 4U}
                     && port.written_mask == 15U && !color, "unsupported fragment output");
-                require((port.proven_one_mask & 8U) != 0U || variant.writes_alpha(),
-                    "fragment output location 0 alpha is not proven one for the opaque spatial route", diagnostic_codes::state);
+                // An opaque pass (no blending, no alpha test) leaves its output alpha in the render target's alpha channel, which
+                // nothing realized here reads: the translated blends use source alpha only and the back buffer is presented
+                // without alpha. A blended or tested pass writes the stage alpha (alpha_epilogue).
                 color = true;
             }
         } else {
@@ -401,7 +421,18 @@ std::string sampler_hints(const assets::EffectView& effect, const shader_binding
     require(binding.elements.size() == 1U && binding.value < effect.values.size()
         && effect.values[binding.value].sampler_elements.size() == 1U, "unsupported sampler array");
     const auto normalized = shader_states::normalize_sampler(effect, effect.values[binding.value].sampler_elements[0U]);
-    require(bool(normalized) && !normalized.value().requires_evaluation, "unsupported dynamic sampler state");
+    if (!normalized || normalized.value().requires_evaluation) {
+        // Evidence only: which sampler states are not literals and what assigns them.
+        std::string detail = "unsupported dynamic sampler state";
+        if (!normalized) detail += " (" + normalized.error().message + ")";
+        else for (const auto& assignment : normalized.value().assignments) {
+            if (assignment.literal) continue;
+            detail += std::string(" [") + std::string(shader_states::field_name(assignment.field))
+                + (assignment.parameter ? " parameter " + std::to_string(*assignment.parameter) : std::string())
+                + (assignment.expression ? " expression " + std::to_string(*assignment.expression) : std::string()) + "]";
+        }
+        throw Failure{std::move(detail)};
+    }
     auto states = shader_states::sampler_defaults();
     for (const auto& assignment : normalized.value().assignments) {
         require(assignment.literal.has_value(), "unresolved sampler state");
@@ -421,11 +452,19 @@ std::string sampler_hints(const assets::EffectView& effect, const shader_binding
         "sampler addressing is not representable");
     const auto min = *minimum;
     const auto mip = *mipmap;
-    require(value(Field::min_filter) == value(Field::mag_filter) && (min == Filter::point || min == Filter::linear)
-        && (mip == Filter::none || mip == Filter::linear), "sampler filtering is not representable");
+    const auto text = [&](Field field) { return std::string(field_name(field)) + "=" + literal_text(value(field)); };
+    // ANISOTROPIC minification, magnification and mip selection is the viewer's anisotropic sampling (its level is the
+    // viewport render profile's, as for the hand adapters); the effect's own MaxAnisotropy is that profile's job.
+    const bool anisotropic = min == Filter::anisotropic && value(Field::mag_filter) == Literal{Filter::anisotropic}
+        && (mip == Filter::anisotropic || mip == Filter::linear);
+    require(anisotropic || (value(Field::min_filter) == value(Field::mag_filter) && (min == Filter::point || min == Filter::linear)
+        && (mip == Filter::none || mip == Filter::linear)), "sampler filtering is not representable: " + text(Field::min_filter) + ","
+            + text(Field::mag_filter) + "," + text(Field::mip_filter) + "," + text(Field::anisotropy));
     require(value(Field::lod_bias) == Literal{0.0F} && value(Field::max_mip) == Literal{std::uint32_t{0U}}
-        && value(Field::anisotropy) == Literal{std::uint32_t{1U}} && value(Field::srgb_texture) == Literal{false},
-        "sampler LOD or color conversion is not qualified");
+        && (anisotropic || value(Field::anisotropy) == Literal{std::uint32_t{1U}}) && value(Field::srgb_texture) == Literal{false},
+        "sampler LOD or color conversion is not qualified: " + text(Field::lod_bias) + "," + text(Field::max_mip) + ","
+            + text(Field::anisotropy) + "," + text(Field::srgb_texture));
+    if (anisotropic) return std::string("filter_linear_mipmap_anisotropic") + (u == Address::wrap ? ", repeat_enable" : ", repeat_disable");
     return std::string(min == Filter::point ? "filter_nearest" : "filter_linear")
         + (mip == Filter::none ? "" : "_mipmap") + (u == Address::wrap ? ", repeat_enable" : ", repeat_disable");
 }
@@ -443,8 +482,23 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
             for (const auto& resource : artifact.reflection.resources) if (resource.emitted_name == uniform.source_name) {
                 require(!combined, "ambiguous reflected sampler"); combined = &resource;
             }
-            require(combined && combined->kind == runtime::ResourceKind::combined_sampler
-                && combined->type < artifact.reflection.types.size(), "sampler has no combined resource reflection");
+            if (!(combined && combined->kind == runtime::ResourceKind::combined_sampler && combined->type < artifact.reflection.types.size())) {
+                // Evidence only: the uniform's names, what was found, and every reflected resource's name and kind.
+                std::string detail = "sampler has no combined resource reflection (uniform " + uniform.source_name + "/" + uniform.emitted_name
+                    + (combined ? "; found kind " + std::to_string(static_cast<int>(combined->kind)) + " type " + std::to_string(combined->type)
+                                    + " of " + std::to_string(artifact.reflection.types.size()) : std::string("; not found"))
+                    + "; resources";
+                for (const auto& resource : artifact.reflection.resources)
+                    detail += " " + resource.source_name + "/" + resource.emitted_name + ":" + std::to_string(static_cast<int>(resource.kind));
+                detail += "; combined relations " + std::to_string(artifact.reflection.combined_samplers.size()) + "; glsl uniforms";
+                for (std::size_t at = 0U, lines = 0U; at < artifact.glsl.size() && lines < 8U;) {
+                    const auto end = std::min(artifact.glsl.find('\n', at), artifact.glsl.size());
+                    const auto line = artifact.glsl.substr(at, end - at);
+                    if (line.find("uniform") != std::string::npos) { detail += " [" + line.substr(0U, 100U) + "]"; ++lines; }
+                    at = end + 1U;
+                }
+                throw Failure{std::move(detail)};
+            }
             const auto& image = artifact.reflection.types[combined->type];
             require(image.kind == runtime::TypeKind::sampled_image && image.image && image.image->dimension == runtime::ImageDimension::d2 && !image.image->arrayed
                 && !image.image->multisampled && !image.image->depth && !image.image->storage,
@@ -466,7 +520,9 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
             require(selected && selected->register_count == 1U && selected->elements.size() == 1U
                 && selected->elements[0U].texture.has_value(), "sampler has no typed texture binding");
             const auto& texture = *selected->elements[0U].texture;
-            require(texture.engine_input || !texture.default_name.empty(),
+            // A texture the effect leaves without a default is supplied by the material's parameter of that name at draw
+            // (the route refuses the surface if the material names none); only a texture with neither is unbound here.
+            require(texture.engine_input || !texture.default_name.empty() || texture.parameter,
                 "sampler texture resource is unbound", diagnostic_codes::resource);
             require(texture.kind == assets::EffectValueKind::texture || texture.kind == assets::EffectValueKind::texture_2d,
                 "typed texture cannot supply a two-dimensional sampler", diagnostic_codes::resource);
@@ -594,7 +650,7 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
             "material source byte budget exceeded");
         const auto blend_state = blend_choice_state(pass);
         // A parameter-set blend switch is realized as two materials; this one is the blend-off material.
-        const auto variant = qualify_states(pass, blend_state ? std::optional<bool>{false} : std::nullopt);
+        const auto variant = qualify_states(pass, blend_state ? std::optional<bool>{false} : std::nullopt, &effect);
         const auto vs = lower::lower_stage(vertex.glsl, lower::Stage::vertex);
         if (!vs) return Result<Program>::failure(vs.error());
         const auto fs = lower::lower_stage(fragment.glsl, lower::Stage::fragment);

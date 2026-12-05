@@ -316,6 +316,9 @@ public:
     // #3076 (WU-21, WSU-31): the owner's UI tint: its lobby colour in a skirmish, its faction's `Color`
     // in a campaign battle.
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> owner_ui_colour(sim::tactical::PlayerId player) const;
+    // Legacy #9305: the colour of the drag-select box (retail: the local faction's resolved colour, or Neutral_UI_Color
+    // while Use_Neutral_UI_Color is on; the simplified-faction-colours option swaps the faction colour).
+    [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> drag_box_colour() const;
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> participant_colour(sim::SeatId seat,
         sim::tactical::PlayerId owner) const;
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> instance_model_colour(
@@ -660,7 +663,29 @@ public:
         auto eliminated = ui::mp_roster::eliminated_players(*snapshot);
         for (const auto player : options_.roster_fixture_out) eliminated.push_back(player);
         std::sort(eliminated.begin(), eliminated.end());
-        return ui::mp_roster::build_rows({seats, snapshot->players(), snapshot->economy(), eliminated, player_, true});
+        auto rows = ui::mp_roster::build_rows({seats, snapshot->players(), snapshot->economy(), eliminated, player_, true});
+        if (start_) ui::mp_roster::apply_start_factions(rows, start_->players);
+        for (auto& row : rows) {
+            row.colour = player_colour(row.player);
+            if (!row.colour) {
+                const auto seat = std::find_if(lan.roster.begin(), lan.roster.end(), [&](const auto& entry) { return entry.player == row.player; });
+                if (seat != lan.roster.end() && seat->colour < lobby_palette_.size()) row.colour = lobby_palette_[seat->colour];
+            }
+            row.host = !lan.roster.empty() && lan.roster.front().player == row.player;
+        }
+        if (start_) for (const auto& player : start_->players) {
+            if (!player.lobby || player.human) continue;
+            if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.player == player.player.player_id; })) continue;
+            ui::mp_roster::Row row;
+            row.player = player.player.player_id;
+            row.faction = player.faction;
+            row.team = player.player.team_id;
+            row.has_team = true;
+            row.ai = true;
+            row.colour = player_colour(row.player);
+            rows.push_back(std::move(row));
+        }
+        return rows;
     }
     [[nodiscard]] const RenderClock& render_clock() const noexcept { return render_clock_; }
     [[nodiscard]] std::optional<BattleEffects::UnitFrame> unit_frame(sim::EntityId entity) const;
@@ -943,6 +968,13 @@ private:
     // #9390: the hologram fill a capture point shows (debug build hologram fill); present once a capture began there,
     // because retail writes the hologram only while a transition runs and keeps the last value.
     std::map<sim::EntityId, float> pad_hologram_fills_;
+    // #9390: a capture point's last transition and whether it was advancing toward its target or falling back (the
+    // capture service's fill follows the owner it moves toward this step).
+    struct PadCaptureProgress {
+        double last{};
+        bool advancing{true};
+    };
+    std::map<sim::EntityId, PadCaptureProgress> pad_capture_progress_;
     std::map<sim::EntityId, std::uint64_t> pad_empty_since_; // WBP-32 presentation epochs
     std::optional<skirmish::SessionContent> content_;
     sim::tactical::VictoryRules victory_; // #77: the start's victory rules
@@ -1053,6 +1085,14 @@ private:
     std::uint64_t order_flashes_started_{};
     std::uint64_t order_flash_samples_{};
     float max_order_flash_multiplier_{1.0F};
+    // Evidence: the first ship pieces given a non-unit light scale (arrival ramp, nebula, cloak, flash), with the value the rendering
+    // server holds for the piece's instance read back from the renderer.
+    struct UploadedLightScaleSample final {
+        sim::EntityId piece{};
+        std::array<float, 3> requested{};
+        std::array<float, 3> uploaded{};
+    };
+    std::vector<UploadedLightScaleSample> uploaded_light_scale_samples_;
     // WSD-02/WSD-08: each SELF_DESTRUCT unit's light effect (a red linear pulse over twice the
     // countdown, a colour flash for the remaining share on a cancel), from the frozen ability
     // snapshot only. Dropped with the unit; the report keeps what it showed.

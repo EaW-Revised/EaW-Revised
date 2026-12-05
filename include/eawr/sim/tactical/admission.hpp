@@ -52,6 +52,8 @@ EAWR_PAYLOAD_POLICY(ScriptCaptureDisablePayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptTargetingSetPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptChangeOwnerPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptTeleportPositionPayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptFaceImmediatePayload, engine_only);
+EAWR_PAYLOAD_POLICY(ScriptResetAbilityCounterPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptHidePayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptHyperspaceInPayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptSelectablePayload, engine_only);

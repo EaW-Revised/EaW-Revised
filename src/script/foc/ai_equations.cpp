@@ -240,40 +240,7 @@ bool pop(std::vector<Real>& stack, Real& out) {
 
 } // namespace
 
-Real to_single(Real value) noexcept {
-    const std::uint64_t bits = value.repr;
-    if (b64::is_nan(bits) || b64::is_infinite(bits) || b64::is_zero(bits)) return value;
-    const bool negative = b64::sign_of(bits);
-    const Real zero = Real::from_repr(negative ? b64::negative_zero : b64::positive_zero);
-    const std::int32_t field = b64::exponent_of(bits);
-    // binary64 subnormals are far below the binary32 range.
-    if (field == 0) return zero;
-    std::int32_t exponent = field - 1023; // value = 1.fraction * 2^exponent
-    std::uint64_t significand = b64::fraction_of(bits) | b64::hidden_bit; // 53 bits
-    // Bits of precision the binary32 result keeps: 24 when normal, fewer when subnormal.
-    std::int32_t keep = 24;
-    if (exponent < -126) keep = 24 - (-126 - exponent);
-    if (keep <= 0) {
-        // [2^-150, 2^-149): above half the smallest subnormal rounds up to it; the exact half
-        // ties to even (zero); anything smaller is zero.
-        if (keep == 0 && significand > b64::hidden_bit) return Real::from_repr(b64::pack(negative, -149 + 1022, b64::hidden_bit));
-        return zero;
-    }
-    const auto drop = static_cast<std::uint32_t>(53 - keep);
-    const std::uint64_t half = std::uint64_t{1} << (drop - 1U);
-    const std::uint64_t mask = (std::uint64_t{1} << drop) - 1U;
-    const std::uint64_t remainder = significand & mask;
-    significand >>= drop;
-    if (remainder > half || (remainder == half && (significand & 1U) != 0)) ++significand;
-    if ((significand >> static_cast<std::uint32_t>(keep)) != 0) {
-        significand >>= 1U;
-        ++exponent;
-    }
-    significand <<= drop;
-    if (exponent > 127) return Real::from_repr(negative ? b64::negative_infinity : b64::positive_infinity);
-    // The significand keeps its hidden bit, which pack() adds into the exponent field.
-    return Real::from_repr(b64::pack(negative, exponent + 1022, significand));
-}
+Real to_single(Real value) noexcept { return numeric::round_to_single(value); }
 
 Real real(std::int64_t value) noexcept { return Real(value); }
 

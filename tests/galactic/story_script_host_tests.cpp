@@ -10,10 +10,12 @@
 #include "../../src/script/foc/mode_time.hpp"
 #include "../../src/campaign/galactic_object_perception.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -564,7 +566,7 @@ struct ScoringFixture {
     std::vector<st::SubPlotDef> subs;
 };
 ScoringFixture scoring_fixture(const std::filesystem::path& root, const std::string& name, const std::string& constants,
-    const std::string& scoring_body, bool sibling = true, const std::string& reader_body = {}) {
+    const std::string& scoring_body, bool sibling = true, const std::string& reader_body = {}, bool plots = true) {
     const auto data = root / name / "loose";
     std::filesystem::remove_all(root / name);
     write(data / "scripts" / "library" / "storyprobe.lua", std::string(library));
@@ -579,7 +581,8 @@ ScoringFixture scoring_fixture(const std::filesystem::path& root, const std::str
     if (sibling) write(data / "scripts" / "miscellaneous" / "ScoreSibling.lua", "Sibling_Loaded = 1\n");
     eawr::vfs::MountSpec mount; mount.layer_id = "scoring-" + name; mount.data_root = data;
     const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
-    std::vector<st::SubPlotDef> subs{sub("Reader.xml", "Reader_Script", {})};
+    std::vector<st::SubPlotDef> subs;
+    if (plots) subs.push_back(sub("Reader.xml", "Reader_Script", {}));
     auto content = take(cpn::GalacticStoryScripts::load(files, subs));
     return {std::move(content), std::move(subs)};
 }
@@ -606,6 +609,7 @@ const auto n9 = eawr::script::numeric::LuaNumber(9).repr;
 // #8532: the scoring module's Galactic mode-start event runs after its definitions, with the campaign's name; what its handler
 // publishes through GlobalValue.Set is a starting value too. No campaign name: the event does not run.
 void scoring_mode_start(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
     auth::SessionConfig config;
     config.seed = 78; config.galactic_clock = true; config.tick_duration = {1, 30};
     const std::string module =
@@ -626,6 +630,169 @@ void scoring_mode_start(const std::filesystem::path& root) {
     take(cpn::create_galactic_story_scheduler(*unnamed.content, config, false, {}));
     expect(unnamed.content->initial_globals().contains("BASE_MARK") && !unnamed.content->initial_globals().contains("MODE_MAP"),
         "without a campaign name only the definitions run");
+    const auto with_planets = scoring_fixture(root, "mode-planets", std::string(scoring_constants),
+        "function Base_Definitions() end\n"
+        "function Game_Mode_Starting_Event() GlobalValue.Set('PLANET_COUNT', table.getn(FindPlanet.Get_All_Planets())) end\n",
+        false, "Seen = GlobalValue.Get('PLANET_COUNT')\nfunction Base_Definitions() end\nfunction main() end\n");
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy({})));
+    const auto snapshot = world.snapshot();
+    take(cpn::create_galactic_story_scheduler(*with_planets.content, config, false, players, [snapshot] { return snapshot; }));
+    expect(with_planets.content->scoring_notes().empty() && with_planets.content->initial_globals().contains("PLANET_COUNT"),
+        "WGEP-132: scoring mode start can inspect the loaded galaxy before plot startup");
+    auto seed = std::make_shared<std::map<std::string, auth::Value>>();
+    std::shared_ptr<const gc::GalacticSnapshot> attached;
+    auto deferred = take(cpn::create_galactic_story_scheduler(*with_planets.content, config, false, players,
+        [&attached] { return attached; }, {}, {}, seed));
+    attached = snapshot;
+    with_planets.content->evaluate_scoring_definitions(config, false, players, [&attached] { return attached; });
+    *seed = with_planets.content->initial_globals();
+    std::vector<std::string> notes;
+    take(cpn::start_galactic_story_scripts(deferred, *with_planets.content, notes, players.campaign_name));
+    expect(notes.empty() && seed->contains("PLANET_COUNT") && number_of(deferred, with_planets.content->entries()[0].instance, "Seen"),
+        "the deferred startup seed is evaluated after the galaxy attaches and before plots load");
+}
+
+// #9324: the scoring module lives in the campaign story scheduler as one resident instance (the engine calls its handlers by name for
+// the whole campaign: Reset_Tactical_Stats when an auto-resolve begins). Its globals persist across the calls, a call reads the registry
+// as it stands now, every command it issues (not only GlobalValue writes) reaches the service report, and the instance and its state
+// round-trip through a save of the scheduler, with no new clock barrier.
+void scoring_live_event(const std::filesystem::path& root) {
+    auth::SessionConfig config;
+    config.seed = 79; config.galactic_clock = true; config.tick_duration = {1, 30};
+    const std::string module =
+        "N = 0; Order = ''\n"
+        "function Base_Definitions() ServiceRate = 0; GlobalValue.Set(\"BASE_MARK\", 1); GlobalValue.Set(\"BASE_COUNT\", (GlobalValue.Get(\"BASE_COUNT\") or 0) + 1) end\n"
+        "function main() Order = Order .. 'M'; GlobalValue.Set(\"MAIN_MARK\", 1); while true do coroutine.yield(true) end end\n"
+        "function Other() Order = Order .. 'O'; GlobalValue.Set('OTHER_RAN', 1) end\n"
+        "function Game_Mode_Starting_Event(mode, map)\n"
+        "  Create_Thread('Other')\n"
+        "  if StringCompare(mode, \"GALACTIC\") then GlobalValue.Set(\"GAL_MARK\", 1); CampaignGame = 1 end\n"
+        "end\n"
+        "function Reset_Tactical_Stats() N = N + 1; GlobalValue.Set(\"RESET_COUNT\", N); GlobalValue.Set(\"RESET_OUT\", GlobalValue.Get(\"RESET_SRC\") + 1); GlobalValue.Set(\"RESET_GAL\", CampaignGame)\n"
+        "  if N == 2 then Letter_Box_In(0) end end\n";
+    const auto fixture = scoring_fixture(root, "live-event", std::string(scoring_constants), module);
+    cpn::GalacticStoryPlayers players;
+    players.campaign_name = "Test_Campaign";
+    auto source = std::make_shared<int>(4);
+    const auto make = [&] {
+        return take(cpn::create_galactic_story_scheduler(*fixture.content, config, false, players, {},
+            [source](const std::string& key) -> std::optional<auth::Value> {
+                if (key == "RESET_SRC") return auth::Value::number(eawr::script::numeric::LuaNumber(*source));
+                return std::nullopt;
+            }));
+    };
+    const eawr::sim::InlineExecutor executor;
+    const auto serve = [&](auth::ScriptScheduler& scripts) {
+        auth::ServiceOptions options; options.time_tick = scripts.completed_tick() + 1;
+        return take(scripts.service(executor, options));
+    };
+    using Writes = std::map<std::string, auth::Value>;
+    const auto writes = [](const auth::ServiceReport& report) {
+        Writes out;
+        for (const auto& command : report.commands)
+            if (command.verb == auth::global_value_command && command.arguments.size() == 2)
+                if (const auto* name = std::get_if<std::string>(&command.arguments[0].data)) out.insert_or_assign(*name, command.arguments[1]);
+        return out;
+    };
+    const auto number = [](const Writes& map, const char* key) -> std::optional<std::uint64_t> {
+        const auto found = map.find(key);
+        const auto* value = found == map.end() ? nullptr : std::get_if<eawr::script::numeric::LuaNumber>(&found->second.data);
+        return value ? std::optional(value->repr) : std::nullopt;
+    };
+    const auto lua = [](int value) { return eawr::script::numeric::LuaNumber(value).repr; };
+    std::uint64_t sequence = 0;
+    const auto call = [&](auth::ScriptScheduler& scripts, const char* event) {
+        take(cpn::submit_galactic_scoring_call(scripts, *fixture.content, event, {}, sequence));
+        return serve(scripts);
+    };
+    auto scripts = make();
+    expect(!fixture.content->initial_globals().contains("OTHER_RAN"),
+        "a thread created by mode start is not pumped in the definitions sandbox");
+    std::vector<std::string> notes;
+    take(cpn::start_galactic_story_scripts(scripts, *fixture.content, notes, players.campaign_name));
+    expect(notes.empty() && fixture.content->scoring_instance() != 0, "the scoring script starts as a resident instance of the story scheduler");
+    const auto started = writes(serve(scripts));
+    expect(number(started, "BASE_MARK") == lua(1) && number(started, "GAL_MARK") == lua(1)
+        && number(started, "MAIN_MARK") == lua(1) && number(started, "BASE_COUNT") == lua(1)
+        && number(started, "OTHER_RAN") == lua(1),
+        "its definitions, Galactic mode start and main run in the campaign's own scheduler");
+    const auto slots = take(scripts.thread_slots(fixture.content->scoring_instance()));
+    expect(std::any_of(slots.begin(), slots.end(), [](bool live) { return live; }), "the scoring main remains live");
+    const auto order = take(scripts.read_global(fixture.content->scoring_instance(), "Order"));
+    expect(order && std::get_if<std::string>(&order->data) && *std::get_if<std::string>(&order->data) == "MO",
+        "the scoring main thread is created before threads from mode start");
+    const auto first = writes(call(scripts, "Reset_Tactical_Stats"));
+    *source = 10;
+    const auto saved = take(scripts.save());
+    const auto clock = scripts.completed_tick();
+    const auto second_report = call(scripts, "Reset_Tactical_Stats");
+    const auto second = writes(second_report);
+    expect(first.size() == 3 && number(first, "RESET_COUNT") == lua(1) && number(first, "RESET_OUT") == lua(5)
+        && second.size() == 3 && number(second, "RESET_COUNT") == lua(2) && number(second, "RESET_OUT") == lua(11),
+        "the reset runs on the one live instance: its globals persist across calls and it reads the registry at each call");
+    expect(number(first, "RESET_GAL") == lua(1), "the reset sees the state the module built at the Galactic mode start");
+    expect(std::any_of(second_report.commands.begin(), second_report.commands.end(), [](const auto& command) {
+        return command.verb != auth::global_value_command; }), "a command of the reset that is not a GlobalValue write reaches the service report");
+    expect(writes(call(scripts, "No_Such_Handler")).empty(), "a handler the module does not define writes nothing");
+    expect(number(writes(call(scripts, "Reset_Tactical_Stats")), "RESET_COUNT") == lua(3), "and the instance is still alive after it");
+
+    // A save taken after the first reset, restored into a scheduler made the same way: the second reset counts on from the saved state.
+    auto restored = make();
+    take(restored.load(saved));
+    expect(restored.completed_tick() == clock, "restoring the scoring instance moves no clock barrier");
+    sequence = 0;
+    take(cpn::submit_galactic_scoring_call(restored, *fixture.content, "Reset_Tactical_Stats", {}, sequence));
+    const auto again = writes(serve(restored));
+    expect(number(again, "RESET_COUNT") == lua(2) && number(again, "RESET_OUT") == lua(11),
+        "a reset after a save and restore continues the saved scoring state (1, save, restore, 2)");
+
+    // A save taken with the reset queued and not yet served (mid-solve): the restored instance runs it once, never twice.
+    take(cpn::submit_galactic_scoring_call(scripts, *fixture.content, "Reset_Tactical_Stats", {}, sequence));
+    const auto pending = take(scripts.save());
+    expect(number(writes(serve(scripts)), "RESET_COUNT") == lua(4), "the queued reset runs in the next service of the original scheduler");
+    auto resumed = make();
+    take(resumed.load(pending));
+    expect(number(writes(serve(resumed)), "RESET_COUNT") == lua(4), "a save with the reset pending, restored, runs it once");
+    expect(writes(serve(resumed)).empty(), "and the next service runs no second reset");
+}
+
+// #9324 (review r3): a campaign that names a scoring script but no plot Lua still loads, creates the story scheduler, starts the
+// scoring instance and runs the reset: 1 then 2.
+void scoring_only_campaign(const std::filesystem::path& root) {
+    auth::SessionConfig config;
+    config.seed = 80; config.galactic_clock = true; config.tick_duration = {1, 30};
+    const std::string module =
+        "N = 0\n"
+        "function Base_Definitions() ServiceRate = 0 end\n"
+        "function main() while true do coroutine.yield(true) end end\n"
+        "function Reset_Tactical_Stats() N = N + 1; GlobalValue.Set(\"RESET_COUNT\", N) end\n";
+    const auto fixture = scoring_fixture(root, "scoring-only", std::string(scoring_constants), module, true, {}, false);
+    expect(fixture.subs.empty() && fixture.content->entries().empty() && fixture.content->runs_scripts()
+        && fixture.content->scoring_instance() != 0, "a scoring module with no plot Lua is still pinned and has its instance");
+    cpn::GalacticStoryPlayers players;
+    players.campaign_name = "Test_Campaign";
+    auto scripts = take(cpn::create_galactic_story_scheduler(*fixture.content, config, false, players));
+    std::vector<std::string> notes;
+    take(cpn::start_galactic_story_scripts(scripts, *fixture.content, notes, players.campaign_name));
+    const eawr::sim::InlineExecutor executor;
+    const auto serve = [&] {
+        auth::ServiceOptions options; options.time_tick = scripts.completed_tick() + 1;
+        return take(scripts.service(executor, options));
+    };
+    serve();
+    std::uint64_t sequence = 0;
+    const auto count = [&] {
+        take(cpn::submit_galactic_scoring_call(scripts, *fixture.content, "Reset_Tactical_Stats", {}, sequence));
+        const auto report = serve();
+        for (const auto& command : report.commands)
+            if (command.verb == auth::global_value_command && command.arguments.size() == 2)
+                if (const auto* n = std::get_if<eawr::script::numeric::LuaNumber>(&command.arguments[1].data)) return n->repr;
+        return std::uint64_t{};
+    };
+    const auto one = count();
+    const auto two = count();
+    expect(notes.empty() && one == eawr::script::numeric::LuaNumber(1).repr && two == eawr::script::numeric::LuaNumber(2).repr,
+        "a campaign with a scoring script and no plot Lua runs the reset on its resident instance: 1 then 2");
 }
 
 void scoring_definitions(const std::filesystem::path& root) {
@@ -663,7 +830,8 @@ void scoring_definitions(const std::filesystem::path& root) {
     expect(nil_global(scripts, instance, "Leak") && nil_global(scripts, instance, "LeakSibling"),
         "the scoring module's own globals and the modules it required stay out of the plot's environment");
     const auto running = scripts.instances();
-    expect(running == std::vector<std::uint64_t>{instance}, "the scoring module has no instance in the story scheduler");
+    expect(running == std::vector<std::uint64_t>{content->scoring_instance(), instance},
+        "the scoring module is one resident instance of the story scheduler (#9324), next to the plot's");
 
     // A value the registry already holds replaces the definitions' starting value.
     auto replaced = run(inline_executor, [](const std::string& key) -> std::optional<auth::Value> {
@@ -1557,6 +1725,49 @@ struct SpawnHost final : auth::ImmediateEffectHost {
     eawr::core::Result<void> publish(std::unique_ptr<auth::ImmediateEffectState>) override { return eawr::core::Result<void>::success(); }
 };
 
+void object_global_values(const std::filesystem::path& root) {
+    const auto data = root / "object_globals" / "loose";
+    std::filesystem::remove_all(root / "object_globals");
+    write(data / "scripts" / "gameobject" / "globals.lua", R"LUA(
+function Base_Definitions() ServiceRate = 0 end
+function main()
+    Seen = GlobalValue.Get('story_probe') == 17
+    GlobalValue.Set('object_probe', 42)
+    Done = GlobalValue.Get('object_probe') == 42
+    coroutine.yield(true)
+end
+)LUA");
+    eawr::vfs::MountSpec mount; mount.layer_id = "object-globals"; mount.data_root = data;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const std::vector<std::pair<eawr::sim::galactic::TypeId, std::string>> types{{7, "Globals"}};
+    const auto content = take(cpn::GalacticObjectScripts::load(files, types));
+    auth::SessionConfig config; config.galactic_clock = true;
+    auto scripts = take(content->create_scheduler(config));
+    take(cpn::register_galactic_object_bindings(scripts, {}, {}, [](const std::string& key) -> std::optional<auth::Value> {
+        if (key == "story_probe") return auth::Value::number(eawr::script::numeric::LuaNumber(17));
+        return std::nullopt;
+    }));
+    eawr::sim::galactic::CensusObject object{}; object.id = 40; object.original_type = object.current_type = 7;
+    const eawr::sim::InlineExecutor executor;
+    take(content->reconcile(scripts, std::vector{object}, executor));
+    auto first = take(content->service(scripts, 1, executor));
+    auto second = take(content->service(scripts, 2, executor));
+    const auto instances = scripts.instances();
+    if (std::find(instances.begin(), instances.end(), (std::uint64_t{1} << 40) + 40) == instances.end()) {
+        std::string faults;
+        for (const auto& diagnostic : first.diagnostics) faults += " [" + diagnostic.message + "]";
+        for (const auto& diagnostic : second.diagnostics) faults += " [" + diagnostic.message + "]";
+        expect(false, "object GlobalValue script retired:" + faults);
+        return;
+    }
+    const auto done = take(scripts.read_global((std::uint64_t{1} << 40) + 40, "Done"));
+    const auto seen = take(scripts.read_global((std::uint64_t{1} << 40) + 40, "Seen"));
+    expect(first.diagnostics.empty() && second.diagnostics.empty() && done && std::get_if<bool>(&done->data)
+        && *std::get_if<bool>(&done->data), "object scripts can write and read their staged GlobalValue");
+    expect(seen && std::get_if<bool>(&seen->data) && *std::get_if<bool>(&seen->data),
+        "object scripts can read the campaign registry");
+}
+
 void object_registration_order(const std::filesystem::path& root) {
     const auto data = root / "registration" / "loose";
     std::filesystem::remove_all(root / "registration");
@@ -2044,6 +2255,18 @@ end
         take(scripts.service(eawr::sim::InlineExecutor{}, options));
         expect(content->entries().size() == 3 && scripts.instances().size() == 3, "all three story instances load and run under the story-sized bound");
     }
+    {
+        const auto fixture = scoring_fixture(root, "scope_scorer", std::string(scoring_constants),
+            "function Base_Definitions() end\nfunction main() while true do coroutine.yield(true) end end\n",
+            false, "function Base_Definitions() end\nfunction main() end\n");
+        auto scripts = take(cpn::create_galactic_story_scheduler(*fixture.content, story_config(4242), true, spawn_roster()));
+        std::vector<std::string> notes;
+        take(cpn::start_galactic_story_scripts(scripts, *fixture.content, notes));
+        const auto bound = scripts.set_immediate_effect_host(std::make_shared<SpawnHost>(std::make_shared<SpawnLog>()),
+            fixture.content->immediate_instance_limit());
+        expect(bound && scripts.instances().size() == 2 && fixture.content->immediate_instance_limit() == 2,
+            "the ordered story bound includes the resident scorer and its plot instance");
+    }
 
     // RGC-176 error paths: nothing is created, the script ends with a named diagnostic.
     const std::vector<std::pair<std::string, std::string>> refusals{
@@ -2111,6 +2334,54 @@ end
 }
 // GA-08..13: a scripted start (a mod's starting forces) walks every planet, reads its owner and the owner's faction, asks
 // perception equations about it and spawns by combat rating. Synthetic names and values only.
+// The scoring module is a resident instance of the story scheduler, so a planet's Get_Type().Get_Name() made from its Galactic mode start
+// (stock-style mod scoring scripts build their active-planet table that way) is answered by the same bindings as the plot's.
+void scoring_planet_type(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 3;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const std::shared_ptr<const gc::GalacticSnapshot> published = world.snapshot();
+    std::vector<gc::PlanetId> ids;
+    for (const auto& row : published->planets()) ids.push_back(row.id);
+    std::sort(ids.begin(), ids.end());
+    const std::string module =
+        "function Game_Mode_Starting_Event(mode, map)\n"
+        "  local planets = FindPlanet.Get_All_Planets()\n"
+        "  GlobalValue.Set(\"SCORING_PLANET\", planets[1].Get_Type().Get_Name())\n"
+        "  GlobalValue.Set(\"SCORING_CATEGORY\", planets[1].Is_Category(\"Corvette\"))\n"
+        "end\n";
+    const auto fixture = scoring_fixture(root, "planet-type", std::string(scoring_constants), module, true, {}, false);
+    expect(fixture.content->uses_object_query(), "scoring-only Is_Category requests the object vocabulary");
+    cpn::GalacticStoryPlayers players;
+    cpn::GalacticObjectQueryCatalog catalog;
+    catalog.categories.emplace("CORVETTE", 4);
+    catalog.types.emplace(95, cpn::GalacticObjectQueryType{95, "Scoring_Planet", 4, 0, true});
+    players.object_query_catalog = std::make_shared<const cpn::GalacticObjectQueryCatalog>(std::move(catalog));
+    players.campaign_name = "Test_Campaign";
+    for (const auto id : ids) players.planet_types.emplace(id, std::pair<std::string, gc::TypeId>{"Scoring_Planet", 95});
+    auth::SessionConfig config;
+    config.seed = 79; config.galactic_clock = true; config.tick_duration = {1, 30};
+    auto scripts = take(cpn::create_galactic_story_scheduler(*fixture.content, config, false, players, [published] { return published; }));
+    std::vector<std::string> notes;
+    take(cpn::start_galactic_story_scripts(scripts, *fixture.content, notes, players.campaign_name));
+    auth::ServiceOptions options; options.time_tick = scripts.completed_tick() + 1;
+    const auto report = take(scripts.service(eawr::sim::InlineExecutor{}, options));
+    std::string seen;
+    bool category_seen = false;
+    for (const auto& command : report.commands)
+        if (command.verb == auth::global_value_command && command.arguments.size() == 2)
+            if (const auto* name = std::get_if<std::string>(&command.arguments[0].data); name && *name == "SCORING_CATEGORY")
+                if (const auto* value = std::get_if<bool>(&command.arguments[1].data)) category_seen = *value;
+    expect(category_seen, "the scoring-only module reads the planet type category mask");
+    for (const auto& command : report.commands)
+        if (command.verb == auth::global_value_command && command.arguments.size() == 2)
+            if (const auto* name = std::get_if<std::string>(&command.arguments[0].data); name && *name == "SCORING_PLANET")
+                if (const auto* value = std::get_if<std::string>(&command.arguments[1].data)) seen = *value;
+    std::string noted;
+    for (const auto& note : notes) noted += " [" + note + "]";
+    expect(seen == "SCORING_PLANET", "the scoring instance reads a planet's type name through Get_Type().Get_Name() (saw '" + seen + "', notes:" + noted + ")");
+}
+
 void story_world_reads(const std::filesystem::path& root) {
     namespace gc = eawr::sim::galactic;
     using Number = eawr::script::numeric::LuaNumber;
@@ -2134,6 +2405,8 @@ void story_world_reads(const std::filesystem::path& root) {
     write(data / "xml" / "ai" / "perceptualequations" / "probe.xml", "<?xml version=\"1.0\" ?>\n<Equations>\n"
         "\t<Probe_Wealthy>\n\t\tVariable_Target.BaseIncome > 0.5\n\t</Probe_Wealthy>\n"
         "\t<Probe_Surface>\n\t\tVariable_Target.IsSurfaceAccessible\n\t</Probe_Surface>\n"
+        "\t<Probe_Age>\n\t\tGame.Age\n\t</Probe_Age>\n"
+        "\t<Probe_MaxStarbase>\n\t\tVariable_Target.MaxStarbaseLevelUnnormalized\n\t</Probe_MaxStarbase>\n"
         // WGA-288: the player's own original identities, a requested count, a complete-only flag and a type nothing carries.
         "\t<Probe_Has>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"Probe_Ship\", Parameter_Only_Consider_Complete = 1.0})\n\t</Probe_Has>\n"
         "\t<Probe_Has_Two>\n\t\t(Variable_Self.HasUnit {Parameter_Type = \"Probe_Ship\", Parameter_Count = 2})\n\t</Probe_Has_Two>\n"
@@ -2148,9 +2421,21 @@ void story_world_reads(const std::filesystem::path& root) {
     players.players[1].neutral = true;
     players.types = {{"Probe_Ship", 70}};
     players.type_combat_ratings.emplace(70, Number(125));
+    // Planet type identities: two planets of one authored type, the third of another (the identities Find_Object_Type answers).
+    players.planet_types.emplace(ids[0], std::pair<std::string, gc::TypeId>{"Probe_Planet", 91});
+    players.planet_types.emplace(ids[1], std::pair<std::string, gc::TypeId>{"Probe_Planet", 91});
+    if (ids.size() > 2) players.planet_types.emplace(ids[2], std::pair<std::string, gc::TypeId>{"Other_Planet", 92});
     players.planet_base_income.emplace(ids[0], Number::from_repr(std::bit_cast<std::uint64_t>(0.75)));
     players.planet_base_income.emplace(ids[1], Number::from_repr(std::bit_cast<std::uint64_t>(0.25)));
     players.perception = take(cpn::GalacticObjectPerception::load(files));
+    {
+        cpn::GalacticObjectQueryCatalog vocabulary;
+        vocabulary.types.emplace(70, cpn::GalacticObjectQueryType{70, "PROBE_SHIP", 4, 0});
+        vocabulary.types.emplace(91, cpn::GalacticObjectQueryType{91, "PROBE_PLANET", 8, 0, true});
+        vocabulary.names = {{"PROBE_SHIP", 70}};
+        vocabulary.categories = {{"CORVETTE", 4}, {"FRIGATE", 8}};
+        players.object_query_catalog = std::make_shared<const cpn::GalacticObjectQueryCatalog>(std::move(vocabulary));
+    }
     const std::string body = R"LUA(
 function main()
     local planets = FindPlanet.Get_All_Planets()
@@ -2163,6 +2448,19 @@ function main()
     IndigoNeutral = Find_Player("Indigo").Is_Neutral()
     CopperNeutral = Find_Player("Copper").Is_Neutral()
     local ship = Find_First_Object("Probe_Ship")
+    PlanetTypeName = planets[1].Get_Type().Get_Name()
+    PlanetTypeIsLookup = planets[1].Get_Type() == Find_Object_Type("Probe_Planet") and planets[2].Get_Type() == planets[1].Get_Type()
+    ShipTypeName = ship.Get_Type().Get_Name()
+    OwnerId = owner.Get_ID()
+    Game_Message("TEXT_STORY_PROBE")
+    BadMessageFails = not pcall(Game_Message)
+    PlanetFrigate = planets[1].Is_Category("Frigate") and not planets[1].Is_Category("Corvette")
+    ShipCorvette = ship.Is_Category("Corvette")
+    ShipUnion = ship.Is_Category("Frigate | corvette")
+    ShipNotFrigate = not ship.Is_Category("Frigate")
+    UnknownCategoryFails = not pcall(ship.Is_Category, "No_Such_Category")
+    ShipLocationIsFirst = ship.Get_Planet_Location() == planets[1]
+    PlanetLocationNone = planets[1].Get_Planet_Location() == nil
     ShipOwnerIndigo = ship.Get_Owner() == Find_Player("Indigo")
     Rating = Find_Object_Type("Probe_Ship").Get_Combat_Rating()
     Wealthy = EvaluatePerception("Probe_Wealthy", owner, planets[1])
@@ -2187,6 +2485,11 @@ function main()
     Done = true
 end
 )LUA";
+    const auto text_of = [](auto& run, std::string_view name) {
+        const auto value = take(run.scripts.read_global(run.instance, name));
+        const auto* text = value ? std::get_if<std::string>(&value->data) : nullptr;
+        return text ? *text : std::string{};
+    };
     std::string reference;
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -2199,6 +2502,16 @@ end
         expect(text && std::get<std::string>(text->data) == expected && flag_global(run, "OwnerIsLookup"),
             "a planet's Get_Owner is its owner and Get_Faction_Name is the upper-case faction identifier (GA-09, GA-10)");
         expect(flag_global(run, "IndigoNeutral") && !flag_global(run, "CopperNeutral"), "Is_Neutral follows the faction flag (GA-10)");
+        expect(text_of(run, "PlanetTypeName") == "PROBE_PLANET" && flag_global(run, "PlanetTypeIsLookup") && text_of(run, "ShipTypeName") == "PROBE_SHIP",
+            "Get_Type answers a planet's original type and a unit's, the wrapper Find_Object_Type returns, and its Get_Name the stored upper-case type name (WGA-312, RGC-30)");
+        expect(flag_global(run, "PlanetFrigate"), "planet Is_Category uses its authored type mask");
+        expect(flag_global(run, "ShipCorvette") && flag_global(run, "ShipUnion") && flag_global(run, "ShipNotFrigate")
+                && flag_global(run, "UnknownCategoryFails"),
+            "Is_Category tests the named category union against the unit's type and refuses an unknown name (EX-56)");
+        expect((integer_global(run, "OwnerId") == 1 || integer_global(run, "OwnerId") == 2) && flag_global(run, "BadMessageFails"),
+            "Player.Get_ID answers the player's identity and Game_Message takes exactly one text key");
+        expect(flag_global(run, "ShipLocationIsFirst") && flag_global(run, "PlanetLocationNone"),
+            "Get_Planet_Location answers the planet a unit is at and nothing for a planet (GA-06)");
         expect(flag_global(run, "ShipOwnerIndigo"), "a unit's Get_Owner is the unit's owner (GA-09)");
         expect(integer_global(run, "Rating") == 125, "Get_Combat_Rating answers the type's combat power metric (GA-12)");
         expect(integer_global(run, "Wealthy") == 1 && integer_global(run, "Poor") == 0 && integer_global(run, "ViaShip") == 1,
@@ -2212,6 +2525,28 @@ end
         const auto hash = take(run.scripts.state_hash());
         if (reference.empty()) reference = hash;
         expect(hash == reference, "story world reads agree across worker counts");
+    }
+    gc::GalacticClock clock; clock.galactic_frame = 90;
+    gc::ProductionSetup production; gc::PlanetProduction planet; planet.planet = ids.front(); planet.maximum_space_level = 4;
+    production.planets.push_back(planet);
+    const auto timed = std::make_shared<gc::GalacticSnapshot>(90, clock,
+        std::vector<gc::GalacticPlayer>(base->players().begin(), base->players().end()),
+        std::vector<gc::Planet>(base->planets().begin(), base->planets().end()), std::vector<gc::Route>{},
+        std::vector<gc::Fleet>{}, std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, nullptr,
+        std::nullopt, std::vector<gc::Seat>{}, std::nullopt, production);
+    players.logical_fps = 60;
+    const std::string timing = R"LUA(
+function main()
+    local owner = Find_Player("Copper")
+    Age = EvaluatePerception("Probe_Age", owner)
+    Maximum = EvaluatePerception("Probe_MaxStarbase", owner, FindPlanet.Get_All_Planets()[1])
+end
+)LUA";
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "timing_" + std::to_string(workers), timing, false, 4242, executor, players, [&] { return timed; });
+        expect(number_global(run, "Age") == Number::from_repr(std::bit_cast<std::uint64_t>(1.5)) && integer_global(run, "Maximum") == 4,
+            "story perception exposes the galactic clock and the target's current station cap");
     }
 }
 
@@ -2338,6 +2673,31 @@ end
         if (reference.empty()) reference = hash;
         expect(hash == reference, "Give_Money and Despawn scripts agree across worker counts");
     }
+    // #9552: the original applies an engine call when it is made, so a Lua error later in the same resume leaves the
+    // earlier calls applied (retail Lua console check: Give_Money then error() kept the credits, Despawn then error()
+    // kept the removal). Only the failing call itself, here a Give_Money with a bad argument, stages nothing.
+    std::string kept_reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto log = std::make_shared<SpawnLog>();
+        auto run = run_spawn(root, "money_error_" + std::to_string(workers), R"LUA(
+function main()
+    local player = Find_Player("Copper")
+    player.Give_Money(250)
+    local list = Spawn_Unit(Find_Object_Type("Hero_Probe"), FindPlanet("Planet_Probe"), player)
+    list[1].Despawn()
+    player.Give_Money("five")
+    Done = true
+end
+)LUA", log, executor);
+        expect(!run.first.diagnostics.empty() && !flag_global(run, "Done"), "the bad Give_Money ends the resume with a diagnostic");
+        expect(log->actions == (std::vector<std::string>{"galactic.give_money:2/1", "galactic.spawn_unit:2/1:1/9:3/70",
+            "galactic.object_despawn:1/500"}),
+            "calls made before the error stay applied, in script order; the failing call stages nothing");
+        const auto hash = take(run.scripts.state_hash());
+        if (kept_reference.empty()) kept_reference = hash;
+        expect(hash == kept_reference, "an error after engine calls agrees across worker counts");
+    }
     // Bad arguments are named faults of that thread and ask the world for nothing.
     auto bad_log = std::make_shared<SpawnLog>();
     auto bad = run_spawn(root, "money_bad", R"LUA(
@@ -2369,6 +2729,24 @@ end
     expect(take(cpn::GalacticStoryScripts::load(files, plots))->uses_immediate_effects(),
         "a story naming Give_Money asks for the ordered native service");
 }
+void story_long_finite_pump(const std::filesystem::path& root) {
+    const std::string body = R"LUA(
+function main()
+    local total = 0
+    for i = 1, 2000000 do total = total + i end
+    Done = total > 0
+end
+)LUA";
+    std::string reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "long_" + std::to_string(workers), body, false, 4242, executor, {}, {});
+        expect(run.first.diagnostics.empty() && flag_global(run, "Done"), "a long finite story pump completes without retirement");
+        const auto hash = take(run.scripts.state_hash());
+        if (reference.empty()) reference = hash;
+        expect(hash == reference, "the long finite story pump agrees across worker counts");
+    }
+}
 } // namespace
 
 int case_galactic_story_script_host_tests(int argc, char** argv) {
@@ -2380,6 +2758,8 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         pending_call_checkpoint(root);
         scoring_definitions(root / "scoring");
         scoring_mode_start(root / "scoring-mode");
+        scoring_live_event(root / "scoring-live");
+        scoring_only_campaign(root / "scoring-only");
         scoring_restore(root / "scoring-restore");
         distribution_draw_bits(root / "random");
         distribution_contract(root / "random");
@@ -2395,16 +2775,19 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         advisor_hints_stub(root / "hints");
         spawn_bindings(root / "spawn");
         story_world_reads(root / "world-reads");
+        scoring_planet_type(root / "scoring-planet");
         thread_and_fleet_assembly(root / "assemble");
         story_money_and_despawn(root / "money");
         object_binding_primitives();
         object_perception_unavailable();
         object_sale_bindings();
+        object_global_values(root);
         object_registration_order(root);
         object_script_error_message(root);
         object_start_time_bindings(root);
         unplaced_type_identities();
         attached_object_calls_native(root / "attached-object");
+        story_long_finite_pump(root / "long-finite");
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

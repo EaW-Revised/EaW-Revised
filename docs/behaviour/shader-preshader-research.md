@@ -110,6 +110,8 @@ expression produced; the compiler lowers composite expressions to these, which i
 | 1, 0x090 | cosine | the same |
 | 2, 0x000 | minimum | `saturate` is `max(0, x)` then `min(1, .)`, both with a scalar literal first |
 | 2, 0x010 | maximum | `abs` is negate then maximum; `saturate` starts with it |
+| 2, 0x020 | less | effect-level state expressions only: `a < b` is 1.0 or 0.0; `s > t` swaps the sources (state recorded in preshader_oracle_state_cases.inc) |
+| 2, 0x030 | greater or equal | the same: `s >= t`, and `s <= t` swapped; `==` and `!=` are negate, add, multiply, negate then this word or 0x020 |
 | 2, 0x040 | add | `a + b` |
 | 2, 0x050 | multiply | `a * b` |
 | 3, 0x000 | select | per component, `result = source0 >= 0 ? source1 : source2`; `min(a,b)`, `max(a,b)` and `(s > t) ? a : b` are `d = a - b` (or `t - s`) then select |
@@ -120,7 +122,7 @@ Every stock word (13 distinct) is in the table: `0xA0500001`, `0xA0500002`, `0xA
 `0x20400003`, `0x20400004` (add), `0x50000003`, `0x50000004` (dot). This corrects the first draft of this note, which read
 `0x1070` as a sine and `0x5000` as an unknown three-operand word.
 
-Not measured, therefore refused: any other operation number, ceil, sign, comparison words, matrix-register words other than
+Not measured, therefore refused: any other operation number, ceil, sign, matrix-register words other than
 through dot, integer or boolean preshader inputs, relative addressing. `ddx` and the like never occur in a preshader.
 
 Doubles throughout; `fraction` is `x - floor(x)` and `select` tests `>= 0`. Whether the original runtime rounds a
@@ -140,13 +142,14 @@ transcendental the same way as the C library is unverified; the rig comparison b
 4. `update` fills the uniforms, then runs each preshader and overwrites the written elements; a non-finite input or result
    refuses and invalidates the output.
 
-## SH-PRE-08 What is still to prove
+## SH-PRE-08 Comparison with the original runtime
 
-Parsing and arithmetic are tested on invented words (and a few stock words) in `preshader_tests`/`evaluation_tests`. Still open,
-one rig measurement each, not code: (a) the same expression evaluated by the original effect runtime against our result for a
-few parameter sets including negative, zero and large values, for the stock grass, heat and shadow-volume effects; (b) the
-mod effects, which the mod probe (`preshader_programs` per effect) counts and which may carry words outside the table.
-
-## Open questions for the owner
-
-None.
+(a) Done. The system effect runtime (`d3dx9_43.dll`, Direct3D 9 hardware device, run on a debug-build host's console desktop with
+`tools/rig/Invoke-RigConsoleScript.ps1`; `tests/presentation/renderer/preshader_oracle_cases.py`) evaluated 31 invented parameter-only
+expressions for 5 parameter sets each (negative, zero, large and small values; 155 cases). The effect bytes, the parameters and the
+runtime's resulting constants are recorded in `tests/presentation/shader_runtime/preshader_oracle_cases.inc` and
+`preshader_oracle_tests.cpp` runs `shader_preshader` on the same bytes and values. All cases agree within 4 float ulps except one
+finding, now fixed: the reciprocal square root (word `0x1070`) reads the magnitude of its source (`rsq(-3.5)` is `1/sqrt(3.5)`), where
+the first evaluator returned NaN. The stock grass, heat and shadow-volume effects are made of the same 13 words (SH-PRE-06), so the
+table above covers them; they were not run as whole effects. (b) The mod effects, which the mod probe (`preshader_programs` per
+effect) counts and which may carry words outside the table, are still open.

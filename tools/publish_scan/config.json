@@ -1309,9 +1309,9 @@
       "tools/revised_icon/revised.ico": "08b633fbee4fd8e09df772dc30f15783bf3babfacd98a524fac3dcdd486b4d9e"
     },
     "binary_allowlist": {
-      "tests/fidelity/fixtures/S-15-duel-damage.eawr-replay": "306f2d6a098d33e5beb5bf1ecf4cf0aba5ef249b4e26b084eccc7145092840aa",
-      "tests/fidelity/fixtures/S-28-squadron-vs-capital.eawr-replay": "221d515b2e32b3bcb730d763667ef47e912b7ace0e3033d9746c7b628f9f3509",
-      "tests/fidelity/fixtures/S-51-mc80-ion-drains-tartan.eawr-replay": "ea64c6cf1c80174dded39d34e6c4ba550ad915c4b104f3da79dfd4fadefaee43",
+      "tests/fidelity/fixtures/S-15-duel-damage.eawr-replay": "eac2a26bc3a70673699470bb13b94deb2842c5e276058df4a220a89c54f95476",
+      "tests/fidelity/fixtures/S-28-squadron-vs-capital.eawr-replay": "0c6c77161a8ae56bbe09f3d9517c8ecb362b5394785c3e342d408bbb76ad4c24",
+      "tests/fidelity/fixtures/S-51-mc80-ion-drains-tartan.eawr-replay": "a0d16bd5596c5b725eb72f145630d7f0626c8edad81258f9cb5af7f88743043a",
       "tests/fog/fixtures/fog-stub-v1-one-cell.eawr-fog": "a3f3015681fac46bb56f8fd5270c46bf29e7f090559a6d6d2f8e7c29246f9b27",
       "tests/fog/fixtures/fog-stub-v1-zero-tick.eawr-fog": "34a86fcc4b9bc2a39556d8aa249355c5df37e9955a3bda7e983c10bb5e53664b",
       "tests/fog/fixtures/fog-stub-v1.eawr-fog": "259541928e1855e91b084d6743fbde1f579851cd41b81199f440f1881c0a9c58",
@@ -1382,7 +1382,7 @@
       "tests/replay/fixtures/tactical-visibility-frame-6.eawr-replay": "8bc3d6aa2d789702fde9af586071cb36a06ff28f0d679907b3eba9219f85668a",
       "tests/replay/fixtures/tactical-visibility-frame-7.eawr-replay": "74a4215f28f015cae40e791baf58d3be76efb3ba2125ac588e57126d24d7c9c4",
       "tests/replay/fixtures/zero-tick-v1.eawr-replay": "f92cda7a6f86d6a321a1f0a8858b35318959d54b6f35a6457f353d0dbeab9345",
-      "tests/skirmish/fixtures/m2-start.eawr-replay": "fc54531719dab9545b9c05769ea2180c66eef8110503e74bfc66dcabe1c514ad",
+      "tests/skirmish/fixtures/m2-start.eawr-replay": "a7f88ae18855d006c3cfa6e16635b0e124e62335a6162f628997ae0374dd056e",
       "tests/skirmish/fixtures/saves/tactical-v2-host.eawr-ckp": "9b58532c4b54b3f7dabdb0433e05ef2a5d6e28da9d65f134b84bf421a9d10961",
       "third_party/lua/test/life.lua": "8b6d100472572d4baf4ff06901077aad24d98336cdf7500871f07a486c7a25d2",
       "tests/galactic/fixtures/control-corpus/political-conquest.eawr-gcreplay": "af1f89149f0d644baac5b0c1a652dc30259c80a0736c5499c2001fb7acbc0328",
@@ -1397,10 +1397,10 @@
       "tests/galactic/fixtures/production-corpus/queues-basic.eawr-gcreplay": "f7edc43e602f15368498e1108cbfba6730305512f04d83be101ff6146333ed25",
       "tests/galactic/fixtures/production-corpus/queues-orbit.eawr-gcreplay": "947e3c19fb862d33c581297d9777e9831bba7f265e4035a968bbc2f5ede42b91",
       "tests/galactic/fixtures/production-corpus/queues-paygo.eawr-gcreplay": "f76114b2d69be137de3a7804b695d4e50f357e332c192dd2d371d2181d8a74b9",
-      "tests/skirmish/fixtures/installed/banked-hardpoints.eawr-replay": "2c3792a6a378d91dc10bcee09d79be986d65f7f0b085ebcd12f20d1c64ec37fc",
-      "tests/skirmish/fixtures/installed/carrier-waypoints.eawr-replay": "2c7904b105f6def3190b770b2d9ad93ae79469956f04bbea6b6cdd368d8cd3bd",
-      "tests/skirmish/fixtures/installed/leech-shields.eawr-replay": "d1e3fd9f382a4444a562d44d9a35475ac3a046b34a49201e1c4882ccaff1f6da",
-      "tests/skirmish/fixtures/installed/special-blast.eawr-replay": "885703c32cbe03272ed27626f743b3f09b463065b80302af80781440181e45a2"
+      "tests/skirmish/fixtures/installed/banked-hardpoints.eawr-replay": "b71927721416d5f72d0b4c098211a762dc5bcd6efe84488ab196e0a6c09b26f6",
+      "tests/skirmish/fixtures/installed/carrier-waypoints.eawr-replay": "8bedbb4b1a2b1f15d4d8a5e6e6f248839ade45320209281a424257aa38d2eb6c",
+      "tests/skirmish/fixtures/installed/leech-shields.eawr-replay": "72d580f94dae4b43d20d5e30b8e51d5da1de967471c9dbf21c94de8d3b25d80b",
+      "tests/skirmish/fixtures/installed/special-blast.eawr-replay": "f9760251abecdd0ca6479a402a9775f052e80386346dca2ea553103a688531fa"
     },
     "image_allowlist_origins": {
       "third_party/lua/doc/logo.gif": "Unmodified upstream Lua 5.0.2 distribution artwork; Lua logo from https://www.lua.org/ftp/lua-5.0.2.tar.gz (see third_party/lua/COPYRIGHT).",

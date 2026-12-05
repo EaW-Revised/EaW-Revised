@@ -7,6 +7,7 @@
 #include "eawr/presentation/camera/tsw_camera.hpp"
 #include "eawr/presentation/camera/retreat_flight.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
+#include "eawr/presentation/ui/compact_player_roster.hpp"
 #include "eawr/sim/tactical/retreat.hpp"
 #include "attract_camera.hpp"
 #include "battlecam_auto_fov.hpp"
@@ -124,9 +125,10 @@ struct MapMode::State final {
     // #82: the local player's selection and orders on the live session; declared after the
     // session, the population and the space view, so it goes first.
     std::unique_ptr<BattleInput> battle;
-    // The multiplayer roster's detail panel: toggled by each new TOGGLE_PLAYER_LIST press (display only, never saved).
-    bool roster_panel_open{};
+    // Hidden, full, then compact on successive player-list key presses.
+    presentation::ui::PlayerRosterView roster_display_state{presentation::ui::PlayerRosterView::hidden};
     std::uint64_t roster_presses_seen{};
+    std::vector<std::optional<std::array<std::uint8_t, 3>>> battle_chat_colours;
     bool story_controls_locked{};
     // #80: the live battle's shots, hits and explosions; released with the population, declared
     // after the session it reads.
@@ -500,6 +502,10 @@ struct MapMode::State final {
     std::vector<std::pair<std::string, double>> minimap_height_units;
     std::map<sim::tactical::TypeId, std::string> minimap_type_names;
     std::map<sim::tactical::TypeId, std::array<double, 3>> minimap_hazard_sizes;
+    std::vector<presentation::ui::MinimapBackground> minimap_backgrounds;
+    std::optional<FixedCamera> minimap_background_camera;
+    std::array<double, 3> minimap_background_reference{};
+    void collect_minimap_background(const scene::Placement&, const assets::Model&, const assets::Map&, const FixedCamera&);
 
     std::string profile;
     std::vector<std::string> layers;

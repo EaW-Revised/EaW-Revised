@@ -44,7 +44,7 @@ class MpRosterContracts(unittest.TestCase):
 
     def test_the_roster_follows_the_interface_switch_and_takes_no_input(self):
         hud = read("apps/viewer/src/map_mode_hud.cpp")
-        self.assertIn("hud->set_mp_roster(rows, roster_panel_open, !InterfaceSwitch::instance().hidden())", hud)
+        self.assertIn("roster_display_state != ui::PlayerRosterView::hidden && !InterfaceSwitch::instance().hidden()", hud)
         source = read("src/presentation/godot/ui/tactical_hud_mp_roster.cpp")
         self.assertIn("MOUSE_FILTER_IGNORE", source)
         self.assertNotIn("MOUSE_FILTER_STOP", source)
@@ -74,6 +74,10 @@ func find(node, wanted):
         var found = find(child, wanted)
         if found != null: return found
     return null
+func count_visible(node, wanted):
+    var count = 1 if str(node.name).begins_with(wanted) and node.is_visible_in_tree() else 0
+    for child in node.get_children(): count += count_visible(child, wanted)
+    return count
 func shell():
     var node = find(root, "EawrTacticalHudMask")
     return null if node == null else node.is_visible_in_tree()
@@ -83,6 +87,12 @@ func roster(name):
     if node != null:
         info["visible"] = node.is_visible_in_tree()
         info["rect"] = [node.position.x, node.position.y, node.size.x, node.size.y]
+        info["icons"] = count_visible(node, "EawrMpRosterFactionIcon")
+        info["rows"] = {}
+        for child in node.get_children():
+            if child.has_meta("eawr_roster_player") and child.is_visible_in_tree():
+                var player = str(child.get_meta("eawr_roster_player"))
+                info["rows"][player] = {"faction": str(child.get_meta("eawr_roster_faction")), "team": child.get_meta("eawr_roster_has_team"), "icon": str(child.name).begins_with("EawrMpRosterFactionIcon")}
     trace["roster"][name] = info
 func shot(name):
     DirAccess.make_dir_recursive_absolute(CAPTURE)
@@ -134,10 +144,16 @@ func _process(delta):
         wait_until = elapsed + 2.0
     elif phase == 4:
         shot("strip_again")
-        key(KEY_I)
+        key(KEY_P)
         phase = 5
         wait_until = elapsed + 2.0
     elif phase == 5:
+        shot("closed_again")
+        key(KEY_P)
+        key(KEY_I)
+        phase = 6
+        wait_until = elapsed + 2.0
+    elif phase == 6:
         shot("interface_hidden")
         finish("")
     return false
@@ -172,10 +188,15 @@ class MpRosterRealWindow(unittest.TestCase):
             text = text.replace("READY", "20.0")
             driver.write_text(text, encoding="utf-8")
             camera = ROOT / "apps/viewer/project/config/coruscant-live-session-camera.xml"
+            # The stock camera file is pinned to stock Coruscant's hash. A mod may
+            # replace that map, so let the live session derive its own camera there.
+            modded = "--eawr-mod-root" in mod_arguments
+            camera_arguments = () if modded else ("--eawr-map-camera-config", str(camera))
+            map_path = "data/art/maps/korriban.ted" if modded else "data/art/maps/_mp_space_coruscant.ted"
             result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", f"{width}x{height}",
                                      "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
-                                     "--eawr-map", "data/art/maps/_mp_space_coruscant.ted", "--eawr-map-camera-config", str(camera),
-                                     "--eawr-populate", "--eawr-live-session", "m2", "--eawr-live-ai", "off",
+                                     "--eawr-map", map_path, *camera_arguments,
+                                     "--eawr-populate", "--eawr-live-session", "skirmish" if modded else "m2", "--eawr-live-ai", "off",
                                      "--eawr-camera-interactive", "--eawr-live-lan-test", lan_state or LAN_STATE,
                                      "--eawr-live-input", "f5:click:hud=begin", "--eawr-lighting", "sh", "--eawr-environment", "map",
                                      *mod_arguments, "--eawr-game-root", GAME_ROOT, "--eawr-audio", "off",
@@ -191,28 +212,52 @@ class MpRosterRealWindow(unittest.TestCase):
             for size in data["shots"].values():
                 self.assertEqual(size, [width, height], data)
             roster = data["roster"]
-            self.assertTrue(roster["strip"].get("visible"), data)
+            self.assertFalse(roster["strip"].get("visible", False), data)
             self.assertTrue(roster["panel"].get("visible"), data)
-            self.assertGreater(roster["panel"]["rect"][2], roster["strip"]["rect"][2], "P opens the wider detail panel")
-            self.assertEqual(roster["strip_again"]["rect"], roster["strip"]["rect"], "a second P closes the panel")
+            self.assertTrue(roster["strip_again"].get("visible"), data)
+            expected = {"roster_four": 4, "roster_left": 3, "roster_factions": 3}.get(lan_state, 2)
+            self.assertEqual(roster["panel"].get("icons"), expected, data)
+            self.assertEqual(roster["strip_again"].get("icons"), expected, data)
+            if lan_state == "roster_factions":
+                expected_rows = {"1": ("Rebel", True), "2": ("Empire", True),
+                                 "3": ("Rebel", True), "101": ("", False)}
+                for view in ("panel", "strip_again"):
+                    self.assertEqual({key: (row["faction"], row["icon"]) for key, row in roster[view]["rows"].items()}, expected_rows, data)
+                    self.assertTrue(roster[view]["rows"]["101"]["team"], data)
+            if lan_state == "roster_four":
+                for view in ("panel", "strip_again"):
+                    self.assertTrue(roster[view]["rows"]["102"]["team"], data)
+            self.assertFalse(roster["closed_again"].get("visible", False), data)
             self.assertFalse(roster["interface_hidden"].get("visible"), "the roster hides with the interface")
-            for name in ("strip", "panel", "strip_again"):
+            for name in ("panel", "strip_again"):
                 x, y, w, h = roster[name]["rect"]
                 self.assertTrue(0 <= x and x + w <= width and 0 <= y and y + h <= height, (name, data))
             return data
 
     def test_stock_real_windows(self):
-        for width, height in ((1600, 900), (1680, 720)):
-            with self.subTest(width=width):
-                self._drive(f"stock_{width}x{height}", width, height)
+        for width, height in ((1600, 900), (2560, 1080)):
+            for count, state in ((2, "paused"), (4, "roster_four")):
+                with self.subTest(width=width, count=count):
+                    self._drive(f"stock_{count}_{width}x{height}", width, height, lan_state=state)
+
+    @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "needs the installed Remake mod")
+    def test_remake_real_windows(self):
+        mod = ("--eawr-mod-root", os.environ["EAWR_REMAKE_MOD_ROOT"])
+        for width, height in ((1600, 900), (2560, 1080)):
+            for count, state in ((2, "paused"), (4, "roster_four")):
+                with self.subTest(width=width, count=count):
+                    self._drive(f"remake_{count}_{width}x{height}", width, height, mod, lan_state=state)
+
+    def test_start_factions_real_window(self):
+        self._drive("start_factions_1600x900", 1600, 900, lan_state="roster_factions")
 
     def test_dimmed_left_and_out_rows_real_windows(self):
         """Fixture seats: player 2 has left (durable departed), player 3 is out (--eawr-live-roster-out). Both dim."""
-        for width, height in ((1600, 900), (1680, 720)):
+        for width, height in ((1600, 900), (2560, 1080)):
             with self.subTest(width=width):
                 data = self._drive(f"dimmed_{width}x{height}", width, height,
                                    ("--eawr-live-roster-out", "3"), lan_state="roster_left")
-                strip, panel = data["roster"]["strip"]["rect"], data["roster"]["panel"]["rect"]
+                strip, panel = data["roster"]["strip_again"]["rect"], data["roster"]["panel"]["rect"]
                 self.assertGreater(panel[2], strip[2])
 
     @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "needs the installed mod library on the host")
@@ -247,9 +292,10 @@ class MpRosterRealWindow(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
                 roster = json.loads(report.read_text(encoding="utf-8"))["hud"]["mp_roster"]
                 print(f"raw {name}: {roster}", flush=True)
-                self.assertTrue(roster["available"] and roster["shown"], roster)
+                self.assertTrue(roster["available"], roster)
+                self.assertEqual(roster["shown"], name == "panel", roster)
                 self.assertEqual(roster["panel"], name == "panel", roster)
-                self.assertEqual(roster["rows"], 2, roster)
+                self.assertEqual(roster["rows"], 2 if name == "panel" else 0, roster)
 
 
 if __name__ == "__main__":

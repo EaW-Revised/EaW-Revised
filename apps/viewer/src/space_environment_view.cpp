@@ -469,6 +469,7 @@ bool EnvironmentView::prepare_placement(const assets::Map& map, const vfs::Vfs& 
             }
             const assets::Model* model = cache.model(placement.model_path);
             if (model == nullptr) return true;
+            if (options_.radar_background) options_.radar_background(placement, *model, map, camera_);
             const space::EnvironmentFamily family = space::environment_family(*model);
             if (family == space::EnvironmentFamily::none) return true;
             environment_records_.push_back(placement.record_ordinal);

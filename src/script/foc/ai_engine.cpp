@@ -328,6 +328,7 @@ bool Engine::in_freestore(const ViewUnit& unit, tactical::PlayerId player) const
     if (host_->ai_world->available() && host_->ai_world->arriving(unit.id)) return false;
     const AiType* type = host_->type(unit.type);
     if (type == nullptr || (!type->locomotor && !type->space_special_weapon) || type->star_base) return false;
+    if (type->dummy && !type->space_special_weapon) return false; // DCL-01: special weapons bypass the dummy refusal
     const PlayerAi* ai = player_ai(player);
     // SAE-11: an admitted purchase stays reserved until its TaskForce attaches it.
     if (ai != nullptr && unit.purchase_token != 0 && ai->reserved_pool_tokens.contains(unit.purchase_token)) return false;

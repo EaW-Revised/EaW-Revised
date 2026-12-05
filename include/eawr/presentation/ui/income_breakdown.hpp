@@ -79,6 +79,7 @@ struct Loaded final {
 struct Row final {
     std::string label;
     std::string amount;
+    bool faction_colour{};
     friend bool operator==(const Row&, const Row&) = default;
 };
 
@@ -98,6 +99,8 @@ public:
     [[nodiscard]] virtual std::string text(std::string_view key) const = 0;
     // An income object's type name and display name; nullopt when the type is unknown.
     [[nodiscard]] virtual std::optional<std::pair<std::string, std::string>> object(sim::galactic::TypeId type) const = 0;
+    // The source's authored text key, for grouping even when different keys translate to the same words.
+    [[nodiscard]] virtual std::string object_key(sim::galactic::TypeId) const { return {}; }
 };
 
 struct Inputs final {
@@ -107,6 +110,13 @@ struct Inputs final {
     std::string fallback_header;
     // #9399: the faction-wide panel adds rows of the same label together (the planet panel lists every row).
     bool sum_same_label{};
+    // Income hover panels preserve the published row order, not the definition's category order.
+    bool preserve_row_order{};
+    struct RetailExtras {
+        bool benefits_from_corruption{};
+        sim::math::Fixed piracy{}, siphon_income{}, siphon_expense{};
+    };
+    std::optional<RetailExtras> retail_extras;
     // #9399: the faction-wide panel's applied income. `corruption` is what the corruption rules add to the planets' own
     // rows (EconomyForecast::corruption); `applied` is the credits the economy pays per month after the positive
     // multiplier and the credit cap (EconomyForecast::adjusted_payment, else the gross total). The total row shows

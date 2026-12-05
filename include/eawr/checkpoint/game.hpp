@@ -83,6 +83,10 @@ struct GameCapture {
 [[nodiscard]] core::Result<std::optional<std::uint64_t>> inspect_game_vote_timeout(const Checkpoint&);
 
 [[nodiscard]] Identities game_identities(const sim::galactic::GalacticSetup& setup);
+// Owned snapshot taken at the save tick. Its envelope can be serialized after the session advances.
+[[nodiscard]] core::Result<Checkpoint> capture_save_sections(
+    const campaign::GameSession& session, const Identities& build,
+    std::span<const std::uint8_t> hints, const mods::ModDescription& description);
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_game_checkpoint(
     const campaign::GameSession& session, const Identities& build,
     std::span<const std::uint8_t> presentation_hints = {},

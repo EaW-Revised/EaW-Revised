@@ -149,6 +149,7 @@ core::Result<assets::Texture> TexturePrefetch::acquire(const std::string_view lo
     if (ready) return core::Result<assets::Texture>::success(std::move(*ready));
     // Nothing was ready: the loader decodes it itself, and builds the chain itself if one is wanted.
     auto result = assets::load_texture(*filesystem_, logical_path);
+    const core::load_profile::Scope chain_scope(core::load_profile::Phase::texture_chain_fallback);
     if (result && wants_chain(processing) && assets::extend_mip_chain(result.value(), chain_kind(processing))) {
         std::lock_guard lock(mutex_);
         ++stats_.chained_by_loader;

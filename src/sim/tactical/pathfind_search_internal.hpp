@@ -215,7 +215,7 @@ public:
         if ((config_.mask & 0x3e) != 0 && world_.statics != nullptr) {
             // The static layer's one window; its objects never move, so its frames do not matter.
             LinearQuery widened = query;
-            widened.y_extent = calc_.add(widened.y_extent, static_bonus);
+            widened.y_extent = calc_.add(widened.y_extent, rules_.static_obstacle_bonus);
             hits = static_cast<std::uint8_t>(hits
                 | detect(calc_, *world_.statics, boxes_.statics(calc_, *world_.statics), boxes_, widened, widened.start,
                     widened.end, Fixed{}, Fixed{}, work_.stats, facing));

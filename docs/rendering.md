@@ -805,3 +805,26 @@ they replace the MIT alo-viewer's V1 conversion where the two differ.
   Coruscant's sun (the R-LIT-01 heading, light heading correction) lies beyond the field from the
   default camera, so its pebbles are back-lit: dark bodies with light rims, as
   in retail.
+
+### Kite sprite sampling
+
+Scope: the galaxy backdrop's shooting stars only. A system loaded by the galactic layers for a backdrop model's particle proxy
+(`CorruptionParticles::service_model_particles`) is marked `SystemDefinition::base_level_sampling`; `plan_system` copies it onto its
+kite plans (`EmitterRenderPlan::base_level_sampling`) and the particle program samples the base level (`filter_linear`). Every other
+plan, tactical kites included, keeps the mip chain.
+
+Evidence: the backdrop's shooting stars (`p_galaxycore`, emitter `comet`: a legacy kite sprite, additive, 10 a second, 45 s
+life, colour keys 0xbf to 0x7f) in a retail capture of the Remake 4.0 galaxy overview at 1920x1080 and in the runtime at the
+same camera (planet spacing 130-135 px both sides).
+
+- A kite is a quad about one pixel wide (the size key 0.2 world units at the overview distance) and tens of pixels long. Its
+  texture cell spans that sub-pixel width, so a mip chain picks a level that averages the cell.
+- Retail streaks keep their authored colour: the head peaks at 184 to 223 of 255 (single stills; 255 in the owner's capture) and
+  is one to two pixels wide, the tail fading along the velocity.
+- The runtime sampled the particle texture through its mip chain and drew the same streaks at a peak of 66 to 72 (about a third)
+  and under a pixel wide. A backdrop kite sprite now samples the base level only; after the change the head peak is 217 to 250 at
+  1920x1080 and 227 to 254 at 1280x720, 1 to 3 pixels wide. Billboard particles keep their mip chain.
+
+Unverified: no retail evidence covers tactical kites (laser shots, mass-driver projectiles, ion particles, hull-hit sparks, heat
+kites). They keep today's sampling until a retail tactical-kite sampling check says otherwise (follow-up issue).
+Contract: `particle_render_tests` (`test_kite_program_sampling`) builds the programs through `particle_program_source`.

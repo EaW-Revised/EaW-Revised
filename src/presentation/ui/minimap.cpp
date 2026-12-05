@@ -1,5 +1,6 @@
 #include "eawr/core/from_chars.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/presentation/ui/faction_colour.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/presentation/renderer.hpp"
 #include "eawr/data/tag_trace.hpp"
@@ -174,6 +175,10 @@ MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::Xml
             std::erase_if(settings.faction_colours, [&](const auto& entry) { return same_name(entry.first, name->value); });
             std::erase_if(settings.faction_no_colorization, [&](const auto& entry) { return same_name(entry.first, name->value); });
             std::erase_if(settings.faction_coop_colours, [&](const auto& entry) { return same_name(entry.first, name->value); });
+            std::erase_if(settings.faction_playable, [&](const auto& entry) { return same_name(entry.first, name->value); });
+            if (const auto* playable = last_child(faction, "Is_Playable")) {
+                if (const auto parsed = boolean(playable->raw_text)) settings.faction_playable.emplace_back(name->value, *parsed);
+            }
             if (node != nullptr) {
                 if (const auto parsed = colour(node->raw_text)) settings.faction_colours.emplace_back(name->value, *parsed);
             }
@@ -251,6 +256,24 @@ MinimapSettings minimap_settings(const data::XmlNode* radar_map, const data::Xml
             if (const auto parsed = colour(node->raw_text)) settings.selected = *parsed;
             else fallback(settings, constants_path, "Radar_Selected_Units_Color", "is not a colour");
         } else fallback(settings, constants_path, "Radar_Selected_Units_Color", "is absent");
+        // Legacy #9305, WGUI-187: the colours the simplified-faction-colours option swaps in, and the neutral UI colour.
+        // An absent or malformed value leaves the optional empty (the ordinary faction colour then stays).
+        if (const data::XmlNode* node = last_child(*game_constants, "Player_Color")) {
+            if (const auto parsed = colour(node->raw_text)) settings.player_colour = *parsed;
+            else fallback(settings, constants_path, "Player_Color", "is not a colour");
+        }
+        if (const data::XmlNode* node = last_child(*game_constants, "Enemy_Color")) {
+            if (const auto parsed = colour(node->raw_text)) settings.enemy_colour = *parsed;
+            else fallback(settings, constants_path, "Enemy_Color", "is not a colour");
+        }
+        if (const data::XmlNode* node = last_child(*game_constants, "Use_Neutral_UI_Color")) {
+            if (const auto parsed = boolean(node->raw_text)) settings.use_neutral_ui = *parsed;
+            else fallback(settings, constants_path, "Use_Neutral_UI_Color", "is not Yes or No");
+        }
+        if (const data::XmlNode* node = last_child(*game_constants, "Neutral_UI_Color")) {
+            if (const auto parsed = colour(node->raw_text)) settings.neutral_ui = *parsed;
+            else fallback(settings, constants_path, "Neutral_UI_Color", "is not a colour");
+        } else if (settings.use_neutral_ui) fallback(settings, constants_path, "Neutral_UI_Color", "is absent");
     }
     return settings;
 }
@@ -296,6 +319,30 @@ std::optional<data::ui::Rgba8> faction_colour(const MinimapSettings& settings, c
     return std::nullopt;
 }
 
+data::ui::Rgba8 neutral_faction_colour(const MinimapSettings& settings) {
+    return faction_colour(settings, "Neutral").value_or(data::ui::Rgba8{100, 100, 100, 255});
+}
+
+std::optional<data::ui::Rgba8> resolved_faction_colour(const MinimapSettings& settings, const std::string_view faction,
+                                                       const std::string_view local_faction, const bool simplified_or_tutorial) {
+    const auto own = faction_colour(settings, faction);
+    const auto playable = std::find_if(settings.faction_playable.begin(), settings.faction_playable.end(),
+        [&](const auto& entry) { return same_name(entry.first, faction); });
+    switch (faction_colour_role(faction, local_faction, playable != settings.faction_playable.end() && playable->second,
+                                simplified_or_tutorial)) {
+    case FactionColourRole::player: return settings.player_colour ? settings.player_colour : own;
+    case FactionColourRole::enemy: return settings.enemy_colour ? settings.enemy_colour : own;
+    case FactionColourRole::ordinary: break;
+    }
+    return own;
+}
+
+std::optional<data::ui::Rgba8> select_box_colour(const MinimapSettings& settings, const std::string_view local_faction,
+                                                 const bool simplified_or_tutorial) {
+    if (settings.use_neutral_ui) return settings.neutral_ui;
+    return resolved_faction_colour(settings, local_faction, local_faction, simplified_or_tutorial);
+}
+
 std::span<const data::ui::Rgba8> faction_coop_colours(const MinimapSettings& settings, const std::string_view faction) {
     for (const auto& [name, list] : settings.faction_coop_colours) {
         if (same_name(name, faction)) return list;
@@ -316,6 +363,8 @@ MinimapTypeLooks minimap_type_looks(const std::string_view type, const data::Cat
     // ML-24 (#3631): a blank or TBD variant colour inherits from its parent.
     const auto inherited_colour = resolved.value().single("No_Colorization_Color");
     if (const auto value = text("Is_Visible_On_Radar")) looks.visible = boolean(*value).value_or(looks.visible);
+    if (const auto value = text("In_Background")) looks.background = boolean(*value).value_or(false);
+    if (const auto value = text("Radar_Register_As_Foreground_Object")) looks.register_foreground = boolean(*value).value_or(false);
     if (const auto value = text("Visible_On_Radar_When_Fogged")) looks.visible_when_fogged = boolean(*value).value_or(false);
     if (inherited_colour) looks.no_colorization = colour(trim(inherited_colour->value.raw_text));
     if (const auto value = text("Is_Visible_On_Enemy_Radar")) {
@@ -347,6 +396,40 @@ MinimapTypeLooks minimap_type_looks(const std::string_view type, const data::Cat
         kind = static_cast<std::uint8_t>(kind << 1U);
     }
     return looks;
+}
+
+std::optional<MinimapBlip> minimap_background(const MinimapBackground& object,
+    const std::array<double, 3>& reference, const FixedCamera& camera, const MinimapExtents& extents) {
+    if (object.icon.empty() || !std::isfinite(object.half_extent) || object.half_extent <= 0.0
+        || extents.max_x <= extents.min_x || extents.max_y <= extents.min_y) return std::nullopt;
+    using V = std::array<double, 3>;
+    const auto cross = [](const V& a, const V& b) -> V {
+        return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
+    };
+    const auto normalize = [](V v) -> std::optional<V> {
+        const double n = std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+        if (!std::isfinite(n) || n <= 0.0) return std::nullopt;
+        for (auto& x : v) x /= n;
+        return v;
+    };
+    const auto forward = normalize({camera.target[0]-camera.eye[0], camera.target[1]-camera.eye[1],
+                                    camera.target[2]-camera.eye[2]});
+    if (!forward) return std::nullopt;
+    const auto right = normalize(cross(*forward, {camera.up[0], camera.up[1], camera.up[2]}));
+    if (!right) return std::nullopt;
+    const V up = cross(*right, *forward);
+    V delta{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        delta[i] = object.position[i] - reference[i];
+        if (!std::isfinite(delta[i])) return std::nullopt;
+    }
+    const auto dot = [&delta](const V& v) { return v[0]*delta[0]+v[1]*delta[1]+v[2]*delta[2]; };
+    MinimapBlip result;
+    result.icon = object.icon;
+    result.centre = minimap_point(extents, dot(*right), dot(up));
+    result.half_size = {2.0*object.half_extent/(extents.max_x-extents.min_x),
+                        2.0*object.half_extent/(extents.max_y-extents.min_y)};
+    return result;
 }
 
 MinimapExtents minimap_extents(const double min_x, const double max_x, const double min_y, const double max_y) noexcept {
@@ -417,7 +500,7 @@ std::vector<MinimapBlip> minimap_blips(const std::span<const MinimapUnit> units,
     const MinimapSettings& settings, const std::span<const MinimapMemory> memories) {
     std::vector<MinimapBlip> blips;
     blips.reserve(units.size() + memories.size());
-    const auto neutral = faction_colour(settings, "Neutral").value_or(data::ui::Rgba8{100, 100, 100, 255});
+    const auto neutral = neutral_faction_colour(settings);
     const auto append = [&](const MinimapUnit* unit, const bool remembered) {
         const MinimapTypeLooks& type = looks(unit->type);
         const MinimapPoint centre = minimap_point(extents, unit->x, unit->y);

@@ -245,7 +245,7 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
         tables, std::move(factions), fixture.map, inputs.local_player, std::move(human_seats));
     if (!scoring) return fail(scoring.error());
     const bool tracing = !options.ai_trace_path.empty();
-    auto journal = tracing ? std::make_shared<eawr::script::foc::AiJournal>() : nullptr;
+    auto journal = std::make_shared<eawr::script::foc::AiJournal>();
     auto ai = eawr::platform::live_ai(start, inputs, tables, *loaded.filesystem,
         std::shared_ptr<const eawr::platform::BattleScoring>(std::move(scoring).value()), journal, tracing);
     if (!ai) return fail(ai.error());
@@ -259,6 +259,9 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
     const eawr::platform::ThreadWorkerAdapter executor(options.workers);
     using DiagnosticKey = std::tuple<std::string, std::string, std::uint64_t, std::int64_t>;
     std::map<DiagnosticKey, std::pair<std::uint64_t, std::uint64_t>> diagnostics;
+    std::set<std::tuple<tactical::PlayerId, std::string, std::string>> empty_taskforces;
+    std::size_t plan_cursor = 0;
+    std::uint64_t plan_dropped = 0;
     std::map<std::string, std::uint64_t> commands;
     std::map<eawr::sim::EntityId, eawr::sim::math::Vec3> positions;
     for (const auto& unit : session.value().world().units()) positions.emplace(unit.entity_id, unit.position);
@@ -295,6 +298,13 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
             std::cerr << '\n';
         }
         final_hash = result.value().state_sha256;
+        const auto dropped = journal->plans_dropped - plan_dropped;
+        plan_cursor -= std::min<std::uint64_t>(plan_cursor, dropped);
+        plan_dropped = journal->plans_dropped;
+        for (; plan_cursor < journal->plans.size(); ++plan_cursor) {
+            const auto& row = journal->plans[plan_cursor];
+            if (row.event == "empty_taskforce") empty_taskforces.emplace(row.player, row.plan, row.detail);
+        }
         hashes << result.value().world.completed_tick << ',' << final_hash << ','
             << result.value().world.state_sha256 << '\n';
         for (const auto& diagnostic : result.value().scripts.diagnostics) {
@@ -364,6 +374,14 @@ int run_ai_battle(const Options& options, const LoadedTables& loaded,
         report << "{\"code\":" << quote(code) << ",\"message\":" << quote(message)
             << ",\"instance\":" << instance << ",\"thread\":" << thread
             << ",\"count\":" << counts.first << ",\"first_tick\":" << counts.second << '}';
+    }
+    report << "],\"empty_taskforces\":[";
+    comma = false;
+    for (const auto& [player, plan, taskforce] : empty_taskforces) {
+        if (comma) report << ',';
+        comma = true;
+        report << "{\"player\":" << player << ",\"plan\":" << quote(plan)
+            << ",\"taskforce\":" << quote(taskforce) << '}';
     }
     report << "]}\n";
     std::vector<eawr::platform::PublishedFile> outputs{{"AI report", options.ai_report_path, report.str()}};

@@ -200,6 +200,11 @@ struct Space3D final {
 // BA-10: authored settings have no sourced missing-tag defaults. Invalid data
 // reports EAWR-AUDIO-0301; the viewer keeps playback in its 2D path.
 [[nodiscard]] std::optional<Space3D> space_3d(std::span<const Field> fields, std::vector<std::string>& problems);
+// SND-46: the ambient behavior must exist, and a locomotor takes precedence over the droid exception.
+[[nodiscard]] constexpr bool ambient_movement_eligible(const bool has_locomotor, const bool moving,
+                                                        const bool buzz_droids, const bool ambient_service) noexcept {
+    return ambient_service && (has_locomotor ? moving : buzz_droids);
+}
 // SND-46: absent tags use the sourced 5/10-second defaults silently; invalid ranges diagnose.
 [[nodiscard]] std::optional<std::array<int, 2>> ambient_moving_delays(std::string_view minimum,
     std::string_view maximum, std::string_view context, std::vector<std::string>& problems);

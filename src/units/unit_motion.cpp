@@ -279,6 +279,13 @@ std::optional<core::Diagnostic> append_avoidance_footprints(const UnitTables& ta
         table.avoidance = tactical::AvoidanceRules{*rotations, *wait_speed, *wait_frames, *wait_cost, *obstacle_cost,
             *path_cost, *occupation, *cutoff, *expansions_factor, *rotation_step, *forward_step, *expansions, *tries,
             *interval, *windows, *search_increment};
+        for (const auto& constant : tables.constants.scalars) {
+            if (!constant.value) continue;
+            if (constant.tag == "SpacePathfindFrameDelayDelta")
+                table.avoidance->pathfind_frame_delay = static_cast<std::uint32_t>(constant.value->trunc_to_integer());
+            if (constant.tag == "SpaceStaticObstacleAvoidanceBonusDistance")
+                table.avoidance->static_obstacle_bonus = *constant.value;
+        }
         const FootprintTypeSelection selection(tables);
         const auto note_loser = [&](const auto& type) {
             const auto* winner = selection.find(type.id);

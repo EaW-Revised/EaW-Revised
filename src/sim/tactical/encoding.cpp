@@ -18,6 +18,8 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_hold_fire: return "script_hold_fire";
     case OrderKind::script_change_owner: return "script_change_owner";
     case OrderKind::script_teleport_position: return "script_teleport_position";
+    case OrderKind::script_face_immediate: return "script_face_immediate";
+    case OrderKind::script_reset_ability_counter: return "script_reset_ability_counter";
     case OrderKind::script_hide: return "script_hide";
     case OrderKind::script_hyperspace_in: return "script_hyperspace_in";
     case OrderKind::script_selectable: return "script_selectable";
@@ -209,6 +211,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_beacon:
     case opcode_hazard_move:
     case opcode_script_teleport_position:
+    case opcode_script_face_immediate:
         return 24;
     case 3:
         return 8;
@@ -244,6 +247,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
     case opcode_script_capture_disable: // flag and zero reserved word
     case opcode_script_targeting_set: // set index and zero reserved word
     case opcode_script_cancel_hyperspace: // two zero reserved words
+    case opcode_script_reset_ability_counter: // two zero reserved words
     case opcode_script_teleport: // target unit
     case opcode_script_change_owner: // new owner and zero reserved word
     case 9:  // #530 buy: type
@@ -283,6 +287,8 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<ScriptTeleportPayload>(command.payload)) return opcode_script_teleport;
     if (std::holds_alternative<ScriptHoldFirePayload>(command.payload)) return opcode_script_hold_fire;
     if (std::holds_alternative<ScriptTeleportPositionPayload>(command.payload)) return opcode_script_teleport_position;
+    if (std::holds_alternative<ScriptFaceImmediatePayload>(command.payload)) return opcode_script_face_immediate;
+    if (std::holds_alternative<ScriptResetAbilityCounterPayload>(command.payload)) return opcode_script_reset_ability_counter;
     if (std::holds_alternative<ScriptHidePayload>(command.payload)) return opcode_script_hide;
     if (std::holds_alternative<ScriptHyperspaceInPayload>(command.payload)) return opcode_script_hyperspace_in;
     if (std::holds_alternative<ScriptSelectablePayload>(command.payload)) return opcode_script_selectable;
@@ -464,6 +470,10 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_i64(bytes, to_point->position.x.raw());
         sim::detail::append_i64(bytes, to_point->position.y.raw());
         sim::detail::append_i64(bytes, to_point->position.z.raw());
+    } else if (const auto* facing = std::get_if<ScriptFaceImmediatePayload>(&command.payload)) {
+        sim::detail::append_i64(bytes, facing->position.x.raw());
+        sim::detail::append_i64(bytes, facing->position.y.raw());
+        sim::detail::append_i64(bytes, facing->position.z.raw());
     } else if (const auto* hide = std::get_if<ScriptHidePayload>(&command.payload)) {
         sim::detail::append_u32(bytes, hide->hidden ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
@@ -483,7 +493,8 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_u32(bytes, static_cast<std::uint32_t>(cheat->kind));
         sim::detail::append_u32(bytes, cheat->value);
         sim::detail::append_u64(bytes, cheat->type);
-    } else if (std::holds_alternative<ScriptCancelHyperspacePayload>(command.payload)) {
+    } else if (std::holds_alternative<ScriptCancelHyperspacePayload>(command.payload)
+               || std::holds_alternative<ScriptResetAbilityCounterPayload>(command.payload)) {
         sim::detail::append_u32(bytes, 0);
         sim::detail::append_u32(bytes, 0);
     } else if (const auto* gift = std::get_if<GiftPayload>(&command.payload)) {

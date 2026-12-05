@@ -2852,11 +2852,32 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             // header names a stand-in type per number): the same unplaced list serves Find_Object_Type, Is_Valid and the query.
             assign_unplaced_object_types(catalog, floor, out->story_players);
         }
+        phase.emplace("prep.ai_runtime.story_scripts");
+        out->story_players.campaign_name = std::string(plan.campaign_name());
+        out->story_players.local_player = plan.solo_reference_human();
+        out->story_players.shared_local_player = shared_story_local_player(plan);
+        for (const auto& location : plan.locations()) {
+            if (location.planet) out->story_players.planets.emplace_back(location.original_type, location.planet->id);
+        }
+        {
+            // Planet.Get_Type: the same identity floor as the unplaced types above (bindings, one per planet location, selection types).
+            sim::galactic::TypeId floor{};
+            for (const auto& binding : plan.type_bindings()) floor = std::max(floor, binding.id);
+            for (const auto& location : plan.locations()) if (location.planet) ++floor;
+            assign_planet_object_types(floor, out->story_players);
+        }
         if (!out->object_scripts->types().empty() || story_object_query) {
             phase.emplace("prep.ai_runtime.object_query_unit_tables");
             units::LoadInput input; input.catalog = &catalog; input.filesystem = &files;
             input.script_named_types = false; // SSU-09 applies to tactical sessions; this load only names galactic types
             for (const auto& [name, id] : out->story_players.types) { (void)id; input.types.push_back(name); }
+            auto query_types = out->story_players.types;
+            for (const auto& [planet, row] : out->story_players.planet_types) {
+                static_cast<void>(planet);
+                if (std::none_of(query_types.begin(), query_types.end(), [&](const auto& type) { return type.second == row.second; }))
+                    query_types.emplace_back(row.first, row.second);
+            }
+            for (const auto& [name, id] : query_types) { (void)id; if (std::find(input.types.begin(), input.types.end(), name) == input.types.end()) input.types.push_back(name); }
             if (core::gc_load::trace.active()) core::gc_load::trace.mark("prep.ai_runtime.object_query_unit_tables.types=" + std::to_string(input.types.size()));
             // The shared load is used only when it was made from these files and catalog and requested with exactly this list; otherwise load for this step.
             std::optional<units::UnitTables> own_vocabulary;
@@ -2865,15 +2886,10 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             const units::UnitTables& vocabulary = shared_hit ? shared_tables->tables() : *own_vocabulary;
             if (core::gc_load::trace.active()) core::gc_load::trace.mark(std::string("prep.ai_runtime.object_query_unit_tables.shared=") + (shared_hit ? "hit" : "own"));
             phase.emplace("prep.ai_runtime.object_query_catalog");
-            out->object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>(require(make_galactic_object_query_catalog(vocabulary, out->story_players.types, out->story_players.unplaced_types)));
+            auto query_unplaced = out->story_players.unplaced_types;
+            std::erase_if(query_unplaced, [&](const auto& row) { return std::any_of(query_types.begin(), query_types.end(), [&](const auto& type) { return type.second == row.second; }); });
+            out->object_query_catalog = std::make_shared<const GalacticObjectQueryCatalog>(require(make_galactic_object_query_catalog(vocabulary, query_types, query_unplaced)));
             if (story_object_query) out->story_players.object_query_catalog = out->object_query_catalog;
-        }
-        phase.emplace("prep.ai_runtime.story_scripts");
-        out->story_players.campaign_name = std::string(plan.campaign_name());
-        out->story_players.local_player = plan.solo_reference_human();
-        out->story_players.shared_local_player = shared_story_local_player(plan);
-        for (const auto& location : plan.locations()) {
-            if (location.planet) out->story_players.planets.emplace_back(location.original_type, location.planet->id);
         }
         // RGC-163: the plan files of all five directories are read; one registry serves every mode, so a plan joins the galactic
         // catalog when it names a galactic goal type (the first directory keeps every plan that loads). Keep the frozen
@@ -2892,6 +2908,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
         auto& perception = out->perception;
         if (out->lifecycle.players.empty()) return absent<std::shared_ptr<const GalacticAiRuntimeSetup>>("selected stock players");
         perception = *require(prepare_ai_perception_content(files, data, plan, *out->content, out->lifecycle.players.front().difficulty));
+        out->story_players.logical_fps = perception.logical_fps;
         for (const auto* token : {"FRIENDLYINTERNALCONNECTIVITY", "FRIENDLYEXTERNALCONNECTIVITY", "ENEMYINTERNALCONNECTIVITY", "ENEMYEXTERNALCONNECTIVITY"})
             perception.path_coefficients_requested |= loaded.equations.uses_lookup({"VARIABLE_TARGET", token});
         if (perception.path_coefficients_requested && !perception.trade_movement_factor)
@@ -2971,7 +2988,7 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             for (const auto& [name, id] : out->story_players.unplaced_types) { field(name); field(std::to_string(id)); }
         }
         group("story-players");
-        if (!out->story_scripts->entries().empty()) {
+        if (out->story_scripts->runs_scripts()) {
             field("story-player-lookup-v3");
             field(std::to_string(out->story_players.factions.size()));
             for (const auto& faction : out->story_players.factions) field(faction);
@@ -2983,6 +3000,8 @@ core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galact
             if (out->story_players.shared_local_player) field("shared-local-" + std::to_string(*out->story_players.shared_local_player));
             field(std::to_string(out->story_players.planets.size()));
             for (const auto& [name, id] : out->story_players.planets) { field(name); field(std::to_string(id)); }
+            field(std::to_string(out->story_players.planet_types.size()));
+            for (const auto& [planet, row] : out->story_players.planet_types) { field(std::to_string(planet)); field(row.first); field(std::to_string(row.second)); }
         }
         group("multiplayer");
         if (out->multiplayer) field("multiplayer-story-random");
@@ -3169,11 +3188,13 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             return Result::failure(added.error());
         auth::SessionConfig config; config.seed = input.perception.seed; config.galactic_clock = true;
         config.tick_duration = {1, ga::gc::galactic_frames_per_second}; config.script_directories = {"Data/Scripts/Library/", "Data/Scripts/FreeStore/"};
-        // An uncaught Lua error ends only the failing call or thread and rolls back its output; the player's AI and its other
-        // scripts keep running. A plan left without a live thread ends at its next pump (PL-42), so a plan whose script fails
+        // An uncaught Lua error ends only the failing call or thread; engine calls the same resume already made stay applied
+        // (the original applies them at call time, retail check #9552) and only the failing call's own output is discarded.
+        // The player's AI and its other scripts keep running. A plan left without a live thread ends at its next pump (PL-42), so a plan whose script fails
         // ends as in the original, and a free-store callback that fails costs that one call. Budget and quota faults still
         // retire the instance. Host policy, identical on every peer, not saved.
         config.retire_on_lua_error = false;
+        config.preserve_output_on_lua_error = true;
         const auto scheduler_started = std::chrono::steady_clock::now();
         auto scripts = auth::ScriptScheduler::create(config, std::move(manifest)); if (!scripts) return Result::failure(scripts.error());
         const auto scheduler_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - scheduler_started).count();
@@ -3205,6 +3226,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             grown(memory_before.private_bytes, memory_after.private_bytes));
         // WST-53: sub-plot scripts live in the story scheduler; a campaign whose plots name none keeps it empty. (`setup` was moved into the runtime above.)
         runtime->story_link = std::make_shared<GalacticStoryLink>();
+        auto scoring_seed = std::make_shared<std::map<std::string, auth::Value>>();
         auto story = runtime->setup->story_scripts ? create_galactic_story_scheduler(*runtime->setup->story_scripts, config,
             runtime->setup->multiplayer, runtime->setup->story_players,
             [weak = std::weak_ptr<Runtime>(runtime)]() -> std::shared_ptr<const ga::gc::GalacticSnapshot> {
@@ -3220,17 +3242,27 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                     return ai::Engine::global_value_of(found->second);
                 }
                 return owner->engine->global_value(key);
-            }, runtime->story_link) : auth::ScriptScheduler::create(config, {});
+            }, runtime->story_link, scoring_seed) : auth::ScriptScheduler::create(config, {});
         if (!story) return Result::failure(story.error());
         std::optional<auth::ScriptScheduler> objects;
         if (runtime->setup->object_scripts && !runtime->setup->object_scripts->types().empty()) {
             auto created = runtime->setup->object_scripts->create_scheduler(config);
             if (!created) return Result::failure(created.error());
-            if (auto registered = register_galactic_object_bindings(created.value(), runtime->setup->story_players, runtime->story_link); !registered)
+            if (auto registered = register_galactic_object_bindings(created.value(), runtime->setup->story_players, runtime->story_link,
+                [weak = std::weak_ptr<Runtime>(runtime)](const std::string& key) -> std::optional<auth::Value> {
+                    const auto owner = weak.lock();
+                    if (!owner) return std::nullopt;
+                    if (owner->story_globals.active()) {
+                        const auto found = owner->story_globals.values().find(key);
+                        if (found == owner->story_globals.values().end()) return std::nullopt;
+                        return ai::Engine::global_value_of(found->second);
+                    }
+                    return owner->engine->global_value(key);
+                }); !registered)
                 return Result::failure(registered.error());
             objects.emplace(std::move(created).value());
         }
-        auto install = [runtime, birth](GameSession& game) -> core::Result<void> {
+        auto install = [runtime, birth, scoring_seed, config](GameSession& game) -> core::Result<void> {
             if (!game.galactic_scripts()) return absent<void>("reconstructed galactic schedulers");
             if (auto bound = game.galactic_scripts()->bind_ground_abilities(); !bound) return bound;
             // W1 S5: on the async schedule the story's GlobalValue writes go to the story-owned store (sim-owned, hashed live), seeded
@@ -3256,6 +3288,14 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             runtime->retained_scripts = runtime->active_scripts.get();
             // Story chunks may query live objects before their main thread starts.
             runtime->galaxy_ = &game.galactic_scripts()->parent_world();
+            if (birth == GalacticAiRuntimeBirth::fresh_campaign && runtime->setup->story_scripts) {
+                runtime->setup->story_scripts->evaluate_scoring_definitions(config, runtime->setup->multiplayer,
+                    runtime->setup->story_players, [weak = std::weak_ptr<Runtime>(runtime)] {
+                        const auto owner = weak.lock();
+                        return owner && owner->galaxy_ ? owner->live().snapshot() : nullptr;
+                    });
+                *scoring_seed = runtime->setup->story_scripts->initial_globals();
+            }
             if (game.galactic_scripts()->object_scheduler()) {
                 auto engine = make_galactic_object_engine(runtime->setup->object_scripts,
                     [weak = std::weak_ptr<Runtime>(runtime), catalog = runtime->setup->object_query_catalog,
@@ -3265,7 +3305,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                         const auto owner = weak.lock();
                         if (!owner) return absent<std::shared_ptr<auth::ImmediateEffectHost>>("object script world owner");
                         auto rules = owner->world_immediate_rules();
-                        add_galactic_object_world_rules(rules, catalog, executor, perception);
+                        add_galactic_object_world_rules(rules, catalog, executor, perception, owner->setup->perception.logical_fps);
                         return core::Result<std::shared_ptr<auth::ImmediateEffectHost>>::success(
                             make_galactic_world_immediate_host(world, std::move(rules), owner->setup->immediate_requests));
                     }, runtime->setup->immediate_instances);
@@ -3290,13 +3330,17 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             }
             // WST-37/55/56: world scripts commit plot edits, events and flags in command order.
             if (game.story_engine() && (game.galactic_scripts()->object_scheduler()
-                    || (runtime->setup->story_scripts && !runtime->setup->story_scripts->entries().empty())))
+                    || (runtime->setup->story_scripts && runtime->setup->story_scripts->runs_scripts())))
                 if (auto linked = game.connect_story_link(runtime->story_link); !linked) return linked;
-            if (runtime->setup->story_scripts && !runtime->setup->story_scripts->entries().empty()) {
+            if (runtime->setup->story_scripts && runtime->setup->story_scripts->runs_scripts()) {
                 game.bind_story_scripts(runtime->setup->story_scripts);
+                // #9324: the scoring script stays resident in the story scheduler for the campaign (fresh or restored).
+                if (const auto scoring = runtime->setup->story_scripts->scoring_instance(); scoring != 0)
+                    game.galactic_scripts()->set_story_resident_instances({scoring});
                 if (birth == GalacticAiRuntimeBirth::fresh_campaign) {
                     std::vector<std::string> started;
-                    if (auto begun = start_galactic_story_scripts(game.galactic_scripts()->story_scheduler(), *runtime->setup->story_scripts, started); !begun)
+                    if (auto begun = start_galactic_story_scripts(game.galactic_scripts()->story_scheduler(), *runtime->setup->story_scripts, started,
+                            runtime->setup->story_players.campaign_name); !begun)
                         return begun;
                     for (auto& line : started) runtime->setup->load_diagnostics.push_back("story script: " + std::move(line));
                 }
@@ -3615,7 +3659,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                 // world (#6378: the world-side host; no AI-owned state, the AI takes the births and AI-usage writes from its actor
                 // notifications). Only a campaign whose story scripts name one of them gives its story scheduler the host (its
                 // instances then run in ID order); every other campaign keeps the partitioned story service, so its hashes do not
-                // move. The bound is the story instance count, not the AI's.
+                // move. The bound includes the resident scorer as well as the plot instances, not the AI's.
                 if (runtime->setup->story_scripts && runtime->setup->story_scripts->uses_immediate_effects() && game.galactic_scripts()) {
                     if (auto bound = game.galactic_scripts()->story_scheduler().set_immediate_effect_host(
                             make_galactic_world_immediate_host(game.galactic_scripts()->parent_world(), [&] {
@@ -3623,7 +3667,7 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                                     add_galactic_despawn_rule(rules); // #7132: the story scripts' game-object Despawn
                                     return rules;
                                 }(), runtime->setup->immediate_requests),
-                            std::max<std::size_t>(runtime->setup->story_scripts->entries().size(), 1)); !bound)
+                            runtime->setup->story_scripts->immediate_instance_limit()); !bound)
                         return core::Result<GalacticAiContributors>::failure(bound.error());
                 }
                 auto manager = ga::Manager::create(std::move(lifecycle), std::move(capabilities));

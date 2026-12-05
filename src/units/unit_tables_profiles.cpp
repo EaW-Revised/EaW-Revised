@@ -692,6 +692,7 @@ const std::vector<std::string>& Loader::mask_flags(Object& object, UnitType& uni
 void Loader::load_team(Object& object, UnitType& unit) {
         unit.team_type = object.text("Create_Team_Type");
         if (unit.team_type.empty()) unit.team_type = "Team";
+        unit.ai_dummy = false; // DCL-01: the purchase-template flag never describes the runtime team
         auto team = resolve(*input_.catalog, unit.team_type, data::Category::game_object, unit.id, "Create_Team_Type", report_);
         // SOS-01: an unresolved team stays an unresolved row and attaches no object
         // script; the purchase type's own Lua_Script is not substituted (no retail
@@ -704,6 +705,7 @@ void Loader::load_team(Object& object, UnitType& unit) {
         unit.team_movement.deceleration = team->fixed("OverrideDeceleration", report_, false);
         unit.lua_script = team->text("Lua_Script"); // SOS-01/19: inherited runtime attachment; a blank override keeps the parent's (ML-24)
         unit.unit_ai = has_behavior(*team, "UNIT_AI"); // WTA-29: the runtime container, not the purchase template
+        unit.ai_dummy = flag(*team, "Is_Dummy", false).value_or(false); // DCL-01: the runtime team, not the purchase type
         // WBP-51: the runtime squadron object is this team, not the purchase template.
         // Its craft retain their own effective collision flags.
         unit.living_projectile_collision = flag(*team, "Collidable_By_Projectile_Living", false).value_or(false);

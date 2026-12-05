@@ -45,6 +45,11 @@ def driver(steps, out_dir, quit_at):
                                 '            + (" disabled:" + ("yes" if button.disabled else "no") if button != null else "")\n'
                                 '            + " panel:" + ("yes" if panel != null else "no")))\n'
                                 '        file.close()\n') % (out_dir, arg, BUTTON, PANEL))
+        elif action == "icon":
+            body.append(head + ('        var file = FileAccess.open("%s/%s", FileAccess.WRITE)\n'
+                                '        var icon = root.find_child("GalacticLanRosterFactionIcon", true, false)\n'
+                                '        file.store_string("yes" if icon != null and icon.texture != null and icon.is_visible_in_tree() else "no")\n'
+                                '        file.close()\n') % (out_dir, arg))
     return '''extends SceneTree
 var elapsed = 0.0
 %s
@@ -131,13 +136,15 @@ class GalacticLanRosterRuntime(unittest.TestCase):
             # The Remake mod brings its own campaigns (it has no Sandbox_* entry): the mod arm opens one of them.
             arms.append(("mod", ("--eawr-mod-root", remake), MOD_CAMPAIGN))
         for arm, mod, campaign in arms:
-            for fixture, rows in (("coop", 4), ("three", 7)):
-                for size in ((1600, 900), (1680, 720)):
+            for fixture, rows in (("two", 2), ("coop", 4)):
+                for size in ((1600, 900), (2560, 1080)):
                     with self.subTest(arm=arm, fixture=fixture, size=size):
-                        steps = [(15.0, "player_key", ""), (18.0, "size", "client.txt"), (18.2, "shot", "list.png")]
+                        steps = [(15.0, "player_key", ""), (18.0, "size", "client.txt"), (18.1, "icon", "icon.txt"), (18.2, "shot", "list.png")]
                         sheet = "%s-%s-%dx%d" % (arm, fixture, *size)
-                        directory, log = self.run_viewer(steps, 20.0, ("--eawr-galactic-roster-fixture-set", fixture, *mod), sheet, size=size, campaign=campaign)
+                        fixture_args = ("--eawr-galactic-roster-fixture", "2") if fixture == "two" else ("--eawr-galactic-roster-fixture-set", fixture)
+                        directory, log = self.run_viewer(steps, 20.0, (*fixture_args, *mod), sheet, size=size, campaign=campaign)
                         self.assertIn("rows=%d" % rows, " ".join(re.findall(r"EAWR galactic roster: open rows=\d+", log)))
+                        self.assertEqual((directory / "icon.txt").read_text(), "yes")
                         print("client size", sheet, (directory / "client.txt").read_text())
 
 

@@ -60,6 +60,10 @@ inline core::Result<ValueList> fail(std::string message) {
     return core::Result<ValueList>::failure(make_error(authoritative::codes::invalid_request, std::move(message)));
 }
 
+inline core::Result<ValueList> fail_turn_read(std::string message) {
+    return core::Result<ValueList>::failure(make_error(authoritative::fatal_binding_failure, std::move(message)));
+}
+
 inline core::Result<ValueList> none() { return core::Result<ValueList>::success(ValueList{}); }
 
 // RS-01: an argument or lookup error the original logs and then returns nil from. The call reports the

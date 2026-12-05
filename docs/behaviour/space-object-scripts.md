@@ -476,3 +476,8 @@ bomb, point-defence and corrupt-systems ownership gates remain until their separ
 (SOS-44). The production witness pins the first activation at tick 1 instead of tick 2, and checks
 1/2/4/8 plus reverse partitions, a checkpoint continued on a different worker count, deferred
 non-ability commands and world-only replay of the recorded uses.
+
+Tactical object `Face_Immediate` accepts a position or an object whose position supplies the target;
+additional arguments are ignored. The retail debug build rotates the object in three dimensions
+without moving it, and resets its facing when the target coincides with its position. The script
+command follows the deferred non-ability command boundary described above and is recorded in replay.

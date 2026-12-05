@@ -5,6 +5,17 @@
 #include <algorithm>
 
 namespace eawr::viewer::galactic {
+// #9475: use the resolved battle player and team, including a seat that joined another side.
+[[nodiscard]] inline bool battle_objective_defender(std::span<const sim::tactical::Player> players,
+    const sim::tactical::PlayerId view_player, const sim::tactical::PlayerId defender) {
+    if (view_player == 0 || defender == 0) return false;
+    if (view_player == defender) return true;
+    const auto local = std::find_if(players.begin(), players.end(),
+        [view_player](const auto& player) { return player.player_id == view_player; });
+    const auto defending = std::find_if(players.begin(), players.end(),
+        [defender](const auto& player) { return player.player_id == defender; });
+    return local != players.end() && defending != players.end() && local->team_id == defending->team_id;
+}
 // #8182 / D11: what the battle child of `frame` is to one seat. A seat bound to a battle player enters it and commands:
 // its own faction, or the side it joined (owner rules D11-D13, legacy #8082). Every other seat (no battle player, so a
 // join that is still open included) does not enter: it stays on the galaxy, where the join dialog is shown. While any join is
@@ -46,6 +57,13 @@ struct BattleSeatView {
     if (binding->player == 0)
         return watching && battle_can_watch(frame, seat) ? BattleSeatView{true, frame.battle_join->first_player, false} : BattleSeatView{};
     return {true, binding->player, true};
+}
+
+// The live handoff uses the same resolved perspective for the objective as for the battle view.
+[[nodiscard]] inline bool handoff_objective_defender(const platform::LiveGameFrame& frame, const sim::SeatId seat,
+    const bool watching, std::span<const sim::tactical::Player> players) {
+    const auto view = battle_seat_view(frame, seat, watching);
+    return view.enter && battle_objective_defender(players, view.view_player, frame.conflict->defender);
 }
 
 // Whether the loaded child battle of `frame` is still waited for by `seat`: the seat will mount it (a battle player is

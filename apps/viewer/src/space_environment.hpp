@@ -30,6 +30,7 @@
 #include <vector>
 
 namespace eawr::battle { struct BattleStart; }
+namespace eawr::scene { struct Placement; }
 
 namespace eawr::data {
 class Catalog;
@@ -192,6 +193,7 @@ public:
         // #32: the populated scene, composed by the default environment view
         // only. Empty composes the environment alone.
         const battle::BattleStart* battle_start{};
+        std::function<void(const scene::Placement&, const assets::Model&, const assets::Map&, const FixedCamera&)> radar_background;
         SpacePopulateHook populate;
         SpaceEffectsHook effects;
         // P2-20a (#83): writes the report's "hud" line when a HUD is drawn.

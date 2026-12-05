@@ -18,7 +18,7 @@ inline constexpr std::uint32_t policy_version = 1U;
 
 enum class Operation : std::uint8_t {
     move, negate, reciprocal, fraction, exp2, log2, reciprocal_square_root, sine, cosine, // one source
-    minimum, maximum, add, multiply,                                                        // two sources
+    minimum, maximum, less, greater_equal, add, multiply,                                                // two sources
     select,                                                                                 // three sources
     dot,                                                                                    // two sources, one result
 };

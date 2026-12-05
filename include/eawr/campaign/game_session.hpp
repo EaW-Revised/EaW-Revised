@@ -468,6 +468,11 @@ public:
         std::function<core::Result<void>()> write_back;
     };
     void set_child_globals(ChildGlobals globals);
+    // #9324: the campaign owner's reaction to a strategic auto-resolve beginning (retail: the scoring module's tactical-statistics
+    // reset reaches the registry; no tactical ending event). Run once per conflict, when the solver initiates it, as a checked
+    // commit into the campaign registry; unset (the default) does nothing.
+    using AutoResolveRegistryReset = std::function<core::Result<void>()>;
+    void set_auto_resolve_registry_reset(AutoResolveRegistryReset reset);
     // The link installed when a child is built (the owner may install it after the layer services were wired).
     [[nodiscard]] std::function<std::shared_ptr<script::foc::CampaignGlobals>()> child_globals() const;
 

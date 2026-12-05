@@ -3,6 +3,7 @@
 // Records are discovered once (prime), the content digests are requested then so they are ready by save time, and every
 // save/load operation copies the current cached description. Nothing here waits for hashing: a digest that is not ready stays null.
 #include "eawr/mods/content_digest.hpp"
+#include "eawr/mods/display_names.hpp"
 #include "eawr/mods/save_description.hpp"
 #include "eawr/mods/steam/library_folders.hpp"
 #include "eawr/mods/steam/paths.hpp"
@@ -35,6 +36,21 @@ struct State {
     std::optional<mods::ModDescription> final_description; // set once every digest is settled
 };
 inline State& state() { static State s; return s; }
+// The names the launcher resolved for the mods it mounted (--eawr-mod-names-file <path>); empty without the flag.
+// Reads Godot settings: call on the main thread only.
+inline std::map<std::string, std::string> launcher_mod_names() {
+    const auto args = godot::OS::get_singleton()->get_cmdline_user_args();
+    for (int i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] != godot::String(std::string(mods::launcher_mod_names_flag).c_str())) continue;
+        const auto value = godot::String(args[i + 1]).utf8();
+        auto names = mods::read_launcher_mod_names_file(std::string(value.get_data(), static_cast<std::size_t>(value.length())));
+        // A missing, bad or oversized file never fails the launch: the names come from the mods themselves instead.
+        if (names.empty())
+            godot::UtilityFunctions::print("EAWR: --eawr-mod-names-file ignored (missing, not a version 1 names file, or larger than 64 KiB)");
+        return names;
+    }
+    return {};
+}
 // Reads Godot settings: call on the main thread only.
 inline mods::ContentDigestOptions digest_options() {
     mods::ContentDigestOptions options;
@@ -58,7 +74,8 @@ inline mods::ContentDigestOptions digest_options() {
 }
 // Runs on the worker thread without touching Godot; the lock is taken only to commit the result.
 inline void discover_mounted(const std::filesystem::path& game_root, const mods::Profile& profile,
-                             mods::ContentDigestOptions digest_opts) {
+                             mods::ContentDigestOptions digest_opts,
+                             const std::map<std::string, std::string>& launcher_names = {}) {
     std::vector<mods::ModRecord> found;
     std::shared_ptr<mods::ContentDigests> digests;
     std::map<std::string, std::string> names;
@@ -77,7 +94,11 @@ inline void discover_mounted(const std::filesystem::path& game_root, const mods:
         mods::read_mod_metadata(catalog);
         if (!profile.layers.empty()) digests = std::make_shared<mods::ContentDigests>(std::move(digest_opts));
         for (const auto& record : catalog.records)
-            if (!record.key.empty() && !record.name.empty() && record.name.rfind("Workshop item ", 0) != 0) names.emplace(record.key, record.name);
+            if (!record.key.empty())
+                if (auto name = mods::resolve_display_name(record.key,
+                        record.metadata.member("modinfo") ? record.name : std::string{}, launcher_names,
+                        mods::steam::path_to_utf8(mods::steam::path_from_utf8(record.root).filename())); !name.empty())
+                    names.emplace(record.key, std::move(name));
         for (const auto& layer : profile.layers) {
             // Only the mounted layers are hashed; apply(request=true) queues the background job and returns at once.
             if (digests) if (const auto* record = mods::find_chain_record(catalog.records, layer.key)) {
@@ -107,8 +128,9 @@ inline void prime_mounted_mods(const std::filesystem::path& game_root) {
     mods::Profile profile = viewer_load_note_context(true).profile; // Godot state is read here, not on the worker
     s.profile = profile;
     auto options = mounted_mods_detail::digest_options();
-    s.worker = std::thread([game_root, profile = std::move(profile), options = std::move(options)]() mutable {
-        mounted_mods_detail::discover_mounted(game_root, profile, std::move(options));
+    auto launcher_names = mounted_mods_detail::launcher_mod_names();
+    s.worker = std::thread([game_root, profile = std::move(profile), options = std::move(options), launcher_names = std::move(launcher_names)]() mutable {
+        mounted_mods_detail::discover_mounted(game_root, profile, std::move(options), launcher_names);
     });
 }
 

@@ -26,6 +26,7 @@
 #include "eawr/campaign/ai_selection_content.hpp"
 #include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/game_session.hpp"
+#include "../../src/campaign/galactic_object_perception.hpp"
 
 #include <algorithm>
 #include <array>
@@ -53,6 +54,9 @@ ai::GalacticPerceptionSetup setup() {
     ai::GalacticPerceptionSetup out; out.maximum_ground_level = out.maximum_space_level = real(5);
     out.players = {{1, 1, "Empire", "Normal", false, true, false, 10},
         {2, 2, "Rebel", "Normal", false, false, true, 20}, {3, 3, "Pirates", "Normal", true, false, false, 0}};
+    out.enemy_relations.emplace();
+    for (const auto player : {1U, 2U, 3U}) for (const auto other : {1U, 2U, 3U})
+        out.enemy_relations->push_back({player, other, player != other});
     out.planets = {{10, "ALPHA", 0, {}, {}, {}, {}, {}}, {11, "BETA", 0, {}, {}, {}, {}, {}}, {20, "GAMMA", 0, {}, {}, {}, {}, {}}};
     for (const auto id : {100U, 200U, 300U, 400U, 500U, 600U, 700U, 800U, 900U, 1000U}) {
         foc::AiType named; named.type_id = id; named.name = "TYPE" + std::to_string(id); out.types.push_back(named);
@@ -176,6 +180,7 @@ struct Host {
             {"ADVANCE", "Variable_Self.CanAdvanceTech"}, {"MAINT", "Variable_Self.Maintenance"},
             {"RAWMAINT", "Variable_Self.MaintenanceUnnormalized"}, {"GROSS", "Variable_Self.GrossIncomeUnnormalized"},
             {"NET", "Variable_Self.NetIncomeUnnormalized"}, {"SPACE", "Variable_Self.SpaceTotalUnnormalized"},
+            {"AGE", "Game.Age"}, {"OPENRAW", "Variable_Target.OpenStructureSlotsUnnormalized"},
             {"GROUND", "Variable_Self.GroundTotalUnnormalized"},
             {"MASK", "Variable_Self.SpaceTotalUnnormalized {Parameter_Category=4}"},
             {"BUDGET", "Variable_Self.BudgetFractionToBuild {Parameter_Type=\"TYPE500\"}"},
@@ -229,6 +234,36 @@ std::string ground_leaves(unsigned workers) {
     must(host.world->bind(view, {}, executor, 90, 200));
     std::uint64_t sequence{}; must(host.engine.before_service(*host.world, host.scripts, sequence, &executor));
     expect(host.query("OPENSLOTS") == real(-1), "GGL-01 overfull landed list gives signed negative capacity");
+    expect(host.query("AGE") == ai::to_single(real(9) / real(30)), "Game.Age reads the galactic mode clock");
+    auto sixty = setup(); sixty.logical_fps = 60;
+    Host sixty_host(sixty);
+    must(sixty_host.world->bind(view, {}, executor, 90, 200));
+    std::uint64_t sixty_sequence{}; must(sixty_host.engine.before_service(*sixty_host.world, sixty_host.scripts, sixty_sequence, &executor));
+    const auto age_root = std::filesystem::temp_directory_path() / "eawr-galactic-age-equation";
+    const auto age_file = age_root / "xml" / "ai" / "perceptualequations" / "age.xml";
+    std::filesystem::create_directories(age_file.parent_path());
+    { std::ofstream out(age_file); out << "<Equations><Age>Game.Age</Age></Equations>"; }
+    eawr::vfs::MountSpec age_mount; age_mount.layer_id = "age"; age_mount.data_root = age_root;
+    const auto age_files = must(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{age_mount}));
+    const auto story = must(eawr::campaign::GalacticObjectPerception::load(age_files));
+    std::string why; std::uint64_t visited{};
+    const auto story_age = story->evaluate("Age", 1, {}, *view, 0, why, visited, nullptr, nullptr, sixty.logical_fps);
+    expect(story_age && story_age == sixty_host.query("AGE") && *story_age == ai::to_single(real(9) / real(60)),
+        "story and AI Game.Age use the same nondefault logical rate");
+    expect(host.query("OPENRAW") == real(3), "raw open structure slots subtract completed ground specials");
+    auto overfull = *view->production();
+    overfull.planets.front().ground_slots = 1;
+    overfull.planets.front().ground_level = 0;
+    gc::NativeSnapshotChanges changed; changed.production = overfull;
+    Host zero_level;
+    must(zero_level.world->bind(gc::GalacticSnapshot::native_view(view, changed), {}, executor, 90, 200));
+    std::uint64_t zero_sequence{}; must(zero_level.engine.before_service(*zero_level.world, zero_level.scripts, zero_sequence, &executor));
+    expect(zero_level.query("OPENRAW") == real(1), "zero base level suppresses the retained special count");
+    changed.production->planets.front().ground_level = 1;
+    Host negative;
+    must(negative.world->bind(gc::GalacticSnapshot::native_view(view, changed), {}, executor, 90, 200));
+    std::uint64_t negative_sequence{}; must(negative.engine.before_service(*negative.world, negative.scripts, negative_sequence, &executor));
+    expect(negative.query("OPENRAW") == real(-1), "raw open slots preserve a signed overfull result");
     expect(host.world->evaluate(host.engine, "OPENSLOTS", 1, host.engine.target_of_object(11)) == real(2),
         "GGL-01 empty landed list leaves authored capacity despite production objects");
     expect(!host.world->evaluate(host.engine, "OPENSLOTS", 1, nullptr), "ground capacity requires a planet");
@@ -343,7 +378,12 @@ std::string defended_territories(unsigned workers) {
         control.planets.push_back(planet);
     }
     changes.control = control;
-    const auto view = gc::GalacticSnapshot::native_view(snapshot(0, generation), changes);
+    const auto base = snapshot(0, generation);
+    changes.production = *base->production();
+    changes.production->nested_creation.emplace();
+    for (const auto player : {1U, 2U, 3U}) for (const auto other : {1U, 2U, 3U})
+        changes.production->nested_creation->relations.push_back({player, other, player != other});
+    const auto view = gc::GalacticSnapshot::native_view(base, changes);
     Host host;
     must(host.world->bind(view, {}, executor, 0, 200));
     std::uint64_t sequence{}; must(host.engine.before_service(*host.world, host.scripts, sequence, &executor));
@@ -380,6 +420,9 @@ std::string defended_territories(unsigned workers) {
     Host allied(allied_setup);
     gc::NativeSnapshotChanges alliance; alliance.observer = *view->observer();
     alliance.observer->players[0].allies = {2}; alliance.observer->players[1].allies = {1};
+    alliance.production = *view->production();
+    for (auto& relation : alliance.production->nested_creation->relations)
+        if ((relation.player == 1 && relation.other == 2) || (relation.player == 2 && relation.other == 1)) relation.enemy = false;
     must(allied.world->bind(gc::GalacticSnapshot::native_view(view, alliance), {}, executor, 0, 200));
     sequence = 0; must(allied.engine.before_service(*allied.world, allied.scripts, sequence, &executor));
     expect(allied.query("HUMANSPACE") == real(0) && allied.query("HUMANGROUND") == real(1),

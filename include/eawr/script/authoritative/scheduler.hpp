@@ -218,6 +218,9 @@ struct SessionConfig {
     // call): the failing thread ends, its staged output is rolled back and the instance keeps running. Budget and
     // quota faults retire the instance either way. A host policy, not saved with the session.
     bool retire_on_lua_error = true;
+    // Keep successful engine calls when a later Lua error ends the call.
+    // The failed binding itself is still atomic. Host policy; not serialized.
+    bool preserve_output_on_lua_error = false;
     // Names this scheduler in host_work_peaks() ("story", "object"; empty for the rest). Diagnostic only, not saved.
     std::string label{};
     // Synchronous query sessions receive nondecreasing 1/30-second mode time
@@ -255,6 +258,10 @@ using ProximityCandidates = std::function<std::vector<Handle>(const ProximityQue
 // A host binding: arguments in, results out. A failure raises a Lua error with
 // its message; the resume or handler that called it is rolled back.
 using Binding = std::function<core::Result<ValueList>(BindingContext&, const ValueList&)>;
+
+// Internal binding failure sentinel: a host consistency violation must retire
+// the instance and discard its whole turn, even under the tactical Lua policy.
+inline constexpr std::string_view fatal_binding_failure = "fatal-binding-failure";
 
 // Opt-in native effects (docs/lua-sandbox.md, immediate effects). A shadow owns
 // every mutable dependency of its actions, including notifications and identity
@@ -375,6 +382,9 @@ struct ServiceReport {
 
 // Per-service choices of the host. They are inputs of the tick, like its events.
 struct ServiceOptions {
+    // A GC host may run its scoring instance before mode service and complete
+    // the same scheduler tick at the later story barrier.
+    std::optional<std::uint64_t> early_instance{};
     // An in-tick owner defers these instances, including their callbacks,
     // until its next subset service. Fresh definitions can still run at a barrier.
     std::function<bool(std::uint64_t instance)> defer_instance{};
@@ -499,6 +509,9 @@ public:
     // completed tick.
     [[nodiscard]] core::Result<void> submit_event(ScriptEvent event);
 
+    // Whether the next galactic early service has queued work for this instance.
+    [[nodiscard]] bool has_due_events(std::uint64_t instance) const;
+
     // Services every instance for the next tick: delivers due events and timers
     // in key order, pumps threads, then commits in instance order. The instance
     // default phase runs partitioned on the executor; an immediate-effect host
@@ -618,8 +631,10 @@ private:
 );
 
 using GlobalValueReader = std::function<std::optional<Value>(const std::string&)>;
+using GlobalValueInstanceReader = std::function<std::optional<Value>(std::uint64_t, const std::string&)>;
 inline constexpr std::string_view global_value_command = "foc.global-value";
-[[nodiscard]] core::Result<void> register_shared_global_values(ScriptScheduler&, GlobalValueReader);
+[[nodiscard]] core::Result<void> register_shared_global_values(ScriptScheduler&, GlobalValueReader,
+    GlobalValueInstanceReader = {});
 // StringCompare(a, b): the case-insensitive string equality of the original (SC-01), for every host that has no
 // scoring-specific one.
 [[nodiscard]] core::Result<void> register_string_compare(ScriptScheduler&);

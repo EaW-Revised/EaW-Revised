@@ -27,9 +27,10 @@ public:
     void begin_frame() { refused_ = 0; }
     [[nodiscard]] core::Result<std::optional<presentation::particles::EffectHandle>> spawn(
         presentation::particles::EffectRegistry& registry,
-        const presentation::particles::SystemDefinition& definition, std::uint32_t seed) {
+        const presentation::particles::SystemDefinition& definition, std::uint32_t seed,
+        std::size_t requested = 4096) {
         using Result = core::Result<std::optional<presentation::particles::EffectHandle>>;
-        const auto capacity = std::min<std::size_t>(4096, limit_ - used_);
+        const auto capacity = std::min(requested, limit_ - used_);
         if (!capacity) { ++refused_; return Result::success(std::nullopt); }
         auto spawned = registry.spawn(definition, seed, capacity);
         if (!spawned) return Result::failure(spawned.error());

@@ -56,6 +56,9 @@ ai::GalacticPerceptionSetup perception(bool fog) {
     ai::GalacticPerceptionSetup out; out.seed = 71; out.uses_fog = fog;
     out.players = {{1, 1, "EMPIRE", "NORMAL", false, true, false, 1},
         {2, 2, "REBEL", "NORMAL", false, false, true, 2}, {3, 3, "PIRATES", "NORMAL", true, false, false, 0}};
+    out.enemy_relations.emplace();
+    for (const auto player : {1U, 2U, 3U}) for (const auto other : {1U, 2U, 3U})
+        out.enemy_relations->push_back({player, other, player != other && player != 3 && other != 3});
     for (gc::PlanetId id = 1; id <= 5; ++id) out.planets.push_back({id, "P" + std::to_string(id), 100 + id, {}, {}, {}, std::vector<std::pair<std::uint64_t, ai::Real>>{}, {}});
     ai::GalacticForceType force; force.type = 100; force.categories = 1; force.power = real(42); force.object_traits = ai::GalacticObjectTraits{}; out.force_types.push_back(force);
     out.maximum_fleet_distance = real(10); return out;

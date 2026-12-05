@@ -213,6 +213,8 @@ struct SkirmishSetupMode::State final {
     ProfileStore profile_store;
     model::PlayerProfile player_profile;
     bool profile_live{};
+    std::string online_saved_name;
+    std::uint32_t online_saved_colour{};
     bool cancel_requested{}, cancel_routed{};
     battle::MatchOptions defaults;
     std::optional<skirmish::SetupOptionsEdit> editing;
@@ -289,6 +291,7 @@ struct SkirmishSetupMode::State final {
     void process_cancel();
     void apply_profile();
     void record_profile();
+    void record_online_profile();
     void process_lan();
     void refresh_map(int index);
     void filter_maps();
@@ -1810,10 +1813,26 @@ bool SkirmishSetupMode::ready(Node3D& host) {
     return true;
 }
 
+void SkirmishSetupMode::State::record_online_profile() {
+    if (!online_mode || !online_screen) return;
+    const auto name = online_screen->player_name();
+    const auto colour = online_screen->player_colour();
+    if (record_online_lobby_profile(player_profile, name, colour, online_saved_name, online_saved_colour)) {
+        std::string error;
+        if (!profile_live || profile_store.save(player_profile, error)) {
+            online_saved_name = name;
+            online_saved_colour = colour;
+        } else {
+            UtilityFunctions::printerr(text("EAWR online profile not saved: " + error));
+        }
+    }
+}
+
 void SkirmishSetupMode::process() {
     auto& state = *state_;
     if (!state.visible) return;
     if (state.online_mode) {
+        state.record_online_profile();
         state.lan = state.online_screen->lan_match();
         if (auto selected = state.online_screen->take_start()) { state.lan = state.online_screen->lan_match(); state.pending = std::move(selected); }
         else if (!state.online_screen->shown()) state.cancel_requested = true;
@@ -2283,6 +2302,8 @@ void SkirmishSetupMode::enter_online(model::NetworkSettings settings) {
         state.notice = "The online lobby could not be opened."; memdelete(state.online_screen); state.online_screen = nullptr; state.online_id = 0;
         state.cancel_requested = true; return;
     }
+    state.online_saved_name = state.online_screen->player_name();
+    state.online_saved_colour = state.online_screen->player_colour();
     state.layer->hide(); state.online_mode = true; state.visible = true; state.cancel_requested = false;
     state.online_screen->show(*state.host, model::LobbySourceKind::online);
 }
@@ -2302,6 +2323,7 @@ void SkirmishSetupMode::enter(const bool lan) {
 
 void SkirmishSetupMode::leave() {
     auto& state = *state_;
+    state.record_online_profile();
     if (state.online_mode && state.online_screen) { state.online_screen->dismiss(); state.online_screen->lan_match()->cancel(); }
     state.online_mode = false;
     if (state.lan) { state.lan->cancel(); state.lan.reset(); }

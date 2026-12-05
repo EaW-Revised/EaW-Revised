@@ -335,6 +335,7 @@ void test_culling_latch_matches_live();
 void test_frame_number_latch_matches_live();
 void test_frame_work_merge_adds_once();
 void test_batch_matches_serial();
+void test_kite_program_sampling();
 void test_attachment_batch_matches_serial();
 void test_attachment_batch_requires_stats();
 void test_batch_hashes_on_request();

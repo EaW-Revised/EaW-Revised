@@ -321,6 +321,7 @@ void GalacticMode::State::hide_planet_overlays(const galactic_view::ObjectId pla
          found != status_effect_icons.end() && found->first.first == planet; ++found) found->second->hide();
     if (const auto icon = planet_bonus_icons.find(planet); icon != planet_bonus_icons.end()) icon->second->hide();
     if (const auto icon = planet_weather_icons.find(planet); icon != planet_weather_icons.end()) icon->second->hide();
+    if (const auto ring = planet_rings.find(planet); ring != planet_rings.end()) ring->second->hide();
     if (const auto label = planet_corruption_labels.find(planet); label != planet_corruption_labels.end()) label->second->hide();
 }
 
@@ -393,7 +394,7 @@ Control* GalacticMode::State::planet_ui_group(const galactic_view::ObjectId plan
     return entry->second;
 }
 
-void GalacticMode::State::add_planet_overlay(const galactic_view::ObjectId planet, Control* control) {
+void GalacticMode::State::add_planet_overlay(const galactic_view::ObjectId planet, Control* control, const bool ring) {
     // The group's material (the occluder discs of nearer planet bodies) reaches the control and its children.
     control->set_use_parent_material(true);
     auto* group = planet_ui_group(planet);
@@ -402,7 +403,7 @@ void GalacticMode::State::add_planet_overlay(const galactic_view::ObjectId plane
     const auto name_index = found != planet_labels.end() && found->second && found->second != control
         && found->second->get_parent() == group ? static_cast<std::size_t>(found->second->get_index()) : count;
     group->add_child(control);
-    group->move_child(control, static_cast<int>(galactic_view::planet_overlay_slot(false, count, name_index)));
+    group->move_child(control, static_cast<int>(galactic_view::planet_overlay_slot(ring, count, name_index)));
 }
 
 namespace {
@@ -571,6 +572,7 @@ void GalacticMode::State::update_planet_labels() {
         }
         for (const auto& [id, icon] : planet_bonus_icons) if (!visible(id)) icon->hide();
         for (const auto& [id, icon] : planet_weather_icons) if (!visible(id)) icon->hide();
+        for (const auto& [id, ring] : planet_rings) if (!visible(id)) ring->hide();
         for (const auto& [id, label] : planet_corruption_labels) if (!visible(id)) label->hide();
     };
     if (!displayed_snapshot) {
@@ -579,6 +581,7 @@ void GalacticMode::State::update_planet_labels() {
         for (const auto& [key, icon] : status_effect_icons) { static_cast<void>(key); icon->hide(); }
         for (const auto& [id, icon] : planet_bonus_icons) { static_cast<void>(id); icon->hide(); }
         for (const auto& [id, icon] : planet_weather_icons) { static_cast<void>(id); icon->hide(); }
+        for (const auto& [id, ring] : planet_rings) { static_cast<void>(id); ring->hide(); }
         for (const auto& [id, label] : planet_corruption_labels) { static_cast<void>(id); label->hide(); }
         for (auto& [id, record] : planet_label_records) { static_cast<void>(id); record.placed = false; record.overlays = false; }
         hide_unused_labels();
@@ -699,6 +702,7 @@ void GalacticMode::State::update_planet_labels() {
         ++hud_label_placed;
         hud_planet_anchors[planet->id] = anchor;
         hide_planet_overlays(planet->id);
+        update_planet_ring(planet->id, anchor, ui_scale, alpha);
         update_planet_levels(planet->id, anchor, ui_scale, alpha);
         update_fleet_badges(planet->id, anchor, ui_scale, alpha);
         update_planet_status_icons(planet->id, anchor, ui_scale, alpha);
@@ -881,6 +885,7 @@ void GalacticMode::State::update_planet_labels() {
     for (const auto& [key, icon] : status_effect_icons) { static_cast<void>(icon); retire(key.first); }
     for (const auto& [id, icon] : planet_bonus_icons) { static_cast<void>(icon); retire(id); }
     for (const auto& [id, icon] : planet_weather_icons) { static_cast<void>(icon); retire(id); }
+    for (const auto& [id, ring] : planet_rings) { static_cast<void>(ring); retire(id); }
     for (const auto& [id, label] : planet_corruption_labels) { static_cast<void>(label); retire(id); }
     for (auto& [id, record] : planet_label_records) if (record.pass != planet_label_pass) { static_cast<void>(id); record.placed = false; }
     // The GPU contract reads the camera the stacking used, to check the group order against depth on its own.
@@ -1197,7 +1202,11 @@ void GalacticMode::State::refresh_hud_facts_pass() {
         }
         const auto* owner = content ? galactic_view::affiliation_for_owner(*content, facts.observed_owner) : nullptr;
         if (owner) {
-            facts.name_colour = owner->primary;
+            // Legacy #9305, WGUI-187: the planet display's colour (name, income, radar blip, ring, selection cursor and
+            // tooltip pips) is the owner faction's resolved colour: the local faction's Player_Color and another playable
+            // faction's Enemy_Color under the simplified-colours option, else the faction's own Color.
+            const auto* local = galaxy->local.player ? galactic_view::affiliation_for_owner(*content, galaxy->local.player) : nullptr;
+            facts.name_colour = galactic_view::resolved_faction_colour(*content, *owner, local, simplified_faction_colours());
         } else facts.name_colour = {100.0F / 255.0F, 100.0F / 255.0F, 100.0F / 255.0F};
         // WGUI-100: tooltip badge follows apparent allegiance, while WGUI-96
         // overview tint continues to require current ownership knowledge.
@@ -1329,6 +1338,44 @@ void GalacticMode::State::update_planet_bonus_icon(const galactic_view::ObjectId
     slot->set_size({static_cast<float>(rect.width), static_cast<float>(rect.height)});
     slot->set_position({static_cast<float>(rect.x), static_cast<float>(rect.y)});
     slot->set_modulate(Color(style.tint.r, style.tint.g, style.tint.b, alpha));
+    slot->show();
+}
+
+void GalacticMode::State::update_planet_ring(const galactic_view::ObjectId id, const Vector2 anchor, const float scale,
+    const float alpha) {
+    // #9397: retail draws a ring around every overview planet from the `g_planet_ring` component: its icon at the authored
+    // Scale, centred on the planet's point, in the owner's colour (the observed name colour: Neutral while
+    // ownership is unknown) with the authored colour's alpha. A name outside the command-bar atlas draws nothing (#6053).
+    const auto* component = command_catalog.find("g_planet_ring");
+    const auto facts = hud_facts.find(id);
+    if (!component || facts == hud_facts.end()) return;
+    const auto icons = component->list(data::ui::Field::icon_texture_name);
+    if (icons.empty()) return;
+    const std::string icon{icons.front()};
+    const auto style = galactic_view::planet_ring_style(&facts->second.name_colour,
+        component->color(data::ui::Field::color).value_or(data::ui::Rgba8{255, 255, 255, 255}).a, alpha);
+    if (!style.visible
+        || !galactic_view::command_bar_icon_in_atlas(command_atlas ? &command_atlas->directory : nullptr, icon, command_icon_atlas_cache)) return;
+    const Ref<Texture2D> texture = command_texture(icon);
+    if (texture.is_null()) return;
+    auto*& slot = planet_rings[id];
+    if (!slot) {
+        slot = memnew(TextureRect);
+        slot->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        slot->set_name(String::utf8(("planet_ring_" + std::to_string(id)).c_str()));
+        slot->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
+        // The original draws the ring before every other planet control (name, income, icons, fleets): the group's first
+        // child whatever order the other controls were created in (planet_overlay_slot).
+        add_planet_overlay(id, slot, true);
+    }
+    // The original positions the ring on the planet's projected point alone: the component's Offset is not applied.
+    const auto size = texture->get_size();
+    const auto rect = galactic_view::planet_bonus_icon_rect(anchor.x, anchor.y, 0.0, 0.0,
+        scale, size.x, size.y, component->number(data::ui::Field::scale).value_or(1.0F));
+    slot->set_texture(texture);
+    slot->set_size({static_cast<float>(rect.width), static_cast<float>(rect.height)});
+    slot->set_position({static_cast<float>(rect.x), static_cast<float>(rect.y)});
+    slot->set_modulate(Color(style.tint.r, style.tint.g, style.tint.b, style.alpha));
     slot->show();
 }
 
@@ -2833,13 +2880,15 @@ bool GalacticMode::State::update_command_bar_economy(const sim::galactic::Galact
 std::string GalacticMode::State::hover_panel_source_label(const sim::galactic::TypeId type) const {
     // The retail panel names an income source by its ability's Specific_Mod_Source_Text and prints its missing-text marker
     // for a key the text database has no entry for (Remake 4.0's Secutor authors TEXT_TOOLTIP_SECUTOR_UPKEEP, which no text
-    // file defines: its -500 row reads [MISSING] in the owner's retail picture). A source that authors no key at all has no
-    // retail capture yet: its row keeps the object's own name (the caller's fallback), an empty label here.
+    // file defines: its -500 row reads [MISSING] in the owner's retail picture). If no source key is authored,
+    // retail uses the object's own Text_ID.
     const auto name = production_names.find(type);
     const auto art = name == production_names.end() ? production_art.end() : production_art.find(name->second);
-    if (art == production_art.end() || art->second.income_source_text_id.empty() || !battle_text) return {};
-    const auto value = battle_text(art->second.income_source_text_id);
-    return value.empty() || value == art->second.income_source_text_id
+    if (art == production_art.end() || !battle_text) return {};
+    const auto& key = art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
+    if (key.empty()) return {};
+    const auto value = battle_text(key);
+    return value.empty() || value == key
         ? std::string(presentation::ui::income_breakdown::missing_text) : value;
 }
 
@@ -2857,6 +2906,9 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
         looks.description = battle_text(keys->second[std::min(wanted, keys->second.size() - 1)]);
         return looks;
     }
+    const bool total = name == "Text_Day_Credits";
+    looks.row_style = total ? presentation::ui::UnitCardLooks::RowStyle::total_income
+                            : presentation::ui::UnitCardLooks::RowStyle::planet_income;
     if (!income_breakdown_loaded && filesystem) {
         income_breakdown_loaded = true;
         const auto loaded = breakdown::load(*filesystem);
@@ -2879,11 +2931,21 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
             if (type_name == state.production_names.end()) return std::nullopt;
             return std::pair{type_name->second, state.hover_panel_source_label(type)};
         }
+        std::string object_key(sim::galactic::TypeId type) const override {
+            const auto name = state.production_names.find(type);
+            const auto art = name == state.production_names.end() ? state.production_art.end() : state.production_art.find(name->second);
+            if (art == state.production_art.end()) return {};
+            return art->second.income_source_text_id.empty() ? art->second.text_id : art->second.income_source_text_id;
+        }
     } labels{*this};
     breakdown::Inputs inputs;
     inputs.labels = &labels;
     inputs.fallback_header = looks.name;
-    const bool total = name == "Text_Day_Credits";
+    inputs.preserve_row_order = true;
+    if (total && content) if (const auto* faction = galactic_view::affiliation_for_owner(*content, galaxy->local.player)) {
+        const auto channel = [](float v) { return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0F, 1.0F) * 255.0F)); };
+        looks.row_accent = data::ui::Rgba8{channel(faction->primary.r), channel(faction->primary.g), channel(faction->primary.b), 255};
+    }
     std::optional<sim::galactic::PlanetIncomeForecast> summed;
     if (total) {
         // The economy pays the view player's OWN planets: a planet known through intelligence is never added.
@@ -2899,6 +2961,28 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
         inputs.credit_multiplier = forecast->credit_multiplier;
         inputs.sum_same_label = true;
         inputs.corruption = forecast->corruption;
+        if (forecast->corruption) if (const auto* state = displayed_snapshot->economy_corruption()) {
+            breakdown::Inputs::RetailExtras extras;
+            if (const auto& observer = displayed_snapshot->observer()) for (const auto& player : observer->players)
+                if (player.player == view_player) extras.benefits_from_corruption = player.benefits_from_corruption;
+            bool complete = true;
+            if (extras.benefits_from_corruption) for (const auto& planet : state->planets) if (planet.piracy.raw() > 0)
+                complete = complete && sim::math::try_add(extras.piracy, planet.piracy, extras.piracy);
+            for (const auto& planet : forecast->planets) {
+                if (planet.siphoned) complete = complete && sim::math::try_add(extras.siphon_income, *planet.siphoned, extras.siphon_income);
+                if (std::find(owned.begin(), owned.end(), planet.planet) == owned.end()) continue;
+                const auto source = std::lower_bound(state->planets.begin(), state->planets.end(), planet.planet,
+                    [](const auto& row, auto id) { return row.planet < id; });
+                if (source == state->planets.end() || source->planet != planet.planet || !source->siphon.active) continue;
+                if (!planet.actual) { complete = false; break; }
+                const auto result = sim::galactic::corruption_fixture::income({source->corruption, view_player,
+                    *planet.actual, source->piracy, source->siphon, displayed_snapshot->clock().galactic_frame,
+                    state->income_factors}, {}, false);
+                if (!result) { complete = false; break; }
+                complete = complete && sim::math::try_add(extras.siphon_expense, result.value().siphon_accrual, extras.siphon_expense);
+            }
+            if (complete) inputs.retail_extras = extras;
+        }
         inputs.applied = forecast->adjusted_payment ? forecast->adjusted_payment : std::optional(forecast->gross_total);
         // The view player's faction emblem heads the total panel: the planet card's overview emblem (one shared table).
         if (const auto icon = fleet_faction_icon_name(view_player, true); !icon.empty()) looks.icon = icon;
@@ -2919,7 +3003,7 @@ std::optional<presentation::ui::UnitCardLooks> GalacticMode::State::hover_panel_
     // planet picture, measured; the rule behind which rows retail indents is not yet captured). The faction panel has none.
     for (std::size_t index = 0; index < tooltip->rows.size(); ++index) {
         const auto& row = tooltip->rows[index];
-        looks.rows.push_back({row.label + suffix, row.amount, static_cast<std::uint8_t>(!total && index > 0 ? 1 : 0), false});
+        looks.rows.push_back({row.label + suffix, row.amount, static_cast<std::uint8_t>(!total && index > 0 ? 1 : 0), false, row.faction_colour});
     }
     looks.rows.push_back({tooltip->total.label + suffix, tooltip->total.amount, 0, true});
     for (const auto& row : tooltip->footer) looks.rows.push_back({row.label + suffix, row.amount, 0, false});

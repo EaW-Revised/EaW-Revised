@@ -197,6 +197,11 @@ core::Result<void> parse_commands(
             if (!read_vec3(reader, to_point.position))
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-teleport-position payload" + at, logical_path);
             command.payload = to_point;
+        } else if (opcode == detail::opcode_script_face_immediate) {
+            ScriptFaceImmediatePayload face;
+            if (!read_vec3(reader, face.position))
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-face-immediate payload" + at, logical_path);
+            command.payload = face;
         } else if (opcode == detail::opcode_script_hide) {
             std::uint32_t hidden{}, hide_reserved{};
             if (!reader.read_u32(hidden) || !reader.read_u32(hide_reserved) || hidden > 1 || hide_reserved != 0)
@@ -231,6 +236,11 @@ core::Result<void> parse_commands(
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid battle console payload" + at, logical_path);
             cheat.kind = static_cast<BattleCheatKind>(kind);
             command.payload = cheat;
+        } else if (opcode == detail::opcode_script_reset_ability_counter) {
+            std::uint32_t reserved1{}, reserved2{};
+            if (!reader.read_u32(reserved1) || !reader.read_u32(reserved2) || reserved1 != 0 || reserved2 != 0)
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-reset-ability-counter payload" + at, logical_path);
+            command.payload = ScriptResetAbilityCounterPayload{};
         } else if (opcode == detail::opcode_script_cancel_hyperspace) {
             std::uint32_t first{}, second{};
             if (!reader.read_u32(first) || !reader.read_u32(second) || first != 0 || second != 0)

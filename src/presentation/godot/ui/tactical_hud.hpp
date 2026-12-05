@@ -265,6 +265,7 @@ public:
         std::vector<presentation::ui::MinimapUnit> units;
         std::vector<presentation::ui::MinimapMemory> memories;
         std::vector<presentation::ui::MinimapHazard> hazards;
+        std::vector<presentation::ui::MinimapBlip> backgrounds;
         struct RadarWarning final { double x{}; double y{}; double age{}; };
         std::vector<RadarWarning> warnings;
         std::optional<std::array<std::array<double, 2>, 4>> ground; // MM-09, source X/Y
@@ -366,7 +367,7 @@ public:
     void set_overview(bool on);
     // TOGGLE_INTERFACE (retail index 88, owner 12-02; ui/interface_visibility.hpp): the command shell (command bar with its tray, and
     // the radar inside it) hides while set. It composes with the overview and the cinematic reasons: it never un-hides what they
-    // hide, and clearing it leaves their hiding in place. The pause banner, the win/lose message and the end panel stay.
+    // hide, and clearing it leaves their hiding in place. The pause banner follows it; win/lose and end panels stay.
     void set_interface_hidden(bool hidden);
     // Whether the shell and the pause banner draw this frame.
     [[nodiscard]] bool shell_shown() const;
@@ -380,6 +381,7 @@ public:
 private:
     void refresh_cinematic();
     void apply_shell_visibility();
+    void apply_pause_visibility();
     struct State;
     std::unique_ptr<State> state_;
 };

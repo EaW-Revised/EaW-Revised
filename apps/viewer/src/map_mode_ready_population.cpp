@@ -803,6 +803,8 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
     const EnqueueLoadStep& enqueue) {
     State& state = *this;
     state.read_retreat_entry(map); // FS-R07: the marker the retreat cinematic is framed from
+    state.minimap_backgrounds.clear();
+    state.minimap_background_camera.reset();
     if (!state.options.attract) {
         // #6972: the scene is told to the render profile (render_settings); the menu's attract is not a space battle.
         enter_render_scene(RenderScene::space_battle);
@@ -989,6 +991,10 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             .fog_admit = state.space_fog_admit,
             .fog_paint_evidence = state.fog ? state.fog_paint_evidence : std::filesystem::path{},
             .battle_start = state.live_session ? state.live_session->start_data() : nullptr,
+            .radar_background = [&state](const scene::Placement& p, const assets::Model& m,
+                                         const assets::Map& map, const FixedCamera& camera) {
+                state.collect_minimap_background(p, m, map, camera);
+            },
             .populate = state.make_population_hook(),
             .effects = attached_effects ? SpaceEffectsHook{
                 .tick = [&state](const FixedCamera& camera, const std::uint32_t tick) {

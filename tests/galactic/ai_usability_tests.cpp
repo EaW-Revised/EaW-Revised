@@ -106,6 +106,9 @@ ai::GalacticPerceptionSetup perception(bool fog) {
     ai::GalacticPerceptionSetup out; out.seed = 71; out.uses_fog = fog;
     out.players = {{1, 1, "EMPIRE", "NORMAL", false, true, false, 1},
         {2, 2, "REBEL", "NORMAL", false, false, true, 2}, {3, 3, "PIRATES", "NORMAL", true, false, false, 0}};
+    out.enemy_relations.emplace();
+    for (const auto player : {1U, 2U, 3U}) for (const auto other : {1U, 2U, 3U})
+        out.enemy_relations->push_back({player, other, player != other && player != 3 && other != 3});
     for (gc::PlanetId id = 1; id <= 5; ++id) out.planets.push_back({id, "P" + std::to_string(id), 100 + id, {}, {}, {}, std::vector<std::pair<std::uint64_t, ai::Real>>{}, {}});
     ai::GalacticForceType force; force.type = 100; force.categories = 1; force.power = real(42); force.object_traits = ai::GalacticObjectTraits{}; out.force_types.push_back(force);
     out.maximum_fleet_distance = real(10); return out;
@@ -1132,6 +1135,8 @@ std::string discovery_counter_reuse(unsigned workers, bool fog) {
 void indigenous(unsigned workers) {
     eawr::platform::ThreadWorkerAdapter executor(workers);
     auto config = fixture(); config.control->planets[1].landed = {{90, 100, 2}};
+    config.control->planets[1].landed.push_back({91, 100, 3});
+    config.fleets.push_back({52, 3, 2, {{53, 100}}});
     gc::ProductionSetup production; production.nested_creation.emplace();
     for (const auto& a : config.players) for (const auto& b : config.players)
         production.nested_creation->relations.push_back({a.player_id, b.player_id, a.player_id != b.player_id && a.player_id != 3 && b.player_id != 3});
@@ -1147,14 +1152,58 @@ void indigenous(unsigned workers) {
         {100, 1, real(7), {1, 2}}, {100, 1, real(-3), {2}},
         {100, 1, real(100), {3}}, {100, 2, real(100), {2}}, {100, 1, real(100), {1}}};
     Host host(setup); done(host.world.bind(snapshot(true), {}, executor, 1, 100));
+    expect(host.query("Variable_Target.EnemyForce.SpaceTotalUnnormalized") == real(42),
+        "enemy space force excludes a neutral fleet while counting a hostile fleet");
     expect(host.query("Variable_Target.EnemyForce.GroundTotalUnnormalized {Parameter_Category=1}") == real(46), "WGA-273/274 signed ordered contribution, multi-affiliation once, explicit neutral exclusion and categories");
     expect(host.query("Variable_Target.FriendlyForce.GroundTotalUnnormalized", 2) == real(42), "friendly evaluator does not add potential indigenous power");
     expect(host.query("Variable_Target.EnemyForce.GroundTotalUnnormalized {Parameter_Category=2}") == real(0), "zero ordinary subtotal bypasses authored potential");
+    setup.enemy_relations.reset();
     Host missing(setup); done(missing.world.bind(snapshot(false), {}, executor, 1, 100));
     expect(!missing.query("Variable_Target.EnemyForce.GroundTotalUnnormalized"), "missing explicit enemy relation input refuses");
+    setup.enemy_relations = perception(false).enemy_relations;
     setup.planets[1].indigenous_potential->clear(); Host empty(setup);
     done(empty.world.bind(snapshot(false), {}, executor, 1, 100));
     expect(empty.query("Variable_Target.EnemyForce.GroundTotalUnnormalized") == real(42), "known empty authored list needs no faction predicate");
+}
+void asymmetric_enemy_relation(unsigned workers) {
+    eawr::platform::ThreadWorkerAdapter executor(workers);
+    auto config = fixture();
+    config.fleets.push_back({52, 1, 2, {{53, 100}}});
+    auto setup = perception(false);
+    for (auto& relation : *setup.enemy_relations)
+        if (relation.player == 1 && relation.other == 2) relation.enemy = false;
+    const auto view = std::make_shared<gc::GalacticSnapshot>(0, gc::GalacticClock{}, config.players, config.planets,
+        std::vector<gc::Route>{}, config.fleets, std::vector<gc::GalacticEvent>{}, std::nullopt,
+        std::nullopt, nullptr, std::nullopt, std::vector<gc::Seat>{}, std::nullopt, std::nullopt, config.control);
+    Host host(setup); done(host.world.bind(view, {}, executor, 1, 100));
+    expect(host.query("Variable_Target.EnemyForce.SpaceTotalUnnormalized", 1) == real(0),
+        "directed neutral relation excludes the other player's fleet without a production relation table");
+    expect(host.query("Variable_Target.EnemyForce.SpaceTotalUnnormalized", 2) == real(42),
+        "the reverse directed enemy relation includes the first player's fleet");
+}
+void ground_base_force(unsigned workers) {
+    eawr::platform::ThreadWorkerAdapter executor(workers);
+    auto config = fixture();
+    gc::PlanetControl political; political.planet = 2; political.current_player = 2;
+    config.control->state.push_back(political);
+    config.control->planets[1].built_structures = {{100, {}, 0, 1}, {100, {}, 5, 2}, {101, {}, 0, 2}};
+    gc::ProductionSetup production;
+    gc::PlanetProduction planet; planet.planet = 2;
+    planet.objects = {{70, 100, 2, {}, gc::ProductionDomain::ground, gc::ProductionKind::structure}};
+    production.planets.push_back(planet);
+    const auto view = std::make_shared<gc::GalacticSnapshot>(0, gc::GalacticClock{}, config.players, config.planets,
+        std::vector<gc::Route>{}, config.fleets, std::vector<gc::GalacticEvent>{}, std::nullopt,
+        std::nullopt, nullptr, std::nullopt, std::vector<gc::Seat>{}, std::nullopt, production, config.control);
+    auto setup = perception(false);
+    ai::GalacticForceType unclassified; unclassified.type = 101; unclassified.power = real(100);
+    setup.force_types.push_back(unclassified);
+    Host host(setup); done(host.world.bind(view, {}, executor, 1, 100));
+    expect(host.query("Variable_Target.EnemyForce.GroundBaseTotalUnnormalized") == real(126),
+        "enemy ground-base force sums ground specials and persistent tactical builds");
+    expect(host.query("Variable_Target.EnemyForce.GroundBaseTotalUnnormalized {Parameter_Category=2}") == real(126),
+        "ground-base force ignores category parameters");
+    expect(host.query("Variable_Target.EnemyForce.GroundBaseTotalUnnormalized", 2) == real(0),
+        "own planet contributes no enemy ground-base force");
 }
 std::string negative_connecting_hops(unsigned workers) {
     eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -1510,9 +1559,10 @@ int case_galactic_ai_usability_tests(int argc, char** argv) {
             return galactic_test::failures ? 1 : 0;
         }
         connecting_heap_order();
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) ground_base_force(workers);
         for (const bool fog : {false, true}) {
             std::string reference;
-            for (const unsigned workers : {1U, 2U, 4U, 8U}) { usability_phase_rollback(workers, fog); indigenous(workers); connecting_capacity(workers); const auto result = multiplayer_view_independence(workers, fog) + route_publications(workers, fog) + equal_connecting_routes(workers) + deadline_projection(workers, fog) + stealth_publication(workers, fog) + discovery_counter_reuse(workers, fog) + pending_access_restore(workers) + pending_site_restore(workers) + negative_connecting_hops(workers) + refreshed_force_clock(workers) + expired_connectivity(workers, fog) + reconstruction(workers, fog) + contracts(workers, fog) + expiry_only_replay(workers, fog) + incremental_equals_clean(workers, fog) + partitioned_supplier(workers, fog); if (reference.empty()) reference = result; else expect(result == reference, "provider output and native/world hashes equal on 1/2/4/8"); }
+            for (const unsigned workers : {1U, 2U, 4U, 8U}) { usability_phase_rollback(workers, fog); indigenous(workers); asymmetric_enemy_relation(workers); connecting_capacity(workers); const auto result = multiplayer_view_independence(workers, fog) + route_publications(workers, fog) + equal_connecting_routes(workers) + deadline_projection(workers, fog) + stealth_publication(workers, fog) + discovery_counter_reuse(workers, fog) + pending_access_restore(workers) + pending_site_restore(workers) + negative_connecting_hops(workers) + refreshed_force_clock(workers) + expired_connectivity(workers, fog) + reconstruction(workers, fog) + contracts(workers, fog) + expiry_only_replay(workers, fog) + incremental_equals_clean(workers, fog) + partitioned_supplier(workers, fog); if (reference.empty()) reference = result; else expect(result == reference, "provider output and native/world hashes equal on 1/2/4/8"); }
         }
         for (const bool fog : {false, true}) expect(partitioned_supplier(16, fog) == partitioned_supplier(1, fog), "usability supplier contract 1/16 equality");
         eawr::sim::InlineExecutor executor; access_checkpoint(executor);

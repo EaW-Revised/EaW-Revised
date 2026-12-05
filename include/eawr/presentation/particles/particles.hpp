@@ -176,6 +176,9 @@ enum class AloParticleVersion : std::uint8_t { legacy_v1, plugin_v2 };
 struct SystemDefinition final {
     AloParticleVersion version{AloParticleVersion::legacy_v1};
     bool leave_particles{true};
+    // Presentation role, not authored data: the system is a galaxy backdrop model's particle effect (set by the galactic layer
+    // that loads it). Its kite plans sample the particle texture's base level (docs/rendering.md "Kite sprite sampling").
+    bool base_level_sampling{};
     std::vector<EmitterDefinition> emitters;
 };
 

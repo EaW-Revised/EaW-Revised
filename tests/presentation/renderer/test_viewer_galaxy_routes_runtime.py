@@ -14,7 +14,7 @@ GAME_ROOT = os.environ.get("EAWR_EAW_GAME_ROOT")
 
 @unittest.skipUnless(RUNTIME and GAME_ROOT, "requires the GPU route and installed FoC data")
 class GalaxyRoutesRuntime(unittest.TestCase):
-    def capture(self, focused=False, paused=False, style=None, fixture=None, seat=1):
+    def capture(self, focused=False, paused=False, style=None, fixture=None, seat=1, simplified=None):
         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-galaxy-routes-"))
         args = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720", "--path",
                 str(ROOT / "apps/viewer/project"), "--", "--eawr-galactic", "synthetic",
@@ -24,6 +24,10 @@ class GalaxyRoutesRuntime(unittest.TestCase):
             args += ["--eawr-galactic-focus", "101", "--eawr-galactic-flight-ms", "650"]
         if fixture:
             args += ["--eawr-galactic-hud-fixture", fixture, "--eawr-galactic-seat", str(seat)]
+        if simplified is not None:
+            settings = directory / "settings.cfg"
+            settings.write_text(f"eawr-settings 1\ngameplay.simplified_faction_colours={int(simplified)}\n", encoding="utf-8")
+            args += ["--eawr-settings-file", str(settings)]
         if style:
             width, colour = style
             xml = directory / "mod" / "Data" / "XML" / "TradeRouteLines.xml"
@@ -43,6 +47,32 @@ class GalaxyRoutesRuntime(unittest.TestCase):
         self.assertEqual(result.returncode, 0, data.get("failure") or result.stdout + result.stderr)
         self.assertEqual(data["status"], "captured")
         return data, directory / "capture.png"
+
+    def test_simplified_colours_reach_fleet_icons_and_lines(self):
+        # Inspect the actual button tint and the colour submitted to the route geometry,
+        # not a second invocation of the resolver. The fixture moves fleet 601 and
+        # keeps both local and foreign fleet badges at the source planet.
+        off, _ = self.capture(paused=True, fixture="fleet-transit", seat=3, simplified=False)
+        on, _ = self.capture(paused=True, fixture="fleet-transit", seat=3, simplified=True)
+        off_fleets = {row["fleet"]: row for row in off["fleets"]}
+        on_fleets = {row["fleet"]: row for row in on["fleets"]}
+        moving = off_fleets[601]
+        self.assertTrue(moving["transit"])
+        self.assertIn("line_colour", moving)
+        self.assertEqual(moving["line_colour"], moving["colour"], "off preserves the marker's authored colour")
+        self.assertEqual(on_fleets[601]["line_colour"], [50, 209, 63], "local route uses Player_Color")
+        local = moving["owner"]
+        off_icons = {(row["planet"], row["icon"]): row for row in off["fleet_hud"]["presence"] if not row["ground"]}
+        on_icons = {(row["planet"], row["icon"]): row for row in on["fleet_hud"]["presence"] if not row["ground"]}
+        owners = {row["owner"]: row["colour"] for row in off["fleets"]}
+        self.assertTrue(any(row["owner"] == local for row in off_icons.values()), off_icons)
+        self.assertTrue(any(row["owner"] != local for row in off_icons.values()), off_icons)
+        for key, before in off_icons.items():
+            after = on_icons[key]
+            self.assertEqual(before["owner"], after["owner"])
+            self.assertEqual([round(c * 255) for c in before["tint"]], owners[before["owner"]], before)
+            expected = [50, 209, 63] if before["owner"] == local else [239, 9, 9]
+            self.assertEqual([round(c * 255) for c in after["tint"]], expected, after)
 
     def test_relation_slots_textures_sparks_and_fleet_lines(self):
         data, _ = self.capture()
@@ -141,6 +171,27 @@ class GalaxyRoutesRuntime(unittest.TestCase):
         shifted = sum(b[1] > a[1] + 15 and a[2] > b[2] + 15
                       for a, b in zip(pixels[1], pixels[2]))
         self.assertGreater(shifted, 40)
+
+    def test_additive_lane_blend_is_one_one_without_alpha_weight(self):
+        # The original's additive prim pass blends ONE/ONE (debug build): the texture and vertex alpha never
+        # weight the colour, so a lane adds texel.rgb * colour. Same pixels, lane colour vs a black lane (WGP-12): over
+        # dark backdrops the number of pixels carrying at least 0.9 of the authored byte is the ONE/ONE count (the
+        # alpha-weighted blend on main gave 7291 / 7016 of the same pixels); over bright backdrops the rise never exceeds
+        # what two overlapping lanes add and the lane core still adds the full byte.
+        from space_map_test_support import decode_png
+        _, black = self.capture(paused=True, style=(6, "0,0,0,255"))
+        base = [pixel for row in decode_png(black.read_bytes())[2] for pixel in row]
+        for byte in (31, 96):
+            _, lit = self.capture(paused=True, style=(6, f"{byte},{byte},{byte},255"))
+            px = [pixel for row in decode_png(lit.read_bytes())[2] for pixel in row]
+            dark = [b[1] - a[1] for a, b in zip(base, px) if sum(a[:3]) < 90]
+            core = sum(rise >= 0.9 * byte for rise in dark)
+            self.assertGreaterEqual(core, 8000, (byte, core))
+            self.assertLessEqual(core, 9500, (byte, core))
+            bright = [b[1] - a[1] for a, b in zip(base, px) if sum(a[:3]) > 330 and a[1] <= 150]
+            self.assertTrue(bright, byte)
+            self.assertGreaterEqual(max(bright), byte - 3, (byte, max(bright)))
+            self.assertLessEqual(max(bright), 2 * byte + 3, (byte, max(bright)))
 
 
 if __name__ == "__main__":

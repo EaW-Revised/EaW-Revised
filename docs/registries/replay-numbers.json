@@ -510,6 +510,18 @@
     "constant": "opcode_battle_cheat",
     "name": "battle cheat",
     "documented": true
+   },
+   {
+    "value": 61,
+    "constant": "opcode_script_face_immediate",
+    "name": "script face immediate",
+    "documented": true
+   },
+   {
+    "value": 62,
+    "constant": "opcode_script_reset_ability_counter",
+    "name": "script reset ability counter",
+    "documented": true
    }
   ]
  },

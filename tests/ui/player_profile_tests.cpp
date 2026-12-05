@@ -63,6 +63,28 @@ void test_setup_profile_policy() {
            "an explicitly named profile is honored in a fixture");
 }
 
+void test_online_lobby_profile_round_trip() {
+    using eawr::presentation::godot_backend::record_online_lobby_profile;
+    ui::PlayerProfile profile;
+    ui::set_player_name(profile, "Fallback");
+    expect(!record_online_lobby_profile(profile, "Fallback", 0, "Fallback", 0), "opening does not change the profile");
+    expect(record_online_lobby_profile(profile, "Fallback", 3, "Fallback", 0), "colour edit is recorded");
+    expect(profile.network_name.empty(), "colour edit keeps the fallback name unset");
+    const auto file = std::filesystem::temp_directory_path() / "eawr-online-lobby-profile-test.cfg";
+    std::string error;
+    expect(ui::save_profile_file(file, profile, error), "colour edit saves: " + error);
+    auto loaded = ui::load_profile_file(file).profile;
+    expect(loaded.lobby_colour == 3 && ui::effective_network_name(loaded, "Platform") == "Fallback",
+           "colour survives restart without pinning the fallback name");
+    expect(record_online_lobby_profile(loaded, "Commander", 3, "Fallback", 3), "name edit is recorded");
+    expect(ui::save_profile_file(file, loaded, error), "name edit saves: " + error);
+    loaded = ui::load_profile_file(file).profile;
+    expect(loaded.network_name == "Commander" && loaded.lobby_colour == 3 && loaded.player_name == "Fallback",
+           "name and colour survive restart with the other profile fields intact");
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+}
+
 ui::PlayerProfile changed_profile() {
     ui::PlayerProfile profile;
     expect(ui::set_player_name(profile, non_ascii_name), "a non-ASCII name is accepted");
@@ -222,6 +244,7 @@ void test_failed_replace_keeps_old_file() {
 
 int main() {
     test_setup_profile_policy();
+    test_online_lobby_profile_round_trip();
     test_failed_replace_keeps_old_file();
     test_defaults();
     test_round_trip();

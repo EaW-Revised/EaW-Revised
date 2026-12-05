@@ -2321,6 +2321,7 @@ int main(int argc, char** argv) {
         object_turn_cadence_pins();
         production_object_turns();
         object_script_contracts();
+        despawn_then_exit_contracts();
         native_object_script_ownership();
         slave_i_contracts();
         sundered_contracts();
@@ -2393,6 +2394,7 @@ int main(int argc, char** argv) {
     equations();
     random_and_hash();
     game_random_forms();
+    campaign_game_binding();
     plan_scan_is_charged();
     running_target_contrast();
     running_reservation_contrast();

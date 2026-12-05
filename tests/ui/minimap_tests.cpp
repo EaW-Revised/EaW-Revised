@@ -4,6 +4,7 @@
 // (tests/presentation/renderer/test_tactical_hud.py and test_battle_input.py).
 
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/presentation/ui/faction_colour.hpp"
 #include "eawr/presentation/ui/flash_wave.hpp"
 #include "eawr/presentation/ui/radar_event_pool.hpp"
 #include "eawr/data/xml.hpp"
@@ -19,6 +20,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -110,6 +112,75 @@ void test_settings() {
            "MM-07: faction colours by name, in any case");
     expect(!ui::faction_colour(coloured, "Broken") && !ui::faction_colour(coloured, "Hutts"),
            "a faction without a readable colour has none");
+}
+
+// Legacy #9305, WGUI-187: the simplified-faction-colours resolver and the tactical drag-select box colour.
+void test_faction_colour_resolver() {
+    using Role = ui::FactionColourRole;
+    expect(ui::faction_colour_role("Rebel", "Rebel", true, false) == Role::ordinary
+               && ui::faction_colour_role("Rebel", "", true, true) == Role::ordinary,
+           "WGUI-187: no option (or no controllable local player) leaves the ordinary colour");
+    expect(ui::faction_colour_role("REBEL", "rebel", true, true) == Role::player
+               && ui::faction_colour_role("Empire", "Rebel", true, true) == Role::enemy
+               && ui::faction_colour_role("Neutral", "Rebel", true, true) == Role::ordinary
+               && ui::faction_colour_role("Pirates", "Rebel", false, true) == Role::ordinary,
+           "WGUI-187: local faction player colour, other playable factions enemy colour, neutral and non-playable ordinary");
+
+    data::XmlNode factions = tag("Factions", "");
+    for (const auto& [name, colour, playable] : std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"Rebel", "20, 30, 40, 255", "Yes"}, {"Empire", "50, 60, 70, 255", "Yes"},
+             {"Neutral", "100, 100, 100, 255", "No"}, {"Pirates", "255, 128, 0, 255", "No"}}) {
+        data::XmlNode faction = tag("Faction", "");
+        faction.attributes.push_back(attribute("Name", name));
+        faction.children = {tag("Color", colour), tag("Is_Playable", playable)};
+        factions.children.push_back(faction);
+    }
+    data::XmlNode constants = tag("GameConstants", "");
+    constants.children = {tag("Player_Color", "50, 209, 63, 255"), tag("Enemy_Color", "239, 9, 9, 255"),
+                          tag("Use_Neutral_UI_Color", "false"), tag("Neutral_UI_Color", "150, 150, 150, 255")};
+    const ui::MinimapSettings read = ui::minimap_settings(nullptr, &constants, &factions);
+    // A diagnostic's message starts with the tag it is about.
+    expect(std::none_of(read.diagnostics.begin(), read.diagnostics.end(), [](const auto& diagnostic) {
+               return diagnostic.message.starts_with("Player_Color") || diagnostic.message.starts_with("Enemy_Color")
+                      || diagnostic.message.starts_with("Neutral_UI_Color") || diagnostic.message.starts_with("Use_Neutral_UI_Color");
+           }) && read.player_colour == data::ui::Rgba8{50, 209, 63, 255}
+               && read.enemy_colour == data::ui::Rgba8{239, 9, 9, 255} && !read.use_neutral_ui
+               && read.neutral_ui == data::ui::Rgba8{150, 150, 150, 255},
+           "Player_Color, Enemy_Color and the neutral UI colour are read from GameConstants");
+    const auto own = [&](const char* faction) { return ui::faction_colour(read, faction); };
+    expect(ui::resolved_faction_colour(read, "Rebel", "Rebel", false) == own("Rebel")
+               && ui::resolved_faction_colour(read, "Empire", "Rebel", false) == own("Empire"),
+           "WGUI-187: the option off keeps every faction's own colour");
+    expect(ui::resolved_faction_colour(read, "Rebel", "Rebel", true) == read.player_colour
+               && ui::resolved_faction_colour(read, "Empire", "Rebel", true) == read.enemy_colour
+               && ui::resolved_faction_colour(read, "Neutral", "Rebel", true) == own("Neutral")
+               && ui::resolved_faction_colour(read, "Pirates", "Rebel", true) == own("Pirates"),
+           "WGUI-187: the option on swaps in the GameConstants colours for the local and the other playable factions");
+    expect(!ui::resolved_faction_colour(read, "Hutts", "Rebel", true), "an unknown faction has no colour");
+    // The drag box: the local faction's resolved colour, or Neutral_UI_Color while Use_Neutral_UI_Color is on.
+    expect(ui::select_box_colour(read, "Rebel", false) == own("Rebel")
+               && ui::select_box_colour(read, "Rebel", true) == read.player_colour,
+           "the drag box takes the local faction's resolved colour");
+    data::XmlNode neutral_constants = constants;
+    neutral_constants.children[2] = tag("Use_Neutral_UI_Color", "true");
+    const ui::MinimapSettings neutral = ui::minimap_settings(nullptr, &neutral_constants, &factions);
+    expect(ui::select_box_colour(neutral, "Rebel", false) == data::ui::Rgba8{150, 150, 150, 255}
+               && ui::select_box_colour(neutral, "Rebel", true) == data::ui::Rgba8{150, 150, 150, 255},
+           "Use_Neutral_UI_Color replaces the faction colour, option on or off");
+    for (const bool malformed : {false, true}) {
+        auto missing = neutral_constants;
+        missing.children.pop_back();
+        if (malformed) missing.children.push_back(tag("Neutral_UI_Color", "not a colour"));
+        const auto invalid = ui::minimap_settings(nullptr, &missing, &factions);
+        expect(!invalid.neutral_ui && !ui::select_box_colour(invalid, "Rebel", true)
+                   && std::any_of(invalid.diagnostics.begin(), invalid.diagnostics.end(), [](const auto& diagnostic) {
+                       return diagnostic.message.starts_with("Neutral_UI_Color");
+                   }), "missing or malformed Neutral_UI_Color emits a diagnostic and supplies no invented colour");
+    }
+    // Absent GameConstants colours keep the ordinary faction colour.
+    const ui::MinimapSettings bare = ui::minimap_settings(nullptr, nullptr, &factions);
+    expect(ui::resolved_faction_colour(bare, "Rebel", "Rebel", true) == ui::faction_colour(bare, "Rebel"),
+           "without Player_Color the local faction keeps its ordinary colour");
 }
 
 void test_faction_registry() {
@@ -378,6 +449,8 @@ void test_point_and_scale() {
 <Container Name="TbdColour"><Variant_Of_Existing_Type>BlankColour</Variant_Of_Existing_Type><No_Colorization_Color>TBD</No_Colorization_Color></Container>
 <Container Name="OwnColour"><Variant_Of_Existing_Type>TbdColour</Variant_Of_Existing_Type><No_Colorization_Color>1,2,3,255</No_Colorization_Color></Container>
 <Container Name="LoneBlank"><No_Colorization_Color></No_Colorization_Color></Container>
+<Container Name="Background"><Is_Visible_On_Radar>Yes</Is_Visible_On_Radar><In_Background>Yes</In_Background><Radar_Icon_Name>custom.tga</Radar_Icon_Name></Container>
+<Container Name="Foreground"><Variant_Of_Existing_Type>Background</Variant_Of_Existing_Type><Radar_Register_As_Foreground_Object>Yes</Radar_Register_As_Foreground_Object></Container>
 </Objects>)xml");
     const std::array mounts{vfs::MountSpec{"synthetic", tree.root, "data", {}}};
     auto filesystem = vfs::Vfs::mount(mounts);
@@ -386,6 +459,11 @@ void test_point_and_scale() {
     auto loaded = data::load_catalog(filesystem.value(), data::Profile::foc);
     expect(static_cast<bool>(loaded), "radar style fixture loads");
     if (!loaded) return;
+    const auto background = ui::minimap_type_looks("Background", &loaded.value().catalog);
+    const auto foreground = ui::minimap_type_looks("Foreground", &loaded.value().catalog);
+    expect(background.visible && background.background && background.icon == "custom.tga" && !background.register_foreground
+        && foreground.background && foreground.register_foreground && foreground.icon == "custom.tga",
+        "background admission reads effective inherited object flags and icon");
     std::map<std::string, ui::MinimapTypeLooks, std::less<>> types;
     for (const auto name : {"Fixed", "Point", "Scaled", "Bad", "BlankColour", "TbdColour", "OwnColour", "LoneBlank"}) types[name] = ui::minimap_type_looks(name, &loaded.value().catalog);
     expect(types["Point"].visible_when_fogged && types["Point"].no_colorization == data::ui::Rgba8{11,22,33,255}
@@ -461,6 +539,22 @@ void test_point_and_scale() {
     unit.type = "Point";
     blips = ui::minimap_blips(std::span(&unit, 1), looks, extents, {});
     expect(blips.size() == 1 && blips.front().icon.empty(), "MM-16: model-free empty-icon point remains admitted");
+}
+
+void test_background_projection() {
+    const auto extents = ui::minimap_extents(-100, 100, -100, 100);
+    const presentation::FixedCamera camera{.eye = {4, 5, 6}, .target = {4, 5, 5}, .up = {0, 1, 0}};
+    const ui::MinimapBackground object{"custom.tga", {30, 50, 90}, 10};
+    const auto result = ui::minimap_background(object, {10, 20, 40}, camera, extents);
+    expect(result && near(result->centre.x, 0.2) && near(result->centre.y, 0.3)
+        && near(result->half_size[0], 0.1) && near(result->half_size[1], 0.1),
+        "background projection uses reference origin and camera axes with model extents");
+    auto invalid = camera;
+    invalid.target = invalid.eye;
+    expect(!ui::minimap_background(object, {}, invalid, extents), "degenerate camera does not submit a background icon");
+    auto empty = object;
+    empty.icon.clear();
+    expect(!ui::minimap_background(empty, {}, camera, extents), "an empty background icon is not submitted");
 }
 
 // MM-10, MM-04.
@@ -854,6 +948,7 @@ int main() {
     expect(near(ui::flash_level(ui::advance_flash(0.125, 0.25)), 0.75),
         "TM-08: a frame crossing the boundary wraps the waveform");
     test_settings();
+    test_faction_colour_resolver();
     test_authored_radar_event();
     test_beacon_event_pool();
     test_faction_registry();
@@ -861,6 +956,7 @@ int main() {
     test_mapping();
     test_blips();
     test_point_and_scale();
+    test_background_projection();
     test_skirmish_footprint_independent_geometry();
     test_skirmish_footprint_before_after();
     test_guide();

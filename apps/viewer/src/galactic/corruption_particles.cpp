@@ -2,8 +2,10 @@
 #include "particle_texture_load.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/core/diagnostic.hpp"
+#include "eawr/presentation/particles/prewarmed_capacity.hpp"
 
 #include <cmath>
+#include <iostream>
 
 namespace eawr::presentation::godot_backend {
 namespace galactic_detail {
@@ -137,6 +139,56 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
             if (!released) { failure = core::format_diagnostic(released.error()); return false; }
             it = one_shots_.erase(it);
         } else ++it;
+    }
+    return true;
+}
+
+bool CorruptionParticles::service_model_particles(const std::span<const GalacticModelParticle> desired,
+    const FixedCamera& camera, const double elapsed, std::string& failure) {
+    const auto key_of = [](const GalacticModelParticle& item) { return std::pair{item.object, item.ordinal}; };
+    for (auto it = model_particles_.begin(); it != model_particles_.end();) {
+        const auto found = std::find_if(desired.begin(), desired.end(), [&](const auto& item) {
+            return key_of(item) == it->first && item.model == it->second.model && item.effect == it->second.effect;
+        });
+        if (found != desired.end()) { ++it; continue; }
+        auto released = budget_.release(*registry_, it->second.handle);
+        if (!released) { failure = core::format_diagnostic(released.error()); return false; }
+        it = model_particles_.erase(it);
+    }
+    const auto particle_camera = particles::camera_frame_from_render(camera.eye, camera.target, camera.up);
+    model_particle_count_ = 0;
+    for (const auto& item : desired) {
+        const auto key = key_of(item);
+        auto live = model_particles_.find(key);
+        if (live == model_particles_.end()) {
+            auto [entry, inserted] = model_systems_.try_emplace(std::string(item.effect));
+            if (inserted) {
+                if (auto bytes = filesystem_->open(item.effect)) {
+                    if (auto loaded = particles::load_alo(bytes.value(), std::string(item.effect)); loaded) {
+                        if (std::none_of(loaded.value().emitters.begin(), loaded.value().emitters.end(),
+                                [](const auto& emitter) { return emitter.mesh_mode != particles::MeshSpawnMode::disabled; })) {
+                            // Backdrop model effects (layers above the planets) are the galaxy shooting-star path.
+                            loaded.value().base_level_sampling = true;
+                            entry->second = std::move(loaded.value());
+                        }
+                    }
+                }
+                if (!entry->second) std::clog << "galactic model particle could not be loaded or needs a mesh binding: "
+                                              << item.effect << '\n';
+            }
+            if (!entry->second || entry->second->emitters.empty()) continue;
+            const auto capacity = particles::continuous_capacity(*entry->second, 4096);
+            auto spawned = budget_.spawn(*registry_, *entry->second, ++seed_, capacity);
+            if (!spawned) { failure = core::format_diagnostic(spawned.error()); return false; }
+            if (!spawned.value()) continue;
+            live = model_particles_.emplace(key, ModelParticle{*spawned.value(), std::string(item.model),
+                std::string(item.effect)}).first;
+        }
+        auto posed = registry_->set_frame(live->second.handle, item.frame);
+        if (!posed) { failure = core::format_diagnostic(posed.error()); return false; }
+        auto advanced = registry_->advance(live->second.handle, static_cast<float>(std::max(0.0, elapsed)), particle_camera);
+        if (!advanced) { failure = core::format_diagnostic(advanced.error()); return false; }
+        for (const auto& emitter : advanced.value().emitters) model_particle_count_ += emitter.particles;
     }
     return true;
 }

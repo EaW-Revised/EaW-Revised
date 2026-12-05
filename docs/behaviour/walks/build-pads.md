@@ -591,14 +591,21 @@ materials retain their authored appearance.
 (and the relationship-change callback) writes the same capture
 colour, with alpha 1.0, into the `Color` parameter of every sub-mesh whose shader name starts with
 `MeshAdditive` (prefix compare; each object's hologram shaders are made unique at init), and, for
-sub-meshes whose shader starts with `MeshAdditiveOffset`, `UVOffset` = (0, fill / 2, 0, 0). The fill is
-the transition toward the target owner, one minus it toward neutral; the last service of a transition
-writes it with the transition back at zero, so a point that ended owned shows 0 and one that ended neutral
-shows 1. Both are written only while a transition runs (and the colour when relationships change), so a
-point nobody has touched keeps its authored hologram. The shader and parameter names are the engine's
+sub-meshes whose shader starts with `MeshAdditiveOffset`, `UVOffset` = (0, fill / 2, 0, 0). The colour is the
+point's radar colour: at rest its owner's (the player's colour in a skirmish, the faction's otherwise; a neutral
+owner shows the neutral faction's own `Color`, or its fogged look), and while a capture transition runs the old
+owner's colour moving to the new owner's by the transition (0 to 1), the neutral faction's colour standing in for
+a neutral side. It is not a fade through white: a neutral point that a capture has touched shows the neutral
+faction's gray, the colour a point is neutralised to is that same gray, and a recapture runs owner to gray to
+claimer. The fill is the transition, one minus it when the owner the service moves the point toward this step is
+neutral (the target while the transition advances, the point's own owner while it falls back, so a reversing
+capture changes direction at the turn); the last service of a transition writes it with the transition back at
+zero, so a point that ended owned shows 0 and one that ended neutral shows 1. Both are written only while a
+transition runs (and the colour when relationships change), so a point nobody has touched keeps its authored
+hologram and model look. The shader and parameter names are the engine's
 constants, not XML tags: the BFC satellite pad `Turret_Space_Buildpad.ALO` has `Glow`, `Light` and `Holo`
 sub-meshes on `MeshAdditive.fx`, which is why its emblem takes the capturing faction's colour. Viewer:
-`GodotRenderer::set_unit_hologram` feeds the existing capture colour and
+`GodotRenderer::set_unit_hologram` feeds the capture colour (`ui::capture_colour`) and
 `ui::capture_hologram_fill` to the `MeshAdditive*` family's per-instance uniforms.
 
 **Bar tints (debug build):** the tactical bracket service (the world health and shield
@@ -641,11 +648,11 @@ there is no material duplication or new world scan. CPU contracts cover ownershi
 states, zero/partial/full mask coverage, specular independence and zero allocations
 while advancing the fade. Shader selection and XML application are unchanged.
 
-The existing viewer fade uses white for its neutral endpoint. The debug build's
-capture-progress reader instead obtains the neutral faction's ordinary colour,
-and initial ownership binding obtains its no-colourisation colour. Matching those
-distinct neutral endpoints remains a presentation gap; this fix preserves the
-existing fade values and timing while restricting their effect to the mask.
+The debug build's capture-progress reader obtains the neutral faction's ordinary colour for a neutral side, while
+initial ownership binding obtains its no-colourisation colour. The viewer matches both (legacy EAWR-9390): a point nobody has
+touched keeps the initial binding, and once a capture has touched it the progress colour is the old owner's colour
+moving to the new owner's by the transition, with the neutral faction's own `Color` standing in for a neutral side
+(not white), so the fade is no longer a fade through white. The timing is unchanged.
 
 The merchant purchase route applies WBP-33/34 and WPR-22/30/33: a captured
 ordinary producer retains its owner-faction menu, and an allied buyer pays into

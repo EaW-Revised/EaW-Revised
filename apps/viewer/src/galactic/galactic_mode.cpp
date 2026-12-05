@@ -40,6 +40,7 @@
 #include "eawr/presentation/ui/cursors.hpp"
 #include "eawr/presentation/ui/selection.hpp"
 
+#include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
@@ -526,8 +527,18 @@ bool GalacticMode::State::simplified_faction_colours() const {
     return options.red_green_routes || (saved && saved->gameplay.simplified_faction_colours);
 }
 
+std::optional<galactic_view::Rgb> GalacticMode::State::owner_display_colour(const galactic_view::PlayerId owner) const {
+    if (!content) return std::nullopt;
+    const auto faction = content->factions.find(owner);
+    if (faction == content->factions.end() || !faction->second.present) return std::nullopt;
+    const auto* local = galaxy && galaxy->local.player ? galactic_view::affiliation_for_owner(*content, galaxy->local.player) : nullptr;
+    return galactic_view::resolved_faction_colour(*content, faction->second, local, simplified_faction_colours());
+}
+
 void GalacticMode::State::apply_options_faction_colours() {
     if (!galaxy) return;
+    // The fleet stack icons keep what they were last given; the next projection repaints them in the new colours.
+    for (auto& [key, badge] : fleet_badges) badge.shown_owner.reset();
     hud_facts_snapshot.reset();
     hud_label_content_versions.clear();
     planet_hover_key.reset();
@@ -686,6 +697,52 @@ void GalacticMode::State::submit_gui_click(const std::string& component) {
 // WST-108..110: the story's speech lines play in the speech queue, and each one that finishes or cannot start goes back to the
 // session as an order, so every peer takes it off the queue at the same tick. Without audio every line ends at once, as a
 // stream that cannot start does.
+// WGUI-129: the battle zoom fades the screen out over its last part (PlanetCamera::battle_fade). Retail capture shows a black
+// fade over the HUD as well as the world. The node is made on first use, ignores the mouse and is hidden at alpha 0.
+void GalacticMode::State::apply_conflict_zoom_fade(const float alpha) {
+    if (!conflict_zoom_fade) {
+        if (!hud || !(alpha > 0.0F)) return;
+        auto* rect = memnew(godot::ColorRect);
+        rect->set_name("conflict_zoom_fade");
+        rect->set_color(godot::Color(0, 0, 0, 1));
+        rect->set_mouse_filter(godot::Control::MOUSE_FILTER_IGNORE);
+        rect->set_anchors_and_offsets_preset(godot::Control::PRESET_FULL_RECT);
+        hud->add_child(rect);
+        conflict_zoom_fade = rect;
+    }
+    conflict_zoom_fade->set_modulate(godot::Color(1, 1, 1, std::clamp(alpha, 0.0F, 1.0F)));
+    conflict_zoom_fade->set_visible(alpha > 0.0F);
+}
+
+void GalacticMode::State::service_conflict_zoom() {
+    if (!game || !interactive) return;
+    struct FadeApply { State& s; ~FadeApply() { s.apply_conflict_zoom_fade(s.seat_flight().battle_zoom_active() ? s.seat_flight().battle_fade() : 0.0F); } } fade_apply{*this};
+    const sim::SeatId seat{galaxy->local.seat};
+    const auto frame = game->frame(seat);
+    const auto* pending = frame.pending_conflict.get();
+    auto& flight = seat_flight();
+    // The zoom starts after Begin and holds its end pose until the pending conflict is gone.
+    if (!pending) { conflict_zoom_started = 0; if (flight.battle_zoom_active()) { flight.end_battle_zoom(); apply_camera(); } return; }
+    if (!pending->zoom_wait) { conflict_zoom_started = 0; return; }
+    const sim::EntityId id = pending->conflict.id;
+    if (conflict_zoom_reported == id) return;
+    const auto report = [&] {
+        game->submit(platform::LiveGameOrder{seat, sim::galactic::ConflictZoomDone{id}, {}});
+        ++submitted_orders;
+        conflict_zoom_reported = id;
+    };
+    if (conflict_zoom_started != id) {
+        conflict_zoom_started = id;
+        const auto target = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+            [&](const auto& p) { return p.id == pending->conflict.planet; });
+        // Nothing to fly to, or the camera is already in a planet view: the wait is over at once (retail rule per the capture).
+        if (target == galaxy->planets.end() || !flight.begin_battle_zoom(*target)) { report(); return; }
+        apply_camera();
+        return;
+    }
+    if (flight.battle_zoom_done() || !flight.battle_zoom_active()) report();
+}
+
 void GalacticMode::State::service_story_speech() {
     if (!game) return;
     const auto speech = game->story_speech();
@@ -990,6 +1047,7 @@ void GalacticMode::State::apply_camera() {
         || cached_camera->eye != camera.eye || cached_camera->target != camera.target || cached_camera->up != camera.up) {
         scene_refresh.invalidate_all();
         cached_camera = camera;
+        apply_distance_fade(); // WGP-02b: the fade follows the eye.
     }
     const Vector2i viewport_size(static_cast<int32_t>(camera.width), static_cast<int32_t>(camera.height));
     // The stretched container owns its child's render resolution (#2153).
@@ -1831,6 +1889,7 @@ std::optional<int> GalacticMode::process(const double delta) {
     }
     if (state.audio) state.audio->service(delta, state.camera, state.paused);
     state.service_story_speech();
+    state.service_conflict_zoom();
     if (state.game && (state.audio || state.approach_label)) {
         const auto events = state.game->galactic_events_after(state.audio_event_cursor, sim::SeatId{state.galaxy->local.seat});
         // WGP-187: notifications can be newer than the frame already drawn.

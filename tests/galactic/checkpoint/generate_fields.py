@@ -59,7 +59,7 @@ OWNER_EXCLUSIONS = {
     "eawr::sim::galactic::GalacticSession::Impl": {
         "immutable setup encoded by the recording codec": "setup",
         "registry objects encoded by the world object sections": "registry planets routes fleets",
-        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler technology_notice_handler timeline_service",
+        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler pre_mode_service technology_notice_handler timeline_service",
         "synchronous consumption guard, zero at every checkpoint barrier": "consuming_spy native_rewound_next native_rewound_invasion",
         "scoped native commit callback pointer; restored on exit and rebound from the runtime handler for each commit": "native_live_ability_actor_changes",
         "async lane shell input copied by refresh_lane from the live session; empty on every live session, never authoritative, hashed or checkpointed": "lane_base_credits",
@@ -83,7 +83,7 @@ OWNER_EXCLUSIONS = {
     },
     "eawr::campaign::GameSession::Impl": {
         "serialized separately by world, script, child and return owner codecs": "galaxy scripts child staged return_state live_hero_returns native_ai story_engine story_goals",
-        "runtime callbacks rebound by the caller": "auto_progress auto_resolver auto_state_reader auto_state_writer auto_withdraw child_globals child_tech conflict_gate control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_handler story_rewards debug_verbs ai_control_switch technology_handler vote_progress",
+        "runtime callbacks rebound by the caller": "auto_progress auto_resolve_reset auto_resolver auto_state_reader auto_state_writer auto_withdraw child_globals child_tech conflict_gate control_observer corruption_mission_readiness corruption_mission_service hasher hash_policy hero_placement hero_resolver hero_structures layers outcome_services pending_alert story_handler story_rewards debug_verbs ai_control_switch technology_handler vote_progress",
         "immutable content lookup tables rebound on load": "story_config story_factions story_heroes story_market_items story_missions story_planets story_scripts story_types",
         "WAR-74 / WAR-08 content constants (AutoResolveVoteDefaultToTactical, AlwaysBypassAutoResolve) reapplied from the mounted data by install_live_conflict_adapters on every start and restore, never saved (#9083)": "vote_default_tactical bypass_auto_resolve",
         "transient story-script failure set: filled by a tick's story service with the plots whose script had a thread fail, consumed and cleared by that tick's control-lock release, never saved": "failed_story_plots",
@@ -96,6 +96,7 @@ OWNER_EXCLUSIONS = {
         "the running step's executor, set only inside a step (#683)": "executor",
         "debug-used latch: rebuilt by executing the recorded debug-console commands and saved only as the optional debug-console section (id 23), absent while false; never in the owner codec": "debug_used",
         "battle notices queued for the AI side; the service step drains them, so the inbox is empty at every save barrier": "battle_inbox",
+        "the conflict the viewer reported its zoom-in done for (ConflictZoomDone, a recorded command): not saved, a restored waiting conflict is zoomed and reported again (#9377)": "zoom_released",
     },
     "eawr::campaign::GameSession::Impl::TimelinePublication": {
         "process-local publication slots rebuilt from saved timelines": "child_slot historical_slot",

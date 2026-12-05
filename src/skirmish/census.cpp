@@ -117,7 +117,8 @@ void unit_row(std::ostringstream& json, const sim::tactical::UnitState& unit, co
 } // namespace
 
 core::Result<std::string> census_json(const sim::tactical::TacticalSetup& setup, const SkirmishStart* start,
-    const std::span<const sim::tactical::SensorProfile> sensors) {
+    const std::span<const sim::tactical::SensorProfile> sensors,
+    const CensusTickZero* tick_zero) {
     using Result = core::Result<std::string>;
     if (start != nullptr && (start->players.size() != setup.players.size() || start->units.size() != setup.units.size())) {
         return Result::failure(core::Diagnostic{.code = std::string(diagnostic_codes::input),
@@ -125,8 +126,15 @@ core::Result<std::string> census_json(const sim::tactical::TacticalSetup& setup,
             .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt,
             .source_id = std::string("skirmish")});
     }
+    if (tick_zero != nullptr && tick_zero->completed_tick != 0) {
+        return Result::failure(core::Diagnostic{.code = std::string(diagnostic_codes::input),
+            .severity = core::Severity::error, .message = "census: session must be at tick zero",
+            .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt,
+            .source_id = std::string("skirmish")});
+    }
     auto session = sim::tactical::TacticalSession::create(setup, sensors);
     if (!session) return Result::failure(session.error());
+
 
     std::ostringstream json;
     json << "{\n  \"format\": \"eawr-skirmish-census\",\n  \"format_version\": 1,\n"
@@ -138,9 +146,9 @@ core::Result<std::string> census_json(const sim::tactical::TacticalSetup& setup,
     json << "  \"tactical_rules_version\": " << sim::tactical::tactical_rules_version << ",\n"
          << "  \"seed\": " << setup.seed << ",\n"
          << "  \"content_identity\": " << quoted(hex(setup.content_identity)) << ",\n"
-         << "  \"tick_zero\": {\"state_sha256\": " << quoted(session.value().state_sha256())
-         << ", \"snapshot_sha256\": " << quoted(session.value().snapshot()->sha256())
-         << ", \"next_entity_id\": " << session.value().next_entity_id()
+         << "  \"tick_zero\": {\"state_sha256\": " << quoted(tick_zero != nullptr ? tick_zero->state_sha256 : session.value().state_sha256())
+         << ", \"snapshot_sha256\": " << quoted(tick_zero != nullptr ? tick_zero->snapshot_sha256 : session.value().snapshot()->sha256())
+         << ", \"next_entity_id\": " << (tick_zero != nullptr ? tick_zero->next_entity_id : session.value().next_entity_id())
          << ", \"sensor_profiles\": " << sensors.size() << "},\n";
 
     json << "  \"players\": [";

@@ -354,6 +354,9 @@ StageReflection reflect(Session &s, abi::H compiler,
             value.source_name = r.text(list[i].name);
             value.emitted_name =
                 r.text(s.api.spvc_compiler_get_name(compiler, list[i].id));
+            // A combined variable the backend synthesized has no IR name; it prints as "_<id>" in the GLSL.
+            if (value.kind == ResourceKind::combined_sampler && value.emitted_name.empty())
+                value.emitted_name = "_" + std::to_string(list[i].id);
             const auto binding = r.decoration(list[i].id, 33),
                        set = r.decoration(list[i].id, 34);
             if (binding && set) {
@@ -426,6 +429,9 @@ StageReflection reflect(Session &s, abi::H compiler,
             r.out.types.push_back(std::move(combined_type));
             resource.emitted_name =
                 r.text(s.api.spvc_compiler_get_name(compiler, c.combined));
+            // A synthesized combined variable has no name in the IR; the backend prints an unnamed variable as "_<id>".
+            if (resource.emitted_name.empty())
+                resource.emitted_name = "_" + std::to_string(c.combined);
             const auto b = r.decoration(c.combined, 33),
                        set = r.decoration(c.combined, 34);
             require(b && set, phase, DiagnosticReason::reflection_failure,

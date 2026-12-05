@@ -87,7 +87,7 @@ struct LinearQuery {
 // Find_Dual_Collision (FM-05, research E344-08): a query against the dynamic layer of `layer`
 // and the static layer. Fails only on arithmetic overflow.
 [[nodiscard]] core::Result<std::uint8_t> find_dual_collision(
-    const CollisionWorld& world, SpaceLayer layer, const LinearQuery& query);
+    const CollisionWorld& world, SpaceLayer layer, const LinearQuery& query, math::Fixed static_bonus);
 
 // A tracked object's predicted place at a frame (AV-02): a unit following a path is where the
 // path puts it (and where it stops once the path is over), any other unit where it is now.

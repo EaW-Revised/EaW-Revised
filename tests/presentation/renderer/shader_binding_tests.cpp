@@ -189,6 +189,12 @@ void sampler_contracts() {
     check(result && result.value().samplers.size() == 1U && result.value().samplers[0].first_register == 3U
           && result.value().samplers[0].parameter == 1U && result.value().samplers[0].value == 0U,
           "sampler aliases retain source parameter and resolved resource/state value");
+    // A dimensionless effect sampler serves a 2D stage sampler; a different declared dimension does not.
+    fixture.effect.types[0].kind = EffectValueKind::sampler; fixture.effect.types[1].kind = EffectValueKind::sampler;
+    check(bool(fixture.plan()), "an effect sampler declared without a dimension binds a 2D stage sampler");
+    fixture.effect.types[0].kind = EffectValueKind::sampler_cube; fixture.effect.types[1].kind = EffectValueKind::sampler_cube;
+    check(!fixture.plan(), "an effect sampler declared as another dimension is refused");
+    fixture.effect.types[0].kind = EffectValueKind::sampler_2d; fixture.effect.types[1].kind = EffectValueKind::sampler_2d;
     type.name = "Image"; type.kind = EffectValueKind::texture;
     fixture.effect.types.push_back(type);
     EffectValue image;

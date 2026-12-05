@@ -189,6 +189,15 @@ public:
         std::vector<authoritative::ScriptCommand> next_tick;
         std::uint64_t use_sequence = 0;
         for (auto& command : turn_report_.commands) {
+            if (command.verb == verb_reset_ability_counter) {
+                auto translated = translate_order(command);
+                if (!translated) return Result::failure(translated.error());
+                for (const auto id : translated.value().units)
+                    if (host_->view->find(id))
+                        uses.push_back({id, use_sequence++, tactical::AbilityKind::none,
+                            tactical::object_turn_reset_all_counters});
+                continue;
+            }
             if (command.verb != verb_ability) { next_tick.push_back(std::move(command)); continue; }
             auto translated = translate_order(command);
             if (!translated) return Result::failure(translated.error());
@@ -834,6 +843,7 @@ core::Result<PreparedAiSession> prepare_session(
             return SessionResult::failure(added.error());
     }
     authoritative::SessionConfig config;
+    config.preserve_output_on_lua_error = true;
     config.seed = setup.seed;
     config.tick_duration = authoritative::TickDuration{tactical::tick_numerator, tactical::tick_denominator};
     // The freestore's own directory is a search root too: a mod's freestore requires its sibling modules by bare name.
@@ -894,7 +904,7 @@ core::Result<PreparedAiSession> prepare_session(
             std::sort(omitted_types.begin(), omitted_types.end());
             if (auto admitted = session.omit_object_script_decisions(omitted_types); !admitted) return admitted;
         }
-        for (const std::string_view verb : {verb_move, verb_face, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
+        for (const std::string_view verb : {verb_move, verb_face, verb_face_immediate, verb_reset_ability_counter, verb_suspend_locomotor, verb_attack, verb_attack_move, verb_guard, verb_ability, verb_special_fire, verb_tactical_superweapon, verb_buy, verb_pad_build, verb_reinforce, verb_credit_grant, verb_reservation_debit, verb_reveal_all, verb_make_invulnerable, verb_set_cannot_be_killed, verb_override_max_speed, verb_disable_capture, verb_set_targeting_set, verb_take_damage, verb_teleport_and_face, verb_garrison_spawn, verb_prevent_ai_usage, verb_prevent_all_fire, verb_change_owner, verb_create_object, verb_despawn, verb_teleport_position, verb_hide, verb_hyperspace_in, verb_selectable, verb_cancel_hyperspace}) {
             if (auto added = session.register_verb(verb, translate_order); !added) return added;
         }
         if (auto added = session.register_presentation_verb(verb_letter_box); !added) return added;

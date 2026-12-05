@@ -68,9 +68,14 @@ struct GalacticStoryPlayers {
     // galaxy), with identities above every placed type's. A script can look such a type up by name and count its objects (none);
     // build costs and combat ratings stay unavailable for it. Filled by assign_unplaced_object_types.
     std::vector<std::pair<std::string, sim::galactic::TypeId>> unplaced_types{};
+    // Planet.Get_Type: each planet's original type (name and identity). The identity is the one Find_Object_Type answers for that
+    // name (the placed or unplaced identity where one exists, else one above every other source), so the type a planet reports
+    // is the type its name looks up. Filled by assign_planet_object_types.
+    std::map<sim::galactic::PlanetId, std::pair<std::string, sim::galactic::TypeId>> planet_types{};
     // GA-13: the story scripts' EvaluatePerception. The mounted equations and the campaign facts they read that the
     // completed world does not hold (each planet's normalized authored base income); null equations refuse the call.
     std::shared_ptr<const GalacticObjectPerception> perception{};
+    std::uint32_t logical_fps{sim::galactic::galactic_frames_per_second};
     std::map<sim::galactic::PlanetId, script::numeric::LuaNumber> planet_base_income{};
     // GOL-11: the type, category and property vocabulary the story scripts' Find_All_Objects_Of_Type filters with. Null when no mounted
     // story or library module names it (the call then stays unbound, as before); the scripted-campaign setup fills it otherwise.
@@ -108,6 +113,10 @@ struct GalacticObjectFilter {
 // unplaced identities start above both it and every type in `players.types`.
 void assign_unplaced_object_types(std::span<const std::string> names, sim::galactic::TypeId id_floor, GalacticStoryPlayers& players);
 void assign_unplaced_object_types(const data::Catalog& catalog, sim::galactic::TypeId id_floor, GalacticStoryPlayers& players);
+// Fills `players.planet_types` from the planets' authored original type names (`players.planets`): a name that already has a
+// placed or unplaced identity keeps it; any other distinct name gets the next identity above `id_floor` and every identity in use,
+// in sorted name order. Run after assign_unplaced_object_types, with the same floor.
+void assign_planet_object_types(sim::galactic::TypeId id_floor, GalacticStoryPlayers& players);
 // RGC-112: parse in authored argument order; the world owner applies this
 // immutable filter to its current actor view, including staged births.
 [[nodiscard]] core::Result<GalacticObjectFilter> parse_galactic_object_filter(
@@ -122,7 +131,8 @@ void assign_unplaced_object_types(const data::Catalog& catalog, sim::galactic::T
 // Extend PR5's world host; staged removals remain private until publication.
 // `perception` answers EvaluatePerception for the scripts (GOL-17); without it the call is refused as unavailable.
 void add_galactic_object_world_rules(GalacticWorldImmediateRules&, std::shared_ptr<const GalacticObjectQueryCatalog>,
-    const sim::PartitionExecutor&, std::shared_ptr<const GalacticObjectPerception> perception = {});
+    const sim::PartitionExecutor&, std::shared_ptr<const GalacticObjectPerception> perception = {},
+    std::uint32_t logical_fps = sim::galactic::galactic_frames_per_second);
 // #7132: the script removal verb (`galactic.object_despawn`) alone, for the story scripts' world host; the object-script rules above add it too.
 void add_galactic_despawn_rule(GalacticWorldImmediateRules&);
 
@@ -183,7 +193,8 @@ private:
 // Bind the engine primitives used by data-authored GameObject libraries. The
 // caller installs the authoritative immediate-effect owner before attachment.
 [[nodiscard]] core::Result<void> register_galactic_object_bindings(
-    script::authoritative::ScriptScheduler&, const GalacticStoryPlayers&, const std::shared_ptr<GalacticStoryLink>& = {});
+    script::authoritative::ScriptScheduler&, const GalacticStoryPlayers&, const std::shared_ptr<GalacticStoryLink>& = {},
+    script::authoritative::GlobalValueReader = {});
 using GalacticObjectEffectsFactory = std::function<core::Result<std::shared_ptr<script::authoritative::ImmediateEffectHost>>(
     sim::galactic::GalacticSession&, const sim::PartitionExecutor&)>;
 [[nodiscard]] std::shared_ptr<script::authoritative::GalacticObjectScriptEngine> make_galactic_object_engine(
@@ -225,11 +236,24 @@ public:
     // a plot's own chunk and Base_Definitions already see them; a write by any script replaces the value. Empty when no module
     // is named or authored, or it sets nothing. Its `main`/service is not started (#7075).
     [[nodiscard]] const std::map<std::string, script::authoritative::Value>& initial_globals() const noexcept { return initial_globals_; }
+    // #9324: the scoring module's resident instance in the campaign story scheduler (the engine calls its handlers by name for the
+    // whole campaign, e.g. Reset_Tactical_Stats when an auto-resolve begins; its globals persist across those calls). The id is
+    // fixed, below every plot instance; absent (0) when no module is named or authored.
+    [[nodiscard]] std::uint64_t scoring_instance() const noexcept { return scoring_module_.empty() ? 0 : first_story_script_instance; }
+    [[nodiscard]] std::size_t immediate_instance_limit() const noexcept {
+        const auto count = entries_.size() + (scoring_instance() != 0 ? 1 : 0);
+        return count == 0 ? 1 : count;
+    }
+    [[nodiscard]] const std::string& scoring_module() const noexcept { return scoring_module_; }
+    // #9324: the campaign runs Lua in its story scheduler: a plot script, or the scoring module alone (a scoring-only campaign).
+    [[nodiscard]] bool runs_scripts() const noexcept { return !entries_.empty() || !scoring_module_.empty(); }
+    [[nodiscard]] const std::map<std::string, std::string>& scoring_modules() const noexcept { return scoring_modules_; }
     // Notes of that run (a fault in the definitions), listed by name; start_galactic_story_scripts adds them to its notes.
     [[nodiscard]] const std::vector<std::string>& scoring_notes() const noexcept { return scoring_notes_; }
     // Runs the pinned scoring module's definitions once for a scheduler about to be made (called by the factory; deterministic in
     // the content and the players). Replaces initial_globals() and scoring_notes().
-    void evaluate_scoring_definitions(const script::authoritative::SessionConfig& base, bool multiplayer, const GalacticStoryPlayers& players) const;
+    void evaluate_scoring_definitions(const script::authoritative::SessionConfig& base, bool multiplayer, const GalacticStoryPlayers& players,
+        script::authoritative::GalacticSnapshotReader reader = {}) const;
     // True when any pinned module names Spawn_Unit, Prevent_AI_Usage or Give_Money (a lexical scan at load, comments included, so
     // it only errs toward true). Only such a campaign runs its story instances through the ordered native shadow;
     // every other campaign keeps the partitioned story service and its previous hashes.
@@ -311,13 +335,22 @@ private:
 [[nodiscard]] core::Result<script::authoritative::ScriptScheduler> create_galactic_story_scheduler(
     const GalacticStoryScripts&, script::authoritative::SessionConfig base, bool multiplayer = false,
     const GalacticStoryPlayers& players = {}, script::authoritative::GalacticSnapshotReader = {},
-    script::authoritative::GlobalValueReader = {}, const std::shared_ptr<GalacticStoryLink>& link = {});
+    script::authoritative::GlobalValueReader = {}, const std::shared_ptr<GalacticStoryLink>& link = {},
+    const std::shared_ptr<std::map<std::string, script::authoritative::Value>>& deferred_seed = {});
 
 // A fresh campaign start: one instance per bound sub-plot, then the engine's initialization events
 // (`Base_Definitions`, then the `main` thread) for the first service. A script whose chunk fails is left out and
 // its reason appended to `notes`; the campaign goes on without it.
 [[nodiscard]] core::Result<void> start_galactic_story_scripts(
-    script::authoritative::ScriptScheduler&, const GalacticStoryScripts&, std::vector<std::string>& notes);
+    script::authoritative::ScriptScheduler&, const GalacticStoryScripts&, std::vector<std::string>& notes,
+    const std::string& campaign_name = {});
+
+// #9324: queue one call of the scoring module's resident instance (the engine calls its handlers by name; its state persists in the
+// story scheduler, saved and restored with it). It runs in the story scheduler's next service, its GlobalValue writes and
+// commands through that service's normal commit. No module, no resident instance (a save from before it) or no such handler:
+// nothing happens. `sequence` is the caller's strictly increasing event counter.
+[[nodiscard]] core::Result<void> submit_galactic_scoring_call(script::authoritative::ScriptScheduler&, const GalacticStoryScripts&,
+    std::string event, script::authoritative::ValueList arguments, std::uint64_t& sequence);
 
 // WST-20 (3)/55: deliver the plot engine's callbacks. `definitions` is the engine's sub-plot table the calls index.
 // A call for a sub-plot whose script is not running (never started, finished or detached) is dropped.

@@ -11,6 +11,7 @@
 #include "ui_test_support.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -531,23 +532,29 @@ void test_pad_station_transitions() {
 }
 
 void test_capture_colorization() {
-    constexpr std::array<std::uint8_t, 3> white{255, 255, 255};
+    constexpr std::array<std::uint8_t, 3> grey{100, 100, 100};
     constexpr std::array<std::uint8_t, 3> blue{0, 128, 255};
-    const auto neutral = ui::capture_colorization(0.0, false, white);
-    const auto claiming = ui::capture_colorization(0.5, false, blue);
-    const auto captured = ui::capture_colorization(0.0, true, blue);
-    const auto neutralizing = ui::capture_colorization(0.5, true, blue);
-    expect(neutral == std::array<float, 3>{1, 1, 1}, "WBP-52: neutral fallback preserves authored texels");
-    expect(claiming[0] == 0.5F && claiming[2] == 1.0F && claiming[1] > 0.75F,
-        "WBP-52: half capture retains the existing target fade");
-    expect(captured[0] == 0.0F && captured[2] == 1.0F && captured[1] > 0.5F,
-        "WBP-52: captured empty pad retains its owner's constant");
-    expect(neutralizing == claiming, "WBP-52: neutralization reverses the same fade");
+    constexpr std::array<std::uint8_t, 3> red{255, 0, 0};
+    // #9390 (debug build capture service): the colour is the old owner's moving to the new owner's by the transition.
+    const auto neutral = ui::capture_colour(0.0, grey, blue);
+    const auto claiming = ui::capture_colour(0.5, grey, blue);
+    const auto captured = ui::capture_colour(0.0, blue, blue);
+    const auto neutralizing = ui::capture_colour(0.5, blue, grey);
+    const auto recapturing = ui::capture_colour(1.0, blue, red);
+    const auto near = [](const float value, const double expected) { return std::abs(value - expected) < 1e-6; };
+    expect(near(neutral[0], 100.0 / 255.0) && near(neutral[2], 100.0 / 255.0),
+        "#9390: a neutral point at rest shows the neutral faction's colour, not white");
+    expect(near(claiming[0], 50.0 / 255.0) && near(claiming[2], 177.5 / 255.0),
+        "#9390: half a capture is halfway from the neutral colour to the claimer's");
+    expect(near(captured[0], 0.0) && near(captured[1], 128.0 / 255.0) && near(captured[2], 1.0),
+        "#9390: a captured point shows its owner's colour");
+    expect(neutralizing == claiming, "#9390: neutralization runs the same colours back");
+    expect(near(recapturing[0], 1.0) && near(recapturing[1], 0.0) && near(recapturing[2], 0.0), "#9390: a finished transition shows the new owner's colour");
     allocation_probe::count = 0;
     allocation_probe::armed = true;
     for (std::size_t frame = 0; frame < 10000; ++frame) {
-        const auto colour = ui::capture_colorization(static_cast<double>(frame) / 10000.0, false, blue);
-        if (colour[2] != 1.0F) std::abort();
+        const auto colour = ui::capture_colour(static_cast<double>(frame) / 10000.0, grey, blue);
+        if (colour[2] < 100.0F / 255.0F) std::abort();
     }
     allocation_probe::armed = false;
     expect(allocation_probe::count == 0, "WBP-52: advancing capture colour allocates zero");
@@ -581,9 +588,10 @@ int main() {
         && ui::pad_pick_target(42, false, 43, 44) == 42, "WBP-35: hidden-child pick substitution");
     expect(ui::capture_fill(0.25, true) == 0.75 && ui::capture_fill(0.25, false) == 0.25,
         "WBP-37: neutralization reverses owner fill");
-    // #9390: debug build hologram fill: target fill while it runs, 1 minus it toward neutral, end value after.
+    // #9390: debug build hologram fill: the transition, 1 minus it when the owner the service moves toward is neutral,
+    // and the end value after it (0 owned, 1 neutral).
     expect(ui::capture_hologram_fill(0.25, false) == 0.25 && ui::capture_hologram_fill(0.25, true) == 0.75
-        && ui::capture_hologram_fill(0.0, false) == 1.0 && ui::capture_hologram_fill(0.0, true) == 0.0,
+        && ui::capture_hologram_fill(0.0, false) == 0.0 && ui::capture_hologram_fill(0.0, true) == 1.0,
         "#9390: the capture hologram fill follows the transition and ends at 0 owned, 1 neutral");
     expect(ui::pad_time_progress(50, 0, 100) == 0.5 && ui::construction_alternate(0.1, 3) == 3
         && ui::construction_alternate(0.8, 3) == 1, "WBP-17/37: hull regression is separate from elapsed time");

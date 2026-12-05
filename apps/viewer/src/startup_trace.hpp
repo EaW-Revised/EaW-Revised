@@ -57,6 +57,16 @@ public:
         // The census outlives the first frame (spawns happen during play); the next begin() points it at the next run.
         const bool detail = load_detail();
         runs_.back().recording.detailed = detail;
+        auto* os = godot::OS::get_singleton();
+        auto& recording = runs_.back().recording;
+        if (os && os->get_cmdline_user_args().has("--eawr-async-verify=0")) GodotRenderer::set_async_texture_verify(false);
+        recording.timeline_enabled = detail && os && os->get_cmdline_user_args().has("--eawr-phase-threads");
+        if (recording.timeline_enabled) {
+            const auto steady = Clock::now().time_since_epoch();
+            const auto utc = std::chrono::system_clock::now().time_since_epoch();
+            recording.timeline_utc_offset_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(utc).count()
+                - std::chrono::duration_cast<std::chrono::nanoseconds>(steady).count();
+        }
         core::load_profile::census = detail ? &runs_.back().census : nullptr;
     }
     // Drops the run begin() just opened when its attempt was refused before any battle work could draw.
@@ -270,6 +280,20 @@ private:
             }
         }
         write_detail_csv();
+        auto timeline_path = path_;
+        timeline_path.replace_extension(".timeline.csv");
+        if (std::any_of(runs_.begin(), runs_.end(), [](const Run& run) { return run.recording.timeline_enabled; })) {
+            std::ofstream timeline_output(timeline_path, std::ios::trunc);
+            timeline_output << "run,utc_ns,event,phase\n";
+            for (std::size_t i = 0; i < runs_.size(); ++i) {
+                const auto& recording = runs_[i].recording;
+                for (const auto& event : recording.timeline) {
+                    timeline_output << i << ',' << event.steady_ns + recording.timeline_utc_offset_ns << ','
+                        << (event.begin ? 'B' : 'E') << ','
+                        << core::load_profile::names[static_cast<std::size_t>(event.phase)] << '\n';
+                }
+            }
+        }
         auto memory_path = path_;
         memory_path.replace_extension(".memory.csv");
         std::ofstream memory_output(memory_path, std::ios::trunc);

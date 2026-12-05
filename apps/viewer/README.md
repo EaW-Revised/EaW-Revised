@@ -898,6 +898,11 @@ That run is also not package evidence.
 ### Submod chains
 
 Pass a quoted, leaf-first chain with `--eawr-mod-root "<leaf>;<parent>;..."`.
+`--eawr-mod-names-file <path>` (optional) lets the launcher hand the game the display names it resolved, as a small UTF-8
+JSON file `{"version":1,"names":{"workshop:<id>":"Name",...}}` (a bare numeric id key also works; up to 64 KiB). The Load Game
+mods blocks name a mod by: its modinfo name, then this launcher name, then its folder name (local mods only; a Workshop folder is
+just the id), then the Workshop id. The game never reads the launcher's known-chains file. A missing or malformed file, another
+version or an oversized one is ignored with one console line and never fails the launch.
 Each entry accepts a mod directory or its `Data` directory. The inferred content
 profile is `remake`; an explicit `--eawr-profile remake` uses the same chain.
 Map, unit, effect, atlas and HUD loading search leaf, parents in listed order,

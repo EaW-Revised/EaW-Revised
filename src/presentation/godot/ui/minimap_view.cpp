@@ -520,6 +520,20 @@ void EawrMinimap::_draw() {
     server->canvas_item_clear(layers_);
     // MM-14: the background layer, one colour in space.
     server->canvas_item_add_rect(layers_, rect, colour(setup_.background));
+    for (auto item = frame_.backgrounds.rbegin(); item != frame_.backgrounds.rend(); ++item) {
+        const auto texture = setup_.texture ? setup_.texture(item->icon) : Ref<Texture2D>();
+        if (texture.is_null()) continue;
+        const Vector2 centre = to_screen(item->centre);
+        const Vector2 half(static_cast<float>(item->half_size[0] * rect.size.x * 0.5),
+                           static_cast<float>(item->half_size[1] * rect.size.y * 0.5));
+        const Rect2 whole(centre - half, half * 2.0F);
+        if (!whole.has_area() || !whole.intersects(rect)) continue;
+        const Rect2 clipped = whole.intersection(rect);
+        const Vector2 texsize = texture->get_size();
+        const Rect2 source((clipped.position - whole.position) / whole.size * texsize,
+                           clipped.size / whole.size * texsize);
+        server->canvas_item_add_texture_rect_region(layers_, clipped, texture->get_rid(), source);
+    }
     if (hazards_.is_valid()) server->canvas_item_add_texture_rect(layers_, rect, hazards_->get_rid());
     if (fog_.is_valid()) server->canvas_item_add_texture_rect(layers_, rect, fog_->get_rid());
     if (backdrop_tiles_.is_valid()) {
@@ -633,6 +647,17 @@ std::string EawrMinimap::report_json() const {
            << ", \"blips\": " << frame_.blips.size() << ", \"beacon_rings\": " << beacon_rings_drawn_
            << ", \"beacon_layer_z\": " << model::minimap_beacon_layer_z
            << ", \"icons_missing\": " << icons_missing_
+           << ", \"background_icons\": " << frame_.backgrounds.size()
+           << ", \"background_drawn\": [" << [&] {
+                  std::ostringstream rows;
+                  for (std::size_t i = 0; i < frame_.backgrounds.size(); ++i) {
+                      const auto& item = frame_.backgrounds[i];
+                      const auto point = to_screen(item.centre);
+                      rows << (i ? "," : "") << "{\"icon\":\"" << item.icon << "\",\"at\":[" << point.x << ',' << point.y
+                           << "],\"half_size\":[" << item.half_size[0] << ',' << item.half_size[1] << "]}";
+                  }
+                  return rows.str();
+              }() << "]"
            << ", \"order_feedback\": {\"shown\": " << orders_shown_ << ", \"expired\": " << orders_expired_
            << ", \"replaced\": " << orders_replaced_ << ", \"active\": "
            << std::count_if(order_markers_.begin(), order_markers_.end(), [](const auto& marker) { return marker.active; })

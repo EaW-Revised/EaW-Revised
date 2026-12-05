@@ -15,6 +15,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         particle_render_tests
         render_main.cpp
         render_batch_tests.cpp
+        render_program_tests.cpp
+        "${EAWR_ROOT}/src/presentation/godot/particle_program.cpp"
         render_spread_tests.cpp
         render_diagnostic_tests.cpp
         render_proxy_tests.cpp
@@ -84,6 +86,8 @@ else()
     add_executable(particle_render_tests
         render_main.cpp
         render_batch_tests.cpp
+        render_program_tests.cpp
+        "${PROJECT_SOURCE_DIR}/src/presentation/godot/particle_program.cpp"
         render_spread_tests.cpp
         render_diagnostic_tests.cpp
         render_lane_tests.cpp

@@ -292,7 +292,8 @@ uint64 sequence, uint8 ability, uint8 action (both as in the Ability command), u
 world point is present; other bits zero), uint32 reserved (zero), uint64 target (zero for none) and
 three int64 Q24 position components (zero without the flag). Records are in strictly increasing
 (tick, unit, sequence) order, each tick below the final tick count, the unit nonzero and the ability and
-action in range. A session without an object-turn provider applies the recorded uses at the same seam, so
+action in range. Action 5 resets all running ability recharge countdowns to one frame; for this action ability,
+target and flags are zero. A session without an object-turn provider applies the recorded uses at the same seam, so
 the replay of a provider run is world-only (a refused use is refused again on replay); a tick that has a
 recorded use and a due provider fails. The record is omitted only when no use was issued, preserving every other replay byte and state hash.
 
@@ -395,6 +396,8 @@ reserved (zero) and unit_count uint64 entity IDs, nonzero and strictly increasin
 | 55 | Debug (OrderKind 55) | the common header's flags byte carries the inner opcode, one of 4, 14, 21, 34, 39, 40, 41, 43, 44, 57, followed by that inner opcode's own payload and unit list unchanged; any other inner opcode is refused; applied through the inner payload's own path only when the battle permits debug commands (header tag 21), refused otherwise | inner size |
 | 56 | Script garrison spawn (Lua Set_Garrison_Spawn; OrderKind 48) | uint32 enabled (0 or 1), uint32 reserved (zero); one or more listed units; sets each listed object's garrison-spawn flag (FL-13, the GSPN state); script host only | 40 + 8n |
 | 57 | Battle console command (OrderKind 49) | uint32 kind (0 ObjectsDamaged, 1 CeaseFire, 2 Victory, 3 end the battle, 4 remove an object by type), uint32 value (0 or 1 for the two toggles, 2 to flip the session's own state in command order; the winning player for kinds 2 and 3, a commandable declared player; zero for kind 4), uint64 object type (nonzero for kind 4, zero otherwise); no units; only inside the debug wrapper (opcode 55), space battles only (a land session refuses it); the session picks its own targets in ascending unit id: kind 4 removes the first object of the type whatever its owner, with no death (matched on the original type; a squadron goes with all its craft and a loaded carrier with its passengers), kind 2 removes every object of a player hostile to the winner the same way and decides the battle for the winner at once, kind 3 only decides it | 48 |
+| 61 | Script immediate facing (Lua Face_Immediate; OrderKind 53) | three int64 Q24 target coordinates x, y, z; one or more listed units turn toward that point without moving; script host only | 56 + 8n |
+| 62 | Script reset ability counter (Lua Reset_Ability_Counter; OrderKind 54) | two reserved uint32 words (zero); one or more listed units; each running ability recharge countdown is shortened to one frame; script host only | 40 + 8n |
 
 The explicit-facing reinforcement command is an EAWR extension. Its facing drives both the arrival-lane placement sweep and the spawned unit's rotation and flight direction. Each drop carries the local player's chosen value; absence of a wheel choice retains opcodes 11/19 and the player's authored FoC facing, including their existing bytes. A present zero yaw is an explicit choice. Negative yaw and yaw at or above 360 degrees are rejected during command validation.
 

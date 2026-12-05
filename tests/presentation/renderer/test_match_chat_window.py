@@ -6,7 +6,7 @@ no file written, one hide-interface call site).
 
 The graphical half is opt-in (EAWR_GODOT_VIEWER_RUNTIME_TEST, EAWR_GODOT_EXECUTABLE, EAWR_EAW_GAME_ROOT). It runs the REAL
 presenter (`--eawr-match-chat`, ui_gallery_chat.cpp) over a harness hub in two real windows, 16:9 (1600x900) and 21:9
-(1680x720), in the four states of the four-state rule: idle, typing to ALL, typing team-only (Tab through Godot's input
+(2560x1080), in the four states of the four-state rule: idle, typing to ALL, typing team-only (Tab through Godot's input
 dispatch) and a refused send (the rate cap's notice), plus the spectator's box. The pictures go to
 EAWR_MATCH_CHAT_PICTURE_DIR when it is set.
 """
@@ -31,7 +31,7 @@ TOOL = ROOT / "tools/fonts/extract_eaw_fonts.py"
 RUNTIME = bool(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST"))
 GAME_ROOT = os.environ.get("EAWR_EAW_GAME_ROOT")
 PICTURES = os.environ.get("EAWR_MATCH_CHAT_PICTURE_DIR")
-WINDOWS = {"16x9": "1600x900", "21x9": "1680x720"}
+WINDOWS = {"16x9": "1600x900", "21x9": "2560x1080"}
 CHAT_SOURCES = (
     "apps/viewer/src/match_chat_overlay.cpp",
     "src/presentation/ui/match_chat_window.cpp",
@@ -121,8 +121,15 @@ def run_state(test, directory, cache, layer, state, label, resolution):
     name = f"match-chat-{state}-{label}"
     report = directory / f"{name}.json"
     capture = directory / f"{name}.png"
+    width, height = (int(value) for value in resolution.split("x"))
+    driver = directory / f"{name}.gd"
+    driver.write_text('extends SceneTree\nvar started = false\nfunc _process(_delta):\n'
+                      '    if started: return false\n    started = true\n    root.mode = Window.MODE_WINDOWED\n'
+                      f'    root.size = Vector2i({width}, {height})\n'
+                      '    var scene = load(ProjectSettings.get_setting("application/run/main_scene")).instantiate()\n'
+                      '    root.add_child(scene)\n    current_scene = scene\n    return false\n', encoding="utf-8")
     completed = python_helpers.run_viewer(
-        [executable, "--resolution", resolution, "--path", str(ROOT / "apps/viewer/project"), "--",
+        [executable, "--resolution", resolution, "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
          "--eawr-ui-gallery", "--eawr-game-root", GAME_ROOT, "--eawr-mod-root", str(layer), "--eawr-font-cache", str(cache),
          "--eawr-match-chat", state, "--eawr-report", str(report), "--eawr-capture", str(capture)],
         cwd=ROOT, timeout=300)
@@ -130,7 +137,6 @@ def run_state(test, directory, cache, layer, state, label, resolution):
     result = python_helpers.read_json(report)
     test.assertEqual(completed.returncode, 0, result.get("failure") or completed.stdout)
     test.assertEqual(result["status"], "captured", result.get("failure"))
-    width, height = (int(value) for value in resolution.split("x"))
     test.assertEqual(result["viewport"]["width"], width, result["viewport"])
     test.assertTrue(height - 40 <= result["viewport"]["height"] <= height, result["viewport"])
     test.assertNotIn("ERROR:", completed.stdout)
@@ -170,6 +176,9 @@ class MatchChatGraphical(unittest.TestCase):
                 lines = self.texts(idle)
                 self.assertIn("Bo (All): Form up on the Corellian cruiser", lines)
                 self.assertIn("Cy (All): You will not hold that sector", lines)
+                colours = {row["text"]: row.get("colour") for row in idle["match_chat"]["rows"]}
+                self.assertEqual(colours["Bo (All): Form up on the Corellian cruiser"], [240, 80, 80])
+                self.assertEqual(colours["Cy (All): You will not hold that sector"], [80, 160, 240])
                 self.assertIn("Bo (Team): Hit their shipyard first", lines)
                 self.assertNotIn("Cy (Team): Fall back to the repair dock", lines, "the enemy's team line is display-filtered")
                 self.assertFalse(idle["match_chat"]["typing"])

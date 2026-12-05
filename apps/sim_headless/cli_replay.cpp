@@ -294,7 +294,9 @@ int run_tactical(const Options& options, const std::vector<std::uint8_t>& bytes)
     std::ostringstream snapshots;
     std::string census;
     if (!options.census_path.empty()) {
-        auto text = eawr::skirmish::census_json(replay.value().setup, nullptr);
+        const eawr::skirmish::CensusTickZero tick_zero{session.completed_tick(), session.state_sha256(),
+            session.snapshot()->sha256(), session.next_entity_id()};
+        auto text = eawr::skirmish::census_json(replay.value().setup, nullptr, content.sensors, &tick_zero);
         if (!text) {
             std::cerr << eawr::core::format_diagnostic(text.error()) << '\n';
             return 3;

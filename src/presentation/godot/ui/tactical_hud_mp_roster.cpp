@@ -1,6 +1,7 @@
 #include "tactical_hud_internal.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/presentation/ui/compact_player_roster.hpp"
 
 #include <cmath>
 #include <sstream>
@@ -118,8 +119,72 @@ void TacticalHud::set_mp_roster(const std::span<const roster::Row> rows, const b
     const float row_height = line_height(state.mp_roster_entry_text);
     const float padding = static_cast<float>(layout.panel_padding) * ui;
     const float gap = static_cast<float>(layout.row_gap) * ui;
-    const float width = static_cast<float>(panel_open ? layout.panel_width : layout.strip_width) * ui;
     const float header_height = line_height(state.mp_roster_header_text);
+    const auto text = [&](const char* key, const char* fallback) {
+        if (state.text_database)
+            if (const auto* entry = state.text_database->find(key)) return String::utf8(data::ui::to_utf8(entry->value).c_str());
+        return String::utf8(fallback);
+    };
+    const auto faction_icon = [&](const std::string& faction) -> Ref<Texture2D> {
+        if (faction.empty() || !state.objects) return {};
+        const auto cached = state.mp_roster_icons.find(faction);
+        if (cached != state.mp_roster_icons.end()) return cached->second;
+        Ref<Texture2D> icon;
+        if (const auto resolved = state.objects->resolve(faction, data::Category::faction))
+            if (const auto* tag = resolved.value().value("Multiplayer_Map_Preview_Icon")) {
+                const auto name = core::trim(tag->value.raw_text, core::xml_whitespace);
+                if (!name.empty()) icon = state.command_texture(name, "roster faction icon", true);
+            }
+        state.mp_roster_icons.emplace(faction, icon);
+        return icon;
+    };
+    std::vector<presentation::ui::CompactPlayerRow> compact;
+    compact.reserve(shown_rows);
+    float icon_width = 0;
+    for (std::size_t index = 0; index < shown_rows; ++index) {
+        const auto& row = rows[index];
+        String name = row.name.empty() ? (row.ai ? text("TEXT_EAWR_ROSTER_COMPUTER", "Computer")
+            : text("TEXT_EAWR_ROSTER_PLAYER", "Player") + " " + String::num_int64(row.player)) : String::utf8(row.name.c_str());
+        if (row.local) name += " (" + text("TEXT_EAWR_ROSTER_YOU", "You") + ")";
+        if (row.host) name += " (" + text("TEXT_EAWR_ROSTER_HOST", "Host") + ")";
+        if (row.ai) name += " (" + text("TEXT_EAWR_ROSTER_AI", "AI") + ")";
+        if (row.spectator) name += " " + text("TEXT_EAWR_ROSTER_SPECTATOR", "[Spec]");
+        const String team = row.has_team ? text("TEXT_EAWR_ROSTER_TEAM", "Team") + " " + String::num_int64(static_cast<std::int64_t>(row.team) + 1) : String();
+        String status;
+        if (row.link == roster::Link::departed) status = text("TEXT_EAWR_ROSTER_LEFT", "Left");
+        else if (row.eliminated) status = text("TEXT_EAWR_ROSTER_OUT", "Out");
+        String ping;
+        if (panel_open && row.ping_ms) ping = String::num_int64(static_cast<std::int64_t>(std::lround(*row.ping_ms))) + " ms";
+        const auto icon = faction_icon(row.faction);
+        if (icon.is_valid() && icon->get_height() > 0)
+            icon_width = std::max(icon_width, row_height * icon->get_width() / icon->get_height());
+        presentation::ui::CompactPlayerRow entry;
+        entry.columns = {icon.is_valid() ? std::string() : row.faction, std::string(name.utf8().get_data()),
+            std::string(team.utf8().get_data()), std::string(status.utf8().get_data()), std::string(ping.utf8().get_data())};
+        entry.faction_icon = row.faction;
+        entry.colour = row.colour;
+        entry.dimmed = row.eliminated || row.link == roster::Link::departed;
+        compact.push_back(std::move(entry));
+    }
+    const auto measure = [&](const std::string& value) {
+        return state.mp_roster_entry_text.font.is_valid()
+            ? state.mp_roster_entry_text.font->get_string_size(String::utf8(value.c_str()), HORIZONTAL_ALIGNMENT_LEFT, -1, state.mp_roster_entry_text.size).x
+            : static_cast<float>(value.size() * static_cast<std::size_t>(state.mp_roster_entry_text.size));
+    };
+    auto column_widths = presentation::ui::compact_player_widths(std::span<const presentation::ui::CompactPlayerRow>(compact), measure);
+    column_widths[0] = std::max(column_widths[0], icon_width);
+    // Keep adjoining labels readable even when the authored row gap is zero.
+    const float column_gap = std::max(gap, measure(" "));
+    for (auto& column_width : column_widths) if (column_width > 0) column_width += column_gap;
+    float inner_width = 0;
+    for (const auto column_width : column_widths) inner_width += column_width;
+    const bool any_colour = std::any_of(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(shown_rows),
+        [](const auto& row) { return row.colour.has_value(); });
+    const float chip_width = any_colour ? row_height + column_gap : 0.0F;
+    const String header = text("TEXT_EAWR_ROSTER_HEADER", "Players");
+    const float header_width = state.mp_roster_header_text.font.is_valid()
+        ? state.mp_roster_header_text.font->get_string_size(header, HORIZONTAL_ALIGNMENT_LEFT, -1, state.mp_roster_header_text.size).x : 0.0F;
+    const float width = std::min(viewport.x, std::max(inner_width + chip_width, header_width) + padding * 2.0F);
     const Vector2 size(width, padding * 2.0F + header_height + static_cast<float>(shown_rows) * (row_height + gap));
 
     if (!state.mp_roster_group) {
@@ -174,11 +239,6 @@ void TacticalHud::set_mp_roster(const std::span<const roster::Row> rows, const b
         state.mp_roster_back->hide(); // the skin has no frame art: text over the world, nothing invented
     }
 
-    const auto text = [&](const char* key, const char* fallback) {
-        if (state.text_database)
-            if (const auto* entry = state.text_database->find(key)) return String::utf8(data::ui::to_utf8(entry->value).c_str());
-        return String::utf8(fallback);
-    };
     const auto put = [&](EawrHudButton* cell, const KitTextStyle& style, const Rect2& box, const String& value,
                          const HorizontalAlignment align, const float alpha = 1.0F) {
         KitTextStyle shaded = style;
@@ -194,30 +254,20 @@ void TacticalHud::set_mp_roster(const std::span<const roster::Row> rows, const b
     const float left = padding;
     const float inner = size.x - 2.0F * padding;
     put(state.mp_roster_header, state.mp_roster_header_text, Rect2(Vector2(left, padding), Vector2(inner, header_height)),
-        text("TEXT_EAWR_ROSTER_HEADER", "Players"), HORIZONTAL_ALIGNMENT_LEFT);
+        header, HORIZONTAL_ALIGNMENT_LEFT);
 
     while (state.mp_roster_rows.size() < shown_rows) {
         State::MpRosterRow row;
+        row.chip = memnew(ColorRect);
+        row.chip->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        state.mp_roster_group->add_child(row.chip);
         for (auto& column : row.columns) column = make_text_cell(state.mp_roster_group);
         state.mp_roster_rows.push_back(row);
     }
-    // Column shares of the inner width come from the layered definition (strip = name | state; panel = name | faction | team | link | credits).
-    const auto& share = panel_open ? layout.panel_columns : layout.strip_columns;
-    const std::size_t column_count = share.size();
-    // The faction's authored icon (Multiplayer_Map_Preview_Icon of the faction data); null when the mod has none: the text stays.
-    const auto faction_icon = [&](const std::string& faction) -> Ref<Texture2D> {
-        if (faction.empty() || !state.objects) return {};
-        const auto cached = state.mp_roster_icons.find(faction);
-        if (cached != state.mp_roster_icons.end()) return cached->second;
-        Ref<Texture2D> icon;
-        if (const auto resolved = state.objects->resolve(faction, data::Category::faction))
-            if (const auto* tag = resolved.value().value("Multiplayer_Map_Preview_Icon")) {
-                const auto name = core::trim(tag->value.raw_text, core::xml_whitespace);
-                if (!name.empty()) icon = state.command_texture(name, "roster faction icon", true);
-            }
-        state.mp_roster_icons.emplace(faction, icon);
-        return icon;
-    };
+    if (inner_width > inner - chip_width && inner_width > 0) {
+        const float factor = std::max(0.0F, inner - chip_width) / inner_width;
+        for (auto& column_width : column_widths) column_width *= factor;
+    }
     const auto fit = [&](const String& value, const float width) {
         Ref<Font> font = state.mp_roster_entry_text.font;
         const int size = state.mp_roster_entry_text.size;
@@ -236,39 +286,38 @@ void TacticalHud::set_mp_roster(const std::span<const roster::Row> rows, const b
         auto& cells = state.mp_roster_rows[index];
         if (index >= shown_rows) {
             for (auto* cell : cells.columns) if (cell->is_visible()) cell->hide();
+            cells.chip->hide();
             continue;
         }
-        const auto& row = rows[index];
         const float top = padding + header_height + gap + static_cast<float>(index) * (row_height + gap);
         // Dimmed like a disabled control: a seat that is out or left. The spectator line is dimmed the same way.
-        const float alpha = row.eliminated || row.link == roster::Link::departed ? 0.5F : 1.0F;
-        const String team = row.has_team ? text("TEXT_EAWR_ROSTER_TEAM", "Team") + " " + String::num_int64(static_cast<std::int64_t>(row.team) + 1) : String();
-        const String base_name = row.name.empty() ? text("TEXT_EAWR_ROSTER_PLAYER", "Player") + " " + String::num_int64(static_cast<std::int64_t>(row.player))
-                                                  : String::utf8(row.name.c_str());
-        const String name = base_name + (row.local ? " (" + text("TEXT_EAWR_ROSTER_YOU", "You") + ")" : String())
-            + (row.spectator ? " " + text("TEXT_EAWR_ROSTER_SPECTATOR", "[Spec]") : String());
-        String link;
-        if (row.link == roster::Link::departed) link = text("TEXT_EAWR_ROSTER_LEFT", "Left");
-        else if (row.eliminated) link = text("TEXT_EAWR_ROSTER_OUT", "Out");
-        else if (row.ping_ms) link = String::num_int64(static_cast<std::int64_t>(std::lround(*row.ping_ms))) + String(" ms");
-        else if (!row.local && !row.spectator) link = "--"; // unknown stays unknown
-        const String credits = row.credits ? String::num_int64(*row.credits) : String();
-        const String strip_value = row.credits && !row.eliminated && row.link == roster::Link::connected ? credits : link;
-        const std::array<String, 5> strip_values{name,
-            team.is_empty() ? strip_value : strip_value.is_empty() ? team : team + String("  ") + strip_value, String(), String(), String()};
-        const std::array<String, 5> panel_values{name, String::utf8(row.faction.c_str()), team, link, credits};
-        const auto& values = panel_open ? panel_values : strip_values;
-        float x = left;
+        const auto& entry = compact[index];
+        const float alpha = entry.dimmed ? 0.5F : 1.0F;
+        if (entry.colour) {
+            const auto& colour = *entry.colour;
+            cells.chip->set_color(Color(colour[0] / 255.0F, colour[1] / 255.0F, colour[2] / 255.0F, alpha));
+            cells.chip->set_position({left, top});
+            cells.chip->set_size({row_height, row_height});
+            cells.chip->show();
+        } else cells.chip->hide();
+        const auto& values = entry.columns;
+        float x = left + chip_width;
         for (std::size_t column = 0; column < 5; ++column) {
             auto* cell = cells.columns[column];
-            if (column >= column_count) { if (cell->is_visible()) cell->hide(); continue; }
-            const float column_width = inner * static_cast<float>(share[column]);
-            const bool right_aligned = panel_open ? column >= 3 : column == 1;
+            if (column == 0) {
+                cell->set_meta("eawr_roster_player", static_cast<int64_t>(rows[index].player));
+                cell->set_meta("eawr_roster_faction", String::utf8(rows[index].faction.c_str()));
+                cell->set_meta("eawr_roster_has_team", rows[index].has_team);
+            }
+            const float column_width = column_widths[column];
+            if (column_width <= 0) { if (cell->is_visible()) cell->hide(); continue; }
+            const bool right_aligned = column == 4;
             const float pad = 2.0F * ui;
             const Rect2 box(Vector2(x, top), Vector2(column_width, row_height));
-            const Ref<Texture2D> icon = panel_open && column == 1 ? faction_icon(row.faction) : Ref<Texture2D>();
+            const Ref<Texture2D> icon = column == 0 ? faction_icon(entry.faction_icon) : Ref<Texture2D>();
             cell->set_modulate(Color(1, 1, 1, icon.is_valid() ? alpha : 1.0F));
             if (icon.is_valid()) {
+                cell->set_name("EawrMpRosterFactionIcon");
                 // The icon keeps its shape: as tall as the row, cut down to the column when it is wider.
                 const Vector2 native = icon->get_size();
                 float h = row_height;
@@ -278,8 +327,9 @@ void TacticalHud::set_mp_roster(const std::span<const roster::Row> rows, const b
                 cell->set_icon_texture(icon);
                 cell->set_cell_portrait_box(Rect2(Vector2(0, (row_height - h) * 0.5F), Vector2(w, h)));
             } else {
+                if (column == 0) cell->set_name("EawrMpRosterFactionText");
                 cell->set_icon_texture(Ref<Texture2D>());
-                put(cell, state.mp_roster_entry_text, box, fit(values[column], std::max(1.0F, column_width - pad)), 
+                put(cell, state.mp_roster_entry_text, box, fit(String::utf8(values[column].c_str()), std::max(1.0F, column_width - pad)),
                     right_aligned ? HORIZONTAL_ALIGNMENT_RIGHT : HORIZONTAL_ALIGNMENT_LEFT, alpha);
             }
             x += column_width;

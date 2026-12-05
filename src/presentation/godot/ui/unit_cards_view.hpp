@@ -52,6 +52,10 @@ struct EncyclopediaPopupStyle {
     std::int32_t popup_header_points{};
     std::int32_t popup_body_points{};
     godot::Color popup_body_colour;
+    godot::Ref<godot::Font> income_header_font, income_planet_font, income_label_font, income_amount_font;
+    godot::Color income_header_colour;
+    std::int32_t income_planet_points{}, income_label_points{}, income_amount_points{};
+    godot::Color income_planet_colour, income_label_colour, income_amount_colour;
     std::int32_t popup_cost_points{};
     godot::Color popup_cost_colour;
     data::ui::Vec2 popup_header_size{};

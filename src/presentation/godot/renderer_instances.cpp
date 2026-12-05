@@ -257,6 +257,7 @@ void GodotRenderer::Impl::forget_instance_pose(const sim::EntityId entity_id) {
     colorizations_.erase(entity_id);
     holograms_.erase(entity_id);
     opacities_.erase(entity_id);
+    distance_fades_.erase(entity_id);
 }
 
 void GodotRenderer::Impl::set_render_category(const sim::EntityId entity_id, const render_categories::Role role) {
@@ -797,6 +798,39 @@ void GodotRenderer::Impl::set_unit_opacity(const sim::EntityId entity_id, const 
     batch_mark(entity_id);
 }
 
+void GodotRenderer::Impl::set_distance_fade(const sim::EntityId entity_id, const float fade) {
+    const bool unit = fade >= 1.0F;
+    const auto current = distance_fades_.find(entity_id);
+    if (unit ? current == distance_fades_.end() : current != distance_fades_.end() && current->second == fade) return;
+    if (unit) distance_fades_.erase(current);
+    else distance_fades_[entity_id] = fade;
+    const auto instance = instances_.find(entity_id);
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (instance != instances_.end() && rendering) apply_distance_fade(*rendering, entity_id, instance->second);
+}
+
+GodotRenderer::UploadedInstanceParameters GodotRenderer::Impl::uploaded_instance_parameters(const sim::EntityId entity_id) const {
+    UploadedInstanceParameters result;
+    const auto instance = instances_.find(entity_id);
+    RenderingServer* rendering = RenderingServer::get_singleton();
+    if (instance == instances_.end() || !rendering) return result;
+    result.instance = true;
+    const Vector3 light = rendering->instance_geometry_get_shader_parameter(instance->second.rid, StringName("eawr_unit_light_scale"));
+    result.light_scale = {light.x, light.y, light.z};
+    result.distance_fade = static_cast<float>(
+        double(rendering->instance_geometry_get_shader_parameter(instance->second.rid, StringName("eawr_distance_fade"))));
+    result.opacity = static_cast<float>(
+        double(rendering->instance_geometry_get_shader_parameter(instance->second.rid, StringName("eawr_unit_opacity"))));
+    return result;
+}
+
+void GodotRenderer::Impl::apply_distance_fade(
+    RenderingServer& rendering, const sim::EntityId entity_id, const Instance& instance) const {
+    const auto fade = distance_fades_.find(entity_id);
+    rendering.instance_geometry_set_shader_parameter(instance.rid, StringName("eawr_distance_fade"),
+        std::clamp(fade == distance_fades_.end() ? 1.0F : fade->second, 0.0F, 1.0F));
+}
+
 void GodotRenderer::Impl::apply_unit_opacity(
     RenderingServer& rendering, const sim::EntityId entity_id, const Instance& instance) const {
     const auto opacity = opacities_.find(entity_id);
@@ -1255,6 +1289,7 @@ void GodotRenderer::Impl::update_diagnostic_instances(RenderingServer& rendering
             if (present) append(found->second);
         };
         append_override(opacities_);
+        append_override(distance_fades_);
         append_override(colorizations_);
         append_override(light_scales_);
         const std::size_t bones = pose == skin_poses_.end() ? 0 : pose->second.active_palette().size();
@@ -1449,6 +1484,7 @@ void GodotRenderer::Impl::submit(std::shared_ptr<const sim::RenderSnapshot> snap
             if (opacities_.contains(source.entity_id)) {
                 apply_unit_opacity(*rendering, source.entity_id, instance->second);
             }
+            if (distance_fades_.contains(source.entity_id)) apply_distance_fade(*rendering, source.entity_id, instance->second);
             apply_unit_colorization(*rendering, source.entity_id, instance->second);
             apply_beacon_style(*rendering, source.entity_id, instance->second);
             apply_unit_hologram(*rendering, source.entity_id, instance->second);

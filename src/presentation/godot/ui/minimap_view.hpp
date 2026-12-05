@@ -55,6 +55,7 @@ public:
     struct Frame final {
         struct Warning final { presentation::ui::MinimapPoint centre; double age{}; };
         std::vector<presentation::ui::MinimapBlip> blips;
+        std::vector<presentation::ui::MinimapBlip> backgrounds;
         std::vector<Warning> warnings;
         std::optional<std::array<presentation::ui::MinimapPoint, 4>> guide;
     };
