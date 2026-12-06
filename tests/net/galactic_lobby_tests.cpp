@@ -21,6 +21,7 @@
 #include "eawr/net/galactic_lobby.hpp"
 #include "eawr/net/galactic_adapter.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/checkpoint/save_file.hpp"
 #include "../../src/platform/galactic/live_save_transport.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/sim/tactical/victory.hpp"
@@ -61,6 +62,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <variant>
 
@@ -1486,7 +1488,7 @@ void early_route_failure(GcRoom& room, const Roster& roster, const Bindings& bin
             if (room.peers[peer].backend->checkpoint_manifest() || room.peers[peer].backend->checkpoint_progress().restored) return false;
         return true;
     };
-    if (mode == 2) {
+    if (mode == 2 || mode == 4) {
         const bool restored = frames_until(room, [&] {
             for (unsigned peer = 1; peer < total; ++peer) if (!room.peers[peer].backend->checkpoint_progress().restored) return false;
             return true;
@@ -1495,6 +1497,28 @@ void early_route_failure(GcRoom& room, const Roster& roster, const Bindings& bin
         cancel = true; release = true;           // the host's restore ends without a selection
         host_restore.join();
         expect(prepared && !*prepared, "a cancelled host restore returns no selection");
+        if (mode == 4) {
+            // #9659: the host's restore ended in a refusal (a bound seat that cannot open the scene). Every guest gets the cause whole
+            // (seat, faction and every row), holds it as its own refusal and is not restored; the host never agrees.
+            std::string cause = "EAWR-NET-RESUME: checkpoint: seat_view_unavailable: seat 4 (player 4, faction FACTION_FOUR): the seat is not active. Bindings checked:";
+            for (unsigned row = 1; row <= 8; ++row) cause += " [player " + std::to_string(row) + " active=1 faction=LONG_FACTION_NAME_" + std::to_string(row) + "]";
+            cause += ". Seats:";
+            for (unsigned row = 1; row <= 6; ++row) cause += " [seat " + std::to_string(row) + " player " + std::to_string(row) + " human active=" + (row == 4 ? "0" : "1") + "]";
+            cause += ". Human observers: 1 2 3 5 6";
+            expect(cause.size() > 256, "the cause is longer than the old wire cap");
+            room.peers[0].backend->abandon_early_offer(cause);
+            const auto guests_refused = [&] {
+                for (unsigned peer = 1; peer < total; ++peer) {
+                    const auto progress = room.peers[peer].backend->checkpoint_progress();
+                    if (!progress.refusal || progress.refusal->message != "checkpoint transfer: " + cause || progress.restored || progress.agreed) return false;
+                }
+                return true;
+            };
+            expect(frames_until(room, guests_refused), "the host's refusal reaches every guest with the whole cause, not selection_cleared");
+            expect(!room.peers[0].backend->checkpoint_progress().agreed && !room.peers[0].backend->checkpoint_view(),
+                "the host never agrees a selection whose restore was refused");
+            return;
+        }
         room.peers[0].backend->abandon_early_offer();
         expect(frames_until(room, guests_have_nothing), "a host restore that ended takes every guest back to no selection");
         expect(!room.peers[0].backend->checkpoint_progress().agreed && !room.peers[0].backend->checkpoint_view(),
@@ -1679,7 +1703,7 @@ void production_file_resume(unsigned workers, bool single_player_rules, bool pen
     const auto hashes = live[0]->tick_hashes();
     for (const auto& peer : live)
         expect(hashes == peer->tick_hashes() && hashes.size() >= horizon, "uninterrupted live peers agree");
-    auto bytes = std::make_shared<const Bytes>(require(eawr::platform::read_saved_game_bytes(directory.string(), "host")));
+    auto bytes = std::make_shared<const Bytes>(require(eawr::platform::read_saved_game_file(directory.string(), "host")));
     for (auto& peer : live) peer->stop();
     auto candidate = require(room.peers[0].backend->inspect_checkpoint(*bytes));
     expect(candidate.seed == match_seed && candidate.saved.completed_tick == outcome.completed_tick,
@@ -2399,6 +2423,64 @@ struct RestoreGate {
     }
 };
 
+enum class GuestSaveFile { valid, corrupt, truncated };
+
+void compressed_guest_refusal(const eawr::checkpoint::Checkpoint& saved, const gc::MpRoster& roster,
+    const std::vector<net::SetupSeat>& bindings, GuestSaveFile contents, bool fail_thread_start) {
+    auto locals = locals_of(2);
+    std::atomic<unsigned> restore_calls{};
+    locals[1]->content.restore_session = [&](const cp::CampaignSetupPlan&, std::string_view, std::span<const std::uint8_t>) {
+        ++restore_calls;
+        return Result<cp::MpPreparedSession>::failure(net::lobby_diagnostic(net::LobbyReason::setup_failed, "unexpected restore"));
+    };
+    GcRoom room(locals, coop_options(*locals[0]), 1);
+    room.admit(1, 1, "guest");
+    room.all_ready();
+    auto& host = *room.peers[0].backend;
+    auto& guest = *room.peers[1].backend;
+    const auto file = std::make_shared<const Bytes>(require(eawr::checkpoint::write_save_file(saved)));
+    expect(eawr::checkpoint::compressed_save_file(*file), "the guest refusal fixture starts with a compressed slot");
+    const auto expected = fail_thread_start ? "restore_worker_unavailable" : "Invalid compressed checkpoint payload";
+    if (fail_thread_start) {
+        guest.set_restore_thread_launcher([](std::function<void()>) {
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        });
+    }
+    if (contents == GuestSaveFile::valid) {
+        require(host.select_checkpoint(room.host().snapshot(), roster, bindings, file, 1));
+    } else {
+        const auto snapshot = room.host().snapshot();
+        auto prepared = require(host.prepare_checkpoint(snapshot, roster, bindings, file, 1));
+        auto damaged = *file;
+        if (contents == GuestSaveFile::corrupt) {
+            damaged.back() ^= 1; // corrupt the zlib checksum
+        } else {
+            // Truncate a longer compressed slot to the offered length so every advertised wire byte arrives.
+            auto longer = saved;
+            Bytes metadata(16384);
+            std::iota(metadata.begin(), metadata.end(), std::uint8_t{0});
+            longer.sections.push_back({0xfffe, 1, false, std::move(metadata)});
+            damaged = require(eawr::checkpoint::write_save_file(longer));
+            expect(eawr::checkpoint::compressed_save_file(damaged) && damaged.size() > file->size(),
+                "the longer slot contains a complete compressed stream before truncation");
+            damaged.resize(file->size());
+        }
+        // Give the damaged wire bytes their correct transport hash. Only the guest decoder can refuse the bad stream.
+        auto payload = require(net::decode_galactic_setup(prepared.manifest.offer.setup));
+        payload.checkpoint_digest = eawr::core::sha256(damaged);
+        prepared.manifest.offer.setup = require(net::encode_galactic_setup(payload));
+        host.stage_early_offer({std::move(prepared.manifest), snapshot, std::make_shared<const Bytes>(std::move(damaged))});
+    }
+    expect(frames_until(room, [&] { return guest.checkpoint_progress().refusal.has_value(); }, 20),
+        "the guest refuses the complete transfer");
+    const auto progress = guest.checkpoint_progress();
+    expect(progress.refusal && progress.refusal->message.find(expected) != std::string::npos,
+        std::string("the guest reports ") + expected + (progress.refusal ? ": " + progress.refusal->message : ""));
+    expect(!progress.restored && !guest.checkpoint_bytes() && guest.initial_tick() == 0 && restore_calls == 0,
+        "the refusal never enters the game loader or installs a checkpoint");
+    expect(!host.checkpoint_progress().agreed, "the host cannot agree a refused checkpoint");
+}
+
 void guest_restore_runs_off_the_ui_thread() {
     const auto gate = std::make_shared<RestoreGate>();
     auto locals = locals_of(2);
@@ -2442,6 +2524,11 @@ void guest_restore_runs_off_the_ui_thread() {
     description.campaign = roster.campaign; description.difficulty = roster.difficulty; description.multiplayer = true;
     description.faction = roster.players.front().faction; description.seat = bindings.front().seat.value;
     saved.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
+    compressed_guest_refusal(saved, roster, bindings, GuestSaveFile::valid, true);
+    for (auto contents : {GuestSaveFile::corrupt, GuestSaveFile::truncated}) {
+        compressed_guest_refusal(saved, roster, bindings, contents, false);
+        compressed_guest_refusal(saved, roster, bindings, contents, true);
+    }
     const auto bytes = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
     room.all_ready();
     const auto wait_for_entries = [&](int count) {
@@ -5493,6 +5580,151 @@ int restore_timing(const std::string& mod_id, const std::string& peer_counts = {
     }
     return 0;
 }
+// #9637: a saved online campaign in which a player left during play (their saved seat is inactive in the live seat table), resumed by
+// the players who are present now: the left player takes the seat back, the others keep theirs, and every saved human nobody holds
+// is played by the AI. The room is built exactly as the lobby screen builds it (live seat table for the humans, the departed and the
+// room rows, the original roster for the restore). Every peer restores from the same file, the lobby refuses what the scene would
+// refuse, and the peers agree on the state hash over a few ticks at mixed worker counts. Needs a saved game (EAWR_RESTORE_TIMING_SAVE),
+// the seats present now (EAWR_RESUME_PRESENT, comma separated saved seat ids, in room order) and the workshop mod it was played with.
+int resume_left_player_with(const std::string& mod_id, const std::string& worker_list, const eawr::data::Profile profile) {
+    const auto root = eawr::testing::game_root();
+    if (!root) { std::cout << "SKIPPED: needs EAWR_EAW_GAME_ROOT\n"; return 77; }
+    const bool vanilla = mod_id == "-";
+    const auto item = vanilla ? std::filesystem::path{} : workshop_item(*root, mod_id);
+    if (!vanilla && item.empty()) { std::cout << "SKIPPED: workshop mod " << mod_id << " is not installed on this host\n"; return 77; }
+    const auto configured_save = eawr::testing::environment("EAWR_RESTORE_TIMING_SAVE");
+    if (!configured_save || configured_save->empty()) { std::cout << "SKIPPED: set EAWR_RESTORE_TIMING_SAVE to the saved campaign\n"; return 77; }
+    std::vector<std::uint32_t> present;
+    {
+        std::stringstream list(eawr::testing::environment("EAWR_RESUME_PRESENT").value_or("1,2,3,6"));
+        for (std::string part; std::getline(list, part, ',');) present.push_back(static_cast<std::uint32_t>(std::stoul(part)));
+    }
+    std::vector<unsigned> workers;
+    {
+        std::stringstream list(worker_list.empty() ? "1,2,4,8" : worker_list);
+        for (std::string part; std::getline(list, part, ',');) workers.push_back(static_cast<unsigned>(std::stoul(part)));
+    }
+    auto layers = vanilla ? std::vector<eawr::vfs::LayerRoot>{} : eawr::vfs::mod_chain_roots(item);
+    layers.emplace_back("expansion", std::filesystem::path(*root) / "corruption" / "Data");
+    layers.emplace_back("base", std::filesystem::path(*root) / "GameData" / "Data");
+    // The saved identity includes the Revised data layer the game was played with: EAWR_REVISED_LAYER names its folder (the one that holds Data).
+    // Unset: a "Revised" folder beside the save file.
+    std::filesystem::path layer_root = eawr::testing::environment("EAWR_REVISED_LAYER").value_or("");
+    if (layer_root.empty()) {
+        std::error_code ignored;
+        const auto beside = std::filesystem::path(*configured_save).parent_path() / "Revised";
+        if (std::filesystem::is_directory(beside / "Data", ignored)) layer_root = beside;
+    }
+    if (!layer_root.empty()) {
+        if (!eawr::vfs::insert_revised_layer(layers, true, {}, layer_root)) { std::cout << "FAILED: the Revised layer has no Data folder\n"; return 1; }
+        std::cout << "Revised layer mounted from " << layer_root.string() << '\n';
+    } else std::cout << "no Revised layer (EAWR_REVISED_LAYER unset, none beside the save): a save made with it will not match\n";
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (auto& manifest : require(eawr::vfs::resolve_manifest_chain(layers))) mounts.push_back(std::move(manifest.mount));
+    const auto files = std::make_shared<const eawr::vfs::Vfs>(require(eawr::vfs::Vfs::mount(mounts)));
+    const auto catalog = require(eawr::data::load_catalog(*files, vanilla ? eawr::data::Profile::foc : profile));
+    auto loaded = require(viewer::load_galactic_lobby_content(*files, catalog.catalog, files));
+    loaded.local.data = loaded.data.get(); loaded.local.types = loaded.types.get();
+    std::ifstream in(*configured_save, std::ios::binary);
+    Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto bytes = std::make_shared<const Bytes>(std::move(raw));
+    viewer::GalacticLobbyBackend backend(loaded.local);
+    auto candidate = require(backend.inspect_checkpoint(*bytes));
+    auto saved_roster = candidate.original_roster; saved_roster.seats = candidate.saved.seats; // the lobby's display roster: the LIVE seat table
+    auto campaigns = cp::list_mp_lobby_campaigns(*loaded.data, loaded.local.ai_levels);
+    for (auto& coop : cp::list_coop_sp_lobby_campaigns(*loaded.data, loaded.local.ai_levels)) campaigns.push_back(std::move(coop));
+    const auto* entry = cp::find_mp_lobby_campaign(campaigns, candidate.original_roster.campaign);
+    if (!entry) { std::cout << "FAILED: the campaign is not in the lobby list\n"; return 1; }
+    const auto humans = eawr::viewer::checkpoint_humans(saved_roster);
+    const auto departed = eawr::viewer::checkpoint_departed(saved_roster);
+    std::cout << "saved seats:";
+    for (const auto& seat : candidate.saved.seats)
+        std::cout << " [seat " << seat.seat_id.value << " player " << seat.player << (seat.kind == sim::SeatKind::human ? " human" : " other") << " active=" << seat.active << "]";
+    std::cout << "\npresent seats:";
+    for (const auto id : present) std::cout << ' ' << id;
+    std::cout << '\n';
+    std::set<sim::SeatId> assigned; std::set<gc::PlayerId> joined;
+    std::vector<net::SetupSeat> bindings;
+    for (std::uint32_t peer = 0; peer < present.size(); ++peer) {
+        const sim::SeatId id{present[peer]};
+        const auto active = std::find_if(humans.begin(), humans.end(), [&](const auto& seat) { return seat.seat_id == id; });
+        const auto left = std::find_if(departed.begin(), departed.end(), [&](const auto& seat) { return seat.seat_id == id; });
+        if (active != humans.end()) { assigned.insert(id); bindings.push_back({peer, id, active->player}); }
+        else if (left != departed.end()) { joined.insert(left->player); bindings.push_back({peer, id, left->player}); }
+        else { std::cout << "FAILED: seat " << id.value << " is not a saved human seat\n"; return 1; }
+    }
+    auto options = require(net::default_galactic_lobby_options(*entry, candidate.original_roster.difficulty, candidate.seed));
+    options = eawr::viewer::checkpoint_room_options(std::move(options), saved_roster, humans, candidate.seed, assigned, joined);
+    std::vector<net::LobbySeat> seats;
+    for (std::uint32_t peer = 0; peer < present.size(); ++peer)
+        seats.push_back(seat_of(peer, peer + 1, options, bindings[peer].player, peer == 0 ? "host" : "guest" + std::to_string(peer)));
+    const auto snapshot = snapshot_of(options, seats);
+    std::vector<std::unique_ptr<viewer::GalacticLobbyBackend>> backends;
+    for (std::size_t peer = 0; peer < present.size(); ++peer) backends.push_back(std::make_unique<viewer::GalacticLobbyBackend>(loaded.local));
+    std::vector<std::string> outcome(present.size());
+    std::vector<std::optional<viewer::GalacticLobbyBackend::PreparedCheckpoint>> prepared(present.size());
+    std::vector<std::thread> threads;
+    for (std::size_t peer = 0; peer < present.size(); ++peer) threads.emplace_back([&, peer] {
+        auto result = backends[peer]->prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, 1 + peer);
+        if (result) prepared[peer].emplace(std::move(result).value());
+        else outcome[peer] = "REFUSED " + eawr::core::format_diagnostic(result.error());
+    });
+    for (auto& thread : threads) thread.join();
+    bool failed = false;
+    for (std::size_t peer = 0; peer < present.size(); ++peer) {
+        std::cout << "peer " << peer << " seat " << present[peer] << ": " << (prepared[peer] ? std::string("OK") : outcome[peer]) << '\n';
+        failed = failed || !prepared[peer];
+    }
+    if (failed) {
+        const bool identity = std::any_of(outcome.begin(), outcome.end(), [](const auto& text) { return text.find("saved_setup_identity_mismatch") != std::string::npos; });
+        std::cout << "FAILED: a present player's restore was refused\n";
+        return identity ? 3 : 1;   // 3: the data profile may be the wrong one for this mod; the caller tries the other
+    }
+    for (std::size_t peer = 1; peer < present.size(); ++peer)
+        if (prepared[peer]->manifest.offer.setup != prepared[0]->manifest.offer.setup || prepared[peer]->hash != prepared[0]->hash) {
+            std::cout << "FAILED: peer " << peer << " differs from the host (setup, state hash)\n"; return 1;
+        }
+    // The saved humans nobody holds are played by the AI; the seats present are active humans again.
+    const auto live = prepared[0]->agreement->session->galaxy().seats();
+    for (std::size_t peer = 0; peer < present.size(); ++peer) {
+        const auto found = std::find_if(live.begin(), live.end(), [&](const auto& row) { return row.seat_id.value == present[peer]; });
+        if (found == live.end() || !found->active || found->kind != sim::SeatKind::human) {
+            std::cout << "FAILED: seat " << present[peer] << " is not an active human seat after the restore\n"; return 1;
+        }
+    }
+    for (const auto& row : live)
+        if (row.kind == sim::SeatKind::human && row.active && std::find(present.begin(), present.end(), row.seat_id.value) == present.end()) {
+            std::cout << "FAILED: absent seat " << row.seat_id.value << " is still an active human seat\n"; return 1;
+        }
+    // Mixed worker counts in one run: every peer steps its own session; the hashes agree on every tick.
+    std::vector<std::unique_ptr<eawr::platform::ThreadWorkerAdapter>> executors;
+    std::vector<std::unique_ptr<net::GalacticSessionAdapter>> adapters;
+    net::GalacticAdapterOptions adapter_options; adapter_options.clock_policy = net::GalacticClockPolicy::limited;
+    for (std::size_t peer = 0; peer < present.size(); ++peer) {
+        executors.push_back(std::make_unique<eawr::platform::ThreadWorkerAdapter>(workers[peer % workers.size()]));
+        adapters.push_back(std::make_unique<net::GalacticSessionAdapter>(*prepared[peer]->agreement->session, *executors.back(), adapter_options));
+    }
+    for (unsigned tick = 0; tick < 12; ++tick) {
+        std::string expected;
+        for (std::size_t peer = 0; peer < present.size(); ++peer) {
+            require(adapters[peer]->step());
+            const auto hash = adapters[peer]->state_hash();
+            if (peer == 0) expected = hash;
+            else if (hash != expected) { std::cout << "FAILED: peer " << peer << " (" << workers[peer % workers.size()] << " workers) differs at step " << tick << '\n'; return 1; }
+        }
+    }
+    std::cout << "resume-left-player: " << present.size() << " peers restored, equal state on every peer over 12 ticks\n";
+    return 0;
+}
+// The data profile a workshop mod is played with is not named by the save: try the FoC profile, then the Remake one.
+int resume_left_player(const std::string& mod_id, const std::string& worker_list) {
+    for (const auto profile : {eawr::data::Profile::foc, eawr::data::Profile::remake}) {
+        std::cout << "profile " << (profile == eawr::data::Profile::foc ? "foc" : "remake") << '\n';
+        const int code = resume_left_player_with(mod_id, worker_list, profile);
+        if (code != 3) return code;
+    }
+    return 1;
+}
 } // namespace
 
 
@@ -5550,6 +5782,11 @@ int main(int argc, char** argv) {
             viewer::shutdown_lan_drains();
             return code;
         }
+        if (argc >= 3 && std::string_view(argv[1]) == "--resume-left-player") {
+            const int code = resume_left_player(argv[2], argc >= 4 ? argv[3] : "");
+            viewer::shutdown_lan_drains();
+            return code;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--mod-versus") {
             const int code = mod_versus_start(argv[2]);
             viewer::shutdown_lan_drains();
@@ -5588,7 +5825,7 @@ int main(int argc, char** argv) {
             static_cast<void>(checkpoint_room_resume(1, failure == 3 ? 3 : 2, false, false, failure, true));
         static_cast<void>(checkpoint_room_resume(1, 2, false, true, 0, true));
         static_cast<void>(checkpoint_room_resume(1, 2, false, false, 0, false, 0, "Hard_Default")); // #8071: a Hard room saves and resumes Hard
-        for (const unsigned mode : {2U, 3U})   // #8912 review: the early route's failure paths, with 2 and 3 peers
+        for (const unsigned mode : {2U, 3U, 4U})   // #8912 review: the early route's failure paths (#9659: 4 = a refusal with its cause), with 2 and 3 peers
             for (const auto count : {2U, 3U}) static_cast<void>(checkpoint_room_resume(1, count, false, false, 0, false, 0, difficulty, false, mode));
         for (const auto workers : {1U, 2U, 4U, 8U})   // #8912: simultaneous restore; the same state as the host-first route, on every worker count
             for (const auto count : {2U, 3U}) {

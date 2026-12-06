@@ -229,3 +229,34 @@ job object (the manager and its helpers, never a game) and EAWR starts the manag
 (`force-close.json`) is unchanged and still ends everything.
 
 Test hooks: `EAWR_WATCHDOG_PROMPT_AFTER_MS` and `EAWR_WATCHDOG_AUTO_END_AFTER_PROMPT_MS` shorten the two waits.
+
+## Linux: `eawr` and the AppImage
+
+`eawr` (target `eawr_launcher` on Linux) is the same launcher: `launcher_flow`, `install_discovery`, `instance` and
+`launch_plan` are shared, and `src/posix_platform.cpp` replaces the `win_*.cpp` layers. It takes the same options
+(`eawr --help`); `--mods` opens Revised Launcher.
+
+- **Package layout**: `eawr`, `godot/godot.linuxbsd.editor.x86_64` (the patched Linux engine of the Linux player,
+  checked against `runtime.json` as on Windows), `project/`, and with the manager `launcher/`, `eawr_mods_service` and
+  `eawr_loadcheck` beside `eawr`.
+- **Finding the game**: no registry. Steam is looked for under the home folder (`mods::steam::home_steam_roots`): the
+  `~/.steam/steam` link, the native client's `~/.local/share/Steam`, the Flatpak client's
+  (`~/.var/app/com.valvesoftware.Steam/.local/share/Steam`, and `data/Steam` of older builds) and the Snap client's
+  (`~/snap/steam/common/.local/share/Steam`); each Steam's `libraryfolders.vdf` adds its other libraries, as on
+  Windows. The mod core scans the same Steams for Workshop items (`steamapps/workshop/content/32470`), and the mods
+  service's `game.find` uses the same search. GOG installs on Linux (Heroic, Lutris) are not searched: pick the folder.
+- **Dialogs**: zenity, else kdialog (the install picker with a Browse row, the folder picker, error boxes). With
+  neither installed, or with `--no-dialogs`, errors go to stderr and nothing is asked: pass `--game-root`.
+- **Processes**: each child runs in a process group of its own and gets SIGTERM when `eawr` dies (the job object's
+  kill-on-close on Windows). It is held at a pipe until the launcher has published it, as the Windows launcher starts
+  it suspended. The manager's request folder is watched with inotify and the child's exit with a pidfd. An extra game
+  instance gets `XDG_DATA_HOME` (Godot's `user://` on Linux) where Windows sets `APPDATA`.
+- **Not yet on Linux**: the frozen-window watchdog (Force close) and the desktop shortcut of Revised Launcher.
+
+`tools/release/linux_appimage.py` packs a Linux x64 player with `eawr`, the pinned manager and the Linux mods service into
+one AppImage. Its `AppRun` opens Revised Launcher; `--play` as the first argument starts the game directly. The image is
+read-only: everything the launcher, the manager and the game write goes to the player's data folder.
+
+`launcher_linux_contracts` (`tests/linux_launcher_tests.cpp`) covers the Steam folders, discovery through them, the
+`/proc` process identity, the POSIX runner (held start, working folder, polling, `XDG_DATA_HOME`, a missing program)
+and one whole start against a fake engine.

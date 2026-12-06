@@ -517,7 +517,8 @@ void foc_fleet(const bool formation_only, const bool fire_bones_only) {
         expect((item.production.upgrade_object || item.kind == UnitKind::squadron || item.category_bits != 0) && (item.property_bits & 0x100) == 0,
                "fleet type has categories and is an opportunity target: " + item.id);
     }
-    expect(tables.constants.scalars.size() == 57, "combat, hazard, multiplayer tech and craft idle scalars");
+    // #9554 loads two additional optional space pathing constants from stock GameConstants.
+    expect(tables.constants.scalars.size() == 59, "combat, hazard, multiplayer tech, craft idle and pathing scalars");
     for (const auto& [tag, expected] : {
             std::pair{std::string_view{"Under_Construction_Damage_Multiplier"}, Fixed::from_raw(raw(2))},
             std::pair{std::string_view{"Asteroid_Field_Damage"}, Fixed::from_raw(raw(20))},

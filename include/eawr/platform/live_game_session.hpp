@@ -100,6 +100,7 @@ struct LiveSaveOutcome {
     // #8807: written from this peer's last agreed state after the match ended; the other players did not agree to it, and
     // it loads as a single-player continuation.
     bool local_continuation{};
+    bool published_off_capture_thread{};
 };
 struct LiveSaveSlot {
     std::string name;
@@ -115,7 +116,9 @@ struct LiveSaveSlot {
 };
 // Session-free: one slot's repository facts and campaign identity, without a restore.
 [[nodiscard]] core::Result<LiveSaveSlot> read_save_slot(std::string_view directory, std::string_view name);
-// Bounded repository read for host distribution; call on the existing disk worker.
+// Bounded reads for disk workers. Distribute the stored representation and hash those same bytes.
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> read_saved_game_file(std::string_view directory, std::string_view name);
+// Canonical checkpoint bytes for local consumers.
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> read_saved_game_bytes(std::string_view directory, std::string_view name);
 
 // Validated private owner; no startup pass or live thread runs while loading.

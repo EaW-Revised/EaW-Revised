@@ -1,3 +1,4 @@
+#include "workshop_mod_folder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -69,18 +70,8 @@ Result run(std::uint64_t ticks, std::size_t workers, std::string_view campaign_n
     const auto mod_id = eawr::testing::environment("EAWR_AI_DAY_MOD_ID");
     std::vector<eawr::vfs::LayerRoot> layers;
     if (mod_id) {
-        std::vector<std::filesystem::path> roots;
-        if (const auto workshop = eawr::testing::environment("EAWR_WORKSHOP_ROOT")) roots.emplace_back(*workshop);
-        if (const auto mod = eawr::testing::environment("EAWR_REMAKE_MOD_ROOT")) roots.push_back(std::filesystem::path(*mod).parent_path());
-        roots.push_back(root.parent_path().parent_path() / "workshop" / "content" / "32470");
-        roots.push_back(root.parent_path() / "workshop" / "content" / "32470");
-        roots.push_back(root.parent_path().parent_path() / "mods" / "workshop" / "content" / "32470");
-        for (const auto& workshop : roots) {
-            std::error_code unreadable;
-            if (std::filesystem::is_directory(workshop / *mod_id, unreadable) && !unreadable) {
-                layers = eawr::vfs::mod_chain_roots(workshop / *mod_id); break;
-            }
-        }
+        const auto folder = galactic_test::workshop_mod_folder(*mod_id, root);
+        if (!folder.empty()) layers = eawr::vfs::mod_chain_roots(folder);
         if (layers.empty()) throw MissingWorkshopMod("AI day requires installed workshop mod " + *mod_id);
     }
     layers.emplace_back("expansion", root / "corruption" / "Data");

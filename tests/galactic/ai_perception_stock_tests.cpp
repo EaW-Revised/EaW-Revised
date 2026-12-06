@@ -528,6 +528,7 @@ ai::AiData fixture_data() {
 <Story>Variable_Target.StoryTrigger {Parameter_Trigger="trigger"}</Story>
 <Nested>Function_Ground.Evaluate + 2</Nested>
 <Pick>Variable_Target.Type.Token</Pick>
+<TypeList>Variable_Target.Type.IsType {Parameter_Type="BETA", Parameter_Type="ALPHA"}</TypeList>
 </Equations>)"}});
 }
 
@@ -913,6 +914,8 @@ std::string owner_scope_contracts(unsigned workers) {
     QueryHost host(fixture_setup(), fixture_data());
     expect(static_cast<bool>(host.world->bind(fixture(10, 4), {}, executor, 10, 100)), "owner scope fixture binds");
     host.initialize(executor); host.world->visibility_changed(1, 10, true);
+    expect(host.query("TypeList", 10) == real(1) && host.query("TypeList", 30) == real(0),
+        "Type.IsType checks every supplied type name (WGA-511)");
     QueryHost other(fixture_setup(), fixture_data());
     expect(static_cast<bool>(other.world->bind(fixture(10, 2), {}, executor, 10, 100)), "second owner world binds distinct values");
     other.initialize(executor); other.world->visibility_changed(1, 10, true);

@@ -31,8 +31,13 @@ inline constexpr std::uint32_t save_send_rate_total = 512U * 1024U;
     return share > save_send_rate_base ? share : save_send_rate_base;
 }
 inline constexpr std::size_t save_description_limit = 160, save_date_limit = 80;
+// The text of a refusal (cancel frame) as it goes on the wire, both ways between host and guests. A saved-seat refusal names the seat, its
+// faction and every binding, seat and observer row it checked: a 6-seat room needs well under this; a longer text is cut at a character
+// boundary, never mid-sequence.
+inline constexpr std::size_t save_refusal_limit = 2048;
 // Manifest extension 2 carries display-only text; an absent extension is the legacy lobby form.
 inline constexpr std::uint8_t save_display_metadata_version = 2;
+// Bound the stored bytes in flight, including legacy raw saves. The checkpoint decoder independently caps expansion.
 inline constexpr std::size_t save_transfer_limit = core::checkpoint_byte_limit;
 
 // Present only on an explicitly recovery-only transfer. The agreed offer remains

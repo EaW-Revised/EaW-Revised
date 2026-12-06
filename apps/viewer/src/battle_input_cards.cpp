@@ -1,7 +1,9 @@
 #include "battle_input.hpp"
+#include "settings_store.hpp"
 #include "eawr/battle/start.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/data/retail_values.hpp"
+#include "eawr/core/text.hpp"
 
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/world_ui.hpp"
@@ -25,6 +27,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <utility>
 
 namespace eawr::presentation::godot_backend {
@@ -160,6 +163,13 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
         return static_cast<double>(ui::display_health(*instance.durability,
             durability_table != nullptr ? durability_table->find(instance.type_id) : nullptr));
     };
+    const auto energy_of = [](const sim::tactical::TacticalInstance& instance) -> std::optional<double> {
+        if (!instance.durability) return std::nullopt;
+        const auto& durability = *instance.durability;
+        if (!durability.energy || !durability.max_energy || durability.max_energy->raw() <= 0) return std::nullopt;
+        return std::clamp(static_cast<double>(durability.energy->raw())
+            / static_cast<double>(durability.max_energy->raw()), 0.0, 1.0);
+    };
     // #4919: an inspected allied structure shows one health card; no ability, build or production
     // controls, and the cards never select it (card_click refuses while inspecting).
     if (inspect_) {
@@ -173,6 +183,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
             unit.entity = instance->entity_id;
             unit.type = type != nullptr ? type->id : std::to_string(instance->type_id);
             unit.health = health_of(*instance);
+            if (live.show_energy_bars()) unit.energy = energy_of(*instance);
             const auto& durability = instance->durability;
             if (type != nullptr && type->shielded && durability && durability->shields && durability->max_shields
                 && durability->max_shields->raw() > 0) {
@@ -216,6 +227,7 @@ void BattleInput::refresh_cards(const LiveSessionView& live) {
         unit.ability = ability_of(type);
         unit.second_ability = second_ability_of(type);
         unit.health = health_of(*instance);
+        if (live.show_energy_bars()) unit.energy = energy_of(*instance);
         const auto& durability = instance->durability;
         if (type != nullptr && type->shielded && durability && durability->shields && durability->max_shields
             && durability->max_shields->raw() > 0) {
@@ -302,13 +314,22 @@ void BattleInput::refresh_hero_types(const units::UnitTables* tables) {
     if (tables != nullptr) {
         for (const units::UnitType& type : tables->units) {
             bool show_hero_head = false;
+            bool transport = false;
             if (hero_catalog_ != nullptr) {
-                if (const auto object = hero_catalog_->resolve(type.id, data::Category::game_object))
+                if (const auto object = hero_catalog_->resolve(type.id, data::Category::game_object)) {
                     show_hero_head = data::retail::boolean(object.value().single_text("Show_Hero_Head")).value_or(false);
+                    for (const auto tag : {"Behavior", "SpaceBehavior"}) {
+                        auto value = object.value().single_text(tag);
+                        std::replace(value.begin(), value.end(), ',', ' ');
+                        std::istringstream words(value);
+                        std::string word;
+                        while (words >> word) if (core::iequals(word, "TRANSPORT")) transport = true;
+                    }
+                }
             }
             if (type.named_hero || show_hero_head || type.display_contained_hero_bars)
                 hero_types_.add({battle::type_id(type.id), type.named_hero, type.generic_hero,
-                                 type.display_contained_hero_bars, show_hero_head});
+                                 type.display_contained_hero_bars, show_hero_head, transport});
         }
     }
     hero_types_.finish();

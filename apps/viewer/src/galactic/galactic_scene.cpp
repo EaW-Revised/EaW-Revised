@@ -1260,7 +1260,14 @@ std::vector<galactic_view::PlanetView> GalacticMode::State::render_objects(const
         result.push_back(std::move(object));
     }
     if (preload_fleets) {
-        // WGP-16: the override models load with the scene too, so a fleet that gains such a member needs no load.
+        // WGP-16: the ordinary model must be uploaded even when every initial fleet has an override, or a later
+        // ordinary departure has no model to instance. These placeholders are used only during the upload pass.
+        if (content && !content->fleet_model.empty()) {
+            galactic_view::PlanetView object;
+            object.id = fleet_override_id; object.name = "Galactic_Fleet_Default"; object.model = content->fleet_model;
+            result.push_back(std::move(object));
+        }
+        // A fleet that gains an override member needs no load during a snapshot publication either.
         std::set<std::string> loaded;
         for (const auto& [name, art] : production_art) {
             if (art.fleet_override_model.empty() || !loaded.insert(art.fleet_override_model).second) continue;

@@ -25,6 +25,51 @@ class SpaceSourceCases:
                          "clamp(2.0 * eawr_vertex_color * texture(BaseTexture, eawr_scrolled_uv).rgb, 0.0, 1.0)")
         self.assertIn("text.replace(at, from.size(), to)", variant)
 
+    def test_surface_upload_failure_never_refuses_a_battle_start(self):
+        # Start policy: a presentation-only surface upload failure is skipped and logged, never a refusal.
+        arrivals = read("apps/viewer/src/space_populate_arrivals.cpp")
+        header = read("apps/viewer/src/space_populate.hpp")
+        self.assertNotIn("failed_placements", arrivals)
+        self.assertNotIn("supported surface placement uploads failed", arrivals)
+        # Both the hull path and the hardpoint path record the skipped surface for the report.
+        self.assertEqual(arrivals.count('decision.missing.push_back(where + " upload_failed " +'), 2)
+        # The one rejection line (model, mesh, submesh, diagnostic) is printed by the upload itself, and counted.
+        materials = read("apps/viewer/src/space_populate_materials.cpp")
+        self.assertIn("reject_upload(identity + \" shader \" + submesh.shader", materials)
+        self.assertIn("note_upload_rejection(detail)", materials)
+        self.assertIn("Individual failed surface uploads are reported and skipped", header)
+        # The three populate callers (space hook, land scene, GC tactical via the same hook) share compose().
+        self.assertIn("class LandBattleScene final : public SpacePopulation",
+                      read("apps/viewer/src/land_battle_scene.hpp"))
+
+    def test_refused_surface_keeps_the_selection_volume_of_its_unit(self):
+        # #9678: pick bounds come from the model's geometry, never from which surfaces uploaded.
+        arrivals = read("apps/viewer/src/space_populate_arrivals.cpp")
+        materials = read("apps/viewer/src/space_populate_materials.cpp")
+        # One measure, shared by the uploaded and the refused surface: no renderer in it.
+        measure = materials.split("SpacePopulation::measure_surface(", 1)[1].split("SpacePopulation::register_surface_upload(", 1)[0]
+        self.assertNotIn("renderer", measure)
+        self.assertNotIn("uploaded_", measure)
+        register = materials.split("SpacePopulation::register_surface_upload(", 1)[1].split("SpacePopulation::upload_planet_surface(", 1)[0]
+        self.assertIn("measure_surface(model, mesh_index, submesh_index)", register)
+        # Every drawn-surface refusal (hull upload, planet-material skip, charge mesh, attached hardpoint model) keeps its bounds.
+        self.assertEqual(arrivals.count("keep_unuploaded_bounds(batch, "), 4)
+        for site in ('upload_failed " + surface.shader);', 'planet_skipped);', 'upload_failed " + submesh.shader);'):
+            after = arrivals.split(site, 1)[1]
+            self.assertIn("keep_unuploaded_bounds(batch, ", after[:420], site)
+        # The surface is measured from a held model copy (a split load step can run after the raw pointer was dropped).
+        keep = arrivals.split("void SpacePopulation::keep_unuploaded_bounds(", 1)[1].split("void SpacePopulation::compose_hull_pieces(", 1)[0]
+        self.assertIn("cache.shared_model(model_path)", keep)
+        # The queued bounds grow the same boxes the pieces grow, in the commit, before any piece is read.
+        commit = arrivals.split("float SpacePopulation::commit_composed_pieces(", 1)[1].split("bool SpacePopulation::finish_composed_range(", 1)[0]
+        self.assertIn("for (const auto& kept : batch.unuploaded_bounds) grow_pick_bounds(", commit)
+        self.assertIn("grow_pick_bounds(*piece.live, piece.local, low, high,", commit)
+        # A unit counts as drawn, and so as pickable, by its decision, not by its pieces.
+        animation = read("apps/viewer/src/space_populate_animation.cpp")
+        drawn = animation.split("bool SpacePopulation::live_ship_drawn(", 1)[1].split("}", 1)[0]
+        self.assertIn("live_decisions_", drawn)
+        self.assertNotIn("pieces_", drawn)
+
     def test_debug_ship_uses_real_space_unit_population(self):
         mode = mode_source("map_mode")
         population = read("apps/viewer/src/space_populate.cpp")

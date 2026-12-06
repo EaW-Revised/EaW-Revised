@@ -1247,6 +1247,39 @@ void selected_recording() {
     while (replay.completed_tick() < game.completed_tick()) again.push_back(checked(replay.step(executor)).state_hash.get());
     expect(again == hashes, "admission/choice/save barrier parent replay hashes agree");
 }
+// #9636: a force frozen at admission that left the galaxy while the battle prompt was open (a script despawn, a sale) is
+// dropped before the battle is built, so Begin enters the battle with the rest; identical on 1/2/4/8 workers.
+void vanished_force_begin() {
+    const auto admitted = galaxy(); auto c = conflict(admitted);
+    auto setup = admitted;
+    std::erase_if(setup.fleets[0].members, [](const auto& member) { return member.id == 25; });
+    auto unresolved = c; unresolved.tactical.units.clear();
+    auto kept = c;
+    std::erase_if(kept.forces, [](const auto& force) { return force.id == 25; });
+    std::erase_if(kept.tactical.units, [](const auto& unit) { return unit.entity_id == 25; });
+    std::optional<std::vector<std::string>> reference; std::optional<std::string> final_hash;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = checked(campaign::GameSession::create(setup));
+        game.set_conflict_service([](const auto&, const auto&, auto) { return eawr::core::Result<std::optional<campaign::RecordedAdmission>>::success({}); }, resolve_content, {}, eawr::campaign::ScriptRequirement::none);
+        std::vector<eawr::sim::EntityId> offered;
+        game.set_entry_resolver([&](const auto& record, const auto&, auto) {
+            for (const auto& force : record.forces) offered.push_back(force.id);
+            return eawr::core::Result<campaign::ResolvedConflictEntry>::success({kept, content(kept)});
+        });
+        okay(game.queue_conflict(unresolved, {campaign::ConflictRoute::pending_tactical}));
+        std::vector<std::string> hashes;
+        hashes.push_back(checked(game.step(executor)).state_hash.get());
+        hashes.push_back(checked(game.step(executor)).state_hash.get());
+        okay(game.submit({{game.completed_tick(), {1}, 1}, gc::BattleChoice{c.id, true}}));
+        hashes.push_back(checked(game.step(executor)).state_hash.get());
+        expect(game.battle() != nullptr, "Begin enters the battle although an admitted force left the galaxy");
+        expect(offered.size() == c.forces.size() - 1 && std::find(offered.begin(), offered.end(), 25) == offered.end(),
+            "the entry builder is offered the admitted forces without the one that left the galaxy");
+        if (!reference) { reference = hashes; final_hash = game.state_sha256(); }
+        else expect(*reference == hashes && *final_hash == game.state_sha256(), "vanished-force Begin equal on 1/2/4/8 workers");
+    }
+}
 void squadron_return(const campaign::StockTacticalReturnServices* stock = nullptr,
     const gc::TypeId squadron_type = 3, const gc::TypeId ship_type = 1) {
     auto setup = galaxy();
@@ -1991,7 +2024,7 @@ void installed() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); vanished_force_begin(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

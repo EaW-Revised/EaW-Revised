@@ -244,6 +244,23 @@ void test_a_category_group_splits_by_encyclopedia_class() {
         "an extra group placed after a category comes after all of its split groups");
 }
 
+void test_space_numeric_and_unknown_classes() {
+    tray::TypeIndex index;
+    index.add(classed(type("One", {"Capital"}), "7"));
+    index.add(classed(type("Two", {"Capital"}), "KEY_TWO", "Class: 26"));
+    index.add(classed(type("Three", {"Capital"}), "MISSING"));
+    index.add(classed(type("Four", {"Capital"}), "KEY_FOUR", "Cruiser"));
+    index.add(classed(type("Five", {"Capital"}), "KEY_FIVE", "Carrier"));
+    const std::vector<std::string> choices{"One", "Two", "Three", "Four", "Five"};
+    const auto space = tray::classify(choices, index, stock_like_enum(), default_definition(), {}, true, true);
+    expect(space.size() == 3 && space[0].label == "Cruiser" && space[1].label == "Carrier"
+            && space[2].label.empty() && space[2].choices == std::vector<std::size_t>({0, 1, 2}),
+        "space choices with numeric or unresolved class use their category, preserving named classes");
+    const auto ground = tray::classify(choices, index, stock_like_enum(), default_definition());
+    expect(ground.size() == 5 && ground[0].label == "7" && ground[1].label == "26" && ground[2].label == "MISSING",
+        "ground classification retains its existing class handling");
+}
+
 // GBT-05: a class group whose header reads the same as a category group's is merged with it, in tray order (the sort keys
 // then put the keyed ones first as in any group); two category groups that read alike without a class group stay apart.
 void test_a_class_group_merges_into_a_category_that_reads_the_same_in_tray_order() {
@@ -693,6 +710,7 @@ int main() {
     test_member_union();
     test_classification();
     test_a_category_group_splits_by_encyclopedia_class();
+    test_space_numeric_and_unknown_classes();
     test_a_class_group_merges_into_a_category_that_reads_the_same_in_tray_order();
     test_derived_captions();
     test_handle_label();

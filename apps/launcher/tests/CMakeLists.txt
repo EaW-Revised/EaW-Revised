@@ -1,4 +1,17 @@
-# Launcher tests (#3962): the core against fixtures, and EAWR.exe against a fake Godot.
+# Launcher tests (#3962): the core against fixtures, and EAWR.exe against a fake Godot. On Linux: the POSIX layer and
+# the Linux discovery (linux_launcher_tests.cpp); the Windows tests use Windows file locks, processes and dialogs.
+if(NOT WIN32)
+    add_executable(linux_launcher_tests linux_launcher_tests.cpp)
+    target_link_libraries(linux_launcher_tests PRIVATE eawr_launcher_core)
+    eawr_target_project_warnings(linux_launcher_tests)
+    add_test(NAME launcher_linux_contracts COMMAND linux_launcher_tests)
+    add_test(NAME launcher_linux_self_check_entry COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/linux_self_check_entry.py" "$<TARGET_FILE:eawr_launcher>")
+    set_tests_properties(launcher_linux_self_check_entry PROPERTIES TIMEOUT 120)
+    set_tests_properties(launcher_linux_contracts PROPERTIES TIMEOUT 120)
+    eawr_label_tests()
+    return()
+endif()
 set(EAWR_LAUNCHER_RUNTIME "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 add_executable(launcher_tests launcher_tests.cpp)

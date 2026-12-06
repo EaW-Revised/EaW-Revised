@@ -169,6 +169,19 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(rv.tag_label("v0.3.3", "0.3.3"), "0.3.3")
         self.assertEqual(update_manifest.split_version("v0.3.3-rc1"), ("v0.3.3-rc1", "0.3.3-rc1", True))
 
+    def test_numbered_preview_tags(self):
+        for number in ("1", "12", "999"):
+            tag = "v0.3.13-preview." + number
+            with self.subTest(tag=tag):
+                rv.check_tag(tag, "0.3.13")
+                self.assertEqual(rv.tag_label(tag, "0.3.13"), tag[1:])
+        for suffix in ("-preview", "-preview.", "-preview.0", "-preview.01", "-preview.1000",
+                       "-preview1", "-preview.-1", "-preview.1-x", "-Preview.1"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                rv.check_tag("v0.3.13" + suffix, "0.3.13")
+        with self.assertRaises(ValueError):
+            rv.check_tag("v0.3.12-preview.1", "0.3.13")
+
     def test_command_line(self):
         run = lambda *args: subprocess.run([sys.executable, str(ROOT / "tools/release/release_version.py"), *args],
                                            capture_output=True, text=True, check=False)

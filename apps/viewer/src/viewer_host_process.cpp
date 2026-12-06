@@ -102,6 +102,29 @@ void ViewerHost::leave_campaign_to_menu() {
     front_end_->return_to_main_menu();
 }
 
+bool ViewerHost::return_failed_campaign(const std::string& reason) {
+    // A run that leaves a report or capture for a harness keeps the exit code those tools read.
+    if (!galactic_host_ || !options_ || !options_->capture_path.empty()) return false;
+    const bool lobby = !front_end_ && skirmish_setup_ && skirmish_setup_->gc_acceptance_directory().empty();
+    if (!front_end_ && !lobby) return false;
+    constexpr std::string_view headline = "The campaign stopped with an error.";
+    const std::string shown = reason.empty() ? std::string("The campaign stopped with an error.") : reason;
+    if (front_end_) {
+        leave_campaign_to_menu();
+        front_end_->show_refusal(shown, std::string(headline));
+        return true;
+    }
+    // The lobby the campaign was started from: the same return a finished battle takes.
+    world_capture_.clear();
+    galactic_mode_->close();
+    galactic_mode_.reset();
+    remove_child(galactic_host_);
+    memdelete(galactic_host_);
+    galactic_host_ = nullptr;
+    skirmish_setup_->show_refusal(shown, std::string(headline));
+    return true;
+}
+
 void ViewerHost::switch_campaign(const campaign::CampaignSwitchTarget& target) {
     UtilityFunctions::print("EAWR campaign switch: ", String::utf8(target.campaign.c_str()), " as ",
         String::utf8(target.faction.c_str()), " at ", String::utf8(target.difficulty.c_str()));
@@ -485,9 +508,14 @@ void ViewerHost::_process(const double delta) {
 void ViewerHost::process_campaign_frame(const double delta) {
     sync_modal_holds();
     if (const std::optional<int> exit_code = galactic_mode_->process(delta)) {
-        // #4039: a failed campaign ends the session; say why, or the log stops at the host teardown.
-        if (*exit_code != 0) UtilityFunctions::printerr("EAWR galactic mode ended with exit code ", *exit_code, ": ",
-            String::utf8(galactic_mode_->failure().c_str()));
+        if (*exit_code != 0) {
+            // #4039: a failed campaign says why, or the log stops at the host teardown.
+            const std::string reason = galactic_mode_->failure();
+            UtilityFunctions::printerr("EAWR galactic mode ended with exit code ", *exit_code, ": ",
+                String::utf8(reason.c_str()));
+            // #9636: not the end of the program: the player returns to the menu with the error code shown.
+            if (return_failed_campaign(reason)) return;
+        }
         stop(*exit_code);
     }
     else if (const auto target = galactic_mode_->campaign_switch()) {

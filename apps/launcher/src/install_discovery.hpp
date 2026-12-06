@@ -3,6 +3,7 @@
 // Browse). The registry is reached through RegistryReader so the logic runs against fixtures.
 #include "paths.hpp"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,7 +21,14 @@ public:
     [[nodiscard]] virtual std::optional<std::string> read_string(RegistryHive hive, RegistryView view, const std::string& key,
                                                                  const std::string& value) const = 0;
     [[nodiscard]] virtual std::vector<std::string> subkeys(RegistryHive hive, RegistryView view, const std::string& key) const = 0;
+    // Steam's own folders found outside the registry (a Linux client under the home folder); none on Windows.
+    [[nodiscard]] virtual std::vector<fs::path> steam_homes() const { return {}; }
 };
+#ifndef _WIN32
+// The reader of a system without a registry (Linux): no keys, and the Steam folders under $HOME
+// (mods::steam::home_steam_roots).
+[[nodiscard]] std::unique_ptr<RegistryReader> make_home_registry();
+#endif
 
 // Steam app ids whose appmanifest names the installation. 32470 is "STAR WARS Empire at War: Gold Pack"
 // (installdir "Star Wars Empire at War", with Forces of Corruption in its corruption subfolder), verified on a real

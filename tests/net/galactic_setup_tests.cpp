@@ -1,11 +1,14 @@
 // #3768: the galactic-campaign-v1 setup proposal over the existing setup/readiness service. Two peers and eight
 // seats reach the tick-zero barrier on identities each peer derived from its own content; every refusal happens
 // before a shared step; the skirmish proposal bytes keep their documented layout.
+#include "eawr/checkpoint/save_file.hpp"
 #include "setup_test_support.hpp"
 #include "eawr/net/galactic_checkpoint_transfer.hpp"
 #include "eawr/net/galactic_checkpoint_worker.hpp"
 #include "eawr/net/transfer_pacer.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/checkpoint/game.hpp"
+#include "eawr/platform/live_game_session.hpp"
 #include "fake_transport.hpp"
 
 #include "eawr/campaign/mp_agreement.hpp"
@@ -18,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <set>
@@ -868,11 +872,20 @@ PacingFixture pacing_fixture(std::size_t byte_count = 60 * net::save_chunk_bytes
 // The same 3.9 MB save over a real loopback TCP pair, as two lobby frames' worth of work per round: each round is one
 // host pump plus whatever the sockets deliver in the next few milliseconds. The save must cross in about a dozen
 // rounds and well under a second.
-void checkpoint_transfer_over_tcp() {
-    const auto fixture = pacing_fixture();
+void checkpoint_transfer_over_tcp(const PacingFixture& fixture = pacing_fixture(), const Bytes* expected_checkpoint = nullptr) {
     const auto& file = fixture.file;
+    const bool heavy = expected_checkpoint || file->size() > 64U * 1024U * 1024U;
     const auto restore = [&](const auto&, std::span<const std::uint8_t> bytes) {
-        expect(bytes.size() == file->size(), "the TCP receiver restores the whole file");
+        expect(std::equal(bytes.begin(), bytes.end(), file->begin(), file->end()),
+            "the TCP receiver restores exactly the host's checkpoint bytes");
+        if (expected_checkpoint) {
+            expect(require(eawr::checkpoint::expand_save_file(bytes, "guest")) == *expected_checkpoint,
+                "every decoded guest byte matches the host canonical checkpoint");
+            const auto payload = require(net::decode_galactic_setup(fixture.manifest.offer.setup));
+            const auto resume = require(eawr::checkpoint::inspect_game_resume(require(eawr::checkpoint::parse_checkpoint(bytes))));
+            expect(resume.completed_tick == payload.initial_tick && resume.state_digest == payload.state_digest,
+                "the received checkpoint restores the advertised tick and state identity");
+        }
         return eawr::core::Result<void>::success();
     };
     net::TcpOptions options; options.build_identity = "checkpoint-pacing-test";
@@ -905,7 +918,8 @@ void checkpoint_transfer_over_tcp() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     };
-    for (std::uint64_t round = 1; round < 200 && !send.view().agreed && !send.view().refusal; ++round) {
+    const std::uint64_t round_limit = heavy ? 5000 : 200;
+    for (std::uint64_t round = 1; round < round_limit && !send.view().agreed && !send.view().refusal; ++round) {
         rounds = round;
         const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - transfer_started).count());
@@ -918,9 +932,34 @@ void checkpoint_transfer_over_tcp() {
         std::chrono::steady_clock::now() - transfer_started).count());
     std::cout << "checkpoint tcp pacing: bytes=" << file->size() << " rounds=" << rounds << " ms=" << total_ms << '\n';
     expect(send.view().agreed && receive.view().restored && !send.view().refusal && !receive.view().refusal,
-        "a 3.9 MB save transfers over a real TCP pair");
-    expect(rounds <= 12, "a 3.9 MB save crosses a real TCP pair in about a dozen pump rounds");
-    expect(total_ms < 1000, "a 3.9 MB save crosses a loopback TCP pair well under a second");
+        "the host and guest agree after a real TCP checkpoint transfer");
+    expect(receive.view().received == fixture.manifest.byte_length && receive.view().total == file->size(),
+        "the advertised size equals the complete guest transfer");
+    if (!heavy) {
+        expect(rounds <= 12, "a 3.9 MB save crosses a real TCP pair in about a dozen pump rounds");
+        expect(total_ms < 1000, "a 3.9 MB save crosses a loopback TCP pair well under a second");
+    }
+}
+
+void checkpoint_transfer_disk(const std::string& directory, const std::string& name) {
+    const auto slot = require(eawr::platform::read_save_slot(directory, name));
+    auto fixture = pacing_fixture(0);
+    const auto canonical = require(eawr::platform::read_saved_game_bytes(directory, name));
+    fixture.file = std::make_shared<const Bytes>(require(eawr::platform::read_saved_game_file(directory, name)));
+    const auto physical = std::filesystem::file_size(std::filesystem::path(directory) / (name + ".eawrsave"));
+    expect(!slot.diagnostic && physical == fixture.file->size() && physical < canonical.size() && slot.bytes == canonical.size() && slot.bytes > 64U * 1024U * 1024U,
+        "the host offers the stored compressed file for a heavy checkpoint");
+    const auto resume = require(eawr::checkpoint::inspect_game_resume(require(eawr::checkpoint::parse_checkpoint(*fixture.file))));
+    auto payload = require(net::decode_galactic_setup(fixture.manifest.offer.setup));
+    payload.initial_tick = slot.completed_tick;
+    payload.state_digest = resume.state_digest;
+    payload.frontier_digest = resume.frontier_digest;
+    payload.checkpoint_digest = eawr::core::sha256(*fixture.file);
+    fixture.manifest.offer.setup = require(net::encode_galactic_setup(payload));
+    fixture.manifest.byte_length = fixture.file->size();
+    std::cout << "heavy disk checkpoint: physical=" << physical << " advertised=" << fixture.manifest.byte_length << " decoded=" << canonical.size()
+        << " tick=" << slot.completed_tick << '\n';
+    checkpoint_transfer_over_tcp(fixture, &canonical);
 }
 
 // #6130: TCP alone missed the native GNS rate cap. Exercise the real checkpoint protocol over GNS too.
@@ -1410,6 +1449,7 @@ void checkpoint_transfer_large() {
         while (auto frame = host.poll()) require(send.receive(host, *frame, restore, round));
     }
     expect(send.view().agreed && receive.view().restored, "checkpoint above 64 MiB transfers and restores");
+    checkpoint_transfer_over_tcp(fixture);
 }
 
 void checkpoint_transfer_pacing() {
@@ -1986,6 +2026,108 @@ void checkpoint_transfer_contracts() {
     }
 }
 
+// #9659: a refusal's cause crosses the wire whole, in both directions, and every peer holds the same text. The host's refusal (a
+// bound seat that cannot open the scene) reaches each guest, and a guest's reaches the host and, through it, every other guest. The
+// text is the shape a saved-seat refusal has (seat, faction, every binding / seat / observer row), well over the old 256-byte cap at
+// six seats; a text over the limit is cut at the limit (bounded), never turned into "malformed_cancellation".
+std::string seat_refusal_text(const unsigned humans) {
+    std::string text = "EAWR-NET-RESUME: checkpoint: seat_view_unavailable: seat " + std::to_string(humans) + " (player 1, faction REBEL_ALLIANCE_LONG_NAME): "
+        "the seat is not active (its player left the saved game and nobody took the seat back). Bindings checked:";
+    for (unsigned player = 1; player <= humans + 2; ++player)
+        text += " [player " + std::to_string(player) + " active=1 faction=FACTION_NUMBER_" + std::to_string(player) + "]";
+    text += ". Seats:";
+    for (unsigned seat = 1; seat <= humans; ++seat) text += " [seat " + std::to_string(seat) + " player 1 human active=" + (seat == humans ? "0" : "1") + "]";
+    text += ". Human observers: 1 2 3";
+    return text;
+}
+void checkpoint_refusal_cause_both_ways() {
+    for (const unsigned humans : {2U, 6U}) {
+        for (const bool from_host : {true, false}) {
+            const std::string label = std::to_string(humans) + (from_host ? " peers, host refuses" : " peers, a guest refuses");
+            auto cohort = peers_of(humans);
+            gc::MpRoster roster = coop_eight();
+            roster.seats.erase(std::remove_if(roster.seats.begin(), roster.seats.end(),
+                [&](const gc::Seat& seat) { return seat.kind == sim::SeatKind::human && seat.seat_id.value > humans; }), roster.seats.end());
+            const auto offer = make_offer(*cohort[0], std::move(roster));
+            expect(offer.seats.size() == humans, label + ": one peer per human seat");
+            const auto file = std::make_shared<const Bytes>(2 * net::save_chunk_bytes + 5, std::uint8_t{29});
+            auto payload = require(net::decode_galactic_setup(offer.setup));
+            payload.start = net::GalacticStart::checkpoint; payload.initial_tick = 11;
+            payload.state_digest = payload.roster.tick_zero; payload.checkpoint_digest = eawr::core::sha256(*file);
+            payload.frontier_digest.fill(3); payload.terms_digest.fill(4);
+            net::SaveManifest manifest; manifest.epoch = 1; manifest.byte_length = file->size(); manifest.offer = offer;
+            manifest.offer.setup = require(net::encode_galactic_setup(payload));
+            for (net::PeerIndex peer = 0; peer < humans; ++peer) manifest.peers.push_back(peer);
+            // A restore that never finishes keeps the transfer open while the refusal travels.
+            const auto restore = [&](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+
+            eawr::testing::FakeNetwork network(humans);
+            std::vector<std::unique_ptr<eawr::testing::FakeTransport>> transports;
+            for (net::PeerIndex peer = 0; peer < humans; ++peer) transports.push_back(std::make_unique<eawr::testing::FakeTransport>(network, peer));
+            std::vector<net::GalacticCheckpointTransfer> transfers(humans);
+            require(transfers[0].select(*transports[0], manifest, file, restore, 0));
+            std::uint64_t round = 0;
+            const auto deliver = [&] {
+                ++round; network.round = round;
+                for (net::PeerIndex peer = 0; peer < humans; ++peer) {
+                    static_cast<void>(transfers[peer].pump(*transports[peer], round));
+                    while (auto frame = transports[peer]->poll()) static_cast<void>(transfers[peer].receive(*transports[peer], *frame, restore, round));
+                }
+            };
+            for (unsigned step = 0; step < 40; ++step) deliver();
+            for (net::PeerIndex peer = 1; peer < humans; ++peer)
+                expect(transfers[peer].manifest() != nullptr, label + ": every guest holds the host's manifest before the refusal");
+
+            const std::string cause = seat_refusal_text(humans);
+            expect(cause.size() > 256, label + ": the cause is longer than the old 256-byte wire cap (" + std::to_string(cause.size()) + ")");
+            const net::PeerIndex refuser = from_host ? 0 : humans - 1;
+            transfers[refuser].cancel(*transports[refuser], cause);
+            for (unsigned step = 0; step < 40; ++step) deliver();
+            for (net::PeerIndex peer = 0; peer < humans; ++peer) {
+                const auto refusal = transfers[peer].view().refusal;
+                expect(refusal && refusal->message == "checkpoint transfer: " + cause,
+                    label + ": peer " + std::to_string(peer) + " holds the whole cause (seat, faction, binding, seat and observer rows)"
+                    + (refusal ? " got: " + refusal->message.substr(0, 80) : std::string(" got none")));
+                expect(!transfers[peer].view().agreed && !transfers[peer].view().restored, label + ": peer " + std::to_string(peer) + " is not agreed after the refusal");
+            }
+        }
+    }
+    // Bounded: a text past the limit is cut to it (at a character boundary) and still arrives as the cause.
+    for (const bool from_host : {true, false}) {
+        auto cohort = peers_of(2);
+        const auto offer = make_offer(*cohort[0], two_sides());
+        const auto file = std::make_shared<const Bytes>(net::save_chunk_bytes + 1, std::uint8_t{31});
+        auto payload = require(net::decode_galactic_setup(offer.setup));
+        payload.start = net::GalacticStart::checkpoint; payload.initial_tick = 11;
+        payload.state_digest = payload.roster.tick_zero; payload.checkpoint_digest = eawr::core::sha256(*file);
+        payload.frontier_digest.fill(3); payload.terms_digest.fill(4);
+        net::SaveManifest manifest; manifest.epoch = 1; manifest.byte_length = file->size(); manifest.peers = {0, 1}; manifest.offer = offer;
+        manifest.offer.setup = require(net::encode_galactic_setup(payload));
+        const auto restore = [&](const auto&, std::span<const std::uint8_t>) { return eawr::core::Result<void>::success(); };
+        eawr::testing::FakeNetwork network(2);
+        eawr::testing::FakeTransport host(network, 0), guest(network, 1);
+        net::GalacticCheckpointTransfer send, receive;
+        require(send.select(host, manifest, file, restore, 0));
+        for (std::uint64_t round = 1; round <= 8; ++round) {
+            network.round = round; static_cast<void>(send.pump(host, round));
+            while (auto frame = guest.poll()) static_cast<void>(receive.receive(guest, *frame, restore, round));
+            while (auto frame = host.poll()) static_cast<void>(send.receive(host, *frame, restore, round));
+        }
+        std::string long_cause(net::save_refusal_limit * 2, 'a');
+        long_cause.replace(net::save_refusal_limit - 1, 2, "\xC3\xA9");   // a two-byte character that straddles the limit
+        if (from_host) send.cancel(host, long_cause); else receive.cancel(guest, long_cause);
+        for (std::uint64_t round = 9; round <= 16; ++round) {
+            network.round = round; static_cast<void>(send.pump(host, round)); static_cast<void>(receive.pump(guest, round));
+            while (auto frame = guest.poll()) static_cast<void>(receive.receive(guest, *frame, restore, round));
+            while (auto frame = host.poll()) static_cast<void>(send.receive(host, *frame, restore, round));
+        }
+        const auto& peer_view = (from_host ? receive : send).view();
+        const std::string expected = "checkpoint transfer: " + long_cause.substr(0, net::save_refusal_limit - 1);
+        expect(peer_view.refusal && peer_view.refusal->message == expected,
+            std::string("an over-long cause is bounded to the limit, whole characters only (") + (from_host ? "host to guest" : "guest to host") + ")"
+            + (peer_view.refusal ? " got " + std::to_string(peer_view.refusal->message.size()) + " bytes: " + peer_view.refusal->message.substr(0, 40) : std::string(" got none")));
+    }
+}
 void recovery_transfer_contracts() {
     auto cohort = peers_of(2);
     const auto offer = make_offer(*cohort[0], two_sides());
@@ -2043,6 +2185,7 @@ void recovery_transfer_contracts() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "--disk-checkpoint") { checkpoint_transfer_disk(argv[2], argv[3]); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--large-checkpoint") { checkpoint_transfer_large(); return 0; }
         if (argc == 2 && (std::string_view(argv[1]) == "--gns-checkpoint" || std::string_view(argv[1]) == "--gns-checkpoint-slow")) {
             if (!net::GnsTransport::available()) { std::cout << "GNS disabled: checkpoint timing skipped\n"; return 77; }
@@ -2059,7 +2202,7 @@ int main(int argc, char** argv) {
             checkpoint_worker_received_restart(false); checkpoint_worker_received_restart(true);
             checkpoint_worker_stress(); return 0;
         }
-        checkpoint_transfer_contracts(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
+        checkpoint_transfer_contracts(); checkpoint_refusal_cause_both_ways(); checkpoint_transfer_pacing(); checkpoint_transfer_trace(); checkpoint_transfer_send_rate_floor(); checkpoint_transfer_send_on_ack(); checkpoint_transfer_over_tcp(); checkpoint_transfer_async_restore(); checkpoint_transfer_long_restore(); checkpoint_transfer_restore_beyond_wire_budget(); checkpoint_transfer_simultaneous_restore(); recovery_transfer_contracts();
         skirmish_layout_pinned(); payload_codec(); local_load_notes(); roster_refusals(); offer_refusals();
         agreement_rules_flavour(); agreement_two_peers(); agreement_eight_seats(); data_driven_factions();
         content_refusals(); incompatible_content(); seed_refusal(); forged_host_digest(); forged_controller_claim(); difficulty_is_agreed_and_a_mismatch_is_refused(); readiness();

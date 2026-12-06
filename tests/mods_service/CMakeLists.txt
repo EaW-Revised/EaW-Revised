@@ -1,5 +1,18 @@
 # Contract tests of eawr_mods_service (docs/mods-service-protocol.md): every implemented method and error code,
 # the line limit, the exit on a closed stdin, the GUI subsystem, and the committed transcripts.
+# On POSIX: the helper-process layer (posix_child.cpp, #9568); the contract scripts below drive the Windows service.
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    add_executable(mods_service_posix_child_tests posix_child_tests.cpp "${PROJECT_SOURCE_DIR}/apps/mods_service/src/posix_child.cpp")
+    target_include_directories(mods_service_posix_child_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/mods_service/src")
+    target_link_libraries(mods_service_posix_child_tests PRIVATE Threads::Threads)
+    target_compile_features(mods_service_posix_child_tests PRIVATE cxx_std_20)
+    eawr_target_project_warnings(mods_service_posix_child_tests)
+    add_test(NAME mods_service_posix_child COMMAND mods_service_posix_child_tests)
+    set_tests_properties(mods_service_posix_child PROPERTIES TIMEOUT 60)
+    eawr_label_tests()
+    return()
+endif()
 add_test(NAME mods_service_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/mods_service_contract.py"
             "$<TARGET_FILE:eawr_mods_service>")

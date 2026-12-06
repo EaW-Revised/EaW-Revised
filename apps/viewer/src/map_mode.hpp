@@ -256,6 +256,7 @@ public:
     void focus(bool focused);
     void pointer_left();
     [[nodiscard]] bool pointer_confine_allowed(bool allow_movie = false) const;
+    [[nodiscard]] bool test_battle_input_live() const;
     void set_pointer_blocked(bool blocked);
     void viewport_changed(float width, float height);
 

@@ -328,8 +328,10 @@ core::Result<ProductionOffer> prepare_offer(const ProductionOffer& original, con
 core::Result<ProductionOffer> prepared_production_offer(const ProductionOffer& original,
     const IncomeSetup* sources, std::span<const Planet> owners, PlanetId planet, PlayerId player,
     const EconomyCorruptionState* corruption) {
+    std::optional<std::vector<ProductionReductionSource>> reductions;
     return prepare_offer(original, sources, [&](bool price) {
-        return income_production_multiplier(*sources, owners, planet, player, original.type, price);
+        if (!reductions) reductions = production_reduction_sources(*sources, owners);
+        return income_production_multiplier(*reductions, planet, player, original.type, price);
     }, planet, player, corruption);
 }
 
@@ -954,10 +956,93 @@ core::Result<std::vector<PopulationTotal>> population_totals(const PopulationCen
     return core::Result<Totals>::success(std::move(totals));
 }
 
+namespace {
+// Re-evaluate the actual queues against the same owned-object view used for the
+// cached base. Reservation rounds per producer, not once per player.
+core::Result<std::vector<PopulationTotal>> population_with_queues(const PopulationCensus& census,
+    const session_detail::NativePopulationBase& base, const ProductionSetup& production,
+    std::vector<PopulationTotal> totals, std::map<PlanetId, session_detail::NativePopulationProjection::Reservation>& reservations) {
+    using Totals = std::vector<PopulationTotal>;
+    const auto fail = [&] { return core::Result<Totals>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "invalid population census contribution")); };
+    std::lock_guard lock(base.queue_mutex);
+    for (const auto& planet : production.planets) {
+        auto found = base.queue_reservations.find(planet.planet);
+        if (found == base.queue_reservations.end()) {
+            session_detail::NativePopulationBase::QueueReservation entry;
+            const auto owned = std::lower_bound(base.objects.begin(), base.objects.end(), planet.planet, [](const auto& row, auto id) { return row.id < id; });
+            if (owned == base.objects.end() || owned->id != planet.planet) return fail();
+            entry.owner = owned->owner;
+            if (entry.owner) {
+                const auto player = std::lower_bound(census.players.begin(), census.players.end(), entry.owner, [](const auto& row, auto id) { return row.player < id; });
+                if (player == census.players.end() || player->player != entry.owner) return fail();
+                const auto index = static_cast<std::size_t>(player - census.players.begin());
+                const auto context = census_context(census, base.objects, *owned);
+                if (!context.valid) return fail();
+                entry.included = !context.suppressed && (production.players[index].human || (player->ai_uses_cap
+                    && !std::binary_search(player->unusable_planets.begin(), player->unusable_planets.end(), context.planet)));
+            }
+            found = base.queue_reservations.emplace(planet.planet, std::move(entry)).first;
+        }
+        auto& cached = found->second;
+        if (!cached.owner || !cached.included) {
+            reservations.emplace(planet.planet, session_detail::NativePopulationProjection::Reservation{cached.owner, false, {}});
+            continue;
+        }
+        std::vector<std::vector<TypeId>> queues;
+        for (const auto& queue : planet.queues) {
+            auto& types = queues.emplace_back();
+            for (const auto& entry : queue) types.push_back(entry.type);
+        }
+        if (queues != cached.queues) {
+            Fixed sum{};
+            bool appended = queues.size() == cached.queues.size();
+            for (std::size_t i = 0; appended && i < queues.size(); ++i)
+                appended = cached.queues[i].size() <= queues[i].size()
+                    && std::equal(cached.queues[i].begin(), cached.queues[i].end(), queues[i].begin());
+            if (appended) sum = cached.raw;
+            for (std::size_t i = 0; i < queues.size(); ++i) {
+                const auto start = appended ? cached.queues[i].size() : 0;
+                for (std::size_t j = start; j < queues[i].size(); ++j) {
+                    const auto* type = census_type(census, queues[i][j]);
+                    if (!type || !math::try_add(sum, type->population, sum)) return fail();
+                }
+            }
+            if (sum.raw() > std::numeric_limits<std::int64_t>::max() - Fixed::scale / 2) return fail();
+            cached.raw = sum; cached.queues = std::move(queues);
+        }
+        auto& total = *std::lower_bound(totals.begin(), totals.end(), cached.owner, [](const auto& item, auto id) { return item.player < id; });
+        if (!math::try_add(total.reserved, rounded_population(cached.raw), total.reserved)) return fail();
+        reservations.emplace(planet.planet, session_detail::NativePopulationProjection::Reservation{cached.owner, true, cached.raw});
+    }
+    return core::Result<Totals>::success(std::move(totals));
+}
+}
+
+bool session_detail::append_native_population_reservation(const NativePopulationSchema& schema, PlanetId planet, TypeId type,
+    NativePopulationProjection& projection) {
+    const auto at = projection.reservations.find(planet);
+    if (at == projection.reservations.end()) return false;
+    auto& row = at->second;
+    if (!row.included) return true;
+    const auto* trait = census_type(schema.census, type);
+    Fixed next;
+    if (!trait || !math::try_add(row.raw, trait->population, next)
+        || next.raw() > std::numeric_limits<std::int64_t>::max() - Fixed::scale / 2) return false;
+    const auto total = std::lower_bound(projection.totals.begin(), projection.totals.end(), row.owner,
+        [](const auto& item, auto id) { return item.player < id; });
+    if (total == projection.totals.end() || total->player != row.owner) return false;
+    const auto delta = rounded_population(next).raw() - rounded_population(row.raw).raw();
+    Fixed updated;
+    if (!math::try_add(total->reserved, Fixed::from_raw(delta), updated)) return false;
+    row.raw = next; total->reserved = updated;
+    return true;
+}
+
 std::shared_ptr<const session_detail::NativePopulationSchema> session_detail::native_population_schema(const GalacticSetup& setup) {
     if (!setup.census) return {};
     auto schema = std::make_shared<NativePopulationSchema>();
     schema->census = *setup.census;
+    schema->member_order = census_member_order(schema->census);
     auto& backed = schema->backed;
     auto& initial_containers = schema->initial_containers;
     for (const auto& row : setup.planets) backed.insert(row.id);
@@ -979,6 +1064,56 @@ core::Result<session_detail::NativePopulationProjection> session_detail::project
     const MovementSetup* movement_inputs, std::span<const CensusObject> production_originals,
     const ProductionSetup& production, const PartitionExecutor& executor) {
     using Result = core::Result<NativePopulationProjection>;
+    // Queue contents do not change the owned identities, capacity, or owned
+    // type counts. Delimit every input that can change those results; actual
+    // queue reservations are read afresh below for every admission.
+    std::vector<std::uint64_t> key;
+    key.push_back(planets.size());
+    for (const auto& row : planets) { key.push_back(row.id); key.push_back(row.owner); }
+    key.push_back(fleets.size());
+    for (const auto& row : fleets) {
+        key.push_back(row.id); key.push_back(row.owner); key.push_back(row.orbit); key.push_back(row.members.size());
+        for (const auto& member : row.members) { key.push_back(member.id); key.push_back(member.type); }
+    }
+    key.push_back(detached_units.size());
+    for (const auto& row : detached_units) { key.push_back(row.member.id); key.push_back(row.member.type); key.push_back(row.owner); key.push_back(row.planet); }
+    key.push_back(control ? 1 : 0);
+    if (control) {
+        key.push_back(control->planets.size());
+        for (const auto& planet : control->planets) {
+            key.push_back(planet.planet); key.push_back(planet.landed.size());
+            for (const auto& force : planet.landed) { key.push_back(force.id); key.push_back(force.type); key.push_back(force.owner); }
+        }
+    }
+    key.push_back(movement_inputs ? 1 : 0);
+    if (movement_inputs) {
+        key.push_back(movement_inputs->contents.size());
+        for (const auto& row : movement_inputs->contents) {
+            key.push_back(row.container); key.push_back(row.children.size());
+            for (const auto& child : row.children) { key.push_back(child.id); key.push_back(child.type); }
+        }
+    }
+    key.push_back(production_originals.size());
+    for (const auto& row : production_originals) { key.push_back(row.id); key.push_back(row.original_type); }
+    key.push_back(production.players.size());
+    for (const auto& row : production.players) { key.push_back(row.player); key.push_back(row.human ? 1 : 0); }
+    key.push_back(production.planets.size());
+    for (const auto& planet : production.planets) {
+        key.push_back(planet.planet); key.push_back(planet.starbase_owner); key.push_back(planet.starbase_type);
+        key.push_back(planet.objects.size());
+        for (const auto& row : planet.objects) { key.push_back(row.id); key.push_back(row.type); key.push_back(row.owner); }
+    }
+    std::shared_ptr<const NativePopulationBase> cached;
+    {
+        std::lock_guard lock(schema.base_mutex);
+        if (schema.base && schema.base_key == key) cached = schema.base;
+    }
+    if (cached) {
+        std::map<PlanetId, NativePopulationProjection::Reservation> reservations;
+        auto totals = population_with_queues(schema.census, *cached, production, cached->totals, reservations);
+        if (!totals) return Result::failure(totals.error());
+        return Result::success({std::move(totals).value(), cached->original_counts, cached->resolved_counts, cached->objects.size(), std::move(reservations)});
+    }
     // Canonical gather only; per-object arithmetic is in population_totals.
     std::map<EntityId, CensusObject> owned;
     const auto gather = [&](EntityId id, TypeId type, PlayerId owner, PlanetId planet, EntityId container = 0) {
@@ -1034,7 +1169,9 @@ core::Result<session_detail::NativePopulationProjection> session_detail::project
     }
     std::vector<CensusObject> objects;
     for (const auto& [id, row] : owned) { (void)id; objects.push_back(row); }
-    auto totals = population_totals(schema.census, objects, production, executor);
+    auto without_queues = production;
+    for (auto& planet : without_queues.planets) for (auto& queue : planet.queues) queue.clear();
+    auto totals = population_totals(schema.census, objects, without_queues, executor);
     if (!totals) return Result::failure(totals.error());
     std::map<PlayerId, std::map<TypeId, std::uint64_t>> owned_counts;
     // WGEP-78: ordered exact-original owned count has no dead/delete guard.
@@ -1042,7 +1179,7 @@ core::Result<session_detail::NativePopulationProjection> session_detail::project
     for (const auto& row : objects) if (row.owner && row.original_type) ++owned_counts[row.owner][row.original_type];
     for (const auto& planet : production.planets)
         if (planet.starbase_owner && planet.starbase_type) ++owned_counts[planet.starbase_owner][planet.starbase_type];
-    const auto member_order = census_member_order(schema.census);
+    const auto& member_order = schema.member_order;
     if (!member_order) return Result::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "production: invalid live census member graph"));
     const auto& direct_counts = owned_counts;
     std::vector<std::map<TypeId, std::uint64_t>> resolved(production.players.size());
@@ -1066,7 +1203,17 @@ core::Result<session_detail::NativePopulationProjection> session_detail::project
         }
     });
     if (!phase) return Result::failure(phase.error());
-    return Result::success({std::move(totals).value(), std::move(owned_counts), std::move(resolved), objects.size()});
+    auto base = std::make_shared<NativePopulationBase>();
+    base->objects = std::move(objects); base->totals = std::move(totals).value();
+    base->original_counts = std::move(owned_counts); base->resolved_counts = std::move(resolved);
+    {
+        std::lock_guard lock(schema.base_mutex);
+        schema.base_key = std::move(key); schema.base = base;
+    }
+    std::map<PlanetId, NativePopulationProjection::Reservation> reservations;
+    auto queued = population_with_queues(schema.census, *base, production, base->totals, reservations);
+    if (!queued) return Result::failure(queued.error());
+    return Result::success({std::move(queued).value(), base->original_counts, base->resolved_counts, base->objects.size(), std::move(reservations)});
 }
 bool session_detail::apply_native_population(std::vector<ProductionPlayer>& players, std::span<const PopulationTotal> totals,
     std::vector<std::map<TypeId, std::uint64_t>>& resolved) {
@@ -1086,13 +1233,8 @@ bool session_detail::apply_native_population(std::vector<ProductionPlayer>& play
     }
     return changed;
 }
-core::Result<void> GalacticSession::Impl::refresh_population(const PartitionExecutor& executor) {
-    if (!setup.census || !population_stale) return core::Result<void>::success();
-    std::vector<DetachedUnit> detached;
-    detached.reserve(detached_units.size());
-    for (const auto& [id, row] : detached_units) { (void)id; detached.push_back(row); }
-    const auto planet_rows = sorted_planets();
-    const auto fleet_rows = sorted_fleets();
+std::vector<std::uint64_t> GalacticSession::Impl::population_key(std::span<const Planet> planet_rows,
+    std::span<const Fleet> fleet_rows, std::span<const DetachedUnit> detached) const {
     // Every dynamic field the projection reads (the schema is fixed at session creation, so it is not part of the key), in a fixed order; the structure is delimited by counts so keys cannot alias.
     std::vector<std::uint64_t> key;
     key.reserve(population_projection_key.size());
@@ -1133,6 +1275,24 @@ core::Result<void> GalacticSession::Impl::refresh_population(const PartitionExec
         key.push_back(planet.objects.size());
         for (const auto& row : planet.objects) { key.push_back(row.id); key.push_back(row.type); key.push_back(row.owner); }
     }
+    return key;
+}
+std::vector<std::uint64_t> GalacticSession::Impl::population_key() const {
+    std::vector<DetachedUnit> detached;
+    detached.reserve(detached_units.size());
+    for (const auto& [id, row] : detached_units) { (void)id; detached.push_back(row); }
+    const auto planets = sorted_planets();
+    const auto fleets = sorted_fleets();
+    return population_key(planets, fleets, detached);
+}
+core::Result<void> GalacticSession::Impl::refresh_population(const PartitionExecutor& executor) {
+    if (!setup.census || !population_stale) return core::Result<void>::success();
+    std::vector<DetachedUnit> detached;
+    detached.reserve(detached_units.size());
+    for (const auto& [id, row] : detached_units) { (void)id; detached.push_back(row); }
+    const auto planet_rows = sorted_planets();
+    const auto fleet_rows = sorted_fleets();
+    auto key = population_key(planet_rows, fleet_rows, detached);
     session_detail::NativePopulationProjection result;
     if (population_memo_enabled && population_projection_cache && key == population_projection_key) {
         result = *population_projection_cache;
@@ -1152,6 +1312,7 @@ core::Result<void> GalacticSession::Impl::refresh_population(const PartitionExec
         population_projection_key = std::move(key);
     }
     population_objects += result.objects; population_producers += production->planets.size();
+    population_pending_queue_projection = false;
     population_stale = false;
     if (population != result.totals) { population = std::move(result.totals); dirty[11] = true; }
     original_owned_counts = std::move(result.original_counts);

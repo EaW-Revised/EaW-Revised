@@ -131,6 +131,8 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     const auto global = [&](std::string_view name, Binding binding) {
         if (auto added = scripts.register_binding(name, pending_scoped(std::move(binding))); !added) errors.push_back(added.error());
     };
+    // Retail registers Get_Health to the same query as Get_Hull.
+    method("Get_Health", hull_query(host));
     // FindPlanet(name): the original resolves the type by name and answers the first object of that type in the ACTIVE mode, so a
     // battle answers nil unless the battle itself holds an object of that planet type (debug build; static reading, no runtime
     // walk). A missing or non-string argument is a script error. FindPlanet.Get_All_Planets reads the FIRST mode's planet

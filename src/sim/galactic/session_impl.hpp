@@ -327,7 +327,11 @@ public:
     // projection is a pure function of these inputs and the immutable schema), so a tick that only moved fleets reuses it.
     std::vector<std::uint64_t> population_projection_key;
     std::optional<session_detail::NativePopulationProjection> population_projection_cache;
+    bool population_pending_queue_projection{};
+    [[nodiscard]] std::vector<std::uint64_t> population_key(std::span<const Planet>, std::span<const Fleet>, std::span<const DetachedUnit>) const;
+    [[nodiscard]] std::vector<std::uint64_t> population_key() const;
     bool population_memo_enabled{true}; // test runtime option, never authoritative state
+    bool population_memo_ignore_pending_key{}; // test-only negative control: reuse a stale pending projection
     bool population_memo_drop_orbit{}; // test-only negative control: omit the fleet orbit from the key
     std::uint64_t population_objects{}, population_producers{};
     [[nodiscard]] core::Result<void> refresh_population(const PartitionExecutor&);

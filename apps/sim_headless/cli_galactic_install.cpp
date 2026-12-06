@@ -10,6 +10,7 @@
 #include "eawr/core/gc_ai_stats.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/core/sha256.hpp"
+#include "eawr/core/synchronized_log.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/live_game_session.hpp"
@@ -18,7 +19,6 @@
 #include "eawr/units/unit_tables.hpp"
 #include "eawr/vfs/vfs.hpp"
 
-#include <syncstream>
 #include "eawr/script/foc/galactic_ai.hpp"
 
 #include <array>
@@ -206,10 +206,11 @@ int run_installed_campaign(const InstalledCampaignRequest& request) {
     if (!trace_filter.empty()) eawr::script::foc::galactic_ai::observe_perception_failures(
         [](std::string_view equation, gc::PlayerId player, gc::PlanetId target, std::span<const std::string> tokens) {
             if (equation != trace_filter) return;
-            std::osyncstream output(std::clog);
+            std::ostringstream output;
             output << "gc-perception-unavailable equation=" << equation << " player=" << player << " target=" << target << " lookup=";
             for (std::size_t i = 0; i < tokens.size(); ++i) output << (i ? "." : "") << tokens[i];
             output << '\n';
+            eawr::core::write_synchronized(std::clog, output.str());
         });
 
     Report report;

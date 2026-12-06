@@ -82,6 +82,20 @@ class InGameMenuContracts(unittest.TestCase):
         ready = read("apps/viewer/src/viewer_host_ready.cpp")
         self.assertIn("galactic_host_ = campaign_host;", ready)
 
+    def test_a_galactic_error_returns_to_the_menu_and_never_closes_the_program(self):
+        # #9636: the campaign frame names the error and goes back to the menu it came from; only a run with nothing
+        # behind the campaign (a harness run with a capture or acceptance report) still ends with the exit code.
+        host = read("apps/viewer/src/viewer_host_process.cpp")
+        frame = host.split("void ViewerHost::process_campaign_frame(", 1)[1].split("\n}\n", 1)[0]
+        failed = frame.split("if (*exit_code != 0) {", 1)[1].split("stop(*exit_code);", 1)[0]
+        self.assertIn("return_failed_campaign(reason)", failed)
+        self.assertLess(failed.index("printerr"), failed.index("return_failed_campaign"))
+        ret = host.split("bool ViewerHost::return_failed_campaign(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("front_end_->show_refusal(", ret)
+        self.assertIn("skirmish_setup_->show_refusal(", ret)
+        self.assertLess(ret.index("galactic_mode_->close();"), ret.index("memdelete(galactic_host_)"))
+        self.assertNotIn("stop(", ret)
+
     def test_the_campaign_menu_options_and_quit_are_wired(self):
         widget = read("apps/viewer/src/galactic/save_dialog_widget.cpp")
         self.assertIn('id == "IDC_INGAME_OPTIONS") action(control, [this] { open_options(); });', widget)

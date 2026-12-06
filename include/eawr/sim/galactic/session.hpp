@@ -1031,6 +1031,7 @@ public:
     void set_population_memo(bool enabled) noexcept;
     // Test-only negative control: build the memo key without fleet orbits, which a sensitive test must then detect.
     void set_population_memo_drop_orbit(bool drop) noexcept;
+    void set_population_memo_ignore_pending_key(bool ignore) noexcept;
     [[nodiscard]] std::shared_ptr<const GalacticSnapshot> snapshot() const noexcept;
     // A batch of state writes republishes the snapshot once instead of after each write (#6933): inside it a write only
     // marks the snapshot stale, and the next read of it, or the end of the batch, rebuilds it. Reads are unchanged.

@@ -6,6 +6,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -78,6 +79,12 @@ int case_galactic_planet_info_card_tests() {
         assert(near(planet_info_card_row_height(10.0F, std::span<const float>{}, 44.0F), 44.0F));
     }
     {
+        // Each focused text component applies its own authored offset in shell coordinates.
+        const auto rect = planet_info_card_text_rect({10.0F, 20.0F, 30.0F, 40.0F}, -4.0F, 3.0F);
+        assert(near(rect.x, 6.0F) && near(rect.y, 23.0F));
+        assert(near(rect.width, 30.0F) && near(rect.height, 40.0F));
+    }
+    {
         // GPI-01: the card needs the focused camera, the shell, a non-tutorial player and the advanced map closed.
         assert((PlanetInfoCardGate{true, true, false, false}.open()));
         assert(!(PlanetInfoCardGate{false, true, false, false}.open()));
@@ -95,6 +102,24 @@ int case_galactic_planet_info_card_tests() {
         assert(content->description == std::vector<std::string>({"first", "second"}));
         assert(content->station_max == 5 && content->station_filled == 3 && content->land_max == 8 && content->land_filled == 2);
         assert(planet_info_card_population_text(*content) == "5");
+    }
+    {
+        // GPI-07: only positive visible income appears on the focused card.
+        auto facts = discovered_facts();
+        facts.visible_income = 285.0;
+        auto content = planet_info_card_content(&facts, synthetic_planet());
+        assert(content && content->income == "$ 285");
+        assert(planet_info_card_draw_income(*content, true));
+        assert(!planet_info_card_draw_income(*content, false));
+        facts.visible_income = 0.0;
+        assert(planet_info_card_content(&facts, synthetic_planet())->income.empty());
+        assert(!planet_info_card_draw_income(*planet_info_card_content(&facts, synthetic_planet()), true));
+        facts.visible_income = -4.0;
+        assert(planet_info_card_content(&facts, synthetic_planet())->income.empty());
+        facts.visible_income = std::numeric_limits<double>::infinity();
+        assert(planet_info_card_content(&facts, synthetic_planet())->income.empty());
+        facts.visible_income.reset();
+        assert(planet_info_card_content(&facts, synthetic_planet())->income.empty());
     }
     {
         // GPI-02: an absent, undiscovered or unnamed planet admits no card.

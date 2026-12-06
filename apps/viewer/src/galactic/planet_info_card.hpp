@@ -26,6 +26,12 @@ struct CardRect final {
     friend constexpr bool operator==(const CardRect&, const CardRect&) noexcept = default;
 };
 
+[[nodiscard]] inline CardRect planet_info_card_text_rect(CardRect rect, const float x, const float y) noexcept {
+    rect.x += x;
+    rect.y += y;
+    return rect;
+}
+
 // GPI-03/04/05/06: the focused backdrop's authored values and the button anchor.
 struct PlanetInfoCardStyle final {
     float anchor_x{}, anchor_y{};              // resolved shell position of the planet_info button
@@ -83,6 +89,7 @@ struct PlanetInfoCardLayout final {
 struct PlanetInfoCardContent final {
     ObjectId planet{};
     std::string name;
+    std::string income;
     // GPI-07: the planet type's Additional_Population_Capacity; nonzero picks the badge header.
     std::int64_t population{};
     std::optional<PlayerId> emblem_owner;      // faction emblem through the galaxy-overview fleet icon table
@@ -102,12 +109,18 @@ struct PlanetInfoCardGate final {
     }
 };
 
+[[nodiscard]] inline bool planet_info_card_draw_income(const PlanetInfoCardContent& content, bool has_cost_layer) noexcept {
+    return has_cost_layer && !content.income.empty();
+}
+
 [[nodiscard]] inline std::optional<PlanetInfoCardContent> planet_info_card_content(const PlanetHudFacts* facts,
     const PlanetView& planet) {
     if (!facts || !facts->discovered || facts->display_name.empty()) return std::nullopt;
     PlanetInfoCardContent out;
     out.planet = planet.id;
     out.name = facts->display_name;
+    if (facts->visible_income && std::isfinite(*facts->visible_income) && *facts->visible_income > 0.0)
+        out.income = "$ " + income_overlay_text(*facts->visible_income);
     out.population = planet.info.population_capacity;
     out.emblem_owner = facts->observed_owner;
     out.weather_icon = planet.weather.icon;

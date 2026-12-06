@@ -97,6 +97,13 @@ struct MinimapSettings {
 // has no Color.
 [[nodiscard]] std::optional<data::ui::Rgba8> resolved_faction_colour(const MinimapSettings& settings, std::string_view faction,
     std::string_view local_faction, bool simplified_or_tutorial);
+// The tactical unit/icon override applies only in a solo campaign when the option is enabled.
+[[nodiscard]] inline std::optional<data::ui::Rgba8> campaign_tactical_colour(
+    const MinimapSettings& settings, std::string_view faction, std::string_view local_faction,
+    bool campaign, bool multiplayer, bool simplified) {
+    if (!campaign || multiplayer || !simplified || local_faction.empty()) return std::nullopt;
+    return resolved_faction_colour(settings, faction, local_faction, true);
+}
 // The tactical drag-select box (retail: the local faction's resolved colour, replaced by Neutral_UI_Color while
 // Use_Neutral_UI_Color is on); its fill is drawn at alpha 0.2.
 [[nodiscard]] std::optional<data::ui::Rgba8> select_box_colour(const MinimapSettings& settings, std::string_view local_faction,
@@ -218,6 +225,37 @@ struct MinimapMemory {
     double x{}, y{}, yaw_degrees{};
     std::array<double, 2> world_half_size{};
 };
+
+// Inputs copied from the tactical view at the point where a presentation row is built.
+struct TacticalColourInput {
+    const MinimapSettings& settings;
+    std::string faction;
+    std::string local_faction;
+    bool campaign{};
+    bool multiplayer{};
+    bool simplified{};
+};
+[[nodiscard]] inline data::ui::Rgba8 tactical_row_colour(const TacticalColourInput& input, data::ui::Rgba8 fallback) {
+    const auto resolved = campaign_tactical_colour(input.settings, input.faction, input.local_faction, input.campaign,
+        input.multiplayer, input.simplified);
+    return resolved ? data::ui::Rgba8{resolved->r, resolved->g, resolved->b, 255} : fallback;
+}
+[[nodiscard]] inline MinimapUnit tactical_radar_unit(MinimapUnit row, const TacticalColourInput& input) {
+    row.owner_colour = tactical_row_colour(input, row.owner_colour);
+    return row;
+}
+[[nodiscard]] inline MinimapMemory tactical_radar_memory(MinimapMemory row, const TacticalColourInput& input) {
+    row.owner_colour = tactical_row_colour(input, row.owner_colour);
+    return row;
+}
+[[nodiscard]] inline data::ui::Rgba8 tactical_capture_endpoint(data::ui::Rgba8 fallback, const TacticalColourInput& input) {
+    return tactical_row_colour(input, fallback);
+}
+[[nodiscard]] inline std::array<std::uint8_t, 3> tactical_world_icon(
+    const std::array<std::uint8_t, 3>& fallback, const TacticalColourInput& input) {
+    const auto colour = tactical_row_colour(input, {fallback[0], fallback[1], fallback[2], 255});
+    return {colour.r, colour.g, colour.b};
+}
 
 // MM-18: borrow only the immutable battle-start identity. Current hidden ownership/pose
 // and objects first spawned later cannot contribute initial knowledge.

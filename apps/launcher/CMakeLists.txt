@@ -1,26 +1,43 @@
-# EAWR.exe: the quiet first-run launcher of the player package (#3962). A small native Windows GUI
-# program: it finds the player's Forces of Corruption install and starts the
-# bundled Godot runtime with no console window. It stands alone on purpose: no EAWR library, the C++
-# runtime linked statically and only system DLLs imported, so a clean PC needs no redistributable.
-enable_language(RC)
+# EAWR.exe (Windows) and eawr (Linux): the quiet first-run launcher of the player package (#3962). It finds the
+# player's Forces of Corruption install and starts the bundled Godot runtime (the game, or Revised Launcher with
+# --mods). EAWR.exe stands alone on purpose: no EAWR library, the C++ runtime linked statically and only system DLLs
+# imported, so a clean PC needs no redistributable.
 
-# The Steam text formats and path helpers are shared with the mod core (src/mods/steam). EAWR.exe compiles
-# those sources itself rather than linking eawr_mods: an OBJECT or STATIC library carries one C runtime choice,
-# and the launcher needs the static one while every other EAWR target uses the DLL runtime.
+# The Steam text formats and path helpers are shared with the mod core (src/mods/steam).
 include("${PROJECT_SOURCE_DIR}/src/mods/sources.cmake")
-
-set(EAWR_LAUNCHER_CORE_SOURCES
+set(EAWR_LAUNCHER_PORTABLE_SOURCES
     src/install_discovery.cpp
     src/instance.cpp
     src/launch_plan.cpp
     src/launcher_flow.cpp
     src/launcher_state.cpp
+    "${PROJECT_SOURCE_DIR}/src/core/sha256.cpp"
+    ${EAWR_MODS_STEAM_SOURCES}
+)
+
+if(NOT WIN32)
+    # eawr: the Linux launcher of the player package (the same flow as EAWR.exe, src/posix_platform.cpp for the
+    # processes, dialogs and Steam folders under the home folder).
+    add_library(eawr_launcher_core STATIC ${EAWR_LAUNCHER_PORTABLE_SOURCES} src/posix_platform.cpp)
+    target_include_directories(eawr_launcher_core PUBLIC src "${PROJECT_SOURCE_DIR}/include")
+    target_compile_features(eawr_launcher_core PUBLIC cxx_std_20)
+    eawr_target_project_warnings(eawr_launcher_core)
+    add_executable(eawr_launcher src/linux_main.cpp)
+    target_link_libraries(eawr_launcher PRIVATE eawr_launcher_core)
+    set_target_properties(eawr_launcher PROPERTIES OUTPUT_NAME eawr)
+    eawr_target_project_warnings(eawr_launcher)
+    return()
+endif()
+
+# EAWR.exe compiles the shared Steam sources itself rather than linking eawr_mods: an OBJECT or STATIC library carries
+# one C runtime choice, and the launcher needs the static one while every other EAWR target uses the DLL runtime.
+enable_language(RC)
+set(EAWR_LAUNCHER_CORE_SOURCES
+    ${EAWR_LAUNCHER_PORTABLE_SOURCES}
     src/win_process.cpp
     src/win_watchdog.cpp
     src/win_registry.cpp
     src/win_ui.cpp
-    "${PROJECT_SOURCE_DIR}/src/core/sha256.cpp"
-    ${EAWR_MODS_STEAM_SOURCES}
 )
 
 # Static CRT: nothing from the Visual C++ redistributable is imported (tests/launcher_smoke.py checks).

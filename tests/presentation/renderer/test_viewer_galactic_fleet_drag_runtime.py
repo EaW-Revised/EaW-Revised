@@ -20,6 +20,33 @@ class GalacticFleetDragRuntime(unittest.TestCase):
     def capture(self, fixture="fleet-drag", focused=True):
         return fleets.GalacticFleetRuntime.capture(self, fixture, focused)
 
+    @unittest.skipUnless(os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires the Remake workshop item")
+    def test_override_only_start_preloads_default_departure_model(self):
+        # This campaign starts with override-only fleet markers. A hero departs alone and needs the ordinary marker.
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-fleet-default-preload-"))
+        report = directory / "report.json"
+        driver = pathlib.Path(__file__).with_name("gc_fleet_override_departure.gd")
+        overlay = directory / "fixture"
+        script = overlay / "Data/Scripts/Story/Spawn_Starting_Forces_Web_Way_Casual.lua"
+        script.parent.mkdir(parents=True)
+        script.write_text("function Definitions() StoryModeEvents = {} end\n", encoding="utf-8")
+        # Leave the initial hero markers intact but suppress the later random ship additions in this fixture.
+        mod_chain = str(overlay) + ";" + os.environ["EAWR_REMAKE_MOD_ROOT"]
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1600x900", "--fixed-fps", "30",
+            "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+            "--eawr-galactic", "GC_Standard_Casual_Web_Way_Imperial", "--eawr-game-root", support.GAME_ROOT,
+            "--eawr-mod-root", mod_chain, "--eawr-galactic-paused", "no",
+            "--eawr-galactic-dismiss-story", "yes", "--eawr-galactic-ticks", "900", "--eawr-audio", "off",
+            "--move-badge=fleet_presence_27_1", "--move-shot=" + str(directory / "move-"), "--eawr-report", str(report)],
+            cwd=support.ROOT, capture_output=True, text=True, timeout=600, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["fleet_hud"]["drag"]["orders"], 1)
+        transit = [row for row in data["fleets"] if row["transit"]]
+        self.assertEqual(len(transit), 1, transit)
+        self.assertTrue(transit[0]["model"].lower().endswith("w_planet_fleet.alo"), transit)
+        self.assertGreater(transit[0]["world_model_instances"], 0, transit)
+
     def test_drag_lifts_source_art_and_restores_space_and_ground_on_invalid_release(self):
         """GHUD-S97: one launch checks Ctrl, single-member and ground drag frames."""
         initial, _ = self.capture("ground-contents")

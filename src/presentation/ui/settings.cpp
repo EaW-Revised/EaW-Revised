@@ -113,6 +113,7 @@ const IntField fields[] = {
     EAWR_SETTINGS_FIELD("gameplay.galactic_build_tray", gameplay.galactic_build_tray, -1, 1),
     EAWR_SETTINGS_FIELD("gameplay.animated_loading_background", gameplay.animated_loading_background, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.hover_owner_names", gameplay.hover_owner_names, -1, 1),
+    EAWR_SETTINGS_FIELD("gameplay.show_energy_bars", gameplay.show_energy_bars, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.right_button_scroll", gameplay.right_button_scroll, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.both_buttons_rotate", gameplay.both_buttons_rotate, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.alternate_mouse", gameplay.alternate_mouse, 0, 1),

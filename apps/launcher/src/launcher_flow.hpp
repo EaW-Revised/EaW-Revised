@@ -22,7 +22,12 @@ inline constexpr int kExitLauncherForceClosed = 76;
 inline constexpr int kExitLauncherAutoEnded = 77;
 // A Godot exit with a non-zero code inside this window gets an error dialog.
 inline constexpr double kEarlyExitSeconds = 60.0;
+#ifdef _WIN32
 inline constexpr const char* kGodotExecutableName = "Godot_v4.7.2-stable_win64.exe";
+#else
+// The patched Linux engine of the Linux player kit (tools/engine_pins.json, the linux-x64 player engine).
+inline constexpr const char* kGodotExecutableName = "godot.linuxbsd.editor.x86_64";
+#endif
 // Logged (never fatal) when the engine's SHA-256 is not the one runtime.json records; the viewer then gets
 // --eawr-engine-unverified and shows the warning (or fails a test/gate run).
 inline constexpr const char* kEngineUnpatchedCode = "EAWR-ENGINE-UNPATCHED";
@@ -131,6 +136,11 @@ public:
 // The launch-pending.json body: written beside game-running.json when a launch is picked up (pid = EAWR.exe itself), removed once the
 // running state (or a result) is published.
 [[nodiscard]] std::string launch_pending_json(const std::string& profile, unsigned pid, const std::string& launch_id = {});
+
+// Entry points call this before constructing a log or claiming an instance.
+[[nodiscard]] bool is_self_check(const Options& options);
+[[nodiscard]] int run_self_check(const Options& options, ProcessRunner& runner);
+[[nodiscard]] int run_launcher_entry(const Options& options, const RegistryReader& registry, Ui& ui, ProcessRunner& runner);
 
 // Returns the process exit code: kExitOk, kExitError, kExitCancelled or Godot's own code.
 [[nodiscard]] int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui, ProcessRunner& runner, Log& log);

@@ -3862,7 +3862,6 @@
    "kind": "member",
    "family": "get",
    "names": [
-    "Get_Health",
     "Get_Hint"
    ],
    "owner_lane": "sk",

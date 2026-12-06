@@ -1,0 +1,96 @@
+#!/bin/sh
+# Recovery runs before the native launcher or Godot. Files are adjacent to the installed image.
+here=$(dirname "$(readlink -f "$0")")
+start_entry() {
+    if [ "${1:-}" = "--play" ]; then
+        shift
+        exec "$here/eawr" "$@"
+    fi
+    exec "$here/eawr" --mods "$@"
+}
+image=${APPIMAGE:-}
+pending=$image.update-pending
+previous=$image.previous
+watcher=$pending.watchdog
+recovery_once=${EAWR_RECOVERY_ONCE:-}
+recovery_locked=${EAWR_RECOVERY_LOCKED:-}
+unset EAWR_RECOVERY_ONCE EAWR_RECOVERY_LOCKED
+if [ -n "$image" ] && [ -f "$pending" ] && [ -f "$previous" ] && [ -z "$recovery_once" ]; then
+    id=$(sed -n 's/^[[:space:]]*"id"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "$pending")
+    owner=$(sed -n 's/^[[:space:]]*"owner"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$pending")
+    watcher_pid=$(cat "$watcher" 2>/dev/null)
+    case $owner in ''|*[!0-9]*) owner=0;; esac
+    case $watcher_pid in ''|*[!0-9]*) watcher_pid=0;; esac
+    if [ ${#id} -eq 32 ] && ! { [ "$owner" -gt 1 ] && kill -0 "$owner" 2>/dev/null; } &&
+       ! { [ "$watcher_pid" -gt 1 ] && kill -0 "$watcher_pid" 2>/dev/null; }; then
+        # flock releases automatically even when the recovering process is killed.
+        if [ -z "$recovery_locked" ]; then
+            EAWR_RECOVERY_LOCKED=1 exec flock -n "$pending.recovery-lock" "$0" "$@"
+        fi
+        phase=$(sed -n 's/^[[:space:]]*"phase"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "$pending")
+        if [ "$phase" = preparing ]; then
+            rm -f "$previous" || { echo 'eawr-updater: could not remove the incomplete recovery copy' >&2; exit 1; }
+            mv -f "$pending" "$image.update-failed" || { echo 'eawr-updater: could not record recovery' >&2; exit 1; }
+        elif [ "$phase" = ready ]; then
+            # The journal is marked ready before rename; a crash between those steps must not confirm the old image.
+            expected=$(sed -n 's/^[[:space:]]*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "$pending")
+            actual=$(sha256sum < "$image" 2>/dev/null | cut -d ' ' -f 1)
+            if [ ${#expected} -ne 64 ] || [ "$expected" != "$actual" ]; then
+                if mv -f "$previous" "$image" && chmod +x "$image"; then
+                    mv -f "$pending" "$image.update-failed" || echo 'eawr-updater: could not record recovery' >&2
+                    printf '%s\n' 'replacement was not installed' > "$image.update-failure-reason" || echo 'eawr-updater: could not record recovery reason' >&2
+                    rm -f "$watcher"
+                    EAWR_RECOVERY_ONCE=1 exec "$image" "$@"
+                fi
+                echo 'eawr-updater: could not restore the previous AppImage' >&2
+                exit 1
+            fi
+            if ! printf '%s' "$$" > "$watcher"; then
+                echo 'eawr-updater: could not record the recovery supervisor' >&2
+                exit 1
+            fi
+            confirm=$image.confirm-$id
+            if ! rm -f "$confirm"; then
+                rm -f "$watcher"
+                echo 'eawr-updater: could not clear the old confirmation' >&2
+                exit 1
+            fi
+            EAWR_APPIMAGE_HANDOFF=$id start_entry "$@" &
+            child=$!
+            i=0
+            while [ "$i" -lt 40 ]; do
+                if [ -f "$confirm" ]; then
+                    pid=$(cat "$confirm")
+                    while [ "$pid" -gt 1 ] 2>/dev/null; do
+                        if [ "$pid" = "$child" ]; then
+                            if mv -f "$pending" "$image.update-active"; then
+                                rm -f "$previous" "$confirm" "$watcher"
+                                wait "$child"
+                                exit $?
+                            fi
+                            break
+                        fi
+                        pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
+                    done
+                fi
+                kill -0 "$child" 2>/dev/null || break
+                sleep 1
+                i=$((i + 1))
+            done
+            kill "$child" 2>/dev/null
+            sleep 1
+            kill -9 "$child" 2>/dev/null
+            wait "$child" 2>/dev/null
+            if mv -f "$previous" "$image" && chmod +x "$image"; then
+                mv -f "$pending" "$image.update-failed" || echo 'eawr-updater: could not record recovery' >&2
+                printf '%s\n' 'replacement did not confirm startup' > "$image.update-failure-reason" || echo 'eawr-updater: could not record recovery reason' >&2
+                rm -f "$watcher" "$confirm"
+                EAWR_RECOVERY_ONCE=1 exec "$image" "$@"
+            fi
+            echo 'eawr-updater: could not restore the previous AppImage' >&2
+            rm -f "$watcher"
+            exit 1
+        fi
+    fi
+fi
+start_entry "$@"

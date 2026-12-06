@@ -88,6 +88,9 @@ public:
     // Only meaningful after the leave was submitted: a lockstep driver answers false until the batch is sealed. A driver
     // with no lockstep has nothing to send and answers true.
     [[nodiscard]] virtual bool leave_settled() const noexcept { return true; }
+    // #9636: the live session ends on a fault the driver did not see itself (a child battle refusal, a script fault). A
+    // networked driver tells the other peers and ends its own match with that code, so no peer meets a lost link first.
+    virtual void announce_failure(const core::Diagnostic&) noexcept {}
     // Called once on the simulation thread when the live loop exits, including on failure.
     // No further step calls belong to this live session; release borrowed session references.
     virtual void session_ended() noexcept {}

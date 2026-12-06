@@ -25,6 +25,8 @@ struct GalacticLaunch {
     // Startup-owner reads before start(); active scenes consume LiveGameSession::frame(seat).
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot() const;
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot(sim::galactic::SeatId) const;
+    // #9637: empty when the seat can open the campaign scene; else the seat, its player and faction, why not and the rows checked.
+    [[nodiscard]] std::string view_problem(sim::galactic::SeatId) const;
     [[nodiscard]] bool native_ai_installed() const;
     std::shared_ptr<const platform::CampaignServiceConfiguration> services;
     std::function<net::GalacticRecoveryWorker::Restore(std::size_t)> recovery_factory;

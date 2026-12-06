@@ -164,6 +164,8 @@ std::uint64_t save(platform::LiveGameSession& live, std::string name, bool quick
     const auto terminal = live.terminal_save_outcome(token);
     expect(terminal && terminal->token == token && terminal->phase == platform::LiveSavePhase::completed,
         "terminal poll returns actual completed publication");
+    expect(terminal && terminal->published_off_capture_thread,
+        "checkpoint encoding, compression and disk publication run off the game thread that captured the save");
     const auto outcomes = live.save_outcomes();
     const auto found = std::find_if(outcomes.begin(), outcomes.end(), [token](const auto& row) { return row.token == token; });
     expect(found != outcomes.end() && found->phase == platform::LiveSavePhase::completed
@@ -568,6 +570,13 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
     (void)save(*restored, "identity-again");
     expect(take(platform::read_save_slot(directory, "identity-again")).campaign == expected,
         "a restored owner keeps writing its campaign identity");
+    const auto legacy_bytes = take(platform::read_saved_game_bytes(directory, "identity"));
+    {
+        std::ofstream legacy(std::filesystem::path(directory) / "legacy-identity.eawrsave", std::ios::binary);
+        legacy.write(reinterpret_cast<const char*>(legacy_bytes.data()), static_cast<std::streamsize>(legacy_bytes.size()));
+    }
+    expect(take(live->prepare_load("legacy-identity", false))->state_sha256()
+        == take(live->prepare_load("identity", false))->state_sha256(), "uncompressed and compressed player files restore identical state");
     restored->stop(); live->stop();
     // A malformed identity is a listed diagnostic, never a silently absent campaign.
     std::ifstream file(std::filesystem::path(directory) / "identity.eawrsave", std::ios::binary);

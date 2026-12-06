@@ -99,7 +99,7 @@ void UiGalleryMode::State::build_load_game_page(Control& root) {
     context.boxes = MessageBoxContext{&*catalog, &*theme_model, text_lookup ? &*text_lookup : nullptr, theme,
                                       Vector2(static_cast<float>(width), static_cast<float>(height))};
     context.store = store;
-    context.saves = std::make_shared<viewer::DirectorySavedGameStore>(saves, viewer::local_saved_game_clock(), false);
+    context.saves = std::make_shared<viewer::ProgressiveDirectorySavedGameStore>(saves, viewer::local_saved_game_clock(), viewer::SavedGameFilter::all);
     if (options.load_launcher != "none") {
         // The stand-in for the restore hand-off: it counts the request and accepts or refuses it.
         const bool refuse = options.load_launcher == "refuse";
@@ -295,8 +295,11 @@ void UiGalleryMode::State::build_load_game_page(Control& root) {
                                      return "the list does not show every saved game";
                                  }
                                  load_rows.clear();
+                                 bool pending = false;
                                  for (std::size_t row = 0; row < rows.size(); ++row) {
                                      if (rows[row].kind != model::EntryKind::saved_game) return "a row is not a saved game";
+                                     if (rows[row].text.empty() || rows[row].date_text.empty()) return "a row is missing its name or date";
+                                     pending |= rows[row].problem == "Reading save metadata.";
                                      load_rows.push_back({rows[row].file_name, load_screen->row_text(row),
                                                           load_screen->row_date(row), rows[row].problem, rows[row].playable});
                                  }
@@ -304,8 +307,8 @@ void UiGalleryMode::State::build_load_game_page(Control& root) {
                                  if (load_screen->load_tooltip() != "no saved game is selected") {
                                      return "Load's reason is '" + load_screen->load_tooltip() + "'";
                                  }
-                                 return button_disabled("IDC_DELETE_GAME_BUTTON") ? std::string{}
-                                                                                  : "Delete is enabled with nothing selected";
+                                 if (!button_disabled("IDC_DELETE_GAME_BUTTON")) return "Delete is enabled with nothing selected";
+                                 return pending ? "__eawr_wait__" : std::string{};
                              }});
         box_steps.push_back({"selecting a readable save enables Delete, and Load once a launcher exists",
                              [click_row, readable] { click_row(readable(false)); },
@@ -366,6 +369,7 @@ void UiGalleryMode::State::build_load_game_page(Control& root) {
                              },
                              [this, chosen, count_before]() -> std::string {
                                  if (!load_alive()) return "the screen closed";
+                                 if (load_screen->deleting()) return "__eawr_wait__";
                                  if (load_screen->box_open()) return "the confirmation stayed open";
                                  const auto& rows = load_screen->model().visible();
                                  if (rows.size() + 1 != *count_before) return "the list did not lose exactly one row";

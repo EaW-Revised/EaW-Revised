@@ -181,11 +181,19 @@ struct SpacePopulation::ComposeBatch final {
         std::optional<std::uint32_t> model_mesh{};
     };
     std::vector<Piece> pieces;
+    // A drawn surface the renderer refused: no piece, but its geometry still counts for its live unit's pick volume.
+    struct UnuploadedBounds final {
+        std::size_t live{};
+        sim::math::Mat3x4 local{sim::math::identity_matrix()};
+        std::array<float, 3> minimum{};
+        std::array<float, 3> maximum{};
+        bool hull{};
+    };
+    std::vector<UnuploadedBounds> unuploaded_bounds;
     // Keyed by model path, mesh and submesh: a model shared by placements or
     // hardpoints is uploaded once.
     std::map<std::tuple<std::string, std::uint32_t, std::uint32_t, TeamColour>, std::optional<SurfaceUpload>> uploads;
     std::map<std::string, std::optional<std::vector<animation::BonePose>>> bind_poses;
-    std::vector<std::string> failed_placements;
     std::optional<std::pair<std::size_t, std::size_t>> debug_piece_range;
 };
 
@@ -543,6 +551,18 @@ IdlePlacement SpacePopulation::composed_idle_placement(ComposeContext& context, 
     return idle;
 }
 
+void SpacePopulation::keep_unuploaded_bounds(ComposeBatch& batch, scene::VfsAssetCache& cache,
+    const std::string_view model_path, const std::uint32_t mesh_index, const std::uint32_t submesh_index,
+    const std::optional<std::size_t>& live_ship, const sim::math::Mat3x4& local, const bool hull) {
+    if (!live_ship) return;
+    // The surface's own load steps may run after the cache dropped its raw model pointers: take a held copy, as the upload does.
+    const auto loaded = cache.shared_model(model_path);
+    if (!loaded) return;
+    const SurfaceUpload extent = measure_surface(*loaded.value(), mesh_index, submesh_index);
+    if (extent.minimum[0] > extent.maximum[0]) return;  // a surface with no vertices has no extent
+    batch.unuploaded_bounds.push_back({*live_ship, local, extent.minimum, extent.maximum, hull});
+}
+
 void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch& batch,
     scene::SpacePlacementDecision& decision, std::size_t decision_index, const scene::Placement& placement,
     const assets::Model* model, const std::optional<std::size_t>& live_ship,
@@ -560,7 +580,6 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
     auto plan = std::make_shared<Plan>();
     auto& [renderer, map, filesystem, camera, environment_records, cache, input, resolve] = context;
     auto& pieces = batch.pieces;
-    auto& failed_placements = batch.failed_placements;
     auto& diagnostic_turret_roots = plan->diagnostic_turret_roots;
     bool& diagnostic_roots_complete = plan->diagnostic_roots_complete;
     if (live_ship) {
@@ -638,12 +657,16 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
             // must not stop the battle from loading.
             decision.missing.push_back("placement " + std::to_string(decision.scene_ordinal) + " (" + decision.object_id
                 + ") surface " + std::to_string(index) + " planet_material_skipped " + planet_skipped);
+            keep_unuploaded_bounds(batch, cache, placement.model_path, surface.mesh_index, surface.submesh_index,
+                live_ship, sim::math::identity_matrix(), !gate);
         }
         else {
             const std::string where = "placement " + std::to_string(decision.scene_ordinal) + " ("
                 + decision.object_id + ") surface " + std::to_string(index);
             decision.missing.push_back(where + " upload_failed " + surface.shader);
-            failed_placements.push_back(where);
+            // Only what is drawn changes: the unit keeps the pick volume its model's geometry gives it.
+            keep_unuploaded_bounds(batch, cache, placement.model_path, surface.mesh_index, surface.submesh_index,
+                live_ship, sim::math::identity_matrix(), !gate);
         }
     };
     // In split mode each surface's base texture is decoded by its own unit first (the upload unit then hits the cache),
@@ -702,7 +725,11 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
             }
             const auto* upload = upload_composed_surface(context, batch, placement.model_path, mesh_index, submesh_index,
                 *selector, texture_path);
-            if (upload == nullptr) return;
+            if (upload == nullptr) {
+                keep_unuploaded_bounds(batch, cache, placement.model_path, mesh_index, submesh_index, live_ship,
+                    sim::math::identity_matrix(), true);
+                return;
+            }
             pieces.push_back({upload, placement.transform->matrix, std::nullopt, std::nullopt, live_ship,
                               sim::math::identity_matrix()});
             pieces.back().blast_charged = ieq(charge_mesh.name, "charged");
@@ -910,7 +937,6 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
     auto& [renderer, map, filesystem, camera, environment_records, cache, input, resolve] = context;
     auto& pieces = batch.pieces;
     auto& bind_poses = batch.bind_poses;
-    auto& failed_placements = batch.failed_placements;
     // Model_To_Attach at the owner's Attachment_Bone in its bind pose,
     // drawn while the hardpoint's state shows it. Anything that cannot
     // attach is listed, not guessed. [first_hardpoint, end_hardpoint) lets a live append run one hardpoint per step.
@@ -1063,7 +1089,7 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
                         + decision.object_id + ") hardpoint " + hardpoint.hardpoint + " mesh "
                         + std::to_string(mesh_index) + " submesh " + std::to_string(submesh_index);
                     decision.missing.push_back(where + " upload_failed " + submesh.shader);
-                    failed_placements.push_back(where);
+                    keep_unuploaded_bounds(batch, cache, path, mesh_index, submesh_index, live_ship, *frame, false);
                     continue;
                 }
                 pieces.push_back({upload, placed.value(), std::nullopt,
@@ -1161,6 +1187,30 @@ float SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBa
     using Piece = ComposeBatch::Piece;
     const ViewTest view(camera);
     float debug_farthest = 0.0F;
+    // #82: a ship's pick box grows by the corners of each surface in the ship's model space.
+    const auto grow_pick_bounds = [&](const std::size_t ship, const sim::math::Mat3x4& frame,
+                                      const std::array<float, 3>& low, const std::array<float, 3>& high, const bool hull) {
+        if (ship >= live_bounds_.size()) return;
+        auto& bounds = live_bounds_[ship];
+        auto& hull_bounds = live_hull_bounds_[ship];
+        for (int corner = 0; corner < 8; ++corner) {
+            const std::array<float, 3> local = apply(frame, {(corner & 1) ? high[0] : low[0],
+                (corner & 2) ? high[1] : low[1], (corner & 4) ? high[2] : low[2]});
+            if (!bounds) bounds = std::pair{local, local};
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                bounds->first[axis] = std::min(bounds->first[axis], local[axis]);
+                bounds->second[axis] = std::max(bounds->second[axis], local[axis]);
+            }
+            if (!hull) continue;
+            if (!hull_bounds) hull_bounds = std::pair{local, local};
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                hull_bounds->first[axis] = std::min(hull_bounds->first[axis], local[axis]);
+                hull_bounds->second[axis] = std::max(hull_bounds->second[axis], local[axis]);
+            }
+        }
+    };
+    // A surface that did not upload is not drawn, but it still belongs to its unit's selection volume.
+    for (const auto& kept : batch.unuploaded_bounds) grow_pick_bounds(kept.live, kept.local, kept.minimum, kept.maximum, kept.hull);
 
     for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
         const Piece& piece = pieces[piece_index];
@@ -1216,27 +1266,7 @@ float SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBa
         const auto& low = piece.upload->minimum;
         const auto& high = piece.upload->maximum;
         if (low[0] > high[0]) continue;
-        if (piece.live && *piece.live < live_bounds_.size()) {
-            // #82: the ship's pick box grows by the piece's corners in the ship's model space.
-            auto& bounds = live_bounds_[*piece.live];
-            auto& hull_bounds = live_hull_bounds_[*piece.live];
-            const bool hull_piece = !piece.shield && !piece.cloak && !piece.gate;
-            for (int corner = 0; corner < 8; ++corner) {
-                const std::array<float, 3> local = apply(piece.local, {(corner & 1) ? high[0] : low[0],
-                    (corner & 2) ? high[1] : low[1], (corner & 4) ? high[2] : low[2]});
-                if (!bounds) bounds = std::pair{local, local};
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    bounds->first[axis] = std::min(bounds->first[axis], local[axis]);
-                    bounds->second[axis] = std::max(bounds->second[axis], local[axis]);
-                }
-                if (!hull_piece) continue;
-                if (!hull_bounds) hull_bounds = std::pair{local, local};
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    hull_bounds->first[axis] = std::min(hull_bounds->first[axis], local[axis]);
-                    hull_bounds->second[axis] = std::max(hull_bounds->second[axis], local[axis]);
-                }
-            }
-        }
+        if (piece.live) grow_pick_bounds(*piece.live, piece.local, low, high, !piece.shield && !piece.cloak && !piece.gate);
         for (int corner = 0; corner < 8; ++corner) {
             const std::array<float, 3> source_corner{(corner & 1) ? high[0] : low[0], (corner & 2) ? high[1] : low[1],
                                                      (corner & 4) ? high[2] : low[2]};
@@ -1530,16 +1560,6 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
         enqueue([this, range, first_entity_id, appending] {
             auto& context = range->owner->context;
             auto& batch = range->batch;
-            if (!batch.failed_placements.empty()) {
-                if (appending) {
-                    next_arrival_asset_ = batch.next_asset;
-                    batch.textures.set_prefetch(nullptr);
-                }
-                failure_ = std::to_string(batch.failed_placements.size()) + " supported surface placement uploads failed";
-                for (const auto& where : batch.failed_placements) failure_ += "; " + where;
-                for (const auto& detail : upload_failures_) failure_ += "; " + detail;
-                return false;
-            }
             // An append takes its entity ids and piece range now, after any proxy copies appended while it composed.
             if (appending) {
                 range->append.first_piece = pieces_.size();
@@ -1606,16 +1626,7 @@ bool SpacePopulation::compose_range(ComposeContext& context, const std::size_t f
         batch.textures.set_prefetch(nullptr);
         prefetch.reset();
     }
-    auto& failed_placements = batch.failed_placements;
     auto& next_asset = batch.next_asset;
-    if (!failed_placements.empty()) {
-        if (appending) next_arrival_asset_ = next_asset;
-        failure_ = std::to_string(failed_placements.size()) + " supported surface placement uploads failed";
-        for (const std::string& where : failed_placements) failure_ += "; " + where;
-        for (const std::string& detail : upload_failures_) failure_ += "; " + detail;
-        return false;
-    }
-
     sim::EntityId next_entity = std::max(first_entity, first_entity_id);
     float debug_farthest = 0.0F;
     {

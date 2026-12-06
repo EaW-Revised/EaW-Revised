@@ -316,6 +316,7 @@ public:
     // #3076 (WU-21, WSU-31): the owner's UI tint: its lobby colour in a skirmish, its faction's `Color`
     // in a campaign battle.
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> owner_ui_colour(sim::tactical::PlayerId player) const;
+    [[nodiscard]] ui::TacticalColourInput tactical_colour_input(sim::tactical::PlayerId player) const;
     // Legacy #9305: the colour of the drag-select box (retail: the local faction's resolved colour, or Neutral_UI_Color
     // while Use_Neutral_UI_Color is on; the simplified-faction-colours option swaps the faction colour).
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> drag_box_colour() const;
@@ -803,6 +804,7 @@ public:
     [[nodiscard]] const sim::tactical::DurabilityTable* durability() const noexcept {
         return content_ ? &content_->durability : nullptr;
     }
+    [[nodiscard]] bool show_energy_bars() const noexcept { return show_energy_bars_; }
     // #424: the squadron (team container) of each craft of the registered squadrons (the start's
     // and, #518, the launched ones), and their craft.
     [[nodiscard]] const std::map<sim::EntityId, sim::EntityId>& squadron_of() const noexcept { return squadron_of_; }
@@ -956,6 +958,7 @@ private:
     // --eawr-live-ai has no effect outside the live m2/skirmish starts (report row + warning).
     bool ai_flag_ignored_{};
     bool frame_stale_{};
+    bool show_energy_bars_{};
     std::optional<sim::tactical::TacticalSetup> setup_;
     std::map<sim::tactical::PlayerId, std::size_t> beacon_ships_;
     std::optional<sim::tactical::TacticalReplay> replay_;

@@ -69,10 +69,10 @@ Two readings rest on retail evidence and differ from a plain reading of the rule
   selectable after the observer's ships left; a discovered planet always reports itself visible. A focused planet is
   therefore revealed by construction, and the card gate is discovery: no separate fog flag exists to test.
   The stealth-hidden case of GPI-02 has no planet fact in the observer publication to read, and is not wired.
-- **Income (GPI-07).** The income is not drawn. Retail capture GPI-R02 shows an owned planet with a positive income (+240 in
-  the HUD corner) whose card has no amount; the focused cost text component also authors no layer. One planet in one
-  frame is the whole basis: a second capture with a different income (and an enemy-owned planet) would settle whether
-  any case draws it.
+- **Income (GPI-07).** Retail capture GPI-R02 shows no amount on an owned stock planet with positive income; the stock
+  focused cost component authors no layer. A 1600x900 Remake Fondor capture shows income 285, and that mod authors a
+  layer for the cost component. The viewer admits the income when that layer is present; this is an inference from the
+  two observations, not a complete qualification of all layer and ownership cases.
 
 The following choices are not backed by a capture or a debug-build read. Each is the least visible reading,
 and each is a candidate for a later capture:

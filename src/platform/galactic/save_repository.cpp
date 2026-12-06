@@ -1,5 +1,6 @@
 #include "save_repository.hpp"
 #include "live_save_transport.hpp"
+#include "eawr/checkpoint/save_file.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/platform/publish_files.hpp"
 
@@ -67,7 +68,7 @@ core::Result<void> write(const std::string& directory, std::string_view name,
     return core::Result<void>::success();
 }
 namespace {
-core::Result<std::vector<std::uint8_t>> read_unlocked(const std::string& directory, std::string_view name) {
+core::Result<std::vector<std::uint8_t>> read_file_unlocked(const std::string& directory, std::string_view name) {
     using Bytes = std::vector<std::uint8_t>;
     if (directory.empty() || !valid_name(name)) return fail<Bytes>("Invalid save name or directory.");
     const auto target = slot_path(directory, name);
@@ -82,6 +83,11 @@ core::Result<std::vector<std::uint8_t>> read_unlocked(const std::string& directo
     // Refuse a file that grew between size and read as well as a short read.
     if (input.peek() != std::char_traits<char>::eof()) return fail<Bytes>("Save changed while reading.");
     return core::Result<Bytes>::success(std::move(bytes));
+}
+core::Result<std::vector<std::uint8_t>> read_unlocked(const std::string& directory, std::string_view name) {
+    auto bytes = read_file_unlocked(directory, name);
+    if (bytes && checkpoint::compressed_save_file(bytes.value())) return checkpoint::expand_save_file(bytes.value(), name);
+    return bytes;
 }
 LiveSaveSlot describe_unlocked(const std::string& directory, std::string_view name) {
     LiveSaveSlot slot; slot.name = std::string(name);
@@ -155,6 +161,10 @@ core::Result<void> erase(const std::string& directory, std::string_view name) {
 } // namespace eawr::platform::save_detail
 
 namespace eawr::platform {
+core::Result<std::vector<std::uint8_t>> read_saved_game_file(std::string_view directory, std::string_view name) {
+    const std::lock_guard lock(save_detail::repository_mutex);
+    return save_detail::read_file_unlocked(std::string(directory), name);
+}
 core::Result<std::vector<std::uint8_t>> read_saved_game_bytes(std::string_view directory, std::string_view name) {
     return save_detail::read(std::string(directory), name);
 }

@@ -24,6 +24,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
@@ -482,7 +483,15 @@ void checkpoint_screen_models() {
     expect(guest.rows[5].find("your assigned seat") != std::string::npos
         && guest.rows[6].find("your assigned seat") == std::string::npos,
         "joiner assignment follows stable peer mapping and sparse saved seat IDs");
-    expect(guest.progress == "Transfer: 512 / 1024 bytes", "bounded transfer progress is visible before restore");
+    expect(guest.progress == "Transfer: 0.0 / 0.1 MB", "a tiny transfer does not display a zero total");
+    {
+        net::SaveTransferView large{}; large.received = 49610752; large.total = 104293268;
+        const auto large_guest = eawr::viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 3, large, "", "", "");
+        expect(large_guest.progress == "Transfer: 49.6 / 104.3 MB", "transfer uses decimal megabytes");
+        net::SaveTransferView small{}; small.received = 250000; small.total = 750000;
+        const auto small_guest = eawr::viewer::checkpoint_lobby_model(false, true, roster, 90, bindings, peers, 3, small, "", "", "");
+        expect(small_guest.progress == "Transfer: 0.3 / 0.8 MB", "sub-MB transfer rounds at the midpoint");
+    }
     {   // #7858: "Transfer: 0 / 0 bytes" never shows; the host only shows restore states; a fully received file is the restore's turn.
         const auto has_transfer = [](const auto& model) {
             return std::any_of(model.rows.begin(), model.rows.end(), [](const auto& row) { return row.find("Transfer:") != std::string::npos; });
@@ -1007,20 +1016,45 @@ void singleplayer_mod_block() {
     save_with("Plain", mods::ModDescription{true, {}});
     save_with("Unrecorded", std::nullopt);
     eawr::viewer::SavedGameModBlock block(root);
-    std::string text;
-    for (int wait = 0; wait < 500; ++wait) {
-        text = block.text("Modded", saved);
-        if (text != "Mods: reading saved games") break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    const auto await_text = [&](const char* name, const mods::ModDescription& mounted) {
+        std::string value;
+        for (int wait = 0; wait < 500; ++wait) {
+            value = block.text(name, mounted);
+            if (value != "Mods: reading saved games") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return value;
+    };
+    const auto text = await_text("Modded", saved);
     expect(text == "Mods:\n- Alpha (installed)\n- Beta (installed)\nMatches mounted mods", "a modded save with the same mods shows names and a match");
-    const auto missing = block.text("Modded", mods::ModDescription{true, {a}});
+    const auto missing = await_text("Modded", mods::ModDescription{true, {a}});
     expect(missing.find("- Beta (missing)") != std::string::npos && missing.find("Different from mounted mods") != std::string::npos,
         "a modded save with a mod not mounted names it as missing");
-    expect(block.text("Plain", mods::ModDescription{true, {}}).find("Matches mounted mods") != std::string::npos,
+    const auto caller = std::this_thread::get_id();
+    const auto checked_off_thread = std::make_shared<std::atomic<bool>>(false);
+    const eawr::viewer::InstalledModNames lookup = [checked_off_thread, caller](const std::string&) {
+        if (std::this_thread::get_id() != caller) *checked_off_thread = true;
+        return std::string{};
+    };
+    static_cast<void>(block.text("Modded", saved, lookup));
+    for (int wait = 0; wait < 500 && !checked_off_thread->load(); ++wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    expect(checked_off_thread->load(), "installed mod names are resolved on the metadata worker");
+    const mods::ModDescription changed{true, {a}};
+    save_with("Modded", changed);
+    std::string refreshed;
+    for (int wait = 0; wait < 500; ++wait) {
+        refreshed = block.text("Modded", changed);
+        if (refreshed.find("Matches mounted mods") != std::string::npos && refreshed.find("Beta") == std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    expect(refreshed.find("Matches mounted mods") != std::string::npos && refreshed.find("Beta") == std::string::npos,
+        "mod metadata refreshes when the save changes");
+    expect(await_text("Plain", mods::ModDescription{true, {}}).find("Matches mounted mods") != std::string::npos,
         "an unmodded save with no mods mounted matches");
-    expect(block.text("Unrecorded", saved).empty(), "a save without a mod list makes no mods claim (skirmish battle saves)");
-    expect(block.text("Nope", saved) == "Mods: unavailable", "an unknown row never invents mods");
+    expect(await_text("Unrecorded", saved).empty(), "a save without a mod list makes no mods claim (skirmish battle saves)");
+    expect(await_text("Nope", saved) == "Mods: unavailable", "an unknown row never invents mods");
+    expect(block.text("../outside", saved) == "Mods: unavailable", "invalid names never reach the metadata worker");
 }
 
 void saved_mod_load_review() {
@@ -1309,8 +1343,254 @@ void checkpoint_bindings_follow_the_room() {
         "#6121 different-faction saves map in saved order, inactive humans are not assigned");
 }
 
-int main() {
+void progressive_save_listing() {
+    const auto root = fs::temp_directory_path() / "eawr-progressive-save-tests";
+    fs::remove_all(root); fs::create_directories(root);
+    for (const char* name : {"Alpha", "Bravo", "Charlie"}) {
+        std::ofstream out(root / (std::string(name) + ".eawrsave"), std::ios::binary); out << "fixture";
+    }
+    struct Gate {
+        std::promise<void> entered;
+        std::promise<void> release;
+        std::shared_future<void> ready{release.get_future().share()};
+        std::atomic<int> calls{};
+        std::mutex mutex;
+        std::vector<std::string> order;
+    };
+    auto gate = std::make_shared<Gate>();
+    const auto reader = [gate](std::string_view, std::string_view name) {
+        const auto call = gate->calls.fetch_add(1);
+        { const std::lock_guard lock(gate->mutex); gate->order.emplace_back(name); }
+        if (call == 0) { gate->entered.set_value(); gate->ready.wait(); }
+        eawr::platform::LiveSaveSlot slot; slot.name = std::string(name); slot.description = slot.name;
+        return eawr::core::Result<eawr::platform::LiveSaveSlot>::success(std::move(slot));
+    };
+    eawr::viewer::ProgressiveSaveList list(root, reader);
+    const auto entered = gate->entered.get_future().wait_for(std::chrono::seconds(5));
+    expect(entered == std::future_status::ready, "the metadata worker starts");
+    std::uint64_t version{}; const auto first = list.snapshot(version);
+    expect(first.size() == 3 && std::all_of(first.begin(), first.end(), [](const auto& row) { return row.pending; }),
+        "directory rows are visible while metadata is held");
+    std::string chosen = "Alpha";
+    { const std::lock_guard lock(gate->mutex); if (!gate->order.empty() && gate->order[0] == chosen) chosen = "Bravo"; }
+    list.prioritize(chosen); gate->release.set_value();
+    for (int wait = 0; wait < 500 && gate->calls.load() < 3; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    { const std::lock_guard lock(gate->mutex);
+      expect(gate->order.size() == 3 && gate->order[1] == chosen, "selection is read next after the in-flight row"); }
+    std::vector<eawr::viewer::ProgressiveSaveRow> complete;
+    for (int wait = 0; wait < 500; ++wait) {
+        complete = list.snapshot(version);
+        if (std::none_of(complete.begin(), complete.end(), [](const auto& row) { return row.pending; })) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    expect(complete.size() == first.size() && std::none_of(complete.begin(), complete.end(), [](const auto& row) { return row.pending; }),
+        "metadata completes without replacing the rows");
+    for (std::size_t i = 0; i < first.size() && i < complete.size(); ++i)
+        expect(first[i].slot.name == complete[i].slot.name, "metadata completion preserves row order");
+    auto second = std::make_shared<Gate>();
+    const auto slow = [second](std::string_view, std::string_view name) {
+        second->entered.set_value(); second->ready.wait();
+        eawr::platform::LiveSaveSlot slot; slot.name = std::string(name);
+        return eawr::core::Result<eawr::platform::LiveSaveSlot>::success(std::move(slot));
+    };
+    auto closing = std::make_unique<eawr::viewer::ProgressiveSaveList>(root, slow);
+    expect(second->entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+        "the cancellable reader starts");
+    auto closed = std::async(std::launch::async, [reader = std::move(closing)]() mutable { reader.reset(); });
+    const bool returned = closed.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    second->release.set_value(); closed.wait();
+    expect(returned, "closing does not wait for an in-flight metadata read");
+    fs::remove_all(root);
+}
+
+void progressive_delete_across_reopen() {
+    const auto root = fs::temp_directory_path() / "eawr-progressive-reopen-tests";
+    fs::remove_all(root); fs::create_directories(root);
+    for (const bool during_fill : {false, true}) {
+        { std::ofstream out(root / "Slot.eawrsave"); out << "fixture"; }
+        auto entered = std::make_shared<std::promise<void>>();
+        auto release = std::make_shared<std::promise<void>>();
+        auto ready = release->get_future().share();
+        auto reader = [entered, ready, during_fill](std::string_view, std::string_view name) {
+            entered->set_value();
+            if (during_fill) ready.wait();
+            eawr::platform::LiveSaveSlot slot; slot.name = std::string(name);
+            return eawr::core::Result<eawr::platform::LiveSaveSlot>::success(std::move(slot));
+        };
+        // The original front-end store remains alive in its pending deletion worker.
+        auto original = std::make_shared<eawr::viewer::ProgressiveDirectorySavedGameStore>(
+            root, eawr::viewer::local_saved_game_clock(), eawr::viewer::SavedGameFilter::all);
+        std::promise<void> delete_gate;
+        auto delete_ready = delete_gate.get_future().share();
+        auto deletion = std::async(std::launch::async, [original, delete_ready] {
+            delete_ready.wait(); return original->erase("Slot");
+        });
+        original.reset(); // Closing the menu leaves only the pending deletion holding its store.
+        // Reopened front-end and in-game listings both see the pre-delete directory snapshot.
+        eawr::viewer::ProgressiveDirectorySavedGameStore reopened(root, eawr::viewer::local_saved_game_clock(),
+            eawr::viewer::SavedGameFilter::all);
+        eawr::viewer::ProgressiveSaveList in_game(root, reader);
+        expect(entered->get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+            "reopened in-game listing begins its fill");
+        std::uint64_t version{};
+        expect(reopened.list().entries.size() == 1 && in_game.snapshot(version).size() == 1,
+            "reopened lists initially contain the pending deletion");
+        delete_gate.set_value();
+        expect(deletion.get() == eawr::presentation::ui::DeleteResult::deleted, "pending deletion succeeds");
+        const auto deleted_version = in_game.version();
+        release->set_value();
+        if (during_fill) {
+            for (int wait = 0; wait < 500 && in_game.version() == deleted_version; ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            expect(in_game.version() > deleted_version, "the held metadata read publishes after deletion");
+        }
+        expect(reopened.poll() && reopened.list().entries.empty() && in_game.snapshot(version).empty(),
+            "deletion removes the row from both reopened lists during or after fill");
+        in_game.cancel();
+    }
+    for (const int replacement_case : {0, 1, 2}) {
+        write_file(root / "Slot.eawrsave", checkpoint_bytes(90, cp::flag_galaxy));
+        fs::last_write_time(root / "Slot.eawrsave", fs::file_time_type::clock::now() - std::chrono::hours(1));
+        auto entered = std::make_shared<std::atomic<int>>(0);
+        auto release = std::make_shared<std::promise<void>>();
+        auto ready = release->get_future().share();
+        const auto reader = [entered, ready, replacement_case](std::string_view directory, std::string_view name) {
+            ++*entered;
+            if (replacement_case != 0) ready.wait();
+            return eawr::platform::read_save_slot(directory, name);
+        };
+        eawr::viewer::ProgressiveDirectorySavedGameStore front(root, eawr::viewer::local_saved_game_clock(),
+            eawr::viewer::SavedGameFilter::all, reader);
+        eawr::viewer::ProgressiveSaveList in_game(root, reader);
+        for (int wait = 0; wait < 500 && entered->load() < 2; ++wait)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        expect(entered->load() == 2, "both old listings start reading");
+        if (replacement_case == 0) {
+            std::uint64_t version{};
+            for (int wait = 0; wait < 500 && (in_game.snapshot(version)[0].pending
+                || front.list().entries[0].problem == "Reading save metadata."); ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            expect(!in_game.snapshot(version)[0].pending
+                && front.list().entries[0].problem != "Reading save metadata.",
+                "both old rows finish before replacement");
+        }
+        fs::remove(root / "Slot.eawrsave");
+        if (replacement_case == 2) {
+            release->set_value();
+            std::uint64_t version{};
+            for (int wait = 0; wait < 500 && (!in_game.snapshot(version).empty() || !front.list().entries.empty()); ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            expect(in_game.snapshot(version).empty() && front.list().entries.empty(),
+                "missing files invalidate both in-flight rows before replacement");
+        }
+        write_file(root / "Slot.eawrsave", checkpoint_bytes(120, cp::flag_galaxy));
+        eawr::viewer::ProgressiveSaveList replacement(root);
+        eawr::viewer::ProgressiveSaveList::notify_deleted(root, "Slot");
+        if (replacement_case != 2) release->set_value();
+        std::uint64_t version{};
+        expect(front.list().entries.empty() && in_game.snapshot(version).empty(),
+            "replacement invalidates older front-end and in-game rows");
+        expect(replacement.snapshot(version).size() == 1, "replacement snapshot survives the late notification");
+        front.cancel(); in_game.cancel(); replacement.cancel();
+    }
+    { std::ofstream out(root / "Slot.eawrsave"); out << "replacement"; }
+    eawr::viewer::ProgressiveSaveList replacement(root);
+    eawr::viewer::ProgressiveSaveList::notify_deleted(root, "Slot");
+    std::uint64_t version{};
+    expect(replacement.snapshot(version).size() == 1, "a replacement save is not removed by a late notification");
+    replacement.cancel();
+    fs::remove_all(root);
+}
+
+// Optional read-only timing harness for the same store paths used by the menus.
+int measure_save_list(const fs::path& directory) {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](const auto start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    std::cout << "run,baseline_list_ms,directory_rows_ms,all_slots_ms,rows,errors\n";
+    for (int run = 0; run < 3; ++run) {
+        auto start = Clock::now();
+        const eawr::viewer::DirectorySavedGameStore baseline(directory, eawr::viewer::local_saved_game_clock(), false);
+        const auto old = baseline.list();
+        const auto old_ms = elapsed(start);
+        start = Clock::now();
+        eawr::viewer::ProgressiveDirectorySavedGameStore current(directory, eawr::viewer::local_saved_game_clock(),
+            eawr::viewer::SavedGameFilter::all);
+        auto listing = current.list();
+        const auto rows_ms = elapsed(start);
+        if (!old.problem.empty() || !listing.problem.empty()) return 1;
+        for (;;) {
+            if (std::none_of(listing.entries.begin(), listing.entries.end(), [](const auto& row) {
+                return row.problem == "Reading save metadata.";
+            })) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (current.poll()) listing = current.list();
+        }
+        const auto complete_ms = elapsed(start);
+        const auto errors = std::count_if(listing.entries.begin(), listing.entries.end(), [](const auto& row) { return !row.playable; });
+        std::cout << run + 1 << ',' << old_ms << ',' << rows_ms << ',' << complete_ms << ','
+                  << listing.entries.size() << ',' << errors << '\n';
+    }
+    return 0;
+}
+
+void lobby_mod_display_names() {
+    namespace mods = eawr::mods;
+    mods::DescriptionEntry entry{};
+    entry.kind = mods::DescriptionKeyKind::workshop;
+    entry.key = "workshop:123";
+    entry.name = "Workshop item 123";
+    const auto launcher = mods::parse_launcher_mod_names(R"({"version":1,"names":{"123":"Launcher name"}})");
+    const auto lookup = [&](const std::string& key) { return mods::resolve_display_name(key, "Modinfo name", launcher, "Folder"); };
+    expect(eawr::viewer::lobby_mod_name(entry, lookup) == "Modinfo name", "lobby prefers modinfo");
+    const auto launched = [&](const std::string& key) { return mods::resolve_display_name(key, "", launcher, "Folder"); };
+    expect(eawr::viewer::lobby_mod_name(entry, launched) == "Launcher name", "lobby uses launcher name");
+    entry.key = "mods:local";
+    const auto folder = [&](const std::string& key) { return mods::resolve_display_name(key, "", {}, "Folder name"); };
+    expect(eawr::viewer::lobby_mod_name(entry, folder) == "Folder name", "lobby uses folder name");
+    entry.key = "workshop:123";
+    expect(eawr::viewer::lobby_mod_name(entry) == "123", "lobby falls back to the id");
+    auto other = entry; other.key = "workshop:456"; other.name = "Workshop item 456";
+    const mods::ModDescription host{true, {entry, other}};
+    const mods::ModDescription guest{true, {other, entry}};
+    const auto names = [&](const std::string& key) { return key == entry.key ? std::string("First") : std::string("Second"); };
+    const auto text = eawr::viewer::mod_mismatch_message(host, guest, names);
+    expect(text.find("Host order: First, Second") != std::string::npos && text.find("Your order: Second, First") != std::string::npos,
+        "host and guest order lines use resolved names");
+    auto saved_entry = entry;
+    const auto row = [&](const std::string& id) {
+        auto value = saved_entry; value.key = "workshop:" + id; value.name = "Workshop item " + id; return value;
+    };
+    auto info = row("42");
+    const mods::ModDescription saved{true, {row("3229239424"), row("2794270450"), row("1770851727"), info}};
+    const auto names_file = mods::parse_launcher_mod_names(
+        R"({"version":1,"names":{"3229239424":"Leaf","2794270450":"Parent","1770851727":"Base","42":"Launcher override"}})");
+    const auto resolve = [&](const std::string& key, const bool with_launcher) {
+        return mods::resolve_display_name(key, key == "workshop:42" ? "Modinfo title" : "",
+            with_launcher ? names_file : std::map<std::string, std::string>{}, "");
+    };
+    for (const bool with_launcher : {false, true}) {
+        const auto local_names = [&](const std::string& key) { return resolve(key, with_launcher); };
+        const auto overview = eawr::viewer::saved_game_mod_details(saved, saved, local_names);
+        expect(overview.find(with_launcher ? "- Leaf (installed)\n- Parent (installed)\n- Base (installed)"
+                                          : "- 3229239424 (installed)\n- 2794270450 (installed)\n- 1770851727 (installed)") != std::string::npos
+            && overview.find("- Modinfo title (installed)") != std::string::npos,
+            "saved overview uses local names, or Workshop ids when no title is available");
+        const auto orders = eawr::viewer::mod_mismatch_message(saved, {true, {info, saved.entries[0], saved.entries[1], saved.entries[2]}}, local_names);
+        expect(orders.find(with_launcher ? "Host order: Leaf, Parent, Base, Modinfo title"
+                                        : "Host order: 3229239424, 2794270450, 1770851727, Modinfo title") != std::string::npos
+            && orders.find(with_launcher ? "Your order: Modinfo title, Leaf, Parent, Base"
+                                         : "Your order: Modinfo title, 3229239424, 2794270450, 1770851727") != std::string::npos,
+            "host and guest order lines use the same local lookup");
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--measure-save-list") return measure_save_list(fs::path(argv[2]));
     checkpoint_screen_reconciles_by_peer();
+    progressive_save_listing();
+    progressive_delete_across_reopen();
     row_order_and_columns();
     unreadable_and_undated();
     list_limit();
@@ -1330,6 +1610,7 @@ int main() {
     checkpoint_apply_uses_background_restore();
     saved_mod_details();
     mod_display_name_order();
+    lobby_mod_display_names();
     singleplayer_mod_block();
     saved_mod_load_review();
     concurrent_repository_access();

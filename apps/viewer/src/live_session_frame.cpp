@@ -2,6 +2,7 @@
 #include "eawr/battle/start.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "live_session_view.hpp"
+#include "settings_store.hpp"
 #include "laser_clip.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
 #include "eawr/presentation/ui/pads.hpp"
@@ -337,6 +338,8 @@ std::optional<double> LiveSessionView::clone_birth_tick(const std::size_t ship) 
 
 core::Result<BattleScene::Update> LiveSessionView::frame(BattleScene& population, GodotRenderer& renderer,
                                                      const double delta) {
+    const auto* player_settings = ActiveSettings::get();
+    show_energy_bars_ = player_settings && player_settings->gameplay.show_energy_bars;
     if (trace_frames_) {
         clock_trace_.valid = false;
         clock_trace_.frame_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();

@@ -1,5 +1,7 @@
+#include "workshop_mod_folder.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -53,16 +55,6 @@ using eawr::testing::result_diagnostic::take;
 
 struct MissingMod : std::runtime_error { using std::runtime_error::runtime_error; };
 
-std::vector<std::filesystem::path> workshop_roots(const std::filesystem::path& game) {
-    std::vector<std::filesystem::path> roots;
-    if (const auto workshop = eawr::testing::environment("EAWR_WORKSHOP_ROOT")) roots.emplace_back(*workshop);
-    if (const auto mod = eawr::testing::environment("EAWR_REMAKE_MOD_ROOT")) roots.push_back(std::filesystem::path(*mod).parent_path());
-    roots.push_back(game.parent_path().parent_path() / "workshop" / "content" / "32470");
-    roots.push_back(game.parent_path() / "workshop" / "content" / "32470");
-    roots.push_back(game.parent_path().parent_path() / "mods" / "workshop" / "content" / "32470");
-    return roots;
-}
-
 std::vector<std::string> split_chain(const std::string& chain, const char separator = ';') {
     std::vector<std::string> ids;
     std::stringstream stream(chain);
@@ -78,16 +70,11 @@ std::vector<eawr::vfs::MountSpec> mount_stack(const std::string& mod_chain) {
     std::vector<eawr::vfs::LayerRoot> layers;
     const auto ids = split_chain(mod_chain);
     if (!ids.empty()) {
-        for (const auto& workshop : workshop_roots(game)) {
-            std::error_code unreadable;
-            bool all = true;
-            for (const auto& id : ids) all = all && std::filesystem::is_directory(workshop / id, unreadable) && !unreadable;
-            if (!all) continue;
-            std::string joined;
-            for (const auto& id : ids) joined += (joined.empty() ? "" : ";") + (workshop / id).string();
-            layers = eawr::vfs::mod_chain_roots(std::filesystem::path(joined));
-            break;
+        std::string joined;
+        for (const auto& folder : galactic_test::workshop_mod_chain(ids, game)) {
+            joined += (joined.empty() ? "" : ";") + folder.string();
         }
+        if (!joined.empty()) layers = eawr::vfs::mod_chain_roots(std::filesystem::path(joined));
         if (layers.empty()) throw MissingMod("workshop mod chain " + mod_chain + " is not installed on this host");
     }
     layers.emplace_back("expansion", game / "corruption" / "Data");
@@ -285,8 +272,8 @@ std::string read_file(const std::filesystem::path& path) {
     return text.str();
 }
 
-std::string name_of(const std::filesystem::path& workshop, const std::string& id) {
-    const auto text = read_file(workshop / id / "modinfo.json");
+std::string name_of(const std::filesystem::path& folder) {
+    const auto text = read_file(folder / "modinfo.json");
     static const std::regex name("\"name\"\\s*:\\s*\"([^\"]*)\"");
     std::smatch match;
     return std::regex_search(text, match, name) ? match[1].str() : std::string("(no name)");
@@ -390,10 +377,8 @@ int gap(const std::string& stacks_csv) {
         std::string joined;
         for (const auto& id : ids) joined += (joined.empty() ? "" : ";") + id;
         std::string name = "(not installed)";
-        for (const auto& workshop : workshop_roots(std::filesystem::path(*game_root))) {
-            std::error_code unreadable;
-            if (std::filesystem::is_directory(workshop / ids.front(), unreadable) && !unreadable) { name = name_of(workshop, ids.front()); break; }
-        }
+        const auto folders = galactic_test::workshop_mod_chain(ids, std::filesystem::path(*game_root));
+        if (!folders.empty()) name = name_of(folders.front());
         std::cout << "gap-stack\t" << ids.front() << '\t' << name << "\tchain=" << joined << '\n';
         try {
             status += gap_one(ids.front(), joined);
@@ -405,12 +390,35 @@ int gap(const std::string& stacks_csv) {
     }
     return status;
 }
+
+int workshop_chain_regression() {
+    const auto dir = std::filesystem::temp_directory_path() / ("eawr-workshop-chain-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); } } cleanup{dir};
+    const auto a = dir / "a", b = dir / "b", override = dir / "override";
+    const std::vector<std::string> ids{"3229239424", "2794270450", "1770851727"};
+    std::filesystem::create_directories(a / ids[0]);
+    for (const auto& id : ids) std::filesystem::create_directories(b / id);
+    std::filesystem::create_directories(override);
+    const auto resolve = [&](const std::vector<std::optional<std::string>>& overrides) {
+        return galactic_test::resolve_workshop_chain(ids, {a, b}, overrides);
+    };
+    expect(resolve({{}, {}, {}}) == std::vector<std::filesystem::path>{b / ids[0], b / ids[1], b / ids[2]},
+        "unoverridden chain uses the complete root, not a stale earlier leaf");
+    expect(resolve({override.string(), {}, {}}) == std::vector<std::filesystem::path>{override, b / ids[1], b / ids[2]},
+        "override wins and remaining ids share a root");
+    std::filesystem::remove_all(b / ids[2]);
+    expect(resolve({{}, {}, {}}).empty(), "incomplete roots cannot be mixed");
+    expect(resolve({(dir / "missing").string(), {}, {}}).empty(), "invalid override cannot fall back");
+    return galactic_test::checker.finish();
+}
 } // namespace
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     std::cout << std::unitbuf;
     try {
+        if (mode == "workshop-chain") return workshop_chain_regression();
         if (mode == "stock") return check("stock", "", {}) + galactic_test::checker.finish();
         if (mode == "raw") return check("raw", "1129810972", {"BattleDroid_Squad", "Cis_Super_BattleDroid_Squad", "CIS_Militia_Platoon"}) + galactic_test::checker.finish();
         if (mode == "remake") return check("remake", "1770851727", {}) + galactic_test::checker.finish();

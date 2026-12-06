@@ -89,6 +89,7 @@ constexpr std::array<FieldSchema, field_count> schema{{
     {"Color", FieldKind::color},
     {"Text_Color", FieldKind::color},
     {"Text_Color2", FieldKind::color},
+    {"Associated_Text", FieldKind::text},
     {"Click_SFX", FieldKind::text},
     {"Font_Name", FieldKind::text},
     {"Mega_Texture_Name", FieldKind::text},

@@ -80,6 +80,7 @@ public:
     [[nodiscard]] std::string row_text(std::size_t index) const;
     [[nodiscard]] std::string row_date(std::size_t index) const;
     // True from Load until the launcher answered, and how many times the Loading box has opened.
+    [[nodiscard]] bool deleting() const noexcept { return static_cast<bool>(deleting_); }
     [[nodiscard]] bool loading() const noexcept { return pending_load_.has_value(); }
     [[nodiscard]] int loads_started() const noexcept { return loads_started_; }
 
@@ -121,6 +122,8 @@ private:
     EawrMessageBox* box_{};
     int64_t box_id_{};
     std::string failure_;
+    struct PendingDelete;
+    std::shared_ptr<PendingDelete> deleting_;
     std::optional<std::string> pending_delete_; // the file the open confirmation asks about
     // The request the Loading box waits on, and the frames left before the launcher runs, so the box
     // is on screen first.

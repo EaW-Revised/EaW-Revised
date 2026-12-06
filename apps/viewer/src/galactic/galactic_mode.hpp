@@ -64,6 +64,7 @@ public:
         bool seat_invalid{};
         bool coop_preview{}; // Explicit multi-human presentation qualification.
         std::uint32_t focus_planet{};
+        std::uint32_t center_planet{}; // Capture: center the overview without changing its zoom.
         bool dismiss_story{}; // Capture: close the intro summary dialog before the frame is taken.
         bool advanced_map{}; // Capture: open the advanced planetary map on the focus planet (second zoom-in).
         std::uint32_t zoom_probe_planet{}; // Opt-in GPU continuity qualification.

@@ -156,6 +156,12 @@ struct MpExtraSeat {
     const checkpoint::GameResumeMetadata&, const std::atomic<bool>* cancel = nullptr,
     std::span<const MpExtraSeat> extras = {});
 
+// #9637: why `seat` cannot open the campaign scene on this restored/started session (empty: it can). One rule for the lobby (which
+// refuses Start naming it) and the scene (which names it in its failure): the seat must be an active human seat of the LIVE seat table
+// (the one the checkpoint, the agreement and the admitted extras all use), its player a human observer with a snapshot view, and the
+// plan must bind that player to an active, named faction. The text names the seat, its player and faction, and every row it checked.
+[[nodiscard]] std::string mp_seat_view_problem(const CampaignSetupPlan&, const GameSession&, sim::SeatId);
+
 // The host's "load without old battle history": the saved game's setup checks of restore_mp_agreement, then
 // local.recover_history. The converted save is an ordinary checkpoint; select it like any other save.
 [[nodiscard]] core::Result<checkpoint::RecoveredCheckpoint> recover_mp_history(const MpLocalContent&,

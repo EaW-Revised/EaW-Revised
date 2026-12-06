@@ -22,6 +22,9 @@ SCHEMA = 1
 PROJECT = "eaw-revised"
 MIN_UPDATER = 1
 MANIFEST_NAME = "update-manifest.json"
+# Linux launchers read only this sidecar; the Windows manifest above stays byte-identical for 0.2.0 clients.
+LINUX_MANIFEST_NAME = "update-manifest-linux.json"
+LINUX_PLATFORM = "linux-x64"
 COMPONENTS = ("game", "launcher", "service", "layers")
 PUBLIC_CHANNELS = ("stable", "preview")
 # The launcher's opt-in private test channel: tag "kit-<version>", never a public release (publish_kit.py).
@@ -211,3 +214,115 @@ def write(player_zip: Path, out: Path, version: str, build_id: str, channel: str
     path = out / MANIFEST_NAME
     path.write_text(render(manifest), encoding="utf-8", newline="\n")
     return path
+
+
+def _release_identity(version: str, channel: str | None) -> tuple[str, str, str]:
+    """(tag, plain version, channel) exactly as build() derives them, so both manifests of a release agree."""
+    if channel == KIT_CHANNEL:
+        plain = version.strip()
+        _check_kit_version(plain)
+        return KIT_PREFIX + plain, plain, KIT_CHANNEL
+    tag, plain, prerelease = split_version(version)
+    channel = channel or ("preview" if prerelease else "stable")
+    if channel not in CHANNELS:
+        raise ValueError(f"update manifest: unknown channel {channel!r}")
+    if channel == "stable" and prerelease:
+        raise ValueError(f"update manifest: {tag} is a pre-release and cannot be on the stable channel")
+    return tag, plain, channel
+
+
+def build_linux(appimage: Path, version: str, build_id: str, channel: str | None = None, notes: str = "") -> dict[str, Any]:
+    """update-manifest-linux.json for one finished AppImage: the Windows header fields, one image name/size/SHA-256, no file list.
+
+    Call it after the AppImage bytes are final (tools/release/linux_appimage.py, after pack()); the hash is of those bytes."""
+    tag, plain, channel = _release_identity(version, channel)
+    data_hash = hashlib.sha256()
+    size = 0
+    with appimage.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            data_hash.update(block)
+            size += len(block)
+    manifest = {
+        "schema": SCHEMA,
+        "project": PROJECT,
+        "tag": tag,
+        "version": plain,
+        "channel": channel,
+        "build_id": build_id,
+        "min_updater": MIN_UPDATER,
+        "platform": LINUX_PLATFORM,
+        "archive": {"name": appimage.name, "size": size, "sha256": data_hash.hexdigest()},
+        "signature": "",
+        "notes": notes,
+    }
+    validate_linux(manifest)
+    return manifest
+
+
+def validate_linux(manifest: dict[str, Any], expected_tag: str = "", expected_channel: str = "") -> None:
+    """Raise ValueError unless the Linux launcher would accept this sidecar."""
+    def need(ok: bool, message: str) -> None:
+        if not ok:
+            raise ValueError(f"update manifest (linux): {message}")
+
+    def integer(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    need(isinstance(manifest, dict), "not an object")
+    need(manifest.get("schema") == SCHEMA and integer(manifest.get("schema")), "unsupported schema")
+    need(manifest.get("project") == PROJECT, "wrong project")
+    need(manifest.get("platform") == LINUX_PLATFORM, "wrong platform")
+    for key in ("tag", "version", "channel", "build_id", "notes"):
+        need(isinstance(manifest.get(key), str), f"field {key} is missing")
+    need(manifest["channel"] in CHANNELS, "channel is unknown")
+    is_kit = manifest["channel"] == KIT_CHANNEL
+    need(is_kit == manifest["tag"].startswith(KIT_PREFIX), "channel and tag do not agree")
+    if is_kit:
+        plain = manifest["tag"][len(KIT_PREFIX):]
+        _check_kit_version(plain)
+        tag = manifest["tag"]
+    else:
+        tag, plain, _ = split_version(manifest["tag"])
+    need(manifest["tag"] == tag and plain == manifest["version"], "tag and version do not agree")
+    for key in ("version", "build_id"):
+        value = manifest[key]
+        need(len(value) <= NAME_LENGTH and _NAME.fullmatch(value) is not None and not value.startswith("."),
+             f"{key} is not a plain name")
+    need(not expected_tag or expected_tag == manifest["tag"], "tag does not match the release")
+    need(not expected_channel or expected_channel == manifest["channel"], "channel does not match the release")
+    need(integer(manifest.get("min_updater")) and manifest["min_updater"] >= 1, "min_updater is missing")
+    need(manifest.get("signature") == "", "signature must be the reserved empty string")
+    archive = manifest.get("archive")
+    need(isinstance(archive, dict), "archive is missing")
+    name = archive.get("name")
+    need(isinstance(name, str) and name.endswith(".AppImage") and _NAME.fullmatch(name) is not None
+         and len(name) <= NAME_LENGTH, "image name is not valid")
+    need(integer(archive.get("size")) and 0 < archive["size"] <= MAX_EXPANDED, "image size is not valid")
+    need(isinstance(archive.get("sha256"), str) and _HEX.fullmatch(archive["sha256"]) is not None,
+         "image hash is not valid")
+    need("files" not in manifest, "a Linux manifest lists one image, not files")
+
+
+def write_linux(appimage: Path, out: Path, version: str, build_id: str, channel: str | None = None, notes: str = "") -> Path:
+    manifest = build_linux(appimage, version, build_id, channel, notes)
+    path = out / LINUX_MANIFEST_NAME
+    path.write_text(render(manifest), encoding="utf-8", newline="\n")
+    return path
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description="write update-manifest-linux.json for a finished AppImage")
+    parser.add_argument("--appimage", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--build-id", required=True)
+    parser.add_argument("--channel", choices=CHANNELS)
+    parser.add_argument("--notes", default="")
+    arguments = parser.parse_args(argv)
+    print(write_linux(arguments.appimage, arguments.out, arguments.version, arguments.build_id, arguments.channel, arguments.notes))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

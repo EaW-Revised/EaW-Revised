@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,20 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_front_end as front  # noqa: E402
+
+
+@unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_EAW_GAME_ROOT")
+                     and os.environ.get("EAWR_REMAKE_MOD_ROOT"), "requires viewer and Remake workshop item")
+class CampaignMenuSpacingRuntime(unittest.TestCase):
+    def test_description_does_not_overlap_list(self):
+        directory = Path(tempfile.mkdtemp(prefix="eawr-campaign-spacing-"))
+        driver = Path(__file__).with_name("gc_campaign_menu_spacing.gd")
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1600x900",
+            "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--", "--eawr-front-end",
+            "--eawr-attract", "off", "--eawr-audio", "off", "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
+            "--eawr-mod-root", os.environ["EAWR_REMAKE_MOD_ROOT"], "--menu-shot=" + str(directory / "menu.png")],
+            cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 RADIOS = ("IDC_RADIO_CUSTOM_EASY", "IDC_RADIO_CUSTOM_MEDIUM", "IDC_RADIO_CUSTOM_HARD")
 

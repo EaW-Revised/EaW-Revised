@@ -1,0 +1,83 @@
+// eawr: the Linux build of the player's launcher (EAWR.exe on Windows). It finds Forces of Corruption (the Steam
+// libraries under the home folder, the saved choice, a picker), starts the bundled patched Godot (the game, or
+// Revised Launcher with --mods) and reports problems in dialogs (zenity or kdialog) or on stderr. See launcher_flow.cpp.
+#include "instance.hpp"
+#include "launcher_flow.hpp"
+#include "launcher_state.hpp"
+#include "posix_platform.hpp"
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+using namespace eawr::launcher;
+
+std::optional<fs::path> environment_path(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') return std::nullopt;
+    return path_from_utf8(value);
+}
+
+// The folder of the running executable: the kit, or the mounted AppImage.
+fs::path own_directory() {
+    std::error_code error;
+    const auto self = fs::read_symlink("/proc/self/exe", error);
+    return error ? fs::path() : self.parent_path();
+}
+
+const char* const kUsage =
+    "eawr [options]\n\n"
+    "  --game-root <folder>    use this Forces of Corruption folder (the one holding GameData and corruption)\n"
+    "  --choose-game           ask which installation to use even if one is saved\n"
+    "  --godot <exe>           use this Godot 4.7.2 runtime instead of the bundled one\n"
+    "  --project <folder>      use this game project folder instead of the bundled one\n"
+    "  --user-data <folder>    keep the launcher's files here instead of ~/.local/share/godot/app_userdata/EAWR Viewer\n"
+    "  --allow-unknown-build   let the game start on a Forces of Corruption build EAWR has not verified\n"
+    "  --render-thread MODE    safe or separate; overrides the saved Performance setting\n"
+    "  --no-fog                single player only: draw every unit and the whole galaxy (not retail; a mod profile's launch option does the same)\n"
+    "  --mods                  open Revised Launcher\n"
+    "  --instance <n|auto>     run as game instance n (1-8); auto takes the lowest free one from 2. Instance 1 is the normal layout\n"
+    "  --profile <id>          start this mod profile directly (no manager)\n"
+    "  --safe-render-thread    start the game with the Safe render thread instead of the default Separate one\n"
+    "  --no-dialogs            never open a window; errors go to stderr and the log\n"
+    "  --godot-quit-after <n>  close the game after n frames (smoke tests)\n"
+    "  -- <args>               passed on to the game\n";
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN); // a closed stderr or pipe is a write error, never the launcher's end
+    std::vector<std::wstring> arguments;
+    for (int index = 1; index < argc; ++index) arguments.push_back(wide_from_utf8(argv[index]));
+    Options options = parse_command_line(arguments);
+    options.launcher_dir = own_directory();
+    if (options.user_data.empty()) options.user_data = default_user_data_dir();
+    if (!options.game_root) options.game_root = environment_path("EAWR_EAW_GAME_ROOT");
+    if (!options.godot) options.godot = environment_path("EAWR_GODOT_EXECUTABLE");
+
+    if (options.help) {
+        std::fputs(kUsage, stdout);
+        return kExitOk;
+    }
+    const std::unique_ptr<RegistryReader> registry = make_home_registry();
+    const std::unique_ptr<ProcessRunner> runner = make_posix_process_runner();
+    const std::unique_ptr<Ui> ui = options.no_dialogs ? make_headless_ui() : make_posix_ui();
+    if (is_self_check(options)) return run_launcher_entry(options, *registry, *ui, *runner);
+    ClaimResult auto_claim;
+    if (options.instance_auto && options.error.empty() && !options.user_data.empty()) {
+        // The lowest free slot; run_launcher sees the claim as its own. Released when run_launcher returns.
+        options.instance = claim_next_free(options.user_data, current_process_identity(), kMaxInstanceId, &auto_claim);
+        if (!options.instance) {
+            ui->show_error("Empire at War Revised", "All " + std::to_string(kMaxInstanceId) + " game instances are already running.");
+            return kExitError;
+        }
+    }
+    Log log(options.user_data.empty() ? fs::path()
+                                      : instance_launcher_dir(options.user_data, options.instance.value_or(1)) / "launcher.log");
+    if (options.instance_auto && auto_claim.status == ClaimStatus::claimed_after_stale) {
+        log.line("instance " + std::to_string(*options.instance) + ": reused a stale slot claim");
+    }
+    return run_launcher(options, *registry, *ui, *runner, log);
+}

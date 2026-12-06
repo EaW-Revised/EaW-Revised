@@ -454,7 +454,7 @@ public:
             emit("refused", at(last_now) + " reason=" + reason.substr(0, 120) + " notify=" + (notify ? "yes" : "no")
                 + " received=" + std::to_string(view.received) + " total=" + std::to_string(view.total));
             auto frame = transfer_frame(save_cancel_kind, view.epoch);
-            text(frame, reason.substr(0, 256));
+            text(frame, sanitize_lan_text(reason, save_refusal_limit));
             if (selected && notify) for (const auto peer : selected->peers)
                 if (peer != transport.self() && (transport.self() == 0 || peer == 0)
                     && transport.link(peer) == LinkState::open) static_cast<void>(transport.send(peer, frame));
@@ -616,7 +616,7 @@ core::Result<void> GalacticCheckpointTransfer::receive(MessageTransport& transpo
         return core::Result<void>::failure(transfer_error("unassigned_peer"));
     if (kind == save_cancel_kind) {
         std::string reason;
-        if (!in.text(reason, 256) || !in.bytes.empty()) reason = "malformed_cancellation";
+        if (!in.text(reason, save_refusal_limit) || !in.bytes.empty()) reason = "malformed_cancellation";
         // Only the host can replace a refusal with an explicit New Campaign.
         // Handle it before the retained refusal and never echo it back to the host.
         if (reason == "selection_cleared") {

@@ -130,7 +130,8 @@ struct Group final {
 // before the class split: no category group splits and nothing merges.
 [[nodiscard]] std::vector<Group> classify(std::span<const std::string> choice_types, const TypeIndex& types,
     const CategoryEnum& categories, const GroupDefinition& definition,
-    std::span<const std::pair<std::string, std::string>> category_headers = {}, bool split_by_class = true);
+    std::span<const std::pair<std::string, std::string>> category_headers = {}, bool split_by_class = true,
+    bool require_named_class = false);
 
 // ---- Row packing (GBT-06) -------------------------------------------------------------------------
 

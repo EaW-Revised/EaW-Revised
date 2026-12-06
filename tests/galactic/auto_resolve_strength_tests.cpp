@@ -200,6 +200,21 @@ void land(const GalacticTypeTable& types) {
     input.tech[0].level = 1;
     expect(strength(raid, input, types).gathered.bomber_type == "BombRun", "WAR-16 own-fleet bomber after spawn-tech search");
 }
+// #9636: an admitted force that left the galaxy (script despawn, sale) is skipped, not a refusal; a present force that
+// disagrees with the roster is still refused.
+void vanished_forces(const GalacticTypeTable& types) {
+    auto input = roster(); auto record = conflict();
+    record.forces = {{30, eawr::assets::object_type_crc("Scout"), 2}, {40, eawr::assets::object_type_crc("Carrier"), 3}};
+    input.objects.erase(input.objects.begin() + 1); // 30 despawned
+    input.fleets[1].fleet.members.clear();
+    const auto gathered = gather_auto_resolve_sides(record, input, types);
+    expect(gathered && gathered.value().sides[0].combatants.size() == 1 && gathered.value().sides[0].combatants.front().id == 40,
+        "a force that left the galaxy is skipped and the conflict gathers the rest");
+    expect(auto_resolve_force_vanished(record, input, record.forces[0]) && !auto_resolve_force_vanished(record, input, record.forces[1]),
+        "only the missing force is vanished");
+    input = roster(); input.objects[1].owner = 3;
+    expect(!gather_auto_resolve_sides(record, input, types), "a present force with a different owner is still refused");
+}
 void skipped_forces(const GalacticTypeTable& types) {
     auto input = roster();
     input.planet.base_type = "Base";
@@ -463,7 +478,7 @@ void installed() {
 int case_galactic_auto_resolve_strength_tests(int argc, char**) {
     try {
         if (argc > 1) installed();
-        else { const auto types = synthetic_types(); space(types); land(types); skipped_forces(types); contract_and_workers(types); type_resolution(types); }
+        else { const auto types = synthetic_types(); space(types); land(types); skipped_forces(types); vanished_forces(types); contract_and_workers(types); type_resolution(types); }
     } catch (const std::exception& error) { expect(false, error.what()); }
     return galactic_test::failures ? 1 : 0;
 }

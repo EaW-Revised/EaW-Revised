@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Empire at War Revised
+Comment=Forces of Corruption on the EAWR engine: choose mods and play
+Exec=AppRun
+Icon=eawr
+Categories=Game;StrategyGame;
+Terminal=false

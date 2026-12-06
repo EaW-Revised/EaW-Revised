@@ -38,7 +38,8 @@ public:
         std::string& why, std::uint64_t& visited,
         const std::map<sim::galactic::PlanetId, script::foc::ai::Real>* base_income = nullptr,
         const std::map<std::string, sim::galactic::TypeId, std::less<>>* type_ids = nullptr,
-        std::uint32_t logical_fps = sim::galactic::galactic_frames_per_second) const;
+        std::uint32_t logical_fps = sim::galactic::galactic_frames_per_second,
+        const std::map<sim::galactic::PlanetId, std::string>* planet_types = nullptr) const;
 
 private:
     script::foc::ai::EquationSet equations_;

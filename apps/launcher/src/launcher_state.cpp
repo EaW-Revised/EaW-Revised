@@ -27,7 +27,7 @@ fs::path default_user_data_dir() {
         const DWORD length = GetEnvironmentVariableW(L"APPDATA", value.data(), size);
         if (length > 0 && length < size) {
             value.resize(length);
-            return fs::path(value) / "Godot" / "app_userdata" / path_from_utf8(kViewerProjectName);
+            return fs::path(value) / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
         }
     }
     PWSTR roaming = nullptr;
@@ -37,12 +37,12 @@ fs::path default_user_data_dir() {
     }
     fs::path path(roaming);
     CoTaskMemFree(roaming);
-    return path / "Godot" / "app_userdata" / path_from_utf8(kViewerProjectName);
+    return path / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
 #else
     if (const char* data = std::getenv("XDG_DATA_HOME"); data != nullptr && *data != '\0')
-        return path_from_utf8(data) / "godot" / "app_userdata" / path_from_utf8(kViewerProjectName);
+        return path_from_utf8(data) / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0')
-        return path_from_utf8(home) / ".local" / "share" / "godot" / "app_userdata" / path_from_utf8(kViewerProjectName);
+        return path_from_utf8(home) / ".local" / "share" / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
     return {};
 #endif
 }

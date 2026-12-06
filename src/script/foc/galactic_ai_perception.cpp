@@ -888,7 +888,7 @@ std::optional<Real> GalacticWorld::uncached(const GalacticQueryKey& key, ReadMod
         return (real(bound().synchronized_frame_) - real(at->frame)) * to_single(real(1) / real(setup_.logical_fps));
     }
     if (token == "TYPE.TOKEN") return row->facts.type ? std::optional{real(static_cast<std::int64_t>(row->facts.type))} : std::nullopt;
-    if (token == "TYPE.ISTYPE") { const auto type = parameter_text(key.bindings, "PARAMETER_TYPE"); return type ? std::optional{boolean_value(*type == row->facts.name)} : std::nullopt; }
+    if (token == "TYPE.ISTYPE") { const auto match = type_is_one_of(row->facts.name, key.bindings); return match ? std::optional{boolean_value(*match)} : std::nullopt; }
     if (token == "ISFACTION") { const auto* who = player(row->planet.owner); return who ? std::optional{boolean_value(parameter_matches(key.bindings, "PARAMETER_FACTION", who->faction))} : std::nullopt; }
     if (token == "ISHUMANCONTROLLED") { const auto* who = player(row->planet.owner); return who ? std::optional{boolean_value(who->human)} : std::nullopt; }
     if (token == "BASEINCOME") return row->facts.base_income;

@@ -54,13 +54,19 @@
       "path": "src/skirmish/start.cpp",
       "start": "class Builder final {",
       "end": "\n} // namespace\n",
-      "sha256_lf": "770f90b5eadf94632288d6a49e0a471971b7f57efdc9acb5ed32eca9c411e094"
+      "sha256_lf": "905777357d54d6c38bc307af73a38ae42e4714202bdf7ed6f4cd9a1c98bbaeeb",
+      "reviewer": "Codex",
+      "reason": "Escort placement carries its garrison flag into the tactical unit, matching WU-38/39a; ordinary skirmish starts are unaffected.",
+      "pr": "#9454"
     },
     "src/script/foc/tactical_ai_bindings.cpp#plan_bindings": {
       "path": "src/script/foc/tactical_ai_bindings.cpp",
       "start": "void register_globals(",
       "end": "} // namespace tactical_ai_detail",
-      "sha256_lf": "820a433e566611337080c3d5c01a694a8cc384ff8bf0607bfb85bc1c475d3f4e"
+      "sha256_lf": "ee566c6dc0f5022f49dfa8579e06dfa0a9dfbc4196cca18256775ed3598820c2",
+      "reviewer": "Codex",
+      "reason": "Fatal turn-read guards retain host consistency when Lua errors preserve prior calls; tactical campaign queries follow L-51 and WGA-80; the hull query extraction preserves its result for the health alias.",
+      "pr": "#9522, #9562, #9629"
     },
     "src/script/foc/tactical_ai.cpp#unsupported_plan_calls": {
       "path": "src/script/foc/tactical_ai.cpp",
@@ -72,7 +78,10 @@
       "path": "src/sim/tactical/session_abilities.cpp",
       "start": "std::optional<AbilityState> TacticalSession::Impl::entering_abilities(",
       "end": "std::vector<AbilityStatus> TacticalSession::Impl::ability_statuses(",
-      "sha256_lf": "5a58ceaf8cf979bc81cfb19d02b8784380b2bb6943ec68ae94d8b8f680bee2bb"
+      "sha256_lf": "2829059d47bcee452615a902b8fee43176dc89b9cfeef5ba35451fd409b467a6",
+      "reviewer": "Codex",
+      "reason": "WHE-46 adds a read-only automatic-style ability query for the hero tray; ability entry behavior is unchanged.",
+      "pr": "#9484"
     },
     "src/sim/tactical/session_cmd_abilities.cpp#apply_ability": {
       "path": "src/sim/tactical/session_cmd_abilities.cpp",
@@ -102,7 +111,10 @@
       "path": "src/script/foc/ai_selection.cpp",
       "start": "bool Engine::select_units(",
       "end": "bool Engine::test_target_contrast(",
-      "sha256_lf": "fcb3a089380030b0f89c3c3d1a0746b183551db43fc5d68b6e0c48de4835d1b1"
+      "sha256_lf": "6547f1b1a76126ae2f4d8c2f2f8d37257af8a1012a316e6061d66d66b5c770c7",
+      "reviewer": "Codex",
+      "reason": "PL-26 checks each type’s own unmet need after contrast is met; PL-24 applies variety rejection in proposal order as observed in the debug build.",
+      "pr": "#9472, #9611"
     },
     "src/script/foc/ai_execution.cpp#economy_execution": {
       "path": "src/script/foc/ai_execution.cpp",

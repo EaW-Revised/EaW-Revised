@@ -83,6 +83,8 @@ void collect_heroes(const HeroCollectInput& input, const HeroTrayPolicy& policy,
         const float health = health_of(instance, input.durability);
         const bool automatic = automatic_of(instance);
         if (hero) add(side, {instance.entity_id, instance.entity_id, instance.type_id, instance.owner, health, automatic}, input.squadron_of);
+        // WHE-81: a transport with its own hero head represents itself, not its contents.
+        if (hero && own->transport) continue;
         if (!policy.list_carried_heroes || instance.contained.empty()) continue;
         if (policy.contained_requires_bars && (own == nullptr || !own->contained_bars)) continue;
         walk_riders(instance.contained, [&](const tactical::CarriedObject& rider) {

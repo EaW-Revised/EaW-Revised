@@ -15,7 +15,12 @@
 #include <charconv>
 #include <array>
 #include <set>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "posix_child.hpp"
+#include <unistd.h>
+#endif
 
 namespace eawr::mods_service {
 namespace {
@@ -118,6 +123,7 @@ std::string timed_report(std::string report, std::uint64_t elapsed) {
     report.pop_back();
     return report + ",\"elapsed_ms\":" + std::to_string(elapsed) + '}';
 }
+#ifdef _WIN32
 std::wstring quote(const fs::path& path) {
     // Windows argv escaping, including backslashes before a closing quote.
     std::wstring out = L"\""; unsigned slashes{};
@@ -134,6 +140,11 @@ fs::path helper_path() {
     path.resize(count);
     return fs::path(path).parent_path() / "eawr_loadcheck.exe";
 }
+#else
+fs::path helper_path() { return fs::path(posix_child::own_directory()) / "eawr_loadcheck"; }
+#endif
+// `path` with `suffix` appended to its last name.
+fs::path suffixed(fs::path path, const char* suffix) { path += suffix; return path; }
 std::string error_line(std::uint64_t id, std::string_view code, std::string_view message) {
     return "{\"id\":" + std::to_string(id) + ",\"error\":{\"code\":" + json_quote(code) + ",\"message\":" + json_quote(message)
         + ",\"data\":{\"error_count\":1,\"warning_count\":0,\"diagnostics\":[{\"code\":" + json_quote(code) + ",\"severity\":\"error\",\"count\":1,\"examples\":[" + json_quote(message) + "]}]}}}";
@@ -170,6 +181,7 @@ std::string index_warning(const std::string& report) {
     auto encoded = encode(*parsed);
     return encoded.size() <= kLineLimit - kReportEnvelopeBytes ? encoded : report;
 }
+#ifdef _WIN32
 struct Handle {
     HANDLE value = nullptr;
     ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
@@ -182,13 +194,33 @@ struct Attributes {
     LPPROC_THREAD_ATTRIBUTE_LIST list{};
     ~Attributes() { if (list) DeleteProcThreadAttributeList(list); }
 };
+// What Cancel ends: the helper's job (Windows) or process group (POSIX).
+using JobRef = HANDLE;
+void end_job(JobRef job, unsigned code) { TerminateJobObject(job, code); }
+void release_job(JobRef& job) { if (job) CloseHandle(job); job = nullptr; }
+unsigned long process_id() { return GetCurrentProcessId(); }
+// Installs `from` as `to`, replacing it in one step.
+bool replace_file(const fs::path& from, const fs::path& to) {
+    return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+#else
+using JobRef = pid_t;
+void end_job(JobRef group, unsigned) { posix_child::kill_group(group); }
+void release_job(JobRef& group) { group = 0; }
+unsigned long process_id() { return static_cast<unsigned long>(::getpid()); }
+bool replace_file(const fs::path& from, const fs::path& to) {
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    return !ec;
+}
+#endif
 }
 struct LoadCheck::State {
     std::thread worker;
     std::atomic<bool> running{false}, cancelled{false};
     std::uint64_t request{};
     std::mutex mutex;
-    HANDLE job{};
+    JobRef job{};
     std::string profile_id;
     std::string cached_key;
     fs::file_time_type cached_stamp{};
@@ -198,7 +230,7 @@ struct LoadCheck::State {
 LoadCheck::LoadCheck(Service& s) : state_(std::make_unique<State>()), service_(s) {}
 LoadCheck::~LoadCheck() { stop(); }
 void LoadCheck::stop() {
-    { std::lock_guard lock(state_->mutex); if (state_->running) state_->cancelled = true; if (state_->job) TerminateJobObject(state_->job, 9); }
+    { std::lock_guard lock(state_->mutex); if (state_->running) state_->cancelled = true; if (state_->job) end_job(state_->job, 9); }
     if (state_->worker.joinable()) state_->worker.join();
 }
 void LoadCheck::forget_profile(const std::string_view id) {
@@ -206,7 +238,7 @@ void LoadCheck::forget_profile(const std::string_view id) {
     // Deletion cannot race a completed worker into recreating the marker.
     if (state_->running && state_->profile_id == id) {
         state_->cancelled = true;
-        if (state_->job) TerminateJobObject(state_->job, 9);
+        if (state_->job) end_job(state_->job, 9);
     }
     const auto cache = safe_folder(service_.model.user_data, {"mods", "cache", "loadcheck"});
     std::error_code ec;
@@ -231,12 +263,13 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
         try {
             const auto key = fingerprint(prepared.profile, game, build);
             // The profile snapshot contains the same resolved roots the service showed.
-            scratch = prepared.cache / ("running-" + std::to_string(GetCurrentProcessId()) + ".json");
-            const auto report_path = fs::path(scratch.native() + L".report");
-            const auto marker_path = fs::path(scratch.native() + L".last");
-            files_path = fs::path(scratch.native() + L".files");
+            scratch = prepared.cache / ("running-" + std::to_string(process_id()) + ".json");
+            const auto report_path = suffixed(scratch, ".report");
+            const auto marker_path = suffixed(scratch, ".last");
+            files_path = suffixed(scratch, ".files");
             if (fs::exists(scratch) || fs::exists(report_path) || fs::exists(files_path) || fs::exists(marker_path)) throw std::runtime_error("load check scratch already exists");
             { std::ofstream snapshot(scratch, std::ios::binary); snapshot << mods::profile_to_json(prepared.profile); if (!snapshot) throw std::runtime_error("cannot write profile snapshot"); }
+#ifdef _WIN32
             Handle read, write, sink, job, process, thread;
             SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
             if (!CreatePipe(&read.value, &write.value, &security, 0) || !SetHandleInformation(read.value, HANDLE_FLAG_INHERIT, 0)) throw std::runtime_error("cannot create helper pipe");
@@ -271,11 +304,20 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
                 if (state_->cancelled) TerminateJobObject(job.value, 9); else ResumeThread(thread.value);
             }
             CloseHandle(write.value); write.value = nullptr;
+#else
+            const auto helper = executable.empty() ? helper_path() : executable;
+            const auto started = std::chrono::steady_clock::now();
+            auto child = posix_child::spawn(helper.string(), {scratch.string(), user.string(), report_path.string(), game.string(), key,
+                files_path.string()}, false);
+            { std::lock_guard lock(state_->mutex);
+                state_->job = child.pid;
+                if (state_->cancelled) posix_child::kill_group(child.pid);
+            }
+#endif
             std::string line, report;
-            char bytes[4096]; DWORD got{};
             bool invalid = false;
-            while (ReadFile(read.value, bytes, sizeof(bytes), &got, nullptr) && got) {
-                for (DWORD i = 0; i < got; ++i) {
+            const auto consume = [&](const char* bytes, std::size_t got) {
+                for (std::size_t i = 0; i < got; ++i) {
                     if (bytes[i] != '\n') { if (line.size() < kLineLimit) line += bytes[i]; else invalid = true; continue; }
                     const auto message = mods::steam::parse_json(line);
                     if (!message || message->kind != J::Kind::object) invalid = true;
@@ -287,13 +329,29 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
                     } else invalid = true;
                     line.clear();
                 }
+            };
+            char bytes[4096];
+#ifdef _WIN32
+            DWORD got{};
+            while (ReadFile(read.value, bytes, sizeof(bytes), &got, nullptr) && got) {
+                consume(bytes, got);
                 if (invalid) { TerminateJobObject(job.value, 3); break; }
             }
             WaitForSingleObject(process.value, INFINITE);
             const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - started).count());
             DWORD exit{}; GetExitCodeProcess(process.value, &exit);
-            { std::lock_guard lock(state_->mutex); if (state_->job) CloseHandle(state_->job); state_->job = nullptr; }
+#else
+            while (const auto got = posix_child::read_some(child.output, bytes, sizeof(bytes))) {
+                consume(bytes, got);
+                if (invalid) { posix_child::kill_group(child.pid); break; }
+            }
+            posix_child::close_fd(child.output);
+            const int exit = posix_child::wait_exit(child.pid);
+            const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count());
+#endif
+            { std::lock_guard lock(state_->mutex); release_job(state_->job); }
             if (state_->cancelled) response = error_line(id, kCancelled, "load check cancelled");
             else if (exit != 0 || invalid || !line.empty() || report.empty()) throw std::runtime_error("load check helper failed or returned an invalid report");
             else {
@@ -312,7 +370,7 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
                         if (!mods::read_file_index(index_stream, key)) throw std::runtime_error("invalid file index from helper");
                         index_stream.close();
                         if (fs::is_symlink(fs::symlink_status(files_cache))) throw std::runtime_error("unsafe file index cache");
-                        if (!MoveFileExW(files_path.c_str(), files_cache.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                        if (!replace_file(files_path, files_cache))
                             throw std::runtime_error("cannot install file index cache");
                         installed_index = true;
                     }
@@ -325,23 +383,23 @@ std::optional<Reply> LoadCheck::start(std::uint64_t id, const J& params) {
                 if (fs::is_symlink(fs::symlink_status(cache))) throw std::runtime_error("unsafe cache file");
                 // The helper's report file is private scratch; install the validated stdout report atomically.
                 { std::ofstream file(report_path, std::ios::binary | std::ios::trunc); file << report; if (!file) throw std::runtime_error("cannot cache report"); }
-                if (!MoveFileExW(report_path.c_str(), cache.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) throw std::runtime_error("cannot install cached report");
+                if (!replace_file(report_path, cache)) throw std::runtime_error("cannot install cached report");
                 const auto marker = history_path(prepared.cache, prepared.profile.id);
                 if (fs::is_symlink(fs::symlink_status(marker))) throw std::runtime_error("unsafe history file");
                 { std::ofstream file(marker_path, std::ios::binary | std::ios::trunc);
                   file << "{\"version\":1,\"chain_fingerprint\":" << json_quote(key) << ",\"elapsed_ms\":" << elapsed << '}';
                   if (!file) throw std::runtime_error("cannot cache history"); }
-                if (!MoveFileExW(marker_path.c_str(), marker.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                if (!replace_file(marker_path, marker))
                     throw std::runtime_error("cannot install load check history");
                 response = "{\"id\":" + std::to_string(id) + ",\"result\":{\"report\":" + report + "}}";
                 state_->running = false;
             }
             std::error_code ec; fs::remove(report_path, ec);
         } catch (const std::exception& e) {
-            { std::lock_guard lock(state_->mutex); if (state_->job) CloseHandle(state_->job); state_->job = nullptr; }
+            { std::lock_guard lock(state_->mutex); release_job(state_->job); }
             response = error_line(id, state_->cancelled ? kCancelled : kInternalError, state_->cancelled ? "load check cancelled" : e.what());
         }
-        if (!scratch.empty()) { std::error_code ec; fs::remove(scratch, ec); fs::remove(fs::path(scratch.native() + L".report"), ec); fs::remove(fs::path(scratch.native() + L".last"), ec); }
+        if (!scratch.empty()) { std::error_code ec; fs::remove(scratch, ec); fs::remove(suffixed(scratch, ".report"), ec); fs::remove(suffixed(scratch, ".last"), ec); }
         { std::lock_guard lock(state_->mutex);
             if (state_->cancelled) response = error_line(id, kCancelled, "load check cancelled");
             { std::error_code ec; if (!files_path.empty()) fs::remove(files_path, ec); }
@@ -388,7 +446,7 @@ Reply LoadCheck::cancel(const J& params) {
     const bool active = state_->running && state_->request == *request;
     if (active) {
         state_->cancelled = true;
-        if (state_->job) TerminateJobObject(state_->job, 9);
+        if (state_->job) end_job(state_->job, 9);
     }
     return Reply::ok(active ? "{\"cancelled\":true}" : "{\"cancelled\":false}");
 }

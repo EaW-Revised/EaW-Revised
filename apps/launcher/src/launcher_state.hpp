@@ -10,6 +10,13 @@ namespace eawr::launcher {
 
 // config/name of apps/viewer/project/project.godot; Godot's per-project user folder is named after it.
 inline constexpr const char* kViewerProjectName = "EAWR Viewer";
+// Godot's own folder under APPDATA (Windows) or XDG_DATA_HOME (POSIX), as its get_data_path() names it there. The
+// launcher's user data and an extra instance's seeded settings (instance_viewer_dir) both sit below it.
+#ifdef _WIN32
+inline constexpr const char* kGodotDataFolder = "Godot";
+#else
+inline constexpr const char* kGodotDataFolder = "godot";
+#endif
 
 // %APPDATA%\Godot\app_userdata\EAWR Viewer; on Linux, $XDG_DATA_HOME/godot/app_userdata/EAWR Viewer
 // (else ~/.local/share/godot/app_userdata/EAWR Viewer). Empty if no data folder can be found.

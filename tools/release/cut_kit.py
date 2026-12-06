@@ -361,7 +361,7 @@ def collect_linux_viewer(leg, work, commit, meta, meta_path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sha')
-    parser.add_argument('--release-tag', metavar='vX.Y.Z[-rcN]',
+    parser.add_argument('--release-tag', metavar='vX.Y.Z[-rcN|-preview.N]',
                         help='cut the release package: the annotated tag (signing optional) must point at --sha (default: the tag\'s commit), '
                              'the label is the release version, and --layer is the reviewed Revised layer')
     parser.add_argument('--layer', type=Path, help='release only: the reviewed Revised layer directory')
@@ -447,7 +447,7 @@ def main(argv=None):
             if release['tag_commit'] != base:
                 raise ValueError(f"{args.release_tag} points at {release['tag_commit'][:12]}, not at --sha {base[:12]}")
             release.update(version=version, public=True)
-            args.label = release_version.tag_label(args.release_tag, version)  # the version, or version-rcN
+            args.label = release_version.tag_label(args.release_tag, version)  # the version or numbered prerelease
             args.pin = Path(scratch.name) / 'launcher-pin.json'  # the tagged commit's own pin: the overlay changes nothing
             args.pin.write_bytes(subprocess.run(['git', '-C', str(ROOT), 'show', f'{base}:config/launcher-pin.json'],
                                                 check=True, capture_output=True).stdout)
@@ -541,6 +541,7 @@ def main(argv=None):
         if args.cross_host:
             cmd = [sys.executable, str(ROOT / 'tools/offload/linux_cross_build.py'), '--ref', commit, '--kit',
                    '--no-test', '--host', args.cross_host, '--package-on-host', str(cfg), '--out', str(build)]
+            cmd += ['--via', 'sched', '--sched-purpose', 'owner-kit']
             if args.admission_cap_minutes is not None:
                 cmd += ['--admission-cap-minutes', str(args.admission_cap_minutes)]
             if args.priority_reason:

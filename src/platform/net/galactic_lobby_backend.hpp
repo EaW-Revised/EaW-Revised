@@ -60,6 +60,7 @@ using GalacticLobbyLoader = std::function<core::Result<GalacticLobbyContent>()>;
 // refuses with a typed diagnostic instead of starting.
 class GalacticLobbyBackend {
 public:
+    using RestoreThreadLauncher = void (*)(std::function<void()>);
     using AdapterFactory = std::function<core::Result<std::unique_ptr<net::SessionAdapter>>(
         const net::SetupOffer&, const campaign::MpAgreement&)>;
 
@@ -79,6 +80,7 @@ public:
     // The multiplayer and eligible co-op campaigns, in tab order from the local data.
     [[nodiscard]] const std::vector<sim::galactic::MpLobbyCampaign>& campaigns() const;
     [[nodiscard]] std::optional<core::Diagnostic> load_error() const;
+    void set_restore_thread_launcher(RestoreThreadLauncher launch) { launch_restore_thread_ = launch; }
     void set_adapter_factory(AdapterFactory factory) { adapter_factory_ = std::move(factory); }
     void set_mounted_mods(std::vector<std::uint8_t> value) { mounted_mods_ = std::move(value); }
     // The host's staging dialog: how many player rows it draws (0: not known yet, no limit). A room never plans more human rows than
@@ -168,7 +170,8 @@ public:
     // Any thread. The pump on the lobby thread starts the transfer from it.
     void stage_early_offer(EarlyOffer);
     // The restore ended without a selection (refused, cancelled, room changed): the transfer started from the early offer stops.
-    void abandon_early_offer();
+    // `cause` (a refusal text) goes to the guests as the reason; empty = the host cleared the selection (selection_cleared).
+    void abandon_early_offer(std::string cause = {});
     [[nodiscard]] core::Result<void> commit_checkpoint(PreparedCheckpoint, const net::LobbySnapshot&);
     // #7878: whether two snapshots are the same room for a saved-campaign restore: the room, host, game settings and the seat
     // bindings (peer, seat, player, slot). The revision, readiness, display-only mod description and chat cursor change while a
@@ -237,6 +240,8 @@ private:
     mutable std::atomic<bool> ready_{};
     mutable bool loading_started_{};
     std::atomic<bool> prefetching_{};
+    static void launch_restore_thread(std::function<void()> work);
+    RestoreThreadLauncher launch_restore_thread_{launch_restore_thread};
     AdapterFactory adapter_factory_;
     std::vector<std::uint8_t> mounted_mods_;
     std::atomic<std::size_t> dialog_rows_{0};
@@ -278,6 +283,7 @@ private:
     std::optional<ResumeSelection> resume_;
     std::uint64_t selection_epoch_{};
     bool cancel_transfer_{};
+    std::string cancel_cause_;                        // lobby thread: the refusal the next cancel tells the guests
     std::shared_ptr<std::atomic<std::uint32_t>> restore_step_{std::make_shared<std::atomic<std::uint32_t>>(0)};
     bool progress_installed_{};                       // lobby thread
     std::optional<EarlyOffer> early_;                 // guarded by mutex_

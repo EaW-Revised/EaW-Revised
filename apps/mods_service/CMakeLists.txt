@@ -36,6 +36,9 @@ if(WIN32)
     target_compile_definitions(eawr_mods_service PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_sources(eawr_mods_service PRIVATE "${PROJECT_SOURCE_DIR}/apps/launcher/src/win_registry.cpp")
     target_link_libraries(eawr_mods_service PRIVATE shell32 advapi32 ole32 uuid)
+else()
+    # The helper processes (eawr_loadcheck) on a POSIX system: process groups instead of job objects.
+    target_sources(eawr_mods_service PRIVATE src/posix_child.cpp)
 endif()
 include("${PROJECT_SOURCE_DIR}/cmake/EawrMsvcRuntime.cmake")
 set_target_properties(eawr_mods_service PROPERTIES

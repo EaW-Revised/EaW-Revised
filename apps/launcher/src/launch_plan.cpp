@@ -1,10 +1,29 @@
 #include "launch_plan.hpp"
+#ifndef _WIN32
+#include "posix_platform.hpp"
+#endif
 
 #include <algorithm>
 #include <iterator>
 #include <string_view>
 
 namespace eawr::launcher {
+
+std::wstring path_argument(const fs::path& path) {
+#ifdef _WIN32
+    return path.wstring();
+#else
+    return wide_from_utf8(path.native());
+#endif
+}
+
+fs::path path_from_argument(const std::wstring& text) {
+#ifdef _WIN32
+    return fs::path(text);
+#else
+    return fs::path(utf8_from_wide(text));
+#endif
+}
 
 namespace {
 
@@ -63,40 +82,52 @@ bool player_start_requested(const std::vector<std::wstring>& extra) {
 }
 
 std::vector<std::wstring> godot_arguments(const LaunchInputs& inputs) {
-    std::vector<std::wstring> args = {L"--path", inputs.project.wstring()};
+    std::vector<std::wstring> args = {L"--path", path_argument(inputs.project)};
     if (inputs.safe_render_thread.has_value()) args.insert(args.end(), {L"--render-thread", *inputs.safe_render_thread ? L"safe" : L"separate"});
     else if (inputs.render_thread) args.insert(args.end(), {L"--render-thread", *inputs.render_thread});
     if (inputs.quit_after) {
         args.push_back(L"--quit-after");
         args.push_back(std::to_wstring(*inputs.quit_after));
     }
-    args.insert(args.end(), {L"--", L"--eawr-game-root", inputs.game_root.wstring(), L"--eawr-front-end"});
+    args.insert(args.end(), {L"--", L"--eawr-game-root", path_argument(inputs.game_root), L"--eawr-front-end"});
     if (player_start_requested(inputs.extra)) args.push_back(L"--eawr-launcher-start");
     if (inputs.allow_unknown_build) args.push_back(L"--eawr-allow-unknown-build");
     if (inputs.engine_unverified) args.push_back(L"--eawr-engine-unverified");
     if (inputs.skip_intros) args.push_back(L"--eawr-skip-intros");
     if (inputs.no_fog) args.push_back(L"--eawr-no-fog");
-    args.insert(args.end(), {L"--eawr-report", inputs.report.wstring()});
+    args.insert(args.end(), {L"--eawr-report", path_argument(inputs.report)});
     if (inputs.depth_prepass_off) args.insert(args.end(), {L"--eawr-depth-prepass", L"off"});
-    if (inputs.mod_profile) args.insert(args.end(), {L"--eawr-mod-profile", inputs.mod_profile->wstring()});
+    if (inputs.mod_profile) args.insert(args.end(), {L"--eawr-mod-profile", path_argument(*inputs.mod_profile)});
     std::error_code names_error;
     if (inputs.mod_names_file && fs::is_regular_file(*inputs.mod_names_file, names_error))
-        args.insert(args.end(), {L"--eawr-mod-names-file", inputs.mod_names_file->wstring()});
-    if (inputs.save_dir) args.insert(args.end(), {L"--eawr-save-dir", inputs.save_dir->wstring()});
-    if (inputs.digest_cache) args.insert(args.end(), {L"--eawr-digest-cache", inputs.digest_cache->wstring()});
-    if (inputs.font_cache) args.insert(args.end(), {L"--eawr-font-cache", inputs.font_cache->wstring()});
+        args.insert(args.end(), {L"--eawr-mod-names-file", path_argument(*inputs.mod_names_file)});
+    if (inputs.save_dir) args.insert(args.end(), {L"--eawr-save-dir", path_argument(*inputs.save_dir)});
+    if (inputs.digest_cache) args.insert(args.end(), {L"--eawr-digest-cache", path_argument(*inputs.digest_cache)});
+    if (inputs.font_cache) args.insert(args.end(), {L"--eawr-font-cache", path_argument(*inputs.font_cache)});
     if (inputs.lan_game_port) args.insert(args.end(), {L"--eawr-lan-game-port", std::to_wstring(*inputs.lan_game_port)});
     args.insert(args.end(), inputs.extra.begin(), inputs.extra.end());
     return args;
 }
 
 std::vector<std::wstring> mods_arguments(const fs::path& kit, const fs::path& godot,
-                                         const fs::path& project, const fs::path& game_root, const fs::path& next_action) {
-    return {L"--path", (kit / "launcher").wstring(), L"--", L"--eawr-mods-service",
-            (kit / "eawr_mods_service.exe").wstring(), L"--eawr-godot", godot.wstring(),
-            L"--eawr-game-project", project.wstring(), L"--eawr-game-root", game_root.wstring(),
-            L"--eawr-launch-loop", next_action.wstring(),
-            L"--eawr-launch-loop-stay-open", (next_action.parent_path() / "game-running.json").wstring()};
+                                         const fs::path& project, const fs::path& game_root, const fs::path& next_action,
+                                         bool self_check) {
+    std::vector<std::wstring> args = {L"--path", path_argument(kit / "launcher"), L"--", L"--eawr-mods-service",
+            path_argument(kit / kModsServiceName), L"--eawr-godot", path_argument(godot),
+            L"--eawr-game-project", path_argument(project), L"--eawr-game-root", path_argument(game_root),
+            L"--eawr-launch-loop", path_argument(next_action),
+            L"--eawr-launch-loop-stay-open", path_argument(next_action.parent_path() / "game-running.json")};
+    if (self_check) {
+#ifdef _WIN32
+        args.insert(args.begin(), {L"--log-file", L"NUL"});
+#else
+        args.insert(args.begin(), {L"--log-file", L"/dev/null"});
+#endif
+        args.insert(args.begin(), L"--headless");
+        args.insert(args.begin() + 1, {L"--script", L"res://src/updater/self_check.gd"});
+        args.push_back(L"--eawr-self-check");
+    }
+    return args;
 }
 
 std::wstring quote_command_line(const std::wstring& program, const std::vector<std::wstring>& args) {

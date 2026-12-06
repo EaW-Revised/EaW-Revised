@@ -2405,6 +2405,7 @@ void story_world_reads(const std::filesystem::path& root) {
     write(data / "xml" / "ai" / "perceptualequations" / "probe.xml", "<?xml version=\"1.0\" ?>\n<Equations>\n"
         "\t<Probe_Wealthy>\n\t\tVariable_Target.BaseIncome > 0.5\n\t</Probe_Wealthy>\n"
         "\t<Probe_Surface>\n\t\tVariable_Target.IsSurfaceAccessible\n\t</Probe_Surface>\n"
+        "\t<Probe_Type>\n\t\tVariable_Target.Type.IsType {Parameter_Type = \"Other\", Parameter_Type = \"Probe_Planet\"}\n\t</Probe_Type>\n"
         "\t<Probe_Age>\n\t\tGame.Age\n\t</Probe_Age>\n"
         "\t<Probe_MaxStarbase>\n\t\tVariable_Target.MaxStarbaseLevelUnnormalized\n\t</Probe_MaxStarbase>\n"
         // WGA-288: the player's own original identities, a requested count, a complete-only flag and a type nothing carries.
@@ -2420,6 +2421,7 @@ void story_world_reads(const std::filesystem::path& root) {
     players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
     players.players[1].neutral = true;
     players.types = {{"Probe_Ship", 70}};
+    players.planets = {{"Probe_Planet", ids[0]}, {"Other_Planet", ids[1]}};
     players.type_combat_ratings.emplace(70, Number(125));
     // Planet type identities: two planets of one authored type, the third of another (the identities Find_Object_Type answers).
     players.planet_types.emplace(ids[0], std::pair<std::string, gc::TypeId>{"Probe_Planet", 91});
@@ -2466,6 +2468,8 @@ function main()
     Wealthy = EvaluatePerception("Probe_Wealthy", owner, planets[1])
     Poor = EvaluatePerception("Probe_Wealthy", owner, planets[2])
     ViaShip = EvaluatePerception("Probe_Wealthy", owner, ship)
+    TypeMatch = EvaluatePerception("Probe_Type", owner, planets[1])
+    TypeMiss = EvaluatePerception("Probe_Type", owner, planets[2])
     SurfaceFails = not pcall(EvaluatePerception, "Probe_Surface", owner, planets[1])
     NoIncomeFails = not pcall(EvaluatePerception, "Probe_Wealthy", owner, planets[3])
     DestroyedFails = not pcall(planets[1].Is_Planet_Destroyed)
@@ -2516,6 +2520,8 @@ end
         expect(integer_global(run, "Rating") == 125, "Get_Combat_Rating answers the type's combat power metric (GA-12)");
         expect(integer_global(run, "Wealthy") == 1 && integer_global(run, "Poor") == 0 && integer_global(run, "ViaShip") == 1,
             "EvaluatePerception reads the campaign's base income for a planet, and for a unit its planet (GA-13)");
+        expect(integer_global(run, "TypeMatch") == 1 && integer_global(run, "TypeMiss") == 0,
+            "Type.IsType matches a later authored type and rejects an absent type (WGA-511)");
         expect(flag_global(run, "SurfaceFails") && flag_global(run, "NoIncomeFails") && flag_global(run, "DestroyedFails"),
             "a lookup the completed world cannot answer is a script error, never a made-up number (GA-11, GA-13)");
         const auto has_error = take(run.scripts.read_global(run.instance, "HasError"));

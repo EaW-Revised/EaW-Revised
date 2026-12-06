@@ -2,6 +2,7 @@
 
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/tooltip_panel.hpp"
+#include "eawr/presentation/ui/world_ui.hpp"
 
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
@@ -164,7 +165,7 @@ void EawrUnitCards::show_units(const model::CardLayout& layout, const std::span<
         const auto& previous = cards_[index++];
         if (previous.slot != card.slot || previous.type != units[card.unit].type
             || previous.count != card.count || previous.stacked != card.stacked
-            || previous.health_level != card.health_level || previous.shield != card.shield
+            || previous.health_level != card.health_level || previous.shield != card.shield || previous.energy != card.energy
             || previous.price || !previous.room || previous.disabled || previous.build_frames
             || !previous.disabled_reason.empty() || previous.pad || previous.cooldown_progress != 1.0) same = false;
     }
@@ -175,6 +176,7 @@ void EawrUnitCards::show_units(const model::CardLayout& layout, const std::span<
     for (const auto& card : layout.cards) {
         if (card.unit >= units.size()) continue;
         cards.push_back({card.slot, units[card.unit].type, card.count, card.stacked, card.health_level, card.shield, {}});
+        cards.back().energy = card.energy;
     }
     show(std::move(cards), layout.borders);
 }
@@ -183,7 +185,7 @@ void EawrUnitCards::show(std::vector<Card> cards, std::vector<model::CardBorder>
     if (!cards.empty() && cards.front().price) ++build_card_batches_;
     const auto same_card = [](const Card& a, const Card& b) {
         return a.slot == b.slot && a.type == b.type && a.count == b.count && a.stacked == b.stacked
-            && a.health_level == b.health_level && a.shield == b.shield && a.price == b.price && a.room == b.room
+            && a.health_level == b.health_level && a.shield == b.shield && a.energy == b.energy && a.price == b.price && a.room == b.room
             && a.pad == b.pad && a.cooldown_progress == b.cooldown_progress
             && a.build_frames == b.build_frames
             && a.disabled == b.disabled && a.disabled_reason == b.disabled_reason;
@@ -779,6 +781,20 @@ void EawrUnitCards::_draw() {
             const std::int32_t levels = std::max(1, look.shield->max_level);
             const auto level = static_cast<std::int32_t>(std::ceil(static_cast<float>(levels) * static_cast<float>(*card.shield)));
             draw_bar(*look.shield, level, *card.shield);
+        }
+        if (look.health && card.energy && !look.health->back.empty()) {
+            const auto& health = *look.health;
+            const auto back = setup_.texture(health.back[std::min<std::size_t>(health.back.size() - 1, health.max_level)]);
+            if (back.is_valid()) {
+                const assets::Vec2f centre{health.origin.x + health.offset.x,
+                    health.origin.y + health.offset.y + back->get_size().y * health.scale};
+                const Rect2 rect = aligned_bar(screen(centred(centre, back->get_size(), health.scale)));
+                draw_texture_rect(back, rect, false);
+                Rect2 fill = rect;
+                fill.size.x *= static_cast<float>(std::clamp(*card.energy, 0.0, 1.0));
+                constexpr auto tint = model::energy_bar_colour;
+                draw_rect(fill, Color(tint[0] / 255.0F, tint[1] / 255.0F, tint[2] / 255.0F));
+            }
         }
     }
 }

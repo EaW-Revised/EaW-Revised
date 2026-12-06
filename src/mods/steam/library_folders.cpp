@@ -55,7 +55,14 @@ std::vector<fs::path> library_folders_from_vdf(std::string_view text) {
 void add_library(std::vector<fs::path>& libraries, fs::path path) {
     if (path.empty()) return;
     for (const fs::path& existing : libraries) {
+#ifdef _WIN32
         if (lower_ascii(path_to_utf8(existing.lexically_normal())) == lower_ascii(path_to_utf8(path.lexically_normal()))) return;
+#else
+        if (existing.lexically_normal() == path.lexically_normal()) return;
+#endif
+        // Two spellings of one folder (a link, such as Linux Steam's ~/.steam/steam): one library.
+        std::error_code error;
+        if (fs::equivalent(existing, path, error) && !error) return;
     }
     libraries.push_back(std::move(path));
 }
@@ -67,6 +74,23 @@ void add_steam_libraries(const fs::path& steam_root, std::vector<fs::path>& libr
         if (!text) continue;
         for (fs::path& library : library_folders_from_vdf(*text)) add_library(libraries, std::move(library));
     }
+}
+
+std::vector<fs::path> home_steam_roots(const fs::path& home) {
+    std::vector<fs::path> roots, seen;
+    if (home.empty()) return roots;
+    const fs::path flatpak = home / ".var" / "app" / "com.valvesoftware.Steam";
+    for (const auto& candidate : {home / ".steam" / "steam", home / ".local" / "share" / "Steam",
+             flatpak / ".local" / "share" / "Steam", flatpak / "data" / "Steam",
+             home / "snap" / "steam" / "common" / ".local" / "share" / "Steam"}) {
+        std::error_code error;
+        if (!fs::is_directory(candidate, error)) continue;
+        const auto real = fs::weakly_canonical(candidate, error); // the folder exists: its full real path
+        if (error || std::find(seen.begin(), seen.end(), real) != seen.end()) continue;
+        seen.push_back(real);
+        roots.push_back(real); // the spelling Steam writes into libraryfolders.vdf
+    }
+    return roots;
 }
 
 } // namespace eawr::mods::steam

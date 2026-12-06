@@ -636,16 +636,22 @@ void time_till_dead_bindings() {
     auto& tracked = world.view->units.front();
     tracked.damage_rate = state.damage_rate;
     tracked.time_till_dead = time;
+    tracked.hull = units(4500);
+    tracked.max_hull = units(9000);
     auto untracked = tracked;
     untracked.id = 11;
     untracked.damage_rate = {};
     untracked.time_till_dead.reset();
+    untracked.hull.reset();
+    untracked.max_hull.reset();
     world.view->units.push_back(untracked);
     auth::ModuleManifest manifest;
-    expect(manifest.add("DAMAGE.LUA", "function Check(a, b)\n"
+    expect(manifest.add("DAMAGE.LUA", "function Check(a, b, dead)\n"
         "  tracked_time = a.Get_Time_Till_Dead(); tracked_rate = a.Get_Rate_Of_Damage_Taken()\n"
         "  idle_time = b.Get_Time_Till_Dead(); idle_rate = b.Get_Rate_Of_Damage_Taken()\n"
         "  flees = tracked_time < 20\n"
+        "  health = a.Get_Health(); hull = a.Get_Hull(); extra = a.Get_Health('ignored')\n"
+        "  no_durability = b.Get_Health(); dead_is_nil = dead.Get_Health() == nil\n"
         "end\n").has_value(), "DT-04: binding fixture loads");
     auth::SessionConfig config;
     config.tick_duration = {1, 30};
@@ -653,13 +659,15 @@ void time_till_dead_bindings() {
     if (!scripts) { expect(false, "DT-04: scheduler starts"); return; }
     std::vector<eawr::core::Diagnostic> errors;
     foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+    foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), world.host, errors);
     expect(errors.empty() && scripts.value().create_instance(1, "DAMAGE.LUA").has_value(), "DT-04: bindings register");
     auth::ScriptEvent event;
     event.key = {1, auth::first_simulation_producer, 1, 0};
     event.target = 1;
     event.kind = auth::ScriptEvent::Kind::call;
     event.name = "Check";
-    event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 11}}};
+    event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 11}},
+        auth::Value{auth::Handle{foc::handle_game_object, 9999}}};
     expect(scripts.value().submit_event(std::move(event)).has_value(), "DT-04: call queues");
     const eawr::platform::ThreadWorkerAdapter executor(1);
     auto report = scripts.value().service(executor);
@@ -675,6 +683,12 @@ void time_till_dead_bindings() {
     expect(tracked_time && *tracked_time > 16.6 && *tracked_time < 16.7, "WTA-32: Get_Time_Till_Dead answers about 16.7 s");
     expect(number("tracked_rate") == 300.0, "WTA-32: Get_Rate_Of_Damage_Taken answers the tracked rate");
     expect(number("idle_time") == 1e18 && number("idle_rate") == 0.0, "WTA-32: an untracked or undamaged unit answers 10^18 and 0");
+    expect(number("health") == 0.5 && number("hull") == number("health") && number("extra") == number("health"),
+        "Get_Health aliases Get_Hull for damaged objects and ignores extra arguments");
+    expect(number("no_durability") == 1.0, "Get_Health preserves Get_Hull's no-durability result");
+    const auto dead = scripts.value().read_global(1, "dead_is_nil");
+    expect(dead && dead.value() && std::get_if<bool>(&dead.value()->data) && std::get<bool>(dead.value()->data),
+        "Get_Health answers nil for a dead object");
     const auto flees = scripts.value().read_global(1, "flees");
     expect(flees && flees.value() && std::get_if<bool>(&flees.value()->data) != nullptr
         && std::get<bool>(flees.value()->data), "WTA-36: the time test of Default_Unit_Damaged fires");

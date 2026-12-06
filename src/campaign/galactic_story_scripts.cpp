@@ -486,12 +486,15 @@ void add_galactic_despawn_rule(GalacticWorldImmediateRules& rules) {
 }
 
 void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, std::shared_ptr<const GalacticObjectQueryCatalog> shared_catalog,
-    const sim::PartitionExecutor& executor, std::shared_ptr<const GalacticObjectPerception> perception, std::uint32_t logical_fps) {
+    const sim::PartitionExecutor& executor, std::shared_ptr<const GalacticObjectPerception> perception, std::uint32_t logical_fps,
+    std::vector<std::pair<std::string, sim::galactic::PlanetId>> planets) {
     using Values = core::Result<auth::ValueList>;
     if (perception) {
         // GOL-17: the equation's value from the completed world. A name, player or lookup it cannot answer is a script error
         // of the asking thread, never a made-up number.
-        rules.queries.emplace("galactic.perception", [perception = std::move(perception), shared_catalog, logical_fps](const GalacticWorldBatch& batch,
+        std::map<sim::galactic::PlanetId, std::string> planet_types;
+        for (const auto& [name, id] : planets) planet_types.emplace(id, upper_text(name));
+        rules.queries.emplace("galactic.perception", [perception = std::move(perception), shared_catalog, logical_fps, planet_types = std::move(planet_types)](const GalacticWorldBatch& batch,
                                                                                            const auth::ValueList& args) -> Values {
             const auto* name = args.empty() ? nullptr : std::get_if<std::string>(&args[0].data);
             const auto* player = args.size() < 2 ? nullptr : std::get_if<auth::Handle>(&args[1].data);
@@ -514,7 +517,7 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, std::sh
             std::string why;
             std::uint64_t visited = 0;
             const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
-                batch.world().setup().seed, why, visited, nullptr, &shared_catalog->names, logical_fps);
+                batch.world().setup().seed, why, visited, nullptr, &shared_catalog->names, logical_fps, &planet_types);
             batch.note_query_work(visited * auth::host_record_visit_units);
             if (!value) {
                 auto error = problem("EvaluatePerception(" + *name + "): " + why);
@@ -1637,8 +1640,11 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
             const auto [at, inserted] = type_ids.try_emplace(upper_text(name), id);
             if (!inserted && id < at->second) at->second = id;
         }
+    std::map<sim::galactic::PlanetId, std::string> planet_types;
+    for (const auto& [name, id] : players.planets) planet_types.emplace(id, upper_text(name));
     return scheduler.register_binding("EvaluatePerception", [reader, handle_at, perception = players.perception,
-            incomes = players.planet_base_income, seed = players.seed, logical_fps = players.logical_fps, type_ids = std::move(type_ids)](auth::BindingContext&, const auth::ValueList& args) -> Values {
+            incomes = players.planet_base_income, seed = players.seed, logical_fps = players.logical_fps,
+            type_ids = std::move(type_ids), planet_types = std::move(planet_types)](auth::BindingContext&, const auth::ValueList& args) -> Values {
         const auto* name = args.empty() ? nullptr : std::get_if<std::string>(&args[0].data);
         const auto* player = handle_at(args, 1, script::foc::handle_player);
         if (!name || !player) return Values::failure(problem("EvaluatePerception expects a name and a player"));
@@ -1661,7 +1667,7 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         std::string why;
         std::uint64_t visited = 0;
         const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
-            seed, why, visited, &incomes, &type_ids, logical_fps);
+            seed, why, visited, &incomes, &type_ids, logical_fps, &planet_types);
         if (!value) {
             auto error = problem("EvaluatePerception(" + *name + "): " + why);
             error.code = std::string(auth::codes::unsupported_api);

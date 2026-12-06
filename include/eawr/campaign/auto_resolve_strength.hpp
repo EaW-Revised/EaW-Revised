@@ -98,6 +98,11 @@ struct AutoResolveStrength {
 // WAR-27: winning gathered-side index for the initiate-time space shortcut.
 [[nodiscard]] std::optional<std::size_t> auto_resolve_space_shortcut(const AutoResolveStrength& strength) noexcept;
 
+// #9636: an admitted force whose object, fleet and base have all left the galaxy since admission (a script despawn, a sale)
+// counts as already gone: it is skipped when the sides are gathered and reported as despawned, not as a casualty, and the
+// conflict resolves with the rest. A force that still exists but disagrees with its roster entry stays a refusal.
+[[nodiscard]] bool auto_resolve_force_vanished(
+    const ConflictRecord& conflict, const AutoResolveRoster& roster, const ConflictForce& force);
 // Every supplied FT-08 force must be gathered. WAR-13/14 do not establish that forces
 // is mandatory/exhaustive: reverse membership is the unresolved conflict-to-roster adapter seam.
 [[nodiscard]] core::Result<AutoResolveSides> gather_auto_resolve_sides(

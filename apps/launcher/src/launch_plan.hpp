@@ -11,6 +11,13 @@
 
 namespace eawr::launcher {
 
+// The mod manager's service beside the launcher in the kit.
+#ifdef _WIN32
+inline constexpr const char* kModsServiceName = "eawr_mods_service.exe";
+#else
+inline constexpr const char* kModsServiceName = "eawr_mods_service";
+#endif
+
 struct LaunchInputs {
     fs::path project;              // the Godot project folder (contains project.godot)
     fs::path game_root;
@@ -32,6 +39,12 @@ struct LaunchInputs {
     std::vector<std::wstring> extra; // appended after the viewer arguments (after "--")
 };
 
+// A path as a command-line argument of the launcher and its children, and back. Windows: the path's own wide text. POSIX:
+// the native bytes (UTF-8) as code points, never fs::path's wide conversions, which go through the C locale there and
+// throw on any non-ASCII character.
+[[nodiscard]] std::wstring path_argument(const fs::path& path);
+[[nodiscard]] fs::path path_from_argument(const std::wstring& text);
+
 [[nodiscard]] bool evidence_requested(const std::vector<std::wstring>& extra);
 
 // Whether the start is a player's view and carries --eawr-launcher-start: no evidence switch (above) and no
@@ -43,7 +56,7 @@ struct LaunchInputs {
 
 [[nodiscard]] std::vector<std::wstring> mods_arguments(const fs::path& kit, const fs::path& godot,
                                                         const fs::path& project, const fs::path& game_root,
-                                                        const fs::path& next_action);
+                                                        const fs::path& next_action, bool self_check = false);
 
 // One CreateProcess command line that CommandLineToArgvW / the MSVC CRT parse back into
 // program + args exactly (spaces, quotes and trailing backslashes included).

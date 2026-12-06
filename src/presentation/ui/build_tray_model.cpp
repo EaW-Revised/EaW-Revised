@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <numeric>
 #include <utility>
 
@@ -62,16 +63,23 @@ ClassFacts find_class(const TypeIndex& index, const std::string_view name, const
 // GBT-05: the header of a class group. The mod's class text often reads "Class: Droid" (the card's line); the header
 // keeps what follows the first colon, language-independent punctuation, so no word of any language is known to the
 // code. A class whose text the mod lacks shows its key. Empty: the type has no class.
-std::string class_label(const ClassFacts& facts) {
+std::string class_label(const ClassFacts& facts, const bool require_named_class) {
     if (facts.key.empty()) return {};
+    if (require_named_class && (facts.text.empty() || equal(facts.text, facts.key))) return {};
     if (facts.text.empty()) return facts.key;
     const auto colon = facts.text.find(':');
-    if (colon == std::string::npos) return facts.text;
-    auto rest = facts.text.substr(colon + 1);
-    const auto first = rest.find_first_not_of(' ');
-    if (first == std::string::npos) return facts.text;
+    if (colon == std::string::npos && !require_named_class) return facts.text;
+    auto rest = colon == std::string::npos ? facts.text : facts.text.substr(colon + 1);
+    const auto first = rest.find_first_not_of(require_named_class ? " \t\r\n" : " ");
+    if (first == std::string::npos) return require_named_class ? std::string{} : facts.text;
     rest.erase(0, first);
-    while (!rest.empty() && rest.back() == ' ') rest.pop_back();
+    while (!rest.empty() && (rest.back() == ' ' || (require_named_class
+        && std::isspace(static_cast<unsigned char>(rest.back()))))) rest.pop_back();
+    if (require_named_class) {
+        char* end = nullptr;
+        std::strtod(rest.c_str(), &end);
+        if (end != rest.c_str() && *end == '\0') return {};
+    }
     return rest;
 }
 
@@ -191,7 +199,8 @@ std::string handle_label(const std::string_view caption, const std::size_t omitt
 
 std::vector<Group> classify(const std::span<const std::string> choice_types, const TypeIndex& types,
     const CategoryEnum& categories, const GroupDefinition& definition,
-    const std::span<const std::pair<std::string, std::string>> category_headers, const bool split_by_class) {
+    const std::span<const std::pair<std::string, std::string>> category_headers, const bool split_by_class,
+    const bool require_named_class) {
     struct Placed final {
         Group group;
         std::uint64_t order{};
@@ -274,7 +283,7 @@ std::vector<Group> classify(const std::span<const std::string> choice_types, con
             else if (category) target = &category_group(*category);
             else target = &misc_group();
         }
-        target->entries.push_back({choice, sort_key, class_label(types.class_of(type))});
+        target->entries.push_back({choice, sort_key, class_label(types.class_of(type), require_named_class)});
     }
 
     // GBT-05 (legacy #8160): a category group whose choices carry more than one encyclopedia class splits into one group

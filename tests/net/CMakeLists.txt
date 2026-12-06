@@ -93,6 +93,10 @@ eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing COMMAND net_galac
 set_tests_properties(net_galactic_lobby_restore_timing PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 3000 SKIP_RETURN_CODE 77)
 eawr_add_game_data_test(NAME net_galactic_lobby_restore_timing_4 COMMAND net_galactic_lobby_tests --restore-timing 3229239424 4)
 set_tests_properties(net_galactic_lobby_restore_timing_4 PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 3000 SKIP_RETURN_CODE 77)
+# #9637: a saved online campaign in which a player left during play, resumed with that player back and others absent: every peer restores,
+# the lobby refuses what the scene would refuse, and peers at 1/2/4/8 workers agree. Skips (77) without EAWR_RESTORE_TIMING_SAVE.
+eawr_add_game_data_test(NAME net_galactic_lobby_resume_left_player COMMAND net_galactic_lobby_tests --resume-left-player 3848022526 1,2,4,8)
+set_tests_properties(net_galactic_lobby_resume_left_player PROPERTIES LABELS "game-data;mod-data;batch-only" TIMEOUT 3000 SKIP_RETURN_CODE 77)
 # #8912: the v0.3.9-built 3-human vanilla fixture restores on this build, host first and by the early offer; skips when the file is not on the host.
 eawr_add_game_data_test(NAME net_galactic_lobby_restore_fixture_v039 COMMAND net_galactic_lobby_tests --restore-timing - 3)
 set_tests_properties(net_galactic_lobby_restore_fixture_v039 PROPERTIES LABELS "game-data;batch-only" TIMEOUT 1200 SKIP_RETURN_CODE 77)

@@ -19,6 +19,10 @@ namespace eawr::net {
 
 // Coordinator-reserved LAN-1 message kind, in the 16..31 range.
 inline constexpr std::uint8_t sealed_batch_kind = 16;
+// #9636: a session-ending failure that is not a lost link, told to every other peer before this one tears down:
+// kind:u8, tick:u64, code length:u8, code, message length:u16, message. The receiver ends with the same code.
+inline constexpr std::uint8_t session_abort_kind = 17;
+inline constexpr std::size_t max_abort_message = 480;
 inline constexpr std::size_t max_batch_bytes = 1024U * 1024U;
 inline constexpr std::size_t max_batch_commands = 1024;
 inline constexpr std::uint64_t max_session_ticks = 1'000'000;
@@ -334,6 +338,12 @@ public:
     [[nodiscard]] core::Result<PumpResult> pump(std::uint64_t now_ms);
     [[nodiscard]] const std::optional<WaitingFor>& waiting_for() const noexcept { return waiting_; }
     [[nodiscard]] const std::optional<core::Diagnostic>& failure() const noexcept { return failure_; }
+    // #9636: tell every other peer that this seat ends the session with `error`, best effort and at most once. A failure
+    // that comes out of `pump` announces itself; a fault the owner finds outside the pump (a child battle refusal, a
+    // script fault) calls this before it stops. A peer that was told ends with the same code instead of a connection loss.
+    void announce_abort(const core::Diagnostic& error);
+    // The peer whose abort ended this session, when the failure came from the wire and not from this peer's own step.
+    [[nodiscard]] std::optional<PeerIndex> abort_from() const noexcept { return abort_from_; }
     [[nodiscard]] const SessionAdapter& active_adapter() const noexcept { return *adapter_; }
     [[nodiscard]] bool resyncing() const noexcept { return resync_.has_value(); }
     [[nodiscard]] ReconnectStatus reconnect_status() const noexcept;
@@ -468,6 +478,7 @@ private:
     [[nodiscard]] core::Result<void> service_deferred_resync();
     [[nodiscard]] core::Result<void> start_resync(std::uint64_t epoch, std::uint64_t tick);
     [[nodiscard]] core::Result<void> resync_broadcast(std::span<const std::uint8_t> frame);
+    [[nodiscard]] core::Result<void> receive_abort(const Received& received);
     [[nodiscard]] std::string resync_log_hash() const;
     [[nodiscard]] core::Result<void> stage_resync();
     struct ResyncVote { std::string state, log; friend bool operator==(const ResyncVote&, const ResyncVote&) = default; };
@@ -578,6 +589,8 @@ private:
     std::optional<WaitingFor> monitor_wait_;
     std::optional<std::uint64_t> last_now_;
     std::optional<core::Diagnostic> failure_;
+    bool abort_announced_{};
+    std::optional<PeerIndex> abort_from_;
     std::optional<PeerIndex> connection_lost_peer_;
     std::function<core::Result<void>(Received)> handler_;
     std::function<void(Received)> galactic_recovery_handler_;

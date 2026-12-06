@@ -116,7 +116,7 @@ bool GalacticMode::State::build_view() {
         return false;
     }
     if (options.camera_options_invalid) {
-        failure = "galactic focus and flight-ms options require unsigned integer values";
+        failure = "galactic focus, center, zoom-probe and flight-ms options require unsigned integer values";
         return false;
     }
     if (options.battle_invalid) {
@@ -168,7 +168,10 @@ bool GalacticMode::State::build_view() {
                 return local && local->view_player() && row.active && row.player.player_id == local->view_player();
             });
             if (binding == bindings.end() || binding->faction.empty()) {
-                failure = "multiplayer scene requires an active local observer faction";
+                // #9637: name the seat, its view player and every binding row checked, so a field report is diagnosable.
+                std::string detail = options.lan_start->view_problem(sim::SeatId{options.seat});
+                if (detail.empty()) detail = "seat " + std::to_string(options.seat) + ": its view player has no active bound faction";
+                failure = "multiplayer scene requires an active local observer faction (" + detail + ")";
                 return false;
             }
             multiplayer_observer_faction = binding->faction;
@@ -1253,12 +1256,13 @@ GalacticMode::Options GalacticMode::from_command_line() {
         else if (argument == "--eawr-galactic-zoom-timing") options.zoom_timing = value == "yes";
         else if (argument == "--eawr-galactic-advanced-map") options.advanced_map = value == "yes";
         else if (argument == "--eawr-galactic-dismiss-story") options.dismiss_story = value == "yes";
-        else if (argument == "--eawr-galactic-focus" || argument == "--eawr-galactic-flight-ms"
+        else if (argument == "--eawr-galactic-focus" || argument == "--eawr-galactic-center" || argument == "--eawr-galactic-flight-ms"
             || argument == "--eawr-galactic-zoom-probe") {
             std::uint32_t parsed_value{};
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), parsed_value);
             if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
                 if (argument == "--eawr-galactic-focus") options.focus_planet = parsed_value;
+                else if (argument == "--eawr-galactic-center") options.center_planet = parsed_value;
                 else if (argument == "--eawr-galactic-zoom-probe") options.zoom_probe_planet = parsed_value;
                 else options.flight_milliseconds = parsed_value;
             } else options.camera_options_invalid = true;
@@ -1445,6 +1449,15 @@ bool GalacticMode::ready(Node3D& host) {
         state.camera_constants.initial_pitch = -fitted.pitch_degrees;
         state.seat_flight() = galactic_view::PlanetCamera(state.camera_constants);
         state.seat_flight().position(fitted.target);
+    }
+    if ((!state.options.capture_path.empty() || !state.options.report_path.empty()) && state.options.center_planet != 0) {
+        const auto center = std::find_if(state.galaxy->planets.begin(), state.galaxy->planets.end(),
+            [&](const auto& planet) { return planet.id == state.options.center_planet; });
+        if (center == state.galaxy->planets.end()) {
+            state.failure = "the requested overview center planet does not exist";
+            return fail();
+        }
+        state.seat_flight().position(center->position);
     }
     state.overview = state.seat_flight().pose();
     // ADR-019: independent worlds let the galaxy retain all its scene resources

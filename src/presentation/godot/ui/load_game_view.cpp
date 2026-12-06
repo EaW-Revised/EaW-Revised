@@ -14,6 +14,8 @@
 #include <utility>
 #include <algorithm>
 #include <chrono>
+#include <mutex>
+#include <thread>
 
 using namespace godot;
 
@@ -46,6 +48,11 @@ constexpr int loading_box_frames = 2;
 }
 
 } // namespace
+
+struct EawrLoadGameScreen::PendingDelete {
+    std::mutex mutex;
+    std::optional<model::DeleteResult> result;
+};
 
 void EawrLoadGameScreen::_bind_methods() {
     ADD_SIGNAL(MethodInfo("replay_chosen", PropertyInfo(Variant::STRING, "path"), PropertyInfo(Variant::STRING, "map")));
@@ -115,6 +122,7 @@ bool EawrLoadGameScreen::open(Node& parent, const LoadGameContext& context) {
     }
     parent.add_child(this);
     sync();
+    if (context_.saves && !model_.visible().empty()) context_.saves->prioritize(model_.visible().front().file_name);
     // A directory that could not be listed is told to the player, as the in-game dialog does.
     if (!model_.saved_games_problem().empty()) static_cast<void>(show_notice(model_.saved_games_problem()));
     return true;
@@ -167,6 +175,7 @@ std::string EawrLoadGameScreen::row_date(const std::size_t index) const {
 // The list, the buttons and the tooltips follow the model.
 void EawrLoadGameScreen::sync() {
     auto* list = Object::cast_to<ItemList>(gadget(list_id));
+    const auto scroll = list->get_v_scroll_bar() ? list->get_v_scroll_bar()->get_value() : 0.0;
     for (auto& [index, label] : dates_) {
         static_cast<void>(index);
         label->queue_free();
@@ -188,6 +197,7 @@ void EawrLoadGameScreen::sync() {
         dates_.emplace_back(row, date);
     }
     if (const auto selected = model_.selected()) list->select(static_cast<int32_t>(*selected));
+    if (list->get_v_scroll_bar()) list->get_v_scroll_bar()->set_value(scroll);
     if (details_) {
         const auto* selected = model_.selected_entry();
         details_->set_text(godot_text(selected && selected->kind == model::EntryKind::saved_game
@@ -195,10 +205,10 @@ void EawrLoadGameScreen::sync() {
     }
     place_dates();
     auto* load = Object::cast_to<BaseButton>(gadget(load_id));
-    load->set_disabled(!model_.can_load());
+    load->set_disabled(deleting_ || !model_.can_load());
     // The reason a disabled Load gives: the retail dialog has no free line for it.
     load->set_tooltip_text(godot_text(load_tooltip()));
-    Object::cast_to<BaseButton>(gadget(delete_id))->set_disabled(!model_.can_delete());
+    Object::cast_to<BaseButton>(gadget(delete_id))->set_disabled(deleting_ || !model_.can_delete());
     Object::cast_to<BaseButton>(gadget(check_id))->set_pressed_no_signal(model_.show_recordings());
 }
 
@@ -219,6 +229,48 @@ void EawrLoadGameScreen::place_dates() {
 
 void EawrLoadGameScreen::_process(const double delta) {
     if (finished_) return;
+    if (deleting_) {
+        std::optional<model::DeleteResult> result;
+        { const std::lock_guard lock(deleting_->mutex); result = deleting_->result; }
+        if (result) {
+            deleting_.reset();
+            if (*result == model::DeleteResult::deleted || *result == model::DeleteResult::missing) {
+                const auto recording_selection = model_.show_recordings() ? model_.selected() : std::nullopt;
+                auto listing = context_.saves->list();
+                model_.set_saved_games(std::move(listing.entries));
+                if (recording_selection) model_.select(recording_selection);
+                sync();
+            } else {
+                sync(); static_cast<void>(show_notice("The save could not be deleted."));
+            }
+        }
+    }
+    if (context_.saves && !model_.show_recordings() && context_.saves->poll()) {
+        const auto* selected = model_.selected_entry();
+        const auto kept = selected && selected->kind == model::EntryKind::saved_game ? selected->file_name : std::string{};
+        auto listing = context_.saves->list();
+        model_.set_saved_games(std::move(listing.entries));
+        if (!model_.show_recordings() && !kept.empty()) {
+            const auto& rows = model_.visible();
+            for (std::size_t i = 0; i < rows.size(); ++i) if (rows[i].file_name == kept) { model_.select(i); break; }
+        }
+        sync();
+    }
+    if (context_.saves && !model_.show_recordings()) {
+        const auto* selected = model_.selected_entry();
+        if (selected && selected->problem == "Reading save metadata.") context_.saves->prioritize(selected->file_name);
+        else if (auto* list = Object::cast_to<ItemList>(gadget(list_id))) {
+            const auto scroll = list->get_v_scroll_bar() ? list->get_v_scroll_bar()->get_value() : 0.0;
+            const auto& rows = model_.visible();
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto rect = list->get_item_rect(static_cast<int32_t>(i));
+                const auto y = rect.position.y - scroll;
+                if (y + rect.size.y > 0 && y < list->get_size().y && rows[i].problem == "Reading save metadata.") {
+                    context_.saves->prioritize(rows[i].file_name); break;
+                }
+            }
+        }
+    }
     place_dates();
     if (!review_request_ && review_result_.valid()
         && review_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
@@ -300,6 +352,8 @@ void EawrLoadGameScreen::on_check_toggled(const bool pressed) {
 
 void EawrLoadGameScreen::on_item_selected(const int64_t index) {
     model_.select(static_cast<std::size_t>(index));
+    if (context_.saves) if (const auto* row = model_.selected_entry(); row && row->kind == model::EntryKind::saved_game)
+        context_.saves->prioritize(row->file_name);
     sync();
 }
 
@@ -310,7 +364,7 @@ void EawrLoadGameScreen::on_item_activated(const int64_t index) {
 }
 
 void EawrLoadGameScreen::on_load() {
-    if (finished_ || box_open() || pending_load_ || review_result_.valid()) return;
+    if (finished_ || box_open() || deleting_ || pending_load_ || review_result_.valid()) return;
     if (const auto saved = model_.saved_request()) {
         if (context_.review_save) {
             review_request_ = *saved;
@@ -380,7 +434,7 @@ void EawrLoadGameScreen::on_review_cancelled(const int64_t) {
 }
 
 void EawrLoadGameScreen::on_delete() {
-    if (finished_ || box_open() || !model_.can_delete()) return;
+    if (finished_ || box_open() || deleting_ || !model_.can_delete()) return;
     box_ = memnew(EawrMessageBox);
     if (!box_->open(*this, context_.boxes, model_.delete_confirmation())) {
         failure_ = box_->failure();
@@ -417,16 +471,24 @@ bool EawrLoadGameScreen::show_notice(const std::string& reason) {
 void EawrLoadGameScreen::on_delete_answer(const int64_t result) {
     const std::optional<std::string> name = std::exchange(pending_delete_, std::nullopt);
     if (result != delete_yes || !name) return;
-    const model::DeleteResult outcome = model_.confirm_delete(*name);
-    if (outcome != model::DeleteResult::deleted) {
-        UtilityFunctions::printerr(String("load game: the entry could not be deleted"));
+    if (!model_.show_recordings() && context_.saves && context_.saves->background_erase()) {
+        deleting_ = std::make_shared<PendingDelete>();
+        const auto state = deleting_; const auto store = context_.saves;
+        std::thread([state, store, name = *name] {
+            const auto outcome = store->erase(name);
+            const std::lock_guard lock(state->mutex); state->result = outcome;
+        }).detach();
+        sync(); return;
     }
+    const model::DeleteResult outcome = model_.confirm_delete(*name);
+    if (outcome != model::DeleteResult::deleted) UtilityFunctions::printerr(String("load game: the entry could not be deleted"));
     sync();
 }
 
 void EawrLoadGameScreen::on_cancel() {
     if (finished_ || box_open()) return;
     finished_ = true;
+    if (context_.saves) context_.saves->cancel();
     emit_signal("closed");
     queue_free();
 }

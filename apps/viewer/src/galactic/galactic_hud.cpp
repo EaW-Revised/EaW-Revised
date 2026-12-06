@@ -748,9 +748,9 @@ void GalacticMode::State::update_planet_labels() {
             }
         }
         record.name_visible = false;
-        // Show_Name gates the name control and its native hover target (#2370).
-        // Omitted tags inherit the parser's false default: an unsourced mod seam.
-        if (!art || art->show_name) {
+        // WGUI-96/97: this pass visits planetary snapshot rows; Show_Name
+        // controls the separate object-name channel, not the overview control.
+        {
             auto [entry, inserted] = planet_labels.try_emplace(planet->id, nullptr);
             if (inserted) {
                 entry->second = memnew(Label);

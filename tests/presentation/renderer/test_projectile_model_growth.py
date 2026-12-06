@@ -240,9 +240,10 @@ class ProjectileProxyGrowth(unittest.TestCase):
         bars = (ROOT / 'apps/viewer/src/world_ui_bars.cpp').read_text()
         bounds = bars[bars.index('struct Bounds final'):bars.index('} // namespace', bars.index('struct Bounds final'))]
         arrivals = (ROOT / 'apps/viewer/src/space_populate_arrivals.cpp').read_text()
-        start = arrivals.index('            const bool hull_piece = !piece.shield')
-        end = arrivals.index('\n        }\n        for (int corner', start)
-        accumulation = arrivals[start:end]
+        start = arrivals.index('    const auto grow_pick_bounds =')
+        helper = arrivals[start:arrivals.index('\n    };', start) + len('\n    };')]
+        start = arrivals.index('        if (piece.live) grow_pick_bounds(')
+        call = arrivals[start:arrivals.index('\n', start)]
         harness = r'''
 #include <algorithm>
 #include <array>
@@ -250,21 +251,26 @@ class ProjectileProxyGrowth(unittest.TestCase):
 #include <cmath>
 #include <optional>
 #include <utility>
+#include <vector>
 #include "eawr/presentation/ui/selection.hpp"
+namespace sim::math { using Mat3x4 = int; }
 using Vec3 = std::array<float, 3>;
 namespace ui = eawr::presentation::ui;
 __BOUNDS__
-struct Piece { bool shield{}, cloak{}, gate{}; int local{}; };
+struct Piece { bool shield{}, cloak{}, gate{}; int local{}; std::optional<std::size_t> live{0}; };
 Vec3 apply(int, Vec3 v) { return v; }
 int main() {
-    std::optional<std::pair<Vec3, Vec3>> bounds, hull_bounds;
+    std::vector<std::optional<std::pair<Vec3, Vec3>>> live_bounds_(1), live_hull_bounds_(1);
+__HELPER__
     auto add = [&](Piece piece, Vec3 low, Vec3 high) {
-__ACCUMULATION__
+__CALL__
     };
     add({}, {-2,-2,-1}, {2,2,1});
     add({true,false,false}, {-20,-20,-20}, {20,20,20});
     add({false,true,false}, {-30,-30,-30}, {30,30,30});
     add({false,false,true}, {-40,-40,-40}, {40,40,40});
+    auto& bounds = live_bounds_[0];
+    auto& hull_bounds = live_hull_bounds_[0];
     ui::UnitBox box; box.low = bounds->first; box.high = bounds->second;
     box.hull_low = hull_bounds->first; box.hull_high = hull_bounds->second; box.has_hull = true;
     auto hull = world_bounds(box);
@@ -275,7 +281,13 @@ __ACCUMULATION__
     assert(fallback.centre[2] + fallback.half[2] == 40.0F);
 }
 '''
-        self.run_fixture(harness.replace('__BOUNDS__', bounds).replace('__ACCUMULATION__', accumulation))
+        harness = harness.replace('__BOUNDS__', bounds).replace('__HELPER__', helper).replace('__CALL__', call)
+        self.run_fixture(harness)
+        for effect in ('shield', 'cloak', 'gate'):
+            with self.subTest(mutant=effect):
+                predicate = f'!piece.{effect}'
+                self.assertEqual(call.count(predicate), 1)
+                self.run_fixture(harness.replace(predicate, 'true', 1), expected_success=False)
 
     def test_shared_idle_detach_restores_exact_bones(self):
         source = (ROOT / 'src/presentation/godot/renderer_instances.cpp').read_text()

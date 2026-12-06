@@ -178,6 +178,7 @@ public:
         std::string disabled_reason{};
         bool pad{};
         double cooldown_progress{1.0};
+        std::optional<double> energy{};
     };
 
     EawrUnitCards();
