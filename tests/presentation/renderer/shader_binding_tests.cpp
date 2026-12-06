@@ -154,8 +154,15 @@ void provider_contracts() {
     check(result && result.value().requires_expression_evaluation
           && result.value().expressions[0].constants[0].engine_input == EngineInput::time,
           "PRES dependencies remain explicit in their own register namespace");
-    fixture.effect.types[0].semantic = "UNSUPPORTED_INPUT";
-    check(!fixture.plan(), "unknown used engine semantics fail rather than retaining a static default");
+    // A semantic the original's engine table does not hold is never bound by it: the parameter keeps its effect default.
+    fixture.effect.types[0].semantic = "SHADOW_EXTRUSION_DISTANCE";
+    check(!fixture.plan(), "an engine semantic the original binds but this renderer does not provide yet still refuses");
+    fixture.effect.types[0].semantic = "DEPTH_SCALE";
+    result = fixture.plan();
+    check(result && !result.value().constants[0].engine_input && result.value().constants[0].update == UpdateDomain::material
+            && !result.value().constants[0].default_words.empty()
+            && result.value().constants[0].default_words[0] == std::bit_cast<std::uint32_t>(123.0F),
+        "a semantic outside the original's engine table is a plain material parameter that keeps its declared default value");
     fixture.effect.types[0].semantic = "WORLD";
     check(!fixture.plan(), "known engine input with incompatible shape fails");
 }
@@ -237,7 +244,20 @@ void sampler_contracts() {
           "scene texture providers do not freeze resource defaults");
     fixture.effect.types[2].semantic = "SKY_CUBE_TEXTURE";
     check(!fixture.plan(), "a cube provider cannot be silently bound to a 2D sampler");
+    // A texture semantic outside the original's engine table is never bound by it: the default resource stays.
+    fixture.effect.types[2].semantic = "CUSTOM_TEXTURE";
+    resource = fixture.plan();
+    check(resource && !resource.value().samplers[0].elements[0].texture->engine_input
+          && resource.value().samplers[0].elements[0].texture->default_name == "own",
+          "a texture semantic the original does not bind keeps the material resource default");
+    fixture.effect.types[2].semantic = "REFLECTION";
+    check(!fixture.plan(), "a texture semantic the original binds but this renderer lacks still refuses");
     fixture.effect.types[2].semantic = {};
+    fixture.effect.types[0].semantic = "CUSTOM_SAMPLER";
+    check(bool(fixture.plan()), "a sampler semantic the original does not bind is a plain sampler");
+    fixture.effect.types[0].semantic = "FOW_TEXTURE";
+    check(!fixture.plan(), "a sampler carrying a bound engine semantic still refuses");
+    fixture.effect.types[0].semantic = {};
     fixture.effect.values[0].sampler_elements[0].states = {99U};
     check(!fixture.plan(), "sampler state index out of range is refused");
     fixture.effect.values[0].sampler_elements[0].states = {0U};

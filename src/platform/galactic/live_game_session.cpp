@@ -53,6 +53,7 @@
 #include <sstream>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <exception>
 #include <future>
 #include <iterator>
@@ -78,6 +79,42 @@ void configure_galactic_ai_lane_executor() {
 }
 
 namespace {
+// Diagnostic timing is opt-in; the mutex wait probes log after releasing the lock.
+bool publication_timing_enabled() {
+    static const bool enabled = [] {
+#ifdef _MSC_VER
+        char* value{}; std::size_t size{};
+        if (_dupenv_s(&value, &size, "EAWR_GC_PUBLICATION_TIMING") || !value) return false;
+        const bool on = std::string_view(value) == "1";
+        std::free(value); return on;
+#else
+        const auto* value = std::getenv("EAWR_GC_PUBLICATION_TIMING");
+        return value && std::string_view(value) == "1";
+#endif
+    }();
+    return enabled;
+}
+class PublicationTiming {
+public:
+    explicit PublicationTiming(const char* label) : label_(label), enabled_(publication_timing_enabled()) {
+        if (enabled_) started_ = Clock::now();
+    }
+    void acquired() { if (enabled_) acquired_ = Clock::now(); }
+    ~PublicationTiming() {
+        if (!enabled_) return;
+        const auto end = Clock::now();
+        if (acquired_ == Clock::time_point{}) acquired_ = started_;
+        const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        if (ms(started_, acquired_) < 1.0 && ms(acquired_, end) < 1.0) return;
+        const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(started_.time_since_epoch()).count();
+        std::fprintf(stderr, "EAWR-GC-PUBLICATION %s steady_us=%lld wait_ms=%.3f hold_ms=%.3f\n",
+            label_, static_cast<long long>(timestamp), ms(started_, acquired_), ms(acquired_, end));
+    }
+private:
+    const char* label_;
+    bool enabled_;
+    Clock::time_point started_{}, acquired_{};
+};
 // Fine feeds share the existing process-wide GC profiler. One session must not disable it while another is recording.
 std::mutex gc_feed_mutex;
 std::size_t gc_feed_users{};
@@ -918,7 +955,23 @@ public:
         frame_.battle_join = std::move(join);
     }
 
-    void publish_view_frames() {
+    using StagedViews = std::map<galactic::PlayerId, std::shared_ptr<const galactic::GalacticSnapshot>>;
+    // The simulation owner holds state_mutex_ here. Readers keep the previous
+    // complete publication while potentially expensive projections are built.
+    StagedViews stage_view_snapshots(const std::shared_ptr<const galactic::GalacticSnapshot>& snapshot) {
+        PublicationTiming timing("view-snapshots");
+        StagedViews staged;
+        if (!snapshot || !snapshot->observer()) return staged;
+        for (const auto& seat : snapshot->seats()) {
+            if (!seat.active || (seat.kind != galactic::SeatKind::human
+                && seat.player != snapshot->observer()->solo_reference_human) || staged.contains(seat.player)) continue;
+            PublicationTiming view_timing("view-snapshot");
+            staged.emplace(seat.player, session_->galaxy().view_snapshot({seat.player}));
+        }
+        return staged;
+    }
+    void publish_view_frames(const StagedViews* staged = nullptr) {
+        PublicationTiming timing("view-frames");
         // Owner-thread projection, before immutable frames cross the publication mutex.
         // Co-op seats share one player cache; no selected seat ever reaches the simulation.
         std::map<galactic::PlayerId, LiveGameFrame> players;
@@ -929,7 +982,13 @@ public:
             auto at = players.find(seat.player);
             if (at == players.end()) {
                 LiveGameFrame view;
-                view.latest = frame_.latest->observer() ? session_->galaxy().view_snapshot({seat.player}) : frame_.latest;
+                {
+                    PublicationTiming view_timing("view-snapshot");
+                    if (frame_.latest->observer() && staged) {
+                        const auto found = staged->find(seat.player);
+                        if (found != staged->end()) view.latest = found->second;
+                    } else view.latest = frame_.latest->observer() ? session_->galaxy().view_snapshot({seat.player}) : frame_.latest;
+                }
                 if (!view.latest) continue;
                 if (auto pending = session_->pending_conflict_view(seat.seat_id))
                     view.pending_conflict = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
@@ -1433,7 +1492,8 @@ public:
     void publish_completed_tick(core::Result<campaign::GameTick>& stepped, const Clock::time_point step_started,
         const Clock::time_point source_done, const Clock::time_point step_done,
         const std::vector<LiveGameOrder>& orders, const std::vector<galactic::GameCommand>& commands,
-        std::vector<LiveBattleChoiceResponse>& choice_responses, std::unique_lock<std::mutex>& lock) {
+        std::vector<LiveBattleChoiceResponse>& choice_responses, std::unique_lock<std::mutex>& lock,
+        const StagedViews& staged_views) {
         const gc_profile::Scope publish_scope(gc_profile::Phase::tick_publish); // lands in the next traced row
         {
             const auto ms = [](const Clock::time_point from, const Clock::time_point to) {
@@ -1518,7 +1578,7 @@ public:
             choice_responses.push_back({response.conflict, 0, response.seat, response.refusal});
         if (auto pending = session_->pending_conflict_view())
             frame_.pending_conflict = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
-        publish_view_frames();
+        publish_view_frames(&staged_views);
         publish_battle_frame(stepped);
         publish_preparation(&lock);
     }
@@ -2089,10 +2149,13 @@ public:
                         rejected.insert(rejected.end(), stepped.value().diagnostics.begin(), stepped.value().diagnostics.end());
                         if (!stepped.value().diagnostics.empty()) record_script_faults(stepped.value().diagnostics);
                         if (options_.tick_diagnostics && !stepped.value().diagnostics.empty()) options_.tick_diagnostics(stepped.value().diagnostics);
+                        const auto staged_views = stage_view_snapshots(stepped.value().galaxy);
+                        PublicationTiming publish_timing("publish");
                         std::unique_lock lock(mutex_);
+                        publish_timing.acquired();
                         for (const auto seat : options_.step_driver->clock_refusals()) battle_pause_requests_.erase(seat);
                         publish_completed_tick(stepped, step_started, step_started + source_time, step_done,
-                            no_orders, no_commands, choice_responses, lock);
+                            no_orders, no_commands, choice_responses, lock, staged_views);
                         for (const auto& execution : stepped.value().tactical_input_executions) {
                             const auto observer = battle_execution_observers_.find(execution.seat);
                             if (observer != battle_execution_observers_.end()) executed_input.emplace_back(observer->second, execution);
@@ -2246,10 +2309,13 @@ public:
                     if (stepped && !stepped.value().diagnostics.empty()) record_script_faults(stepped.value().diagnostics);
                     if (stepped && options_.tick_diagnostics && !stepped.value().diagnostics.empty()) options_.tick_diagnostics(stepped.value().diagnostics);
                     const auto step_done = Clock::now();
+                    const auto staged_views = stepped ? stage_view_snapshots(stepped.value().galaxy) : StagedViews{};
+                    PublicationTiming publish_timing("publish");
                     std::unique_lock lock(mutex_);
+                    publish_timing.acquired();
                     if (!stepped) failure_ = stepped.error();
                     else {
-                        publish_completed_tick(stepped, step_started, source_done, step_done, orders, commands, choice_responses, lock);
+                        publish_completed_tick(stepped, step_started, source_done, step_done, orders, commands, choice_responses, lock, staged_views);
                     }
                 }
             }
@@ -2970,12 +3036,15 @@ core::Result<std::unique_ptr<PreparedLiveRestore>> LiveGameSession::prepare_load
     } catch (const std::exception& error) { return Result::failure(diagnostic("EAWR-SAVE-0104", error.what())); }
 }
 void LiveGameSession::submit(LiveGameOrder order) {
-    { const std::lock_guard lock(impl_->mutex_); if (impl_->stopping_ || impl_->ended_) return; impl_->order_inbox_.push_back(std::move(order)); }
+    { PublicationTiming timing("submit"); const std::lock_guard lock(impl_->mutex_); timing.acquired();
+      if (impl_->stopping_ || impl_->ended_) return;
+      impl_->order_inbox_.push_back(std::move(order)); }
     impl_->wake_.notify_all();
 }
 void LiveGameSession::submit_batch(std::vector<LiveGameOrder> orders) {
     if (orders.empty()) return;
-    { const std::lock_guard lock(impl_->mutex_); if (impl_->stopping_ || impl_->ended_) return;
+    { PublicationTiming timing("submit-batch"); const std::lock_guard lock(impl_->mutex_); timing.acquired();
+      if (impl_->stopping_ || impl_->ended_) return;
       std::move(orders.begin(), orders.end(), std::back_inserter(impl_->order_inbox_)); }
     impl_->wake_.notify_all();
 }
@@ -3065,7 +3134,9 @@ LiveGameFrame LiveGameSession::frame() const {
 }
 LiveGameFrame LiveGameSession::frame(galactic::SeatId observer) const {
     impl_->publish_load_notes();
+    PublicationTiming timing("frame");
     const std::lock_guard lock(impl_->mutex_);
+    timing.acquired();
     auto result = impl_->frame_;
     result.campaign_end.reset();
     if (const auto at = impl_->campaign_end_publications_.find(observer); at != impl_->campaign_end_publications_.end())

@@ -199,8 +199,11 @@ void state_only_engine_parameter() {
     const auto missing = eval::update(prepared.value(), {}, output);
     check(!missing && missing.error().code == eval::diagnostic_codes::missing_input && !output.valid,
         "state/alias semantic never substitutes its default for absent engine input");
+    f.effect.types[0].semantic = "SHADOW_EXTRUSION_DISTANCE";
+    check(!eval::prepare(f.effect, f.program, normalized.value()), "an engine semantic the original binds but this renderer lacks refuses rather than freezing a default");
+    // A semantic outside the original's engine table is never bound by it: the parameter is a plain one with its own default.
     f.effect.types[0].semantic = "UNKNOWN_SCENE_INPUT";
-    check(!eval::prepare(f.effect, f.program, normalized.value()), "unknown terminal semantic refuses rather than freezing a default");
+    check(bool(eval::prepare(f.effect, f.program, normalized.value())), "a semantic the original's engine does not bind is a plain parameter");
 }
 // A state assigned from an effect expression of an engine input (the shape of AlphaBlendEnable in retail colorize and glow
 // effects): the expression runs at update and its float result becomes the state's boolean. Words are those a Windows compile

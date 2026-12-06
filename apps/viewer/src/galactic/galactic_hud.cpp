@@ -43,6 +43,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <set>
 #include <cmath>
 #include <numbers>
@@ -289,7 +291,16 @@ void GalacticMode::State::submit_build_choice(const galactic_view::BuildChoiceCo
 void GalacticMode::State::submit_order(platform::LiveGameOrder order) {
     if (!game) return;
     if (const auto reason = stayout_lock_reason(order.payload)) { show_stayout_reason(*reason); return; }
+    const bool timing = OS::get_singleton() && OS::get_singleton()->get_environment("EAWR_GC_PUBLICATION_TIMING") == "1";
+    const auto start = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     game->submit(std::move(order));
+    if (timing) {
+        const auto end = std::chrono::steady_clock::now();
+        const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(start.time_since_epoch()).count();
+        const auto elapsed = std::chrono::duration<double, std::milli>(end - start).count();
+        std::fprintf(stderr, "EAWR-GC-PUBLICATION input-dispatch steady_us=%lld elapsed_ms=%.3f\n",
+            static_cast<long long>(stamp), elapsed);
+    }
 }
 void GalacticMode::State::submit_orders(std::vector<platform::LiveGameOrder> orders) {
     if (!game) return;

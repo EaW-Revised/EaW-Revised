@@ -90,8 +90,35 @@ constexpr auto semantics = std::to_array<Semantic>({
 bool material_semantic(std::string_view semantic) {
     return core::iequals(semantic, "MaterialDiffuse") || core::iequals(semantic, "MaterialSpecular") || core::iequals(semantic, "Power");
 }
+// The original's effect loader binds a parameter to an engine provider only when its semantic is one of the names in the
+// engine's own semantic table (plus the lighting, ambient and skin-palette names it handles beside that table); it ignores
+// every other semantic, so the parameter keeps its declared default and whatever the game sets by name. The names below are
+// that table as read from the debug build; the ones this renderer does not provide yet still refuse.
+constexpr std::array<std::string_view, 34> retail_table = {"MODEL", "WORLD", "VIEW", "PROJECTION", "VIEWINVERSE", "VIEWPROJECTION",
+    "WORLDINVERSE", "MODELINVERSE", "WORLDINVERSETRANSPOSE", "MODELINVERSETRANSPOSE", "WORLDVIEW", "MODELVIEW",
+    "WORLDVIEWPROJECTION", "MODELVIEWPROJECTION", "WORLDVIEWINVERSE", "EYE_POSITION", "EYE_OBJ_POSITION", "CLOUD_TEXTURE",
+    "CLOUD_TEX_U", "CLOUD_TEX_V", "SPH_LIGHT_ALL", "SPH_LIGHT_FILL", "FOG_VALS", "DISTANCE_FADE_VALS", "TIME", "FOW_TEXTURE",
+    "FOW_TEX_U", "FOW_TEX_V", "RESOLUTION_CONSTANTS", "SHADOW_EXTRUSION_DISTANCE", "LIGHT_SCALE", "WIND_BEND_VECTOR",
+    "WIND_GRASS_PARAMS", "SKY_CUBE_TEXTURE"};
+bool retail_bound_semantic(std::string_view semantic) {
+    for (const auto name : retail_table) if (core::iequals(semantic, name)) return true;
+    if (core::iequals(semantic, "SKINMATRIXARRAY") || core::iequals(semantic, "GLOBAL_AMBIENT")) return true;
+    // DIR_LIGHT_{DIFFUSE,SPECULAR,VEC,VIEW_VEC,OBJ_VEC}_<0..2>
+    for (const std::string_view family : {"DIR_LIGHT_DIFFUSE_", "DIR_LIGHT_SPECULAR_", "DIR_LIGHT_VEC_", "DIR_LIGHT_VIEW_VEC_", "DIR_LIGHT_OBJ_VEC_"})
+        if (semantic.size() == family.size() + 1U && core::iequals(semantic.substr(0U, family.size()), family)
+            && semantic.back() >= '0' && semantic.back() <= '2') return true;
+    return false;
+}
+bool engine_bound_semantic(std::string_view semantic) {
+    return !semantic.empty() && !material_semantic(semantic) && retail_bound_semantic(semantic);
+}
+// Texture and sampler parameters follow the same rule. The original also binds the REFLECTION and REFRACTION texture semantics
+// (through the effect class, not the table); this renderer has no provider for them, so they refuse like any bound name.
+bool bound_resource_semantic(std::string_view semantic) {
+    return retail_bound_semantic(semantic) || core::iequals(semantic, "REFLECTION") || core::iequals(semantic, "REFRACTION");
+}
 std::optional<Semantic> numeric_semantic(const assets::EffectType& parameter_type, const NumericShape& numeric_shape) {
-    if (parameter_type.semantic.empty() || material_semantic(parameter_type.semantic)) return {};
+    if (!engine_bound_semantic(parameter_type.semantic)) return {};
     const auto found = std::find_if(semantics.begin(), semantics.end(), [&](const Semantic& item) {
         return core::iequals(item.name, parameter_type.semantic);
     });
@@ -160,7 +187,7 @@ class Planner final {
             if (current_type.kind != original.kind || current_type.array_count != original.array_count
                 || current_type.value_class != EffectValueCategory::object)
                 fail(diagnostic_codes::descriptor, "sampler alias changes its parameter shape");
-            if (!current_type.semantic.empty()) fail(diagnostic_codes::unsupported, "used sampler semantic is unsupported");
+            if (bound_resource_semantic(current_type.semantic)) fail(diagnostic_codes::unsupported, "used sampler semantic is unsupported");
             if (!current.initializer) return index;
             if (*current.initializer >= effect_.initializers.size())
                 fail(diagnostic_codes::descriptor, "sampler initializer index is invalid");
@@ -194,7 +221,7 @@ class Planner final {
                 index = effect_.parameters[*initializer.parameter].value;
                 continue;
             }
-            if (!current_type.semantic.empty() && !core::iequals(current_type.semantic, "DiffuseMap")) {
+            if (bound_resource_semantic(current_type.semantic)) {
                 if (core::iequals(current_type.semantic, "SKY_CUBE_TEXTURE")) result.engine_input = EngineInput::sky_texture;
                 else if (core::iequals(current_type.semantic, "FOW_TEXTURE")) result.engine_input = EngineInput::fog_texture;
                 else if (core::iequals(current_type.semantic, "CLOUD_TEXTURE")) result.engine_input = EngineInput::cloud_texture;
@@ -373,7 +400,7 @@ class Planner final {
                     || std::max(1U, parameter_type.array_count) != binding.shape.elements
                     || parameter_type.value_class > EffectValueCategory::column_matrix)
                     fail(diagnostic_codes::descriptor, "parameter numeric shape disagrees with its constant");
-                if (!parameter_type.semantic.empty() && !material_semantic(parameter_type.semantic)) {
+                if (engine_bound_semantic(parameter_type.semantic)) {
                     work(semantics.size());
                     const auto semantic = numeric_semantic(parameter_type, binding.shape).value();
                     binding.engine_input = semantic.input;

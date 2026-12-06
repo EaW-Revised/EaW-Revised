@@ -1,6 +1,7 @@
 #include "posix_platform.hpp"
 
 #include "watchdog_policy.hpp"
+#include "linux_watchdog.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <poll.h>
 #include <sys/inotify.h>
 #include <sys/prctl.h>
@@ -20,6 +22,26 @@
 extern char** environ;
 
 namespace eawr::launcher {
+
+std::optional<JsonValue> read_watchdog_document(const fs::path& path, std::size_t limit) {
+    std::ifstream input(path, std::ios::binary);
+    std::string text(limit + 1, '\0');
+    input.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(input.gcount()));
+    if (text.size() > limit) return std::nullopt;
+    return parse_json(text);
+}
+
+bool write_watchdog_document(const fs::path& path, const std::string& text) {
+    const fs::path temporary = path.string() + ".tmp";
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output << text;
+    output.close();
+    if (!output) return false;
+    std::error_code error;
+    fs::rename(temporary, path, error);
+    return !error;
+}
 
 std::string utf8_from_wide(const std::wstring& text) {
     std::string out;
@@ -101,6 +123,10 @@ public:
     PosixProcessRunner(const PosixProcessRunner&) = delete;
     PosixProcessRunner& operator=(const PosixProcessRunner&) = delete;
     ~PosixProcessRunner() override { close_fd(watch_); }
+
+    void configure_watchdog(const fs::path& directory, bool show) override { watchdog_.configure(directory, show); }
+    std::string watchdog_token() const override { return watchdog_.token(); }
+    bool session_closed() const override { return watchdog_.session_closed(); }
 
     void watch_requests(const fs::path& directory) override {
         close_fd(watch_);
@@ -192,6 +218,8 @@ public:
             result.error = std::move(why);
             return result;
         };
+        const bool manager = static_cast<bool>(poll);
+        if (manager) watchdog_.prepare_manager();
         if (started && !started(static_cast<unsigned>(pid))) return abandon("could not publish the running game state");
         if (::write(gate[1], "g", 1) != 1) return abandon("could not start the child: " + error_text(errno));
         close_fd(gate[1]);
@@ -201,13 +229,15 @@ public:
         close_fd(report[0]);
         if (got == static_cast<ssize_t>(sizeof failure)) return abandon(error_text(failure));
         result.started = true;
+        watchdog_.started(pid, manager);
 
         // Sleep on the child's pidfd and, for the manager (it has a poll), on the request folder: a launch request wakes
         // it at once, the timeout is only a safety net. Without a pidfd (an old kernel) the timeout is short.
         int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
         int status = 0;
+        int watchdog_reason = 0;
         for (;;) {
-            const pid_t done = ::waitpid(pid, &status, WNOHANG);
+            const pid_t done = watchdog_.wait(pid, &status, manager, watchdog_reason);
             if (done == pid) break;
             if (done < 0 && errno != EINTR) { status = 1 << 8; break; }
             pollfd fds[2];
@@ -215,16 +245,16 @@ public:
             if (pidfd >= 0) fds[count++] = {pidfd, POLLIN, 0};
             const bool watching = static_cast<bool>(poll) && watch_ >= 0;
             if (watching) fds[count++] = {watch_, POLLIN, 0};
-            const auto timeout = pidfd >= 0 ? child_wait_ms(static_cast<bool>(poll), watching) : 100;
+            const auto timeout = pidfd >= 0 ? std::min<std::uint64_t>(child_wait_ms(static_cast<bool>(poll), watching), 1000) : 100;
             const int woke = ::poll(fds, count, static_cast<int>(timeout));
             if (woke > 0 && watching && (fds[count - 1].revents & POLLIN) != 0) {
                 char events[4096];
                 while (::read(watch_, events, sizeof events) > 0) {}
             }
-            if (poll) poll();
+            if (poll && !watchdog_.session_closed()) poll();
         }
         close_fd(pidfd);
-        result.exit_code = static_cast<unsigned>(exit_code_of(status));
+        result.exit_code = static_cast<unsigned>(watchdog_reason ? watchdog_reason : exit_code_of(status));
         result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
         return result;
     }
@@ -232,6 +262,7 @@ public:
 private:
     int watch_ = -1;
     std::optional<fs::path> data_home_;
+    LinuxWatchdog watchdog_;
 };
 
 // The text a dialog program printed and its exit code; nullopt when it could not run.

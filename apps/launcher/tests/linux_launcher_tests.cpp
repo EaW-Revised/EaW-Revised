@@ -5,6 +5,8 @@
 #include "launch_plan.hpp"
 #include "launcher_flow.hpp"
 #include "launcher_state.hpp"
+#include "linux_heartbeat.hpp"
+#include "linux_watchdog.hpp"
 #include "posix_platform.hpp"
 
 #include "eawr/mods/steam/library_folders.hpp"
@@ -75,6 +77,69 @@ void strings_round_trip() {
     CHECK(utf8_from_wide(wide_from_utf8(text)) == text);
     CHECK(wide_from_utf8(text).size() == 15); // one wide character per code point
     CHECK(utf8_from_wide(wide_from_utf8("bad \xff byte")) == "bad \xef\xbf\xbd byte"); // U+FFFD
+}
+
+void heartbeat_timeout_and_recovery() {
+    LinuxHeartbeat heartbeat;
+    CHECK(!heartbeat.sample(std::nullopt, 1000).hung);
+    CHECK(!heartbeat.sample(1, 2000).hung);
+    CHECK(!heartbeat.sample(1, 3999).hung);
+    CHECK(heartbeat.sample(1, 4000).hung);
+    for (std::uint64_t now = 5000; now < 19000; now += 1000) CHECK(!heartbeat.sample(1, now).prompt);
+    CHECK(heartbeat.sample(1, 19000).prompt);
+    CHECK(!heartbeat.sample(2, 20000).hung);
+}
+
+void heartbeat_missing_first_answer() {
+    LinuxHeartbeat heartbeat;
+    CHECK(!heartbeat.sample(std::nullopt, 1000).hung);
+    for (std::uint64_t now = 2000; now < 31000; now += 1000) CHECK(!heartbeat.sample(std::nullopt, now).hung);
+    CHECK(heartbeat.sample(std::nullopt, 31000).hung);
+    for (std::uint64_t now = 32000; now < 46000; now += 1000) CHECK(!heartbeat.sample(std::nullopt, now).prompt);
+    CHECK(heartbeat.sample(std::nullopt, 46000).prompt);
+    CHECK(!heartbeat.sample(1, 47000).hung);
+}
+
+void dialog_exit_choices() {
+    CHECK(!zenity_needs_fallback(0 << 8, ""));
+    CHECK(!zenity_needs_fallback(1 << 8, "Gtk-WARNING: accessibility bus unavailable"));
+    CHECK(zenity_needs_fallback(1 << 8, "Gtk-WARNING: cannot open display: invalid"));
+    CHECK(zenity_needs_fallback(2 << 8, ""));
+    CHECK(zenity_needs_fallback(SIGTERM, ""));
+}
+
+void watchdog_ignores_stale_request_and_closes_its_child() {
+    Scratch scratch;
+    LinuxWatchdog watchdog;
+    watchdog.configure(scratch.path(), false);
+    const pid_t child = ::fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        ::setpgid(0, 0);
+        for (;;) ::pause();
+    }
+    if (child < 0) return;
+    ::setpgid(child, child);
+    watchdog.prepare_manager();
+    write(scratch.path() / "heartbeat.json", "first heartbeat");
+    watchdog.started(child, true);
+    CHECK(read(scratch.path() / "heartbeat.json") == "first heartbeat");
+    write(scratch.path() / "force-close.json", "{\"action\":\"force-close\",\"token\":\"stale\"}");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    CHECK(!watchdog.session_closed());
+    write(scratch.path() / "force-close.json", "{\"action\":\"force-close\",\"token\":" + json_quote(watchdog.token()) + "}" + std::string(1024, ' '));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    CHECK(!watchdog.session_closed());
+    write(scratch.path() / "force-close.json", "{\"action\":\"force-close\",\"token\":" + json_quote(watchdog.token()) + "}");
+    int status = 0;
+    int reason = 0;
+    bool reaped = false;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (watchdog.wait(child, &status, true, reason) == child) { reaped = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    CHECK(reaped && watchdog.session_closed());
+    if (!reaped) { ::kill(-child, SIGKILL); ::waitpid(child, &status, 0); }
 }
 
 void home_steam_roots_follow_the_clients() {
@@ -305,6 +370,10 @@ void whole_run_starts_the_engine_with_the_front_end() {
 } // namespace
 
 int main() {
+    heartbeat_timeout_and_recovery();
+    heartbeat_missing_first_answer();
+    dialog_exit_choices();
+    watchdog_ignores_stale_request_and_closes_its_child();
     strings_round_trip();
     home_steam_roots_follow_the_clients();
     discovery_reads_the_home_steam_libraries();

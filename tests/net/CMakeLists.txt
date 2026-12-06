@@ -252,6 +252,13 @@ set_tests_properties(net_gns_wan_zero_loss net_gns_wan_lockstep net_gns_wan_bulk
 add_executable(net_gns_campaign_wan_tests gns_campaign_wan_tests.cpp)
 target_link_libraries(net_gns_campaign_wan_tests PRIVATE eawr::net)
 eawr_target_project_warnings(net_gns_campaign_wan_tests)
+foreach(rtt 50 100 150 250)
+    add_test(NAME net_gc_9640_rtt_${rtt} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/gns_campaign_wan_processes.py" "$<TARGET_FILE:net_gns_campaign_wan_tests>"
+        --ticks 300 --loss 0 --jitter-ms 0 --rtt-ms ${rtt} --polling continuous
+        --out "${PROJECT_BINARY_DIR}/gc-9640-rtt-${rtt}")
+    set_tests_properties(net_gc_9640_rtt_${rtt} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 280 RUN_SERIAL TRUE LABELS optional-gns)
+endforeach()
 add_test(NAME net_gns_campaign_wan_timing COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/gns_campaign_wan_processes.py" "$<TARGET_FILE:net_gns_campaign_wan_tests>"
     --polling continuous --out "${PROJECT_BINARY_DIR}/gns-campaign-wan-artifacts")
