@@ -93,6 +93,7 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
     const auto* header_style = command_catalog.find("zoomed_header_text");
     const auto* body_style = command_catalog.find("zoomed_text");
     const auto* centre_style = command_catalog.find("zoomed_center_text");
+    const auto* cost_style = command_catalog.find("zoomed_cost_text");
     const galactic_view::PlanetInfoCardGate gate{seat_flight().state() == galactic_view::CameraState::focused,
         fleet_organize && fleet_organize->is_visible(), map_input.gates.tutorial_locked, seat_flight().advanced_map()};
     const bool ready = gate.open() && back && anchor && header_style && body_style && hud && hud_fonts && fleet_organize && galaxy;
@@ -141,7 +142,13 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
     const CardText header = text_of(header_style);
     const CardText body = text_of(body_style);
     const CardText centre = centre_style ? text_of(centre_style) : header;
+    const CardText cost = text_of(cost_style);
     if (!header.valid() || !body.valid()) return;
+
+    const auto text_rect = [&](galactic_view::CardRect rect, const ui::CommandBarComponent* component) {
+        const auto offset = component ? component->vec2(ui::Field::text_offset).value_or(ui::Vec2{}) : ui::Vec2{};
+        return screen_rect(galactic_view::planet_info_card_text_rect(rect, offset.x, offset.y), placement);
+    };
 
     const auto styled = planet_info_card_style();
     if (!styled) return;
@@ -273,16 +280,23 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
     if (badge) {
         const Color badge_ink = content->population > 0 ? Color(0, 1, 0, 1) : Color(1, 215.0F / 255.0F, 56.0F / 255.0F, 1);
         add_text(String::utf8(galactic_view::planet_info_card_population_text(*content).c_str()), centre,
-            screen_rect({popup_left, header_top - band_height, constants.population_offset * 2.0F, band_height}, placement),
+            text_rect({popup_left, header_top - band_height, constants.population_offset * 2.0F, band_height}, centre_style),
             HORIZONTAL_ALIGNMENT_CENTER, false, &badge_ink);
     }
-    // The income (GPI-07) is not drawn: the retail frame of an owned, positive-income planet shows none, and the
-    // cost text component authors no layer.
     const float cost_right = popup_left + constants.cost_offset;
     const float name_left = popup_left + name_offset;
+    const String income = String::utf8(content->income.c_str());
+    // GPI-07: the stock cost component has no authored layer and its income is not visible; mods can supply one.
+    const bool show_income = galactic_view::planet_info_card_draw_income(*content,
+        cost_style && cost_style->integer(ui::Field::base_layer).has_value());
+    const float cost_width = cost.valid() && show_income
+        ? shell_height(static_cast<float>(cost.font->get_string_size(income, HORIZONTAL_ALIGNMENT_LEFT, -1, cost.pixels).x)) : 0.0F;
     add_text(String::utf8(content->name.c_str()), header,
-        screen_rect({name_left, header_top - band_height, std::max(1.0F, cost_right - name_left), band_height}, placement),
+        text_rect({name_left, header_top - band_height, std::max(1.0F, cost_right - cost_width - name_left), band_height}, header_style),
         HORIZONTAL_ALIGNMENT_LEFT, false);
+    if (cost_width > 0.0F)
+        add_text(income, cost, text_rect({cost_right - cost_width, header_top - band_height, cost_width, band_height}, cost_style),
+            HORIZONTAL_ALIGNMENT_RIGHT, false);
     if (emblem.is_valid()) {
         const float centre_x = popup_left + constants.icon_x_offset - population_shift;
         const float centre_y = header_top - band_height * 0.5F + constants.icon_y_offset;
@@ -297,7 +311,7 @@ void GalacticMode::State::update_planet_info_card(const presentation::ui::ShellP
             placement), Color(1, 1, 1, 1));
     }
     for (std::size_t index = 0; index < paragraphs.size(); ++index)
-        add_text(paragraphs[index], body, screen_rect(layout.rows[1 + index], placement), HORIZONTAL_ALIGNMENT_LEFT, true);
+        add_text(paragraphs[index], body, text_rect(layout.rows[1 + index], body_style), HORIZONTAL_ALIGNMENT_LEFT, true);
     if (pips && separator.is_valid())
         add_texture(separator, screen_rect(layout.rows[separator_row], placement), Color(1, 1, 1, 1));
     // The pips advance by their rendered width; filled ones take the owner's colour, the rest the same colour dimmed

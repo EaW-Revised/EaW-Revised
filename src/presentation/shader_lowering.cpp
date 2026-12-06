@@ -271,6 +271,8 @@ private:
     bool is_movement(std::size_t node, std::size_t depth = 1U);
     std::uint32_t movement_defined(std::size_t node, std::size_t depth = 1U);
     bool one(std::size_t node, std::uint32_t component, const std::vector<std::uint32_t>& known, std::size_t depth = 1U);
+    void demand(std::size_t node, std::uint32_t required, std::vector<std::uint32_t>& live, std::size_t depth = 1U);
+    void narrow_reads();
     void prove_outputs();
     void emit();
     void append(std::string& out, std::string_view text);
@@ -714,7 +716,8 @@ void Parser::read(std::size_t index, std::uint32_t required, std::size_t depth, 
             // The name and masks make the refusal attributable (fixed text plus identifiers, no shader body).
             const std::string detail = "read of an undefined component: " + source.name + " needs " + std::to_string(required)
                 + " has " + std::to_string(source.assigned);
-            fail(symbol, node.offset, detail.c_str());
+            static thread_local std::string kept; kept = detail; // the message must outlive this frame
+            fail(symbol, node.offset, kept.c_str());
         }
         if (source.port) result_.ports[*source.port].read_mask |= required;
         if (source.storage == Storage::uniform)
@@ -727,6 +730,14 @@ void Parser::read(std::size_t index, std::uint32_t required, std::size_t depth, 
         for (std::size_t i = 0U; i < node.text.size(); ++i)
             if ((required & (1U << i)) != 0U) selected |= 1U << alphabet.find(node.text[i]);
         read(node.children[0U], selected, depth + 1U, movement);
+    } else if (node.kind == NodeKind::unary || (node.kind == NodeKind::binary && (node.text == "+" || node.text == "-"
+                   || node.text == "*" || node.text == "/"))) {
+        // Component-wise arithmetic: result component i reads component i of every vector operand (and the whole of a scalar
+        // operand), so only the components of the result a consumer needs are read. `(-r3).xyz` does not read r3.w.
+        for (const auto child : node.children) {
+            const auto width = nodes_[child].type.width;
+            read(child, width == node.type.width ? required : (required != 0U ? 1U : 0U), depth + 1U, false);
+        }
     } else {
         const bool constructor = node.kind == NodeKind::call && named_type(node.text);
         for (const auto child : node.children) read(child, mask(nodes_[child].type), depth + 1U, movement && constructor);
@@ -826,6 +837,97 @@ bool Parser::one(std::size_t index, std::uint32_t component, const std::vector<s
         return one(node.children[1U], component, known, depth + 1U)
             && one(node.children[2U], component, known, depth + 1U);
     return false;
+}
+// Backward liveness over the straight-line entry: an input port's read_mask is the set of its components that can reach an
+// output. A compiler keeps a whole register where it needs three components (`mov_sat r3, v2` then `r3.xyz`), and the
+// unused fourth component must not make a vertex output that never wrote it look unlinkable. A component that does reach an
+// output stays in the mask, so a real read of an unwritten component still refuses at the link.
+void Parser::demand(std::size_t index, std::uint32_t required, std::vector<std::uint32_t>& live, std::size_t depth) {
+    const auto& node = nodes_[index]; budget_.depth(depth, node.offset);
+    required &= mask(node.type);
+    if (required == 0U) return;
+    if (node.kind == NodeKind::literal) return;
+    if (node.kind == NodeKind::reference) { live[node.symbol] |= required; return; }
+    if (node.kind == NodeKind::swizzle) {
+        std::string_view alphabet;
+        for (const auto group : {std::string_view("xyzw"), std::string_view("rgba"), std::string_view("stpq")})
+            if (group.find(node.text.front()) != std::string_view::npos) alphabet = group;
+        std::uint32_t selected{};
+        for (std::size_t i = 0U; i < node.text.size(); ++i)
+            if ((required & (1U << i)) != 0U) selected |= 1U << alphabet.find(node.text[i]);
+        demand(node.children[0U], selected, live, depth + 1U);
+        return;
+    }
+    const auto componentwise = [&](std::uint32_t result_mask) {
+        for (const auto child : node.children) {
+            const auto width = nodes_[child].type.width;
+            demand(child, width == node.type.width ? result_mask : (width == 1U ? 1U : mask(nodes_[child].type)), live, depth + 1U);
+        }
+    };
+    if (node.kind == NodeKind::unary || (node.kind == NodeKind::binary && (node.text == "+" || node.text == "-"
+            || node.text == "*" || node.text == "/"))) { componentwise(required); return; }
+    if (node.kind == NodeKind::select) {
+        demand(node.children[0U], 1U, live, depth + 1U);
+        demand(node.children[1U], required, live, depth + 1U);
+        demand(node.children[2U], required, live, depth + 1U);
+        return;
+    }
+    if (node.kind == NodeKind::call) {
+        if (named_type(node.text)) {
+            if (node.children.size() == 1U && nodes_[node.children[0U]].type.width == 1U) { demand(node.children[0U], 1U, live, depth + 1U); return; }
+            std::uint32_t offset{};
+            for (const auto child : node.children) {
+                const auto child_mask = mask(nodes_[child].type);
+                demand(child, (required >> offset) & child_mask, live, depth + 1U);
+                offset += nodes_[child].type.width;
+            }
+            return;
+        }
+        constexpr std::array each{"min", "max", "clamp", "pow", "mix", "abs", "floor", "fract", "exp2", "log2", "sqrt",
+            "inversesqrt", "isnan", "not", "equal", "notEqual", "lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual"};
+        if (std::find(each.begin(), each.end(), node.text) != each.end()) { componentwise(required); return; }
+    }
+    for (const auto child : node.children) demand(child, mask(nodes_[child].type), live, depth + 1U);
+}
+void Parser::narrow_reads() {
+    std::vector<std::uint32_t> live(symbols_.size());
+    for (std::size_t i = 0U; i < symbols_.size(); ++i)
+        if (symbols_[i].port && result_.ports[*symbols_[i].port].direction == Direction::output) live[i] = mask(symbols_[i].type);
+    for (auto it = statements_.rbegin(); it != statements_.rend(); ++it) {
+        const auto& statement = *it;
+        budget_.step(1U, statement.offset);
+        if (statement.declaration) {
+            const auto needed = live[statement.symbol];
+            live[statement.symbol] = 0U;
+            if (statement.initialized) demand(statement.right, needed, live);
+            continue;
+        }
+        // Map each component of the assigned expression to the component of the variable it lands in.
+        std::vector<std::uint32_t> target(nodes_[statement.left].type.width);
+        for (std::uint32_t i = 0U; i < target.size(); ++i) target[i] = i;
+        auto current = statement.left;
+        while (nodes_[current].kind == NodeKind::swizzle) {
+            const auto& node = nodes_[current];
+            std::string_view alphabet;
+            for (const auto group : {std::string_view("xyzw"), std::string_view("rgba"), std::string_view("stpq")})
+                if (group.find(node.text.front()) != std::string_view::npos) alphabet = group;
+            for (auto& component : target) component = static_cast<std::uint32_t>(alphabet.find(node.text[component]));
+            current = node.children[0U];
+        }
+        const auto symbol = nodes_[current].symbol;
+        std::uint32_t needed{}, landed{};
+        for (std::uint32_t i = 0U; i < target.size(); ++i) {
+            landed |= 1U << target[i];
+            if ((live[symbol] & (1U << target[i])) != 0U) needed |= 1U << i;
+        }
+        // An ordinary assignment replaces the components it writes; a compound one reads the old value, which stays live.
+        if (statement.operation == "=") live[symbol] &= ~landed;
+        const auto width = nodes_[statement.right].type.width;
+        demand(statement.right, width == 1U ? (needed != 0U ? 1U : 0U) : needed, live);
+    }
+    for (std::size_t i = 0U; i < symbols_.size(); ++i)
+        if (symbols_[i].port && result_.ports[*symbols_[i].port].direction == Direction::input)
+            result_.ports[*symbols_[i].port].read_mask = live[i];
 }
 void Parser::prove_outputs() {
     std::vector<std::uint32_t> known(symbols_.size());
@@ -932,7 +1034,7 @@ LoweredStage Parser::run() {
     if (result_.stage != Stage::vertex && result_.stage != Stage::fragment) fail(unsupported, 0U, "unsupported shader stage");
     while (peek().kind != TokenKind::end && peek().text != "void") { budget_.step(1U, peek().offset); global(); }
     if (peek().kind == TokenKind::end) fail(syntax, peek().offset, "missing shader entry");
-    entry(); prove_outputs(); emit(); return std::move(result_);
+    entry(); narrow_reads(); prove_outputs(); emit(); return std::move(result_);
 }
 
 } // namespace

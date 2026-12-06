@@ -6,6 +6,7 @@
 #include "eawr/vfs/vfs_fwd.hpp"
 
 #include <array>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -28,6 +29,13 @@
 namespace eawr::presentation::ui {
 
 using Rgb = std::array<std::uint8_t, 3>;
+
+// Fraction consumed by the world-bar drawing path; no bar exists without a pool.
+[[nodiscard]] inline std::optional<float> energy_bar_fraction(const sim::tactical::InstanceDurability& durability) noexcept {
+    if (!durability.energy || !durability.max_energy || durability.max_energy->raw() <= 0) return std::nullopt;
+    return std::clamp(static_cast<float>(durability.energy->raw())
+        / static_cast<float>(durability.max_energy->raw()), 0.0F, 1.0F);
+}
 
 // Cursor-area preview dimensions in world units; nonpositive inputs produce no overlay.
 [[nodiscard]] constexpr std::optional<float> area_preview_side(float distance, float faction_scale) noexcept {
@@ -227,6 +235,8 @@ struct WorldUiSettings final {
 [[nodiscard]] Rgb health_bar_colour(int level) noexcept;
 // WU-15: the shield bar is always I_BAR_SHIELD_<size>10.
 inline constexpr Rgb shield_bar_colour{0, 190, 255};
+// Owner-chosen demo look for the optional energy bar.
+inline constexpr Rgb energy_bar_colour{255, 220, 0};
 
 // WU-16, WU-17: which bars a unit shows this frame.
 struct BarUnit {

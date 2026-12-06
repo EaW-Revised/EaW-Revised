@@ -1496,6 +1496,7 @@ struct GalacticMode::State final {
     std::string queued_underway; // the purchase hook's type, voiced once audio exists
     std::shared_ptr<MapMode> tactical;
     godot::Node3D* tactical_host{};
+    bool battle_input_probe_enabled{};
     std::vector<std::shared_ptr<const live_session::PreparedBattle>> battles;
     std::vector<std::uint64_t> entry_ticks;
     std::size_t cycle{};

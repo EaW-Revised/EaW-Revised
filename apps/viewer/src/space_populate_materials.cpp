@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <map>
@@ -33,6 +34,20 @@
 #include <variant>
 
 namespace eawr::presentation::godot_backend {
+
+namespace {
+// --eawr-space-populate-reject-upload-model: the model path contains the fragment, ignoring case.
+[[nodiscard]] bool test_rejects_model(const std::string_view fragment, const std::string_view model_path) {
+    if (fragment.empty() || fragment.size() > model_path.size()) return false;
+    const auto lower = [](const char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    for (std::size_t start = 0; start + fragment.size() <= model_path.size(); ++start) {
+        std::size_t at = 0;
+        while (at < fragment.size() && lower(model_path[start + at]) == lower(fragment[at])) ++at;
+        if (at == fragment.size()) return true;
+    }
+    return false;
+}
+} // namespace
 
 // The land path's lighting policy (MapMode::State::lighting_state) applied to
 // the space scene: SH from the environment's three lights and ambient, or the
@@ -172,7 +187,8 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         profile.emplace(core::load_profile::Phase::surface_renderer_upload);
         std::optional<core::load_profile::DetailModelScope> upload_timer;
         upload_timer.emplace(model_path, core::load_profile::ModelField::upload);
-        const auto uploaded = options_.reject_upload_for_test && upload_failures_.empty()
+        const auto uploaded = (options_.reject_upload_for_test && upload_failures_.empty())
+                || test_rejects_model(options_.reject_upload_model_for_test, model_path)
             ? core::Result<void>::failure({.code = "EAWR-SPACE-POPULATE-TEST",
                                            .message = "injected supported surface upload failure", .logical_path = {}, .line = {}, .column = {}, .source_id = {}})
             : renderer.upload(next_asset,
@@ -199,16 +215,11 @@ void SpacePopulation::reject_upload(std::string detail) {
     upload_failures_.push_back(std::move(detail));
 }
 
-SpacePopulation::SurfaceUpload SpacePopulation::register_surface_upload(const sim::AssetId asset, const assets::Model& model,
-    const std::uint32_t mesh_index, const std::uint32_t submesh_index, const RenderPass pass, const bool effect_clock) {
+SpacePopulation::SurfaceUpload SpacePopulation::measure_surface(const assets::Model& model,
+    const std::uint32_t mesh_index, const std::uint32_t submesh_index) {
         const assets::Submesh& submesh = model.meshes[mesh_index].submeshes[submesh_index];
         std::optional<core::load_profile::Scope> profile;
         SurfaceUpload upload;
-        upload.renderer_asset = asset;
-        uploaded_.push_back(upload.renderer_asset);
-        if (effect_clock) effect_clock_assets_.push_back(upload.renderer_asset);
-        passes_.emplace(upload.renderer_asset, pass);
-        ++surfaces_uploaded_;
         profile.emplace(core::load_profile::Phase::surface_pose_bounds);
         const std::int32_t bone = model.meshes[mesh_index].bone;
         if (!model.bones.empty() && (bone >= 0 || !submesh.skin_bones.empty())) {
@@ -231,6 +242,17 @@ SpacePopulation::SurfaceUpload SpacePopulation::register_surface_upload(const si
                 upload.maximum[axis] = std::max(upload.maximum[axis], point[axis]);
             }
         }
+        return upload;
+    }
+
+SpacePopulation::SurfaceUpload SpacePopulation::register_surface_upload(const sim::AssetId asset, const assets::Model& model,
+    const std::uint32_t mesh_index, const std::uint32_t submesh_index, const RenderPass pass, const bool effect_clock) {
+        SurfaceUpload upload = measure_surface(model, mesh_index, submesh_index);
+        upload.renderer_asset = asset;
+        uploaded_.push_back(upload.renderer_asset);
+        if (effect_clock) effect_clock_assets_.push_back(upload.renderer_asset);
+        passes_.emplace(upload.renderer_asset, pass);
+        ++surfaces_uploaded_;
         return upload;
     }
 

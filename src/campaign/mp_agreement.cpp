@@ -175,8 +175,16 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
         if (!saved_setup.value().uses_network_transport()
             || saved_setup.value().seed != out.plan->galaxy().seed
             || saved_setup.value().campaign_identity != out.plan->galaxy().campaign_identity
-            || saved_setup.value().content_identity != out.plan->galaxy().content_identity)
-            return refuse<Derived>("saved_setup_identity_mismatch");
+            || saved_setup.value().content_identity != out.plan->galaxy().content_identity) {
+            // #9637: name which part differs, so a field report says whether the seed, the roster/seat setup or the installed data moved.
+            std::string parts;
+            const auto add = [&](const bool differs, std::string_view name) { if (differs) parts += (parts.empty() ? "" : ", ") + std::string(name); };
+            add(!saved_setup.value().uses_network_transport(), "network transport");
+            add(saved_setup.value().seed != out.plan->galaxy().seed, "seed");
+            add(saved_setup.value().campaign_identity != out.plan->galaxy().campaign_identity, "campaign identity (roster, seats, rules)");
+            add(saved_setup.value().content_identity != out.plan->galaxy().content_identity, "content identity (installed data)");
+            return refuse<Derived>("saved_setup_identity_mismatch: differs in " + parts);
+        }
         if (auto valid = checkpoint::check_identities(saved.value().header, identities); !valid)
             return Result::failure(valid.error());
         verify_scope.reset();
@@ -441,6 +449,49 @@ core::Result<void> admit_mp_extra_seats(GameSession& session, const std::span<co
         if (auto admitted = session.admit_human_seats(players); !admitted) return admitted;
     if (!std::all_of(extras.begin(), extras.end(), has)) return refuse<void>("extra_seat_mismatch");
     return core::Result<void>::success();
+}
+
+std::string mp_seat_view_problem(const CampaignSetupPlan& plan, const GameSession& session, const sim::SeatId seat) {
+    const auto& galaxy = session.galaxy();
+    const auto seats = galaxy.seats();
+    const auto live = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat; });
+    const auto bindings = plan.player_bindings();
+    const auto binding_of = [&](const gc::PlayerId player) {
+        return std::find_if(bindings.begin(), bindings.end(), [&](const auto& row) { return row.player.player_id == player; });
+    };
+    const auto faction_of = [&](const gc::PlayerId player) {
+        const auto found = binding_of(player);
+        return found == bindings.end() ? std::string{} : found->faction;
+    };
+    std::string reason;
+    if (live == seats.end()) reason = "the seat is not in the session's seat table";
+    else if (live->kind != sim::SeatKind::human) reason = "the seat is not a human seat";
+    else if (!live->active) reason = "the seat is not active (its player left the saved game and nobody took the seat back)";
+    else {
+        const auto& snapshot = galaxy.snapshot();
+        // A session built without an observer setup (a headless fixture) has no per-seat view to open: nothing to check there.
+        if (!snapshot || !snapshot->observer()) return {};
+        const auto view = galaxy.view_snapshot({live->player});
+        if (!view) reason = "the seat's player is not a human observer of the campaign";
+        else if (view->view_player() != live->player) reason = "the seat's view belongs to player " + std::to_string(view->view_player());
+        else if (const auto binding = binding_of(live->player); binding == bindings.end()) reason = "the plan binds no faction to the seat's player";
+        else if (!binding->active) reason = "the plan marks the seat's player inactive";
+        else if (binding->faction.empty()) reason = "the plan binds an empty faction name to the seat's player";
+    }
+    if (reason.empty()) return {};
+    std::string out = "seat " + std::to_string(seat.value);
+    if (live != seats.end()) out += " (player " + std::to_string(live->player) + ", faction " + faction_of(live->player) + ")";
+    out += ": " + reason + ". Bindings checked:";
+    for (const auto& row : bindings)
+        out += " [player " + std::to_string(row.player.player_id) + " active=" + (row.active ? "1" : "0") + " faction=" + row.faction + "]";
+    out += ". Seats:";
+    for (const auto& row : seats)
+        out += " [seat " + std::to_string(row.seat_id.value) + " player " + std::to_string(row.player) + (row.kind == sim::SeatKind::human ? " human" : " other")
+            + " active=" + (row.active ? "1" : "0") + "]";
+    out += ". Human observers:";
+    if (const auto& snapshot = galaxy.snapshot(); snapshot && snapshot->observer())
+        for (const auto player : snapshot->observer()->human_observers) out += " " + std::to_string(player);
+    return out;
 }
 
 core::Result<MpAgreement> plan_mp_restore_identity(const MpLocalContent& local, const gc::MpRoster& roster,

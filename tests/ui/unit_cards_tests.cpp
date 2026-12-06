@@ -103,6 +103,7 @@ void test_card_units_fold_squadrons() {
         {902, "X-Wing", spoiler_lock, 0.6, 1.0, xwings},
         {951, "Y-Wing", ion_cannon_shot, 0.4, std::nullopt, mixed},
     };
+    selection[1].energy = 0.6;
     const auto cards = ui::card_units(selection);
     expect(cards.size() == 3, "two craft of one homogeneous squadron fold into one card");
     expect(cards[0].squadron && cards[0].id == 900 && cards[0].type == "Rebel_X-Wing_Squadron",
@@ -110,6 +111,7 @@ void test_card_units_fold_squadrons() {
     expect(cards[0].members == std::vector<sim::EntityId>{901, 902, 903}, "a squadron card selects its live craft");
     expect(std::abs(cards[0].health - 0.8) < 1e-9 && !cards[0].shield, "a squadron shows team health and no shield");
     expect(cards[1].id == 10 && cards[1].shield && std::abs(*cards[1].shield - 0.25) < 1e-9, "a ship keeps its shield");
+    expect(cards[1].energy && std::abs(*cards[1].energy - 0.6) < 1e-9, "a ship keeps its energy");
     expect(!cards[2].squadron && cards[2].id == 951 && cards[2].type == "Y-Wing", "a mixed squadron's craft show as themselves");
 
     // WHE-SQ-01 / L-2: homogeneity is authored, not inferred from craft type names.
@@ -127,12 +129,14 @@ void test_card_units_fold_squadrons() {
 }
 
 void test_one_ship() {
-    const std::vector<ui::CardUnit> units{unit(10, "Nebulon_B_Frigate", defend, 0.55, 0.3)};
+    std::vector<ui::CardUnit> units{unit(10, "Nebulon_B_Frigate", defend, 0.55, 0.3)};
+    units[0].energy = 0.4;
     const auto layout = ui::layout_unit_cards(units, 24);
     expect(layout.cards.size() == 1 && layout.cards[0].slot == 0, "one ship fills the first slot");
     expect(!layout.cards[0].stacked && layout.cards[0].count == 1, "a single card is not stacked");
     expect(layout.cards[0].health_level == 6, "55 % health shows six of ten");
     expect(layout.cards[0].shield && std::abs(*layout.cards[0].shield - 0.3) < 1e-9, "the shield bar keeps its percent");
+    expect(layout.cards[0].energy && std::abs(*layout.cards[0].energy - 0.4) < 1e-9, "the energy bar keeps its percent");
     expect(layout.borders.size() == 1 && layout.borders[0].column == 0 && layout.borders[0].piece == ui::BorderPiece::full,
            "a one-column group has the full border");
     expect(layout.groups == 1, "one ability group");

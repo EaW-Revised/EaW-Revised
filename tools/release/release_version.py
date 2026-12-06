@@ -21,8 +21,8 @@ VERSION_FILE = ROOT / "config" / "release-version.json"
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 # The rule CMake (EAWR_KIT_LABEL) and package_release.py apply to a kit label.
 LABEL = re.compile(r"[A-Za-z0-9._-]{1,32}")
-# A release candidate is the release version plus -rc<N>: the tag v0.3.6-rc1 of release version 0.3.6, labelled 0.3.6-rc1.
-CANDIDATE = re.compile(r"-rc[1-9][0-9]{0,2}")
+# Prerelease numbers are positive and limited to three digits, as for release candidates.
+CANDIDATE = re.compile(r"-(?:rc|preview\.)[1-9][0-9]{0,2}")
 SUFFIX = re.compile(r"[A-Za-z0-9._-]{0,24}")
 
 
@@ -65,10 +65,10 @@ def kit_version(label: str, commit: str, version: str | None = None) -> str:
 
 
 def check_tag(tag: str, version: str | None = None) -> None:
-    """A release tag is v<release version>, or v<release version>-rc<N> for a release candidate."""
+    """A release tag is v<release version>, or a numbered -rc<N> or -preview.<N> prerelease."""
     version = read() if version is None else version
     if tag != "v" + version and not (tag.startswith("v" + version) and CANDIDATE.fullmatch(tag[len(version) + 1:])):
-        raise ValueError(f"release tag {tag!r} does not match config/release-version.json ({version}); expected v{version} or v{version}-rc<N>")
+        raise ValueError(f"release tag {tag!r} does not match config/release-version.json ({version}); expected v{version} or v{version}-rc<N> or v{version}-preview.<N>")
 
 
 def tag_label(tag: str, version: str | None = None) -> str:

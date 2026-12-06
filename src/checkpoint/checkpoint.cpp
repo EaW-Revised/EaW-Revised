@@ -1,4 +1,5 @@
 #include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/checkpoint/save_file.hpp"
 
 #include "encoding_internal.hpp"
 #include "eawr/core/sha256.hpp"
@@ -183,8 +184,15 @@ core::Result<std::vector<std::uint8_t>> write_checkpoint(const Checkpoint& check
     return core::Result<Bytes>::success(std::move(out.bytes()));
 }
 
-core::Result<Checkpoint> parse_checkpoint(const std::span<const std::uint8_t> bytes, const std::string_view path) {
+core::Result<Checkpoint> parse_checkpoint(std::span<const std::uint8_t> bytes, const std::string_view path) {
     core::work::bump(core::work::Kind::checkpoint_parse);
+    std::vector<std::uint8_t> expanded;
+    if (compressed_save_file(bytes)) {
+        auto raw = expand_save_file(bytes, path);
+        if (!raw) return core::Result<Checkpoint>::failure(raw.error());
+        expanded = std::move(raw).value();
+        bytes = expanded;
+    }
     if (bytes.size() > max_bytes) {
         return fail<Checkpoint>(diagnostic_codes::resource_limit,
             std::to_string(bytes.size()) + " bytes exceed the checkpoint limit of " + std::to_string(max_bytes), path);

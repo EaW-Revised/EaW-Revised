@@ -30,7 +30,7 @@ class SpaceGraphicalCases:
         test_shadow_report_default_and_debug_ship,
         test_debug_ship_hardpoint_states,
         test_station_markers_attach_no_effects,
-        test_supported_population_upload_failure_fails_run_with_placement,
+        test_supported_population_upload_failure_does_not_stop_run,
         test_coruscant_attached_effects_tick_in_environment_view,
         test_coruscant_prewarmed_asteroid_density,
         test_coruscant_props_tumble_through_their_idle_clips,

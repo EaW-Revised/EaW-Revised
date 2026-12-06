@@ -86,6 +86,9 @@ public:
         std::uint32_t idle_offset{};
         std::function<std::optional<std::array<std::uint8_t, 3>>(const scene::Placement&)> team_colour;
         bool reject_upload_for_test{};
+        // --eawr-space-populate-reject-upload-model <path fragment>: every surface upload of a model whose path contains the
+        // fragment (any case) is refused, so a live unit's hull can be left wholly un-uploaded (pick volume regression).
+        std::string reject_upload_model_for_test;
         std::optional<DebugShip> debug_ship;
         // --eawr-space-place-at (#70 movement evidence): inert FoC space units at explicit
         // source positions and yaws, such as the samples of a movement trace. Not composed
@@ -131,8 +134,8 @@ public:
     [[nodiscard]] static std::optional<lighting::Environment> environment(
         const assets::Map& map, std::string_view choice, std::string& failure);
 
-    // False when nothing can be composed (no catalog, or a drawn surface fails
-    // to upload); failure() says why and everything uploaded is released.
+    // False when nothing can be composed (for example, no catalog); failure()
+    // says why. Individual failed surface uploads are reported and skipped.
     [[nodiscard]] bool compose(GodotRenderer& renderer, const assets::Map& map, const vfs::Vfs& filesystem,
                                const FixedCamera& camera, std::span<const std::uint32_t> environment_records,
                                sim::AssetId first_asset, sim::EntityId first_entity,
@@ -440,6 +443,16 @@ private:
         ComposeTextureCache& textures, sim::AssetId& next_asset,
         std::string_view model_path, std::uint32_t mesh_index, std::uint32_t submesh_index,
         std::span<const scene::TextureBinding> resolved, const std::string& identity, std::string& skipped);
+    // The bind-pose pose and model-space bounds of one surface, read from the model's own geometry: no renderer and no
+    // upload are involved, so a surface that failed to upload measures the same as one that uploaded.
+    [[nodiscard]] static SurfaceUpload measure_surface(const assets::Model& model, std::uint32_t mesh_index,
+        std::uint32_t submesh_index);
+    // A drawn surface the renderer refused still belongs to its live unit's selection volume: queues its measured bounds
+    // on the batch (grown into live_bounds_ / live_hull_bounds_ at commit) without making a piece, so a skipped surface
+    // changes only what is drawn. `local` is the surface's frame in the ship's model space; `hull` counts it for the hull box.
+    static void keep_unuploaded_bounds(ComposeBatch& batch, scene::VfsAssetCache& cache, std::string_view model_path,
+        std::uint32_t mesh_index, std::uint32_t submesh_index, const std::optional<std::size_t>& live_ship,
+        const sim::math::Mat3x4& local, bool hull);
     // What every surface upload records once the renderer has it: the asset, its pass and its bind-pose bounds.
     [[nodiscard]] SurfaceUpload register_surface_upload(sim::AssetId asset, const assets::Model& model,
         std::uint32_t mesh_index, std::uint32_t submesh_index, RenderPass pass, bool effect_clock);

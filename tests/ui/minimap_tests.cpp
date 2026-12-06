@@ -157,6 +157,66 @@ void test_faction_colour_resolver() {
                && ui::resolved_faction_colour(read, "Pirates", "Rebel", true) == own("Pirates"),
            "WGUI-187: the option on swaps in the GameConstants colours for the local and the other playable factions");
     expect(!ui::resolved_faction_colour(read, "Hutts", "Rebel", true), "an unknown faction has no colour");
+    expect(ui::campaign_tactical_colour(read, "Rebel", "Rebel", true, false, true) == read.player_colour
+               && ui::campaign_tactical_colour(read, "Empire", "Rebel", true, false, true) == read.enemy_colour
+               && ui::campaign_tactical_colour(read, "Pirates", "Rebel", true, false, true) == own("Pirates")
+               && ui::campaign_tactical_colour(read, "Neutral", "Rebel", true, false, true) == own("Neutral"),
+           "campaign tactical colours use the faction resolver");
+    expect(!ui::campaign_tactical_colour(read, "Rebel", "Rebel", true, false, false)
+               && !ui::campaign_tactical_colour(read, "Rebel", "Rebel", false, false, true)
+               && !ui::campaign_tactical_colour(read, "Rebel", "Rebel", true, true, true)
+               && !ui::campaign_tactical_colour(read, "Rebel", "", true, false, true),
+           "option off, skirmish, multiplayer and observers preserve their existing tactical colours");
+    const data::ui::Rgba8 fallback{11, 22, 33, 255};
+    const auto extents = ui::minimap_extents(-100, 100, -100, 100);
+    ui::MinimapTypeLooks radar_type;
+    radar_type.visible = true;
+    const auto looks = [&](std::string_view) -> const ui::MinimapTypeLooks& { return radar_type; };
+    for (const bool campaign : {false, true}) for (const bool simplified : {false, true}) {
+        for (const auto& [faction, enabled] : std::vector<std::pair<std::string, data::ui::Rgba8>>{
+                 {"Rebel", *read.player_colour}, {"Empire", *read.enemy_colour}, {"Pirates", *own("Pirates")}}) {
+            const ui::TacticalColourInput input{read, faction, "Rebel", campaign, false, simplified};
+            const auto expected = campaign && simplified ? enabled : fallback;
+            ui::MinimapUnit live;
+            live.id = 42;
+            live.owner_colour = fallback;
+            live = ui::tactical_radar_unit(std::move(live), input);
+            ui::MinimapMemory memory;
+            memory.id = live.id;
+            memory.owner_colour = fallback;
+            memory.previously_revealed = memory.retained_model = true;
+            memory = ui::tactical_radar_memory(std::move(memory), input);
+            const auto live_blips = ui::minimap_blips(std::span(&live, 1), looks, extents, read);
+            const auto memory_blips = ui::minimap_blips({}, looks, extents, read, std::span(&memory, 1));
+            expect(live_blips.size() == 1 && memory_blips.size() == 1
+                && live_blips.front().colour == expected && memory_blips.front().colour == expected
+                && memory_blips.front().remembered, "tactical live and remembered radar use the row colour");
+            expect(ui::tactical_capture_endpoint(fallback, input) == expected,
+                "tactical capture endpoint uses its owner's row colour");
+            expect(ui::tactical_world_icon({11,22,33}, input) == std::array<std::uint8_t, 3>{expected.r, expected.g, expected.b},
+                "tactical world icon uses its owner's row colour");
+        }
+    }
+    const ui::TacticalColourInput local{read, "Rebel", "Rebel", true, false, true};
+    const ui::TacticalColourInput enemy{read, "Empire", "Rebel", true, false, true};
+    ui::MinimapUnit changing;
+    changing.owner_colour = fallback;
+    changing.capture = ui::MinimapCaptureColour{false, ui::tactical_capture_endpoint(fallback, enemy),
+        ui::tactical_capture_endpoint(fallback, local), 0.0};
+    changing = ui::tactical_radar_unit(std::move(changing), enemy);
+    auto draw = [&](const ui::MinimapSettings& settings) { return ui::minimap_blips(std::span(&changing, 1), looks, extents, settings); };
+    expect(draw(read).front().colour == *read.enemy_colour, "capture starts with old owner's colour");
+    changing.capture->progress = 1.0;
+    expect(draw(read).front().colour == *read.player_colour, "capture ends with new owner's colour");
+    changing.capture->raw_local_fog = true;
+    expect(draw(read).front().colour == ui::neutral_faction_colour(read), "fog still masks capture ownership");
+    changing.capture.reset();
+    auto overrides = read;
+    overrides.colorize_enemy = overrides.colorize_selected = true;
+    changing.hostile = true;
+    expect(draw(overrides).front().colour == overrides.enemy, "enemy override follows campaign colour");
+    changing.selected = true;
+    expect(draw(overrides).front().colour == overrides.selected, "selection overrides enemy and campaign colours");
     // The drag box: the local faction's resolved colour, or Neutral_UI_Color while Use_Neutral_UI_Color is on.
     expect(ui::select_box_colour(read, "Rebel", false) == own("Rebel")
                && ui::select_box_colour(read, "Rebel", true) == read.player_colour,
@@ -778,6 +838,9 @@ void test_radar_fog_contract() {
     expect(blips.size() == 1 && blips[0].remembered && blips[0].colour == memory.owner_colour
         && blips[0].centre == ui::minimap_point(extents, 123, 321),
         "WNO-44: stored transform/owner draw independently of live fogged flag");
+    unit.owner_colour = memory.owner_colour;
+    expect(draw().front().colour == blips.front().colour,
+        "WNO-44: a non-capture blip keeps its supplied colour when it becomes remembered");
     memory.capture_point = true;
     expect(remembered().front().colour == data::ui::Rgba8{100,100,100,255}, "WNO-44: capture memory is neutral");
     type.visible = false;

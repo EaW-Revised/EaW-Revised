@@ -139,6 +139,21 @@ class LauncherSmoke(unittest.TestCase):
         self.package = Package()
         self.addCleanup(self.package.close)
 
+    def test_self_check_keeps_player_data_empty(self):
+        p = self.package
+        p.user_data.mkdir()
+        p.appdata.mkdir()
+        (p.package / "launcher").mkdir()
+        (p.package / "launcher" / "project.godot").write_text("config_version=5\n", encoding="utf-8")
+        result = p.run("--mods", "--eawr-self-check", env={"XDG_DATA_HOME": str(p.appdata)})
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(list(p.user_data.iterdir()), [])
+        self.assertEqual(list(p.appdata.iterdir()), [])
+        record = p.recorded()
+        self.assertNotEqual(pathlib.Path(record["appdata"]), p.appdata)
+        self.assertIn("--log-file", record["argv"])
+        self.assertFalse(pathlib.Path(record["appdata"]).exists(), "temporary user directory was removed")
+
     def test_first_run_starts_godot_hidden_with_the_front_end_arguments(self):
         p = self.package
         result = p.run("--game-root", str(p.game / "corruption"), "--godot-quit-after", "7", "--", "--eawr-audio", "off")

@@ -1,5 +1,9 @@
 # Checkpoint format EAWRCKP v1
 
+Galactic save files use a disk envelope when compression reduces the file size. It contains the eight ASCII bytes
+`EAWRDFL1`, the canonical length as a little-endian 32-bit integer, and a level-1 zlib stream. Readers accept
+both this envelope and the original EAWRCKP bytes. Multiplayer save transfers advertise and send the canonical length.
+
 The one authoritative checkpoint of a game session, as the M3 galactic architecture decides
 (legacy EAWR-2015): player saves, multiplayer resync and join (legacy EAWR-250), and the galactic capacity
 measurement (legacy EAWR-252) all use it. It is the remake's own format; the remake never reads the

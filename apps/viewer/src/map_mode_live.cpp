@@ -1520,6 +1520,12 @@ bool MapMode::pointer_confine_allowed(const bool allow_movie) const {
         && (allow_movie || !(state.space && state.space->live_camera_movie()));
 }
 
+bool MapMode::test_battle_input_live() const {
+    const State& state = *state_;
+    return state.live_session && state.live_session->phase() == LiveSessionView::Phase::running
+        && !state.cinematic_owns_camera() && !state.options.attract;
+}
+
 void MapMode::set_pointer_blocked(const bool blocked) { state_->pointer_blocked = blocked; }
 
 void MapMode::pointer_left() {

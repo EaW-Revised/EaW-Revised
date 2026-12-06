@@ -11,4 +11,7 @@ Forces of Corruption (Steam is found automatically; otherwise pass `--game-root`
    `./play.sh --check` to test your system without starting the game.
 
 It was tested with software rendering on Ubuntu 24.04, not yet on a range of graphics cards: reports from real
-hardware are welcome. There is no launcher or mod manager on Linux yet. The player never writes into its own folder.
+hardware are welcome. The player never writes into its own folder.
+
+The AppImage of the same release (`...-x86_64.AppImage`) holds this player with the launcher and Revised Launcher, the
+mod manager: make it executable (`chmod +x`) and run it. It finds the game and your Steam Workshop mods the same way.

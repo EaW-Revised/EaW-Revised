@@ -9,6 +9,8 @@
 #include "eawr/sim/tactical/damage.hpp"
 #include "eawr/sim/tactical/ion.hpp"
 #include "eawr/sim/tactical/session.hpp"
+#include "eawr/presentation/ui/world_ui.hpp"
+#include "../../src/sim/tactical/checkpoint_access_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -397,12 +399,53 @@ void test_session_stun() {
     const auto pool = drained.durability_state(2);
     expect(pool && pool->energy < units(300) && pool->hull.raw() == 600 * one,
         "EN-07: in a session the ion cannon drains the frigate's pool and leaves its hull");
+    const auto presentation_snapshot = drained.snapshot();
+    for (const auto& instance : presentation_snapshot->instances()) {
+        if (instance.entity_id == 2) {
+            expect(pool && instance.durability && instance.durability->energy == pool->energy
+                && instance.durability->max_energy == units(300),
+                "the presentation snapshot follows the drained pool and its capacity");
+        }
+    }
     // Contracts at 1, 2, 4 and 8 workers: every tick's state and snapshot hash match the inline run.
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         expect(run(duel(true), executor, 300).rows == stunned.rows,
             "ion duel hashes match with " + std::to_string(workers) + " worker(s)");
     }
+}
+
+void test_energy_bar_state() {
+    const eawr::sim::InlineExecutor executor;
+    const auto fraction = [&](const std::int64_t amount, const bool hit) {
+        auto session = duel(false);
+        auto& state = tactical::checkpoint_detail::Access::state_for_testing(session);
+        auto rows = state.sorted_live();
+        auto target = std::find_if(rows.begin(), rows.end(), [](const auto& row) { return row.state.entity_id == 2; });
+        expect(target != rows.end() && target->durability.has_value(), "energy bar fixture has a durable target");
+        if (target == rows.end() || !target->durability) return -1.0F;
+        target->durability->energy = units(amount);
+        target->durability->shields = Fixed{};
+        target->durability->next_shield_frame = 10000;
+        target->durability->next_energy_frame = 10000;
+        if (hit) {
+            const auto outcome = tactical::apply_hit(frigate(), rules(), *target->durability, ion_hit(), 0);
+            expect(outcome && outcome.value().drained == units(30), "ion hit drains the fixture pool");
+        }
+        state.rebuild(rows, false);
+        const auto step = session.step(executor);
+        expect(static_cast<bool>(step), "energy bar fixture publishes a snapshot");
+        if (!step) return -1.0F;
+        for (const auto& instance : step.value().snapshot->instances()) {
+            if (instance.entity_id == 2 && instance.durability)
+                return eawr::presentation::ui::energy_bar_fraction(*instance.durability).value_or(-1.0F);
+        }
+        return -1.0F;
+    };
+    expect(fraction(300, false) == 1.0F, "full pool draws a full energy bar");
+    expect(fraction(150, false) == 0.5F, "half pool draws a half energy bar");
+    expect(fraction(0, false) == 0.0F, "empty pool draws an empty energy bar");
+    expect(std::abs(fraction(150, true) - 0.4F) < 0.00001F, "ion drain reduces the drawn energy fraction");
 }
 
 // IS-05: a stun does not slow a move under way (the corvette keeps its 3 units a frame); a move
@@ -639,6 +682,7 @@ int main() {
     test_drain();
     test_stun_rules();
     test_session_stun();
+    test_energy_bar_state();
     test_radial_stun();
     test_session_speed();
     test_engine_deadline();

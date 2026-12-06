@@ -39,6 +39,7 @@ struct HeroTypeFlags {
     bool generic_hero{};
     bool contained_bars{}; // Display_Contained_Hero_Grab_Bars on the carrier type
     bool show_hero_head{}; // WHE-80: explicit portrait admission, including generic heroes
+    bool transport{}; // WHE-81: transport behavior chooses the carrier or its riders
 };
 // Sorted by `type`; lookups do not allocate.
 class HeroTypeTable final {

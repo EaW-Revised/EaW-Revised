@@ -13,6 +13,7 @@
 #include "saved_games.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/platform/saved_games.hpp"
 #include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/classes/item_list.hpp>
@@ -27,6 +28,8 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <chrono>
+#include <mutex>
+#include <thread>
 #include <algorithm>
 #include <filesystem>
 #include <sstream>
@@ -56,10 +59,14 @@ void configure_save_repository(platform::LiveGameSession::Options& live, const G
         live.saves.mounted_mods = live.saves.mounted_mods_snapshot();
     }
 }
+struct GalacticSaveControls::PendingErase {
+    std::mutex mutex;
+    std::optional<std::string> result;
+};
 GalacticSaveControls::GalacticSaveControls(GalacticMode::State& state) : state_(state) {}
 GalacticSaveControls::~GalacticSaveControls() {
     // Async readers retain the old live pointer until they finish; join before its teardown.
-    if (listing_.valid()) listing_.wait();
+    listing_.reset();
     if (loading_.valid()) loading_.wait();
     if (mod_check_.valid()) mod_check_.wait();
     if (options_ != nullptr && UtilityFunctions::is_instance_id_valid(options_id_)) {
@@ -98,6 +105,7 @@ void GalacticSaveControls::close() {
         state_.game->submit(platform::LiveGameOrder{sim::SeatId{state_.galaxy->local.seat}, sim::galactic::ResumeGalaxy{}, {}});
     if (paused_child_ && state_.game && state_.galaxy)
         if (auto feed = state_.game->battle_feed(paused_child_, sim::SeatId{state_.galaxy->local.seat})) feed->set_paused(child_was_paused_);
+    listing_.reset();
     galaxy_pause_ = false; paused_child_ = 0; root_->hide();
     pending_quick_load_ = false; modal_ = Modal::none; modal_root_->hide(); quick_route_ = false;
 }
@@ -136,8 +144,13 @@ bool GalacticSaveControls::input(const Ref<InputEvent>& event) {
     return visible();
 }
 void GalacticSaveControls::list() {
-    if (listing_.valid() || loading_.valid() || pending_loaded_child_ || !state_.game) return;
-    auto* owner = state_.game.get(); listing_ = std::async(std::launch::async, [owner] { return owner->save_slots(); });
+    if (loading_.valid() || pending_loaded_child_ || !state_.game) return;
+    listing_ = std::make_unique<viewer::ProgressiveSaveList>(save_directory(state_.options));
+    const auto rows = listing_->snapshot(listing_version_);
+    listed_.clear(); listing_pending_.clear();
+    for (const auto& row : rows) { listed_.push_back(row.slot); listing_pending_.push_back(row.pending); }
+    if (!listing_->problem().empty()) show_modal(Modal::acknowledgement, listing_->problem());
+    else populate_slots();
 }
 std::string GalacticSaveControls::selected() const {
     if (selected_index_ < 0 || static_cast<std::size_t>(selected_index_) >= rows_.size()) return {};
@@ -145,8 +158,8 @@ std::string GalacticSaveControls::selected() const {
     return index < listed_.size() ? listed_[index].name : std::string{};
 }
 void GalacticSaveControls::save(bool quick) {
-    if (!state_.game || token_ || loading_.valid() || pending_loaded_child_ || modal_ != Modal::none) return;
-    if (!quick && (!admission().save || screen_ != Screen::save || listing_.valid())) return;
+    if (!state_.game || token_ || loading_.valid() || deleting_ || pending_loaded_child_ || modal_ != Modal::none) return;
+    if (!quick && (!admission().save || screen_ != Screen::save)) return;
     auto name = quick ? std::string("Quick Save") : utf8(name_->get_text());
     if (name.empty()) return; // WGS-157: ordinary button does not submit empty edits.
     if (!quick && (viewer::galactic::reserved_save_name(name) || name == "Quick Save" || name == "Auto Save")) {
@@ -194,18 +207,37 @@ void GalacticSaveControls::publish_save() {
     if (!state_.interactive) state_.game->advance_to(state_.game->completed_tick() + 1);
 }
 void GalacticSaveControls::load(std::string name) {
-    if (!state_.game || token_ || loading_.valid() || mod_check_.valid() || listing_.valid() || pending_loaded_child_ || modal_ != Modal::none) return;
+    if (!state_.game || token_ || loading_.valid() || mod_check_.valid() || deleting_ || pending_loaded_child_ || modal_ != Modal::none) return;
     if (name.empty()) {
         if (!admission().load || screen_ != Screen::load) return;
         name = selected();
     }
     if (name.empty()) return;
+    if (listing_) {
+        const auto found = std::find_if(listed_.begin(), listed_.end(), [&](const auto& slot) { return slot.name == name; });
+        if (found != listed_.end()) {
+            const auto index = static_cast<std::size_t>(found - listed_.begin());
+            if (listing_pending_[index]) { listing_->prioritize(name); return; }
+            if (found->diagnostic) { show_modal(Modal::acknowledgement, core::format_diagnostic(*found->diagnostic)); return; }
+        }
+    }
     begin_progress(false, std::move(name));
 }
 void GalacticSaveControls::erase() {
-    if (!state_.game || token_ || loading_.valid() || listing_.valid() || modal_ != Modal::none) return;
+    if (!state_.game || token_ || loading_.valid() || deleting_ || modal_ != Modal::none) return;
     const auto name = selected(); if (name.empty()) return;
     pending_name_ = name; show_modal(Modal::erase, localized("TEXT_DELETE_CONFIRM"));
+}
+void GalacticSaveControls::begin_erase() {
+    if (deleting_) return;
+    deleting_ = std::make_shared<PendingErase>();
+    const auto state = deleting_; const auto directory = save_directory(state_.options); const auto name = pending_name_;
+    std::thread([state, directory, name] {
+        const auto removed = platform::delete_saved_game(directory, name);
+        if (removed) viewer::ProgressiveSaveList::notify_deleted(directory, name);
+        const std::lock_guard lock(state->mutex);
+        state->result = removed ? std::string{} : removed.error().message;
+    }).detach();
 }
 bool GalacticSaveControls::refuse_load(std::string text, const bool at_start) {
     if (at_start) state_.failure = std::move(text);
@@ -313,11 +345,33 @@ void GalacticSaveControls::service() {
     if (visible() && modal_ == Modal::checking_mods && !state_.options.mounted_mods && !mounted_mods_ready()) {
         if (!digest_wait_) digest_wait_ = mods::ContentDigests::screen_wait_lease();
     } else digest_wait_.reset();
-    if (listing_.valid() && listing_.wait_for(0s) == std::future_status::ready) {
-        auto loaded = listing_.get();
-        if (!loaded) show_modal(Modal::acknowledgement, loaded.error().message);
-        else {
-            listed_ = std::move(loaded).value(); populate_slots();
+    if (deleting_) {
+        std::optional<std::string> result;
+        { const std::lock_guard lock(deleting_->mutex); result = deleting_->result; }
+        if (result) {
+            deleting_.reset();
+            if (visible()) {
+                if (!result->empty()) show_modal(Modal::acknowledgement, *result);
+                else if (screen_ != Screen::escape) list();
+            }
+        }
+    }
+    if (listing_ && listing_->version() != listing_version_) {
+        std::uint64_t version{};
+        auto rows = listing_->snapshot(version);
+        if (version != listing_version_) {
+            listing_version_ = version;
+            if (rows.size() != listed_.size()) {
+                listed_.clear(); listing_pending_.clear();
+                for (auto& row : rows) {
+                    listed_.push_back(std::move(row.slot)); listing_pending_.push_back(row.pending);
+                }
+                populate_slots();
+            } else {
+                for (std::size_t i = 0; i < rows.size(); ++i) {
+                    listed_[i] = std::move(rows[i].slot); listing_pending_[i] = rows[i].pending;
+                }
+            }
         }
     }
     if (visible() && !mod_check_.valid() && !loading_.valid()
@@ -348,15 +402,19 @@ void GalacticSaveControls::service() {
             else show_modal(Modal::mod_confirmation, mod_review_.prompt());
         }
     }
-    if (queued_quick_load_ && modal_ == Modal::none && !loading_.valid() && !token_ && !pending_loaded_child_) {
+    if (queued_quick_load_ && modal_ == Modal::none && !deleting_ && !loading_.valid() && !token_ && !pending_loaded_child_) {
         const bool was_visible = visible(); open();
         if (visible()) {
             queued_quick_load_ = false; pending_quick_load_ = true;
             quick_route_ = !was_visible; list();
         }
     }
-    if (pending_quick_load_ && modal_ == Modal::none && !listing_.valid() && !loading_.valid() && !token_ && !pending_loaded_child_) {
-        pending_quick_load_ = false; load("Quick Save");
+    if (pending_quick_load_ && modal_ == Modal::none && !deleting_ && !loading_.valid() && !token_ && !pending_loaded_child_) {
+        const auto found = std::find_if(listed_.begin(), listed_.end(), [](const auto& slot) { return slot.name == "Quick Save"; });
+        const auto index = static_cast<std::size_t>(found - listed_.begin());
+        if (found != listed_.end() && index < listing_pending_.size() && listing_pending_[index]) {
+            if (listing_) listing_->prioritize("Quick Save");
+        } else { pending_quick_load_ = false; load("Quick Save"); }
     }
     // #8807: a multiplayer save waits for a barrier with every other peer. One that does not answer gives up, so the
     // progress dialog (and with it Resume and the quit) is never held for ever.
@@ -392,12 +450,13 @@ void GalacticSaveControls::service() {
             && viewer::galactic::battle_mount_awaited(frame, sim::SeatId{state_.galaxy->local.seat});
         if (mounted || !still_awaited) { pending_loaded_child_ = 0; finish_load(); }
     }
-    const bool busy = token_ != 0 || listing_.valid() || loading_.valid() || pending_loaded_child_ != 0
+    const bool busy = token_ != 0 || loading_.valid() || pending_loaded_child_ != 0
         || pending_quick_load_ || modal_ != Modal::none;
     const auto enabled = admission();
     const bool has_selection = selected_index_ >= 0 && static_cast<std::size_t>(selected_index_) < rows_.size()
         && rows_[static_cast<std::size_t>(selected_index_)] < listed_.size();
-    const auto key = static_cast<std::uint32_t>(screen_) * 16U + (busy ? 8U : 0U)
+    const bool ready_selection = has_selection && !listing_pending_[rows_[static_cast<std::size_t>(selected_index_)]];
+    const auto key = static_cast<std::uint32_t>(screen_) * 64U + (deleting_ ? 32U : 0U) + (ready_selection ? 16U : 0U) + (busy ? 8U : 0U)
         + (enabled.save ? 4U : 0U) + (enabled.load ? 2U : 0U) + (has_selection ? 1U : 0U);
     if (buttons_.empty() || button_key_ == key) return;
     button_key_ = key;
@@ -407,9 +466,9 @@ void GalacticSaveControls::service() {
         if (name == "IDC_SAVE_GAME") disabled |= screen_ != Screen::escape || !enabled.save;
         else if (name == "IDC_LOAD_GAME") disabled |= screen_ != Screen::escape || !enabled.load;
         else if (name == "IDC_GAME_OPTIONS_RESUME") disabled |= screen_ != Screen::escape;
-        else if (name == "IDC_SAVE_GAME_BUTTON") disabled |= !enabled.save;
-        else if (name == "IDC_LOAD_GAME_BUTTON") disabled |= !enabled.load || !has_selection;
-        else if (name == "IDC_DELETE_GAME_BUTTON") disabled |= !has_selection;
+        else if (name == "IDC_SAVE_GAME_BUTTON") disabled |= deleting_ || !enabled.save;
+        else if (name == "IDC_LOAD_GAME_BUTTON") disabled |= deleting_ || !enabled.load || !ready_selection;
+        else if (name == "IDC_DELETE_GAME_BUTTON") disabled |= deleting_ || !has_selection;
         else if (name == "IDC_INGAME_OPTIONS" || name == "IDC_GAME_OPTIONS_QUIT") disabled |= screen_ != Screen::escape;
         button->set_disabled(disabled);
     }

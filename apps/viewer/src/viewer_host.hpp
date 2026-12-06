@@ -161,6 +161,9 @@ private:
     // The in-game menu's Quit Game (or the campaign score's Main Menu): the running campaign is freed
     // and the front end shows its main menu.
     void leave_campaign_to_menu();
+    // #9636: a galactic-mode error never closes the program. The campaign is freed (its last save stays as it was) and the
+    // menu the run came from shows the error. False when this run has no menu behind the campaign: the caller then ends.
+    [[nodiscard]] bool return_failed_campaign(const std::string& reason);
     // LOAD_CAMPAIGN (WST-95): the running campaign is freed and the campaign a plot named is started through the same
     // launcher the campaign setup screen uses (FrontEndMode::launch_campaign); a refused start shows its reason on the main menu.
     void switch_campaign(const campaign::CampaignSwitchTarget& target);

@@ -1,4 +1,5 @@
 #include "galactic_save.hpp"
+#include "saved_games.hpp"
 #include "galactic_mode_internal.hpp"
 #include "ui/battle_overlay.hpp"
 #include "ui/theme_builder.hpp"
@@ -250,6 +251,7 @@ void GalacticSaveControls::centre_dialogs() {
 }
 void GalacticSaveControls::show_screen(Screen screen) {
     if (modal_ != Modal::none) return;
+    if (screen == Screen::escape) listing_.reset();
     screen_ = screen; selected_index_ = -1;
     escape_dialog_->frame->set_visible(screen != Screen::load);
     save_dialog_->frame->set_visible(screen == Screen::save);
@@ -260,6 +262,10 @@ void GalacticSaveControls::show_screen(Screen screen) {
 void GalacticSaveControls::select_slot(std::int64_t index) {
     if (modal_ != Modal::none) return;
     selected_index_ = index;
+    if (listing_ && index >= 0 && static_cast<std::size_t>(index) < rows_.size()) {
+        const auto row = rows_[static_cast<std::size_t>(index)];
+        if (row < listed_.size()) listing_->prioritize(listed_[row].name);
+    }
     if (screen_ != Screen::save) return;
     if (index < 0 || static_cast<std::size_t>(index) >= rows_.size() || rows_[static_cast<std::size_t>(index)] == listed_.size())
         name_->clear();
@@ -306,12 +312,25 @@ void GalacticSaveControls::position_dates() {
     if (!slots_ || screen_ == Screen::escape) return;
     const auto width = slots_->get_size().x;
     const auto scroll = static_cast<float>(slots_->get_v_scroll_bar()->get_value());
+    bool selected_pending = false;
+    if (selected_index_ >= 0 && static_cast<std::size_t>(selected_index_) < rows_.size()) {
+        const auto row = rows_[static_cast<std::size_t>(selected_index_)];
+        selected_pending = row < listing_pending_.size() && listing_pending_[row];
+    }
+    bool prioritized = selected_pending;
     for (auto& [index, date] : dates_) {
         const auto rect = slots_->get_item_rect(index);
         const auto y = rect.position.y - scroll;
         date->set_position(Vector2(width * 0.68F, y));
         date->set_size(Vector2(width * 0.30F, rect.size.y));
         date->set_visible(y >= 0 && y + rect.size.y <= slots_->get_size().y);
+        if (!prioritized && listing_ && y + rect.size.y > 0 && y < slots_->get_size().y
+            && index >= 0 && static_cast<std::size_t>(index) < rows_.size()) {
+            const auto row = rows_[static_cast<std::size_t>(index)];
+            if (row < listing_pending_.size() && listing_pending_[row]) {
+                listing_->prioritize(listed_[row].name); prioritized = true;
+            }
+        }
     }
 }
 void GalacticSaveControls::observe_world_selection() {
@@ -384,10 +403,8 @@ void GalacticSaveControls::dismiss_modal(bool yes) {
     if (previous == Modal::quit && yes) { begin_quit(); return; }
     if (previous == Modal::overwrite && yes) { begin_progress(true, pending_name_, true); return; }
     if (previous == Modal::erase && yes) {
-        auto removed = state_.game->delete_save(pending_name_);
-        // WGS-160 has no success acknowledgement. Preserve actual native error.
-        if (!removed) show_modal(Modal::acknowledgement, removed.error().message);
-        list(); return;
+        // WGS-160 has no success acknowledgement. The file operation runs off the UI thread.
+        begin_erase(); return;
     }
     if (previous == Modal::acknowledgement && quick_route_) { quick_route_ = false; close(); }
 }

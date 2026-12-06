@@ -6,11 +6,14 @@
 
 #include "eawr/presentation/ui/hero_tray.hpp"
 #include "eawr/presentation/ui/selection.hpp"
+#include "eawr/sim/tactical/session.hpp"
 #include "ui_test_support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -322,6 +325,84 @@ void test_generic_hero_heads_and_company_transport() {
     expect(effects.selection.units() == std::vector<sim::EntityId>{10}, "a generic rider portrait selects its transport");
 }
 
+void test_named_transport_lists_itself_instead_of_its_riders() {
+    Fixture f;
+    constexpr tactical::TypeId named_transport = 403, nonhero_transport = 404, named_flagship = 405;
+    f.types_.add({named_transport, true, false, true, false, true});
+    f.types_.add({nonhero_transport, false, false, true, false, true});
+    f.types_.add({named_flagship, true, false, true, false, false});
+    f.types_.finish();
+    auto ship = instance(10, named_transport, me);
+    ship.contained = {rider(11, vader, 10)};
+    auto other = instance(20, nonhero_transport, me);
+    other.contained = {rider(21, tyber, 20)};
+    auto flagship = instance(30, named_flagship, me);
+    flagship.contained = {rider(31, vader, 30)};
+    f.instances = {ship, other, flagship};
+    f.collect();
+    expect(f.roster.friendly.size() == 4, "WHE-81: a named transport contributes one icon, while an unnamed transport lists its rider");
+    const auto has = [&](sim::EntityId id) {
+        return std::any_of(f.roster.friendly.begin(), f.roster.friendly.end(), [id](const auto& entry) { return entry.hero == id; });
+    };
+    expect(has(10) && !has(11) && has(21) && has(30) && has(31),
+        "WHE-81: the transport branch keeps the carrier identity and leaves nontransport flagships unchanged");
+    ClickEffects effects;
+    effects.click(f, 10, false, false, false);
+    expect(effects.selection.units() == std::vector<sim::EntityId>{10}, "the named transport icon selects its ship");
+
+    auto second = instance(40, named_transport, me);
+    second.contained = {rider(41, tyber, 40)};
+    f.instances = {ship, second};
+    f.collect();
+    const auto first_peer = f.roster;
+    ui::HeroRoster second_peer;
+    ui::collect_heroes({f.instances, f.players_, ally, f.visible, &f.types_, nullptr, &f.squadron_of}, f.policy, second_peer);
+    expect(f.instances.size() == 2 && f.instances[0].contained.size() == 1 && f.instances[1].contained.size() == 1
+        && first_peer.friendly.size() == 2 && second_peer == first_peer,
+        "two allied views see one entry for each spatial ship and preserve both carried identities");
+}
+
+void test_named_transports_in_two_battle_sessions() {
+    constexpr tactical::TypeId ship_type = 403;
+    tactical::TacticalSetup setup;
+    setup.seed = 9670;
+    setup.first_free_entity_id = 100;
+    setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 1, 1, tactical::player_flag_commandable}};
+    for (const auto& [ship_id, rider_id, rider_type] : {std::tuple{10U, 11U, vader}, std::tuple{20U, 21U, tyber}}) {
+        tactical::UnitState ship;
+        ship.entity_id = ship_id;
+        ship.type_id = ship_type;
+        ship.owner = me;
+        ship.position.x = sim::math::Fixed::from_integer(ship_id).value();
+        ship.contained = {rider(rider_id, rider_type, ship_id)};
+        setup.units.push_back(ship);
+    }
+    ui::HeroTypeTable table = types();
+    table.add({ship_type, true, false, true, false, true});
+    table.finish();
+    ui::HeroRoster reference;
+    for (const auto local : {me, ally}) {
+        auto created = tactical::TacticalSession::create(setup);
+        expect(static_cast<bool>(created), "the two-seat battle fixture creates a tactical session");
+        if (!created) { std::cerr << created.error().message << '\n'; return; }
+        auto battle = std::move(created).value();
+        const sim::InlineExecutor executor;
+        const auto tick = battle.step(executor);
+        expect(static_cast<bool>(tick), "the battle fixture advances");
+        if (!tick) return;
+        const auto snapshot = tick.value().snapshot;
+        expect(snapshot && snapshot->instances().size() == 2, "the battle has one spatial object per hero");
+        if (!snapshot || snapshot->instances().size() != 2) return;
+        expect(snapshot->instances()[0].contained.size() == 1 && snapshot->instances()[1].contained.size() == 1,
+            "both hero identities persist inside their ships");
+        ui::HeroRoster roster;
+        ui::collect_heroes({snapshot->instances(), snapshot->players(), local, {}, &table, nullptr, nullptr}, {}, roster);
+        expect(roster.friendly.size() == 2, "each battle view shows one portrait per hero ship");
+        if (local == me) reference = roster;
+        else expect(roster == reference, "the two allied battle views publish the same roster");
+    }
+}
+
 void test_capacity_and_duplicates() {
     Fixture f;
     for (sim::EntityId id = 1; id <= 14; ++id) f.instances.push_back(instance(id, vader, me));
@@ -416,6 +497,8 @@ int main() {
     test_nested_riders_and_contained_bar_gate();
     test_fog_policy_applies_to_the_hostile_tray_only();
     test_generic_hero_heads_and_company_transport();
+    test_named_transport_lists_itself_instead_of_its_riders();
+    test_named_transports_in_two_battle_sessions();
     test_capacity_and_duplicates();
     test_coop_squadron_heroes_share_one_icon();
     test_automatic_highlight();

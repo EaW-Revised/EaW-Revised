@@ -199,6 +199,21 @@ void planning_and_encoding() {
     game = take(GameSession::create(f.setup)); check(game.stage_auto_resolve_outcome(a));
     expect(!game.step(workers), "base clear cannot silently bypass the control return adapter at level zero");
 }
+// #9636: a force that left the galaxy after admission is reported despawned: no casualty, no removal, no final blow.
+void vanished_force_is_despawned() {
+    auto f = fixture();
+    const auto gone = f.roster.fleets.front().fleet.members.back().id;
+    std::erase_if(f.roster.objects, [&](const auto& row) { return row.id == gone; });
+    std::erase_if(f.roster.fleets.front().fleet.members, [&](const auto& member) { return member.id == gone; });
+    const auto a = take(plan_auto_resolve_outcome(f.conflict, f.roster, f.outcome, f.inputs));
+    const auto row = std::find_if(a.result.forces.begin(), a.result.forces.end(), [&](const auto& force) { return force.id == gone; });
+    expect(row != a.result.forces.end() && row->disposition == ForceDisposition::despawned
+        && !row->final_blow_player && !row->hero_defeated, "a vanished force is despawned, not destroyed");
+    expect(a.result.forces.size() == f.conflict.forces.size() && a.destroyed == std::vector<eawr::sim::EntityId>{f.outcome.allocations.front().id}
+        && std::none_of(a.deaths.begin(), a.deaths.end(), [&](const auto& death) { return death.id == gone; }),
+        "the vanished force keeps its result row and adds no casualty");
+    expect(take(decode_auto_resolve_outcome(take(encode_auto_resolve_outcome(a)))) == a, "a despawned row round trips");
+}
 void container_record_and_land() {
     auto f = fixture(); auto& transport = f.roster.objects[2]; transport.kind = AutoResolveObjectKind::transport;
     transport.contents = {f.roster.objects[3].id};
@@ -470,7 +485,7 @@ int case_galactic_auto_resolve_outcome_tests(int argc, char** argv) {
             return 0;
         }
         if (argc != 2) throw std::runtime_error("expected outcome corpus path");
-        space_structure_clear_rule(); structure_loss_rule(); planning_and_encoding(); structure_losses_replay(); container_record_and_land(); bounty_service_order(); session_replay_checkpoint(argv[1]); ring_and_failed_callback(); surface_retreat_before_cleanup();
+        space_structure_clear_rule(); structure_loss_rule(); planning_and_encoding(); vanished_force_is_despawned(); structure_losses_replay(); container_record_and_land(); bounty_service_order(); session_replay_checkpoint(argv[1]); ring_and_failed_callback(); surface_retreat_before_cleanup();
     }
     catch (const std::exception& error) { expect(false, error.what()); }
     return galactic_test::failures ? 1 : 0;

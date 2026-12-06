@@ -66,6 +66,18 @@ struct Binding {
     ParameterValue value;
 };
 
+// WGA-511: Type.IsType accepts a list of names, matching any entry.
+[[nodiscard]] inline std::optional<bool> type_is_one_of(std::string_view type, const std::vector<Binding>& bindings) {
+    bool supplied = false;
+    for (const auto& binding : bindings) if (binding.parameter == "PARAMETER_TYPE") {
+        const auto* name = std::get_if<std::string>(&binding.value);
+        if (!name) continue;
+        supplied = true;
+        if (*name == type) return true;
+    }
+    return supplied ? std::optional<bool>{false} : std::nullopt;
+}
+
 // Process-local identities never enter decisions or native archives. The full
 // authored spelling remains available to the canonical perception encoder.
 struct PerceptionToken {

@@ -1,6 +1,7 @@
 #include "world_ui_view.hpp"
 
 #include "ui/theme_builder.hpp"
+#include "settings_store.hpp"
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/diagnostic.hpp"
@@ -221,6 +222,13 @@ void WorldUiView::draw_bars(const Frame& frame, const RID canvas_item, const flo
             ++health_bars_;
             row += "h" + std::to_string(level);
             y += height * *settings_.health_bar_spacing;
+        }
+        if (frame.live->show_energy_bars() && (shown.health || shown.shield)) {
+          if (const auto energy = ui::energy_bar_fraction(durability)) {
+            bar(canvas_item, (*screen)[0], y, width, height, *energy, ui::energy_bar_colour);
+            y += height * *settings_.health_bar_spacing;
+            row += "e" + std::to_string(ui::bar_level(*energy));
+          }
         }
         // WBP-37: reuse world-bar geometry; exact stock capture artwork remains U-BP-7. #3150: retail's health
         // bars are white-tinted texture bars (no owner colour); the capture tint is the model colour (WBP-52).

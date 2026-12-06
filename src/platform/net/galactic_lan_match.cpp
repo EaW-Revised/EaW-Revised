@@ -476,6 +476,14 @@ public:
         const std::lock_guard lock(mutex_);
         return view_.phase == GalacticLanPhase::ended && lost_connection_;
     }
+    // #9636: a fault the live session found outside the lockstep pump ends this match too, and the other peers hear why.
+    void announce_failure(const core::Diagnostic& error) noexcept {
+        try {
+            if (view().phase == GalacticLanPhase::ended) return;
+            if (session_) session_->announce_abort(error);
+            static_cast<void>(end_with_failure(error));
+        } catch (...) {}
+    }
     // #8889: the local SeatLeave is sealed and sent to every seat (or the match ended and sends nothing).
     [[nodiscard]] bool leave_settled() const noexcept {
         const std::lock_guard lock(mutex_);
@@ -1128,6 +1136,7 @@ std::shared_ptr<platform::LiveGameStepDriver> GalacticLanMatch::driver() {
         bool saves_closed() const noexcept override { return state_->saves_closed(); }
         bool local_save_open() const noexcept override { return state_->local_save_open(); }
         bool leave_settled() const noexcept override { return state_->leave_settled(); }
+        void announce_failure(const core::Diagnostic& error) noexcept override { state_->announce_failure(error); }
         std::optional<platform::AgreedGameSave> take_agreed_save() override { return state_->take_agreed_save(); }
         std::span<const sim::SeatId> clock_refusals() const noexcept override { return state_->clock_refusals(); }
     private:

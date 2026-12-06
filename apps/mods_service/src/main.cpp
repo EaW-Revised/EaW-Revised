@@ -252,6 +252,9 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN); // a closed stdout becomes a write error, then exit 1
     std::vector<fs::path> args;
     for (int index = 1; index < argc; ++index) args.emplace_back(argv[index]);
-    return run(args, fs::path(argv[0]));
+    // argv[0] is only what the starter typed (a bare name found on PATH, or a relative path): the kit folder is the real file's.
+    std::error_code error;
+    const auto self = fs::read_symlink("/proc/self/exe", error);
+    return run(args, error ? fs::path(argv[0]) : self);
 }
 #endif

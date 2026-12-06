@@ -30,7 +30,7 @@ bool valid(const AutoResolveOutcomeApplication& a) {
     for (const auto& death : a.deaths) if (!death.id || !death.owner || !ids.insert(death.id).second) return false;
     sim::EntityId last{};
     for (const auto& force : a.result.forces) {
-        if (!force.id || force.id <= last || force.disposition > ForceDisposition::destroy_after_tactical) return false;
+        if (!force.id || force.id <= last || force.disposition > ForceDisposition::despawned) return false; // #9636: a force that left the galaxy
         last = force.id;
     }
     ids.clear();
@@ -183,6 +183,9 @@ core::Result<AutoResolveOutcomeApplication> plan_auto_resolve_outcome(const Conf
         ForceResult row; row.id = force.id;
         if (dead.contains(force.id)) { row.disposition = ForceDisposition::destroyed; row.hero_defeated = force.hero;
             row.final_blow_player = final_blows.at(force.id);
+        } else if (auto_resolve_force_vanished(conflict, roster, force)) {
+            // #9636: left the galaxy after admission; no casualty, no final blow, and nothing left to remove.
+            row.disposition = ForceDisposition::despawned;
         } else if (a.result.retreat_player && force.owner == *a.result.retreat_player) row.disposition = ForceDisposition::retreated;
         a.result.forces.push_back(row);
     }

@@ -483,6 +483,34 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         self.assertEqual(len(same), 2, queued)
         self.assertEqual(same[0], same[1], "the tray entry queues exactly what the bar card queues")
 
+    def test_numeric_space_classes_use_the_category_header(self):
+        from tools.inventory.corpus import Corpus
+
+        mod = self.directory / "numeric-class"
+        shutil.copytree(self.mod, mod)
+        source = Corpus(pathlib.Path(GAME_ROOT)).read_effective("foc", "data/xml/spaceunitsfrigates.xml")
+        tree = ET.fromstring(source.data)
+        changed = {}
+        for node in tree:
+            if not node.get("Name"):
+                continue
+            for child in list(node):
+                if child.tag.lower() == "encyclopedia_unit_class":
+                    node.remove(child)
+            value = str(7 + len(changed) % 2)
+            ET.SubElement(node, "Encyclopedia_Unit_Class").text = value
+            changed[node.get("Name").lower()] = value
+        (mod / "Data/XML/spaceunitsfrigates.xml").write_bytes(ET.tostring(tree, encoding="utf-8"))
+        self.addCleanup(setattr, type(self), "_tab_points", getattr(type(self), "_tab_points", None))
+        initial, _ = self.run_viewer("numeric-class-initial", overflow=True, space=False, mod=mod, size="1600x900")
+        type(self)._tab_points = {control["name"]: centre(control["hit_rect"])
+                                  for control in initial["command_bar"]["controls"] if control["name"].endswith("_tab")}
+        data, _ = self.run_viewer("numeric-class", overflow=True, space=True, open_tray=True, mod=mod, size="1600x900")
+        tray = data["build_tray"]
+        self.assertEqual({changed[entry["type"].lower()] for entry in tray["shown_entries"]
+                          if entry["type"].lower() in changed}, {"7", "8"}, tray)
+        self.assertFalse(any(text.strip() in ("7", "8") for text in tray["header_texts"]), tray)
+
     def test_the_open_state_lasts_and_the_tray_key_acts_like_the_handle(self):
         """GBT-07: Tab closes and opens the tray like the handle; a planet tab whose choices fit the bar keeps the handle
         and the open tray (nothing omitted is no reason to hide them); a focused text field keeps the key."""

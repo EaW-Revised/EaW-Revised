@@ -6,6 +6,7 @@ eawr_add_test_case(
     SOURCES build_list_check_tests.cpp
     LIBS eawr::campaign eawr::platform
 )
+add_test(NAME galactic_build_list_workshop_chain COMMAND galactic_build_list_check_tests workshop-chain)
 foreach(stack stock raw remake bfc)
     eawr_add_game_data_test(NAME galactic_build_list_check_${stack} COMMAND galactic_build_list_check_tests ${stack})
     set_tests_properties(galactic_build_list_check_${stack} PROPERTIES LABELS "game-data;mod-data" TIMEOUT 3600 SKIP_RETURN_CODE 77

@@ -31,6 +31,9 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tests/presentation/renderer"))
+from horizon_cases import HorizonSkyDepth  # noqa: E402,F401
+
 sys.path.insert(0, str(ROOT / "tests/assets/fixtures"))
 import star_sky_fixture as fixture  # noqa: E402
 

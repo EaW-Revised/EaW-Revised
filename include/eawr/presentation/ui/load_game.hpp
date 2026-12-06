@@ -122,6 +122,11 @@ class SavedGameStore {
 public:
     virtual ~SavedGameStore() = default;
     [[nodiscard]] virtual SavedGameListing list() const = 0;
+    // Progressive stores publish changed metadata without blocking the presentation thread.
+    [[nodiscard]] virtual bool poll() { return false; }
+    virtual void prioritize(std::string_view) {}
+    virtual void cancel() {}
+    [[nodiscard]] virtual bool background_erase() const { return false; }
     [[nodiscard]] virtual DeleteResult erase(std::string_view name) = 0;
     // The directory the saves live in, for the hand-off request.
     [[nodiscard]] virtual platform::Path directory() const = 0;

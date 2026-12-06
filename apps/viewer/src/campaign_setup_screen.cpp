@@ -200,6 +200,15 @@ bool CampaignSetupScreen::build(Control& root, const Resources& resources, const
     list_ = gadget("IDC_STAGING_MAP_LIST");
     faction_combo_ = gadget("IDC_FACTION_COMBO");
     description_ = gadget("IDC_CAMPAIGN_DESCRIPTION");
+    // The retail list reserves its linked scrollbar track outside the list frame, even when the track is hidden.
+    // The Godot list owns its scrollbar internally, so reserve that authored skin width before laying out its frame.
+    if (list_ && list_->has_theme_icon("Scroll_Middle")) {
+        const Ref<Texture2D> track = list_->get_theme_icon("Scroll_Middle");
+        if (track.is_valid()) {
+            const Vector2 size = list_->get_size();
+            list_->set_size(Vector2(std::max(0.0F, size.x - track->get_size().x), size.y));
+        }
+    }
     start_ = gadget("IDC_PLAY_BUTTON");
     options_ = gadget("IDC_SELECT_OPTIONS");
     cancel_ = gadget("IDC_CANCEL_BUTTON");

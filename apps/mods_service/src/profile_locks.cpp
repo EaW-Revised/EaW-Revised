@@ -2,6 +2,7 @@
 
 #include "instance.hpp"
 
+#include "eawr/mods/steam/paths.hpp"
 #include "eawr/mods/steam/text_formats.hpp"
 
 #include <algorithm>
@@ -75,7 +76,10 @@ ProfileLocks read_profile_locks(const fs::path& user_data) {
     std::vector<int> found;
     std::error_code error;
     for (fs::directory_iterator it(user_data / "instances", error), end; !error && it != end; it.increment(error)) {
-        const auto instance = launcher::parse_instance_id(it->path().filename().wstring());
+        // Widened byte by byte from UTF-8: an id is ASCII digits, and fs::path's own wide conversion throws on a
+        // non-ASCII name on POSIX (C locale).
+        const std::string name = mods::steam::path_to_utf8(it->path().filename());
+        const auto instance = launcher::parse_instance_id(std::wstring(name.begin(), name.end()));
         if (instance && *instance >= 2) found.push_back(*instance);
     }
     std::sort(found.begin(), found.end());

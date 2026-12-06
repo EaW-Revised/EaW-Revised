@@ -43,6 +43,25 @@ FACEPLATES = {
 
 
 class TacticalHudStructure(unittest.TestCase):
+    def test_campaign_colour_rows_reach_the_viewer_surfaces(self):
+        # The C++ minimap contracts exercise the builders' output; these checks keep
+        # each production hand-off connected to the row that the viewer consumes.
+        hud = (SRC / "map_mode_hud.cpp").read_text(encoding="utf-8")
+        self.assertIn("blip = presentation::ui::tactical_radar_unit(std::move(blip), live.tactical_colour_input(instance.owner));", hud)
+        self.assertIn("participant_blip_colour(instance, blip.type, blip);", hud)
+        self.assertIn("participant_blip_colour(*container, blip.type, blip);", hud)
+        self.assertIn("view.units.push_back(std::move(blip));", hud)
+        self.assertIn("view.memories.push_back(presentation::ui::tactical_radar_memory(std::move(memory), live.tactical_colour_input(stored.owner)));", hud)
+        self.assertIn("return presentation::ui::tactical_capture_endpoint(fallback, live.tactical_colour_input(owner));", hud)
+        self.assertIn("capture_colour(instance.owner)", hud)
+        self.assertIn("capture_colour(target)", hud)
+        world = (SRC / "world_ui_groups.cpp").read_text(encoding="utf-8")
+        self.assertIn("const ui::Rgb tint = ui::tactical_world_icon(original_tint, frame.live->tactical_colour_input(owner));", world)
+        self.assertIn("identity_geometry_.push_back({entity, screen, aligned_frame, aligned_inner, tint, owner, icon_tint});", world)
+        inputs = (SRC / "live_session_economy.cpp").read_text(encoding="utf-8")
+        self.assertIn("static_cast<bool>(options_.borrowed_battle)", inputs)
+        self.assertIn("observer_multiplayer(), saved && saved->gameplay.simplified_faction_colours", inputs)
+
     def test_tooltip_draws_above_every_tactical_panel_within_the_host_hud(self):
         view = (UI / "unit_cards_view.cpp").read_text(encoding="utf-8")
         setup = view[view.index("void EawrUnitCards::setup("):view.index("void EawrUnitCards::show(")]

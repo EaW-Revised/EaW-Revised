@@ -140,6 +140,17 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
         }
         if (surface.route != space::SceneRoute::missing_effect
             && (textures.empty() || textures.front().first != "BaseTexture")) return skip("the surface binds no BaseTexture");
+        // The authored sky is a background, even when its geometry is nearer
+        // than a large placed planet. Godot uses reverse-Z: zero is the far
+        // depth. Keep the sky depth test, but test it at the far plane so it
+        // cannot paint over opaque scene geometry in the transparent pass.
+        if ((item.role == "primary_sky" || item.role == "secondary_sky")
+            && material.route == MaterialRoute::modern_spatial) {
+            constexpr std::string_view fragment = "void fragment() {";
+            const auto offset = material.program.find(fragment);
+            if (offset == std::string::npos) return skip("sky shader has no fragment function");
+            material.program.insert(offset + fragment.size(), "\n    DEPTH = 0.0;");
+        }
         std::optional<assets::Texture> primary;
         if (surface.route == space::SceneRoute::missing_effect) {
             primary = family_placeholder_texture(legacy::TexturePlaceholder::black);

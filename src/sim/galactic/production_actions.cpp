@@ -482,12 +482,21 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::admit_na
     const auto id = impl.next_id;
     if (auto marked = impl.native_production_handler({NativeProductionNotice::Kind::marked, request.player, id, *request.mark_cost, offer.price, offer.seconds, owner}); !marked)
         return Result::failure(marked.error());
+    const bool can_advance_population = impl.native_population_schema && impl.population_memo_enabled
+        && impl.population_projection_cache && !impl.population_stale
+        && impl.population_key() == impl.population_projection_key;
     auto& queue = planet->queues[static_cast<std::size_t>(offer.domain)];
     queue.push_back({offer.type, request.player, id, offer.price, offer.seconds, offer.seconds,
         impl.clock.galactic_frame, production_frames(offer.seconds).value(), true});
     ++impl.next_id;
     impl.active_producers.insert(static_cast<std::size_t>(planet - state.planets.begin()));
     impl.population_stale = true;
+    impl.population_pending_queue_projection = false;
+    if (can_advance_population && session_detail::append_native_population_reservation(*impl.native_population_schema,
+        request.planet, offer.type, *impl.population_projection_cache)) {
+        impl.population_projection_key = impl.population_key();
+        impl.population_pending_queue_projection = true;
+    }
     impl.dirty[0] = impl.dirty[8] = true;
     const auto old = impl.snapshot->events();
     std::vector<GalacticEvent> events(old.begin(), old.end());
@@ -1374,6 +1383,7 @@ core::Result<void> GalacticSession::refresh_lane(const GalacticSession& live) {
         const gc_profile::CopyScope copy_scope(gc_profile::Copy::lane_refresh_population, src.population.size(), sizeof(PopulationTotal));
         dst.population = src.population; dst.population_stale = src.population_stale;
     }
+    dst.population_pending_queue_projection = false;
     dst.native_population_schema = src.native_population_schema; dst.native_income_schema = src.native_income_schema;
     dst.native_fiscal_schema = src.native_fiscal_schema;
     {
@@ -1785,6 +1795,20 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::readmit_
     if (!opened) return Result::failure(opened.error());
     auto candidate = std::move(opened).value();
     candidate.data_->first_id = candidate.data_->next_id = intent.first_id;
+    // Reuse a queue-only read for this admission probe. The world itself stays
+    // stale until its ordinary refresh, and unrelated shadows see no new read.
+    if (candidate.data_->population_stale && impl_->production && candidate.data_->base->production()
+        && impl_->population_pending_queue_projection && impl_->population_memo_enabled && !impl_->verify_cached_hash
+        && impl_->population_projection_cache && (impl_->population_memo_ignore_pending_key
+            || impl_->population_key() == impl_->population_projection_key)) {
+        const auto& projection = *impl_->population_projection_cache;
+        auto players = std::make_shared<std::vector<ProductionPlayer>>(impl_->production->players);
+        auto resolved = projection.resolved_counts;
+        static_cast<void>(session_detail::apply_native_population(*players, projection.totals, resolved));
+        candidate.data_->production_projection = std::move(players);
+        candidate.data_->population_projection = std::make_shared<const std::vector<PopulationTotal>>(projection.totals);
+        candidate.data_->population_stale = false; candidate.data_->publication.reset();
+    }
     // Pure admission checks current capacity, ownership and population. Its
     // mark callback has no side effects; actual funding runs once below.
     std::optional<NativeProductionNotice> notice;

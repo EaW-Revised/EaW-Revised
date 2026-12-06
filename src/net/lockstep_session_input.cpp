@@ -195,6 +195,7 @@ core::Result<void> LockstepSession::receive(Received received) {
         || received.frame.size() > max_batch_bytes + 5)
         return refused<void>(session_errors::malformed, "frame has invalid transport sender or size");
     const auto kind = received.frame.front();
+    if (kind == session_abort_kind) return receive_abort(received);
     if (kind >= checkpoint_drain_kind && kind <= checkpoint_release_kind) return receive_checkpoint(received);
     if (kind >= mesh_report_kind && kind <= mesh_confirm_kind) {
         if (!mesh_) return refused<void>(mesh_errors::malformed, "pair-loss control without a room mesh");

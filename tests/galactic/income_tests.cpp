@@ -517,6 +517,16 @@ void lifecycle_and_queues() {
         const auto shared = take(gc::prepared_production_offer(authored, &inputs, gathered, planet, who, nullptr));
         expect(per_offer.price == shared.price && per_offer.seconds == shared.seconds, "prepared offer equals with gathered reductions");
     }
+    // Negative control: a reduction list from before a source change must not be reused.
+    auto changed = inputs;
+    for (auto& source : changed.sources) source.enabled = false;
+    bool stale_differs = false;
+    for (const auto planet : {gc::PlanetId{1}, gc::PlanetId{2}}) for (const auto who : {gc::PlayerId{1}, gc::PlayerId{2}}) {
+        const auto fresh = take(gc::prepared_production_offer(authored, &changed, owners, planet, who, nullptr));
+        const auto stale = take(gc::prepared_production_offer(authored, &changed, gathered, planet, who, nullptr));
+        stale_differs = stale_differs || fresh.price != stale.price || fresh.seconds != stale.seconds;
+    }
+    expect(stale_differs, "source changes invalidate any previously gathered reductions");
     config = setup(); config.income->types[1].gambling.reset();
     auto mine = take(gc::GalacticSession::create(config));
     for (int i = 0; i < 4; ++i) (void)take(mine.step(serial));

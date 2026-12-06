@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.25)
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/EawrReleaseVersion.cmake")
 project(EawrViewer VERSION ${EAWR_RELEASE_VERSION} LANGUAGES CXX)
+# clang-cl's C driver must accept the same MSVC-style flags as the C++ driver.
+if(NOT CMAKE_C_COMPILER AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(CMAKE_C_COMPILER "${CMAKE_CXX_COMPILER}")
+endif()
+enable_language(C)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/EawrSymbols.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/EawrMsvcRuntime.cmake")
 find_package(Threads REQUIRED)
@@ -223,7 +228,8 @@ target_include_directories(eawr_viewer_core PRIVATE "${CMAKE_BINARY_DIR}/generat
 target_include_directories(eawr_viewer_core SYSTEM PRIVATE "${EAWR_ROOT}/third_party/stb")
 # The script library and the core use each other (the AI host reads the simulation; the live
 # session hosts the scripts); CMake repeats the two static libraries on the link line.
-target_link_libraries(eawr_viewer_core PUBLIC eawr_viewer_script ${EAWR_NET_PLATFORM_LIBRARIES})
+add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../third_party/zlib" "${CMAKE_CURRENT_BINARY_DIR}/zlib")
+target_link_libraries(eawr_viewer_core PUBLIC eawr_viewer_script ${EAWR_NET_PLATFORM_LIBRARIES} PRIVATE eawr_save_zlib)
 target_link_libraries(eawr_viewer_core PUBLIC eawr::gns_dependency)
 if(WIN32)
     target_link_libraries(eawr_viewer_core PUBLIC advapi32)

@@ -1,3 +1,4 @@
+#include "workshop_mod_folder.hpp"
 // R5 runtime preparation contracts. --release is an honest provider/progression
 // gate; --installed proves stock preparation and explicit unavailable refusal.
 #include "ai_campaign_stock_private.hpp"
@@ -1051,27 +1052,16 @@ int exchange_encode(const std::uint64_t ticks) {
 }
 // Workshop folder of a mod id, searched like the quality sweep does; empty when this host does not have it.
 std::string workshop_mod_folder(const std::string& id) {
-    std::vector<std::filesystem::path> roots;
-    if (const auto configured = environment_or("EAWR_WORKSHOP_ROOT", ""); !configured.empty()) roots.emplace_back(configured);
-    // A pool mod host names one workshop item folder (EAWR_REMAKE_MOD_ROOT); its siblings are the other items it holds.
-    if (const auto mod_root = environment_or("EAWR_REMAKE_MOD_ROOT", ""); !mod_root.empty())
-        roots.push_back(std::filesystem::path(mod_root).parent_path());
-    const auto installed_root = game_root();
-    roots.push_back(installed_root.parent_path().parent_path() / "workshop" / "content" / "32470");
-    roots.push_back(installed_root.parent_path() / "workshop" / "content" / "32470");
-    roots.push_back(installed_root.parent_path().parent_path() / "mods" / "workshop" / "content" / "32470");
-    for (const auto& base : roots) {
-        std::error_code unreadable;
-        if (std::filesystem::is_directory(base / id, unreadable) && !unreadable) return (base / id).string();
-    }
-    return {};
+    return galactic_test::workshop_mod_folder(id, game_root()).string();
 }
 // The installed layered campaign must save in solo and co-op and restore its direct owner.
 int remake_save_probe(std::uint64_t ticks) {
-    const auto leaf = environment_or("EAWR_REMAKE_MOD_ROOT", "");
+    const auto leaf = workshop_mod_folder("1770851727");
     if (leaf.empty()) { std::cout << "SKIPPED: Remake mod host required\n"; return 77; }
-    const auto workshop = std::filesystem::path(leaf).parent_path();
-    const auto chain = (workshop / "3229239424").string() + ";" + (workshop / "2794270450").string() + ";" + leaf;
+    const auto first = workshop_mod_folder("3229239424");
+    const auto second = workshop_mod_folder("2794270450");
+    if (first.empty() || second.empty()) { std::cout << "SKIPPED: Remake chain layer is not installed\n"; return 77; }
+    const auto chain = first + ";" + second + ";" + leaf;
     bool failed = false;
     for (const bool coop : {false, true}) {
         InstalledLive fixture(chain, "GC_Mini_Web_Way_Rebel");

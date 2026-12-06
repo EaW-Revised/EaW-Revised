@@ -494,6 +494,59 @@ void overrun_and_delay(const eawr::vfs::Vfs& filesystem, const eawr::data::Catal
         }
     }
 }
+// #9636: a force frozen at conflict admission can leave the galaxy before the battle prompt is answered (a mod script's
+// Object.Despawn on a stand-in ship, a sale). Auto-resolve must resolve the conflict with the rest, report the missing
+// force as despawned (no casualty), and do the same on 1/2/4/8 workers and after a save taken with the conflict pending.
+void vanished_force(const eawr::vfs::Vfs& filesystem, const eawr::data::Catalog& catalog, const dg::GalacticData& data,
+    const eawr::units::GalacticTypeTable& types, const cp::CampaignSetupPlan& plan) {
+    const auto type_id = [&](std::string_view name) {
+        const auto at = std::find_if(plan.type_bindings().begin(), plan.type_bindings().end(), [&](const auto& row) { return row.original_type == name; });
+        if (at == plan.type_bindings().end()) throw std::runtime_error("missing vanished-force fixture type");
+        return at->id;
+    };
+    auto fixture = battle_fixture(plan, types, false);
+    const auto cruiser = type_id("Calamari_Cruiser");
+    for (const eawr::sim::EntityId entity : {300U, 400U, 500U, 600U}) {
+        fixture.setup.fleets[0].members.push_back({entity, cruiser});
+        fixture.conflict.forces.push_back({entity, cruiser, 1, 10});
+    }
+    // The admitted forces name 600, the galaxy no longer holds it.
+    const auto admitted_conflict = fixture.conflict;
+    auto setup = fixture.setup;
+    std::erase_if(setup.fleets[0].members, [](const auto& member) { return member.id == 600; });
+    const auto configure = [&](cp::GameSession& target) {
+        return cp::install_live_conflict_adapters(target, filesystem, catalog, data, types, plan, unused_tactical_content());
+    };
+    const auto identities = eawr::checkpoint::game_identities(setup);
+    eawr::checkpoint::GameLoadOptions load; load.script_requirement = eawr::campaign::ScriptRequirement::none;
+    load.content = unused_tactical_content(); load.configure_session = configure;
+    std::optional<cp::BattleResult> reference; std::optional<std::string> hash;
+    for (const std::size_t count : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(count);
+        const auto settle = [&](cp::GameSession& game) {
+            std::optional<cp::BattleResult> result;
+            for (unsigned i = 0; i < 200 && !result; ++i) result = take(game.step(executor)).result;
+            return result;
+        };
+        auto game = take(cp::GameSession::create(setup)); check(configure(game));
+        check(game.queue_conflict(admitted_conflict, {cp::ConflictRoute::instant_auto}));
+        // A save taken with the conflict still pending resumes into the same resolution.
+        const auto pending = take(eawr::checkpoint::save_game_checkpoint(game, identities));
+        auto resumed = take(eawr::checkpoint::load_game_checkpoint(pending, identities, load, executor));
+        const auto result = settle(game); const auto resumed_result = settle(resumed.session);
+        expect(result.has_value(), "a conflict whose admitted force left the galaxy still auto-resolves (#9636)");
+        if (!result) continue;
+        const auto vanished = std::find_if(result->forces.begin(), result->forces.end(), [](const auto& row) { return row.id == 600; });
+        expect(vanished != result->forces.end() && vanished->disposition == cp::ForceDisposition::despawned
+            && !vanished->final_blow_player && !vanished->hero_defeated,
+            "the vanished force is reported despawned, not as a casualty");
+        expect(result->forces.size() == admitted_conflict.forces.size(), "every admitted force keeps its result row");
+        expect(resumed_result && *resumed_result == *result && resumed.session.state_sha256() == game.state_sha256(),
+            "a save taken with the conflict pending resumes into the same auto-resolve result and state");
+        if (!reference) { reference = *result; hash = game.state_sha256(); }
+        else expect(*reference == *result && *hash == game.state_sha256(), "vanished-force result and state equal on 1/2/4/8 workers");
+    }
+}
 void installed() {
     const auto root = game_root(); if (!root) { eawr::testing::skip_installed("SKIPPED: stock adapters need EAWR_EAW_GAME_ROOT\n", 0, std::cout); return; }
     std::vector<eawr::vfs::MountSpec> mounts;
@@ -1100,6 +1153,7 @@ void installed() {
         }
     }
     overrun_and_delay(filesystem, catalog.catalog, data, types, plan);
+    vanished_force(filesystem, catalog.catalog, data, types, plan);
 }
 void withdrawal_command() {
     const gc::CommandPayload payload = gc::AutoResolveWithdraw{100};

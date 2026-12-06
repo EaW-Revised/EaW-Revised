@@ -1,6 +1,7 @@
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "production_private.hpp"
+#include "../../src/sim/galactic/native_population_projection.hpp"
 #include "../../src/script/foc/galactic_ai_economic_replay.hpp"
 #include "galactic_support.hpp"
 #include "eawr/campaign/fleets.hpp"
@@ -670,6 +671,86 @@ void native_action_production_barrier() {
             expect(direct.snapshot()->production()->planets.front().queues[0].size() == count
                 && staged.canonical_state_bytes() == direct.canonical_state_bytes(),
                 "native paid queue keeps every admitted entry and commits identical direct/shadow state");
+            // A capped player has room for only one more unit. Both paths must
+            // include the first purchase when checking the second one.
+            auto capped_config = census_setup();
+            capped_config.production->players.front().human = false;
+            capped_config.production->players.front().pay_as_you_go = true;
+            capped_config.seats.front().kind = gc::SeatKind::ai;
+            capped_config.seats.front().human_side_id = 0;
+            capped_config.census->players.front().ai_uses_cap = true;
+            auto capped_direct = take(gc::GalacticSession::create(capped_config));
+            auto capped_staged = take(gc::GalacticSession::create(capped_config));
+            auto capped_uncached = take(gc::GalacticSession::create(capped_config));
+            capped_direct.set_native_production_handler(notify);
+            capped_staged.set_native_production_handler(notify);
+            capped_uncached.set_native_production_handler(notify);
+            capped_uncached.set_population_memo(false);
+            auto capped_shadow = take(capped_staged.begin_native_actions(1, 8));
+            const gc::GalacticSession::NativeProductionRequest capped_request{1, planet, 1000, f(100)};
+            for (const auto expected : {gc::ProductionAdmission::allowed, gc::ProductionAdmission::population}) {
+                const auto live = take(capped_direct.admit_native_production(capped_request, executor));
+                const auto uncached = take(capped_uncached.admit_native_production(capped_request, executor));
+                const auto pending = take(capped_shadow.admit_production(capped_request, executor, notify));
+                expect(live.admission == expected && pending.admission == expected && uncached.admission == expected,
+                    "capped native purchases include earlier queue reservations in direct and shadow checks");
+                expect(capped_direct.canonical_state_bytes() == capped_uncached.canonical_state_bytes(),
+                    "queue reservation memo preserves authoritative state after each purchase");
+                if (expected == gc::ProductionAdmission::allowed) {
+                    const auto before_probe = capped_direct.canonical_state_bytes();
+                    auto fresh = take(capped_direct.begin_native_actions(1, 8));
+                    const auto next = take(fresh.admit_production(capped_request, executor, notify));
+                    expect(next.admission == gc::ProductionAdmission::population,
+                        "a fresh shadow observes the preceding live reservation");
+                    expect(capped_direct.canonical_state_bytes() == before_probe,
+                        "a private population read leaves authoritative state unchanged");
+                }
+            }
+            require(capped_staged.commit_native_actions(capped_shadow));
+            expect(capped_staged.canonical_state_bytes() == capped_direct.canonical_state_bytes(),
+                "capped native queue checks preserve the canonical direct and shadow state");
+            auto readmit_cached = take(gc::GalacticSession::create(capped_config));
+            auto readmit_uncached = take(gc::GalacticSession::create(capped_config));
+            readmit_cached.set_native_production_handler(notify);
+            readmit_uncached.set_native_production_handler(notify);
+            readmit_uncached.set_population_memo(false);
+            expect(take(readmit_cached.admit_native_production(capped_request, executor)).admission == gc::ProductionAdmission::allowed
+                && take(readmit_uncached.admit_native_production(capped_request, executor)).admission == gc::ProductionAdmission::allowed,
+                "readmission fixtures begin with the same accepted purchase");
+            using Shadow = gc::GalacticSession::NativeActionShadow;
+            const auto next_id = readmit_cached.next_entity_id();
+            const auto invasion_id = readmit_cached.next_native_invasion_id();
+            const Shadow::IntentRecord retry{Shadow::ProductionRequest{capped_request,
+                {gc::ProductionAdmission::allowed, next_id, f(100)}}, next_id, next_id + 1, invasion_id, invasion_id};
+            const auto cached_retry = take(readmit_cached.readmit_native_production(retry, executor));
+            const auto uncached_retry = take(readmit_uncached.readmit_native_production(retry, executor));
+            expect(cached_retry.admission == gc::ProductionAdmission::population && uncached_retry.admission == cached_retry.admission
+                && readmit_cached.canonical_state_bytes() == readmit_uncached.canonical_state_bytes(),
+                "readmission sees prior queue reservations and matches an uncached world");
+            // The first add creates a pending reservation. Cancelling it changes
+            // the queue before readmission, so reusing that projection must fail.
+            auto correct = take(gc::GalacticSession::create(capped_config));
+            auto stale = take(gc::GalacticSession::create(capped_config));
+            correct.set_native_production_handler(notify);
+            stale.set_native_production_handler(notify);
+            stale.set_population_memo_ignore_pending_key(true);
+            const auto added = take(correct.admit_native_production(capped_request, executor));
+            const auto stale_added = take(stale.admit_native_production(capped_request, executor));
+            expect(added.admission == gc::ProductionAdmission::allowed && stale_added.build == added.build,
+                "pending invalidation fixtures add the same reservation");
+            require(correct.finish_native_production_task(added.build, false, f(1)));
+            require(stale.finish_native_production_task(stale_added.build, false, f(1)));
+            const auto retry_id = correct.next_entity_id();
+            const auto retry_invasion = correct.next_native_invasion_id();
+            const Shadow::IntentRecord after_cancel{Shadow::ProductionRequest{capped_request,
+                {gc::ProductionAdmission::allowed, retry_id, f(100)}}, retry_id, retry_id + 1, retry_invasion, retry_invasion};
+            const auto correct_after_cancel = take(correct.readmit_native_production(after_cancel, executor));
+            const auto stale_after_cancel = take(stale.readmit_native_production(after_cancel, executor));
+            expect(correct_after_cancel.admission == gc::ProductionAdmission::allowed
+                && stale_after_cancel.admission == gc::ProductionAdmission::population,
+                "readmission rejects a stale cancelled reservation only when pending-key invalidation is disabled");
+            expect(correct.canonical_state_bytes() != stale.canonical_state_bytes(),
+                "the stale reservation changes the resulting authoritative state");
             auto human_config = setup();
             human_config.production->maximum_human_queue = ai_config.production->maximum_human_queue;
             human_config.player_economy->players.front().credits = f(2000);
@@ -1533,6 +1614,37 @@ void census_rounding_and_data() {
     const auto fraction = take(Fixed::from_decimal("0.4"));
     config.census->types[0].population = fraction;
     for (auto& planet : config.production->planets) planet.offers[0].population = fraction;
+    {
+        // Reusing the owned census must account for appends, removals and
+        // replacements in each actual queue, including per-producer rounding.
+        namespace sd = eawr::sim::galactic::session_detail;
+        auto memo = sd::native_population_schema(config);
+        auto project = [&](const auto& schema) {
+            return take(sd::project_native_population(*schema, config.planets, config.fleets,
+                config.fleet_control->detached_units, config.control ? &*config.control : nullptr,
+                config.movement ? &*config.movement : nullptr, {}, *config.production, serial));
+        };
+        auto compare = [&] {
+            const auto reused = project(memo);
+            const auto fresh = project(sd::native_population_schema(config));
+            expect(reused.totals == fresh.totals && reused.original_counts == fresh.original_counts
+                && reused.resolved_counts == fresh.resolved_counts, "queue memo agrees with a fresh population projection");
+        };
+        compare();
+        auto advanced = project(memo);
+        auto& queue = config.production->planets[0].queues[0];
+        queue.emplace_back(); queue.back().type = 1000; compare();
+        expect(sd::append_native_population_reservation(*memo, config.production->planets[0].planet, 1000, advanced)
+            && advanced.totals == project(sd::native_population_schema(config)).totals,
+            "incremental reservation matches a fresh projection before the rounding threshold");
+        queue.emplace_back(); queue.back().type = 1000; compare();
+        expect(sd::append_native_population_reservation(*memo, config.production->planets[0].planet, 1000, advanced)
+            && advanced.totals == project(sd::native_population_schema(config)).totals,
+            "incremental reservation matches a fresh projection across the rounding threshold");
+        queue.front().type = 1001; compare();
+        queue.erase(queue.begin()); compare();
+        queue.clear(); compare();
+    }
     auto same = take(galactic::GalacticSession::create(config)); submit(same, buy(0, 1)); submit(same, buy(0, 2));
     (void)take(same.step(serial)); expect(same.snapshot()->population()[0].reserved == f(1), "producer sum rounds after all queue entries");
     for (auto& planet : config.production->planets) planet.offers[1].population = fraction;

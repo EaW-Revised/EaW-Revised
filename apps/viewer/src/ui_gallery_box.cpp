@@ -226,7 +226,9 @@ bool UiGalleryMode::State::run_box_script() {
         box_wait_until = std::chrono::steady_clock::now() + step.wait_time;
         return false;
     }
-    box_step_results.push_back({step.name, step.check()});
+    const auto problem = step.check();
+    if (problem == "__eawr_wait__") return false;
+    box_step_results.push_back({step.name, problem});
     box_acting = true;
     ++box_step;
     return false;

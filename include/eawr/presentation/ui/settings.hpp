@@ -171,6 +171,7 @@ struct GameplaySettings final {
     int developer_console_height_permille{250}; // Window-height fraction, in thousandths.
     bool developer_console{true}; // DC-2 (owner decision D1): the debug console is on until 1.0; Options > Tweaks switches it off.
     int galactic_build_tray{-1}; // GBT-13: -1 follows the layer's default (untouched), 0 off, 1 on (a player's choice).
+    bool show_energy_bars{false}; // Per-client presentation choice, off by default.
     int hover_owner_names{1}; // -1 retains the saved mode-dependent choice (MP on, solo off), 0 off, 1 on.
     bool right_button_scroll{false};
     bool both_buttons_rotate{false};

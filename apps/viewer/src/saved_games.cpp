@@ -6,6 +6,10 @@
 #include "eawr/checkpoint/checkpoint.hpp"
 
 #include <chrono>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <algorithm>
 #include <ctime>
 #include <iomanip>
@@ -143,6 +147,211 @@ std::vector<ui::LoadGameEntry> saved_game_entries(const std::span<const SavedGam
     return entries;
 }
 
+struct ProgressiveSaveList::State {
+    struct Registry {
+        std::mutex mutex;
+        std::vector<std::pair<fs::path, std::weak_ptr<State>>> listings;
+    };
+    static Registry& registry() { static Registry value; return value; }
+    struct Item {
+        ProgressiveSaveRow row;
+        fs::file_time_type modified{};
+        std::uintmax_t size{};
+        bool deleted{};
+    };
+    std::mutex mutex;
+    std::vector<Item> items;
+    std::string problem;
+    std::string priority;
+    std::uint64_t version{1};
+    std::atomic<bool> cancelled{false};
+};
+
+ProgressiveSaveList::ProgressiveSaveList(fs::path directory, Reader reader) : state_(std::make_shared<State>()) {
+    if (!reader) reader = platform::read_save_slot;
+    auto state = state_;
+    auto& registry = State::registry();
+    // Register the snapshot atomically with deletion notifications, including its directory scan.
+    const std::lock_guard registry_lock(registry.mutex);
+    std::error_code error;
+    if (directory.empty()) { state->problem = "the save directory is unavailable"; return; }
+    if (!fs::exists(directory, error) && !error) return;
+    fs::directory_iterator at(directory, error), end;
+    if (error) { state->problem = "Cannot list saves: " + error.message(); return; }
+    for (; at != end; at.increment(error)) {
+        if (error) break;
+        const auto path = at->path();
+        const auto encoded = path.stem().generic_u8string();
+        const std::string name(encoded.begin(), encoded.end());
+        if (path.extension().string() != save_extension || !platform::valid_saved_game_name(name)) continue;
+        State::Item item;
+        item.row.slot.name = name;
+        item.row.slot.description = name == "Auto Save" ? "[AutoSave]" : name == "Quick Save" ? "[QuickSave]" : name;
+        item.modified = fs::last_write_time(path, error);
+        if (!error) {
+            const auto system_time = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                item.modified - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+            item.row.slot.last_write_seconds = std::chrono::duration_cast<std::chrono::seconds>(system_time.time_since_epoch()).count();
+        }
+        error.clear(); item.size = fs::file_size(path, error);
+        if (error) {
+            core::Diagnostic diagnostic; diagnostic.message = "Cannot read save: " + error.message();
+            item.row.slot.diagnostic = std::move(diagnostic); item.row.pending = false; error.clear();
+        }
+        state->items.push_back(std::move(item));
+        if (state->items.size() > 1024) { state->items.clear(); state->problem = "Save list exceeds the 1024-slot limit."; return; }
+    }
+    if (error) { state->items.clear(); state->problem = "Cannot list saves: " + error.message(); return; }
+    std::sort(state->items.begin(), state->items.end(), [](const auto& a, const auto& b) {
+        return a.row.slot.name < b.row.slot.name;
+    });
+    std::error_code absolute_error;
+    auto key = fs::absolute(directory, absolute_error).lexically_normal();
+    if (absolute_error) key = directory.lexically_normal();
+    std::erase_if(registry.listings, [](const auto& entry) { return entry.second.expired(); });
+    registry.listings.emplace_back(std::move(key), state);
+    const auto encoded = directory.generic_u8string();
+    const std::string root(encoded.begin(), encoded.end());
+    std::thread([state, directory = std::move(directory), root, reader = std::move(reader)] {
+        for (;;) {
+            std::size_t index{};
+            std::string name;
+            fs::file_time_type modified{};
+            std::uintmax_t size{};
+            {
+                const std::lock_guard lock(state->mutex);
+                if (state->cancelled) return;
+                auto found = state->items.end();
+                if (!state->priority.empty()) found = std::find_if(state->items.begin(), state->items.end(), [&](const auto& item) {
+                    return !item.deleted && item.row.pending && item.row.slot.name == state->priority;
+                });
+                if (found == state->items.end()) {
+                    for (auto it = state->items.begin(); it != state->items.end(); ++it)
+                        if (!it->deleted && it->row.pending && (found == state->items.end() || it->modified > found->modified)) found = it;
+                }
+                if (found == state->items.end()) return;
+                index = static_cast<std::size_t>(found - state->items.begin());
+                name = found->row.slot.name; modified = found->modified; size = found->size;
+            }
+            auto result = reader(root, name);
+            std::error_code check;
+            const auto path = slot_path(directory, name);
+            const auto after_time = fs::last_write_time(path, check);
+            const bool changed_time = check || after_time != modified;
+            check.clear(); const auto after_size = fs::file_size(path, check);
+            const bool changed = changed_time || check || after_size != size;
+            {
+                const std::lock_guard lock(state->mutex);
+                if (state->cancelled) return;
+                auto& item = state->items[index];
+                auto& row = item.row;
+                if (changed) {
+                    // This snapshot no longer describes the file at this path.
+                    item.deleted = true;
+                } else if (result) {
+                    const auto listed_time = row.slot.last_write_seconds;
+                    row.slot = std::move(result).value(); row.slot.last_write_seconds = listed_time;
+                } else {
+                    core::Diagnostic diagnostic;
+                    diagnostic.message = result.error().message;
+                    row.slot.diagnostic = std::move(diagnostic);
+                }
+                row.pending = false;
+                ++state->version;
+            }
+        }
+    }).detach();
+}
+ProgressiveSaveList::~ProgressiveSaveList() { cancel(); }
+std::vector<ProgressiveSaveRow> ProgressiveSaveList::snapshot(std::uint64_t& version) const {
+    const std::lock_guard lock(state_->mutex);
+    version = state_->version;
+    std::vector<ProgressiveSaveRow> rows; rows.reserve(state_->items.size());
+    for (const auto& item : state_->items) if (!item.deleted) rows.push_back(item.row);
+    return rows;
+}
+std::string ProgressiveSaveList::problem() const {
+    const std::lock_guard lock(state_->mutex); return state_->problem;
+}
+std::uint64_t ProgressiveSaveList::version() const {
+    const std::lock_guard lock(state_->mutex); return state_->version;
+}
+void ProgressiveSaveList::prioritize(std::string_view name) {
+    const std::lock_guard lock(state_->mutex); state_->priority = std::string(name);
+}
+void ProgressiveSaveList::forget(std::string_view name) {
+    const std::lock_guard lock(state_->mutex);
+    for (auto& item : state_->items) if (item.row.slot.name == name) { item.deleted = true; ++state_->version; break; }
+}
+void ProgressiveSaveList::notify_deleted(const fs::path& directory, std::string_view name) {
+    auto& registry = State::registry();
+    const std::lock_guard registry_lock(registry.mutex);
+    std::error_code error;
+    auto key = fs::absolute(directory, error).lexically_normal();
+    if (error) key = directory.lexically_normal();
+    error.clear();
+    const auto path = slot_path(directory, name);
+    const auto modified = fs::last_write_time(path, error);
+    bool present = !error;
+    error.clear();
+    const auto size = fs::file_size(path, error);
+    present = present && !error;
+    std::erase_if(registry.listings, [&](const auto& entry) {
+        const auto state = entry.second.lock();
+        if (!state) return true;
+        if (entry.first == key) {
+            const std::lock_guard lock(state->mutex);
+            for (auto& item : state->items) {
+                if (!item.deleted && item.row.slot.name == name
+                    && (!present || item.modified != modified || item.size != size)) {
+                    item.deleted = true; ++state->version; break;
+                }
+            }
+        }
+        return false;
+    });
+}
+void ProgressiveSaveList::cancel() { state_->cancelled = true; }
+
+ProgressiveDirectorySavedGameStore::ProgressiveDirectorySavedGameStore(fs::path directory, SavedGameClock calendar,
+    const SavedGameFilter filter, ProgressiveSaveList::Reader reader)
+    : directory_(std::move(directory)), calendar_(std::move(calendar)), filter_(filter), reader_(directory_, std::move(reader)) {}
+ui::SavedGameListing ProgressiveDirectorySavedGameStore::list() const {
+    ui::SavedGameListing listing;
+    listing.problem = reader_.problem();
+    const auto rows = reader_.snapshot(version_);
+    std::vector<SavedGameFile> files;
+    const auto count = std::min(rows.size(), saved_game_list_limit);
+    files.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& row = rows[i]; const auto& slot = row.slot;
+        if (!row.pending && slot.skirmish && filter_ == SavedGameFilter::multiplayer) continue;
+        if (!row.pending && slot.campaign && filter_ != SavedGameFilter::all
+            && slot.campaign->multiplayer != (filter_ == SavedGameFilter::multiplayer)) continue;
+        SavedGameFile file;
+        file.name = slot.name; file.description = slot.description; file.last_write_seconds = slot.last_write_seconds;
+        file.cheated = slot.cheated;
+        if (row.pending) file.problem = "Reading save metadata.";
+        else if (slot.diagnostic) file.problem = slot.diagnostic->message;
+        else if (filter_ != SavedGameFilter::all && !slot.campaign && !slot.skirmish) file.problem = "This save records no campaign.";
+        files.push_back(std::move(file));
+    }
+    listing.entries = saved_game_entries(files, calendar_);
+    return listing;
+}
+bool ProgressiveDirectorySavedGameStore::poll() {
+    return reader_.version() != version_;
+}
+void ProgressiveDirectorySavedGameStore::prioritize(std::string_view name) { reader_.prioritize(name); }
+void ProgressiveDirectorySavedGameStore::cancel() { reader_.cancel(); }
+ui::DeleteResult ProgressiveDirectorySavedGameStore::erase(std::string_view name) {
+    DirectorySavedGameStore source(directory_, calendar_, filter_);
+    const auto result = source.erase(name);
+    if (result == ui::DeleteResult::deleted || result == ui::DeleteResult::missing)
+        ProgressiveSaveList::notify_deleted(directory_, name);
+    return result;
+}
+
 DirectorySavedGameStore::DirectorySavedGameStore(fs::path directory, SavedGameClock calendar, const bool require_campaign)
     : DirectorySavedGameStore(std::move(directory), std::move(calendar),
                               require_campaign ? SavedGameFilter::single_player : SavedGameFilter::all) {}
@@ -228,33 +437,102 @@ std::optional<mods::ModDescription> saved_game_mod_description(std::span<const s
     return mods::decode_description(section->bytes);
 }
 
-SavedGameModBlock::SavedGameModBlock(std::filesystem::path directory) {
-    read_ = std::async(std::launch::async, [directory = std::move(directory)] {
-        std::map<std::string, Entry> entries;
-        const DirectorySavedGameStore source(directory);
-        const auto utf8 = directory.generic_u8string();
-        for (const auto& row : source.list().entries) {
-            if (!row.playable) continue;
-            const auto bytes = platform::read_saved_game_bytes(std::string(utf8.begin(), utf8.end()), row.file_name);
-            if (!bytes) continue;
-            Entry entry;
-            const auto saved = checkpoint::parse_checkpoint(bytes.value());
-            entry.recorded = saved && saved.value().find(checkpoint::SectionId::mod_list) != nullptr;
-            if (entry.recorded) entry.description = saved_game_mod_description(bytes.value());
-            entries.emplace(row.file_name, std::move(entry));
+struct SavedGameModBlock::State {
+    struct Entry {
+        bool available{};
+        bool recorded{};
+        bool stat_valid{};
+        fs::file_time_type modified{};
+        std::uintmax_t size{};
+        std::optional<mods::ModDescription> description;
+        mods::ModDescription mounted;
+        std::string text;
+        bool has_text{};
+    };
+    struct Request {
+        std::string name;
+        mods::ModDescription mounted;
+        InstalledModNames installed;
+    };
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<std::string, Entry> entries;
+    std::optional<Request> requested;
+    bool cancelled{};
+};
+SavedGameModBlock::SavedGameModBlock(std::filesystem::path directory) : state_(std::make_shared<State>()) {
+    auto state = state_;
+    const auto encoded = directory.generic_u8string();
+    const std::string root(encoded.begin(), encoded.end());
+    std::thread([state, root, directory = std::move(directory)] {
+        for (;;) {
+            State::Request request;
+            State::Entry entry;
+            bool cached{};
+            {
+                std::unique_lock lock(state->mutex);
+                state->changed.wait(lock, [&] { return state->cancelled || state->requested.has_value(); });
+                if (state->cancelled) return;
+                request = std::move(*state->requested); state->requested.reset();
+                const auto found = state->entries.find(request.name);
+                if (found != state->entries.end()) { entry = found->second; cached = true; }
+            }
+            const auto path = slot_path(directory, request.name);
+            std::error_code error;
+            const auto modified = fs::last_write_time(path, error);
+            bool stat_valid = !error;
+            error.clear(); const auto size = fs::file_size(path, error);
+            stat_valid = stat_valid && !error;
+            if (!cached || !stat_valid || !entry.stat_valid || entry.modified != modified || entry.size != size) {
+                entry = State::Entry{};
+                entry.modified = modified; entry.size = size; entry.stat_valid = stat_valid;
+                if (stat_valid) {
+                    auto bytes = platform::read_saved_game_bytes(root, request.name);
+                    if (bytes) {
+                        const auto parsed = checkpoint::parse_checkpoint(bytes.value());
+                        entry.available = static_cast<bool>(parsed);
+                        if (parsed) {
+                            if (const auto* section = parsed.value().find(checkpoint::SectionId::mod_list)) {
+                                entry.recorded = true;
+                                if (section->version == 1) entry.description = mods::decode_description(section->bytes);
+                            }
+                        }
+                    }
+                    error.clear(); const auto after_time = fs::last_write_time(path, error);
+                    const bool time_changed = error || after_time != modified;
+                    error.clear(); const auto after_size = fs::file_size(path, error);
+                    if (time_changed || error || after_size != size) {
+                        entry.available = false; entry.stat_valid = false;
+                    }
+                }
+            }
+            entry.mounted = request.mounted;
+            entry.text = !entry.available ? "Mods: unavailable" : !entry.recorded ? std::string{}
+                : saved_game_mod_details(entry.description, request.mounted, request.installed);
+            entry.has_text = true;
+            {
+                const std::lock_guard lock(state->mutex);
+                if (state->cancelled) return;
+                state->entries.insert_or_assign(request.name, std::move(entry));
+            }
         }
-        return entries;
-    }).share();
+    }).detach();
 }
-
+SavedGameModBlock::~SavedGameModBlock() {
+    { const std::lock_guard lock(state_->mutex); state_->cancelled = true; }
+    state_->changed.notify_one();
+}
 std::string SavedGameModBlock::text(const std::string_view name, const mods::ModDescription& mounted,
     const InstalledModNames& installed) const {
-    if (!read_.valid() || read_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return "Mods: reading saved games";
-    const auto& entries = read_.get();
-    const auto found = entries.find(std::string(name));
-    if (found == entries.end()) return "Mods: unavailable";
-    if (!found->second.recorded) return {}; // a skirmish battle save carries no galactic mod list: no mods claim either way (#9023)
-    return saved_game_mod_details(found->second.description, mounted, installed);
+    if (!platform::valid_saved_game_name(name)) return "Mods: unavailable";
+    const std::lock_guard lock(state_->mutex);
+    const auto found = state_->entries.find(std::string(name));
+    const bool ready = found != state_->entries.end() && found->second.has_text && found->second.mounted == mounted;
+    const std::string result = ready ? found->second.text : "Mods: reading saved games";
+    // Refresh on request so names discovered after the first read can replace placeholders.
+    state_->requested = State::Request{std::string(name), mounted, installed};
+    state_->changed.notify_one();
+    return result;
 }
 
 core::Result<std::string> saved_game_mod_prompt(const ui::SavedGameRequest& request, const mods::ModDescription& mounted) {

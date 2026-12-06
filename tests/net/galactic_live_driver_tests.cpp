@@ -17,6 +17,7 @@
 #include "eawr/platform/campaign_battle_view.hpp"
 #include "eawr/platform/tactical_feed.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
+#include "eawr/presentation/ui/hero_tray.hpp"
 #include "eawr/presentation/audio/gift_notifications.hpp"
 #include "eawr/presentation/ui/net_perf.hpp"
 #include "eawr/skirmish/ai.hpp"
@@ -876,7 +877,7 @@ bool conflict_human(const galactic::GalacticSetup& initial, const eawr::campaign
 std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
     const galactic::GalacticSetup& initial, const bool automatic, const bool multiplayer_votes = false,
     const std::uint64_t timeout_ticks = 450, const bool tactical_ai = false, const bool timed_votes = true,
-    const bool stage_direct = false) {
+    const bool stage_direct = false, const bool hero_transports = false) {
     namespace cp = eawr::campaign;
     namespace tactical = eawr::sim::tactical;
     auto services = std::make_shared<eawr::platform::CampaignServiceConfiguration>();
@@ -890,7 +891,7 @@ std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
         return eawr::core::Result<tactical::TacticalContent>::success(std::move(rules));
     };
     services->restore.content = content;
-    services->configure = [initial, automatic, multiplayer_votes, timeout_ticks, tactical_ai, timed_votes, content, stage_direct](cp::GameSession& game) {
+    services->configure = [initial, automatic, multiplayer_votes, timeout_ticks, tactical_ai, timed_votes, content, stage_direct, hero_transports](cp::GameSession& game) {
         cp::ConflictRecord entry;
         entry.id = game.galaxy().next_entity_id();
         entry.planet = initial.planets.front().id; entry.invader = 1; entry.defender = 2;
@@ -904,6 +905,21 @@ std::shared_ptr<eawr::platform::CampaignServiceConfiguration> child_services(
             tactical::UnitState unit; unit.entity_id = member.id; unit.type_id = member.type; unit.owner = owner;
             unit.position.x = math::Fixed::from_integer(owner == 1 ? -50 : 50).value();
             entry.tactical.units.push_back(unit);
+        }
+        if (hero_transports) {
+            const auto fleet = std::find_if(initial.fleets.begin(), initial.fleets.end(), [](const auto& row) { return row.owner == 1; });
+            const auto member = fleet->members[1];
+            entry.forces.push_back({member.id, member.type, 1, fleet->id});
+            tactical::UnitState second; second.entity_id = member.id; second.type_id = member.type; second.owner = 1;
+            entry.tactical.units.push_back(second);
+            entry.tactical.first_free_entity_id = entry.id + 3;
+            std::size_t n = 0;
+            for (auto& unit : entry.tactical.units) if (unit.owner == 1) {
+                tactical::CarriedObject rider; rider.entity_id = entry.id + 1 + static_cast<eawr::sim::EntityId>(n);
+                rider.type_id = static_cast<tactical::TypeId>(900001 + n);
+                rider.parent = unit.entity_id; rider.named_hero = true;
+                unit.contained.push_back(rider); ++n;
+            }
         }
         std::sort(entry.forces.begin(), entry.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         std::sort(entry.tactical.units.begin(), entry.tactical.units.end(), [](const auto& a, const auto& b) { return a.entity_id < b.entity_id; });
@@ -2389,6 +2405,10 @@ void multiplayer_prebattle_autosave(const bool choose_at_once) {
     const auto written = eawr::platform::read_saved_game_bytes(directory.string(), "Auto Save");
     expect(static_cast<bool>(written), "the autosave file reads back");
     if (written) {
+        const auto slot = eawr::platform::read_save_slot(directory.string(), "Auto Save");
+        const auto on_disk = std::filesystem::file_size(directory / "Auto Save.eawrsave");
+        expect(slot && slot.value().bytes == written.value().size() && on_disk < written.value().size(),
+            "MP save transfer advertises exactly the decoded bytes sent, independently of the smaller disk file");
         const auto container = eawr::checkpoint::parse_checkpoint(written.value());
         expect(static_cast<bool>(container) && static_cast<bool>(eawr::checkpoint::inspect_game_resume(container.value())),
             "the autosave parses and carries resumable multiplayer state");
@@ -3327,6 +3347,50 @@ void borrowed_controller_orders_survive() {
                 && (!coop || command.issuing_seat == pair.humans[1]);
         }), "both controllers can order the same persistent root after gifting");
     }
+}
+
+void multiplayer_hero_transport_tray() {
+    namespace ui = eawr::presentation::ui;
+    const auto initial = coop_child_setup();
+    Pair pair(initial, {1, 4}, LiveGameSession::Pacing::driven, 3000, 0);
+    const auto services = child_services(initial, false, true, 450, false, true, false, true);
+    const auto configure = [services](auto& options) { options.services = services; };
+    pair.start(0, configure); pair.start(1, configure);
+    expect(pair.run_to(10), "hero transport peers reach the conflict vote");
+    const auto pending = pair.lives[0]->frame().pending_conflict;
+    if (!pending) { expect(false, "hero transport conflict is pending"); return; }
+    pair.order(0, galactic::BattleChoice{pending->conflict.id, true});
+    expect(pair.run_to(30), "hero transport battle starts on both peers");
+    ui::HeroRoster reference;
+    for (const auto peer : {0U, 1U}) {
+        const auto frame = pair.lives[peer]->frame(pair.humans[peer]);
+        expect(static_cast<bool>(frame.battle), "each peer publishes the hero transport battle");
+        if (!frame.battle) continue;
+        ui::HeroTypeTable types;
+        std::vector<eawr::sim::tactical::TypeId> ship_types;
+        std::size_t ships = 0, riders = 0;
+        for (const auto& unit : frame.battle->instances()) if (unit.owner == 1) {
+            ++ships;
+            if (std::find(ship_types.begin(), ship_types.end(), unit.type_id) == ship_types.end()) {
+                ship_types.push_back(unit.type_id);
+                types.add({unit.type_id, true, false, true, false, true});
+            }
+            for (const auto& rider : unit.contained) {
+                ++riders;
+                types.add({rider.type_id, true, false, false, false, false});
+            }
+        }
+        types.finish();
+        ui::HeroRoster roster;
+        ui::collect_heroes({frame.battle->instances(), frame.battle->players(), 1, {}, &types, nullptr, nullptr}, {}, roster);
+        expect(ships == 2 && riders == 2 && roster.friendly.size() == 2,
+            "each peer has two spatial hero ships, their two carried identities and two portraits");
+        if (peer == 0) reference = roster;
+        else expect(roster == reference, "both network peers publish the same hero tray");
+    }
+    for (auto& live : pair.lives) live->stop();
+    expect(!pair.lives[0]->failure() && !pair.lives[1]->failure(), "hero transport peers do not fail");
+    expect(pair.lives[0]->tick_hashes() == pair.lives[1]->tick_hashes(), "hero transport peers agree on every tick digest");
 }
 
 void multiplayer_coop_battle() {
@@ -4707,6 +4771,66 @@ void other_failure_gets_no_local_save() {
     peers.lives[0]->stop();
 }
 
+// #9636: a session-ending fault never leaves a peer to find out as a lost connection. The first peer to meet it tells the
+// others before it goes, so every peer ends with the SAME code (not stalled, not link lost), no peer is left waiting, and
+// the saves already on disk are untouched. Both shapes: a fault only the local peer sees (an asymmetric one) and a refusal
+// every peer computes at the same tick. Mixed worker counts inside one run; no digests compared across runs.
+void session_failure_reaches_every_peer(const std::array<std::size_t, 2> workers, const bool everyone_computes_it) {
+    const std::string label = std::string(everyone_computes_it ? "shared" : "local") + " fault, workers "
+        + std::to_string(workers[0]) + "/" + std::to_string(workers[1]) + ": ";
+    const auto directory = std::filesystem::temp_directory_path() / ("eawr-gc-9636-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct RemoveAtExit {
+        std::filesystem::path path;
+        ~RemoveAtExit() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } remove_directory{directory};
+    std::filesystem::create_directories(directory);
+    const std::string last_save = "the last agreed save, untouched";
+    { std::ofstream(directory / "last.eawrsave", std::ios::binary) << last_save; }
+    Pair pair(versus_setup(), workers, LiveGameSession::Pacing::driven, 3000, 0);
+    for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+        pair.start(peer, [&, peer](LiveGameSession::Options& options) {
+            options.saves.directory = directory.string();
+            options.command_source = [&, peer](const std::uint64_t tick) {
+                std::vector<galactic::GameCommand> commands;
+                // An engine source may not issue for a human seat: the step refuses it, on the peers that run this.
+                if (tick == 12 && (everyone_computes_it || peer == 0))
+                    commands.push_back({{tick, pair.humans[0], 9000}, galactic::DebugSetPlanetOwner{pair.setup.planets[5].id, 3}});
+                return commands;
+            };
+        });
+    }
+    for (auto& live : pair.lives) live->advance_to(60);
+    expect(until([&] { return pair.lives[0]->failure() && pair.lives[1]->failure(); }, 20s),
+        label + "every peer's session ends instead of one waiting for a peer that is gone");
+    std::optional<std::string> code;
+    for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+        const auto failure = pair.lives[peer]->failure();
+        const auto view = pair.matches[peer]->view();
+        expect(failure && failure->code == net::session_errors::admission,
+            label + "peer " + std::to_string(peer) + " ends with the fault's own code, not a connection loss: "
+            + (failure ? failure->code + " " + failure->message : std::string("none")));
+        expect(view.phase == viewer::GalacticLanPhase::ended && view.reason == viewer::GalacticLanReason::failed
+            && view.diagnostic_code == net::session_errors::admission,
+            label + "peer " + std::to_string(peer) + " shows the failed match with the code");
+        if (failure) { if (code) expect(*code == failure->code, label + "both peers show the same code"); code = failure->code; }
+    }
+    // The ended match writes nothing: the save that was there is the save that stays.
+    for (net::PeerIndex peer = 0; peer < 2; ++peer) {
+        eawr::platform::LiveSaveRequest request; request.seat = pair.humans[peer]; request.name = "after";
+        const auto token = pair.lives[peer]->request_save(request);
+        const auto outcomes = pair.lives[peer]->save_outcomes();
+        const auto row = std::find_if(outcomes.begin(), outcomes.end(), [&](const auto& item) { return item.token == token; });
+        expect(row == outcomes.end() || row->phase == eawr::platform::LiveSavePhase::rejected,
+            label + "no save is taken from a failed match");
+    }
+    for (auto& live : pair.lives) live->stop();
+    expect(!std::filesystem::exists(directory / "after.eawrsave"), label + "no save file was written after the failure");
+    std::ifstream input(directory / "last.eawrsave", std::ios::binary);
+    const std::string kept{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    expect(kept == last_save, label + "the last save is intact");
+}
+
 // #8889: the three-human fixture with the departure fallback every real lobby configures (a seat that leaves goes to AI control).
 galactic::GalacticSetup three_human_departure_setup() {
     auto setup = multiplayer_child_setup(4, 3); galactic_test::mark_multiplayer(setup);
@@ -5349,6 +5473,7 @@ int main(int argc, char** argv) {
             controller_wire_and_peer_gates();
             dormant_freestore_admission();
             multiplayer_coop_battle();
+              multiplayer_hero_transport_tray();
             const std::array<std::array<std::size_t, 3>, 2> bystander_workers{{{1, 4, 2}, {8, 1, 4}}};
             // D11: a human outside the battle joins a side: by its choice, or by the default at the deadline.
             for (const auto& workers : bystander_workers) {
@@ -5447,6 +5572,8 @@ int main(int argc, char** argv) {
         acceptance_recorder_observes_without_changing_ticks();
         acceptance_script_changes_each_humans_speed();
         desync_remains_a_failure();
+        for (const bool shared : {false, true}) for (const auto& workers : {std::array<std::size_t, 2>{1, 4}, {8, 2}})
+            session_failure_reaches_every_peer(workers, shared);
         engine_commands_run_on_each_peer();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

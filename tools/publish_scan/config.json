@@ -1243,7 +1243,8 @@
   },
   "cleanroom": {
     "skip": [
-      "tools/cleanroom_check.py"
+      "tools/cleanroom_check.py",
+      "third_party/zlib/crc32.h"
     ]
   },
   "assets": {

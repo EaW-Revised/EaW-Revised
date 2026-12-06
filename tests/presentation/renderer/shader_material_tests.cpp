@@ -6,6 +6,7 @@
 #include <iostream>
 #include <bit>
 #include <array>
+#include <tuple>
 
 namespace {
 using namespace eawr;
@@ -258,11 +259,24 @@ void contracts() {
         const auto one_one = fx2.assemble();
         check(one_one && has(one_one, "blend_add") && has(one_one, "ALPHA = 1.0"),
             "one plus one ignores the stage alpha under blend_add");
-        auto fx3 = blended(BlendFactor::destination_color, BlendFactor::source_color);
+        auto fx3 = blended(BlendFactor::inverse_destination_color, BlendFactor::one);
         const auto multiply = fx3.assemble();
         check(!multiply && multiply.error().code == material::diagnostic_codes::state
                 && multiply.error().message.find("blend state has no translated variant") != std::string::npos,
             "an unsupported factor pair still refuses, naming the pair");
+        for (const auto& [source, destination] : {std::tuple{BlendFactor::zero, BlendFactor::source_color},
+                 std::tuple{BlendFactor::destination_color, BlendFactor::zero}}) {
+            auto product = blended(source, destination);
+            const auto program = product.assemble();
+            check(program && has(program, "blend_mul") && has(program, "ALPHA = 1.0") && has(program, "clamp(")
+                    && !has(program, "* 2.0") && program.value().material.pass == presentation::RenderPass::transparent,
+                "a destination-times-source colour pair becomes blend_mul with saturated source colour and alpha 1");
+        }
+        auto doubled = blended(BlendFactor::destination_color, BlendFactor::source_color);
+        const auto twice = doubled.assemble();
+        check(!twice && twice.error().code == material::diagnostic_codes::state
+                && twice.error().message.find("blend state has no translated variant") != std::string::npos,
+            "destination plus source colour (twice the product, clamped at one by the original target) refuses: the float scene buffer would keep the excess");
         auto fx4 = blended(BlendFactor::source_alpha, BlendFactor::inverse_source_alpha);
         set_state(fx4, Field::blend_enabled, false);
         const auto disabled = fx4.assemble();
@@ -325,7 +339,7 @@ void contracts() {
         const auto choice_additive = choice_off.assemble();
         check(choice_additive && choice_additive.value().blend_on_program.find("blend_add") != std::string::npos,
             "a parameter-set blend switch carries the authored factors into its blend-on material");
-        auto choice_bad = switched(1U, BlendFactor::destination_color, BlendFactor::source_color);
+        auto choice_bad = switched(1U, BlendFactor::inverse_destination_color, BlendFactor::one);
         const auto choice_refused = choice_bad.assemble();
         check(!choice_refused && choice_refused.error().message.find("blend state has no translated variant") != std::string::npos,
             "a parameter-set blend switch whose factors have no variant still refuses naming the pair");
@@ -389,6 +403,22 @@ void contracts() {
         narrow_ok.fragment.glsl = "in vec4 uv; layout(location=0) out vec4 result; void main(){result=vec4(uv.xy,0.0,1.0);}";
         narrow_ok.fragment.reflection.interfaces[0U].type = 0U;
         check(bool(narrow_ok.assemble()), "a fragment that reads only the components the vertex stage wrote links");
+        // The whole-register move of a three-component vertex output is not a use of its fourth component (mask 7 vs 15).
+        Fixture moved;
+        moved.vertex.glsl = "layout(location=0) in vec4 p; out vec3 uv; void main(){gl_Position=p; uv=p.xyz;}";
+        moved.fragment.glsl = "in vec4 uv; layout(location=0) out vec4 result; void main(){vec4 t=uv; result=vec4(t.xyz,1.0);}";
+        moved.fragment.reflection.interfaces[0U].type = 0U;
+        auto vector3_out = moved.vertex.reflection.types[0U]; vector3_out.vector_width = 3U;
+        moved.vertex.reflection.types.push_back(vector3_out);
+        moved.vertex.reflection.interfaces[1U].type = static_cast<std::uint32_t>(moved.vertex.reflection.types.size() - 1U);
+        check(bool(moved.assemble()), "a whole-register move whose unwritten component is never used links");
+        Fixture used;
+        used.vertex = moved.vertex;
+        used.fragment.glsl = "in vec4 uv; layout(location=0) out vec4 result; void main(){vec4 t=uv; result=t;}";
+        used.fragment.reflection.interfaces[0U].type = 0U;
+        const auto used_result = used.assemble();
+        check(!used_result && used_result.error().message.find("never wrote") != std::string::npos,
+            "an unwritten component that reaches the output refuses with the reason");
         // A partial-write merge keeps the other component undefined; using that component for real still refuses.
         Fixture merge;
         merge.fragment.glsl = "in vec2 uv; layout(location=0) out vec4 result; vec4 r0;"

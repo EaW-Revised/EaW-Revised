@@ -408,6 +408,12 @@ core::Result<Contribution> contribution(const AutoResolveCombatant& combatant, c
 }
 } // namespace
 
+bool auto_resolve_force_vanished(const ConflictRecord& conflict, const AutoResolveRoster& roster, const ConflictForce& force) {
+    if (force.id == conflict.station && force.owner == roster.planet.owner) return false; // the station base is not a roster object
+    return std::none_of(roster.objects.begin(), roster.objects.end(), [&](const auto& value) { return value.id == force.id; })
+        && std::none_of(roster.fleets.begin(), roster.fleets.end(), [&](const auto& value) { return value.fleet.id == force.id; });
+}
+
 core::Result<AutoResolveSides> gather_auto_resolve_sides(const ConflictRecord& conflict,
     const AutoResolveRoster& roster, const units::GalacticTypeTable& types) {
     if (!conflict.id || !conflict.invader || !conflict.defender || conflict.invader == conflict.defender
@@ -440,6 +446,8 @@ core::Result<AutoResolveSides> gather_auto_resolve_sides(const ConflictRecord& c
             force_entries.push_back(roster.planet.id);
             continue;
         }
+        // #9636: an object that left the galaxy after admission is already gone (FoC drops a dead object and resolves the rest).
+        if (auto_resolve_force_vanished(conflict, roster, force)) continue;
         return fail<AutoResolveSides>("conflict force has no corresponding roster object or base");
     }
     Gather gather(conflict, roster, types);

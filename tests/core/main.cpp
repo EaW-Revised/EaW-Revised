@@ -2,6 +2,7 @@
 #include "../support/check.hpp"
 #include "eawr/core/build_label.hpp"
 #include "eawr/core/diagnostic.hpp"
+#include "eawr/core/synchronized_log.hpp"
 #include "eawr/core/json_text.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/core/text.hpp"
@@ -10,6 +11,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <set>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -40,6 +44,25 @@ int main() {
     if (!core_support_self_test()) {
         std::cerr << "FAIL: shared check/require self-test\n";
         return 1;
+    }
+    {
+        std::ostringstream output;
+        std::vector<std::thread> writers;
+        for (int worker = 0; worker < 8; ++worker) {
+            writers.emplace_back([&output, worker] {
+                for (int line = 0; line < 100; ++line)
+                    eawr::core::write_synchronized(output, std::to_string(worker) + ":" + std::to_string(line) + "\n");
+            });
+        }
+        for (auto& writer : writers) writer.join();
+        std::set<std::string> lines;
+        std::istringstream input(output.str());
+        for (std::string line; std::getline(input, line);) lines.insert(line);
+        expect(lines.size() == 800, "synchronized diagnostic writes preserve complete distinct lines");
+        for (int worker = 0; worker < 8; ++worker)
+            for (int line = 0; line < 100; ++line)
+                expect(lines.contains(std::to_string(worker) + ":" + std::to_string(line)),
+                       "synchronized diagnostic line is present");
     }
     using eawr::core::Diagnostic;
     using eawr::core::Result;

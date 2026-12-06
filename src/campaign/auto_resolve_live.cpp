@@ -280,7 +280,8 @@ core::Result<AutoResolveRoster> collect_live_auto_resolve_roster(const ConflictR
         const auto* base = bound(plan, types, conflict.station_type); if (!base) return fail<AutoResolveRoster>("unbound conflict base"); out.planet.base_type = base->name; out.planet.owner = parties.station_side;
     }
     if (conflict.raid) {
-        for (const auto& force : conflict.forces) if (force.owner == parties.invader) out.raid_entries.push_back(force.id);
+        // #9636: a raid force that left the galaxy since admission has no roster object to list.
+        for (const auto& force : conflict.forces) if (force.owner == parties.invader && objects.contains(force.id)) out.raid_entries.push_back(force.id);
         out.invader_entries = out.raid_entries;
     }
     for (auto& [id, object] : objects) { (void)id; out.objects.push_back(std::move(object)); }

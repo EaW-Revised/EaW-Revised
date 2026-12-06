@@ -2,7 +2,12 @@
 #include "json_value.hpp"
 #include "eawr/mods/fingerprint.hpp"
 #include "eawr/mods/chain.hpp"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "posix_child.hpp"
+#include <unistd.h>
+#endif
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -19,6 +24,7 @@ namespace fs = std::filesystem;
 constexpr auto kFingerprintReuse = std::chrono::seconds(2);
 using J = mods::steam::JsonValue;
 using mods::steam::json_quote;
+#ifdef _WIN32
 struct Handle {
     HANDLE value{};
     ~Handle() { reset(); }
@@ -55,9 +61,40 @@ fs::path helper_path() {
     path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
     return fs::path(path).parent_path() / "eawr_loadcheck.exe";
 }
+#else
+// The POSIX helper: a process group of its own, ended (and reaped) with the Helper.
+struct Helper {
+    posix_child::Child child;
+    fs::path snapshot;
+    std::string pending, profile;
+    Helper() = default;
+    Helper(const Helper&) = delete;
+    Helper& operator=(const Helper&) = delete;
+    ~Helper() {
+        posix_child::close_fd(child.input);
+        posix_child::kill_group(child.pid);
+        if (child.pid > 0) (void)posix_child::wait_exit(child.pid);
+        posix_child::close_fd(child.output);
+        std::error_code ec; if (!snapshot.empty()) fs::remove(snapshot, ec);
+    }
+};
+fs::path helper_path() { return fs::path(posix_child::own_directory()) / "eawr_loadcheck"; }
+#endif
 std::string error(std::uint64_t id, std::string_view code, std::string_view message) {
     return "{\"id\":" + std::to_string(id) + ",\"error\":{\"code\":" + json_quote(code) + ",\"message\":" + json_quote(message) + "}}";
 }
+// What Cancel ends: the running helper's job (Windows) or process group (POSIX).
+#ifdef _WIN32
+using JobRef = HANDLE;
+void end_job(JobRef job) { TerminateJobObject(job, 9); }
+JobRef job_of(const Helper& helper) { return helper.job.value; }
+unsigned long process_id() { return GetCurrentProcessId(); }
+#else
+using JobRef = pid_t;
+void end_job(JobRef group) { posix_child::kill_group(group); }
+JobRef job_of(const Helper& helper) { return helper.child.pid; }
+unsigned long process_id() { return static_cast<unsigned long>(::getpid()); }
+#endif
 std::optional<Reply> validate(std::string_view method, const J& params) {
     const auto invalid = [] { return Reply::fail(kInvalidParams, "invalid records parameters"); };
     if (const auto* fresh = params.member("fresh"); fresh && fresh->kind != J::Kind::boolean) return invalid();
@@ -112,8 +149,9 @@ fs::path snapshot_path(const fs::path& root, std::size_t sequence) {
         if (fs::weakly_canonical(folder, ec) != folder || ec) throw std::runtime_error("unsafe records scratch folder");
     }
     fs::create_directories(folder);
-    return folder / ("running-" + std::to_string(GetCurrentProcessId()) + '-' + std::to_string(sequence) + ".json");
+    return folder / ("running-" + std::to_string(process_id()) + '-' + std::to_string(sequence) + ".json");
 }
+#ifdef _WIN32
 void launch(Helper& helper, const fs::path& executable, const fs::path& game, std::string_view key) {
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     Handle child_out, child_in, sink, thread;
@@ -169,6 +207,29 @@ std::string read(Helper& helper) {
         helper.pending.append(bytes, got);
     }
 }
+#else
+void launch(Helper& helper, const fs::path& executable, const fs::path& game, std::string_view key) {
+    helper.child = posix_child::spawn(executable.string(), {"--records", helper.snapshot.string(), game.string(), std::string(key)}, true);
+}
+void write(Helper& helper, std::string text) {
+    text += '\n';
+    if (!posix_child::write_all(helper.child.input, text)) throw std::runtime_error("records helper input closed");
+}
+std::string read(Helper& helper) {
+    for (;;) {
+        const auto end = helper.pending.find('\n');
+        if (end != std::string::npos) {
+            if (end > kLineLimit) throw std::runtime_error("records helper line exceeded the limit");
+            auto line = helper.pending.substr(0, end); helper.pending.erase(0, end + 1); return line;
+        }
+        if (helper.pending.size() > kLineLimit) throw std::runtime_error("records helper line exceeded the limit");
+        char bytes[4096];
+        const auto got = posix_child::read_some(helper.child.output, bytes, sizeof(bytes));
+        if (!got) throw std::runtime_error("records helper failed");
+        helper.pending.append(bytes, got);
+    }
+}
+#endif
 }
 struct Records::State {
     std::thread worker;
@@ -177,7 +238,7 @@ struct Records::State {
     std::uint64_t request{};
     std::size_t sequence{};
     std::string profile;
-    HANDLE active_job{}; // borrowed while worker owns the Helper
+    JobRef active_job{}; // borrowed while worker owns the Helper
     std::map<std::string, std::unique_ptr<Helper>> helpers;
     std::set<std::string> invalidated;
     // Chain fingerprint reuse window (protocol 1.13): per profile id, the key computed at `at` for these layers.
@@ -193,7 +254,7 @@ void Records::stop() {
     {
         std::lock_guard lock(state_->mutex);
         state_->cancelled = true;
-        if (state_->active_job) TerminateJobObject(state_->active_job, 9);
+        if (state_->active_job) end_job(state_->active_job);
     }
     if (state_->worker.joinable()) state_->worker.join();
     state_->helpers.clear();
@@ -203,7 +264,7 @@ void Records::forget_profile(std::string_view profile) {
     { std::lock_guard lock(state_->mutex); state_->reuse.erase(std::string(profile)); ++state_->reuse_generation; }
     { std::lock_guard lock(state_->mutex); active = state_->running && state_->profile == profile; }
     if (active) {
-        { std::lock_guard lock(state_->mutex); state_->cancelled = true; if (state_->active_job) TerminateJobObject(state_->active_job, 9); }
+        { std::lock_guard lock(state_->mutex); state_->cancelled = true; if (state_->active_job) end_job(state_->active_job); }
         if (state_->worker.joinable()) state_->worker.join();
     } else {
         std::lock_guard lock(state_->mutex);
@@ -257,12 +318,12 @@ std::optional<Reply> Records::start(std::uint64_t id, std::string method, const 
                 // Hold the mutex until the new owned job is visible to Cancel.
                 { std::lock_guard lock(state_->mutex);
                     if (state_->cancelled) throw std::runtime_error("records cancelled");
-                    launch(*helper, helper_exe, game, key); state_->active_job = helper->job.value;
+                    launch(*helper, helper_exe, game, key); state_->active_job = job_of(*helper);
                 }
                 found = state_->helpers.emplace(identity, std::move(helper)).first;
             } else {
-                std::lock_guard lock(state_->mutex); state_->active_job = found->second->job.value;
-                if (state_->cancelled) TerminateJobObject(state_->active_job, 9);
+                std::lock_guard lock(state_->mutex); state_->active_job = job_of(*found->second);
+                if (state_->cancelled) end_job(state_->active_job);
             }
             auto& helper = *found->second;
             write(helper, "{\"method\":" + json_quote(method) + ",\"params\":" + encode_json(params) + '}');
@@ -294,12 +355,12 @@ std::optional<Reply> Records::start(std::uint64_t id, std::string method, const 
             if (response.size() > kLineLimit) throw std::runtime_error("records answer exceeded the line limit");
         } catch (const std::exception& e) {
             response = error(id, dynamic_cast<const std::invalid_argument*>(&e) ? kInvalidParams : kInternalError, e.what());
-            { std::lock_guard lock(state_->mutex); state_->active_job = nullptr; }
+            { std::lock_guard lock(state_->mutex); state_->active_job = JobRef{}; }
             state_->helpers.erase(identity);
         }
         {
             std::lock_guard lock(state_->mutex);
-            state_->active_job = nullptr;
+            state_->active_job = JobRef{};
             if (state_->cancelled) { response = error(id, kCancelled, "records request cancelled"); state_->helpers.erase(identity); }
             for (auto it = state_->helpers.begin(); it != state_->helpers.end();) {
                 if (state_->invalidated.contains(it->second->profile)) it = state_->helpers.erase(it); else ++it;
@@ -316,7 +377,7 @@ Reply Records::cancel(const J& params) {
     if (!request) return Reply::fail(kInvalidParams, "request must be an id");
     std::lock_guard lock(state_->mutex);
     const bool active = state_->running && state_->request == *request;
-    if (active) { state_->cancelled = true; if (state_->active_job) TerminateJobObject(state_->active_job, 9); }
+    if (active) { state_->cancelled = true; if (state_->active_job) end_job(state_->active_job); }
     return Reply::ok(active ? "{\"cancelled\":true}" : "{\"cancelled\":false}");
 }
 Reply method_records_index(Service&, const J&) { return Reply::fail(kInternalError, "records dispatch unavailable"); }

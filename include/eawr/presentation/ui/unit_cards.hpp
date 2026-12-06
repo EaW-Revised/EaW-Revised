@@ -41,6 +41,7 @@ struct CardUnit {
     double health{1.0};                 // Get_Display_Health_Percent, or Get_Team_Health for a squadron
     std::optional<double> shield;       // Get_Shield_Percent for a shielded unit; never for a squadron
     std::uint32_t second_ability{ability_none}; // #454: the type's second unit ability (a second button)
+    std::optional<double> energy{};
 };
 
 // A selected entity as the viewer sees it, before squadrons fold into their team card.
@@ -71,6 +72,7 @@ struct SelectedUnit {
     std::optional<double> shield;
     std::optional<SquadronOf> squadron; // the craft's squadron, when it has one
     std::uint32_t second_ability{ability_none};
+    std::optional<double> energy{};
 };
 
 // The card units of a selection, in selection order. A craft of a homogeneous squadron is not
@@ -91,6 +93,7 @@ struct UnitCard {
     bool stacked{};          // shows "x<count>" and no bars
     std::int32_t health_level{}; // bars of a card that is not stacked
     std::optional<double> shield;
+    std::optional<double> energy{};
 };
 
 struct CardBorder {

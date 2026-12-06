@@ -45,6 +45,9 @@ struct InstanceDurability {
     // A shielded unit of a session with damage rules (#74): its shield and maximum.
     std::optional<math::Fixed> shields{};
     std::optional<math::Fixed> max_shields{};
+    // Presentation snapshot of the existing powered pool; absent for unpowered units.
+    std::optional<math::Fixed> energy{};
+    std::optional<math::Fixed> max_energy{};
     friend bool operator==(const InstanceDurability&, const InstanceDurability&) = default;
 };
 

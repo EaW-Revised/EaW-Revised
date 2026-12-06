@@ -9,6 +9,7 @@
 #include <godot_cpp/classes/tween.hpp>
 
 namespace godot { class CanvasLayer; class Control; class ItemList; class LineEdit; class Label; class BaseButton; }
+namespace eawr::viewer { class ProgressiveSaveList; }
 namespace eawr::presentation::godot_backend {
 
 class EawrOptionsScreen;
@@ -39,6 +40,7 @@ private:
     void save(bool quick = false);
     void load(std::string name = {});
     void erase();
+    void begin_erase();
     void message(std::string text);
     [[nodiscard]] std::string selected() const;
     bool accept_loaded(std::unique_ptr<platform::PreparedLiveRestore>, bool at_start = false);
@@ -91,7 +93,11 @@ private:
     godot::LineEdit* name_{};
     std::vector<godot::BaseButton*> buttons_;
     std::vector<platform::LiveSaveSlot> listed_;
-    std::future<core::Result<std::vector<platform::LiveSaveSlot>>> listing_;
+    std::unique_ptr<viewer::ProgressiveSaveList> listing_;
+    std::uint64_t listing_version_{};
+    std::vector<bool> listing_pending_;
+    struct PendingErase;
+    std::shared_ptr<PendingErase> deleting_;
     std::future<core::Result<std::unique_ptr<platform::PreparedLiveRestore>>> loading_;
     std::future<core::Result<std::string>> mod_check_;
     presentation::ui::SavedLoadReview mod_review_;

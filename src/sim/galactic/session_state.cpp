@@ -1298,6 +1298,7 @@ StateHash GalacticSession::cached_state_hash() const { return impl_->refresh_has
 void GalacticSession::set_hash_verification(bool enabled) noexcept { impl_->verify_cached_hash = enabled; }
 void GalacticSession::set_population_memo(bool enabled) noexcept { impl_->population_memo_enabled = enabled; }
 void GalacticSession::set_population_memo_drop_orbit(bool drop) noexcept { impl_->population_memo_drop_orbit = drop; }
+void GalacticSession::set_population_memo_ignore_pending_key(bool ignore) noexcept { impl_->population_memo_ignore_pending_key = ignore; }
 std::string GalacticSession::state_sha256() const {
     std::array<std::string, state_section_count> hex;
     for (const auto section : impl_->section_ids()) {

@@ -668,7 +668,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--expect-identity", metavar="SHA",
                         help="the full commit hash every shipped binary must embed as its build identity "
                              "(default: git HEAD of this checkout); packaging is refused on any other")
-    parser.add_argument("--sums-only", action="store_true", help="only write SHA256SUMS.txt for the zips in --out")
+    parser.add_argument("--sums-only", action="store_true", help="only write SHA256SUMS.txt for the zips and AppImages in --out")
     parser.add_argument("--debug", action="store_true",
                         help="write only the Windows x64 debug archive: --build-dir is the root build's Debug "
                              "configuration, the viewer project's bin/ holds the Debug extension and its PDB "
@@ -702,9 +702,9 @@ def main(argv: list[str]) -> int:
     try:
         with contextlib.ExitStack() as resources:
             if args.sums_only:
-                files = sorted(args.out.glob("*.zip"))
+                files = sorted([*args.out.glob("*.zip"), *args.out.glob("*.AppImage")])
                 if not files:
-                    raise FileNotFoundError(f"no zips in {args.out}")
+                    raise FileNotFoundError(f"no zips or AppImages in {args.out}")
             else:
                 if not (args.build_dir and args.platform and args.version):
                     parser.error("--build-dir, --platform and --version are required")

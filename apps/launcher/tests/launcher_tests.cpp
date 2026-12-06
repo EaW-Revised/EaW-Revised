@@ -622,6 +622,16 @@ std::vector<std::wstring> parse_back(const std::wstring& line) {
 }
 
 void test_launch_plan() {
+    const auto normal = mods_arguments(L"kit", L"godot", L"project", L"game", L"next");
+    const auto checked = mods_arguments(L"kit", L"godot", L"project", L"game", L"next", true);
+    CHECK(checked.size() == normal.size() + 6);
+    CHECK(checked.front() == L"--headless");
+    CHECK(checked[1] == L"--script");
+    CHECK(checked[2] == L"res://src/updater/self_check.gd");
+    CHECK(checked[3] == L"--log-file");
+    CHECK(checked[4] == L"NUL");
+    CHECK(checked.back() == L"--eawr-self-check");
+    CHECK(std::equal(normal.begin(), normal.end(), checked.begin() + 5));
     LaunchInputs inputs;
     inputs.project = L"C:\\Spiele\\EAWR caf\u00e9\\project";
     inputs.game_root = L"D:\\Games\\Star Wars \u65e5\u672c\\";
@@ -2850,6 +2860,57 @@ void test_flow_instance_with_manager() {
     CHECK_CONTAINS(read_file(inst / "launcher/launch-result.json"), "\"status\":\"finished\"");
 }
 
+void test_manager_self_check() {
+    FlowFixture f;
+    auto options = f.options();
+    options.mods = true;
+    options.extra = {L"--eawr-self-check", L"--not-forwarded"};
+    write_file(f.package / "launcher/project.godot", "manager");
+    const auto request = f.user_data / "launcher/next-action.json";
+    write_file(request, "unchanged");
+    CHECK(f.run(options) == kExitOk);
+    CHECK(std::find(f.runner.args.begin(), f.runner.args.end(), L"--headless") != f.runner.args.end());
+    CHECK(std::find(f.runner.args.begin(), f.runner.args.end(), L"--eawr-self-check") != f.runner.args.end());
+    CHECK(std::find(f.runner.args.begin(), f.runner.args.end(), L"--not-forwarded") == f.runner.args.end());
+    CHECK(read_file(request) == "unchanged");
+    const fs::path empty_user = f.scratch.path() / "empty-user";
+    fs::create_directories(empty_user);
+    options.user_data = empty_user;
+    fs::path temporary_user;
+    const auto appdata_value = [] {
+        std::wstring value(32768, L'\0');
+        const DWORD length = GetEnvironmentVariableW(L"APPDATA", value.data(), static_cast<DWORD>(value.size()));
+        if (length >= value.size()) return std::wstring();
+        value.resize(length);
+        return value;
+    };
+    const std::wstring original_appdata = appdata_value();
+    f.runner.on_run = [&] {
+#ifdef _WIN32
+        std::wstring data(32768, L'\0');
+        const DWORD length = GetEnvironmentVariableW(L"APPDATA", data.data(), static_cast<DWORD>(data.size()));
+        CHECK(length > 0 && length < data.size());
+        if (length > 0 && length < data.size()) {
+            data.resize(length);
+            temporary_user = fs::path(data);
+            write_file(temporary_user / "probe", "temporary");
+        }
+#else
+        const char* data = std::getenv("XDG_DATA_HOME");
+        CHECK(data != nullptr);
+        if (data) {
+            temporary_user = fs::path(data);
+            write_file(temporary_user / "probe", "temporary");
+        }
+#endif
+    };
+    CHECK(run_launcher_entry(options, f.registry, f.ui, f.runner) == kExitOk);
+    CHECK(!temporary_user.empty());
+    CHECK(!fs::exists(temporary_user));
+    CHECK(appdata_value() == original_appdata);
+    CHECK(fs::is_empty(empty_user));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2929,6 +2990,7 @@ int main(int argc, char** argv) {
     test_flow_instance_one_is_unchanged();
     test_flow_instance_claim_conflicts();
     test_flow_instance_with_manager();
+    test_manager_self_check();
     test_stale_takeover_never_removes_a_live_claim();
     test_flow_early_failures_release_the_claim();
     test_takeover_lock();

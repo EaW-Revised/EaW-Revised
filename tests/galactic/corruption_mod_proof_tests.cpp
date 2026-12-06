@@ -1,3 +1,4 @@
+#include "workshop_mod_folder.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -79,25 +80,15 @@ std::vector<eawr::vfs::MountSpec> mount_mod(const Mod& mod) {
     if (!root) throw MissingMod("set EAWR_EAW_GAME_ROOT and EAWR_REMAKE_MOD_ROOT");
     const std::filesystem::path game(*root);
     std::vector<eawr::vfs::LayerRoot> layers;
-    std::vector<std::filesystem::path> roots;
     if (mod.remake_chain) {
         // Mounting only the base item would prove dormancy on content the leaf layers override.
         const auto chain = eawr::testing::remake_mount();
         if (!chain || !chain->chain) throw MissingMod("Remake chain not configured (EAWR_REMAKE_MOD_CHAIN)");
         layers = eawr::vfs::mod_chain_roots(std::filesystem::path(chain->mod_root));
     }
-    if (const auto workshop = eawr::testing::environment("EAWR_WORKSHOP_ROOT")) roots.emplace_back(*workshop);
-    if (const auto mod = eawr::testing::environment("EAWR_REMAKE_MOD_ROOT")) roots.push_back(std::filesystem::path(*mod).parent_path());
-    roots.push_back(game.parent_path().parent_path() / "workshop" / "content" / "32470");
-    roots.push_back(game.parent_path() / "workshop" / "content" / "32470");
-    roots.push_back(game.parent_path().parent_path() / "mods" / "workshop" / "content" / "32470");
-    for (const auto& workshop : roots) {
-        if (!layers.empty()) break;
-        std::error_code unreadable;
-        if (std::filesystem::is_directory(workshop / mod_id, unreadable) && !unreadable) {
-            layers = eawr::vfs::mod_chain_roots(workshop / mod_id);
-            break;
-        }
+    if (layers.empty()) {
+        const auto folder = galactic_test::workshop_mod_folder(mod_id, game);
+        if (!folder.empty()) layers = eawr::vfs::mod_chain_roots(folder);
     }
     if (layers.empty()) throw MissingMod("workshop mod " + mod_id + " is not installed on this host");
     layers.emplace_back("expansion", game / "corruption" / "Data");

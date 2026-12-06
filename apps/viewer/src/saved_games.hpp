@@ -13,6 +13,7 @@
 #include "eawr/presentation/ui/load_game.hpp"
 #include "eawr/mods/save_description.hpp"
 #include "eawr/core/result.hpp"
+#include "eawr/platform/live_game_session.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -88,12 +89,58 @@ private:
     SavedGameFilter filter_;
 };
 
+// Directory facts are available before the background checkpoint reader finishes. The worker
+// owns only its copied path and shared state; cancelling never waits for a file already in flight.
+struct ProgressiveSaveRow final {
+    platform::LiveSaveSlot slot;
+    bool pending{true};
+};
+class ProgressiveSaveList final {
+public:
+    using Reader = std::function<core::Result<platform::LiveSaveSlot>(std::string_view, std::string_view)>;
+    explicit ProgressiveSaveList(std::filesystem::path directory, Reader reader = {});
+    ~ProgressiveSaveList();
+    ProgressiveSaveList(const ProgressiveSaveList&) = delete;
+    ProgressiveSaveList& operator=(const ProgressiveSaveList&) = delete;
+    [[nodiscard]] std::vector<ProgressiveSaveRow> snapshot(std::uint64_t& version) const;
+    [[nodiscard]] std::string problem() const;
+    [[nodiscard]] std::uint64_t version() const;
+    void prioritize(std::string_view name);
+    void forget(std::string_view name);
+    static void notify_deleted(const std::filesystem::path& directory, std::string_view name);
+    void cancel();
+private:
+    struct State;
+    std::shared_ptr<State> state_;
+};
+
+class ProgressiveDirectorySavedGameStore final : public presentation::ui::SavedGameStore {
+public:
+    explicit ProgressiveDirectorySavedGameStore(std::filesystem::path directory,
+        SavedGameClock calendar = local_saved_game_clock(), SavedGameFilter filter = SavedGameFilter::single_player,
+        ProgressiveSaveList::Reader reader = {});
+    [[nodiscard]] presentation::ui::SavedGameListing list() const override;
+    [[nodiscard]] bool poll() override;
+    void prioritize(std::string_view name) override;
+    void cancel() override;
+    [[nodiscard]] bool background_erase() const override { return true; }
+    [[nodiscard]] presentation::ui::DeleteResult erase(std::string_view name) override;
+    [[nodiscard]] std::filesystem::path directory() const override { return directory_; }
+private:
+    std::filesystem::path directory_;
+    SavedGameClock calendar_;
+    SavedGameFilter filter_;
+    mutable std::uint64_t version_{};
+    ProgressiveSaveList reader_;
+};
+
 // Explicit worker operation: ordinary list() never performs admission.
 [[nodiscard]] presentation::ui::SavedGameListing checked_saved_game_listing(const DirectorySavedGameStore&,
     const std::function<std::string(std::span<const std::uint8_t>)>& admission,
     const std::function<void(std::string_view, std::span<const std::uint8_t>)>& observe = {});
 
 // Installed-mod name by key ("workshop:<id>"), empty when the mod is not installed or its name is unknown.
+// A callback supplied to SavedGameModBlock must be safe to call on a worker and outlive an in-flight call.
 using InstalledModNames = std::function<std::string(const std::string& key)>;
 [[nodiscard]] std::string saved_game_mod_details(std::span<const std::uint8_t> bytes,
     const mods::ModDescription& mounted, const InstalledModNames& installed = {});
@@ -108,16 +155,17 @@ enum class SavedGameRestoreStage { checkpoint, owner_start, reconstruction };
 [[nodiscard]] std::string saved_game_mod_details(const std::optional<mods::ModDescription>& saved,
     const mods::ModDescription& mounted, const InstalledModNames& installed = {});
 
-// #9023: the singleplayer Load Game screen's mods block. One worker reads the save files once (never on the UI thread);
-// until it finishes the block says so, afterwards it is the same text as the multiplayer dialog's (one name per row).
+// #9023: the singleplayer Load Game screen's mods block. A worker reads and compares the selected save;
+// until it finishes the block says so, afterwards it is the same text as the multiplayer dialog's.
 class SavedGameModBlock final {
 public:
     explicit SavedGameModBlock(std::filesystem::path directory);
+    ~SavedGameModBlock();
     [[nodiscard]] std::string text(std::string_view name, const mods::ModDescription& mounted,
         const InstalledModNames& installed = {}) const;
-    struct Entry final { bool recorded{}; std::optional<mods::ModDescription> description; };
 private:
-    std::shared_future<std::map<std::string, Entry>> read_;
+    struct State;
+    std::shared_ptr<State> state_;
 };
 
 // The staging picker refreshes an already checked snapshot. Reading the list never touches disk.

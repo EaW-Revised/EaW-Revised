@@ -39,6 +39,8 @@ class GalacticSaveRuntime(unittest.TestCase):
 var elapsed = 0.0
 var beat = 0.0
 var phase = 0
+var clip_frames = 0
+var clip_tick = 0
 var instance
 var restored = false
 var last_click = "none"
@@ -128,6 +130,11 @@ func capture_dialog(panel, title_name, button_name, name):
     return true
 func _process(delta):
     if not check_world(): return false
+    if phase >= 3 and phase <= 6 and clip_frames < 30:
+        clip_tick += 1
+        if clip_tick % 3 == 0:
+            root.get_texture().get_image().save_png(OUTPUT + ("/menu-frame-%03d.png" % clip_frames))
+            clip_frames += 1
     elapsed += delta
     beat += delta
     if elapsed > 600:

@@ -5,6 +5,7 @@
 #include "galactic_lobby_backend.hpp"
 #include "eawr/net/galactic_adapter.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/campaign/mp_agreement.hpp"
 
 #include <algorithm>
 
@@ -23,11 +24,16 @@ core::Result<std::unique_ptr<platform::LiveGameSession>> GalacticLaunch::start(p
 const sim::galactic::GalacticSetup& GalacticLaunch::layout() const { return owner->session->galaxy().setup(); }
 std::shared_ptr<const sim::galactic::GalacticSnapshot> GalacticLaunch::snapshot() const { return snapshot(sim::SeatId{seat}); }
 std::shared_ptr<const sim::galactic::GalacticSnapshot> GalacticLaunch::snapshot(sim::galactic::SeatId requested) const {
+    // #9637: the LIVE seat table (the checkpoint's, the agreement's and the admitted extras' one), not the setup's tick-zero table: a
+    // seat taken back or admitted into a loaded save is active here and only here.
     const auto& galaxy = owner->session->galaxy();
-    const auto& seats = galaxy.setup().seats;
+    const auto seats = galaxy.seats();
     const auto binding = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == requested; });
     if (binding == seats.end() || !binding->active || binding->kind != sim::SeatKind::human) return {};
     return galaxy.snapshot()->observer() ? galaxy.view_snapshot({binding->player}) : galaxy.snapshot();
+}
+std::string GalacticLaunch::view_problem(sim::galactic::SeatId requested) const {
+    return campaign::mp_seat_view_problem(*plan, *owner->session, requested);
 }
 bool GalacticLaunch::native_ai_installed() const { return owner->session->native_ai_installed(); }
 namespace lan_detail {

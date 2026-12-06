@@ -94,7 +94,7 @@ class PlanetHudRuntime(unittest.TestCase):
         self.assertLess(len(discovered), len(planets), "discovery must retain the unscouted systems")
         self.assertNotEqual(hud["selected"], 0)
         # WGUI-38: every named planet keeps its name; undiscovered ones in the neutral colour.
-        named_world = {planet["id"] for planet in data["planets"] if planet["layer"] == "world" and planet["show_name"]}
+        named_world = {planet["id"] for planet in data["planets"] if planet["layer"] == "world"}
         self.assertEqual({label["planet"] for label in hud["labels"]}, named_world)
         self.assertEqual({label["planet"] for label in hud["labels"] if label["visible"]}, named_world)
         for planet, fact in facts.items():
@@ -139,6 +139,33 @@ class PlanetHudRuntime(unittest.TestCase):
                 if known:
                     self.assertEqual(planet["faction"], "Rebel")
                     self.assertEqual(retail_facts[identity]["owner"], planet["owner"])
+
+    def test_overview_names_ignore_object_show_name(self):
+        import xml.etree.ElementTree as ET
+        from tools.inventory.census_catalog import Catalog
+
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-name-override-"))
+        xml = directory / "Data" / "XML"
+        xml.mkdir(parents=True)
+        (xml.parent / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
+        planets, _ = Catalog(GAME_ROOT).read("data/xml/planets.xml")
+        for name, value in (("coruscant", None), ("kuat", "No")):
+            planet = next(row for row in planets if row.get("Name", "").lower() == name)
+            flag = planet.find("Show_Name")
+            self.assertIsNotNone(flag)
+            if value is None:
+                planet.remove(flag)
+            else:
+                flag.text = value
+        (xml / "Planets.xml").write_text(ET.tostring(planets, encoding="unicode"), encoding="utf-8")
+        data, _ = self.capture("Sandbox_Equal_Footing_Empire", "--eawr-mod-root", str(directory))
+        worlds = {row["name"].lower(): row for row in data["planets"]}
+        labels = {row["planet"]: row for row in data["hud"]["labels"]}
+        for name in ("coruscant", "kuat"):
+            self.assertFalse(worlds[name]["show_name"])
+            self.assertIn(worlds[name]["id"], labels)
+            self.assertTrue(labels[worlds[name]["id"]]["visible"])
+
 
     def test_name_glyphs_have_the_originals_solid_one_pixel_outline(self):
         # GHUD-S66 / WGUI-96: the text builder puts the largest coverage of the eight neighbouring texels around every

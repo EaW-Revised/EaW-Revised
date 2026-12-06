@@ -52,10 +52,8 @@ const ProfileSteamReader& native_profile_steam_reader() {
     class HomeSteamReader final : public ProfileSteamReader {
     public:
         std::vector<fs::path> roots() const override {
-            if (const char* home = std::getenv("HOME")) return {
-                fs::path(home) / ".steam/steam", fs::path(home) / ".local/share/Steam",
-                fs::path(home) / ".var/app/com.valvesoftware.Steam/data/Steam"};
-            return {};
+            const char* home = std::getenv("HOME");
+            return home && *home ? steam::home_steam_roots(steam::path_from_utf8(home)) : std::vector<fs::path>{};
         }
     };
     static const HomeSteamReader reader;

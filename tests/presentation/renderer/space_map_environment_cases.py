@@ -268,17 +268,19 @@ def test_station_markers_attach_no_effects(self):
 
 @unittest.skipUnless(os.environ.get("EAWR_EAW_GAME_ROOT"),
                      "set EAWR_EAW_GAME_ROOT for the Coruscant population fault probe")
-def test_supported_population_upload_failure_fails_run_with_placement(self):
+def test_supported_population_upload_failure_does_not_stop_run(self):
     with tempfile.TemporaryDirectory(prefix="eawr-coruscant-upload-fault-") as temporary:
         code, result, _ = self._run(
             pathlib.Path(os.environ["EAWR_EAW_GAME_ROOT"]),
             "data/art/maps/_mp_space_coruscant.ted", pathlib.Path(temporary), "upload-fault",
             ("--eawr-populate", "--eawr-space-populate-reject-upload-test"))
-        self.assertNotEqual(code, 0)
-        self.assertEqual(result["status"], "failed")
-        self.assertIn("supported surface placement uploads failed", result["failure"])
-        self.assertIn("placement 0 (Skirmish_Merchant_Dock) surface 0", result["failure"])
-        self.assertIn("injected supported surface upload failure", result["failure"])
+        self.assertEqual(code, 0, result["failure"])
+        self.assertTrue(any("injected supported surface upload failure" in failure
+                            for failure in result["populate"]["upload_failures"]))
+        self.assertGreater(result["populate"]["composed"], 0)
+        self.assertTrue(any("upload_failed" in missing
+                            for placement in result["populate"]["placements"]
+                            for missing in placement.get("missing", [])))
 
 
 @unittest.skipUnless(os.environ.get("EAWR_EAW_GAME_ROOT"),

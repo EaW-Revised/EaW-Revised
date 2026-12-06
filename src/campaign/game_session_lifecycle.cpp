@@ -266,6 +266,44 @@ core::Result<void> GameSession::Impl::queue_conflict(ConflictRecord record, Arbi
     impl.queued_admissions.push_back(RecordedAdmission{impl.tick, std::move(record), arbitration});
     return core::Result<void>::success();
 }
+namespace {
+// #9636: an admitted force is frozen when the conflict is admitted, but an object script (Object.Despawn), a sale or a
+// destruction can remove the object while the battle prompt is still open. The same parent/member match that staging
+// requires, as a test: a force that fails it has left the galaxy and is dropped before the battle is built, the way a
+// dead object leaves a retail battle, instead of refusing the whole conflict.
+bool force_still_in_galaxy(const ConflictForce& force, const ConflictRecord& record, const galactic::GalacticSnapshot& snapshot) {
+    if (force.id == record.station) return true;
+    if (force.role == ForceRole::orbital) {
+        if (!force.parent || !snapshot.production()) return true; // no production section: nothing to test against
+        for (const auto& planet : snapshot.production()->planets)
+            if (planet.planet == record.planet) for (const auto& object : planet.objects)
+                if (object.id == force.parent) return true;
+        return false;
+    }
+    if (force.role == ForceRole::escort) return true; // no galactic identity of its own
+    const auto fleet = std::find_if(snapshot.fleets().begin(), snapshot.fleets().end(),
+        [&](const auto& f) { return f.id == force.parent && f.owner == force.owner; });
+    std::vector<galactic::FleetMember> members;
+    if (fleet != snapshot.fleets().end()) members = fleet->members;
+    std::set<sim::EntityId> visited;
+    while (!members.empty() && visited.size() <= galactic::galactic_max_objects) {
+        const auto member = members.back(); members.pop_back();
+        if (!visited.insert(member.id).second) continue;
+        if (member.id == force.id && member.type == force.type) return true;
+        if (const auto* movement = snapshot.movement()) {
+            const auto contents = std::find_if(movement->contents.begin(), movement->contents.end(),
+                [&](const auto& row) { return row.container == member.id; });
+            if (contents != movement->contents.end())
+                members.insert(members.end(), contents->children.begin(), contents->children.end());
+        }
+    }
+    return false;
+}
+std::size_t prune_vanished_forces(ConflictRecord& record, const galactic::GalacticSnapshot& snapshot) {
+    if (record.layer != BattleLayer::space) return 0; // land battles are not staged from fleet membership
+    return std::erase_if(record.forces, [&](const auto& force) { return !force_still_in_galaxy(force, record, snapshot); });
+}
+} // namespace
 core::Result<void> GameSession::select_pending_battle(bool fight, const sim::PartitionExecutor& executor) {
     auto& impl = *impl_;
     if (!impl.admission) return fail<void>("no pending conflict");
@@ -303,6 +341,7 @@ core::Result<void> GameSession::select_pending_battle(bool fight, const sim::Par
                 if (selected->second.entry_tick != impl.tick) return fail<void>("recorded child selection tick differs");
                 conflict = selected->second.conflict;
             }
+            if (!recorded_selection) prune_vanished_forces(conflict, *impl.world().snapshot()); // #9636
             if (!recorded_selection) conflict.structure_markers = impl.return_state.structure_markers;
             if (!recorded_selection) {
                 conflict.upgrades.clear();

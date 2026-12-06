@@ -559,7 +559,8 @@ void GalacticBuildTray::layout_tray(GalacticMode::State& state, const Rect2& bar
     category_headers.reserve(categories_.names.size());
     for (const auto& name : categories_.names)
         category_headers.emplace_back(name, caption_text(tray::Group{tray::GroupKind::category, name, {}, {}, 0.0F, {}}));
-    auto groups = tray::classify(types, types_, categories_, groups_.definition, category_headers);
+    auto groups = tray::classify(types, types_, categories_, groups_.definition, category_headers, true,
+        state.selected_hud.space_tab);
     for (auto& group : groups) group.min_width = measure(caption_text(group)).x;
     // GBT-05 (legacy #8361): the same choices in the broad category groups, for the fallback when the fine rows leave Other too big.
     auto broad_groups = tray::classify(types, types_, categories_, groups_.definition, category_headers, false);

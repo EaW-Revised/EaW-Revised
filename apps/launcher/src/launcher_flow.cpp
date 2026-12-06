@@ -11,6 +11,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <array>
+#include <cstdlib>
+#include <random>
 #include <ctime>
 #include <cstdint>
 #include <limits>
@@ -341,13 +344,13 @@ Options parse_command_line(const std::vector<std::wstring>& args) {
             break;
         }
         if (argument == L"--game-root") {
-            if (const std::wstring* text = value("--game-root")) options.game_root = fs::path(*text);
+            if (const std::wstring* text = value("--game-root")) options.game_root = path_from_argument(*text);
         } else if (argument == L"--godot") {
-            if (const std::wstring* text = value("--godot")) options.godot = fs::path(*text);
+            if (const std::wstring* text = value("--godot")) options.godot = path_from_argument(*text);
         } else if (argument == L"--project") {
-            if (const std::wstring* text = value("--project")) options.project = fs::path(*text);
+            if (const std::wstring* text = value("--project")) options.project = path_from_argument(*text);
         } else if (argument == L"--user-data") {
-            if (const std::wstring* text = value("--user-data")) options.user_data = fs::path(*text);
+            if (const std::wstring* text = value("--user-data")) options.user_data = path_from_argument(*text);
         } else if (argument == L"--godot-quit-after") {
             if (const std::wstring* text = value("--godot-quit-after")) {
                 try {
@@ -382,7 +385,7 @@ Options parse_command_line(const std::vector<std::wstring>& args) {
                 }
             }
         } else if (argument == L"--profile") {
-            if (const std::wstring* text = value("--profile")) options.profile = path_to_utf8(fs::path(*text));
+            if (const std::wstring* text = value("--profile")) options.profile = path_to_utf8(path_from_argument(*text));
         } else if (argument == L"--mods") {
             options.mods = true;
         } else if (argument == L"--choose-game") {
@@ -538,7 +541,94 @@ std::string launch_pending_json(const std::string& profile, unsigned pid, const 
         + ",\"written_utc\":\"" + timestamp() + "\"}\n";
 }
 
+namespace {
+// This process is still single threaded here; restore its environment after the synchronous child.
+class SelfCheckSandbox {
+public:
+    SelfCheckSandbox() {
+        std::error_code error;
+        const fs::path base = fs::temp_directory_path(error);
+        if (error) return;
+        std::random_device random;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            path_ = base / ("eawr-self-check-" + std::to_string(random()) + "-" + std::to_string(random()));
+            if (fs::create_directory(path_, error)) break;
+            path_.clear();
+            error.clear();
+        }
+        if (path_.empty()) return;
+        for (std::size_t index = 0; index < names_.size(); ++index) {
+#ifdef _WIN32
+            SetLastError(ERROR_SUCCESS);
+            const DWORD size = GetEnvironmentVariableW(names_[index], nullptr, 0);
+            if (size > 0) {
+                std::wstring old(size, L'\0');
+                const DWORD length = GetEnvironmentVariableW(names_[index], old.data(), size);
+                if (length >= size) return;
+                old.resize(length);
+                saved_[index] = std::move(old);
+            } else if (GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+                saved_[index] = std::wstring();
+            }
+            if (!SetEnvironmentVariableW(names_[index], path_.c_str())) return;
+#else
+            const char* old = std::getenv(names_[index]);
+            if (old) saved_[index] = old;
+            if (setenv(names_[index], path_.c_str(), 1) != 0) return;
+#endif
+            ++changed_;
+        }
+        ready_ = true;
+    }
+    ~SelfCheckSandbox() {
+        for (std::size_t index = 0; index < changed_; ++index) {
+#ifdef _WIN32
+            SetEnvironmentVariableW(names_[index], saved_[index] ? saved_[index]->c_str() : nullptr);
+#else
+            if (saved_[index]) setenv(names_[index], saved_[index]->c_str(), 1);
+            else unsetenv(names_[index]);
+#endif
+        }
+        std::error_code error;
+        if (!path_.empty()) fs::remove_all(path_, error);
+    }
+    bool ready() const { return ready_; }
+private:
+#ifdef _WIN32
+    const std::array<const wchar_t*, 5> names_ = {L"APPDATA", L"HOME", L"XDG_DATA_HOME", L"XDG_CONFIG_HOME", L"XDG_CACHE_HOME"};
+    std::array<std::optional<std::wstring>, 5> saved_{};
+#else
+    const std::array<const char*, 5> names_ = {"APPDATA", "HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"};
+    std::array<std::optional<std::string>, 5> saved_{};
+#endif
+    fs::path path_;
+    std::size_t changed_ = 0;
+    bool ready_ = false;
+};
+} // namespace
+
+bool is_self_check(const Options& options) {
+    return options.mods && std::find(options.extra.begin(), options.extra.end(), L"--eawr-self-check") != options.extra.end();
+}
+
+int run_self_check(const Options& options, ProcessRunner& runner) {
+    SelfCheckSandbox sandbox;
+    if (!sandbox.ready()) return 1;
+    const auto godot = find_godot(options.launcher_dir);
+    if (!godot || !is_file(options.launcher_dir / "launcher" / "project.godot")) return 1;
+    const auto args = mods_arguments(options.launcher_dir, *godot, {}, {}, {}, true);
+    const ChildResult child = runner.run(*godot, args, options.launcher_dir);
+    return child.started ? static_cast<int>(child.exit_code) : 1;
+}
+
+int run_launcher_entry(const Options& options, const RegistryReader& registry, Ui& ui, ProcessRunner& runner) {
+    if (is_self_check(options)) return run_self_check(options, runner);
+    Log log(options.user_data.empty() ? fs::path() : instance_launcher_dir(options.user_data, options.instance.value_or(1)) / "launcher.log");
+    return run_launcher(options, registry, ui, runner, log);
+}
+
 int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui, ProcessRunner& runner, Log& log) {
+    if (is_self_check(options)) return run_self_check(options, runner);
     const Context context{options, ui, log};
     log.line("launcher started; user data " + path_to_utf8(options.user_data));
     if (!options.error.empty()) return context.fail(options.error);
@@ -643,7 +733,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         settings_file = default_settings;
         for (std::size_t i = 0; i + 1 < options.extra.size(); ++i)
             if (options.extra[i] == L"--eawr-settings-file") {
-                const fs::path forwarded = options.extra[++i];
+                const fs::path forwarded = path_from_argument(options.extra[++i]);
                 settings_file = forwarded.empty() ? default_settings : forwarded;
             }
         // Godot starts in the launcher folder; relative overrides must name the
@@ -764,7 +854,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     unsigned rapid_restarts = 0;
     for (;;) {
         if (manager && (!is_file(options.launcher_dir / "launcher" / "project.godot")
-                       || !is_file(options.launcher_dir / "eawr_mods_service.exe"))) {
+                       || !is_file(options.launcher_dir / kModsServiceName))) {
             return context.fail("Revised Launcher is missing or incomplete. Extract the whole EAWR download and try again.");
         }
         error.clear();
@@ -785,7 +875,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
         std::vector<std::wstring> args = manager
             ? mods_arguments(options.launcher_dir, godot, project, game_root, next_action) : godot_arguments(inputs);
         if (manager && !runner.watchdog_token().empty()) {
-            args.insert(args.end(), {L"--eawr-watchdog", (watchdog_dir / "watchdog.json").wstring(),
+            args.insert(args.end(), {L"--eawr-watchdog", path_argument(watchdog_dir / "watchdog.json"),
                                     L"--eawr-watchdog-token", widen_ascii(runner.watchdog_token())});
         }
         log.line("starting " + path_to_utf8(godot));
@@ -922,7 +1012,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
                 std::vector<std::wstring> command;
                 for (const auto& argument : arguments->array) {
                     if (argument.kind != JsonValue::Kind::string) return context.fail("The update restart request is invalid.");
-                    command.push_back(path_from_utf8(argument.string).wstring());
+                    command.push_back(path_argument(path_from_utf8(argument.string)));
                 }
                 if (!runner.start_detached(path_from_utf8(*executable), command, options.launcher_dir))
                     return context.fail("The update helper could not be started. Start Revised Launcher again to continue.");

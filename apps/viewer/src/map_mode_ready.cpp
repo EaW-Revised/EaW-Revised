@@ -373,7 +373,8 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
                     || argument == String("--eawr-fog-team") || argument == String("--eawr-fog-revision")
                     || argument == String("--eawr-fog-tick")
                     || argument == String("--eawr-fog-paint-evidence")
-                    || argument == String("--eawr-space-fog-admit")) {
+                    || argument == String("--eawr-space-fog-admit")
+                    || argument == String("--eawr-space-populate-reject-upload-model")) {
                     fog_argument_error = "missing value for " + std::string(argument.utf8().get_data());
                 }
                 continue;
@@ -396,6 +397,11 @@ void MapMode::State::parse_ready_arguments(std::string& lighting_argument, std::
             }
             if (argument == String("--eawr-space-fog-admit")) {
                 state.space_fog_admit.emplace_back(value.get_data());
+                ++index;
+                continue;
+            }
+            if (argument == String("--eawr-space-populate-reject-upload-model")) {
+                state.space_populate_reject_upload_model = value.get_data();
                 ++index;
                 continue;
             }

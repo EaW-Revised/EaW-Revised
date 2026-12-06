@@ -739,6 +739,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         map.lighting = "sh"; map.shadows = "on"; map.environment = "map";
         feed_lifetime = feed;
         tactical_host = memnew(Node3D); host->add_child(tactical_host);
+        battle_input_probe_enabled = OS::get_singleton()->has_environment("EAWR_TEST_BATTLE_INPUT_PROBE");
         tactical_instance = tactical_host->get_instance_id();
         if (mouse_cursor) mouse_cursor->suspend(); // Release before the child installs its own cursor.
         // HCB-61: the campaign tactical technology label (allied maximum, faction adjustment included).
@@ -816,6 +817,11 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         service_retreat_controls();
         service_arrival_cinematic();
     }
+    // Test-only observation of the same lifecycle gates that discard tactical input.
+    if (battle_input_probe_enabled)
+        tactical_host->set_meta("eawr_test_battle_input_live", tactical->test_battle_input_live()
+            && arrival_cinematic_done && !(loading && loading->shown()) && !retreat_dialog_open
+            && !(save_controls && save_controls->visible()));
     if (campaign_briefing && frame.battle) {
         campaign::SpaceBriefingGate gate;
         gate.enabled = campaign_briefing->enabled;
@@ -1074,6 +1080,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         map.borrowed_feed = feed;
         map.borrowed_player = battle_player;
         map.controller_seat = sim::SeatId{galaxy->local.seat};
+        map.observer_multiplayer = options.lan_match != nullptr;
         if (handoff_frame.latest) { copy_colour_roster(map, *handoff_frame.latest); map.colour_looks = match_colour_looks(map.colour_seats); }
         for (const auto& identity : options.lan_players)
             map.controller_names.emplace_back(identity.seat, identity.player);

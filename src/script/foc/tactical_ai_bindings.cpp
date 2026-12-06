@@ -520,6 +520,17 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
     });
 }
 
+Binding hull_query(const HostPtr& host) {
+    return [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        if (!unit->hull || !unit->max_hull || unit->max_hull->raw() <= 0) return one(number(LuaNumber(1)));
+        auto fraction = math::divide(*unit->hull, *unit->max_hull);
+        if (!fraction) return one(number(LuaNumber(1)));
+        return one(number(numeric::from_fixed(fraction.value())));
+    };
+}
+
 void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors, bool install_type_lists) {
     const auto guard_dynamic_read = [host](std::string_view name, Binding binding) -> Binding {
         return [host, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
@@ -647,14 +658,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (target == 0 || host->view->find(target) == nullptr) return none();
         return one(handle(handle_game_object, target));
     });
-    object("Get_Hull", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
-        const ViewUnit* unit = live_object(*host, arguments[0]);
-        if (unit == nullptr) return none();
-        if (!unit->hull || !unit->max_hull || unit->max_hull->raw() <= 0) return one(number(LuaNumber(1)));
-        auto fraction = math::divide(*unit->hull, *unit->max_hull);
-        if (!fraction) return one(number(LuaNumber(1)));
-        return one(number(numeric::from_fixed(fraction.value())));
-    });
+    object("Get_Hull", hull_query(host));
     // TL-03 (debug build): Make_Invulnerable(enabled) takes exactly one boolean (a script error otherwise).
     // True sets the object's script-invulnerable behaviour unless it is already set (idempotent, no
     // stacking, no expiry); false clears it; a squadron applies it to each member. The flag is simulation

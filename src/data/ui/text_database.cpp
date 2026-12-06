@@ -274,6 +274,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     // ADR-020 project caption; an authored language database overrides this default.
     {"TEXT_EAWR_GIFT_UNITS", u"Gift"},
     {"TEXT_EAWR_TWEAKS", u"Tweaks"},
+    {"TEXT_EAWR_SHOW_ENERGY_BARS", u"Show energy bars"},
     {"TEXT_EAWR_GC_BATTLE_COLOURS", u"GC battle colours"},
     {"TEXT_EAWR_GC_FACTION_UNITS", u"Faction units, player icons"},
     {"TEXT_EAWR_GC_PLAYER_UNITS", u"Player-coloured units"},

@@ -171,8 +171,8 @@ std::string truncated(const std::string& value, std::uint32_t from, std::uint32_
 }
 // What the translated material realizes of an effect's render state. A pass outside this set is still refused (state code).
 struct RenderVariant final {
-    enum class Blend { none, mix, add } blend{Blend::none};
-    bool alpha_one{};   // source ONE: the stage's alpha plays no part (blend_add must see alpha 1)
+    enum class Blend { none, mix, add, multiply } blend{Blend::none};
+    bool alpha_one{};   // the stage's alpha plays no part (blend_add and blend_mul must see alpha 1)
     bool depth_write{true};
     shader_states::Cull cull{shader_states::Cull::counter_clockwise};
     std::optional<std::pair<shader_states::Compare, std::uint32_t>> alpha_test; // compare and reference (0..255)
@@ -266,19 +266,29 @@ RenderVariant qualify_states(const shader_techniques::PassBoundary& pass, std::o
         const bool alpha_over = source == BlendFactor::source_alpha && destination == BlendFactor::inverse_source_alpha;
         const bool alpha_add = source == BlendFactor::source_alpha && destination == BlendFactor::one;
         const bool one_add = source == BlendFactor::one && destination == BlendFactor::one;
+        // The Direct3D 9 blend equation is source * sourceFactor + destination * destinationFactor, per colour channel. The
+        // pairs below reduce to a plain destination * source product, which is Godot's blend_mul with the source colour as
+        // ALBEDO and alpha 1: ZERO + SRCCOLOR (destination * source) and DESTCOLOR + ZERO (source * destination). The
+        // source colour is saturated first (the original's 8-bit target clamps it), so the product stays inside 0..1 as there.
+        // DESTCOLOR + SRCCOLOR is twice the product, clamped at one by the original's target; the float scene buffer would
+        // keep the excess for later draws, so that pair has no variant.
+        const bool product = (source == BlendFactor::zero && destination == BlendFactor::source_color)
+            || (source == BlendFactor::destination_color && destination == BlendFactor::zero);
         require(std::get<shader_states::BlendOperation>(value.at(Field::blend_operation)) == shader_states::BlendOperation::add
-                && !std::get<bool>(value.at(Field::separate_alpha)) && (alpha_over || alpha_add || one_add),
+                && !std::get<bool>(value.at(Field::separate_alpha)) && (alpha_over || alpha_add || one_add || product),
             "blend state has no translated variant: " + text(Field::blend_source) + "," + text(Field::blend_destination) + ","
                 + text(Field::blend_operation) + "," + text(Field::separate_alpha), diagnostic_codes::state);
-        variant.blend = alpha_over ? RenderVariant::Blend::mix : RenderVariant::Blend::add;
-        variant.alpha_one = one_add;
+        variant.blend = product ? RenderVariant::Blend::multiply : alpha_over ? RenderVariant::Blend::mix : RenderVariant::Blend::add;
+        variant.alpha_one = one_add || product;
     }
     return variant;
 }
 std::string render_mode(const RenderVariant& variant) {
     using shader_states::Cull;
     std::string mode = "unshaded";
-    if (variant.blend != RenderVariant::Blend::none) mode += variant.blend == RenderVariant::Blend::add ? ", blend_add" : ", blend_mix";
+    if (variant.blend != RenderVariant::Blend::none) {
+        mode += variant.blend == RenderVariant::Blend::add ? ", blend_add" : variant.blend == RenderVariant::Blend::multiply ? ", blend_mul" : ", blend_mix";
+    }
     // Godot draws depth for opaque materials only by default; a blended one needs an explicit choice either way.
     if (!variant.depth_write) mode += ", depth_draw_never";
     else if (variant.pass() == RenderPass::transparent) mode += ", depth_draw_always";
@@ -389,7 +399,7 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
             const auto width = found != widths.end() ? found->second : port.type.width;
             body += "    " + varying(artifact, port) + " = " + padded(local, port.type.width, width, port) + ";\n";
         }
-        else body += "    ALBEDO = " + local + ".rgb;\n" + alpha_epilogue(variant, local);
+        else body += "    ALBEDO = " + (variant.blend == RenderVariant::Blend::multiply ? "clamp(" + local + ".rgb, vec3(0.0), vec3(1.0))" : local + ".rgb") + ";\n" + alpha_epilogue(variant, local);
     }
 }
 LinkWidths link(const runtime::StageArtifact& vertex_artifact, const lower::LoweredStage& vertex,
@@ -409,10 +419,18 @@ LinkWidths link(const runtime::StageArtifact& vertex_artifact, const lower::Lowe
                 + " (" + type_name(output.type) + ")"};
             found = &output;
         }
-        require(found && found->type.scalar == input.type.scalar && found->interpolation == input.interpolation
-            && found->centroid == input.centroid && (input.read_mask & ~found->written_mask) == 0U
+        // Direct3D 9 leaves a vertex output component the program never wrote undefined, and gives it no default. A pixel
+        // input component that reaches an output must therefore have been written; the lowerer's read_mask holds only those.
+        if (!found) throw Failure{"stage interfaces do not link: input " + input.source_name + " has no vertex output at location "
+            + std::to_string(wanted.first) + " component " + std::to_string(wanted.second)};
+        const auto unwritten = input.read_mask & ~found->written_mask;
+        if (unwritten != 0U) throw Failure{"stage interfaces do not link: input " + input.source_name + " reads components "
+            + std::to_string(unwritten) + " (mask) that vertex output " + found->source_name + " never wrote (written "
+            + std::to_string(found->written_mask) + ")"};
+        require(found->type.scalar == input.type.scalar && found->interpolation == input.interpolation
+            && found->centroid == input.centroid
             && (found->type.width == input.type.width || input.type.scalar == lower::Scalar::floating),
-            "stage interfaces do not link");
+            "stage interfaces do not link: type or interpolation differs");
         widths[wanted] = std::max(found->type.width, input.type.width);
     }
     return widths;

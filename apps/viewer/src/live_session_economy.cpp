@@ -176,6 +176,13 @@ std::optional<std::array<std::uint8_t, 3>> LiveSessionView::owner_ui_colour(cons
     return std::array<std::uint8_t, 3>{faction->r, faction->g, faction->b};
 }
 
+ui::TacticalColourInput LiveSessionView::tactical_colour_input(const tactical::PlayerId player) const {
+    const auto* saved = ActiveSettings::get();
+    return {faction_colours_, player_faction(player),
+        options_.view_only ? std::string{} : local_faction(), static_cast<bool>(options_.borrowed_battle),
+        observer_multiplayer(), saved && saved->gameplay.simplified_faction_colours};
+}
+
 std::optional<std::array<std::uint8_t, 3>> LiveSessionView::drag_box_colour() const {
     // Legacy #9305, WGUI-187: no controllable local faction (an observer) takes the ordinary colour. The tutorial player
     // (also an input of the rule) is not modelled in the tactical view yet; the option alone drives it here.

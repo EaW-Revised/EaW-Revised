@@ -85,6 +85,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         const std::unique_ptr<RegistryReader> registry = make_windows_registry();
         const std::unique_ptr<ProcessRunner> runner = make_windows_process_runner();
         const std::unique_ptr<Ui> ui = options.no_dialogs ? make_headless_ui() : make_windows_ui();
+        if (is_self_check(options)) {
+            code = run_launcher_entry(options, *registry, *ui, *runner);
+            if (SUCCEEDED(com)) CoUninitialize();
+            return code;
+        }
         ClaimResult auto_claim;
         if (options.instance_auto && options.error.empty() && !options.user_data.empty()) {
             // The lowest free slot; run_launcher sees the claim as its own. Released when run_launcher returns.

@@ -3305,7 +3305,8 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
                         const auto owner = weak.lock();
                         if (!owner) return absent<std::shared_ptr<auth::ImmediateEffectHost>>("object script world owner");
                         auto rules = owner->world_immediate_rules();
-                        add_galactic_object_world_rules(rules, catalog, executor, perception, owner->setup->perception.logical_fps);
+                        add_galactic_object_world_rules(rules, catalog, executor, perception, owner->setup->perception.logical_fps,
+                            owner->setup->story_players.planets);
                         return core::Result<std::shared_ptr<auth::ImmediateEffectHost>>::success(
                             make_galactic_world_immediate_host(world, std::move(rules), owner->setup->immediate_requests));
                     }, runtime->setup->immediate_instances);

@@ -57,16 +57,26 @@ they choose to share one; neither the viewer nor the symbol tools upload them.
 
 The release version lives in one place, `config/release-version.json`. The root and viewer CMake projects read it (so the
 project version, the mods service version and the default build identity follow it), a kit label is that version plus a
-suffix (`python tools/release/release_version.py label <suffix>`), and a release tag must equal `v` plus that version
+suffix (`python tools/release/release_version.py label <suffix>`), and a release tag starts with `v` plus that version
 (`python tools/release/release_version.py check-tag <tag>`; `cut_kit.py --release-tag` runs the same check). A release candidate
 is tagged `v<version>-rc<N>` (`v0.3.6-rc1`, N from 1 to 999) with the release version unchanged: its label and archive names carry the
-`-rc<N>`, and its update manifest is on the preview channel. The launcher executables' file and product versions are generated from the same
+`-rc<N>`, and its update manifest is on the preview channel. A preview tag uses `v<version>-preview.<N>` with the same numbering and channel rules. The launcher executables' file and product versions are generated from the same
 version. The launcher pin (`config/launcher-pin.json`) is a separate
 product and keeps its own version. The last published release is v0.3.5.
 The published release includes the portable player download with its double-click launcher,
 a debug download, playable space skirmish, LAN and online multiplayer and a partially working Galactic Conquest. The galactic AI is on by default
 in live campaigns; `--eawr-galactic-ai off` switches it off. Keep a candidate local until the
 owner approves the public sync.
+
+## Preview releases
+
+A preview is an opt-in early release with fewer checks than a regular release. It may have rough edges. Saves may not carry over between previews; there is no backwards compatibility promise before 1.0.
+
+Use a distinct version and an annotated, unsigned tag such as `v0.3.13-preview.1`. Publish the GitHub release as a **pre-release**, with Latest explicitly false. Publish signed Windows player and other Windows archives, `update-manifest.json` with the preview channel and matching tag, and final `SHA256SUMS.txt`; Linux and macOS are outside the first preview unless available without extra work. Release builds have land skirmish OFF and release cuts refuse kit overlays. For the first preview, require the checks used to merge into main (main guards and merge cross build), plus signing and signature/hash verification. Do not add a fresh-user test, Debug-archive gate, Linux 17-case gate, or extra replays/finals for this preview. The release tooling's existing evidence validation still applies; any change to those gates must be handled before the cut. The owner must authorize the release; the `sign-release.yml` release-signing environment requires the owner's approval click. Never publish before the owner's word.
+
+The launcher defaults to Stable, rejects drafts and rejects both GitHub prereleases and prerelease-shaped tags outside Preview. Preview can select a newer valid stable or preview release; selection is followed by manifest validation and requires exactly one update manifest. Stable users therefore do not need a launcher change to avoid this preview; mark it prerelease and use a prerelease tag, with a matching preview manifest. Publishing the manifest and archive correctly is required for Preview users to install it.
+
+No independent game-side update check was found in the game repository; the available update check is the separate launcher. The public `sign-release.yml` workflow accepts preview-shaped tags and uses an approval environment. Signing rewrites the manifest and checksums, so distribute the signed output and its final sums.
 
 ## Cutting a release: one-hour aim, three-hour deadline
 
@@ -205,11 +215,12 @@ and developers. Every game download needs your own Forces of Corruption installa
 | --- | --- |
 | `eaw-revised-<version>-windows-x64-player.zip` | **Everyone who wants to play on Windows.** Extract into a writable folder and double-click `EAWR.exe`. Includes the bundled Godot 4.7.2 engine, game, mod launcher (`Revised Launcher.exe`), `eawr_loadcheck.exe` to check a mod chain. |
 | `eaw-revised-<version>-windows-x64-developer.zip` | **Modders and developers.** Eleven command-line simulation, asset/XML/scene/unit/sky scan, script check, HUD movie preparation and benchmark programs. See the archive's `README.md` for each program. Windows may need the Microsoft Visual C++ runtime. |
-| `eaw-revised-<version>-linux-x64-player.zip` | **Everyone who wants to play on Linux x64.** Extract with `unzip` (it keeps the executable bits) and run `./play.sh`. Includes the bundled patched Godot 4.7.2 engine and the game; no launcher or mod manager yet. Needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 or newer), OpenSSL 3, a Vulkan driver (or Mesa software rendering) and your own copy of the game. Tested with software rendering on Ubuntu 24.04; hardware reports welcome. |
+| `eaw-revised-<version>-linux-x64-player.zip` | **Everyone who wants to play on Linux x64.** Extract with `unzip` (it keeps the executable bits) and run `./play.sh`. Includes the bundled patched Godot 4.7.2 engine and the game, without the launcher or mod manager (those are in the AppImage). Needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 or newer), OpenSSL 3, a Vulkan driver (or Mesa software rendering) and your own copy of the game. Tested with software rendering on Ubuntu 24.04; hardware reports welcome. |
+| `eaw-revised-<version>-x86_64.AppImage` | **Linux x64 players who want the launcher and mod manager.** One file: make it executable (`chmod +x`) and run it. It holds the Linux player above with the launcher and Revised Launcher, which find the game and Steam Workshop mods (native, Flatpak and Snap Steam) as on Windows; `--play` as the first argument starts the game without the manager. Same system needs as the player zip. Updates come as a new AppImage: the launcher's built-in updater does not update it yet. |
 | `eaw-revised-<version>-linux-x64-developer.zip` | **Linux modders and developers.** The same eleven command-line tools built for Linux x64. See `README.md` inside. |
 | `update-manifest.json` | **Launcher updater.** Metadata and hashes for the Windows player download; keep it beside the other release assets. |
 | `SHA256SUMS.txt` | Checksums of the Windows player and developer zips. |
-| `SHA256SUMS-linux-x64.txt` | Checksums of the Linux x64 player and developer zips. |
+| `SHA256SUMS-linux-x64.txt` | Checksums of the Linux x64 player and developer zips and the AppImage. |
 
 To check a Windows download, open PowerShell in its folder and run
 `Get-FileHash .\eaw-revised-<version>-windows-x64-player.zip` (use your downloaded file's name).
@@ -231,6 +242,7 @@ the Debug package is not published.
 | `eaw-revised-<version>-<platform>-developer.zip` | The headless tools: `sim_headless`, `sim_bench`, `path_bench`, the asset, XML, scene, sky and unit scanners, `asset_validate`, `script_smoke`, `hud_movie_prepare` |
 | `eaw-revised-<version>-windows-x64-player.zip` | The portable player folder for players (below) |
 | `eaw-revised-<version>-linux-x64-player.zip` | The Linux x64 player folder: the patched Linux engine (`godot/godot.linuxbsd.editor.x86_64`, pinned in `tools/engine_pins.json`), `play.sh`, the viewer project with the Linux extension, `runtime.json`, `SHA256SUMS`, licences and the player guide. Written by `package_release.py --platform linux-x64 --godot <engine> --linux-viewer <extension.so>`: the extension comes from the native Linux viewer build (the cross route builds only the Windows one), the engine and `play.sh` get mode 0755 in the zip, no launcher, symbols or mods manager are involved, and the project metadata is imported with the shipped Linux engine. `package_cross.py --linux-player` is the same step on the packaging host. |
+| `eaw-revised-<version>-x86_64.AppImage` | The Linux x64 player zip above with the Linux launcher `eawr`, the pinned manager (`launcher/`, from `config/launcher-pin.json` as in the Windows kit) and the Linux mods service with `eawr_loadcheck`. Written by `tools/release/linux_appimage.py --player <linux-x64 player zip> --eawr <eawr> --mods-service <eawr_mods_service> --appimagetool <appimagetool-x86_64.AppImage> --out <dir>` from the native Linux build (targets `eawr_launcher`, `eawr_mods_service`, `eawr_loadcheck`); `runtime.json` gains the launcher's and service's SHA-256. The player zip must carry the Revised layer (`Revised/Data`, which Revised Launcher lists as its built-in row); `--allow-missing-revised-layer` packs one without it for a test image only. `--sums-only` lists it with the zips. |
 | `SHA256SUMS.txt` | The SHA-256 of every archive |
 | `update-manifest.json` | Written beside the Windows player zip for the launcher's updater (schema 1): archive name, size and SHA-256, every file of the player folder with size, SHA-256 and component (`game`, `launcher`, `service`, `layers`), tag, version, channel (`stable`, or `preview` for a `-suffix` version; `--channel` overrides), build id (the packaged commit), `min_updater` 1 and `signature` fixed to the empty string (the manifest itself is not signed; integrity is HTTPS plus these hashes, and the executables carry Authenticode signatures once a release is signed, see Code signing). Deterministic, validated against the client's rules before it is written. Its SHA-256 is listed in `SHA256SUMS.txt`. Upload it as a release asset like the zips; the packager never uploads. |
 

@@ -120,7 +120,7 @@ void EawrLanLobby::open_checkpoint_list() {
         }
         current.checkpoint_read = checkpoint_work([request, backend = current.galactic_backend] {
             using Result = core::Result<Impl::CheckpointRead>;
-            auto read = platform::read_saved_game_bytes(ViewerPath::utf8(request.directory), request.name);
+            auto read = platform::read_saved_game_file(ViewerPath::utf8(request.directory), request.name);
             if (!read) return Result::failure(read.error());
             auto bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(read).value());
             auto candidate = backend->inspect_checkpoint(*bytes);
@@ -199,7 +199,7 @@ void EawrLanLobby::process_checkpoint_read() {
                 auto result = prepared ? impl.galactic_backend->commit_checkpoint(std::move(prepared).value(), *snapshot)
                                        : core::Result<void>::failure(prepared.error());
                 impl.checkpoint_applied = static_cast<bool>(result);
-                if (!result) impl.galactic_backend->abandon_early_offer();   // #8912: the guests were already restoring from the early offer
+                if (!result) impl.galactic_backend->abandon_early_offer(result.error().code + ": " + result.error().message);   // #8912: the guests were already restoring from the early offer; #9659: they get the cause (seat, faction, rows)
                 impl.checkpoint_problem = result ? std::string{} : viewer::checkpoint_failure_text(result.error());   // #8911 + #8912 texts
                 lobby_line(std::string("saved game restore finished after ") + seconds_text(std::chrono::steady_clock::now() - impl.checkpoint_prepare.started())
                     + (result ? ": selected, the transfer to the other players starts" : ": refused (" + result.error().message + ")"));

@@ -1788,7 +1788,6 @@
   "stargate|tactical_object|global|_FindStageArea",
   "stargate|tactical_object|member|Activate",
   "stargate|tactical_object|member|Force_Ability_Recharge",
-  "stargate|tactical_object|member|Get_Health",
   "stargate|tactical_object|member|Give_Random_Sliceable_Tech",
   "stargate|tactical_object|member|Make_Ally",
   "stargate|tactical_object|member|Make_Enemy",

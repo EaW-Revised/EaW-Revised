@@ -142,6 +142,7 @@ enum class Field : std::uint8_t {
     text_color,
     text_color2,
     // text
+    associated_text,
     click_sfx,
     font_name,
     mega_texture_name,

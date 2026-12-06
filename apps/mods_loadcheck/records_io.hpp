@@ -8,6 +8,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <unistd.h>
 #endif
 
 namespace eawr::loadcheck {
@@ -43,9 +46,10 @@ public:
             DWORD got{};
             if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), bytes, sizeof(bytes), &got, nullptr) || !got) return false;
 #else
-            std::cin.read(bytes, sizeof(bytes));
-            const auto got = std::cin.gcount();
-            if (!got) return false;
+            // What the pipe holds now, as ReadFile answers: the service sends one short line and waits for the answer.
+            ssize_t got = 0;
+            while ((got = ::read(STDIN_FILENO, bytes, sizeof(bytes))) < 0 && errno == EINTR) {}
+            if (got <= 0) return false;
 #endif
             pending_.append(bytes, static_cast<std::size_t>(got));
         }

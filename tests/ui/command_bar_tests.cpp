@@ -63,6 +63,7 @@ constexpr std::string_view file_a = R"(<?xml version="1.0"?>
     </CommandBarComponent>
     <CommandBarComponent Name="b_option_t">
         <Type>TextButton</Type>
+        <Associated_Text>TEXT_BUTTON_MAIN_MENU</Associated_Text>
         <Icon_Texture_Name>i_options.tga</Icon_Texture_Name>
         <Tooltip_Text>TEXT_BUTTON_MAIN_MENU</Tooltip_Text>
         <Click_Shift>True</Click_Shift>
@@ -116,7 +117,7 @@ constexpr std::string_view file_b = R"(<?xml version="1.0"?>
 )";
 
 void schema_contracts() {
-    expect(data::ui::field_count == 89U, "the schema covers the 88 corpus value tags plus Right_Click_SFX");
+    expect(data::ui::field_count == 90U, "the schema covers the corpus tags and additional retail text fields");
     for (std::size_t i = 0; i < data::ui::field_count; ++i) {
         const auto field = static_cast<Field>(i);
         const auto round_trip = data::ui::field_from_tag(data::ui::to_string(field));
@@ -175,6 +176,7 @@ void fixture_contracts() {
     expect(option != nullptr, "find is case-insensitive");
     if (option) {
         expect(option->type == ComponentType::text_button, "TextButton type");
+        expect(option->text(Field::associated_text) == "TEXT_BUTTON_MAIN_MENU", "authored associated text is retained");
         expect(option->text(Field::right_click_sfx) == "Custom_Right_Click", "authored right-click sound is typed text");
         expect(!option->flag(Field::click_shift, true), "repeated flag: last value wins");
         expect(option->text(Field::font_name) == "Arial Bold", "text keeps inner spaces, collapsed");
@@ -207,6 +209,7 @@ void fixture_contracts() {
     const auto* border = catalog.find("special_border_00");
     expect(border != nullptr, "component with a lower-case type loads");
     if (border) {
+        expect(border->text(Field::associated_text).empty(), "missing associated text has the retail empty default");
         const auto textures = border->list(Field::icon_alternate_texture_name);
         expect(textures.size() == 3U && textures[2] == "i_border_right.tga",
                "misspelt-case tag and comment-split list parse as one list");

@@ -41,6 +41,7 @@
 #include "eawr/core/perf_diag/sim_feed.hpp"
 #include "eawr/core/perf_diag/thread_cpu.hpp"
 #include "eawr/core/build_identity.hpp"
+#include "eawr/checkpoint/save_file.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "save_repository.hpp"
 #include "live_save_transport.hpp"
@@ -565,7 +566,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
                 for (const auto& player : players.players)
                     rules.credit_multipliers.emplace(player.id, sim::math::Fixed::from_raw(sim::math::Fixed::scale));
                 rules.executor = [&executor] { return &executor; };
-                campaign::add_galactic_object_world_rules(rules, query_catalog, executor, perception, players.logical_fps);
+                campaign::add_galactic_object_world_rules(rules, query_catalog, executor, perception, players.logical_fps, players.planets);
                 return core::Result<std::shared_ptr<script::authoritative::ImmediateEffectHost>>::success(
                     campaign::make_galactic_world_immediate_host(world, std::move(rules), galactic::galactic_max_objects));
             };
@@ -745,7 +746,7 @@ const galactic::GalacticSetup& PreparedLiveCampaign::layout() const noexcept { r
 std::shared_ptr<const galactic::GalacticSnapshot> PreparedLiveCampaign::snapshot() const { return impl_->root.game()->galaxy().snapshot(); }
 std::shared_ptr<const galactic::GalacticSnapshot> PreparedLiveCampaign::snapshot(galactic::SeatId seat_id) const {
     const auto& galaxy = impl_->root.game()->galaxy();
-    const auto& seats = galaxy.setup().seats;
+    const auto seats = galaxy.seats(); // #9637: the live seat table, as the agreement and the lobby use it
     const auto seat = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat_id; });
     if (seat == seats.end() || !seat->active || seat->kind != galactic::SeatKind::human) return {};
     return galaxy.view_snapshot({seat->player});
@@ -1163,12 +1164,14 @@ public:
     void write_disk_save(const auto& job) {
         const auto disk_from = Clock::now();
         try {
-            const auto bytes = checkpoint::write_checkpoint(job.snapshot);
+            const auto publisher = std::this_thread::get_id();
+            const auto bytes = checkpoint::write_save_file(job.snapshot);
             const auto written = bytes ? save_detail::write(options_.saves.directory, job.request.name, bytes.value(), job.request.overwrite)
                                        : core::Result<void>::failure(bytes.error());
             finish_write_times(job.times, disk_from);
             const std::lock_guard lock(mutex_);
             auto& outcome = save_outcomes_.at(job.token);
+            outcome.published_off_capture_thread = written && publisher != job.capture_thread;
             outcome.phase = written ? LiveSavePhase::completed : LiveSavePhase::failed;
             if (!written) outcome.diagnostic = written.error();
         } catch (const std::exception& error) {
@@ -1966,6 +1969,7 @@ public:
                 command_inbox_.clear();
             }
             if (const auto refusal = child_refusal()) {
+                options_.step_driver->announce_failure(*refusal);
                 { const std::lock_guard lock(mutex_); failure_ = *refusal; }
                 publish_input_outcomes({}, {});
                 return;
@@ -2077,6 +2081,7 @@ public:
                     failure_ = driven.error();
                 } else if (driven.value()) {
                     if (const auto refusal = child_refusal()) {
+                        options_.step_driver->announce_failure(*refusal);
                         const std::lock_guard lock(mutex_);
                         failure_ = *refusal;
                     } else {
@@ -2356,7 +2361,13 @@ public:
     bool settle_switch_{};                                                 // the host refused a campaign switch (WST-95)
     std::shared_ptr<const campaign::CampaignSwitchRequest> campaign_switch_pub_; // the request frame() publishes until settled
     std::thread thread_;
-    struct DiskSave { std::uint64_t token{}; LiveSaveRequest request; checkpoint::Checkpoint snapshot; std::shared_ptr<SaveWriteTimes> times{}; };
+    struct DiskSave {
+        std::uint64_t token{};
+        LiveSaveRequest request;
+        checkpoint::Checkpoint snapshot;
+        std::shared_ptr<SaveWriteTimes> times{};
+        std::thread::id capture_thread{std::this_thread::get_id()};
+    };
     std::thread disk_thread_;
     std::condition_variable disk_wake_;
     bool disk_stopping_{};

@@ -342,9 +342,10 @@ void WorldUiView::draw_identity(const Frame& frame, const RID canvas_item, const
     // hovered (only the select frame is untinted); Tweaks "frame colour only" keeps it unmodulated.
     const auto snapshot = frame.live->battle_frame().latest;
     const auto* instance = instance_of(snapshot.get(), entity);
-    const ui::Rgb tint = instance
+    const ui::Rgb original_tint = instance
         ? frame.live->participant_colour(instance->controller_seat, owner).value_or(ui::Rgb{255, 255, 255})
         : frame.live->owner_ui_colour(owner).value_or(ui::Rgb{255, 255, 255});
+    const ui::Rgb tint = ui::tactical_world_icon(original_tint, frame.live->tactical_colour_input(owner));
     const auto* settings = ActiveSettings::get();
     const ui::Rgb icon_tint = ui::unit_icon_modulate(ui::UnitIconSurface::battle_world,
         settings ? settings->gameplay.unit_icon_colours : ui::GameplaySettings{}.unit_icon_colours, tint);

@@ -6,11 +6,11 @@
 #include "eawr/units/galactic_types.hpp"
 #include "../script/foc/galactic_ai_selection_content.hpp"
 #include "eawr/script/numeric/decimal.hpp"
+#include "eawr/core/synchronized_log.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
-#include <syncstream>
 
 namespace eawr::campaign {
 namespace {
@@ -168,7 +168,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticPerceptionSetup>> pr
             diagnostic.code = "galactic-ai.markup-content";
             diagnostic.severity = core::Severity::warning;
             diagnostic.message = text;
-            std::osyncstream(std::clog) << core::format_diagnostic(diagnostic) << '\n';
+            core::write_synchronized(std::clog, core::format_diagnostic(diagnostic) + '\n');
             out->markup_diagnostics.push_back(std::move(text));
         };
         const auto number = [&](const data::XmlNode& node) {

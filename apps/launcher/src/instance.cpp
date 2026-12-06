@@ -1,5 +1,7 @@
 #include "instance.hpp"
 
+#include "launcher_state.hpp"
+
 #include "text_formats.hpp"
 
 #include <algorithm>
@@ -16,7 +18,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
+#include <csignal>
 #include <fcntl.h>
+#include <fstream>
+#include <sstream>
 #include <sys/file.h>
 #include <unistd.h>
 #endif
@@ -272,7 +278,8 @@ fs::path instance_appdata_dir(const fs::path& user_data, int instance) {
 }
 
 fs::path instance_viewer_dir(const fs::path& user_data, int instance) {
-    return instance_appdata_dir(user_data, instance) / "Godot" / "app_userdata" / "EAWR Viewer";
+    // The folder the extra instance's Godot reads: its APPDATA / XDG_DATA_HOME is instance_appdata_dir.
+    return instance_appdata_dir(user_data, instance) / kGodotDataFolder / "app_userdata" / path_from_utf8(kViewerProjectName);
 }
 
 std::wstring build_environment_block(const std::vector<std::wstring>& entries, std::wstring_view name, std::wstring_view value) {
@@ -368,10 +375,63 @@ std::optional<std::string> process_image_name(unsigned pid) {
     return name;
 }
 #else
-ProcessIdentity current_process_identity() { return {}; }
-std::optional<std::string> process_image_name(unsigned) { return std::nullopt; }
-std::optional<std::string> process_start_time(unsigned) { return std::nullopt; }
-bool process_gone(unsigned, const std::optional<std::string>&) { return false; }
+// Linux: /proc. The start time is field 22 of /proc/<pid>/stat (clock ticks since boot), which a reused PID changes.
+struct ProcStat {
+    char state = 0; // field 3: 'Z' once the process has exited and only its parent has not collected it yet
+    std::string start_time;
+};
+
+std::optional<ProcStat> read_proc_stat(unsigned pid) {
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string text;
+    if (!pid || !std::getline(stat, text)) return {};
+    const auto name_end = text.rfind(')'); // the name may hold spaces and parentheses
+    if (name_end == std::string::npos) return {};
+    std::istringstream fields(text.substr(name_end + 1));
+    ProcStat result;
+    std::string field;
+    for (int index = 3; index <= 22 && fields >> field; ++index) {
+        if (index == 3) result.state = field.front();
+        if (index == 22) {
+            result.start_time = field;
+            return result;
+        }
+    }
+    return {};
+}
+
+std::optional<std::string> process_start_time(unsigned pid) {
+    const auto stat = read_proc_stat(pid);
+    if (!stat) return {};
+    return stat->start_time;
+}
+
+ProcessIdentity current_process_identity() {
+    ProcessIdentity self;
+    self.pid = static_cast<unsigned>(::getpid());
+    if (const auto start = process_start_time(self.pid)) self.start_time = *start;
+    return self;
+}
+
+bool process_gone(unsigned pid, const std::optional<std::string>& start_time) {
+    if (!pid) return true;
+    if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) return true;
+    const auto now = read_proc_stat(pid);
+    if (!now) return false; // alive but unreadable: never call it gone
+    // An exited process its parent has not collected yet (the manager while EAWR runs the game it asked for) is gone,
+    // as Windows reports a process that has exited.
+    if (now->state == 'Z' || now->state == 'X') return true;
+    return start_time && !start_time->empty() && now->start_time != *start_time;
+}
+
+std::optional<std::string> process_image_name(unsigned pid) {
+    std::error_code error;
+    const auto image = fs::read_symlink("/proc/" + std::to_string(pid) + "/exe", error);
+    if (!pid || error) return {};
+    std::string name = path_to_utf8(image.filename());
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name;
+}
 #endif
 
 ClaimResult claim_instance(const fs::path& user_data, int instance, const ProcessIdentity& self, ProcessGoneFn gone) {

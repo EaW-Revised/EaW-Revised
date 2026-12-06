@@ -120,6 +120,30 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
             output << "]}";
             first_unit = false;
         }
+        // The pick volume each drawn live unit was given in its model space (a surface the renderer refused still counts).
+        output << "], \"pick_bounds_by_unit\": [";
+        bool first_bounds = true;
+        const auto point = [&](const std::array<float, 3>& value) {
+            output << '[' << value[0] << ", " << value[1] << ", " << value[2] << ']';
+        };
+        for (std::size_t ship = 0; ship < live_decisions_.size(); ++ship) {
+            if (!live_decisions_[ship]) continue;
+            output << (first_bounds ? "" : ", ") << "{\"entity\": " << options_.placed_ships[ship].live_entity
+                   << ", \"type\": " << json(options_.placed_ships[ship].object_id) << ", \"low\": ";
+            if (ship < live_bounds_.size() && live_bounds_[ship]) {
+                point(live_bounds_[ship]->first);
+                output << ", \"high\": ";
+                point(live_bounds_[ship]->second);
+            } else output << "null, \"high\": null";
+            output << ", \"hull_low\": ";
+            if (ship < live_hull_bounds_.size() && live_hull_bounds_[ship]) {
+                point(live_hull_bounds_[ship]->first);
+                output << ", \"hull_high\": ";
+                point(live_hull_bounds_[ship]->second);
+            } else output << "null, \"hull_high\": null";
+            output << '}';
+            first_bounds = false;
+        }
         output << "], \"surface_colours\": [";
         bool first_colour = true;
         for (const auto& piece : pieces_) {

@@ -35,6 +35,8 @@ core::Result<authoritative::ValueList> first_object_of_type(detail::Host& host, 
     const std::string& name);
 
 authoritative::Binding noop();
+// Retail exposes the same tactical health query under Get_Hull and Get_Health.
+authoritative::Binding hull_query(const HostPtr& host);
 // tactical_world_queries=false leaves out the globals that read the tactical battle view (Find_First_Object); a galactic
 // scheduler passes false because the galactic freestore registers its own Find_First_Object there.
 void register_globals(authoritative::ScriptScheduler& scripts, const HostPtr& host,

@@ -15,7 +15,7 @@
     "eawr-5b733a90f-linux-x64": {
       "commit": "5b733a90f6516916dc19d530ecdd433fdd0bc4ee",
       "build": "gcc 13.3 (Ubuntu 24.04 container) platform=linuxbsd target=editor production=yes lto=full (EAWR-HETZNER-1, 2026-11-21, tools/offload/godot_linux_build.py); glibc floor 2.38",
-      "role": "player (Linux x64): the editor binary shipped in the Linux x64 player zip (tools/release/package_release.py --platform linux-x64); smoke-tested headless and with software rendering; not yet published as a fork release asset",
+      "role": "player (Linux x64): the editor binary shipped in the Linux x64 player zip (tools/release/package_release.py --platform linux-x64); smoke-tested headless and with software rendering; published as fork release asset Godot_v4.7.2-stable-eawr-5b733a90f_linux.x86_64 (eawr-4.7.2-5b733a90f, same SHA-256)",
       "files": {
         "godot.linuxbsd.editor.x86_64": "3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50"
       }

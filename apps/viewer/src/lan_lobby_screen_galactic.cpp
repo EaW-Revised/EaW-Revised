@@ -329,7 +329,7 @@ void EawrLanLobby::review_host_mods() {
         } else {
             if (!impl_->deferred_mod_review || !mounted_mods_ready()) return;
             const auto local = mounted_mod_description();
-            message = local ? viewer::mod_mismatch_message(*impl_->deferred_mod_review, *local) : std::string{};
+            message = local ? viewer::mod_mismatch_message(*impl_->deferred_mod_review, *local, installed_mod_name) : std::string{};
             impl_->deferred_mod_review.reset();
         }
         if (message.empty()) return;
@@ -357,7 +357,7 @@ void EawrLanLobby::review_host_mods() {
     }
     impl_->review_digest_wait.reset();
     const auto settled = mounted_mod_description();
-    auto message = host && settled ? viewer::mod_mismatch_message(*host, *settled)
+    auto message = host && settled ? viewer::mod_mismatch_message(*host, *settled, installed_mod_name)
         : std::string("The host's mod list could not be checked. Both players need the same mods.");
     if (message.empty() && !cheap_match && host && settled && viewer::mod_comparison_incomplete(*host, *settled))
         message = "The mod lists could not be fully checked. Both players need the same mods.";

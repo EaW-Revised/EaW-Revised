@@ -4,6 +4,7 @@
 #include "eawr/net/galactic_lobby.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/mods/save_description.hpp"
+#include "eawr/mods/display_names.hpp"
 #include "eawr/sim/galactic/mp_roster.hpp"
 
 #include <type_traits>
@@ -21,10 +22,23 @@
 #include <vector>
 
 namespace eawr::viewer {
-inline std::string mod_mismatch_message(const mods::ModDescription& host, const mods::ModDescription& local) {
+struct NoLobbyModNames {
+    std::string operator()(const std::string&) const { return {}; }
+};
+template<class Lookup = NoLobbyModNames>
+inline std::string lobby_mod_name(const mods::DescriptionEntry& entry, const Lookup& installed = {}) {
+    if (!entry.key.empty()) if (auto name = installed(entry.key); !name.empty()) return name;
+    if (auto name = mods::clean_display_name(entry.name); !name.empty()) return name;
+    if (entry.key.starts_with("workshop:")) return entry.key.substr(9);
+    return entry.key.empty() ? "Unknown mod" : entry.key;
+}
+template<class Lookup = NoLobbyModNames>
+inline std::string mod_mismatch_message(const mods::ModDescription& host, const mods::ModDescription& local,
+                                        const Lookup& installed = {}) {
     if (!mods::description_needs_confirmation(host, local)) return {};
     std::string result = "Your mods differ from the host's. Both players need the same mods and load order.";
-    for (const auto& finding : mods::compare_descriptions(host, local)) {
+    for (auto finding : mods::compare_descriptions(host, local)) {
+        finding.mod.name = lobby_mod_name(finding.mod, installed);
         using Kind = mods::FindingKind;
         if (finding.kind == Kind::missing || finding.kind == Kind::extra || finding.kind == Kind::content_changed)
             result += "\n" + mods::describe_finding(finding);
@@ -33,11 +47,11 @@ inline std::string mod_mismatch_message(const mods::ModDescription& host, const 
             result += "\n" + name + ": host version " + finding.saved_detail + ", your version " + finding.current_detail + ".";
         }
         if (finding.kind == Kind::reordered) {
-            const auto names = [](const mods::ModDescription& description) {
+            const auto names = [&](const mods::ModDescription& description) {
                 std::string line;
                 for (const auto& entry : description.entries) {
                     if (!line.empty()) line += ", ";
-                    line += entry.name.empty() ? (entry.key.empty() ? "Unknown mod" : entry.key) : entry.name;
+                    line += lobby_mod_name(entry, installed);
                 }
                 return line;
             };
@@ -421,6 +435,11 @@ template <class Text>
 struct IdentityFactionName {
     std::string operator()(const std::string& faction) const { return faction; }
 };
+inline std::string checkpoint_transfer_megabytes(std::uint64_t bytes) {
+    // Decimal MB, rounded to one decimal without overflowing the byte count.
+    const auto tenths = bytes / 100000 + (bytes % 100000 >= 50000 ? 1 : 0);
+    return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
+}
 template<class FactionName = IdentityFactionName>
 inline CheckpointLobbyModel checkpoint_lobby_model(bool host, bool staging,
     const sim::galactic::MpRoster& roster, std::uint64_t tick,
@@ -437,7 +456,8 @@ inline CheckpointLobbyModel checkpoint_lobby_model(bool host, bool staging,
     result.progress = transfer.agreed ? "Save restored by every player"
         : transfer.restored ? (host ? "Waiting for every player to restore the save" : "Save restored; accept when ready")
         : !host && transfer.total > 0 && transfer.received < transfer.total
-            ? "Transfer: " + std::to_string(transfer.received) + " / " + std::to_string(transfer.total) + " bytes"
+            ? "Transfer: " + checkpoint_transfer_megabytes(transfer.received) + " / "
+                + (transfer.total < 50000 ? std::string("0.1") : checkpoint_transfer_megabytes(transfer.total)) + " MB"
             : std::string{};
     result.refusal = !problem.empty() ? problem : transfer.refusal ? transfer.refusal->message : std::string{};
     // #7858: a restore in progress is a state of its own, the first row so a long seat list never scrolls it away; only a real

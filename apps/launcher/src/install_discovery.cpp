@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <system_error>
 
 namespace eawr::launcher {
@@ -50,7 +51,13 @@ std::optional<fs::path> directory_of_command(const std::string& command) {
 void add_candidate(std::vector<Candidate>& list, fs::path path, const std::string& source, bool nested_ok) {
     if (path.empty()) return;
     for (const Candidate& existing : list) {
+#ifdef _WIN32
         if (lower_ascii(path_to_utf8(existing.path.lexically_normal())) == lower_ascii(path_to_utf8(path.lexically_normal()))) return;
+#else
+        if (existing.path.lexically_normal() == path.lexically_normal()) return;
+        std::error_code error;
+        if (fs::equivalent(existing.path, path, error) && !error) return;
+#endif
     }
     list.push_back({std::move(path), source, nested_ok});
 }
@@ -117,10 +124,28 @@ std::vector<fs::path> steam_library_roots(const RegistryReader& registry) {
             mods::steam::add_library(steam, path_from_utf8(*path));
         }
     }
+    for (const fs::path& home : registry.steam_homes()) mods::steam::add_library(steam, home);
     std::vector<fs::path> libraries;
     for (const fs::path& root : steam) mods::steam::add_steam_libraries(root, libraries);
     return libraries;
 }
+
+#ifndef _WIN32
+std::unique_ptr<RegistryReader> make_home_registry() {
+    class HomeRegistry final : public RegistryReader {
+    public:
+        std::optional<std::string> read_string(RegistryHive, RegistryView, const std::string&, const std::string&) const override {
+            return std::nullopt;
+        }
+        std::vector<std::string> subkeys(RegistryHive, RegistryView, const std::string&) const override { return {}; }
+        std::vector<fs::path> steam_homes() const override {
+            const char* home = std::getenv("HOME");
+            return home != nullptr && *home != '\0' ? mods::steam::home_steam_roots(path_from_utf8(home)) : std::vector<fs::path>{};
+        }
+    };
+    return std::make_unique<HomeRegistry>();
+}
+#endif
 
 std::vector<Candidate> find_candidates(const RegistryReader& registry) {
     std::vector<Candidate> candidates;

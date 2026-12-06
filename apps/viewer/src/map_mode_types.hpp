@@ -105,6 +105,7 @@ struct MapMode::State final {
     std::uint64_t land_submit_sent{};
     std::size_t land_submit_pieces{};
     bool space_populate_reject_upload_test{};
+    std::string space_populate_reject_upload_model;
     bool particle_reject_resource_test{};
     std::optional<SpacePopulation::Options::DebugShip> space_place_object;
     // --eawr-space-place-at, repeatable (#70 movement evidence).

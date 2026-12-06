@@ -97,6 +97,7 @@ std::vector<CardUnit> card_units(const std::span<const SelectedUnit> selection) 
         card.second_ability = unit.second_ability;
         card.health = unit.health;
         card.shield = unit.shield;
+        card.energy = unit.energy;
         out.push_back(std::move(card));
     }
     return out;
@@ -169,6 +170,7 @@ CardLayout layout_unit_cards(const std::span<const CardUnit> units, const std::s
                 if (!card.stacked) {
                     card.health_level = health_level(unit.health, max_bar_level);
                     if (!unit.squadron && unit.shield) card.shield = std::clamp(*unit.shield, 0.0, 1.0);
+                    if (!unit.squadron && unit.energy) card.energy = std::clamp(*unit.energy, 0.0, 1.0);
                 }
                 out.cards.push_back(card);
                 placed = true;

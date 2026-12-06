@@ -651,7 +651,11 @@ void test_tweaks_saved_choices() {
     const auto missing = ui::parse_settings("eawr-settings 1\n").settings;
     expect(missing.selection_hotkeys && !missing.selection_hotkeys_authored
         && missing.gameplay.hover_owner_names == 1 && missing.gameplay.animated_loading_background
-        && missing.gameplay.space_pauses_galactic, "missing tweak keys receive the new defaults");
+        && missing.gameplay.space_pauses_galactic && !missing.gameplay.show_energy_bars, "missing tweak keys receive the new defaults");
+    auto energy_enabled = missing;
+    energy_enabled.gameplay.show_energy_bars = true;
+    expect(ui::parse_settings(ui::serialize_settings(energy_enabled)).settings.gameplay.show_energy_bars,
+        "energy bar choice survives saving");
     const auto saved = ui::parse_settings("eawr-settings 1\nmigrate.selection_hotkeys_default_on=1\nkeyboard.selection_hotkeys=0\n"
         "gameplay.hover_owner_names=0\ngameplay.animated_loading_background=0\n"
         "gameplay.space_pauses_galactic=0\nkey.STOP=X\n").settings;

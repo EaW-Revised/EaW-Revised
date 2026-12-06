@@ -96,8 +96,44 @@ core::Result<PumpResult> LockstepSession::fail(core::Diagnostic error) {
         // Best effort: the local failure remains authoritative if a link died.
         static_cast<void>(resync_broadcast(abort));
     }
+    // #9636: every peer computes a simulation refusal at the same tick, but the first to end must not look like a lost
+    // link to the others: say what ended it before the transport goes.
+    if (error.code == session_errors::simulation || error.code == session_errors::admission) announce_abort(error);
     failure_ = std::move(error);
     return core::Result<PumpResult>::failure(*failure_);
+}
+
+void LockstepSession::announce_abort(const core::Diagnostic& error) {
+    if (abort_announced_) return;
+    abort_announced_ = true;
+    Bytes frame{session_abort_kind};
+    append(frame, adapter_->completed_tick(), 8);
+    const auto code = std::string_view(error.code).substr(0, 255);
+    append(frame, code.size(), 1);
+    frame.insert(frame.end(), code.begin(), code.end());
+    const auto message = std::string_view(error.message).substr(0, max_abort_message);
+    append(frame, message.size(), 2);
+    frame.insert(frame.end(), message.begin(), message.end());
+    // Best effort: the local failure stays authoritative when a link is already gone.
+    static_cast<void>(resync_broadcast(frame));
+}
+
+core::Result<void> LockstepSession::receive_abort(const Received& received) {
+    auto bytes = std::span<const std::uint8_t>(received.frame).subspan(1);
+    std::uint64_t tick{}, code_size{}, message_size{};
+    if (!read(bytes, tick, 8) || !read(bytes, code_size, 1) || code_size == 0 || bytes.size() < code_size)
+        return refused<void>(session_errors::malformed, "invalid session abort");
+    const std::string code(reinterpret_cast<const char*>(bytes.data()), static_cast<std::size_t>(code_size));
+    bytes = bytes.subspan(static_cast<std::size_t>(code_size));
+    if (!read(bytes, message_size, 2) || message_size > max_abort_message || bytes.size() != message_size)
+        return refused<void>(session_errors::malformed, "invalid session abort");
+    std::string message(reinterpret_cast<const char*>(bytes.data()), static_cast<std::size_t>(message_size));
+    // The sender already told everyone; do not echo it back.
+    abort_announced_ = true;
+    abort_from_ = received.from;
+    auto error = diagnostic(session_errors::simulation, std::move(message));
+    error.code = code;
+    return core::Result<void>::failure(std::move(error));
 }
 
 core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {

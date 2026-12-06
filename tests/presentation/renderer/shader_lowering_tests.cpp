@@ -96,6 +96,20 @@ void positive_controls() {
         const auto* source = port(partial.value(), "v");
         check(source && source->read_mask == 12U, "swizzle maps reads back to source components");
     }
+    // Component-wise arithmetic reads only the components its consumer needs: `(-t).xyz` does not read t.w.
+    const auto arithmetic = lower_stage("in vec4 v; out vec3 o; void main(){vec4 t; t.xyz=v.xyz; o=(-t).xyz + (t * 2.0).xyz;}", Stage::fragment);
+    check(arithmetic.has_value(), "a swizzle of component-wise arithmetic reads only the selected components");
+    refused("in vec4 v; out vec4 o; void main(){vec4 t; t.xyz=v.xyz; o=-t;}", {}, Stage::fragment); // the whole vec4 still needs t.w
+    refused("in vec4 v; out vec3 o; void main(){vec4 t; t.xy=v.xy; o=(-t).xyz;}", {}, Stage::fragment); // z is selected and unassigned
+    // An input port's read_mask holds only the components that reach an output (backward liveness).
+    const auto dead = lower_stage("in vec4 v; out vec3 o; void main(){vec4 t=clamp(v,vec4(0.0),vec4(1.0)); vec4 u=vec4(t.x,t.y,t.z,t.w); o=u.xyz;}", Stage::fragment);
+    check(dead && port(dead.value(), "v") && port(dead.value(), "v")->read_mask == 7U, "a whole-register move whose fourth component is never used reads three");
+    const auto live_w = lower_stage("in vec4 v; out vec4 o; void main(){vec4 t=v; t.w=1.0; o=t;}", Stage::fragment);
+    check(live_w && port(live_w.value(), "v") && port(live_w.value(), "v")->read_mask == 7U, "an overwritten component is not read");
+    const auto kept_w = lower_stage("in vec4 v; out vec4 o; void main(){vec4 t=v; o=t;}", Stage::fragment);
+    check(kept_w && port(kept_w.value(), "v") && port(kept_w.value(), "v")->read_mask == 15U, "a component that reaches an output stays read");
+    const auto compound = lower_stage("in vec4 v; out vec4 o; void main(){vec4 t=vec4(0.0); t.xy += v.zw; o=t;}", Stage::fragment);
+    check(compound && port(compound.value(), "v") && port(compound.value(), "v")->read_mask == 12U, "compound assignment reads through its destination components");
     check(lower_stage("void main(){int a=2; a+=3; uint b=4u; b*=2u; bool c=true; vec2 d=vec2(float(a));}", Stage::fragment).has_value(),
           "numeric types, compound assignment and explicit conversions");
     check(lower_stage("flat in ivec2 a; out vec4 o; void main(){bvec2 b=lessThan(a,ivec2(2)); o=vec4(any(b)?1.0:0.0); return;}",

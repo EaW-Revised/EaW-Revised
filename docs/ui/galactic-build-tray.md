@@ -164,6 +164,8 @@ The tray never repurposes a bar slot.
   groups come in the order each first appears in the choice list (the categories keep their order, GBT-06); choices with
   no class stay in the category's own group, last, under the category's header. Only category groups split: the buildings group, misc and the extra groups of GBT-12 never do. The
   split is data, not a list: no class name is known to the code, and a class whose text the mod lacks shows its key.
+  In the space tab, an unresolved or numeric class is instead treated as absent and stays under its category caption;
+  some mods use this field for a number rather than a class name. Ground classification is unchanged.
   The row packing, the row budget and the fold into misc (GBT-06) treat each class group as a group of its own.
 - **Fallback to the broad rows when Other grows too big** (owner decision of 2026-11-24, no setting) (legacy EAWR-8361): when the
   class split leaves more than a quarter of the unit choices (every group but the buildings) in the misc row after the fold

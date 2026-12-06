@@ -1591,6 +1591,7 @@ void MapMode::State::sync_minimap() {
                                              presentation::ui::MinimapUnit& blip) {
         if (const auto colour = live.minimap_unit_colour(instance, type))
             blip.owner_colour = data::ui::Rgba8{(*colour)[0], (*colour)[1], (*colour)[2], 255};
+        blip = presentation::ui::tactical_radar_unit(std::move(blip), live.tactical_colour_input(instance.owner));
     };
     std::vector<presentation::ui::MinimapPlayerColour> radar_players;
     for (const auto& player : latest->players()) {
@@ -1691,8 +1692,7 @@ void MapMode::State::sync_minimap() {
                     const auto player = std::find_if(radar_players.begin(), radar_players.end(),
                         [owner](const auto& p) { return p.player == owner; });
                     // WNO-43: Neutral capture endpoints use faction colour, not community fallback.
-                    if (player != radar_players.end() && player->neutral) return fallback;
-                    if (player == radar_players.end() || player->team == 0xffffffffU) {
+                    if (player == radar_players.end() || (!player->neutral && player->team == 0xffffffffU)) {
                         const auto unassigned = hud->minimap_looks(blip.type).no_colorization;
                         fallback = unassigned && *unassigned != data::ui::Rgba8{0,0,0,0} ? *unassigned
                             : hud->faction_colour(live.player_faction(owner), true).value_or(fallback);
@@ -1701,7 +1701,7 @@ void MapMode::State::sync_minimap() {
                     fallback = presentation::ui::minimap_community_colour(radar_players, owner,
                         live.local_player(), true, fallback);
                 }
-                return fallback;
+                return presentation::ui::tactical_capture_endpoint(fallback, live.tactical_colour_input(owner));
             };
             const auto* pad = live.pad_view(entity);
             const auto target = pad && pad->state.progress.raw() > 0 ? pad->state.target : instance.owner;
@@ -1812,7 +1812,7 @@ void MapMode::State::sync_minimap() {
         memory.y = stored.position[1];
         memory.yaw_degrees = stored.yaw;
         memory.world_half_size = stored.world_half_size;
-        view.memories.push_back(std::move(memory));
+        view.memories.push_back(presentation::ui::tactical_radar_memory(std::move(memory), live.tactical_colour_input(stored.owner)));
     }
     // MM-10: the local player's fog cells where the battle has them (#494: the cells the fog in
     // the world draws), else the local team's units with a sensor range reveal.

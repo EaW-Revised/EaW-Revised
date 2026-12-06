@@ -440,6 +440,10 @@ namespace session_detail {
         status.shields = state.shields;
         status.max_shields = profile.max_shields;
     }
+    if (table.damage && profile.powered && profile.max_energy.raw() > 0) {
+        status.energy = state.energy;
+        status.max_energy = profile.max_energy;
+    }
     status.hull = state.hull;
     status.max_hull = profile.max_hull;
     status.max_speed_factor = max_speed_factor(profile, rules, state);

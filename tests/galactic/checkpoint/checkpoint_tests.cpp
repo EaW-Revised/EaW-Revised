@@ -14,6 +14,7 @@
 //   checkpoint_tests                       container, refusals and a synthetic combat battle
 //   checkpoint_tests --corpus <replay>...  restore and continue at three ticks of each replay
 
+#include "eawr/checkpoint/save_file.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/checkpoint/restore_continue.hpp"
 #include "eawr/checkpoint/tactical.hpp"
@@ -143,6 +144,19 @@ void test_container_round_trip() {
     const auto bytes = checkpoint::write_checkpoint(value);
     expect(static_cast<bool>(bytes), "the container writes");
     if (!bytes) return;
+    auto file = checkpoint::write_save_file(value);
+    expect(file && checkpoint::compressed_save_file(file.value()), "the player file uses the compressed envelope");
+    if (!file) return;
+    const auto expanded = checkpoint::expand_save_file(file.value(), "slot");
+    expect(expanded && expanded.value() == bytes.value(), "the compressed file expands to the entire canonical checkpoint");
+    expect(checkpoint::parse_checkpoint(file.value()).has_value(), "direct checkpoint consumers accept a player file");
+    file.value().push_back(0);
+    expect(!checkpoint::parse_checkpoint(file.value()), "trailing compressed input is refused");
+    file.value().pop_back();
+    file.value().pop_back();
+    expect(!checkpoint::parse_checkpoint(file.value()), "a truncated compressed stream is refused");
+    std::fill_n(file.value().begin() + 8, 4, std::uint8_t{0xff});
+    expect(!checkpoint::parse_checkpoint(file.value()), "an oversized decoded length is refused");
     expect(bytes.value().size() == checkpoint::header_size + 4 * checkpoint::section_header_size + 6,
         "the container is the header, four section headers and six bytes");
     const auto parsed = checkpoint::parse_checkpoint(bytes.value());

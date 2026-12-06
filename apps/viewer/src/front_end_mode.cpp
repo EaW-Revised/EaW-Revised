@@ -1112,7 +1112,7 @@ void FrontEndMode::State::show_screen() {
         context.boxes = MessageBoxContext{resources.dialogs, resources.theme_model,
             text_lookup ? &*text_lookup : nullptr, resources.theme, host->get_viewport()->get_visible_rect().size};
         context.store = ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "replays";
-        context.saves = std::make_shared<viewer::DirectorySavedGameStore>(save_directory());
+        context.saves = std::make_shared<viewer::ProgressiveDirectorySavedGameStore>(save_directory());
         context.launcher = [this](const model::SavedGameRequest& request) { return restore_saved(request); };
         // #9023: the same mods block the multiplayer dialog shows, read once off the UI thread.
         context.save_details = [block = std::make_shared<viewer::SavedGameModBlock>(save_directory())](std::string_view name) {
