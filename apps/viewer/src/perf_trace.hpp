@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <optional>
@@ -152,8 +153,13 @@ public:
     // The root viewport's size in pixels (the picture the screenshots and the camera columns refer to); 0x0 without a tree.
     [[nodiscard]] static std::pair<int, int> viewport_size();
     // False with --eawr-perf-no-render-timing: the render_cpu_ms and render_gpu_ms columns are left empty and the
-    // root viewport's render-time measurement is never requested (its per-frame queries stall the Separate render thread).
+    // root viewport's render-time measurement is never requested.
+    // How the two columns are read: by default on the render thread (one call_on_render_thread callback queued per frame,
+    // the newest finished sample written to the row, its age in frames in render_timing_lag_frames), so the trace never
+    // makes the Separate render thread synchronize with the main thread. --eawr-perf-render-timing-sync restores the
+    // main-thread getters, which DO synchronize every frame (lag 0; only for comparing with traces taken that way).
     [[nodiscard]] static bool render_timing() noexcept { return render_timing_; }
+    [[nodiscard]] static bool render_timing_sync() noexcept { return render_timing_sync_; }
 
     [[nodiscard]] bool open(const std::string& path, std::string& error);
     // Monotonic entry-to-entry and extension/external intervals; engine delta and
@@ -164,9 +170,21 @@ public:
     [[nodiscard]] std::uint64_t frames() const noexcept { return frames_; }
 
 private:
+    // The render thread's newest sample, behind a sequence lock: the render thread is its only writer, the main thread
+    // its only reader (a read that overlaps a write retries). All fields are atomics, so neither side races.
+    struct RenderTimes final {
+        std::atomic<std::uint32_t> sequence{};
+        std::atomic<std::uint64_t> frame{};      // the engine frame (frames drawn) the sample was queued in
+        std::atomic<std::uint32_t> cpu_bits{}, gpu_bits{};
+        std::atomic<bool> valid{};
+    };
+    static RenderTimes render_times_;
+    // Runs on the render thread: reads the viewport's measured render times there, where the server answers directly.
+    static void render_thread_sample(std::int64_t frame, godot::RID viewport);
     static bool fine_particle_timings_;
     static bool particle_batch_census_;
     static bool render_timing_;
+    static bool render_timing_sync_;
     static bool detailed_sim_profile_;
     static bool sim_cadence_profile_;
     static std::size_t movers_;
