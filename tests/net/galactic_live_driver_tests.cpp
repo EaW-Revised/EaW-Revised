@@ -796,6 +796,15 @@ void private_views_and_digests(const std::array<std::size_t, 2> workers) {
         for (const auto& row : fleets.presence) expect(row.owner == player, "other human's secret force stays out of tick-zero publication");
     }
     expect(pair.run_to(16), "private live peers advance the agreed frontier");
+    for (const auto& live : pair.lives) {
+        for (const auto seat : pair.humans) {
+            const auto view = live->frame(seat);
+            expect(view.latest && view.previous && view.latest->completed_tick() == view.session_tick,
+                "observer snapshot and published session tick describe one completed frontier");
+            expect(view.previous->completed_tick() <= view.latest->completed_tick(),
+                "observer previous snapshot never comes from a later frontier");
+        }
+    }
     for (auto& live : pair.lives) live->stop();
     expect(pair.lives[0]->tick_hashes() == pair.lives[1]->tick_hashes(), "different live view players have equal per-tick digests");
     expect(require(galactic::write_replay(pair.lives[0]->record())) == require(galactic::write_replay(pair.lives[1]->record())),
