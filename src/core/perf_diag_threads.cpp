@@ -27,9 +27,6 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #endif
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <pthread.h>
 #endif
 
 namespace eawr::core::perf_diag {
@@ -54,10 +51,6 @@ std::uint64_t current_thread_os_id() noexcept {
     return static_cast<std::uint64_t>(GetCurrentThreadId());
 #elif defined(__linux__)
     return static_cast<std::uint64_t>(::syscall(SYS_gettid));
-#elif defined(__APPLE__)
-    // The same system-wide id that read_thread_counters reports (THREAD_IDENTIFIER_INFO thread_id).
-    std::uint64_t id = 0;
-    return ::pthread_threadid_np(nullptr, &id) == 0 ? id : 0;
 #else
     return 0;
 #endif
@@ -144,8 +137,6 @@ double thread_counter_units_per_second() noexcept {
 #elif defined(__linux__)
     const long ticks = ::sysconf(_SC_CLK_TCK);
     return ticks > 0 ? static_cast<double>(ticks) : 100.0;
-#elif defined(__APPLE__)
-    return 1e9; // THREAD_EXTENDED_INFO pth_user_time/pth_system_time: nanoseconds
 #else
     return 0.0;
 #endif
@@ -212,30 +203,6 @@ std::vector<ThreadCounters> read_thread_counters() {
         }
         closedir(directory);
     }
-#elif defined(__APPLE__)
-    thread_act_array_t threads = nullptr;
-    mach_msg_type_number_t thread_count = 0;
-    if (::task_threads(::mach_task_self(), &threads, &thread_count) != KERN_SUCCESS) return out;
-    for (mach_msg_type_number_t index = 0; index < thread_count; ++index) {
-        thread_identifier_info_data_t identity{};
-        mach_msg_type_number_t identity_size = THREAD_IDENTIFIER_INFO_COUNT;
-        thread_extended_info_data_t extended{};
-        mach_msg_type_number_t extended_size = THREAD_EXTENDED_INFO_COUNT;
-        const bool has_identity = ::thread_info(threads[index], THREAD_IDENTIFIER_INFO,
-            reinterpret_cast<thread_info_t>(&identity), &identity_size) == KERN_SUCCESS;
-        const bool has_times = has_identity && ::thread_info(threads[index], THREAD_EXTENDED_INFO,
-            reinterpret_cast<thread_info_t>(&extended), &extended_size) == KERN_SUCCESS;
-        if (has_times) {
-            ThreadCounters counter;
-            counter.id = identity.thread_id;
-            counter.cpu = extended.pth_user_time + extended.pth_system_time;
-            counter.engine_name = extended.pth_name;
-            out.push_back(std::move(counter));
-        }
-        // task_threads hands out one port right per thread and the array itself; both are ours to release.
-        ::mach_port_deallocate(::mach_task_self(), threads[index]);
-    }
-    ::vm_deallocate(::mach_task_self(), reinterpret_cast<vm_address_t>(threads), thread_count * sizeof(thread_act_t));
 #endif
     return out;
 }

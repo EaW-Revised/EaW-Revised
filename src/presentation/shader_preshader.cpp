@@ -4,25 +4,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <string>
-#include <utility>
-#include <vector>
 
 namespace eawr::presentation::shader_preshader {
 namespace {
 using namespace diagnostic_codes;
 using assets::EffectCommentKind;
-struct Failure final { std::string_view code; std::string message; std::size_t offset; };
-[[noreturn]] void fail(std::string_view code, std::string message, std::size_t offset) { throw Failure{code, std::move(message), offset}; }
+struct Failure final { std::string_view code; const char* message; std::size_t offset; };
+[[noreturn]] void fail(std::string_view code, const char* message, std::size_t offset) { throw Failure{code, message, offset}; }
 
 constexpr std::uint32_t tag_prsi = 0x49535250U;      // "PRSI"
 constexpr std::uint32_t version_a = 0x46580200U, version_b = 0x46580201U;
 constexpr std::uint32_t terminator_a = 0xf0f0f0f0U, terminator_b = 0x0f0f0f0fU;
-// PRSI is a header of nine dwords, a range count n and n (first register, register count) pairs, then two zero dwords: 9 + 2n
-// dwords after the tag (SH-PRE-02). Stock effects carry one range (11 dwords); a program that writes two separate register
-// runs carries two (13 dwords).
-constexpr std::size_t prsi_fixed_dwords = 9U;
-constexpr std::size_t prsi_count_dword = 6U;
+constexpr std::size_t prsi_bytes = 4U + 11U * 4U;    // tag + the fixed 11-dword block
 
 std::uint32_t word(std::span<const std::byte> bytes, std::size_t at) {
     std::uint32_t bits{};
@@ -75,32 +68,6 @@ void grow(std::size_t& size, std::size_t index, std::size_t count, std::size_t b
     if (index > budget || count > budget - index) fail(diagnostic_codes::limit, "preshader register file exceeds its budget", offset);
     size = std::max(size, index + count);
 }
-// The output-register runs a stage preshader declares (vec4 registers). The evaluator sizes its files from FXLC; PRSI is read
-// to prove the block has the measured shape and to cross-check what FXLC writes.
-std::vector<std::pair<std::size_t, std::size_t>> read_prsi(std::span<const std::byte> bytes, std::size_t at) {
-    const auto dwords = bytes.size() / 4U - 1U;
-    const bool framed = bytes.size() % 4U == 0U && bytes.size() >= 4U && dwords >= prsi_fixed_dwords + 2U && (dwords - prsi_fixed_dwords) % 2U == 0U;
-    const auto bad = [&](const char* why) {
-        fail(structure, std::string("preshader PRSI block is not qualified: ") + why + " (" + std::to_string(bytes.size()) + " bytes)", at);
-    };
-    if (!framed) bad("unexpected size");
-    const auto dword = [&](std::size_t i) { return word(bytes, 4U + i * 4U); };
-    const auto count = std::size_t{dword(prsi_count_dword)};
-    if (count == 0U || dwords != prsi_fixed_dwords + 2U * count) bad("range count disagrees with its size");
-    std::vector<std::pair<std::size_t, std::size_t>> ranges;
-    ranges.reserve(count);
-    std::size_t end = 0U;
-    for (std::size_t i = 0U; i < count; ++i) {
-        const auto first = std::size_t{dword(7U + 2U * i)}, size = std::size_t{dword(8U + 2U * i)};
-        if (size == 0U || first > 0xffffU || size > 0xffffU || (i != 0U && first <= end)) bad("ranges are empty, unordered or touching");
-        ranges.emplace_back(first, size);
-        end = first + size;
-    }
-    if (dword(0U) != ranges.front().first || dword(3U) != end - ranges.front().first || dword(1U) != 0U || dword(2U) != 0U
-        || dword(4U) != 0U || dword(5U) != 0U || dword(dwords - 2U) != 0U || dword(dwords - 1U) != 0U)
-        bad("header disagrees with its ranges");
-    return ranges;
-}
 } // namespace
 
 core::Result<Program> parse(const assets::Source& source, const assets::EffectExpression& expression, Limits limits) {
@@ -117,8 +84,7 @@ core::Result<Program> parse(const assets::Source& source, const assets::EffectEx
             fail(structure, "preshader sections are not CTAB, [PRSI,] CLIT, FXLC in order", at_offset);
         if (expression.version != version_a && expression.version != version_b)
             fail(unsupported, "preshader version is unsupported", at_offset);
-        std::vector<std::pair<std::size_t, std::size_t>> ranges;
-        if (stage_form) ranges = read_prsi(sections[1].bytes, sections[1].byte_offset);
+        if (stage_form && sections[1].bytes.size() != prsi_bytes) fail(structure, "preshader PRSI block has an unexpected size", sections[1].byte_offset);
         Program program;
         // CLIT: tag, count, count doubles; nothing else.
         const auto clit = sections[clit_index].bytes; const auto clit_at = sections[clit_index].byte_offset;
@@ -190,14 +156,6 @@ core::Result<Program> parse(const assets::Source& source, const assets::EffectEx
         if (code.size() - at != 8U || word(code, at) != terminator_a || word(code, at + 4U) != terminator_b)
             fail(structure, "preshader code does not end in its terminator pair", code_at + at);
         std::ranges::sort(program.written); program.written.erase(std::ranges::unique(program.written).begin(), program.written.end());
-        if (stage_form) {
-            // Every output register FXLC writes lies in a declared run.
-            for (const auto floats : program.written) {
-                const auto reg = std::size_t{floats} / 4U;
-                const bool inside = std::ranges::any_of(ranges, [&](const auto& r) { return reg >= r.first && reg - r.first < r.second; });
-                if (!inside) fail(structure, "preshader writes an output register outside its PRSI ranges", sections[1].byte_offset);
-            }
-        }
         std::ranges::sort(program.read); program.read.erase(std::ranges::unique(program.read).begin(), program.read.end());
         return core::Result<Program>::success(std::move(program));
     } catch (const Failure& failure) {

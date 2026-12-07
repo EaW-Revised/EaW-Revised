@@ -193,7 +193,6 @@ Loaded<WindowStyle> load_window_style(const vfs::Vfs& files) {
 std::string format_line(const LineIn& line, const SnapshotIn& snapshot, const WindowStyle& style, const TextOf& text_of) {
     const std::string name = line.sender < snapshot.seats.size() && !snapshot.seats[line.sender].name.empty()
         ? snapshot.seats[line.sender].name : "Player " + std::to_string(line.sender + 1);
-    if (line.system && line.cheat) return name + " " + text_of("TEXT_EAWR_CHEAT_USED") + " " + line.text; // "<name> used <cheat>"
     if (line.system) return name + " " + text_of(style.left_key);
     std::string out;
     if (line.spectator) out += text_of(style.spectator_key) + " ";
@@ -252,11 +251,7 @@ void Window::update(const SnapshotIn& snapshot, const std::uint64_t now_ms, cons
         shown_.erase(std::remove_if(shown_.begin(), shown_.end(), [&](std::uint64_t sequence) { return sequence < lowest; }), shown_.end());
     }
     for (const auto& line : snapshot.lines) {
-        if (line.system && line.cheat) {
-            if (std::find(shown_cheats_.begin(), shown_cheats_.end(), line.announcement) != shown_cheats_.end()) continue;
-            shown_cheats_.push_back(line.announcement);
-            if (shown_cheats_.size() > 256) shown_cheats_.erase(shown_cheats_.begin());
-        } else if (line.system) {
+        if (line.system) {
             if (std::find(shown_system_.begin(), shown_system_.end(), line.sender) != shown_system_.end()) continue;
             shown_system_.push_back(line.sender);
         } else {

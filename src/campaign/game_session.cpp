@@ -902,29 +902,6 @@ bool GameSession::Impl::human_side(const galactic::PlayerId owner) const {
     });
 }
 
-PendingRetreatOffer GameSession::Impl::pending_retreat_offer(const galactic::Seat* issuer, std::vector<sim::EntityId>* roster,
-    PendingRetreatRules* rules_out) const {
-    using Refusal = PendingRetreatRefusal;
-    // Decided only from the agreed session state (the open prompt, the seat table, the recorded votes) and the frozen conflict,
-    // so every peer reaches the same answer at the same tick. A fought battle (route tactical) can no longer be left this way.
-    if (!admission || !conflict_pause || child || staged) return {false, Refusal::not_pending, 0};
-    const auto route = admission->arbitration.route;
-    if (route != ConflictRoute::vote && route != ConflictRoute::pending_tactical) return {false, Refusal::not_pending, 0};
-    const auto& conflict = admission->conflict;
-    if (!issuer || !issuer->active || issuer->kind != galactic::SeatKind::human
-        || (issuer->player != conflict.invader && issuer->player != conflict.defender)) return {false, Refusal::not_a_side, 0};
-    if (votes.contains(issuer->player)) return {false, Refusal::already_chose, 0};
-    // A corruption mission and a story-linked battle must be fought: their plots settle the result, not a withdrawal.
-    if (conflict.corruption_mission || !conflict.story_plot.empty()) return {false, Refusal::unavailable, 0};
-    const auto& planner = layer(conflict.layer).services.pending_retreat;
-    if (!planner) return {false, Refusal::unavailable, 0};
-    auto rules = planner(conflict);
-    if (!rules) return {false, Refusal::unavailable, 0};
-    auto offer = pending_retreat_gate(rules.value(), issuer->player, roster);
-    if (rules_out) *rules_out = std::move(rules).value();
-    return offer;
-}
-
 bool GameSession::Impl::untimed_votes() const {
     const auto& state = world().seat_control();
     return multiplayer_vote_timeout && state && state->control.teams.size() <= 1;
@@ -1592,9 +1569,6 @@ GameSession::NativeConflictReaders GameSession::native_conflict_readers() const 
         [owner = impl_.get()] { return owner->child || owner->staged || owner->admission || !owner->queued_admissions.empty()
             || !owner->waiting_admissions.empty() || owner->world().pending_native_invasion(); }};
 }
-void GameSession::set_pending_retreat_planner(BattleLayer layer, PendingRetreatPlanner planner) {
-    impl_->layer(layer).services.pending_retreat = std::move(planner);
-}
 void GameSession::set_conflict_service(ConflictService service, ContentResolver content, ScriptFactory scripts, ScriptRequirement requirement) {
     if (!impl_->assembling_layers()) return;
     for (auto& layer : impl_->layers) {
@@ -1695,7 +1669,7 @@ std::optional<PendingConflictView> GameSession::pending_conflict_view(galactic::
     const auto route = impl_->admission->arbitration.route;
     const bool choice_ready = impl_->conflict_pause
         && (route == ConflictRoute::pending_tactical || route == ConflictRoute::vote);
-    PendingConflictView view{impl_->admission->conflict, impl_->admission->arbitration, choice_ready, {}, {}, {}, {}, false, {}};
+    PendingConflictView view{impl_->admission->conflict, impl_->admission->arbitration, choice_ready, {}, {}, {}, {}, false};
     // WAR-08: AlwaysBypassAutoResolve shows the single-button alert (a presentation fact; the recorded arbitration is untouched).
     if (impl_->bypass_auto_resolve) view.arbitration.forced_tactical = true;
     for (const auto& [player, choice] : impl_->votes) view.votes.emplace_back(player, choice);
@@ -1703,9 +1677,6 @@ std::optional<PendingConflictView> GameSession::pending_conflict_view(galactic::
         if (impl_->human_side(owner)) view.required.push_back(owner);
     view.vote_started = impl_->vote_started;
     view.zoom_wait = impl_->conflict_zoom_waiting();
-    // DEV-43 (#9634): the retreat choice of the observing seat's side. An observer outside the fight sees it refused.
-    view.retreat = choice_ready ? impl_->pending_retreat_offer(impl_->seat(observer))
-        : PendingRetreatOffer{false, PendingRetreatRefusal::not_pending, 0};
     if (impl_->pending_alert) if (const auto inputs = impl_->pending_alert(view.conflict)) {
         const auto vote = impl_->votes.find(inputs->local);
         view.alert = pending_battle_alert_view(view.conflict, *inputs, choice_ready,

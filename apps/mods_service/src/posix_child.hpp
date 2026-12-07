@@ -1,8 +1,7 @@
 #pragma once
 // The service's helper processes on a POSIX system (the Windows build uses job objects and CreateProcess in place).
 // A child runs in a process group of its own, so ending it ends what it started, and gets SIGKILL when the service
-// dies, as a Windows job closed by the service's exit kills its members (Linux: PR_SET_PDEATHSIG; macOS: a kqueue
-// sentinel process per helper).
+// dies, as a Windows job closed by the service's exit kills its members.
 #ifndef _WIN32
 #include <cstddef>
 #include <string>
@@ -12,7 +11,7 @@
 
 namespace eawr::mods_service::posix_child {
 
-// The folder of the running executable (/proc/self/exe, or dyld's path on macOS), UTF-8; empty when it cannot be read.
+// The folder of the running executable (/proc/self/exe), UTF-8; empty when it cannot be read.
 [[nodiscard]] std::string own_directory();
 
 struct Child {

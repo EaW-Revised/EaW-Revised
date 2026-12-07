@@ -38,14 +38,10 @@ Section roles, as far as the data shows:
 
 - `CTAB` is the constant table of the preshader's inputs (name, register set, register index, count, type, default), the
   same layout the reader already parses for stage programs. Inputs are effect parameters.
-- `PRSI` is a table of the output-register runs the program writes (vec4 registers). Layout, after the tag, `9 + 2n` dwords:
-  dword 0 = first register of the first run; dwords 1, 2, 4, 5 = 0; dword 3 = span from the first run's start to the end of the
-  last run; dword 6 = n, the run count; then n (first register, register count) pairs in ascending order with at least one
-  unwritten register between two runs; then two zero dwords. A program whose output writes are contiguous has one run (the
-  11-dword block of every stock program); a program that leaves a gap has two (13 dwords). Measured on 213 preshaders in the
-  stock-derived effect sets of five mods (202 with one run, 11 with two): every header relation above held, and the runs equal
-  the set of output registers the instruction stream writes exactly. The evaluator sizes its files from `FXLC` and does not need
-  the block; the parser checks the shape and that every written output register lies in a declared run.
+- `PRSI` is a fixed 11-dword block in all four programs. Observed: dword 0 and dword 7 are equal in every program (6 and
+  `0x4c` and `0x4f` and 0 and 8 were seen); dword 3 and dword 8 differ in a related way. It is a table of register-file
+  sizes. Its exact field order is not established; the evaluator needs only the sizes, which it can also derive by taking the
+  maximum register it sees in `FXLC`.
 - `CLIT` is one count dword followed by that many little-endian doubles. The grass programs carry 100 and 88 literals,
   nearly all `0.0` (they are slots the compiler reserved) with the real constants at the end (for example 0.0875, 0.125,
   1.05, 10.0, 1.0). The two small effects carry zero literals.
@@ -134,7 +130,7 @@ transcendental the same way as the C library is unverified; the rig comparison b
 
 ## SH-PRE-07 Evaluator (implemented)
 
-1. `shader_preshader::parse`: exactly the SH-PRE-02/03 envelope (version, section order and tags, PRSI shape, CLIT count against
+1. `shader_preshader::parse`: exactly the SH-PRE-02/03 envelope (version, section order and tags, PRSI size, CLIT count against
    its size, FXLC consumed exactly to the terminator pair), only the SH-PRE-06 words, bank rules (inputs/literals/scratch are
    sources, outputs/scratch destinations), literal reads in range, register files bounded (4096 elements), finite literals.
 2. `shader_preshader::evaluate`: no allocation; one result per component, read before write, so an overlapping source and

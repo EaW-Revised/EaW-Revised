@@ -304,7 +304,6 @@ void EawrLanLobby::refresh_staging_options(Impl& impl, Resources& resources, con
             flag("TEXT_FREE_STARTING_UNITS", options.free_starting_units);
             flag("TEXT_ALLOW_SUPER_WEAPONS", options.allow_superweapons);
             flag("TEXT_PRE_BUILT_BASE", options.pre_built_base);
-            flag("TEXT_EAWR_ALLOW_CHEATS", impl.offered->cheats_permitted); // DC-7 #8374: read-only for the guests
             const auto condition = model::setup_win_condition_index(options.tactical_win_condition);
             const auto condition_text = condition ? resolved(resources.text,
                 std::string(model::setup_win_conditions()[*condition].text_key)) : text(options.tactical_win_condition);

@@ -1297,9 +1297,6 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         layer.decorate = [space](const ConflictRecord& record, const sim::tactical::TacticalSession& battle, BattleResult& result) {
             return space->decorate_result(record, battle, result);
         };
-        layer.pending_retreat = [space](const ConflictRecord& record) {
-            return space->pending_retreat(record);
-        };
         if (auto bound = space->bind_game(game); !bound) return bound;
         // WGCH-126/197 (#7357): a solo human's space corruption choice queues its mission battle through the prepared
         // entry. Fresh starts and checkpoint restores both pass here, so a restored session keeps the service.
@@ -1331,7 +1328,6 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     GameSession::ConflictLayerServices land;
     land.admission = layer.admission;
     land.native_admission = std::move(layer.native_admission);
-    land.pending_retreat = layer.pending_retreat; // DEV-43: the same data-driven gates; land has no tactical provider yet (#1460)
     land.tactical_refusal = "land tactical provider is unavailable";
     if (auto installed = game.install_conflict_layer(BattleLayer::space, std::move(layer)); !installed) return installed;
     return game.install_conflict_layer(BattleLayer::land, std::move(land));

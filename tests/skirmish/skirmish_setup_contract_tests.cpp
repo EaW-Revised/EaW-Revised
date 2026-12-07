@@ -1613,19 +1613,6 @@ void setup_contract(const std::filesystem::path& fixtures) {
         "WSS-22/24: Defaults resets only the copy until Accept");
     skirmish::accept_setup_options(selection, edit);
     expect(selection.match == defaults && !selection.custom_options, "accepted Defaults clears custom state");
-    // DC-7 #8374: the lobby's cheats switch is off by default, a draft until Accept, and Defaults turns it back off.
-    expect(!selection.cheats_permitted, "DC-7: a new setup has cheats off");
-    edit = skirmish::begin_setup_options(selection, defaults);
-    edit.cheats_permitted = true;
-    expect(!selection.cheats_permitted, "DC-7: the cheats draft leaves the selection unchanged until Accept");
-    skirmish::accept_setup_options(selection, edit);
-    expect(selection.cheats_permitted, "DC-7: Accept carries the cheats switch");
-    edit = skirmish::begin_setup_options(selection, defaults);
-    expect(edit.cheats_permitted, "DC-7: reopening the options shows the accepted switch");
-    skirmish::reset_setup_options(edit, defaults);
-    expect(!edit.cheats_permitted && selection.cheats_permitted, "DC-7: Defaults turns the draft off, the selection only on Accept");
-    skirmish::accept_setup_options(selection, edit);
-    expect(!selection.cheats_permitted, "DC-7: accepted Defaults turns cheats off");
     auto no_forces_fixture = synthetic_fixture();
     no_forces_fixture.match = defaults;
     no_forces_fixture.match->free_starting_units = false;

@@ -469,14 +469,6 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
             if (upload == (*work.uploads).end()) continue;
             const sim::EntityId entity = next_entity++;
             instances.push_back({entity, upload->second.renderer_asset, matrix});
-            // S-33: a translated colorizing surface takes the placement's team colour per entity, as the stored 0..1 value,
-            // whatever its effect is called; the placement without a colour keeps the authored or declared value.
-            if (placement.team_colour && !placement.surfaces[index].effect_missing
-                && renderer->translated_colorizes(upload->second.renderer_asset)) {
-                const auto& rgb = *placement.team_colour;
-                renderer->set_unit_colorization(entity, {static_cast<float>(rgb[0]) / 255.0F,
-                    static_cast<float>(rgb[1]) / 255.0F, static_cast<float>(rgb[2]) / 255.0F});
-            }
             ++unit_instances;
             drawn = true;
             sway = std::max(sway, upload->second.grass_sway);

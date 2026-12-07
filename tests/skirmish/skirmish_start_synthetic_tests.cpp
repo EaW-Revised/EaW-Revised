@@ -664,7 +664,6 @@ void synthetic_start() {
         std::ofstream(revised / "xml/RevisedBuildTray.xml") << "<Revised_Build_Tray/>";
         std::ofstream(revised / "xml/RevisedBuildTrayGroups.xml") << "<Revised_Build_Tray_Groups/>";
         std::ofstream(revised / "xml/RevisedIncomeBreakdown.xml") << "<Revised_Income_Breakdown/>";
-        std::ofstream(revised / "xml/RevisedLightScale.xml") << "<Revised_Light_Scale><Sun>1</Sun></Revised_Light_Scale>";
         const eawr::vfs::MountSpec revised_mount{.layer_id = std::string(eawr::vfs::revised_layer_id),
             .data_root = revised, .loose_logical_prefix = "data", .active_archives = {}};
         const eawr::vfs::MountSpec mod_mount{.layer_id = "mod", .data_root = mod,
@@ -723,7 +722,7 @@ void synthetic_start() {
             "user mod winner remains in identity");
         std::filesystem::remove(mod / "xml/SelectionControls.xml");
         for (const auto name : {"RevisedPlanetSearch.xml", "RevisedGiftSFX.xml", "RevisedBuildTray.xml", "RevisedBuildTrayGroups.xml",
-                 "RevisedIncomeBreakdown.xml", "RevisedLightScale.xml", "RevisedMpChat.xml"}) {
+                 "RevisedIncomeBreakdown.xml", "RevisedMpChat.xml"}) {
             const auto path = mod / "xml" / name;
             std::ofstream(path) << "user mod presentation";
             const auto mod_presentation = read_layers({mod_mount, revised_mount, mount});

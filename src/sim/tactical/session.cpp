@@ -301,31 +301,6 @@ bool TacticalSession::tsw_gate_open() const noexcept {
 BattleDomain TacticalSession::domain() const noexcept { return impl_->setup.domain; }
 bool TacticalSession::debug_permitted() const noexcept { return impl_->setup.debug_permitted; }
 DebugUse TacticalSession::debug_use() const noexcept { return impl_->scan_debug_use(); }
-std::vector<DebugUseRecord> TacticalSession::debug_use_records(const std::uint64_t from_ordinal, const std::size_t limit) const {
-    std::vector<DebugUseRecord> records;
-    std::uint64_t ordinal = 0;
-    for (const auto& command : impl_->executed) {
-        if (!command.debug) continue;
-        if (ordinal++ < from_ordinal) continue;
-        if (records.size() >= limit) break;
-        std::string_view verb = "cheat";
-        if (std::holds_alternative<CreditGrantPayload>(command.payload)) verb = "money";
-        else if (std::holds_alternative<RevealAllPayload>(command.payload)) verb = "reveal";
-        else if (std::holds_alternative<ScriptCreateObjectPayload>(command.payload)) verb = "spawn";
-        else if (std::holds_alternative<ScriptDespawnPayload>(command.payload) || std::holds_alternative<DamagePayload>(command.payload)) verb = "kill";
-        else if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
-            switch (cheat->kind) {
-            case BattleCheatKind::objects_damaged: verb = "damage"; break;
-            case BattleCheatKind::cease_fire: verb = "ceasefire"; break;
-            case BattleCheatKind::victory: verb = "victory"; break;
-            case BattleCheatKind::end_battle: verb = "endbattle"; break;
-            case BattleCheatKind::remove_type: verb = "remove"; break;
-            }
-        }
-        records.push_back({ordinal - 1, command.key.tick, command.key.player_id, command.key.sequence, verb, impl_->debug_applied.contains(command.key)});
-    }
-    return records;
-}
 EntityId TacticalSession::next_entity_id() const noexcept { return impl_->next_id; }
 std::uint64_t TacticalSession::rng_state() const noexcept { return impl_->rng_state; }
 std::span<const Player> TacticalSession::players() const noexcept { return impl_->setup.players; }

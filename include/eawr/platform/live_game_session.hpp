@@ -72,6 +72,11 @@ struct LiveSaveCampaignSource {
     std::vector<Faction> factions; // each save resolves its seat's player here
     std::optional<campaign::CampaignCustomOptions> custom{};
 };
+// #9796: who held a logical seat (the lobby display name); written with every save of a multiplayer game as a side record.
+struct LiveSaveSeating {
+    sim::galactic::SeatId seat{};
+    std::string name;
+};
 struct LiveSaveOptions {
     // UTF-8 filesystem directory, decoded by the save repository.
     std::string directory;
@@ -82,6 +87,8 @@ struct LiveSaveOptions {
     std::function<mods::ModDescription()> mounted_mods_snapshot;
     // Filled from a prepared authored campaign when absent; synthetic galaxies save without one.
     std::optional<LiveSaveCampaignSource> campaign;
+    // Multiplayer games only: the seat table's players by name; empty writes no record.
+    std::vector<LiveSaveSeating> seating;
 };
 struct LiveSaveRequest {
     sim::galactic::SeatId seat{};
@@ -333,12 +340,6 @@ struct LiveGameFrame {
 // The ordinary session command boundary remains the final authority.
 [[nodiscard]] std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame&,
     sim::galactic::SeatId, sim::EntityId conflict, bool tactical);
-
-// DEV-43 (#9634): the command that withdraws the seat's side from the open Fight / Auto-Resolve prompt (PendingBattleRetreat, session
-// opcode 22). nullopt unless the prompt's own view offers it to that seat; `frame.pending_conflict->retreat.refusal` is the reason
-// to show on a disabled button, `retreat.source` the enemy unit that blocks it. The session command boundary stays the authority.
-[[nodiscard]] std::optional<LiveGameOrder> pending_battle_retreat_order(const LiveGameFrame&, sim::galactic::SeatId,
-    sim::EntityId conflict);
 
 // D11 (legacy #8082): the command that joins `first` (the player team) or the other side for a seat whose join is open;
 // nullopt for any other seat or once the join is decided. The session command boundary stays the final authority.

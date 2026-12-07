@@ -49,15 +49,10 @@ std::string read_bytes(int fd, std::size_t size) {
 // Whether `pid` is gone (no such process, or a zombie nobody reaped yet).
 bool gone(pid_t pid) {
     if (::kill(pid, 0) != 0) return errno == ESRCH;
-#if defined(__APPLE__)
-    // No /proc: an orphaned helper is reparented to launchd, which reaps it at once, so a live pid is a live process.
-    return false;
-#else
     std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
     std::string text((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
     const auto close = text.rfind(')');
     return close != std::string::npos && close + 2 < text.size() && text[close + 2] == 'Z';
-#endif
 }
 
 void helper_outlives_the_thread_that_started_it() {
@@ -103,12 +98,8 @@ int run_as_service() {
     for (;;) ::pause();
 }
 
-// How the test ends the stand-in service: by its pid alone, or by its whole process group (as Ctrl-C in a terminal or
-// a supervisor's group kill would).
-enum class ServiceKill { process, group };
-
-void helper_dies_with_the_service(const char* program_name, const ServiceKill kill_scope) {
-    const auto self = std::filesystem::path(child::own_directory()) / std::filesystem::path(program_name).filename();
+void helper_dies_with_the_service() {
+    const auto self = std::filesystem::read_symlink("/proc/self/exe");
     child::Child service = child::spawn(self.string(), {"--service"}, true);
     std::string line;
     char c = 0;
@@ -118,8 +109,7 @@ void helper_dies_with_the_service(const char* program_name, const ServiceKill ki
     if (helper <= 0) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(!gone(helper)); // alive after the service's request thread ended
-    if (kill_scope == ServiceKill::group) child::kill_group(service.pid);
-    else ::kill(service.pid, SIGKILL);
+    ::kill(service.pid, SIGKILL);
     CHECK(child::wait_exit(service.pid) == 128 + SIGKILL);
     bool ended = false;
     for (int tries = 0; tries < 100 && !ended; ++tries) {
@@ -139,8 +129,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--service") == 0) return run_as_service();
     helper_outlives_the_thread_that_started_it();
     spawn_from_many_threads();
-    helper_dies_with_the_service(argv[0], ServiceKill::process);
-    helper_dies_with_the_service(argv[0], ServiceKill::group);
+    helper_dies_with_the_service();
     if (g_failures == 0) std::cout << "mods service posix child: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

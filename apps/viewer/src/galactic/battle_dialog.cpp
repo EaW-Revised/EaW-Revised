@@ -74,7 +74,7 @@ bool BattleDialog::blocks_world(Vector2 point) const {
     const auto local = point - root_->get_global_position();
     // The "Spectate" button hangs under the shell (no shell art), so it blocks the world on its own rectangle.
     for (const auto& gadget : pending_->gadgets)
-        if ((gadget.id == "stay_out" || gadget.id == "pending_retreat") && gadget.control && gadget.control->is_visible()
+        if (gadget.id == "stay_out" && gadget.control && gadget.control->is_visible()
             && Rect2(gadget.control->get_position(), gadget.control->get_size()).has_point(local)) return true;
     return pending_->surface && pending_->surface->hit(local.x, local.y);
 }
@@ -163,8 +163,7 @@ void BattleDialog::activate(viewer::galactic::BattleChoice choice, bool pointer_
     // A passive prompt (#8353) is view only and never involved: it answers nothing.
     const bool allowed = (join_choice && battle_join_enabled(view_, submitted_)) || (view_.involved && !view_.passive && !join_choice && ((view_.phase == BattleDialogPhase::choice && view_.choice_ready &&
         ((choice == BattleChoice::fight && view_.fight_allowed && view_.tactical_available) ||
-         (choice == BattleChoice::auto_resolve && view_.auto_allowed) ||
-         (choice == BattleChoice::retreat && pending_retreat_enabled(view_, submitted_)))) ||
+         (choice == BattleChoice::auto_resolve && view_.auto_allowed))) ||
         (view_.phase == BattleDialogPhase::progress && choice == BattleChoice::retreat && view_.retreat_allowed) ||
         (view_.phase == BattleDialogPhase::summary && (choice == BattleChoice::continue_galaxy
             || (choice == BattleChoice::invade && !view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet)))));
@@ -306,7 +305,7 @@ void BattleDialog::rebuild() {
             if (check) check->set_pressed_no_signal(advanced_);
             action(gadget, [this] { toggle_advanced(); });
         } else if (gadget.id == "IDC_LAND_INVADE_BUTTON") action(gadget, [this] { activate(BattleChoice::invade); });
-        else if (gadget.id == "IDC_WITHDRAW_BUTTON" || gadget.id == "retreat" || gadget.id == "pending_retreat")
+        else if (gadget.id == "IDC_WITHDRAW_BUTTON" || gadget.id == "retreat")
             action(gadget, [this] { activate(BattleChoice::retreat); });
         else if (gadget.id == "IDC_CONTINUE_BUTTON") {
             caption(gadget, style_.text("TEXT_BUTTON_RETURN_TO_GALACTIC"));
@@ -374,14 +373,6 @@ void BattleDialog::refresh() {
         }
         if (id == "IDC_LAND_INVADE_BUTTON") control->set_visible(!view_.auto_resolved && view_.won && view_.invasion_fleet && view_.invasion_planet);
         if (id == "IDC_WITHDRAW_BUTTON" || id == "retreat") control->set_visible(view_.involved);
-        if (id == "pending_retreat") {
-            control->set_visible(!view_.join && view_.involved);
-            if (auto* button = Object::cast_to<EawrHudButton>(control)) {
-                button->set_special_disabled(!pending_retreat_enabled(view_, submitted_));
-                button->set_tooltip_text(String::utf8(pending_retreat_tooltip(view_, style_.text).c_str()));
-            }
-            continue;
-        }
         if (id == "stay_out") {
             control->set_visible(view_.join && !view_.join_waiting);
             if (auto* button = Object::cast_to<EawrHudButton>(control)) {

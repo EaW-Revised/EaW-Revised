@@ -479,7 +479,6 @@ void LiveSessionView::write_report_runtime(std::ostream& output) const {
            << ", \"workers\": " << (session_ ? session_->worker_count() : 0U)
            << ", \"local_player\": " << player_
            << ", \"multiplayer\": " << (multiplayer() ? "true" : "false")
-           << ", \"cheats_allowed_line\": " << (cheats_allowed_line() ? "true" : "false") // DC-7 #8374
            << ", \"lan_message\": " << json(multiplayer() ? lan_message(lan_view()) : std::string{})
            << ", \"lan_input_delay\": " << (multiplayer() ? lan_view().input_delay : 0)
            << ", \"lan_desync\": " << (multiplayer() && lan_view().desync_tick ? "true" : "false")

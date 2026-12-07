@@ -68,7 +68,7 @@ std::vector<std::string> contrast_script_directories();
 core::Result<std::map<std::string, std::string>> read_contrast_modules(const vfs::Vfs& files);
 core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host,
     const std::map<std::string, std::string>& modules, std::vector<std::string>& notes,
-    const std::set<std::string>* selected_goals = nullptr);
+    const std::set<std::string>* selected_goals = nullptr, std::vector<std::string>* summary = nullptr);
 ai::ConverterFunction converters(const HostPtr& host);
 
 } // namespace eawr::script::foc::tactical_ai_detail

@@ -443,10 +443,6 @@ bool LiveSessionView::parse_argument(const std::string_view name, const std::opt
         } else { options.lan = make_fake_lan_match(text); options.begin_barrier = false; }
     } else if (name == "--eawr-skirmish-map") {
         options.skirmish.map = lower_path(text);
-    } else if (name == "--eawr-skirmish-cheats") {
-        // DC-7 #8374 (staging/test): the agreed setup of a multiplayer battle permits cheats, as the lobby host's switch does.
-        if (text != "on" && text != "off") error = "--eawr-skirmish-cheats expects on or off";
-        options.skirmish.cheats_permitted = text == "on";
     } else if (name == "--eawr-skirmish-destroyed-planet") {
         if (text != "on" && text != "off") error = "--eawr-skirmish-destroyed-planet expects on or off";
         options.skirmish_destroyed_planet = text == "on";

@@ -1,6 +1,5 @@
 #include "lan_match_internal.hpp"
 
-#include "eawr/platform/cheat_announcement.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 
 #include <algorithm>
@@ -74,28 +73,10 @@ void TcpLanMatch::attach_chat(platform::LiveStepContext& context, const std::uin
 // Simulation thread, once per drive: the alliance table follows the live snapshot's relation when the snapshot moves.
 void TcpLanMatch::chat_refresh(platform::LiveStepContext& context) {
     if (!chat_ || !context.snapshot) return;
-    chat_announce_cheats(context);
     const auto snapshot = context.snapshot();
     if (snapshot == chat_snapshot_) return;
     chat_snapshot_ = snapshot;
     chat_->set_alliance(skirmish_chat_alliance(setup_result().offer(), snapshot));
-}
-
-// DC-7 #8374: one local "<player> used <cheat>" line per executed debug command, read off the battle's recorded commands, so
-// every peer derives the same lines from the same agreed input and nothing is sent. A command the execution refused is not
-// announced (the session's own result of the command's tick, never a later look at its events).
-void TcpLanMatch::chat_announce_cheats(platform::LiveStepContext& context) {
-    if (!chat_ || !context.snapshot || !context.debug_uses) return;
-    const auto snapshot = context.snapshot();
-    if (!snapshot || snapshot->debug_use().count <= announced_cheats_) return; // the cheap tally first: no scan in a clean battle
-    const auto& offer = setup_result().offer();
-    const auto records = context.debug_uses(announced_cheats_);
-    announced_cheats_ = platform::announce_executed_cheats(*chat_, records,
-        [&offer](const tactical::PlayerId player) -> std::optional<net::PeerIndex> {
-            for (const auto& seat : offer.seats)
-                if (seat.player == player && seat.peer < offer.seats.size()) return seat.peer;
-            return std::nullopt;
-        }, announced_cheats_);
 }
 
 void TcpLanMatch::chat_departed(const net::PeerIndex position) {

@@ -1,4 +1,5 @@
 #include "eawr/units/content_selection.hpp"
+#include "eawr/core/gc_profile.hpp"
 #include "eawr/skirmish/start.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
 
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -27,21 +29,28 @@ core::Result<SessionContent> session_content(
     std::vector<core::Diagnostic> ignored_diagnostics;
     auto* diagnostics = skipped ? skipped : &ignored_diagnostics;
     core::LoadNoteBuffer load_notes;
+    std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+    phase.emplace(gc_profile::Phase::sc_sensors);
     content.sensors = sensor_table(tables, &load_notes);
+    phase.emplace(gc_profile::Phase::sc_durability);
     auto durability = units::durability_table(tables, skipped, &load_notes);
     if (!durability) return ContentResult::failure(durability.error());
     content.durability = std::move(durability).value();
+    phase.emplace(gc_profile::Phase::sc_motion);
     auto motion = units::motion_table(tables, spawn_policy, skipped, &load_notes);
     if (!motion) return ContentResult::failure(motion.error());
     content.motion = std::move(motion).value();
+    phase.emplace(gc_profile::Phase::sc_combat);
     auto combat = units::combat_table(tables, errors, diagnostics, &load_notes);
     if (!combat) return ContentResult::failure(combat.error());
     content.combat = std::move(combat).value();
+    phase.emplace(gc_profile::Phase::sc_abilities);
     auto abilities = units::ability_table(tables, humans,
         [](std::string_view unit, std::string_view ability) { return roster_ability_reason(unit, ability).empty(); },
         true, errors, diagnostics, &load_notes);
     if (!abilities) return ContentResult::failure(abilities.error());
     content.abilities = std::move(abilities).value();
+    phase.emplace(gc_profile::Phase::sc_drop);
     drop_skipped_launch_content(content, tables, *diagnostics, load_notes);
     core::LoadNoteCollector collected;
     collected.merge(load_notes);

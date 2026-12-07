@@ -164,10 +164,6 @@ public:
     [[nodiscard]] core::Result<script::foc::PreparedAiSession> prepare_ai(const ConflictRecord&, GalacticParentQuery = {},
         std::shared_ptr<script::foc::AiJournal> journal = {}, std::shared_ptr<script::foc::CampaignGlobals> globals = {}) const;
     [[nodiscard]] core::Result<void> bind_game(GameSession&) const;
-    // DEV-43 (#9634): the retreat rules of a pending conflict, from the frozen conflict and the prepared unit tables: no battle
-    // is entered. An enemy unit that authors an INTERDICT ability (WIN-03) or a side's own retreat-prevention ability (WRP-01/02)
-    // blocks the retreat; both are read from the effective XML tables, never from a unit list.
-    [[nodiscard]] core::Result<PendingRetreatRules> pending_retreat(const ConflictRecord&) const;
     // WGCH-126 / WGP-168 (#7357): the queued space battle of an accepted solo space corruption mission, on the choice's
     // own map with that map's placed units. The actor's owner invades, the planet's owner defends, no galactic force
     // enters (no persistence) and the route is forced tactical. Nullopt (the mission is refused, nothing changes) when the

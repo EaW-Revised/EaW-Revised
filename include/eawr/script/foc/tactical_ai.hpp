@@ -508,12 +508,6 @@ public:
     virtual void publish(Values battle) = 0;
 };
 
-// The field kinds Find_Nearest_Space_Field selects: the bits of retail's SpaceCollisionType for an asteroid field, an ion storm and
-// a nebula. A type's kinds come from its footprint, the table the simulation's contact damage and avoidance read.
-inline constexpr std::uint8_t ai_space_field_asteroid = 0x04;
-inline constexpr std::uint8_t ai_space_field_ion_storm = 0x08;
-inline constexpr std::uint8_t ai_space_field_nebula = 0x10;
-
 struct AiSetup {
     // #3780: selects the goal mode, plan directory, templates and freestore tag; space is the default.
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space};
@@ -553,10 +547,6 @@ struct AiSetup {
     std::optional<sim::tactical::PlayerId> local_player;
     // The battle's hint objects in creation order (BHR-01); empty when the map declares none.
     std::vector<AiHintObject> hint_objects;
-    // Find_Nearest_Space_Field: the field kinds (ai_space_field_* bits) of every type whose footprint is an asteroid field, ion storm
-    // or nebula, from the same unit tables the simulation reads for hazards. The objects are the live ones of the world view, so a
-    // field the start admits (or a script spawns) is found whatever its path in. Never saved, hashed or a replay input.
-    std::map<sim::tactical::TypeId, std::uint8_t> space_field_kinds;
     // The galactic planets of the campaign this battle belongs to, ascending (FindPlanet.Get_All_Planets reads the first game
     // mode, the galaxy, in a campaign battle). Rebuilt from the campaign plan whenever the child is prepared; never saved, never
     // part of the closure hash or a replay input. Empty in a skirmish, which has no planet objects.

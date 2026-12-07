@@ -783,16 +783,6 @@ core::Result<void> session_detail::Tick::commit() {
             // SAE-10: only a successful search becomes an ordinary recorded command.
             if (!search->result.valid) continue;
         }
-        if (iterator->second.debug) {
-            // DC-7 #8374: keep the execution's own result of a debug command (the announcement follows it, not a later look at
-            // the tick's snapshot): applied unless this tick refused it.
-            const auto& tick_events = impacts_.value().events.value();
-            const auto& key = iterator->first;
-            const bool refused = std::any_of(tick_events.begin(), tick_events.end(), [&](const Event& event) {
-                return event.kind == EventKind::order_rejected && event.player == key.player_id && event.sequence == key.sequence;
-            });
-            if (!refused) impl_->debug_applied.insert(key);
-        }
         impl_->executed.push_back(std::move(iterator->second));
     }
     impl_->pending.erase(impl_->pending.begin(), due_end);

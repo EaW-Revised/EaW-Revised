@@ -6,7 +6,6 @@
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/skirmish/land_flag.hpp"
 #include "eawr/presentation/ui/skirmish_setup.hpp"
-#include "viewer_light_scale.hpp"
 #include <godot_cpp/classes/viewport.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -124,9 +123,8 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     population.mesh_detail = mesh_detail;
     population.policy = policy; population.shadows = shadows;
     population.environment_source = environment_choice;
-    auto scene_environment = SpacePopulation::environment(map, environment_choice, error);
+    const auto scene_environment = SpacePopulation::environment(map, environment_choice, error);
     if (!scene_environment) return fail_ready(error);
-    lighting::apply_light_scale(*scene_environment, viewer_light_scale(*filesystem));
     population.environment = *scene_environment;
     population.animation_frames = options.particle_frames; population.live_clock = true;
     population.team_colour = [](const scene::Placement& placement) { return placement.team_colour; };

@@ -40,10 +40,6 @@ std::optional<HistoryFacts> published_history(const sim::galactic::GalacticSnaps
     }
     return out;
 }
-void resolve_history_colours(HistoryFacts& facts, const std::function<std::optional<Rgb>(std::uint32_t)>& resolve) {
-    for (auto& faction : facts.factions)
-        if (const auto colour = resolve(faction.player)) faction.colour = *colour;
-}
 HistoryView history_view(const HistoryFacts& facts, HistoryMetric metric) {
     HistoryView view;
     if (facts.fiscal_frames == 0 || facts.factions.empty()) return view;

@@ -3,7 +3,6 @@
 #include "ability_fixture.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/debug_console_live.hpp"
-#include <limits>
 #include "eawr/core/work_counters.hpp"
 #include "eawr/platform/save_agreement_log.hpp"
 #include "eawr/data/xml.hpp"
@@ -1170,12 +1169,7 @@ void debug_console_backbone() {
     expect(!take(cp::parse_checkpoint(clean_bytes, {})).find(cp::SectionId::debug_console), "a clean save has no section 23");
     auto cheated = take(campaign::GameSession::create(config));
     check(cheated.submit({{50, {1}, 1}, command}));
-    std::size_t notices{};
-    for (int i = 0; i < 120; ++i) notices += take(cheated.step(serial)).debug_announcements.size();
-    expect(notices == 1, "an applied debug command emits one transient announcement");
-    auto invalid = take(campaign::GameSession::create(config));
-    check(invalid.submit({{0, {1}, 1}, owner_verb(std::numeric_limits<galactic::PlanetId>::max(), 1)}));
-    expect(take(invalid.step(serial)).debug_announcements.empty(), "a rejected world debug command emits no announcement");
+    for (int i = 0; i < 120; ++i) (void)take(cheated.step(serial));
     expect(cheated.debug_used().used() && cheated.debug_used().count == 1
         && cheated.debug_used().first_tick == 50 && cheated.debug_used().last_verb == galactic::debug_verbs::set_planet_owner,
         "the applied envelope latched");

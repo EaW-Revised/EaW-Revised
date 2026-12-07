@@ -335,8 +335,8 @@ void GodotRenderer::Impl::write_churn_census(std::ostream& output) const {
     output << "]";
     if (render_categories::ablation == "hull-census") {
         output << ",\"hull_census\":{\"scope\":\"retained at capture; not GPU submissions\",\"camera\":";
-        const auto camera = distance_band::cameras().find(scenario_.get_id());
-        if (camera == distance_band::cameras().end()) output << "null";
+        const auto camera = distance_band::cameras.find(scenario_.get_id());
+        if (camera == distance_band::cameras.end()) output << "null";
         else {
             const auto& c = camera->second;
             const auto vector = [&output](const auto& v) {
@@ -1089,8 +1089,8 @@ void GodotRenderer::Impl::update_diagnostic_impostors(RenderingServer& rendering
         unit.complete = unit.complete && bounds.has_value();
         if (bounds) unit.bounds = unit.bounds ? unit.bounds->merge(*bounds) : bounds;
     }
-    const auto camera = distance_band::cameras().find(scenario_.get_id());
-    if (camera != distance_band::cameras().end()) {
+    const auto camera = distance_band::cameras.find(scenario_.get_id());
+    if (camera != distance_band::cameras.end()) {
         for (const auto& [unit, bounds] : units) {
             if (bounds.hull && bounds.complete && bounds.bounds && render_categories::fighter_impostor_small(
                     distance_band::coverage(*bounds.bounds, Transform3D(), camera->second), camera->second.height))

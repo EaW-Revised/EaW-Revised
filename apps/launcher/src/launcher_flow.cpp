@@ -458,9 +458,7 @@ std::optional<EngineStamp> engine_stamp(const fs::path& file) {
     if (ec) return std::nullopt;
     const auto modified = fs::last_write_time(path, ec);
     if (ec) return std::nullopt;
-    // libc++ counts file time in __int128, which std::to_string has no overload for.
-    const auto modified_ticks = static_cast<long long>(modified.time_since_epoch().count());
-    return EngineStamp{path_to_utf8(path), std::to_string(size), std::to_string(modified_ticks)};
+    return EngineStamp{path_to_utf8(path), std::to_string(size), std::to_string(modified.time_since_epoch().count())};
 }
 
 std::optional<std::string> cached_engine_hash(const fs::path& file, const EngineStamp& stamp) {

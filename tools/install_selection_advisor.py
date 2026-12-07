@@ -27,7 +27,6 @@ REPO_LAYER_FILES = {
     "Data/XML/RevisedMpRoster.xml": "revised_build_tray/RevisedMpRoster.xml",
     "Data/XML/RevisedTweaks.xml": "revised_tweaks/RevisedTweaks.xml",
     "Data/XML/RevisedIncomeBreakdown.xml": "revised_income_breakdown/RevisedIncomeBreakdown.xml",
-    "Data/XML/RevisedLightScale.xml": "revised_light_scale/RevisedLightScale.xml",
     # The Revised logo the launcher shows for the built-in Revised row (Revised/ is the first folder it looks in, an .ico
     # first); the same file is the EAWR.exe and Revised Launcher.exe icon (apps/launcher). Owner art (12-01).
     "revised.ico": "revised_icon/revised.ico",
@@ -44,7 +43,6 @@ KNOWN_TEMPLATES = {
     "RevisedMpRoster.xml": frozenset(),
     "RevisedTweaks.xml": frozenset(),
     "RevisedIncomeBreakdown.xml": frozenset(),
-    "RevisedLightScale.xml": frozenset(),
     "revised.ico": frozenset(),
     "SelectionControls.xml": frozenset({
         "1fea04d62f745b14dd6b6687184f0322805c46246d4e481e8856d4129fa98c17",

@@ -333,14 +333,6 @@ public:
     virtual core::Result<void> register_proximity(ProximityQuery query) = 0;
     virtual core::Result<void> cancel_proximity(Handle object) = 0;
     virtual core::Result<void> service_proximities(Handle object, const ProximityCandidates& candidates) = 0;
-    // Serial continuation (#9731). True only for a call the scheduler may suspend: the host enabled it for this instance in
-    // this service (ServiceOptions::serial_continuation), the call comes straight from a pumped thread of the instance (not from a
-    // pcall, metamethod, comparator, handler, callback or nested coroutine), and the instance is not already in its serial round.
-    [[nodiscard]] virtual bool serial_continuation_eligible() const noexcept { return false; }
-    // A binding that needs serial-only host work (a Script_ evaluator) asks for it: it returns at once, before it staged anything,
-    // drew a random number or reported, and the scheduler runs the same binding again in the serial round and hands the thread
-    // its results. Only legal when serial_continuation_eligible() was true.
-    virtual void request_serial() noexcept {}
 };
 
 enum class InstanceOutcome : std::uint8_t {
@@ -399,18 +391,6 @@ struct ServiceOptions {
     // Instances whose threads the host paces: they are pumped only by pump
     // events, never after their events. Empty: every instance is pumped.
     std::function<bool(std::uint64_t instance)> host_paced;
-    // Default profile only. These instances run alone, in ascending ID on the calling thread, before the
-    // partitioned phase; their staging commits in the usual ascending-ID order. `serial_scope(true)` is
-    // called before the first of them and `serial_scope(false)` after the last, so a host can admit
-    // serial-only bindings (Script_ evaluators, PE-29) there. Empty: every instance runs partitioned.
-    std::function<bool(std::uint64_t instance)> serial_first;
-    std::function<void(bool serial)> serial_scope;
-    // Default profile only (rejected with invalid_request for the galactic, query and immediate-effect profiles, before anything
-    // changes). The instances this returns true for may suspend a thread at a binding that calls `request_serial`: the instance's
-    // partitioned service stops there, and after the partitioned phase (ascending ID, `serial_scope(true)` before the first and
-    // `serial_scope(false)` after the last) the scheduler runs the binding serially, completes the interrupted call with its
-    // results and finishes the instance's service. An instance for which `serial_first` is true is never offered this. Empty: never.
-    std::function<bool(std::uint64_t instance)> serial_continuation;
     // Immediate-effect hosts only. Names the chain an instance runs in: its owner's. Instances of one chain run
     // in ascending ID over a shadow of their own, one chain after another in ascending key with key 0 (no owner)
     // last, and each chain publishes its changes before the next chain captures. Empty: one chain in ID order.

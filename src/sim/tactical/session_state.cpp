@@ -409,7 +409,6 @@ core::Result<void> TacticalSession::load_checkpoint_state(const std::span<const 
         if (in.remaining() != 0) throw checkpoint_detail::Invalid("trailing child-state bytes");
         // The factory submitted the sealed log. Move its past commands into the immutable record.
         impl_->executed.clear();
-        impl_->debug_applied.clear(); // the results of the restored past commands are not known here
         impl_->debug_scanned = 0;
         impl_->debug_use = {};
         for (auto it = impl_->pending.begin(); it != impl_->pending.end() && it->first.tick < impl_->completed_tick;) {

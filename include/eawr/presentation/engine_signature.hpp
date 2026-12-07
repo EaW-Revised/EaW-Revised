@@ -27,14 +27,9 @@ inline constexpr std::string_view pinned_player_engine_sha256_windows_x64 =
 // The shipped Linux x64 player engine (tools/engine_pins.json eawr-5b733a90f-linux-x64, godot.linuxbsd.editor.x86_64).
 inline constexpr std::string_view pinned_player_engine_sha256_linux_x64 =
     "3faca5ebc469ee3c2bcee1da59337233660df0c2a644699f04c139da891f0c50";
-// The macOS universal engine (tools/engine_pins.json eawr-5b733a90f-macos-universal, godot.macos.editor.universal).
-inline constexpr std::string_view pinned_player_engine_sha256_macos_universal =
-    "8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208";
 // The hash for the platform this viewer runs on (a Linux player never prints the Windows hash as "expected").
 #if defined(__linux__)
 inline constexpr std::string_view pinned_player_engine_sha256 = pinned_player_engine_sha256_linux_x64;
-#elif defined(__APPLE__)
-inline constexpr std::string_view pinned_player_engine_sha256 = pinned_player_engine_sha256_macos_universal;
 #else
 inline constexpr std::string_view pinned_player_engine_sha256 = pinned_player_engine_sha256_windows_x64;
 #endif

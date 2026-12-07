@@ -398,30 +398,3 @@ class LanPanelGpu(unittest.TestCase):
                     "lan_message": reports[index]["lan_message"],
                 } for index, side in enumerate(("host", "join"))},
             }, indent=2) + "\n", encoding="utf-8")
-
-    def test_cheats_allowed_line_in_a_multiplayer_battle(self):
-        """DC-7 #8374: a multiplayer battle whose agreed setup permits cheats says "Cheats allowed" on the HUD (1600x900 capture);
-        one that does not shows nothing. The agreement itself (lobby switch, setup bytes, announcements) is covered by the net
-        tests; this is the picture and the report field."""
-        import json
-        with tempfile.TemporaryDirectory(prefix="lan-cheats-hud-") as temporary:
-            output = Path(os.environ.get("EAWR_LAN_EYECHECK", temporary)).resolve() / "cheats-allowed"
-            output.mkdir(parents=True, exist_ok=True)
-            for state in ("on", "off"):
-                with self.subTest(cheats=state):
-                    report = output / (state + ".json")
-                    result = subprocess.run([
-                        os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1600x900",
-                        "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-live-session", "m2",
-                        "--eawr-map", "data/art/maps/_mp_space_coruscant.ted", "--eawr-populate",
-                        "--eawr-live-lan-test", "paused", "--eawr-skirmish-cheats", state,
-                        "--eawr-game-root", os.environ["EAWR_EAW_GAME_ROOT"],
-                        "--eawr-report", str(report), "--eawr-capture", str(output / (state + ".png")),
-                        "--eawr-live-ticks", "1", "--eawr-live-ai", "off", "--eawr-audio", "off",
-                        "--eawr-lighting", "sh", "--eawr-environment", "map", "--eawr-shadows", "on"],
-                        cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
-                    (output / (state + ".log")).write_text(result.stdout, encoding="utf-8")
-                    self.assertEqual(result.returncode, 0, result.stdout[-6000:])
-                    live = json.loads(report.read_text(encoding="utf-8"))["live_session"]
-                    self.assertTrue(live["multiplayer"])
-                    self.assertEqual(live["cheats_allowed_line"], state == "on")

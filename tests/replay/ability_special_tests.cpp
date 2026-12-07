@@ -1480,41 +1480,6 @@ void test_console_spawn_identity() {
     }
 }
 
-void test_debug_creation_without_ledger() {
-    // A campaign battle keeps no tactical credit ledger. The console's spawn (a debug creation) needs the owner to be a player of the
-    // battle, not a ledger: it is accepted and births the unit. The same creation without the debug marker keeps the old rule (a
-    // ledger for the owner), and a debug creation for a player the battle does not have is refused when it is submitted.
-    constexpr tactical::TypeId made_type = corvette_type;
-    constexpr std::uint64_t reference = tactical::script_creation_namespace | (9ULL << tactical::script_reference_member_bits);
-    for (const auto workers : {1U, 2U, 4U, 8U}) {
-        tactical::EconomyRules economy; // no players: no ledger
-        economy.footprints = {tactical::FootprintProfile{made_type, std::nullopt, Fixed{}}};
-        auto initial = setup();
-        initial.debug_permitted = true;
-        auto created = tactical::TacticalSession::create(initial, {}, durability(), motion(), std::nullopt, {}, {}, {}, economy);
-        expect(static_cast<bool>(created), "debug creation without a ledger: fixture creates");
-        if (!created) continue;
-        auto world = std::move(created).value();
-        tactical::PlayerCommand debug;
-        debug.key = {0, 1, 0};
-        debug.debug = true;
-        debug.payload = tactical::ScriptCreateObjectPayload{made_type, 1, at(900, 900), reference};
-        tactical::PlayerCommand foreign = debug;
-        foreign.key = {1, 1, 1};
-        foreign.payload = tactical::ScriptCreateObjectPayload{made_type, 9, at(900, -900), reference + (1ULL << tactical::script_reference_member_bits)};
-        expect(static_cast<bool>(world.submit(debug)), "debug creation without a ledger: the player's creation submits");
-        expect(!static_cast<bool>(world.submit(foreign)), "debug creation without a ledger: a creation for a non-player is refused at submission");
-        const eawr::platform::ThreadWorkerAdapter executor(workers);
-        expect(static_cast<bool>(world.step(executor)), "debug creation without a ledger: the creation tick steps");
-        const auto references = world.script_references();
-        expect(references.size() == 1 && references.front().first == reference, "debug creation without a ledger: the player's creation births the unit");
-        if (!references.empty()) {
-            const auto born = world.unit_state(references.front().second);
-            expect(born && born->type_id == made_type && born->owner == 1, "debug creation without a ledger: the unit has the created type and owner");
-        }
-    }
-}
-
 void test_script_layering() {
     // Lua Teleport(position), Hide, Set_Selectable, Cinematic_Hyperspace_In (opcodes 44, 45, 47 and 48):
     // the position teleport keeps the z and the unit's own facing and stops it; the hide and selectable flags are

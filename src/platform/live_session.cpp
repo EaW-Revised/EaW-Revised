@@ -721,12 +721,6 @@ public:
         return valid && valid.value();
     }
 
-    std::optional<std::vector<tactical::DebugUseRecord>> debug_use_records(const std::uint64_t from) const {
-        const std::unique_lock lock(session_mutex_, std::try_to_lock);
-        if (!lock.owns_lock()) return std::nullopt;
-        return world().debug_use_records(from);
-    }
-
     tactical::TacticalReplay failure_record() const {
         std::unique_lock lock(session_mutex_, std::defer_lock);
         { core::tick_profile::Scope wait("ui.lock.failure-record"); lock.lock(); }
@@ -1094,7 +1088,6 @@ private:
                     }, [this](std::uint32_t rate) { set_target_rate(rate); }};
                 // Same value state_hash() starts from; the scripts are only hashed for exchanged rows.
                 context.rebase_pacing = [this] { const std::lock_guard lock(mutex_); rebase_ = true; };
-                context.debug_uses = [&](const std::uint64_t from) { return world().debug_use_records(from); };
                 context.world_hash = [&] { return driver_tick ? driver_tick->state_hash.get() : world().state_sha256(); };
                 context.rebuild = [this, &executor, &driver_lock] {
                     driver_lock.unlock();
@@ -1910,9 +1903,6 @@ std::size_t LiveSession::worker_count() const noexcept { return impl_->worker_co
 core::perf_diag::SimFeed& LiveSession::perf_feed() noexcept { return impl_->perf_feed(); }
 std::uint64_t LiveSession::next_sequence(const tactical::PlayerId player) const { return impl_->next_sequence(player); }
 void LiveSession::request_save(SaveSink sink) { impl_->request_save(std::move(sink)); }
-std::optional<std::vector<sim::tactical::DebugUseRecord>> LiveSession::debug_use_records(const std::uint64_t from_ordinal) const {
-    return impl_->debug_use_records(from_ordinal);
-}
 diagnostics::MemoryCapacity LiveSession::memory_capacity() const { return impl_->memory_capacity(); }
 LiveScriptReport LiveSession::script_report() const { return impl_->script_report(); }
 std::vector<LiveLetterboxRequest> LiveSession::take_letterbox_requests() { return impl_->take_letterbox_requests(); }

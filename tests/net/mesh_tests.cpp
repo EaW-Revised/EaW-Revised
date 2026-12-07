@@ -670,9 +670,6 @@ void pairwise_host_repair_isolation() {
     } attacker;
     attacker.stream = net::socket::connect("127.0.0.1", mesh.peers[0]->port());
     expect(attacker.stream != net::socket::invalid, "scripted admitted peer dials seat-two replacement");
-    // The connect is non-blocking: writing before it completes is ENOTCONN on macOS (Linux reports EAGAIN), so wait as
-    // the product's dialers do.
-    until([&] { return net::socket::connected(attacker.stream) == net::socket::Status::ready; });
     const auto word = [](Bytes& bytes, std::uint32_t value) {
         for (unsigned byte = 0; byte < 4; ++byte) bytes.push_back(static_cast<std::uint8_t>(value >> (byte * 8U)));
     };

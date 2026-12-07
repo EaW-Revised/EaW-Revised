@@ -228,7 +228,6 @@ inline constexpr const char* prompt_cancel_button = "EAWR_LOBBY_PROMPT_CANCEL";
     options.slots = selection.slots;
     options.open_slots = selection.open_slots;
     options.match = selection.match;
-    options.cheats_permitted = selection.cheats_permitted; // DC-7 #8374: the host's switch reaches every peer in the staging options
     if (options.match) {
         if (auto condition = sim::tactical::parse_victory_condition(options.match->tactical_win_condition))
             options.victory_condition = condition.value();
@@ -411,8 +410,6 @@ struct EawrLanLobby::PageState final {
     EawrUiCombo* gc_auto_resolve{};
     EawrUiLabel* gc_error{};
     EawrUiCheck *opt_heroes{}, *opt_units{}, *opt_super{};
-    EawrUiCheck* opt_cheats{}; // DC-7 #8374: the "Allow cheats" row (the dialog's space-hidden pre-built-base check, relabelled)
-    EawrUiCheck* gc_cheats{};
     EawrUiCombo* opt_win{};
     EawrUiButton *opt_accept{}, *opt_cancel{}, *opt_defaults{};
     bool opt_win_list_was_open{};

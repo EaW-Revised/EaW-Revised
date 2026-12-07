@@ -34,9 +34,6 @@
 #elif defined(__linux__)
 #include <sys/resource.h>
 #include <unistd.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <sys/resource.h>
 #endif
 
 namespace eawr::core::perf_diag {
@@ -210,16 +207,6 @@ ProcessMemory read_process_memory() noexcept {
     const std::uint64_t bytes = page > 0 ? static_cast<std::uint64_t>(page) : 4096;
     out.commit_mib = (size * bytes) >> 20;
     out.working_set_mib = (resident * bytes) >> 20;
-    rusage usage{};
-    if (getrusage(RUSAGE_SELF, &usage) == 0) out.page_faults = static_cast<std::uint64_t>(usage.ru_minflt + usage.ru_majflt);
-    out.valid = true;
-#elif defined(__APPLE__)
-    task_vm_info_data_t vm{};
-    mach_msg_type_number_t size = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &size) != KERN_SUCCESS) return out;
-    // phys_footprint is what Activity Monitor calls Memory: the closest match to Windows private bytes.
-    out.commit_mib = vm.phys_footprint >> 20;
-    out.working_set_mib = vm.resident_size >> 20;
     rusage usage{};
     if (getrusage(RUSAGE_SELF, &usage) == 0) out.page_faults = static_cast<std::uint64_t>(usage.ru_minflt + usage.ru_majflt);
     out.valid = true;

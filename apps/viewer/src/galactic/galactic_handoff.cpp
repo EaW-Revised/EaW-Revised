@@ -704,9 +704,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         map.loading_begin_barrier = !spectating && std::count_if(metadata.seats.begin(), metadata.seats.end(),
             [](const auto& binding) { return binding.active && binding.human; }) == 1;
         const bool begin_barrier = map.loading_begin_barrier;
-        auto presentation = std::make_shared<LiveSessionView::PreparedBattle>(*prepared);
-        presentation->replay.setup.debug_permitted = game->debug_permitted();
-        map.borrowed_battle = std::move(presentation); map.borrowed_feed = feed;
+        map.borrowed_battle = prepared; map.borrowed_feed = feed;
         map.borrowed_player = view_player;
         map.borrowed_view_only = spectating; // #8182: watched only, no orders or order controls
         map.controller_seat = sim::SeatId{galaxy->local.seat};
@@ -998,7 +996,7 @@ bool GalacticMode::State::process_handoff(double delta) {
                 failure = "handoff lifetime contract failed";
                 return false;
             }
-            UtilityFunctions::print("EAWR handoff phase: settled-galaxy cycle=", static_cast<std::int64_t>(cycle + 1));
+            UtilityFunctions::print("EAWR handoff phase: settled-galaxy cycle=", cycle + 1);
         }
         if (cycle + 1 < battles.size()) {
             ++cycle;
@@ -1007,7 +1005,7 @@ bool GalacticMode::State::process_handoff(double delta) {
             conflict = 0;
             loading_frames = 0;
             combined_memory = combined_video_memory = 0;
-            UtilityFunctions::print("EAWR handoff phase: galaxy-resident cycle=", static_cast<std::int64_t>(cycle + 1));
+            UtilityFunctions::print("EAWR handoff phase: galaxy-resident cycle=", cycle + 1);
         } else {
             if (!interactive) {
                 if (!refresh_game()) return false;
@@ -1034,7 +1032,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         if (audio) audio->battle_load(); // WGP-26: session conflict enters its loading screen.
         galaxy_memory = OS::get_singleton()->get_static_memory_usage();
         galaxy_video_memory = video_memory();
-        UtilityFunctions::print("EAWR handoff phase: loading cycle=", static_cast<std::int64_t>(cycle + 1));
+        UtilityFunctions::print("EAWR handoff phase: loading cycle=", cycle + 1);
         if (!refresh_game()) return false;
         galaxy_container->hide();
         galaxy_viewport->set_update_mode(SubViewport::UPDATE_DISABLED);
@@ -1078,9 +1076,7 @@ bool GalacticMode::State::process_handoff(double delta) {
             galactic_view::battle_objective_defender(prepared->replay.setup.players, battle_player, entry->defender)}; // #9404
         // The handoff owns its loading screen. MapMode's externally supplied
         // screen requires a manual Begin, while this transition begins on ready.
-        auto presentation = std::make_shared<LiveSessionView::PreparedBattle>(*prepared);
-        presentation->replay.setup.debug_permitted = game->debug_permitted();
-        map.borrowed_battle = std::move(presentation);
+        map.borrowed_battle = prepared;
         map.borrowed_feed = feed;
         map.borrowed_player = battle_player;
         map.controller_seat = sim::SeatId{galaxy->local.seat};
@@ -1132,7 +1128,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         game->battle_ready(conflict);
         if (const auto ready = platform::battle_ready_order(game->frame(sim::SeatId{galaxy->local.seat}), sim::SeatId{galaxy->local.seat}, conflict))
             game->submit(*ready); // #8449
-        UtilityFunctions::print("EAWR handoff phase: tactical-ready cycle=", static_cast<std::int64_t>(cycle + 1));
+        UtilityFunctions::print("EAWR handoff phase: tactical-ready cycle=", cycle + 1);
         return true;
     }
     const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
@@ -1154,7 +1150,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         if (audio) audio->ambient(); // WGP-24: return from the child, no forced restart.
         returned_frame = frames;
         returned_at = std::chrono::steady_clock::now();
-        UtilityFunctions::print("EAWR handoff phase: returned-galaxy cycle=", static_cast<std::int64_t>(cycle + 1));
+        UtilityFunctions::print("EAWR handoff phase: returned-galaxy cycle=", cycle + 1);
         return_memory = OS::get_singleton()->get_static_memory_usage();
         return_video_memory = video_memory();
         warmup = 20;

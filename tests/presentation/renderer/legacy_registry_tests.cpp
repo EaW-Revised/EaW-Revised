@@ -33,17 +33,6 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 9> original_
 }
 
 void registry_contracts() {
-    {
-        // A translated program has no registered family; its own flag asks the upload for the CUSTOM0 binormal.
-        MaterialDescription translated;
-        translated.route = presentation::MaterialRoute::modern_spatial;
-        translated.program = "shader_type spatial;";
-        check(!legacy::authored_binormals(translated) && !legacy::carries_custom0(translated),
-            "a translated program that reads no binormal carries no CUSTOM0 channel");
-        translated.authored_binormals = true;
-        check(legacy::authored_binormals(translated) && legacy::carries_custom0(translated)
-            && !legacy::bone_space_normals(translated), "a translated program that reads the binormal carries CUSTOM0");
-    }
     const auto registry = legacy::registry();
     check(registry.size() == 29,
         "the registry includes skinned families and the missing-effect placeholder");

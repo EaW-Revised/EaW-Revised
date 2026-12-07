@@ -283,9 +283,8 @@ bool UnitMode::State::plan(Node3D& host) {
         const bool effect_missing = scene::missing_material_effect(effect_access, submesh.shader);
         if (scene::material_selector(submesh.shader, effect_missing,
             renderer && !effect_missing && !scene::find_legacy_selector(submesh.shader) && renderer->usable_shader(submesh)) == nullptr) {
-            const std::string refusal = renderer ? renderer->shader_refusal(submesh) : std::string{};
             skipped.push_back(mesh.name + "/" + std::to_string(surface.submesh) + " " + submesh.shader
-                + ": no legacy selector" + (refusal.empty() ? std::string{} : " (" + refusal + ")"));
+                + ": no legacy selector");
             continue;
         }
         Drawn item;
@@ -396,8 +395,6 @@ bool UnitMode::State::upload() {
             material.bindings.push_back({parameter.name, parameter.value});
         }
         if (colour && std::string_view(selector->program).find("Colorize") != std::string_view::npos) {
-            // The viewer colour replaces an authored Colorization: one binding per name.
-            std::erase_if(material.bindings, [](const MaterialBinding& binding) { return binding.name == "Colorization"; });
             material.bindings.push_back({"Colorization", *colour});
         }
         const std::vector<GodotRenderer::BindingTexture> family_textures = family_binding_textures(material,
@@ -425,11 +422,6 @@ void UnitMode::State::show(const std::size_t index) {
     for (const Drawn& item : drawn) {
         if (!preview::surface_visible(model, item.surface, pose.bones)) continue;
         instances.push_back({static_cast<sim::EntityId>(item.asset), item.asset, identity_transform()});
-    }
-    // S-33: a translated colorizing surface takes the viewer's colour per entity as its stored value, like a placement.
-    if (colour) for (const sim::RenderInstance& instance : instances) {
-        if (renderer->translated_colorizes(instance.asset_id))
-            renderer->set_unit_colorization(instance.entity_id, {colour->x, colour->y, colour->z});
     }
     renderer->submit(std::make_shared<const sim::RenderSnapshot>(index, instances));
     for (const sim::RenderInstance& instance : instances) {

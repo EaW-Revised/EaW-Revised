@@ -763,22 +763,6 @@ struct DebugUse {
     friend constexpr bool operator==(const DebugUse&, const DebugUse&) noexcept = default;
 };
 
-// DC-7 #8374: one executed debug command, read off the recorded commands in execution order (never stored as state).
-// `ordinal` counts the battle's debug commands from 0; `verb` is the console word of what it did (a fixed ASCII word,
-// "money", "spawn", "kill", "reveal", "damage", "ceasefire", "victory", "endbattle", "remove", or "cheat" for the rest).
-struct DebugUseRecord {
-    std::uint64_t ordinal{};
-    std::uint64_t tick{};       // the tick the command was keyed to
-    PlayerId player{};          // the issuing player
-    std::uint64_t sequence{};   // the command's own sequence (matches the Event of the same command)
-    std::string_view verb{};
-    // The execution's own result, taken when the command's tick committed: true only for a command that the tick applied (no
-    // order_rejected event for it). Never inferred later from kept snapshots, so it does not depend on presentation timing. A
-    // command whose result this session never saw (a past command of a restored session) stays false: it is not announced.
-    bool accepted{};
-    friend constexpr bool operator==(const DebugUseRecord&, const DebugUseRecord&) noexcept = default;
-};
-
 // `debug` marks a command that travels as replay opcode 55 (DC-4 #8372): the payload is one of the debug-allowed
 // engine-only payloads, applied through its own path, and only a battle that permits debug commands accepts it.
 struct PlayerCommand {

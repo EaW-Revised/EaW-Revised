@@ -1,13 +1,7 @@
 #include "eawr/presentation/lighting/lighting.hpp"
-#include "eawr/core/from_chars.hpp"
-#include "eawr/core/text.hpp"
-#include "eawr/data/xml.hpp"
-#include "eawr/vfs/vfs.hpp"
 
-#include <algorithm>
 #include <bit>
 #include <cmath>
-#include <system_error>
 
 namespace eawr::presentation::lighting {
 namespace {
@@ -58,63 +52,6 @@ using Components = std::array<float, 3>;
 }
 
 } // namespace
-
-LightScaleResult parse_light_scale(const data::XmlDocument& document) {
-    LightScaleResult result;
-    if (!core::iequals(document.root.name, "Revised_Light_Scale")) {
-        result.error = "expected Revised_Light_Scale root";
-        return result;
-    }
-    for (const auto& node : document.root.children) {
-        float* target = nullptr;
-        if (core::iequals(node.name, "Sun")) target = &result.value.sun;
-        else if (core::iequals(node.name, "Fill")) target = &result.value.fill;
-        else if (core::iequals(node.name, "Ambient")) target = &result.value.ambient;
-        else if (core::iequals(node.name, "Specular")) target = &result.value.specular;
-        else if (core::iequals(node.name, "Shadow_Strength")) target = &result.value.shadow;
-        else { result.error = "unknown tag " + node.name; break; }
-        const auto text = core::trim_view(node.raw_text, core::xml_whitespace);
-        float value{};
-        const auto parsed = core::from_chars(text.data(), text.data() + text.size(), value);
-        if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()
-            || !std::isfinite(value) || value < 0.0F || !node.children.empty()) {
-            result.error = "invalid non-negative finite value for " + node.name;
-            break;
-        }
-        *target = value;
-    }
-    if (!result.error.empty()) result.value = {};
-    return result;
-}
-
-LightScaleResult load_light_scale(const vfs::Vfs& files) {
-    const auto candidates = files.candidates(light_scale_path);
-    if (!candidates || candidates.value().empty()) return {};
-    const auto document = data::load_document(files, candidates.value().front());
-    if (!document) return {{}, "cannot read " + std::string(light_scale_path)};
-    auto result = parse_light_scale(document.value());
-    if (!result.error.empty()) result.error = std::string(light_scale_path) + ": " + result.error;
-    return result;
-}
-
-void apply_light_scale(Environment& environment, const LightScale& scale) noexcept {
-    if (scale.sun != 1.0F) environment.lights[0].color.a *= scale.sun;
-    if (scale.fill != 1.0F) {
-        environment.lights[1].color.a *= scale.fill;
-        environment.lights[2].color.a *= scale.fill;
-    }
-    const auto color = [](Color& c, const float factor) {
-        if (factor != 1.0F) { c.r *= factor; c.g *= factor; c.b *= factor; }
-    };
-    color(environment.ambient, scale.ambient);
-    color(environment.specular, scale.specular);
-    if (scale.shadow != 1.0F) {
-        const auto floor = [&](const float value) { return std::clamp(1.0F - (1.0F - value) * scale.shadow, 0.0F, 1.0F); };
-        environment.shadow.r = floor(environment.shadow.r);
-        environment.shadow.g = floor(environment.shadow.g);
-        environment.shadow.b = floor(environment.shadow.b);
-    }
-}
 
 Environment alo_viewer_default_environment() noexcept {
     // alo-viewer Config::GetDefaultEnvironment (MIT): the angles there are

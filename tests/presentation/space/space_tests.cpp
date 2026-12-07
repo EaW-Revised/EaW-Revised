@@ -134,10 +134,6 @@ int main(const int argc, const char* const argv[]) {
             std::cout << space::environment_effect_shader(space::planet_route_id, false);
             return 0;
         }
-        if (request == "--dump-galaxy-planet") {
-            std::cout << space::environment_effect_shader(space::galaxy_planet_route_id, false);
-            return 0;
-        }
         if (request == "--dump-planet-blended") {
             std::cout << space::environment_effect_shader(space::planet_route_id, true);
             return 0;

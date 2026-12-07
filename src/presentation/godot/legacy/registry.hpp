@@ -164,7 +164,6 @@ inline constexpr Family families[]{
 
 // Whether the material's legacy/ family reads authored binormals (CUSTOM0).
 [[nodiscard]] inline bool authored_binormals(const MaterialDescription& material) noexcept {
-    if (material.authored_binormals) return true;
     const Family* family = find_family(material);
     return family != nullptr && family->authored_binormals;
 }

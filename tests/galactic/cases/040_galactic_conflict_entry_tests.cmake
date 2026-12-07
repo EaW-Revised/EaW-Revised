@@ -7,7 +7,6 @@ eawr_add_test_case(
 
 add_test(NAME galactic_map_object_admission COMMAND galactic_conflict_entry_tests --map-admission)
 add_test(NAME galactic_handoff_replay_corpus COMMAND galactic_conflict_entry_tests --handoff)
-add_test(NAME galactic_pending_retreat COMMAND galactic_conflict_entry_tests --pending-retreat)
 add_test(NAME galactic_conflict_entry_cli
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/conflict_entry_cli_check.py"
         --builder "$<TARGET_FILE:galactic_conflict_entry_tests>"

@@ -71,7 +71,6 @@ EAWR_GALACTIC_POLICY(GuiClick, human_wire); // a seat raises its own HUD click t
 EAWR_GALACTIC_POLICY(InvasionAccept, human_wire); // the sending seat accepts its own prepared selection (GCMP-04)
 EAWR_GALACTIC_POLICY(StorySpeechDone, human_wire); // a seat's presentation reports the front story speech line finished (WST-109)
 EAWR_GALACTIC_POLICY(ConflictZoomDone, human_wire); // single-player only in effect: no multiplayer session holds a zoom (#9377)
-EAWR_GALACTIC_POLICY(PendingBattleRetreat, human_wire); // DEV-43 #9634: a seat withdraws its own side from the pending prompt
 #undef EAWR_GALACTIC_POLICY
 
 void put(Bytes& bytes, std::uint64_t value, unsigned width) {

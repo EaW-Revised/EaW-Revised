@@ -77,10 +77,6 @@ void test_hash_line_names_found_and_expected() {
     expect(pres::pinned_player_engine_sha256 == pres::pinned_player_engine_sha256_linux_x64
                && pres::pinned_player_engine_sha256_linux_x64 != pres::pinned_player_engine_sha256_windows_x64,
            "a Linux viewer expects the Linux engine hash, not the Windows one");
-#elif defined(__APPLE__)
-    expect(pres::pinned_player_engine_sha256 == pres::pinned_player_engine_sha256_macos_universal
-               && pres::pinned_player_engine_sha256_macos_universal != pres::pinned_player_engine_sha256_windows_x64,
-           "a macOS viewer expects the macOS engine hash, not the Windows one");
 #else
     expect(pres::pinned_player_engine_sha256 == pres::pinned_player_engine_sha256_windows_x64,
            "a Windows viewer expects the Windows engine hash");

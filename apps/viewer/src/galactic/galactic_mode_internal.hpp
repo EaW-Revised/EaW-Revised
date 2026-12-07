@@ -186,7 +186,6 @@ struct ModelUpload final {
         std::string mesh;
         std::string shader;
         std::string route;
-        bool effect_light{};  // the surface's material carries the planet light uniforms (galactic_view::planet_surface_takes_effect_light)
         std::string texture;
         std::string status{"skipped"};
         std::string cause;
@@ -1293,8 +1292,6 @@ struct GalacticMode::State final {
         std::vector<sim::RenderInstance> instances;
         std::size_t submitted_instances{};
         std::unordered_map<sim::EntityId, bool> applied_visibility;
-        std::unordered_set<sim::AssetId> timed_assets;
-        std::unordered_set<sim::AssetId> visible_timed_assets;
     };
     std::array<Layer, 4> scenes;
     galactic_view::SceneRefresh scene_refresh;

@@ -123,22 +123,10 @@ bool GodotRenderer::usable_shader(const assets::Submesh& surface) {
     auto prepared = impl_->prepare_translation(surface, textures);
     return prepared && bool(prepared.value());
 }
-std::string GodotRenderer::shader_refusal(const assets::Submesh& surface) {
-    if (!impl_->translation_) return {};
-    std::vector<BindingTexture> textures;
-    const auto prepared = impl_->prepare_translation(surface, textures);
-    return prepared ? std::string{} : prepared.error().code + ": " + prepared.error().message;
-}
 bool GodotRenderer::shader_translation_enabled() const { return bool(impl_->translation_); }
 bool GodotRenderer::Impl::batch_translated_asset(const sim::AssetId asset) const {
     return translation_ && translation_->surfaces.contains(asset);
 }
-bool GodotRenderer::Impl::translated_colorizes(const sim::AssetId asset) const {
-    if (!translation_) return false;
-    const auto found = translation_->surfaces.find(asset);
-    return found != translation_->surfaces.end() && found->second.surface->program->colorization.has_value();
-}
-bool GodotRenderer::translated_colorizes(const sim::AssetId asset) const { return impl_->translated_colorizes(asset); }
 bool GodotRenderer::translated_asset(const sim::AssetId asset) const {
     return impl_->batch_translated_asset(asset);
 }
@@ -163,7 +151,7 @@ core::Result<std::unique_ptr<route::Surface>> GodotRenderer::Impl::prepare_trans
         .message = "source palette skinning and its vertex arithmetic order are not qualified for native materials", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
     if (refusal == route::ProviderRefusal::colorization)
         return core::Result<std::unique_ptr<route::Surface>>::failure({.code = "EAWR-SHADER-ROUTE-0004",
-            .message = "the Colorization parameter is not a float3 or float4 colour the per-entity team colour can fill", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
+            .message = "per-entity colorization parameter provider is not qualified for native materials", .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
     Current initial; current(initial, translation_->camera, view_transform_, Transform3D());
     return route::bind(translation_->generation, surface.shader, surface.parameters, initial.values(),
         [&](std::string_view declared) -> std::optional<std::string> {
@@ -251,11 +239,7 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
     auto& surface = *found->second.surface;
     Current inputs; current(inputs, translation_->camera, view_transform_, instance.object_transform);
     const bool previously_valid = surface.instance.valid;
-    // The same per-entity colour the hand adapters read (set_unit_colorization, stored 0..1): a colorizing program
-    // takes it as its Colorization parameter; an entity without one keeps the authored value or the effect default.
-    std::optional<std::array<float, 3U>> team_colour;
-    if (const auto colour = colorizations_.find(entity); colour != colorizations_.end()) team_colour = colour->second;
-    if (auto updated = surface.update(inputs.values(), team_colour); !updated) {
+    if (auto updated = surface.update(inputs.values()); !updated) {
         if (previously_valid) diagnostics_.push(updated.error());
         rendering.instance_set_visible(instance.rid, false);
         instance.applied_visible = false; return;
@@ -268,6 +252,7 @@ void GodotRenderer::Impl::update_translation(RenderingServer& rendering, const s
     for (std::size_t index = 0U; index < surface.instance.parameters.size(); ++index)
         rendering.instance_geometry_set_shader_parameter(instance.rid, found->second.instance_names[index],
             numeric_value(surface.instance.parameters[index].value));
+    static_cast<void>(entity);
     apply_visibility(rendering, instance, instance.visible);
 }
 } // namespace eawr::presentation::godot_backend

@@ -12,7 +12,6 @@
 
 #include "presentation_constants.hpp"
 #include "lan_match.hpp"
-#include "eawr/net/match_chat_hub.hpp"
 
 #include "battle_effects.hpp"
 #include "battle_scoring.hpp"
@@ -453,9 +452,6 @@ public:
     [[nodiscard]] const ui::BattleResults& results() const noexcept { return results_; }
     // DC-4 #8372: whether this battle has used debug commands (the HUD's CHEATS marker); read off the latest snapshot.
     [[nodiscard]] bool cheats_used() const noexcept { return cheats_used_; }
-    // DC-7 #8374: a multiplayer battle whose agreed setup (the lobby host's switch) permits cheats: the HUD says "Cheats allowed".
-    // Single player always permits them and shows nothing until one is used.
-    [[nodiscard]] bool cheats_allowed_line() const noexcept { return options_.lan != nullptr && setup_ && setup_->debug_permitted; }
     // DC-6 viewer attachment (#9035, #8991): the console's battle facts from this view (local player, players, spawnable
     // types, the units the local player sees, the selection, the open tick, the agreed debug permission, the sequences of
     // the local player's order scheduler). False while this view takes no orders: loading, results, a replay or a
@@ -1245,11 +1241,6 @@ private:
     };
     ConsoleSequences console_sequences_;
     std::uint64_t console_logged_uses_{}; // the debug-command count last logged
-    // DC-7 #8374: a watched replay's per-cheat announcements: a local-only chat hub (the window shows its lines, nothing is
-    // sent) fed from the replay's executed debug commands; `replay_cheat_cursor_` is the next debug ordinal to announce.
-    std::shared_ptr<net::MatchChatHub> replay_chat_;
-    std::uint64_t replay_cheat_cursor_{};
-    void announce_replay_cheats();
     std::optional<std::vector<presentation::console::BattleType>> console_types_;
     // The console's display names (the active mod's text database), read once when the battle is prepared.
     std::map<std::string, std::string, std::less<>> console_type_display_;

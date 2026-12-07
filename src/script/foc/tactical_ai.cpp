@@ -495,25 +495,7 @@ public:
         options.defer_instance = [initialized = initialized_](std::uint64_t instance) {
             return std::binary_search(initialized.begin(), initialized.end(), instance);
         };
-        // FH-14: the AI players' freestores run first, alone and in ascending player order, with serial-only
-        // perception (Script_ evaluators, PE-29) admitted, as retail evaluates them synchronously. The scheduler then
-        // services the other instances partitioned: serial-only Lua stays out of those until after_service.
-        std::vector<std::uint64_t> freestores;
-        for (const AiPlayer& player : host_->setup.players)
-            if (player.ai) freestores.push_back(freestore_instance(player.player));
-        std::sort(freestores.begin(), freestores.end());
-        options.serial_first = [freestores = std::move(freestores)](std::uint64_t instance) {
-            return std::binary_search(freestores.begin(), freestores.end(), instance);
-        };
-        options.serial_scope = [host = host_](bool serial) {
-            host->script_service_active.store(!serial, std::memory_order_relaxed);
-        };
-        // #9731: the plan instances (not the freestores, which run serially above) may suspend a thread on a Script_ evaluator
-        // term of FindTarget / EvaluatePerception; their partitioned service stops there and finishes serially after the
-        // partition, in ascending instance order, inside the same serial_scope. Object scripts never suspend.
-        options.serial_continuation = [](std::uint64_t instance) {
-            return instance >= ai::first_plan_instance && instance < first_object_instance;
-        };
+        // The scheduler services its instances next, partitioned: serial-only Lua stays out until after_service.
         host_->script_service_active.store(true, std::memory_order_relaxed);
         return OptionsResult::success(std::move(options));
     }
@@ -839,10 +821,15 @@ core::Result<PreparedAiSession> prepare_session(
                 }
             }
         }
-        auto plans = load_plans(host, modules, notes, &selected_goals);
+        // The load summary (what was loaded, what the selection left out) is journalled with the notes but is not a fault: it
+        // never reaches the battle's diagnostics (#9246), whose startup warnings are the definition faults alone.
+        std::vector<std::string> summary;
+        auto plans = load_plans(host, modules, notes, &selected_goals, &summary);
         if (!plans) return SessionResult::failure(plans.error());
-        if (setup.journal) for (const auto& note : notes)
-            setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
+        if (setup.journal) {
+            for (const auto& note : notes) setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
+            for (const auto& note : summary) setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
+        }
         goals = std::make_shared<ai::Engine>(host, std::move(data).value(), std::move(plans).value());
         host->engine = goals.get();
         // #1702: Script_* perception runs the corpus's own evaluator modules (WGA-453).

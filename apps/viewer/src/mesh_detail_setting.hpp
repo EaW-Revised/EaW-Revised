@@ -1,10 +1,10 @@
 #pragma once
 
-#include "eawr/core/from_chars.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/data/xml.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -37,7 +37,7 @@ namespace eawr::viewer {
             if (core::iequals(child.name, "MeshDetail")) {
                 const auto text = core::trim_view(child.raw_text, core::xml_whitespace);
                 float value{};
-                const auto parsed = core::from_chars(text.data(), text.data() + text.size(), value);
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
                 if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !std::isfinite(value)
                     || value < 0.0F || value > 1.0F) return std::nullopt;
                 return value;

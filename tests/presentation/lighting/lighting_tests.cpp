@@ -6,8 +6,6 @@
 #include "../../support/check.hpp"
 
 #include "eawr/presentation/lighting/lighting.hpp"
-#include "eawr/data/xml.hpp"
-#include "eawr/vfs/vfs.hpp"
 
 #include "shader_adapter.hpp"
 
@@ -18,14 +16,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
-#include <filesystem>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -42,81 +37,6 @@ void expect(const bool condition, const std::string_view message) {
 
 bool near(const float left, const double right, const double tolerance = 2e-5) {
     return std::abs(static_cast<double>(left) - right) <= tolerance;
-}
-
-void mod_light_scale() {
-    eawr::data::XmlDocument doc;
-    doc.root.name = "Revised_Light_Scale";
-    auto parsed = lighting::parse_light_scale(doc);
-    expect(parsed.error.empty() && parsed.value.sun == 1.0F && parsed.value.shadow == 1.0F, "missing tags are identity");
-    for (const auto& item : std::array<std::pair<const char*, const char*>, 5>{{
-        {"Sun", "2"}, {"Fill", "0.5"}, {"Ambient", "0"}, {"Specular", "3"}, {"Shadow_Strength", "0.5"}}}) {
-        eawr::data::XmlNode node; node.name = item.first; node.raw_text = item.second;
-        doc.root.children.push_back(node);
-    }
-    parsed = lighting::parse_light_scale(doc);
-    expect(parsed.error.empty(), "authored scales parse");
-    auto env = lighting::alo_viewer_default_environment();
-    const auto original = env;
-    lighting::apply_light_scale(env, parsed.value);
-    expect(env.lights[0].color.a == original.lights[0].color.a * 2.0F
-        && env.lights[1].color.a == original.lights[1].color.a * 0.5F
-        && env.lights[2].color.a == original.lights[2].color.a * 0.5F
-        && env.ambient.r == 0.0F && env.specular.r == original.specular.r * 3.0F
-        && env.shadow.r == 0.75F, "scales apply to all light terms and shadow darkness");
-    auto strong_shadow = original;
-    lighting::LightScale strong;
-    strong.shadow = 4.0F;
-    lighting::apply_light_scale(strong_shadow, strong);
-    expect(strong_shadow.shadow.r == 0.0F, "shadow darkness clamps at black");
-    doc.root.children[0].raw_text = "nan";
-    parsed = lighting::parse_light_scale(doc);
-    expect(!parsed.error.empty() && parsed.value.fill == 1.0F, "bad values diagnose and restore identity");
-    doc.root.children[0].raw_text = "-1";
-    expect(!lighting::parse_light_scale(doc).error.empty(), "negative scale rejected");
-    doc.root.children[0].raw_text = "2garbage";
-    expect(!lighting::parse_light_scale(doc).error.empty(), "trailing garbage rejected");
-    const auto root = std::filesystem::temp_directory_path() / "eawr-light-scale-absent";
-    std::filesystem::create_directories(root);
-    const std::vector<eawr::vfs::MountSpec> mounts{{"empty", root, "data", {}}};
-    const auto files = eawr::vfs::Vfs::mount(mounts);
-    expect(bool(files), "empty layer mounts");
-    if (files) {
-        const auto missing = lighting::load_light_scale(files.value());
-        auto unchanged = original;
-        lighting::apply_light_scale(unchanged, missing.value);
-        expect(missing.error.empty() && std::bit_cast<std::uint32_t>(unchanged.lights[0].color.a) == std::bit_cast<std::uint32_t>(original.lights[0].color.a)
-            && std::bit_cast<std::uint32_t>(unchanged.ambient.r) == std::bit_cast<std::uint32_t>(original.ambient.r)
-            && std::bit_cast<std::uint32_t>(unchanged.specular.r) == std::bit_cast<std::uint32_t>(original.specular.r)
-            && std::bit_cast<std::uint32_t>(unchanged.shadow.r) == std::bit_cast<std::uint32_t>(original.shadow.r), "absent file preserves environment bits");
-    }
-    std::filesystem::create_directories(root / "XML");
-    { std::ofstream out(root / "XML" / "RevisedLightScale.xml"); out << "<Revised_Light_Scale><Sun>2</Sun></Revised_Light_Scale>"; }
-    const auto authored = eawr::vfs::Vfs::mount(mounts);
-    if (authored) {
-        const auto loaded = lighting::load_light_scale(authored.value());
-        expect(loaded.error.empty() && loaded.value.sun == 2.0F && loaded.value.fill == 1.0F,
-               "mounted XML supplies values and leaves omitted tags neutral");
-    } else expect(false, "authored layer mounts");
-    const auto revised = root / "revised";
-    std::filesystem::create_directories(revised / "XML");
-    { std::ofstream out(revised / "XML" / "RevisedLightScale.xml"); out << "<Revised_Light_Scale><Sun>1</Sun></Revised_Light_Scale>"; }
-    const std::vector<eawr::vfs::MountSpec> layered{{"mod", root, "data", {}}, {"builtin:revised", revised, "data", {}}};
-    const auto override_files = eawr::vfs::Vfs::mount(layered);
-    if (override_files) {
-        const auto loaded = lighting::load_light_scale(override_files.value());
-        expect(loaded.error.empty() && loaded.value.sun == 2.0F, "mod light scale overrides Revised identity");
-    } else expect(false, "layered light scale mounts");
-    std::filesystem::remove_all(revised);
-    { std::ofstream out(root / "XML" / "RevisedLightScale.xml"); out << "<Revised_Light_Scale><Sun>oops</Sun></Revised_Light_Scale>"; }
-    const auto invalid = eawr::vfs::Vfs::mount(mounts);
-    if (invalid) {
-        const auto loaded = lighting::load_light_scale(invalid.value());
-        expect(!loaded.error.empty() && loaded.value.sun == 1.0F, "invalid file is diagnosed and neutral");
-    } else expect(false, "invalid layer mounts");
-    std::filesystem::remove(root / "XML" / "RevisedLightScale.xml");
-    std::filesystem::remove(root / "XML");
-    std::filesystem::remove(root);
 }
 
 Vec3 normalize(const Vec3 v) {
@@ -781,7 +701,6 @@ void retail_light_heading() {
 } // namespace
 
 int main() {
-    mod_light_scale();
     retail_sun_specular();
     retail_light_heading();
     constant_projection();

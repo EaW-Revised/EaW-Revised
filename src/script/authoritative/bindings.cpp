@@ -27,9 +27,6 @@ constexpr char binding_metatable_guard[] = "EAWR binding";
 constexpr int max_value_depth = 16;
 constexpr int error_raised = -1;
 constexpr int quota_raised = -2;
-// #9731: the body asks its wrapper to suspend the calling thread (see generic_call_with). It is a result code like the two above, so
-// it can only be returned once every C++ object of the body is gone; lua_yield itself is issued by the wrapper.
-constexpr int serial_pending = -3;
 
 thread_local Instance* running_instance = nullptr;
 
@@ -52,15 +49,9 @@ Instance& instance_of(lua_State* state) {
 }
 
 int finish(lua_State* state, Instance& instance, int result) {
-    if (result == quota_raised) {
-        instance.serial_candidate.reset();
-        instance.sandbox->raise_fault(state, sf::SandboxFault::logical_quota);
-    }
+    if (result == quota_raised) instance.sandbox->raise_fault(state, sf::SandboxFault::logical_quota);
     // A memory quota fault the body recorded without raising.
-    if (instance.sandbox->fault() != sf::SandboxFault::none) {
-        instance.serial_candidate.reset();
-        instance.sandbox->raise_fault(state, instance.sandbox->fault());
-    }
+    if (instance.sandbox->fault() != sf::SandboxFault::none) instance.sandbox->raise_fault(state, instance.sandbox->fault());
     if (result == error_raised) return lua_error(state);
     return result;
 }
@@ -167,11 +158,8 @@ bool read_value(Instance& instance, lua_State* state, int index, int depth, Valu
 
 class InstanceContext final : public BindingContext {
 public:
-    explicit InstanceContext(Instance& instance, lua_State* state, bool local_handler, bool serial_eligible = false) noexcept
-        : instance_(instance), state_(state), local_handler_(local_handler), serial_eligible_(serial_eligible) {}
-
-    [[nodiscard]] bool serial_continuation_eligible() const noexcept override { return serial_eligible_; }
-    void request_serial() noexcept override { serial_requested = true; }
+    explicit InstanceContext(Instance& instance, lua_State* state, bool local_handler) noexcept
+        : instance_(instance), state_(state), local_handler_(local_handler) {}
 
     [[nodiscard]] ::std::uint64_t instance() const noexcept override { return instance_.id; }
     [[nodiscard]] ::std::uint64_t tick() const noexcept override { return instance_.tick; }
@@ -379,7 +367,6 @@ public:
     }
 
     bool quota_exhausted{};
-    bool serial_requested{};
 
 private:
     static core::Result<void> bad_handler() {
@@ -389,7 +376,6 @@ private:
     Instance& instance_;
     lua_State* state_;
     bool local_handler_;
-    bool serial_eligible_;
 };
 
 int generic_body(lua_State* state, bool drop_self, bool bound = false) {
@@ -424,39 +410,9 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
     // The copy just made is host work too: charged before the binding runs, so a stream of large calls ends at the
     // budget, and so do the results a binding hands back.
     instance.sandbox->charge_host_work(list_units(arguments));
-    // #9731 GC hot path: the flag of the instance is tested first, so an instance that never enabled the continuation (every GC
-    // instance) pays one bool load here and never reaches can_yield or the work mark.
-    const bool eligible = instance.serial_enabled && !instance.in_serial_round && instance.current_thread >= 0
-        && static_cast<::std::size_t>(instance.current_thread) < instance.slots.size()
-        && state == instance.slots[static_cast<::std::size_t>(instance.current_thread)].thread
-        && instance.sandbox->can_yield(state);
-    sf::Sandbox::WorkMark work_after_arguments{};
-    if (eligible) work_after_arguments = instance.sandbox->work_mark();
-    InstanceContext context(instance, state, local_handler, eligible);
+    InstanceContext context(instance, state, local_handler);
     const Mark mark = instance.mark();
     auto results = entry.binding(context, arguments);
-    if (context.serial_requested && instance.sandbox->fault() == sf::SandboxFault::none) {
-        // A fault the attempt or the argument charge recorded wins over the request (the ordinary run would have faulted too):
-        // the call raises as today. Otherwise the attempt must have staged and drawn nothing: it is aborted and run again in the
-        // serial round, which would double what it left.
-        if (instance.mark() != mark) {
-            instance.outcome = InstanceOutcome::faulted;
-            if (instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
-            const ::std::string message = ::std::string(fatal_binding_failure) + ": " + entry.name +
-                ": a serial request came after the binding staged output" + call_site(state);
-            lua_pushlstring(state, message.data(), message.size());
-            return error_raised;
-        }
-        // The aborted attempt's host work is discarded: the round charges the binding and its result once (argument charge kept).
-        instance.sandbox->restore_work(work_after_arguments);
-        SerialContinuation call;
-        call.binding = index;
-        call.arguments = ::std::move(arguments);
-        call.call_site = call_site(state);
-        call.slot = static_cast<::std::size_t>(instance.current_thread);
-        instance.serial_candidate = ::std::move(call);
-        return serial_pending;
-    }
     if (context.quota_exhausted) return quota_raised;
     if (results) instance.sandbox->charge_host_work(list_units(results.value()));
     if (!results) {
@@ -478,17 +434,7 @@ int generic_call_with(lua_State* state, bool drop_self, bool bound = false) {
     instance.sandbox->begin_host_call();
     const int result = generic_body(state, drop_self, bound);
     instance.sandbox->end_host_call();
-    const int status = finish(state, instance, result);
-    if (status == serial_pending) {
-        // #9731: every C++ object of the body is gone and the call survived finish (no fault, no error). The continuation is
-        // published only now, so a raise can never leave a stale one. The C function returns lua_yield's -1 directly, which is
-        // what the VM takes for a yield (ldo.c luaD_precall / lvm.c OP_CALL); eligibility was decided before the binding ran,
-        // so lua_yield cannot raise here.
-        instance.serial = ::std::move(instance.serial_candidate);
-        instance.serial_candidate.reset();
-        return lua_yield(state, 0);
-    }
-    return status;
+    return finish(state, instance, result);
 }
 
 int generic_call(lua_State* state) { return generic_call_with(state, false); }
@@ -1226,57 +1172,6 @@ void add_lua_error(Instance& instance, ::std::string_view code, ::std::string me
         if (count > 1) message += " (occurrence " + ::std::to_string(count) + ")";
     }
     add_diagnostic(instance, code, ::std::move(message));
-}
-
-SerialCompletion complete_serial_call(Instance& instance, const SerialContinuation& call, lua_State* thread) {
-    SerialCompletion out;
-    const BindingEntry& entry = instance.shared->bindings[call.binding];
-    // The ordinary wrapper's begin_host_call/end_host_call: a memory fault is recorded, never raised (this runs outside any
-    // protected call, where a raise would reach the panic function).
-    struct HostCall {
-        sf::Sandbox& sandbox;
-        explicit HostCall(sf::Sandbox& value) noexcept : sandbox(value) { sandbox.begin_host_call(); }
-        ~HostCall() { sandbox.end_host_call(); }
-        HostCall(const HostCall&) = delete;
-        HostCall& operator=(const HostCall&) = delete;
-    } host_call(*instance.sandbox);
-    InstanceContext context(instance, thread, false, false);
-    const Mark mark = instance.mark();
-    auto results = entry.binding(context, call.arguments);
-    bool failed = false;
-    if (!context.quota_exhausted) {
-        if (results) {
-            instance.sandbox->charge_host_work(list_units(results.value()));
-        } else {
-            failed = true;
-            if (results.error().code == fatal_binding_failure) instance.outcome = InstanceOutcome::faulted;
-            if (instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
-            out.text = results.error().code + ": " + entry.name + ": " + results.error().message + call.call_site;
-        }
-    }
-    // finish()'s precedence: the logical quota replaces whatever fault was recorded, then any recorded fault, then the error.
-    if (context.quota_exhausted) {
-        instance.sandbox->record_fault(thread, sf::SandboxFault::logical_quota);
-        out.status = SerialStatus::instance_fault;
-        return out;
-    }
-    if (instance.sandbox->fault() != sf::SandboxFault::none) {
-        instance.sandbox->record_fault(thread, instance.sandbox->fault());
-        out.status = SerialStatus::instance_fault;
-        return out;
-    }
-    if (failed) {
-        out.status = SerialStatus::thread_error;
-        return out;
-    }
-    lua_settop(thread, 0);
-    for (const Value& value : results.value()) push_value(thread, value);
-    out.pushed = static_cast<int>(results.value().size());
-    if (instance.sandbox->fault() != sf::SandboxFault::none) {
-        instance.sandbox->record_fault(thread, instance.sandbox->fault());
-        out.status = SerialStatus::instance_fault;
-    }
-    return out;
 }
 
 void end_slot(Instance& instance, ::std::size_t index) {

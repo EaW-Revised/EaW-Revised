@@ -515,17 +515,16 @@ core::Result<FixtureOptions> setup_options(const SetupSelection& selection, std:
 }
 
 SetupOptionsEdit begin_setup_options(const SetupSelection& selection, const MatchOptions& defaults) {
-    return {selection.match.value_or(defaults), selection.custom_options, selection.cheats_permitted};
+    return {selection.match.value_or(defaults), selection.custom_options};
 }
 
 void reset_setup_options(SetupOptionsEdit& edit, const MatchOptions& defaults) {
-    edit = {defaults, false, false};
+    edit = {defaults, false};
 }
 
 void accept_setup_options(SetupSelection& selection, const SetupOptionsEdit& edit) {
     selection.match = edit.value;
     selection.custom_options = edit.custom;
-    selection.cheats_permitted = edit.cheats_permitted;
 }
 
 } // namespace eawr::skirmish

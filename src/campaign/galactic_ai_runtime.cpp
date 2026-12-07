@@ -32,6 +32,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <future>
 #include <cstdlib>
 #include <string>
 #include <mutex>
@@ -343,6 +344,10 @@ public:
     std::shared_ptr<ga::NativeActions> actions;
     std::unique_ptr<ga::gc::GalacticSession::NativeActionBarrier> native_actions_barrier;
     std::optional<ga::gc::GalacticSession> lane_shell;
+    // #9790: the lane shell is a pure function of the live setup (which never changes for what the shell reads), so install builds it
+    // on its own thread from a copy of that setup; the first window cut takes it instead of paying for it on the sim thread. A failed or
+    // absent build falls back to the lazy build at the first cut, exactly as before.
+    std::future<core::Result<ga::gc::GalacticSession>> prepared_shell;
     ga::LaneIdentities cut_identities{};
     std::vector<std::pair<ga::gc::PlayerId, ga::IntentRecord>> cut_intents;
     ga::LaneIdentities cut_decided_frontier{};
@@ -994,7 +999,9 @@ public:
                 return reserved;
         }
         if (!lane_shell) {
-            auto created = ga::gc::GalacticSession::create_lane_shell(parent);
+            std::optional<core::Result<ga::gc::GalacticSession>> prebuilt;
+            if (prepared_shell.valid()) prebuilt.emplace(prepared_shell.get());
+            auto created = prebuilt && *prebuilt ? std::move(*prebuilt) : ga::gc::GalacticSession::create_lane_shell(parent);
             if (!created) return core::Result<void>::failure(created.error());
             lane_shell.emplace(std::move(created).value());
         }
@@ -3288,6 +3295,9 @@ core::Result<checkpoint::GameLoadOptions::PreparedGalacticScripts> prepare_galac
             runtime->retained_scripts = runtime->active_scripts.get();
             // Story chunks may query live objects before their main thread starts.
             runtime->galaxy_ = &game.galactic_scripts()->parent_world();
+            runtime->prepared_shell = std::async(std::launch::async, [setup = runtime->galaxy_->setup()]() {
+                return ga::gc::GalacticSession::create(setup);
+            });
             if (birth == GalacticAiRuntimeBirth::fresh_campaign && runtime->setup->story_scripts) {
                 runtime->setup->story_scripts->evaluate_scoring_definitions(config, runtime->setup->multiplayer,
                     runtime->setup->story_players, [weak = std::weak_ptr<Runtime>(runtime)] {

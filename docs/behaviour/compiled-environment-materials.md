@@ -54,12 +54,6 @@ the two mounted effects by content hash (`scene::compiled_effect_alias`) and rou
 `Planet_Deathstar.fx` only when they are equal. Stock content has no `Planet_Deathstar` effect and keeps the `Planet.fx`
 route (CEM-13). No model, map, planet or mod name is read; the decision is the mounted content's.
 
-Galaxy planets follow the same alias rule (legacy EAWR-9688): only when a mod's mounted compiled `Planet.fx` bytes match its
-mounted `Planet_Deathstar.fxo` does the planet use the `Planet_Deathstar` legacy selector. Other mod shaders keep the
-effect-plan route. The alias adapter receives the renderer's general lighting state; it is an approximation and its pixel
-fidelity to the mod's shader is unverified. Only the effect-plan material carries `eawr_effect_light_direction` and
-`eawr_effect_diffuse`, so the galactic light update writes those uniforms only to effect-plan surfaces.
-
 The generic selector also admits this qualified family for explicit unit previews
 and ordinary props. Background placements remain environment-owned, and the
 existing catalog marker exclusion still applies. Clock admission stays in the

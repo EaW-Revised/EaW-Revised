@@ -537,7 +537,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             + (row.team ? std::to_string(*row.team) : std::string("-")) + "," + (row.accepted ? "a" : "p") + (row.local ? "l" : "r");
     if (options) {
         signature += "#" + std::to_string(options->custom) + "," + std::to_string(options->credits) + "," + std::to_string(options->starting_tech)
-            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + options->difficulty;
+            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + options->difficulty;
     }
     impl.rows = rows;
     impl.visible_rows = shown_rows;
@@ -818,11 +818,6 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
                 list->add_item(text(impl.coop_campaign_tab ? "No co-op campaigns available." : "No multiplayer campaigns available."));
                 list->set_item_disabled(list->get_item_count() - 1, true);
             }
-            if (options) {
-                const String line = resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS") + ": " + (options->cheats_permitted ? "On" : "Off");
-                list->add_item(line, Ref<Texture2D>(), false);
-                list->set_item_disabled(list->get_item_count() - 1, true);
-            }
         } else if (options) {
             std::vector<String> lines;
             lines.push_back(String("Campaign: ") + (campaign != nullptr
@@ -835,7 +830,6 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
                 lines.push_back(resolved(resources.text, "TEXT_SKIRMISH_MAX_TECH_LEVEL") + ": " + text(std::to_string(options->maximum_tech)));
             }
             lines.push_back(resolved(resources.text, "TEXT_ALLOW_HEROES") + ": " + (options->allow_heroes ? "On" : "Off"));
-            lines.push_back(resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS") + ": " + (options->cheats_permitted ? "On" : "Off"));
             lines.push_back(text("Auto-resolve: " + std::to_string(options->auto_resolve)));
             lines.push_back(text("Battle vote timeout: " + std::to_string(options->vote_timeout) + " s"));
             for (const auto& line : lines) {

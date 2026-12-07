@@ -198,35 +198,15 @@ void test_creation_that_cannot_be_made() {
     game.run("spawn CORVETTE 1 me 2 2");
     expect(game.session.units().size() == ships + 3, "and the next creation still works");
 
-    // DC-7 #8374: the cheat announcement follows the execution's own result. The refused and accepted spawns above are records
-    // with their result kept when each tick committed, so asking long after (many ticks later) still sees the refused ones as
-    // refused (nothing is read back from a tick's events).
-    const auto flags = [&] {
-        std::string out;
-        for (const auto& record : game.session.debug_use_records(0)) out += record.accepted ? 'A' : 'R';
-        return out;
-    }();
-    expect(!flags.empty() && flags.front() == 'R' && flags.back() == 'A'
-        && static_cast<std::size_t>(std::count(flags.begin(), flags.end(), 'R')) == game.count_rejected(tactical::RejectReason::cannot_produce),
-        "the records say which spawns the execution refused (one R per rejection event): " + flags);
-    for (int tick = 0; tick < 80; ++tick) expect(static_cast<bool>(game.session.step(eawr::sim::InlineExecutor{})), "the battle steps on while presentation is away");
-    const auto later = [&] {
-        std::string out;
-        for (const auto& record : game.session.debug_use_records(0)) out += record.accepted ? 'A' : 'R';
-        return out;
-    }();
-    expect(later == flags, "the refused commands stay refused after their snapshots are gone: " + later);
-
-    // A debug creation needs its owner to be a player of the battle, not a credit ledger (a campaign battle keeps none): a faction
-    // without a ledger can own one.
+    // A faction without a ledger cannot own a creation.
     auto lone = battle(false);
     if (!lone) return;
     const auto lone_ships = lone->session.units().size();
     lone->run("spawn CORVETTE 1 FACTION_B 5 5");
-    expect(lone->session.units().size() == lone_ships + 1 && lone->count_rejected(tactical::RejectReason::cannot_produce) == 0,
-        "a creation for a faction with no ledger is made");
+    expect(lone->session.units().size() == lone_ships && lone->count_rejected(tactical::RejectReason::cannot_produce) == 1,
+        "a creation for a faction with no ledger is rejected");
     lone->run("spawn CORVETTE 1 me 5 5");
-    expect(lone->session.units().size() == lone_ships + 2, "the battle goes on");
+    expect(lone->session.units().size() == lone_ships + 1, "the battle goes on");
     // Credits for a faction without a ledger are a rejection, not an error either.
     lone->run("money 100 FACTION_B");
     expect(lone->count_rejected(tactical::RejectReason::no_economy) == 1, "money for a faction with no ledger is rejected");

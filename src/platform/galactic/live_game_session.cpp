@@ -63,6 +63,7 @@
 #include <deque>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <thread>
 #include <stdexcept>
 #include <utility>
@@ -241,16 +242,6 @@ std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame& frame,
         || (issuer->player != pending->conflict.invader && issuer->player != pending->conflict.defender)
         || (pending->alert && pending->alert->local != issuer->player)) return std::nullopt;
     return LiveGameOrder{seat, galactic::BattleChoice{conflict, tactical}, {}};
-}
-
-std::optional<LiveGameOrder> pending_battle_retreat_order(const LiveGameFrame& frame, galactic::SeatId seat, sim::EntityId conflict) {
-    const auto pending = frame.pending_conflict;
-    if (!frame.latest || !pending || !pending->choice_ready || pending->conflict.id != conflict || !pending->retreat.offered) return std::nullopt;
-    const auto seats = frame.latest->seats();
-    const auto issuer = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat; });
-    if (issuer == seats.end() || !issuer->active || issuer->kind != galactic::SeatKind::human
-        || (issuer->player != pending->conflict.invader && issuer->player != pending->conflict.defender)) return std::nullopt;
-    return LiveGameOrder{seat, galactic::PendingBattleRetreat{conflict}, {}};
 }
 
 std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame& frame, galactic::SeatId seat,
@@ -479,8 +470,11 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
         return campaign::configure_live_campaign_conflicts(game, *filesystem, *catalog, *data, *types, *plan, space, resolver_inputs);
     };
     configuration->presentation = [space](const auto& conflict) {
+        std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+        phase.emplace(gc_profile::Phase::pres_content);
         auto content = space->content(conflict);
         if (!content) return core::Result<std::shared_ptr<const PreparedCampaignBattle>>::failure(content.error());
+        phase.emplace(gc_profile::Phase::pres_scene);
         return space->presentation(conflict, content.value());
     };
     configuration->loading_descriptor = [plan = std::make_shared<campaign::CampaignSetupPlan>(plan),
@@ -1534,7 +1528,10 @@ public:
             published_load_note_count_ = note_count;
         }
         if (session_->debug_used().used()) debug_used_.store(true, std::memory_order_relaxed);
-        capture_saves(stepped.value(), orders, commands);
+        {
+            const gc_profile::Scope capture_scope(gc_profile::Phase::pub_capture_saves); // #9742: diagnostic counters only
+            capture_saves(stepped.value(), orders, commands);
+        }
         hashes_.push_back(std::move(stepped.value().state_hash));
         const auto previous_result = frame_.result;
         const auto previous_result_context = frame_.result_conflict;
@@ -1592,8 +1589,15 @@ public:
             choice_responses.push_back({response.conflict, 0, response.seat, response.refusal});
         if (auto pending = session_->pending_conflict_view())
             frame_.pending_conflict = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
-        publish_view_frames(&staged_views);
-        publish_battle_frame(stepped);
+        {
+            const gc_profile::Scope views_scope(gc_profile::Phase::pub_views);
+            publish_view_frames(&staged_views);
+        }
+        {
+            const gc_profile::Scope battle_scope(gc_profile::Phase::pub_battle_frame);
+            publish_battle_frame(stepped);
+        }
+        const gc_profile::Scope preparation_scope(gc_profile::Phase::pub_preparation);
         publish_preparation(&lock);
     }
 
@@ -1790,6 +1794,7 @@ public:
         const auto build = core::build_identity();
         saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
             std::vector<std::uint8_t>(build.begin(), build.end())});
+        if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
         return saved;
     }
 
@@ -1845,6 +1850,7 @@ public:
             static_cast<std::uint16_t>(checkpoint::SectionId::presentation_hints), 1, false, request.presentation_hints});
         if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
             container.value().sections.push_back(save_detail::encode_campaign(*identity));
+        if (auto seating = save_detail::seating_section(options_.saves)) container.value().sections.push_back(std::move(*seating));
         outcome.phase = LiveSavePhase::captured;
         settle_times(true);
         disk_saves_.push_back({token, std::move(request), std::move(container).value(), times}); disk_wake_.notify_one();
@@ -1883,8 +1889,11 @@ public:
                 if (!prepared) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = prepared.error(); continue; }
                 windows.emplace(std::move(prepared).value());
             }
+            std::optional<gc_profile::Scope> sections_scope;
+            sections_scope.emplace(gc_profile::Phase::pub_save_sections);
             auto saved = checkpoint::capture_save_sections(*session_, identities, request.presentation_hints, mounted,
                 windows ? std::span<galactic::ReplayCommandWindow>(*windows) : std::span<galactic::ReplayCommandWindow>{});
+            sections_scope.reset();
             if (!saved) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = saved.error(); continue; }
             if (windows) {
                 auto encoded = save_detail::input_section_from(*windows, true);
@@ -1898,6 +1907,7 @@ public:
             const auto build = core::build_identity();
             saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
                 std::vector<std::uint8_t>(build.begin(), build.end())});
+            if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
             outcome.phase = LiveSavePhase::captured;
             disk_saves_.push_back({token, std::move(request), std::move(saved).value()});
             disk_wake_.notify_one();

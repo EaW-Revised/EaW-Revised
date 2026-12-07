@@ -1475,12 +1475,7 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
                 // as a staged wrapper has already been returned.
                 const bool spawnable = motion.squadrons.find_squadron(created->type) != nullptr
                     || motion.squadrons.find_craft(created->type) != nullptr || economy.footprint_of(created->type) != nullptr;
-                // A campaign battle keeps no tactical credit ledger (its reinforcements are the campaign's), so a debug creation needs the
-                // owner to be a player of the battle, not a ledger; the factory path takes no purchase, queue or population transaction.
-                const bool owner_admitted = command.debug
-                    ? std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& row) { return row.player_id == created->owner; })
-                    : ledger != nullptr && player && owner != nullptr;
-                if (!owner_admitted || setup.domain != BattleDomain::space || !spawnable
+                if (ledger == nullptr || !player || setup.domain != BattleDomain::space || owner == nullptr || !spawnable
                     || economy.disabled_types.contains(created->type)) {
                     // DC-6: a typed console line must not end the battle; a debug creation that cannot be made is a rejection.
                     if (command.debug) return finish(RejectReason::cannot_produce);

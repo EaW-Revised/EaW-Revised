@@ -8,7 +8,7 @@ You need your own copy of Forces of Corruption and any mods you want to use. Gam
 
 ## Install and play
 
-Download the Windows x64 or Linux x64 player from [Releases](https://github.com/EaW-Revised/EaW-Revised/releases). On Windows, extract the package and run `Revised Launcher.exe` (or `EAWR.exe` to play without mods); on Linux, run `./play.sh`. The Windows programs are code-signed; the Linux player has no launcher. See the [player guide](docs/player-guide.md) for details.
+Download the Windows x64 or Linux x64 player from [Releases](https://github.com/EaW-Revised/EaW-Revised/releases). On Windows, extract the package and run `Revised Launcher.exe` (or `EAWR.exe` to play without mods); on Linux, download the AppImage, make it executable (`chmod +x`) and run it. The Windows programs are code-signed. See the [player guide](docs/player-guide.md) for details.
 
 [Wiki](https://github.com/EaW-Revised/EaW-Revised/wiki) · [Releases](https://github.com/EaW-Revised/EaW-Revised/releases) · [Build instructions](docs/build.md) · [Discord](https://discord.gg/ZRPvCzazB) · [Ko-fi](https://ko-fi.com/mister_fordo)
 

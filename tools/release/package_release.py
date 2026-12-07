@@ -583,9 +583,15 @@ def package_debug(build_dir: Path, version: str, out: Path, godot: Path, launche
     return build_player(archive_stem(version, "windows-x64"), spec, out, godot, launcher, importer, build_dir, mods_service, manager_artifact, launcher_pin, with_mods_manager, shader_runtime, revised_layer, allow_missing_revised_layer, public, readme_note, import_godot)
 
 
+# The Linux x64 player zip is the input of tools/release/linux_appimage.py and the Linux player gate, not a release
+# download (owner 12-07: the AppImage is the Linux player). It is still written, but never listed in the checksums.
+UNPUBLISHED_SUFFIXES = ("-linux-x64-player.zip",)
+
+
 def write_sums(files: list[Path], out: Path) -> Path:
     sums = out / "SHA256SUMS.txt"
-    lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in sorted(files)]
+    lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
+             for path in sorted(files) if not path.name.endswith(UNPUBLISHED_SUFFIXES)]
     sums.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return sums
 

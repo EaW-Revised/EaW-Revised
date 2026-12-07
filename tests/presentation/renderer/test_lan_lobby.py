@@ -942,31 +942,6 @@ class LanLobbyGraphical(unittest.TestCase):
                 self.assertFalse(reset_accepted["credits_custom"] or reset_accepted["options_open"])
                 self.assertGreater(reset_accepted["room_revision"], accepted["room_revision"])
 
-    def test_cheats_switch_is_a_draft_until_accept_and_defaults_turn_it_off(self):
-        # DC-7 #8374: the host's Allow cheats row in the options dialog (1600x900 shots of the dialog and the staging).
-        name = "lobby-cheats-switch"
-        steps = ("host_options", "host:Cheats room", "snapshot", "options:open", "snapshot", "shot:cheats-off",
-                 "options:cheats=on", "sleep:3", "snapshot", "shot:cheats-on", "options:cancel", "snapshot",
-                 "options:open", "options:cheats=on", "options:accept", "sleep:3", "snapshot", "options:open", "snapshot",
-                 "options:defaults", "snapshot", "options:accept", "sleep:3", "snapshot", "leave")
-        actions = [arg for step in steps for arg in ("--eawr-lan-do", step)]
-        completed = subprocess.run(command(
-            self.cache, name, self.pictures, self.pictures / f"{name}.png", "--eawr-lan-name", "Cheats host",
-            "--eawr-lan-game-port", "0", "--eawr-lan-broadcast-port", str(free_udp_ports(1)[0]), *actions,
-            resolution="1600x900"), cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=600)
-        self.assertEqual(completed.returncode, 0, completed.stdout[-6000:])
-        before, opened, drafted, cancelled, accepted, reopened, reset, reset_accepted = load(
-            self, self.pictures, name, completed.stdout)["snapshots"]
-        self.assertFalse(before["cheats_permitted"], "a new room starts with cheats off")
-        self.assertTrue(opened["options_open"] and not opened["cheats_permitted"])
-        self.assertTrue(drafted["cheats_permitted"] and drafted["options_open"])
-        self.assertFalse(cancelled["cheats_permitted"] or cancelled["options_open"], "Cancel drops the draft")
-        self.assertTrue(accepted["cheats_permitted"] and not accepted["options_open"], "Accept keeps the switch")
-        self.assertGreater(accepted["room_revision"], cancelled["room_revision"])
-        self.assertTrue(reopened["cheats_permitted"], "reopening shows the accepted switch")
-        self.assertFalse(reset["cheats_permitted"], "Defaults turns the draft off")
-        self.assertFalse(reset_accepted["cheats_permitted"] or reset_accepted["options_open"])
-
     def test_vacant_seat_controls_change_count_inside_lobby(self):
         name = "lobby-seat-controls"
         steps = ("host_options", "shot:host-options-without-count", "host:Seat controls",
@@ -1426,24 +1401,6 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertEqual(guest_chat[guest_chat.index("The saved game was not restored.") + 1], plain, guest_chat)
         self.assertFalse(guest_refused["box_open"], "a guest gets the chat line, not the host's popup")
         self.assertTrue((self.pictures / f"result-{tag}.png").is_file())
-
-    def test_campaign_cheats_switch_cancel_accept_and_defaults(self):
-        name = "campaign-cheats-switch"
-        steps = ("host_options", "host_dropdown:game_type=TEXT_GAME_TYPE_CAMPAIGN", "host:Campaign cheats", "wait:staging@60",
-                 "snapshot", "options:open", "options:cheats=on", "snapshot", "options:cancel", "snapshot",
-                 "options:open", "options:cheats=on", "options:accept", "sleep:3", "snapshot",
-                 "options:open", "options:defaults", "options:accept", "sleep:3", "snapshot", "cancel", "cancel")
-        completed = subprocess.run(command(self.cache, name, self.pictures, self.pictures / (name + ".png"),
-            "--eawr-lan-name", "Solo", "--eawr-lan-game-port", "0",
-            *[arg for step in steps for arg in ("--eawr-lan-do", step)]), cwd=ROOT, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=600)
-        self.assertEqual(completed.returncode, 0, completed.stdout[-3000:])
-        initial, drafted, cancelled, accepted, reset = load(self, self.pictures, name, completed.stdout)["snapshots"]
-        self.assertFalse(initial["cheats_permitted"])
-        self.assertTrue(drafted["cheats_permitted"])
-        self.assertFalse(cancelled["cheats_permitted"])
-        self.assertTrue(accepted["cheats_permitted"])
-        self.assertFalse(reset["cheats_permitted"])
 
     def test_campaign_host_options_validate_cancel_and_restore_defaults(self):
         name = "campaign-host-options"
@@ -2015,8 +1972,7 @@ class LanLobbyGraphical(unittest.TestCase):
         self.assertEqual(join["drawn_map"], host["map"], "draw the locally resolved name, not the logical path")
         self.assertTrue(join["preview_visible"], "the joiner actually has a loaded preview texture")
         self.assertTrue(join["settings_read_only"])
-        self.assertEqual(len(join["settings"]), 7, join["settings"])
-        self.assertIn("Allow cheats: Off", join["settings"], "DC-7: the guests read the host's switch")
+        self.assertEqual(len(join["settings"]), 6, join["settings"])
         self.assertTrue(all(": " in line for line in join["settings"]), join["settings"])
         # #4542: the row the guest left (row 2) is Open again at its full authored width, not the narrow
         # combo the guest's own row used; the guest's new row 7 is human and readable.

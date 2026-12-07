@@ -858,7 +858,6 @@ private:
     // Chat (#9181): the match chat hub follows every session that becomes the core one (start, rejoin).
     void attach_chat(platform::LiveStepContext& context, std::uint64_t now);
     void chat_refresh(platform::LiveStepContext& context);
-    void chat_announce_cheats(platform::LiveStepContext& context);
     void chat_departed(net::PeerIndex position);
     core::Diagnostic repair_diagnostic(core::Diagnostic error) const;
     core::Result<void> activate_adapter(LiveAdapter& adapter);
@@ -923,7 +922,6 @@ private:
     std::optional<net::SetupSession> setup_session_;
     std::optional<net::SetupResult> runtime_;
     std::shared_ptr<const tactical::TacticalSnapshot> chat_snapshot_; // the snapshot the alliance table was last built from
-    std::uint64_t announced_cheats_{}; // DC-7 #8374: executed debug commands already announced in the chat (by ordinal)
     std::shared_ptr<net::MatchChatHub> chat_; // simulation thread owns; the viewer reads it through net::ActiveMatchChat
     std::vector<tactical::PlayerCommand> queued_;
     bool capacity_staging_{};

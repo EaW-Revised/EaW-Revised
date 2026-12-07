@@ -6,7 +6,6 @@
 #include "eawr/net/galactic_adapter.hpp"
 #include "eawr/net/lobby_session.hpp"
 #include "eawr/net/match_chat_hub.hpp"
-#include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 #include "galactic_acceptance.hpp"
 #include "lan_diagnostics.hpp"
@@ -930,15 +929,6 @@ private:
         if (tick) {
             chat_->set_roles(galactic_chat_roles(options_.seats, tick));
             chat_->set_alliance(galactic_chat_alliance(options_.seats, *tick)); // the live relation, every completed tick
-            for (const auto& use : tick->debug_announcements) {
-                const auto* verb = galactic::find_debug_verb(use.verb);
-                if (!verb) continue;
-                for (net::PeerIndex peer = 0; peer < options_.seats.size(); ++peer)
-                    if (options_.seats[peer].seat == use.seat) {
-                        chat_->announce_cheat(peer, (std::uint64_t{1} << 63) | use.id, std::string(verb->name));
-                        break;
-                    }
-            }
         }
         if (chat_session_ != session_) {
             chat_->attach(*session_, now); // the new core's transport and handler; the old session's chat handler goes quiet

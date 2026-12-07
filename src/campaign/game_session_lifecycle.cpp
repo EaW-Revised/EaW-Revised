@@ -13,7 +13,6 @@
 #include "eawr/core/work_counters.hpp"
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/sim/galactic/victory.hpp"
-#include "eawr/sim/galactic/debug_console.hpp"
 
 #include <algorithm>
 #include <array>
@@ -127,7 +126,7 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
         return fail<void>("conflict setup must reserve its ID and the shared allocator boundary");
     record.tactical.seed = child_seed(impl_->world().setup().seed, record.id);
     // DC-4 #8372: a battle inside a campaign permits debug commands exactly when the galaxy's agreed setup does.
-    record.tactical.debug_permitted = galactic::debug_console_permitted(impl_->world().setup());
+    record.tactical.debug_permitted = impl_->world().setup().debug_commands;
     // ADR-020: final campaign entries derive control from the authoritative roster,
     // never a lobby option or a provider's preselected policy. Ordinary tactical
     // setups without campaign metadata keep their faction command model.
@@ -847,16 +846,6 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
             }
             out.battle_choice_responses.push_back({choice->conflict, command.key.seat,
                 out.diagnostics.size() == diagnostics_before ? std::string{} : out.diagnostics.back().message});
-        } else if (const auto* retreat = std::get_if<galactic::PendingBattleRetreat>(&command.payload)) {
-            // DEV-43 (#9634): the side withdraws from the open prompt. The gate is the one the prompt's view shows, decided from
-            // the agreed state at this tick on every peer; a refusal changes nothing and names its reason.
-            const auto offer = impl.admission && impl.admission->conflict.id == retreat->conflict
-                ? impl.pending_retreat_offer(impl.seat(command.key.seat))
-                : PendingRetreatOffer{false, PendingRetreatRefusal::not_pending, 0};
-            if (!offer.offered)
-                out.diagnostics.push_back(fail<void>(std::string("retreat is unavailable for this pending conflict: ")
-                    + to_string(offer.refusal)).error());
-            else if (auto done = execute_pending_retreat(command.key.seat, executor); !done) return done;
         } else if (const auto* accept = std::get_if<galactic::InvasionAccept>(&command.payload)) {
             bool summary_closed{};
             auto accepted = execute_invasion_accept(command.key.seat, accept->conflict, summary_closed);
@@ -1049,7 +1038,6 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 out.diagnostics.push_back(fail<void>("debug command refused: " + std::string(problem.empty() ? "no executor" : problem)).error());
             else {
                 impl.debug_used.record(command.key.tick, console->verb);
-                const auto diagnostics_before = out.diagnostics.size();
                 if (executor_row->route == DebugVerbRoute::campaign_effect) {
                     // DC-5 #8378: the trusted writers journal what applied; a replayed step takes it from that journal instead.
                     if (!impl.world().replaying_native_effects()) {
@@ -1063,9 +1051,6 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                     if (impl.scripts) galaxy_inputs.push_back(local);
                     else if (auto submitted = impl.world().submit(local); !submitted) out.diagnostics.push_back(submitted.error());
                 }
-                if (out.diagnostics.size() == diagnostics_before)
-                    out.debug_announcements.push_back({command.key.seat, impl.debug_used.count, console->verb,
-                        command.key.sequence, executor_row->route != DebugVerbRoute::campaign_effect});
             }
         } else {
             auto local = command; local.key.tick = impl.world().completed_tick();
@@ -1194,124 +1179,6 @@ core::Result<void> GameSession::step_child(StepContext& tick_context, const sim:
         if (auto returned = reconcile_child_return(tick_context, executor); !returned) return returned;
     }
     }
-    return core::Result<void>::success();
-}
-core::Result<void> GameSession::execute_pending_retreat(const galactic::SeatId seat, const sim::PartitionExecutor& executor) {
-    auto& impl = *impl_;
-    std::vector<sim::EntityId> roster;
-    PendingRetreatRules rules;
-    const auto* issuer = impl.seat(seat);
-    if (!impl.pending_retreat_offer(issuer, &roster, &rules).offered || !impl.admission)
-        return fail<void>("pending retreat is not available");
-    const auto conflict = impl.admission->conflict;
-    const auto player = issuer->player;
-    const auto opponent = player == conflict.invader ? conflict.defender : conflict.invader;
-    const bool space = conflict.layer == BattleLayer::space;
-    // WGT-36/43: one synchronized draw per eligible persistent unit, last to first. No battle exists, so the stream is the
-    // conflict's own (the child seed of the session seed and the conflict identity, the same derivation a battle starts from),
-    // advanced with the battle's word algorithm. Retreat-protection modifiers come from battle abilities and are none here.
-    auto actors = rules.actors;
-    for (auto& actor : actors) actor.live = std::find(roster.begin(), roster.end(), actor.id) != roster.end();
-    std::uint64_t stream = child_seed(impl.world().setup().seed, conflict.id);
-    auto attrition = tactical::retreat_attrition(actors, player, rules.attrition_factor, rules.protection, [&stream] {
-        stream += 0x9e3779b97f4a7c15ULL;
-        auto word = stream;
-        word = (word ^ (word >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-        word = (word ^ (word >> 27U)) * 0x94d049bb133111ebULL;
-        return static_cast<std::uint32_t>((word ^ (word >> 31U)) & 32767U);
-    });
-    if (!attrition) { impl.failure = attrition.error(); return core::Result<void>::failure(*impl.failure); }
-    const std::set<sim::EntityId> attrited(attrition.value().destroyed.begin(), attrition.value().destroyed.end());
-    // WR-47/77: a completed space retreat leaves behind, and destroys, the retreating side's deployed objects that are not in the
-    // retreat roster (an orbital station, a unit that cannot hyperspace); riders follow their carrier through the return's
-    // container closure and undeployed reserves are untouched. The land default (LC-77: every unit is safe, no attrition draw)
-    // destroys nothing; its specialized overrides stay unverified (U-LC-8, #1460).
-    const auto left_behind = [&](const ConflictForce& force) {
-        return space && force.owner == player && !force.destroy_after_tactical
-            && (force.role == ForceRole::deployed || force.role == ForceRole::escort || force.role == ForceRole::orbital)
-            && std::find(roster.begin(), roster.end(), force.id) == roster.end();
-    };
-    BattleResult result;
-    result.conflict = conflict.id; result.winner = opponent; result.retreat_player = player;
-    result.station_level = conflict.station_level;
-    // The planet's starbase stands in the battle as its station; the retreating owner's station is destroyed with the retreat
-    // (RP-09 / WR-51), whatever its force role, and the stored base is cleared by the return (WGM-57).
-    const auto station_of_player = [&](const ConflictForce& force) {
-        return space && conflict.station && force.id == conflict.station
-            && (force.owner == player || conflict.station_owner == player
-                || (!conflict.station_owner && conflict.defender == player));
-    };
-    for (const auto& force : conflict.forces) {
-        const bool station = station_of_player(force);
-        const bool lost = attrited.contains(force.id) || left_behind(force) || (station && !force.destroy_after_tactical);
-        ForceResult row; row.id = force.id;
-        row.disposition = force.destroy_after_tactical ? ForceDisposition::destroy_after_tactical
-            : lost ? ForceDisposition::destroyed : ForceDisposition::survived;
-        row.hero_defeated = force.hero && lost;
-        if (row.disposition == ForceDisposition::survived && force.owner == player) row.disposition = ForceDisposition::retreated;
-        if (station) result.station_level = 0;
-        if (force.id == conflict.superweapon && lost) { result.superweapon_destroyed = true; result.superweapon_killer = 0; }
-        result.forces.push_back(row);
-        if (lost && !force.destroy_after_tactical)
-            result.casualties.push_back({force.id, force.tactical_type ? force.tactical_type : force.type, force.type, force.owner, 0});
-    }
-    // A pending land invasion is withdrawn by the invader's orbit fleet (a space retreat result); the land defender leaves by
-    // the surface path (WGM-62). The return plan reads the layer, so the invader's plan reads the space one.
-    auto planned_conflict = conflict;
-    if (!space && player == conflict.invader) planned_conflict.layer = BattleLayer::space;
-    auto planned = plan_tactical_return(planned_conflict, std::move(result), *impl.world().snapshot());
-    if (!planned) { impl.failure = planned.error(); return core::Result<void>::failure(*impl.failure); }
-    auto final_result = planned.value().result;
-    if (impl.hero_resolver) for (std::size_t i = 0; i < conflict.forces.size(); ++i) {
-        if (!final_result.forces[i].hero_defeated) continue;
-        auto defeat = impl.hero_resolver(conflict, conflict.forces[i], final_result.forces[i], *impl.world().snapshot());
-        if (!defeat) { impl.failure = defeat.error(); return core::Result<void>::failure(*impl.failure); }
-        if (!defeat.value()) continue;
-        for (auto& companion : defeat.value()->companions) {
-            companion.dead = std::binary_search(planned.value().destroyed.begin(), planned.value().destroyed.end(), companion.id);
-            companion.deletion_pending = companion.dead;
-        }
-        auto scheduled = schedule_hero_defeat(*defeat.value(), executor);
-        if (!scheduled) { impl.failure = scheduled.error(); return core::Result<void>::failure(*impl.failure); }
-        planned.value().destroyed.insert(planned.value().destroyed.end(), scheduled.value().destroyed_companions.begin(), scheduled.value().destroyed_companions.end());
-    }
-    std::sort(planned.value().destroyed.begin(), planned.value().destroyed.end());
-    planned.value().destroyed.erase(std::unique(planned.value().destroyed.begin(), planned.value().destroyed.end()), planned.value().destroyed.end());
-    core::Result<void> reconciled = core::Result<void>::success();
-    if (impl.world().setup().control) {
-        const auto parties = resolve_conflict_parties(nullptr, {.admitted = &conflict});
-        const auto station_level = conflict.layer != BattleLayer::land && !conflict.station ? 0 : final_result.station_level;
-        auto returned = build_control_battle_return(conflict, final_result, parties, station_level);
-        for (std::size_t i = 0; i < conflict.forces.size(); ++i) {
-            const auto disposition = final_result.forces[i].disposition;
-            if (disposition == ForceDisposition::destroyed || disposition == ForceDisposition::destroy_after_tactical
-                || disposition == ForceDisposition::despawned) returned.destroyed.push_back(conflict.forces[i].id);
-        }
-        reconciled = impl.world().apply_control_battle(returned);
-    }
-    if (reconciled) reconciled = apply_tactical_return(impl.world(), planned_conflict, planned.value(), impl.return_state, executor);
-    if (reconciled && impl.services(conflict).apply) reconciled = impl.services(conflict).apply(impl.world(), conflict, final_result);
-    if (reconciled) reconciled = impl.world().finish_native_invasion(conflict.id, final_result.winner);
-    if (!reconciled) { impl.failure = reconciled.error(); return core::Result<void>::failure(*impl.failure); }
-    if (auto noticed = impl.battle_story(conflict.planet, conflict.layer, final_result.winner, player); !noticed) {
-        impl.failure = noticed.error(); return core::Result<void>::failure(*impl.failure);
-    }
-    if (auto noticed = impl.battle_notice(GalacticAiBattleKind::returned, conflict, &final_result); !noticed) {
-        impl.failure = noticed.error(); return core::Result<void>::failure(*impl.failure);
-    }
-    impl.latest_result = final_result; impl.latest_context = conflict;
-    impl.return_state.structure_markers = conflict.structure_markers;
-    // The prompt is decided and nothing was fought: release the pause the pending conflict held and close its state, as the
-    // end of select_pending_battle does for an auto-resolved conflict.
-    impl.ended.insert(conflict.id);
-    if (impl.conflict_pause) {
-        auto resumed = impl.world().adjust_conflict_pause(false);
-        if (!resumed) { impl.failure = resumed.error(); return core::Result<void>::failure(*impl.failure); }
-        impl.conflict_pause = false;
-    }
-    impl.entry_fallback.erase(conflict.id);
-    impl.admission.reset(); impl.zoom_released = 0; impl.votes.clear(); impl.vote_started.reset(); impl.withdrawing_player = 0;
-    impl.refresh_system_hold();
     return core::Result<void>::success();
 }
 core::Result<void> GameSession::reconcile_child_return(StepContext& tick_context, const sim::PartitionExecutor& executor) {
@@ -1706,13 +1573,6 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
     out.galaxy_work = stepped.value().work;
     out.state_sha256 = std::move(stepped.value().state_sha256);
     out.state_hash = std::move(stepped.value().state_hash);
-    const auto& events = stepped.value().snapshot->events();
-    std::erase_if(out.debug_announcements, [&](const auto& notice) {
-        return notice.world_effect && std::any_of(events.begin(), events.end(), [&](const auto& event) {
-            return event.kind == galactic::GalacticEventKind::command_rejected
-                && event.producer == notice.seat && event.sequence == notice.sequence;
-        });
-    });
     for (const auto& event : stepped.value().snapshot->events())
         if (event.kind == galactic::GalacticEventKind::save_requested || event.kind == galactic::GalacticEventKind::save_rejected)
             out.save_events.push_back(event);

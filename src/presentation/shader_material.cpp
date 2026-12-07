@@ -102,12 +102,12 @@ const runtime::ReflectedInterface& interface_port(const runtime::StageArtifact& 
     require(interpolation == port.interpolation && found->centroid == port.centroid, "interpolation disagrees with reflection");
     return *found;
 }
-std::string vertex_input(const runtime::ReflectedInterface& item, const lower::Port& port, std::uint32_t& semantics) {
+std::string vertex_input(const runtime::ReflectedInterface& item, const lower::Port& port, bool& extended) {
     const auto type = port.type;
     require(item.source.availability == runtime::AssociationAvailability::public_backend_metadata
         && item.source.semantic.has_value(), "vertex input lacks a qualified source semantic association", diagnostic_codes::semantic);
     const auto& semantic = *item.source.semantic;
-    if (port.read_mask && semantic.usage < 16U && semantic.index < 2U) semantics |= vertex_semantic_bit(semantic.usage, semantic.index);
+    if (port.read_mask && semantic.usage != 0U && (semantic.usage != 5U || semantic.index != 0U)) extended = true;
     require(semantic.index == 0U || (semantic.usage == 5U && semantic.index == 1U), "unsupported vertex semantic index", diagnostic_codes::semantic);
     require(type.scalar == lower::Scalar::floating, "unsupported vertex input scalar");
     const auto vector = [&](const std::string& value, std::uint32_t components) {
@@ -316,7 +316,7 @@ std::string alpha_epilogue(const RenderVariant& variant, const std::string& loca
     return out;
 }
 void reconcile_ports(const runtime::StageArtifact& artifact, const lower::LoweredStage& stage,
-    std::string& declarations, std::string& body, bool vertex, std::uint32_t& semantics, const RenderVariant& variant,
+    std::string& declarations, std::string& body, bool vertex, bool& extended, const RenderVariant& variant,
     const LinkWidths& widths) {
     std::string arguments;
     bool position{}, color{};
@@ -335,7 +335,7 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
                 : LinkKey{port.layout.location.value_or(0U), port.layout.component.value_or(0U)};
             require(locations.emplace(port.direction, std::optional<std::uint32_t>(key.first), key.second).second,
                 "duplicate stage port location");
-            if (vertex && input) body += " = " + vertex_input(reflected, port, semantics);
+            if (vertex && input) body += " = " + vertex_input(reflected, port, extended);
             else if (vertex || input) {
                 const auto name = varying(artifact, port);
                 const auto found = widths.find(link_key(artifact, port));
@@ -471,12 +471,9 @@ std::string sampler_hints(const assets::EffectView& effect, const shader_binding
     const auto min = *minimum;
     const auto mip = *mipmap;
     const auto text = [&](Field field) { return std::string(field_name(field)) + "=" + literal_text(value(field)); };
-    // ANISOTROPIC minification with a linear or anisotropic magnification and an anisotropic or linear mip selection is the
-    // viewer's anisotropic sampling (its level is the viewport render profile's, as for the hand adapters); the effect's own
-    // MaxAnisotropy is that profile's job. The original hands the effect's sampler states to the Direct3D 9 device unchanged,
-    // and the viewer's anisotropic sampling magnifies linearly whichever of the two the effect names.
-    const bool anisotropic = min == Filter::anisotropic
-        && (value(Field::mag_filter) == Literal{Filter::anisotropic} || value(Field::mag_filter) == Literal{Filter::linear})
+    // ANISOTROPIC minification, magnification and mip selection is the viewer's anisotropic sampling (its level is the
+    // viewport render profile's, as for the hand adapters); the effect's own MaxAnisotropy is that profile's job.
+    const bool anisotropic = min == Filter::anisotropic && value(Field::mag_filter) == Literal{Filter::anisotropic}
         && (mip == Filter::anisotropic || mip == Filter::linear);
     require(anisotropic || (value(Field::min_filter) == value(Field::mag_filter) && (min == Filter::point || min == Filter::linear)
         && (mip == Filter::none || mip == Filter::linear)), "sampler filtering is not representable: " + text(Field::min_filter) + ","
@@ -488,12 +485,6 @@ std::string sampler_hints(const assets::EffectView& effect, const shader_binding
     if (anisotropic) return std::string("filter_linear_mipmap_anisotropic") + (u == Address::wrap ? ", repeat_enable" : ", repeat_disable");
     return std::string(min == Filter::point ? "filter_nearest" : "filter_linear")
         + (mip == Filter::none ? "" : "_mipmap") + (u == Address::wrap ? ", repeat_enable" : ", repeat_disable");
-}
-// Whether the effect parameter at `index` is the engine-fed team colour (see Program::colorization).
-bool is_colorization(const assets::EffectView& effect, std::size_t index) {
-    if (index >= effect.parameters.size() || effect.parameters[index].value >= effect.values.size()) return false;
-    const auto& value = effect.values[effect.parameters[index].value];
-    return value.type < effect.types.size() && effect.types[value.type].name == colorization_parameter;
 }
 Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& program,
     const runtime::StageArtifact& artifact, const lower::LoweredStage& lowered,
@@ -622,12 +613,9 @@ Stage uniforms(const assets::EffectView& effect, const assets::EffectProgram& pr
                 || input == E::sun_object_direction || input == E::light_scale || input == E::distance_fade
                 || input == E::skin_palette;
         };
-        // The team colour differs per entity, so what reads it is written per instance, never into the shared material.
         const bool per_instance = binding->binding.update == shader_bindings::UpdateDomain::instance
             || std::any_of(binding->operand.parameters.begin(), binding->operand.parameters.end(),
-                [&](const auto& item) {
-                    return item.engine_input ? instance_engine(*item.engine_input) : is_colorization(effect, item.parameter);
-                });
+                [&](const auto& item) { return item.engine_input && instance_engine(*item.engine_input); });
         auto& values = per_instance ? output.instance_defaults : material.bindings;
         require(!per_instance || values.size() < 16U, "instance uniform slot budget exceeded", diagnostic_codes::limit);
         declarations += std::string(per_instance ? "instance uniform " : "uniform ") + type_name(uniform.type) + " "
@@ -721,12 +709,11 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
             const auto& type = effect.types[value.type];
             out.parameters.push_back({index, std::string(type.name), {type.kind, type.value_class,
                 type.rows, type.columns, std::max(1U, type.array_count)}});
-            if (is_colorization(effect, index)) out.colorization = index;
         }
         const auto build = [&](const RenderVariant& chosen, MaterialDescription& material) {
             auto text = declarations; std::string vertex_body, fragment_body;
-            reconcile_ports(vertex, vs.value(), text, vertex_body, true, out.vertex_semantics, chosen, widths);
-            reconcile_ports(fragment, fs.value(), text, fragment_body, false, out.vertex_semantics, chosen, widths);
+            reconcile_ports(vertex, vs.value(), text, vertex_body, true, out.extended_vertex_inputs, chosen, widths);
+            reconcile_ports(fragment, fs.value(), text, fragment_body, false, out.extended_vertex_inputs, chosen, widths);
             // The mesh upload swaps winding, and native clip positions apply the
             // target Y correction. Baseline source CCW culling therefore maps to
             // Godot front culling rather than its implicit back-cull default.
@@ -735,7 +722,6 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
                 + vs.value().function_source + fs.value().function_source
                 + "void vertex() {\n" + vertex_body + "}\nvoid fragment() {\n" + fragment_body + "}\n";
             require(material.program.size() <= limits.source_bytes, "assembled material exceeds source byte budget");
-            material.authored_binormals = (out.vertex_semantics & vertex_semantic_bit(usage_binormal, 0U)) != 0U;
         };
         build(variant, out.material);
         if (blend_state) {
@@ -750,14 +736,6 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
     } catch (const Failure& failure) {
         return Result<Program>::failure(shader_detail::diagnostic(effect.source, failure.code, failure.message, 0U));
     }
-}
-std::string vertex_semantic_names(const std::uint32_t mask) {
-    static constexpr std::array<std::string_view, 16U> names{"POSITION", "BLENDWEIGHT", "BLENDINDICES", "NORMAL", "PSIZE",
-        "TEXCOORD", "TANGENT", "BINORMAL", "TESSFACTOR", "POSITIONT", "COLOR", "FOG", "DEPTH", "SAMPLE", "?14", "?15"};
-    std::string out;
-    for (std::uint32_t usage = 0U; usage < 16U; ++usage) for (std::uint32_t index = 0U; index < 2U; ++index)
-        if (mask & vertex_semantic_bit(usage, index)) out += (out.empty() ? "" : " ") + std::string(names[usage]) + std::to_string(index);
-    return out;
 }
 Instance make_instance(const Program& program) {
     return {program.material, shader_evaluation::make_output(program.vertex.updates),

@@ -89,9 +89,6 @@ struct MaterialDescription final {
     std::string technique;
     std::string pass_name;
     std::vector<MaterialBinding> bindings;
-    // The program reads the authored binormal: the mesh upload carries it in CUSTOM0 as coefficients of the
-    // tangent frame (legacy/family.hpp). A legacy family declares this itself; a translated program sets it here.
-    bool authored_binormals{};
 };
 
 struct PresentationTransform final {

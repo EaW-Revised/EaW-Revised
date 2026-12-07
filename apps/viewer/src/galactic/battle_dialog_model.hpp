@@ -1,7 +1,6 @@
 #pragma once
 
 #include "eawr/data/retail_values.hpp"
-#include "eawr/campaign/pending_retreat.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 
 #include <array>
@@ -150,8 +149,6 @@ struct BattleDialogView {
     // view only: no buttons, no answer, nothing reaches the simulation.
     bool passive{};
     bool local_invader{}; // the local player attacks: sides[1] is local (WGUI-176 left graph)
-    campaign::PendingRetreatOffer pending_retreat;
-    std::string pending_retreat_source;
     std::string refusal;
     // #8802: the reason each prompt button does nothing (none while it works), from the same publication that gates it.
     BattleClickRefusal fight_refusal{}, auto_refusal{};
@@ -240,35 +237,6 @@ inline bool battle_join_enabled(const BattleDialogView& view, bool submitted) {
 inline bool battle_auto_enabled(const BattleDialogView& view, bool submitted) {
     return view.involved && view.phase == BattleDialogPhase::choice
         && view.choice_ready && view.auto_allowed && !submitted;
-}
-
-[[nodiscard]] inline std::string_view pending_retreat_text_key(campaign::PendingRetreatRefusal reason) {
-    using R = campaign::PendingRetreatRefusal;
-    switch (reason) {
-    case R::none: return "TEXT_EAWR_PENDING_RETREAT_TIP";
-    case R::enemy_interdict: return "TEXT_EAWR_PENDING_RETREAT_INTERDICT";
-    case R::own_prevention: return "TEXT_EAWR_PENDING_RETREAT_PREVENTION";
-    case R::faction: return "TEXT_EAWR_PENDING_RETREAT_FACTION";
-    case R::tutorial: return "TEXT_EAWR_PENDING_RETREAT_TUTORIAL";
-    case R::superweapon: return "TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON";
-    case R::nothing_to_retreat: return "TEXT_EAWR_PENDING_RETREAT_EMPTY";
-    case R::already_chose: return "TEXT_EAWR_PENDING_RETREAT_CHOSEN";
-    case R::not_pending: return "TEXT_EAWR_PENDING_RETREAT_NOT_PENDING";
-    case R::not_a_side: return "TEXT_EAWR_PENDING_RETREAT_NOT_SIDE";
-    case R::unavailable: return "TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE";
-    }
-    return "TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE";
-}
-inline bool pending_retreat_enabled(const BattleDialogView& view, bool submitted) {
-    return view.phase == BattleDialogPhase::choice && !view.join && view.involved && !view.passive
-        && view.pending_retreat.offered && !submitted;
-}
-inline std::string pending_retreat_tooltip(const BattleDialogView& view,
-    const std::function<std::string(std::string_view)>& text) {
-    auto result = text(pending_retreat_text_key(view.pending_retreat.refusal));
-    if (view.pending_retreat.refusal == campaign::PendingRetreatRefusal::enemy_interdict && !view.pending_retreat_source.empty())
-        result += " " + view.pending_retreat_source;
-    return result;
 }
 
 // Latch only accepted dispatches; a click-time refusal permits an immediate retry.

@@ -33,7 +33,6 @@ target_compile_features(lighting_constants_scan PRIVATE cxx_std_20)
 eawr_target_project_warnings(lighting_constants_scan)
 
 find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-add_test(NAME light_scale_wiring COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_light_scale_wiring.py")
 add_test(
     NAME lighting_constants_contracts
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_lighting_constants.py"

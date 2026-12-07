@@ -101,7 +101,6 @@ constexpr double default_wait_seconds = 60.0;
            << ", \"connections_open\": " << (shot.connections_open ? "true" : "false")
            << ", \"options_open\": " << (shot.options_open ? "true" : "false")
            << ", \"credits\": " << shot.credits << ", \"credits_custom\": " << (shot.credits_custom ? "true" : "false")
-           << ", \"cheats_permitted\": " << (shot.cheats_permitted ? "true" : "false")
            << ", \"credits_min\": " << shot.credits_min << ", \"credits_max\": " << shot.credits_max
            << ", \"credits_position\": " << shot.credits_position << ", \"credits_caption\": " << json(shot.credits_caption)
            << ", \"credits_enabled\": " << (shot.credits_enabled ? "true" : "false")

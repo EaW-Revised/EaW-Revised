@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include <optional>
 #include <string>
 #include "eawr/presentation/renderer.hpp"
@@ -10,7 +9,7 @@
 #include "eawr/presentation/shader_techniques.hpp"
 
 namespace eawr::presentation::shader_material {
-inline constexpr std::uint32_t policy_version = 10U;
+inline constexpr std::uint32_t policy_version = 9U;
 namespace diagnostic_codes {
 inline constexpr std::string_view interface_mismatch = "EAWR-SHADER-MATERIAL-0001";
 inline constexpr std::string_view semantic = "EAWR-SHADER-MATERIAL-0002";
@@ -47,18 +46,11 @@ struct ParameterRecipe final {
 // Owned CPU program. Retains neither borrowed effect bytes nor compiler handles.
 struct Program final {
     MaterialDescription material;
-    // Every vertex semantic the stages actually read, one bit per (usage, index): bit usage for index 0 and bit
-    // 16 + usage for index 1. Position and the first UV set are carried by every mesh; normal, tangent and binormal
-    // by the shared upload (the binormal in CUSTOM0, material.authored_binormals). Colour and the second UV set are
-    // not qualified yet: shader_material_route's provider_refusal turns them into a refusal.
-    std::uint32_t vertex_semantics{};
+    // Actually read authored vectors/colour/secondary UV require a renderer
+    // payload whose precision and skin transforms are qualified separately.
+    bool extended_vertex_inputs{};
     Stage vertex, fragment;
     std::vector<ParameterRecipe> parameters;
-    // The effect parameter index of the engine-fed team colour (the parameter named `colorization_parameter` that an
-    // update plan reads), when there is one. Every uniform that depends on it is a per-instance uniform: the colour
-    // is a per-entity input (shader-evaluation.md: team colour is a material parameter override), supplied to
-    // Surface::update; an entity without one keeps the authored value or the effect's own declared default.
-    std::optional<std::size_t> colorization;
     std::vector<Texture> textures;
     std::vector<MaterialBinding> instance_defaults;
     // AlphaBlendEnable set by an effect parameter: material is the blend-off material, blend_on_* the blend-on one (same
@@ -68,24 +60,6 @@ struct Program final {
     std::string blend_on_program;
     std::size_t retained_bytes{};
 };
-// The D3D vertex-element usages the semantic mask names (D3DDECLUSAGE values).
-inline constexpr std::uint32_t usage_position = 0U, usage_normal = 3U, usage_texcoord = 5U, usage_tangent = 6U,
-    usage_binormal = 7U, usage_color = 10U;
-[[nodiscard]] constexpr std::uint32_t vertex_semantic_bit(const std::uint32_t usage, const std::uint32_t index) noexcept {
-    return 1U << (usage + (index ? 16U : 0U));
-}
-// What the renderer carries for a native material today: position, UV set 0, normal, tangent, binormal and colour 0 (the
-// shared upload's packed colour channel; S-34).
-inline constexpr std::uint32_t carried_vertex_semantics = vertex_semantic_bit(usage_position, 0U)
-    | vertex_semantic_bit(usage_texcoord, 0U) | vertex_semantic_bit(usage_normal, 0U)
-    | vertex_semantic_bit(usage_tangent, 0U) | vertex_semantic_bit(usage_binormal, 0U)
-    | vertex_semantic_bit(usage_color, 0U);
-// "NORMAL0 TANGENT0 ..." for reports and refusal text.
-[[nodiscard]] std::string vertex_semantic_names(std::uint32_t mask);
-
-// The effect parameter the engine overrides per entity with the owner's colour (name match, no effect-name list).
-inline constexpr std::string_view colorization_parameter = "Colorization";
-
 struct Limits final {
     std::size_t source_bytes{1024U * 1024U}, ports{256U}, uniforms{4096U};
 };

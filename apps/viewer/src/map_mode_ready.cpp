@@ -25,7 +25,6 @@
 #include "model_cache_budget.hpp"
 #include "no_fog_option.hpp"
 #include "render_thread_notice.hpp"
-#include "viewer_light_scale.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
 
@@ -511,8 +510,6 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         state.live_options.tactical_production = false;
         state.live_options.player = state.options.borrowed_player;
         state.live_options.view_only = state.options.borrowed_view_only;
-        // A GC spectator sees the whole battle without changing the borrowed simulation's fog.
-        if (state.options.borrowed_view_only) state.live_options.reveal = true;
         state.live_options.begin_barrier = false;
     }
     // #2927: a player's view paces the battle at the saved tactical speed unless a flag chose one.
@@ -1048,8 +1045,7 @@ struct MapMode::State::ReadyLoad final {
             // The chat window shows lines in the match's own content (its dialog, fonts, colours), so it takes the mounted filesystem:
             // handed over before this step it held none and never built (owner 12-03, skirmish MP). It builds nothing until the
             // match's chat hub exists.
-            // DC-7 #8374: a watched replay shows the cheat announcements in the same window (its hub is local-only).
-            if ((state.options.setup && state.options.lan) || !state.options.replay_input.empty()) EawrMatchChat::ensure(state.filesystem, {});
+            if (state.options.setup && state.options.lan) EawrMatchChat::ensure(state.filesystem, {});
             context.model_load = std::make_unique<scene::VfsAssetCache::ModelLoadScope>(*state.filesystem);
             // Bound the strong cache from the first decode instead of only at the end of load. A galactic battle load
             // keeps the cache unbounded: the call is ignored while the load scope above is open.
@@ -1191,7 +1187,6 @@ struct MapMode::State::ReadyLoad final {
             } else {
                 state.renderer->set_distance_fog(std::nullopt); // a default environment has no fog (never the last scene's)
             }
-            lighting::apply_light_scale(state.environment, viewer_light_scale(*state.filesystem));
             if (state.policy != lighting::Policy::off) {
                 // Set before any upload so legacy materials compile in the
                 // shadow-receiving variant; the shadow distance is refined once the

@@ -46,13 +46,6 @@ struct HistoryView {
 [[nodiscard]] HistoryView history_view(const HistoryFacts&, HistoryMetric);
 [[nodiscard]] std::optional<HistoryFacts> published_history(const sim::galactic::GalacticSnapshot&,
     const GalaxySnapshotStub&);
-void resolve_history_colours(HistoryFacts&, const std::function<std::optional<Rgb>(std::uint32_t)>&);
-// WGUI-187: preserve published metadata unless a local player and the option or tutorial enable resolution.
-inline void apply_history_colours(std::optional<HistoryFacts>& facts, bool has_content, std::uint32_t local_player,
-    bool simplified, bool tutorial, const std::function<std::optional<Rgb>(std::uint32_t)>& resolve) {
-    if (facts && has_content && local_player && (simplified || tutorial) && resolve)
-        resolve_history_colours(*facts, resolve);
-}
 struct TreeSlot {
     std::string control;
     ReferenceIcon type;

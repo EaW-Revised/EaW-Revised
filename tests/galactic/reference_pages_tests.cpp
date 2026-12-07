@@ -332,32 +332,6 @@ void history() {
     const auto economy = page::history_view(facts, page::HistoryMetric::economy);
     require(economy.available && economy.maximum == 200 && economy.lines.size() == 1, "MP suppresses lines without changing global scale");
     require(economy.end_cycle == 4 && economy.middle_cycle == 2, "fiscal labels use max frame plus one");
-    auto recoloured = facts;
-    page::resolve_history_colours(recoloured, [](std::uint32_t player) -> std::optional<page::Rgb> {
-        if (player == 7) return page::Rgb{0, 0, 1};
-        return std::nullopt;
-    });
-    require(recoloured.factions[0].colour.b == 1 && recoloured.factions[1].colour.g == 1
-        && facts.factions[0].colour.r == 1, "history uses resolved colours and retains unknown colours and original facts");
-    // Exercise the same gate used by the widget, including tutorial and missing data.
-    const auto resolve = [](std::uint32_t player) -> std::optional<page::Rgb> {
-        return player == 7 ? std::optional(page::Rgb{0, 0, 1}) : std::nullopt;
-    };
-    const auto check_gate = [&](bool content, std::uint32_t local, bool option, bool tutorial, bool changed) {
-        std::optional<page::HistoryFacts> published = facts;
-        page::apply_history_colours(published, content, local, option, tutorial, resolve);
-        const auto chart = page::history_view(*published, page::HistoryMetric::economy);
-        require(chart.lines[0].colour.b == (changed ? 1 : 0) && published->factions[1].colour.g == 1,
-            "history gate changes only resolved chart colours");
-    };
-    check_gate(true, 7, true, false, true);
-    check_gate(true, 7, false, true, true);
-    check_gate(true, 7, false, false, false);
-    check_gate(true, 0, true, true, false);
-    check_gate(false, 7, true, true, false);
-    std::optional<page::HistoryFacts> no_resolver = facts;
-    page::apply_history_colours(no_resolver, true, 7, true, false, {});
-    require(no_resolver->factions[0].colour.r == 1, "missing resolver preserves published colour");
     require(std::abs(economy.lines[0].points[0][0]-1.0/3) < .00001 && economy.lines[0].points[1][1] == .2, "common archive frame domain and metric scaling");
     const auto military = page::history_view(facts, page::HistoryMetric::military);
     require(military.maximum == 40 && military.lines[0].points[1][1] == .2, "military uses its own maximum");
@@ -379,32 +353,6 @@ void history() {
     require(published.available && published.lines.size() == 1 && published.maximum == 200
         && published.end_cycle == 4 && std::abs(published.lines[0].points[0][0]-1.0/3) < .00001,
         "authorized local line uses published global frame domain and maximum without foreign samples");
-    // The widget starts with published metadata, omitting archive lines without a metadata player.
-    archives[9] = archives[8];
-    const std::array<sim::PlayerId, 3> all_players{7, 8, 9};
-    auto history = std::make_shared<const sim::HistorySnapshot>(sim::publish_history(archives, all_players, 9, 30, 7, false));
-    sim::SharedSnapshotSections sections; sections.history = history;
-    sim::GalacticSnapshot snapshot(1, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-        0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, sections, 7);
-    page::GalaxySnapshotStub metadata;
-    metadata.players = {{7, "Local", {10, 20, 30, 255}}, {8, "Other", {40, 50, 60, 255}}};
-    auto from_publication = page::published_history(snapshot, metadata);
-    require(from_publication && from_publication->factions.size() == 2,
-        "history omits an archive player with missing metadata");
-    const auto original = page::history_view(*from_publication, page::HistoryMetric::economy);
-    page::apply_history_colours(from_publication, true, 7, false, false, {});
-    const auto unchanged = page::history_view(*from_publication, page::HistoryMetric::economy);
-    require(original.lines.size() == 2 && unchanged.lines.size() == 2
-        && unchanged.lines[0].colour.r == 10.F / 255.F && unchanged.lines[1].colour.g == 50.F / 255.F,
-        "option off preserves the published metadata colours in chart output");
-    page::apply_history_colours(from_publication, true, 7, true, false,
-        [](std::uint32_t id) -> std::optional<page::Rgb> {
-            return id == 7 ? std::optional(page::Rgb{0, 0, 1}) : std::nullopt;
-        });
-    const auto resolved = page::history_view(*from_publication, page::HistoryMetric::economy);
-    require(resolved.lines[0].colour.b == 1 && resolved.lines[1].colour.g == 50.F / 255.F,
-        "resolved chart line changes and an unresolved player keeps published metadata colour");
     require(page::history_view(facts, page::HistoryMetric::military).maximum == 40
         && page::history_view(facts, page::HistoryMetric::planets).maximum == 9,
         "published military and planetary-object scales remain global");

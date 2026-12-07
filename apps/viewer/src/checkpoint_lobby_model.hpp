@@ -323,9 +323,14 @@ inline std::vector<sim::galactic::MpRosterPlayer> checkpoint_join_choices(const 
 // #6178: `current` is indexed by place in the room as it was (`previous_peers`, the lobby peer at each place), and the result by place
 // in the room as it is (`room_peers`). A kept assignment follows its PEER, so when a middle guest leaves, the guest behind keeps its
 // own saved seat instead of inheriting the one at the place it moved into.
+// #9796: the save's own record of who held each saved seat (SavedSeatNames, from the save's seating record) seats a returning player on
+// their old seat: a peer that holds no kept assignment and whose lobby name (`room_names`, by place in `room_peers`) equals a saved
+// seat's name takes that seat first, whatever its place in the room; every other peer takes the first free saved seat as before.
+using SavedSeatNames = std::vector<std::pair<sim::SeatId, std::string>>;
 inline std::vector<net::SetupSeat> reconcile_checkpoint_bindings(const sim::galactic::MpRoster& roster,
     const std::vector<net::SetupSeat>& current, const std::vector<net::PeerIndex>& previous_peers,
-    const std::vector<net::PeerIndex>& room_peers) {
+    const std::vector<net::PeerIndex>& room_peers, const std::vector<std::string>& room_names = {},
+    const SavedSeatNames& saved_names = {}) {
     const auto humans = checkpoint_humans(roster);
     // The active saved humans first, then the departed ones (#7876): a peer takes a free active seat before a departed one.
     auto mappable = humans;
@@ -350,6 +355,18 @@ inline std::vector<net::SetupSeat> reconcile_checkpoint_bindings(const sim::gala
             result[peer].seat = current[place].seat; result[peer].player = current[place].player; kept[peer] = true;
         }
     }
+    // A returning player first: the saved seat that carries the player's name, if nobody holds it yet (active seats before departed ones).
+    for (std::size_t peer = 0; peer < room_seats && peer < room_names.size(); ++peer) {
+        if (kept[peer] || room_names[peer].empty()) continue;
+        for (std::size_t j = 0; j < mappable.size(); ++j) {
+            if (taken[j]) continue;
+            const auto named = std::find_if(saved_names.begin(), saved_names.end(), [&](const auto& row) {
+                return row.first == mappable[j].seat_id && row.second == room_names[peer]; });
+            if (named == saved_names.end()) continue;
+            taken[j] = true; result[peer].seat = mappable[j].seat_id; result[peer].player = mappable[j].player; kept[peer] = true;
+            break;
+        }
+    }
     const sim::galactic::PlayerId join_default = humans.empty() ? sim::galactic::PlayerId{} : humans.front().player;
     for (std::size_t peer = 0; peer < room_seats; ++peer) {
         if (kept[peer]) continue;
@@ -363,6 +380,46 @@ inline std::vector<net::SetupSeat> reconcile_checkpoint_bindings(const sim::gala
         const bool was_join = before != previous_peers.end() && place < current.size() && current[place].seat.value == 0
             && current[place].player != 0 && listed(current[place].player);
         result[peer].player = was_join ? current[place].player : join_default;
+    }
+    return result;
+}
+// #9796: a seat assignment that does not fit the save never refuses the load. Whatever the host (or a changed room) left behind (a saved
+// seat two players hold, a seat that is not a saved human seat, a faction the save cannot take a joiner on, a missing or surplus
+// entry) is fitted again: every valid entry stays with its peer, every other peer takes the first saved seat nobody holds (active seats
+// before departed ones) and, when none is free, joins the first saved human's faction. `joins` are the factions a human may join
+// (checkpoint_join_choices). Deterministic; a fitting assignment comes back unchanged.
+inline std::vector<net::SetupSeat> normalize_checkpoint_bindings(const sim::galactic::MpRoster& roster,
+    const std::vector<net::SetupSeat>& requested, const std::size_t room_seats,
+    const std::vector<sim::galactic::MpRosterPlayer>& joins) {
+    const auto humans = checkpoint_humans(roster);
+    auto mappable = humans;
+    for (const auto& seat : checkpoint_departed(roster)) mappable.push_back(seat);
+    std::vector<net::SetupSeat> result(room_seats);
+    std::vector<bool> taken(mappable.size(), false), fits(room_seats, false);
+    for (std::size_t peer = 0; peer < room_seats; ++peer) {
+        result[peer].peer = static_cast<net::PeerIndex>(peer);
+        if (peer >= requested.size()) continue;
+        const auto& ask = requested[peer];
+        if (ask.seat.value == 0) {
+            if (std::any_of(joins.begin(), joins.end(), [&](const auto& join) { return join.player == ask.player; })) {
+                result[peer].player = ask.player; fits[peer] = true;
+            }
+            continue;
+        }
+        for (std::size_t j = 0; j < mappable.size(); ++j)
+            if (!taken[j] && mappable[j].seat_id == ask.seat && mappable[j].player == ask.player) {
+                taken[j] = true; result[peer].seat = ask.seat; result[peer].player = ask.player; fits[peer] = true; break;
+            }
+    }
+    const sim::galactic::PlayerId join_default = !humans.empty() ? humans.front().player
+        : !joins.empty() ? joins.front().player : !roster.players.empty() ? roster.players.front().player : sim::galactic::PlayerId{};
+    for (std::size_t peer = 0; peer < room_seats; ++peer) {
+        if (fits[peer]) continue;
+        const auto free = std::find(taken.begin(), taken.end(), false);
+        if (free != taken.end()) {
+            const auto j = static_cast<std::size_t>(free - taken.begin());
+            *free = true; result[peer].seat = mappable[j].seat_id; result[peer].player = mappable[j].player;
+        } else { result[peer].seat = sim::SeatId{}; result[peer].player = join_default; }
     }
     return result;
 }

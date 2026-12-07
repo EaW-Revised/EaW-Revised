@@ -251,17 +251,6 @@ void payloads() {
     const galactic::CommandPayload leave = galactic::SeatLeave{};
     const galactic::CommandPayload rejoin = galactic::SeatRejoin{};
     const galactic::CommandPayload role = galactic::JoinBattleSide{99, galactic::BattleJoinSide::second};
-    const galactic::CommandPayload retreat = galactic::PendingBattleRetreat{99};
-    expect(galactic::layer_of(retreat) == CommandLayer::session
-            && galactic::opcode_of(retreat) == galactic::session_opcodes::pending_battle_retreat
-            && galactic::decode_payload(CommandLayer::session, galactic::opcode_of(retreat), galactic::encode_payload(retreat)) == retreat,
-        "pending battle retreat round trips as a session command");
-    auto invalid_retreat = galactic::encode_payload(retreat);
-    invalid_retreat.push_back(0);
-    expect(!galactic::decode_payload(CommandLayer::session, galactic::session_opcodes::pending_battle_retreat, invalid_retreat),
-        "pending battle retreat rejects trailing bytes");
-    expect(!galactic::decode_payload(CommandLayer::session, galactic::session_opcodes::pending_battle_retreat,
-        galactic::encode_payload(galactic::PendingBattleRetreat{})), "pending battle retreat rejects a zero conflict");
     // Stay on the galaxy rides the same session opcode (14) as a side: its wire byte is the enum value, no format change.
     const galactic::CommandPayload stay = galactic::JoinBattleSide{99, galactic::BattleJoinSide::stay_out};
     expect(galactic::layer_of(stay) == CommandLayer::session && galactic::opcode_of(stay) == galactic::session_opcodes::battle_join_side

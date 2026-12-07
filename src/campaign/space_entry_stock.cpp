@@ -1516,17 +1516,6 @@ core::Result<void> StockSpaceEntry::bind_game(GameSession& game) const {
     game.set_hero_defeat_resolver(impl_->returning.hero);
     return impl_->returning.bind_game(game);
 }
-core::Result<PendingRetreatRules> StockSpaceEntry::pending_retreat(const ConflictRecord& record) const {
-    // Ability data does not depend on the map: prefer the planet's own prepared map, else any prepared one. Without prepared
-    // tables an INTERDICT could not be ruled out, so the retreat is refused rather than offered blind.
-    const units::UnitTables* tables{};
-    if (const auto planet = impl_->planet_maps.find(record.planet); planet != impl_->planet_maps.end())
-        if (const auto map = impl_->maps.find(planet->second); map != impl_->maps.end() && map->second.tables) tables = map->second.tables.get();
-    if (!tables) for (const auto& [name, map] : impl_->maps) { (void)name; if (map.tables) { tables = map.tables.get(); break; } }
-    if (!tables) return fail<PendingRetreatRules>("no prepared unit tables to read retreat prevention from");
-    if (!impl_->returning.pending_retreat) return fail<PendingRetreatRules>("retreat rules are not prepared");
-    return impl_->returning.pending_retreat(record, *tables);
-}
 core::Result<std::optional<RecordedAdmission>> StockSpaceEntry::corruption_mission(const gc::GalacticSnapshot& snapshot,
     const gc::LiveCorruptionMission& mission, const gc::CorruptionChoice& choice, const sim::EntityId first_free) const {
     using R = core::Result<std::optional<RecordedAdmission>>;

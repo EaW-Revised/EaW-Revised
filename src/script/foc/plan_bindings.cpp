@@ -6,14 +6,10 @@
 
 #include "ai_engine.hpp"
 #include "galactic_ai_actions.hpp"
-#include "serial_request.hpp"
 #include "story_plot_bindings.hpp"
-
-#include "eawr/script/numeric/binary64.hpp"
 
 #include <algorithm>
 #include <limits>
-#include <optional>
 
 namespace eawr::script::foc::detail {
 namespace {
@@ -964,11 +960,6 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
         const Real square = ai::to_single(ai::to_single(ai::to_single(dx * dx) + ai::to_single(dy * dy)) + ai::to_single(dz * dz));
         return !(max_distance < square);
     };
-    // #9731: a call the scheduler may suspend scores under a request scope. A Script_ evaluator term, which the partitioned
-    // service cannot run (PE-29), then raises the scope instead of refusing, and the call asks for the serial round before it
-    // counts, reports, draws or stages anything; the scheduler runs this same binding again there, evaluators admitted.
-    std::optional<SerialRequestScope> serial_request;
-    if (context.serial_continuation_eligible()) serial_request.emplace();
     std::vector<const ai::Target*> candidates;
     std::vector<Real> scores;
     std::size_t unavailable{};
@@ -983,10 +974,6 @@ core::Result<ValueList> find_target(const Host& host, BindingContext& context, c
         // the reachable form's source-radius test after perception evaluation.
         if (!reachable && !in_radius(*target)) continue;
         const auto score = engine->evaluate(*function, player, target);
-        if (serial_request && serial_request->raised()) {
-            context.request_serial();
-            return none();
-        }
         if (!score) { ++unavailable; continue; }
         if (reachable && !in_radius(*target)) continue;
         candidates.push_back(target);
@@ -1359,69 +1346,7 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     });
     add("Is_Multiplayer_Mode", [](BindingContext&, const ValueList&) { return one(boolean(false)); });
     // No weather fields and no defended-position search in the M2 map (fidelity list).
-    // Find_Nearest_Space_Field(source[, kinds]) (retail debug build): space mode only; source is anything with a position; kinds is a
-    // string of Asteroid, Ion_Storm, Nebula (also Moving, Static, All, None, which select no field) joined by '|', default the
-    // three field kinds. Answers the matching map field whose position is nearest by planar distance (the first in map order on
-    // a tie), nil when none. The fields are the live objects of the world view whose type footprint is a field (setup.space_field_kinds).
-    add("Find_Nearest_Space_Field", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (host->setup.domain != sim::tactical::BattleDomain::space
-            || (host->ai_world && host->ai_world->goal_mode() == "GALACTIC"))
-            return fail("Find_Nearest_Space_Field -- this function may only be used in space mode.");
-        if (arguments.empty() || arguments.size() > 2)
-            return fail("Find_Nearest_Space_Field -- invalid number of parameters.  Expected 1 or 2, got " + std::to_string(arguments.size()) + ".");
-        const auto source = extract_position(*host, arguments[0]);
-        if (!source) return fail("Find_Nearest_Space_Field -- could not deduce source position from parameter 1");
-        std::uint8_t wanted = ai_space_field_asteroid | ai_space_field_ion_storm | ai_space_field_nebula;
-        if (arguments.size() == 2) {
-            const std::string* text = as_text(arguments[1]);
-            if (text == nullptr) return fail("Find_Nearest_Space_Field -- invalid type for parameter 2.  Expected string.");
-            static const std::map<std::string, std::uint8_t> names{{"NONE", 0}, {"MOVING", 0}, {"STATIC", 0},
-                {"ASTEROID", ai_space_field_asteroid}, {"ION_STORM", ai_space_field_ion_storm}, {"NEBULA", ai_space_field_nebula},
-                {"ALL", ai_space_field_asteroid | ai_space_field_ion_storm | ai_space_field_nebula}};
-            wanted = 0;
-            std::string name;
-            bool valid = true;
-            const auto flush = [&] {
-                const auto found = names.find(upper(name));
-                if (name.empty() || found == names.end()) valid = false;
-                else wanted = static_cast<std::uint8_t>(wanted | found->second);
-                name.clear();
-            };
-            for (const char ch : *text) {
-                if (ch == '|') flush();
-                else if (ch != ' ' && ch != '\t') name.push_back(ch);
-            }
-            flush();
-            if (!valid) return fail("Find_Nearest_Space_Field -- unknown field type " + *text + ".");
-        }
-        // Retail walks the static-object layer only: the physical rows of the view (a hidden script-held row is no map object) whose
-        // type is a field of the static layer (setup.space_field_kinds). The squared planar distance is compared in 128 bits, so
-        // a far source cannot overflow the Q24 value and drop a candidate.
-        const std::size_t physical_rows = host->view->units.size() - std::min(host->view->script_objects, host->view->units.size());
-        context.charge_host_work(physical_rows);
-        const ViewUnit* best = nullptr;
-        numeric::binary64::detail::U128 best_squared{};
-        for (std::size_t row = 0; row < physical_rows; ++row) {
-            const ViewUnit& unit = host->view->units[row];
-            const auto kinds = host->setup.space_field_kinds.find(unit.type);
-            if (kinds == host->setup.space_field_kinds.end() || (kinds->second & wanted) == 0) continue;
-            const auto dx = math::subtract(unit.position.x, source->x);
-            const auto dy = math::subtract(unit.position.y, source->y);
-            if (!dx || !dy) continue;
-            const auto magnitude = [](const std::int64_t raw) {
-                return raw < 0 ? ~static_cast<std::uint64_t>(raw) + 1U : static_cast<std::uint64_t>(raw);
-            };
-            const auto xx = numeric::binary64::detail::multiply_64x64(magnitude(dx.value().raw()), magnitude(dx.value().raw()));
-            const auto yy = numeric::binary64::detail::multiply_64x64(magnitude(dy.value().raw()), magnitude(dy.value().raw()));
-            numeric::binary64::detail::U128 squared{xx.high + yy.high, xx.low + yy.low};
-            if (squared.low < xx.low) ++squared.high;
-            const bool nearer = best == nullptr || squared.high < best_squared.high
-                || (squared.high == best_squared.high && squared.low < best_squared.low);
-            if (nearer) { best = &unit; best_squared = squared; }
-        }
-        if (best == nullptr) return none();
-        return one(handle(handle_game_object, best->id));
-    });
+    add("Find_Nearest_Space_Field", [](BindingContext&, const ValueList&) { return none(); });
     add("Get_Most_Defended_Position", [](BindingContext&, const ValueList&) { return none(); });
     // PL-45: the calling plan's other removable plans are abandoned (staged for the engine).
     add("Purge_Goals", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {

@@ -82,7 +82,7 @@ chat::SnapshotIn adapt(const net::ChatSnapshot& snapshot) {
     for (const auto& seat : snapshot.seats) out.seats.push_back({seat.name, seat.colour_index});
     for (const auto& line : snapshot.lines)
         out.lines.push_back({line.sequence, line.sender, line.channel == net::ChatChannel::allies,
-            line.sender_role == net::ChatRole::bystander, line.system, line.text, line.cheat, line.announcement});
+            line.sender_role == net::ChatRole::bystander, line.system, line.text});
     return out;
 }
 chat::SendResult adapt(const net::ChatPostResult result) {

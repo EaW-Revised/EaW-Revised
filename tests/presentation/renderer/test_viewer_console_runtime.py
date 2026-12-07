@@ -326,51 +326,6 @@ func _process(delta):
     return false
 '''
 
-# A battle inside a single-player campaign (the campaign's retained child, shown through its borrowed feed): the same steps,
-# with `kill <first visible unit>` in place of `reveal`.
-GC_CHEATS_DRIVER = CHEATS_DRIVER.replace('"skirmish_cheats"', '"gc_battle_cheats"').replace(
-    """        7:
-            run_line("reveal")
-            phase = 8; wait_until = elapsed + 3.0
-""", """        7:
-            line().text = "kill "
-            line().caret_column = 5
-            key(KEY_TAB)
-            phase = 11; wait_until = elapsed + 0.4
-        11:
-            trace["kill_line"] = line().text
-            run_line(line().text.strip_edges())
-            phase = 8; wait_until = elapsed + 3.0
-""").replace(
-    # The campaign loads before its battle: until the console offers the battle's row (no galaxy `owner`), close it and look
-    # again a little later, so the steps run inside the battle however long the galaxy took to load.
-    """        2:
-            trace["row_empty"] = strip()
-""", """        2:
-            if not strip().begins_with("money") and elapsed < READY + 300:
-                key(KEY_QUOTELEFT)
-                phase = 0; wait_until = elapsed + 5.0
-                return false
-            trace["row_empty"] = strip()
-""")
-# A fighter of the other faction (the console offers only the battle's own types), outside both start forces: the console spawn must get its model on demand (#9156's slot
-# growth reaches the campaign battle's borrowed path), and the picture a few seconds later shows it.
-GC_CHEATS_DRIVER = GC_CHEATS_DRIVER.replace(
-    """            run_line(line().text.strip_edges() + " 3 me camera")
-            phase = 7; wait_until = elapsed + 3.0
-""", """            run_line(line().text.strip_edges() + " 3 me camera")
-            phase = 12; wait_until = elapsed + 3.0
-        12:
-            run_line("spawn TIE_Defender 1 me camera")
-            phase = 13; wait_until = elapsed + 12.0
-        13:
-            shot("1_tie_defender")
-            phase = 7; wait_until = elapsed + 1.0
-""")
-# The synthetic battle takes at most 3600 frames, so it repeats (cycles): a driver that looks while the campaign is back on the
-# galaxy finds the next cycle's battle.
-GC_BATTLE_ARGUMENTS = ["--eawr-galactic", "Sandbox_Equal_Footing_Underworld", "--eawr-galactic-battle", "synthetic",
-                       "--eawr-galactic-battle-frames", "3600", "--eawr-galactic-battle-cycles", "3"]
 # #9156: console spawns draw for any owner and type (no faction or purchase-row gate): spawn each type of TYPES for the
 # local player, one per step, wait out the hyperspace arrival and look.
 SPAWN_DRIVER = DRIVER.split("func _process(delta):", 1)[0] + '''var types = TYPES
@@ -555,57 +510,6 @@ class ConsoleOverlayGpu(unittest.TestCase):
         self.assertGreaterEqual(max(objects for _, objects in spawned) - counts[2][1], 3, "three objects joined the battle")
         self.assertIn(6, counts, "reveal executed")
 
-
-    def test_gc_battle_cheats(self):
-        """DC-6 in a campaign: in a battle of a single-player campaign the console takes `money 5000` twice, `spawn <type> 3`
-        and `kill <unit>` through the campaign's order path (the galaxy's permission: a local single-human campaign).
-        godot.log carries one debug-use line per executed command."""
-        import re
-        with tempfile.TemporaryDirectory(prefix="console-gc-cheats-") as temporary:
-            directory = pathlib.Path(temporary).resolve()
-            trace = directory / "trace.json"
-            driver = directory / "driver.gd"
-            capture = str(self.shots).replace("\\", "/")
-            driver.write_text(GC_CHEATS_DRIVER.replace("TRACE", json.dumps(str(trace).replace("\\", "/")))
-                              .replace("CAPTURE", json.dumps(capture)).replace("READY", "5.0"), encoding="utf-8")
-            settings = directory / "settings.txt"
-            settings.write_text("eawr-settings 1\n", encoding="utf-8")
-            result = subprocess.run([
-                os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
-                "--path", str(ROOT / "apps/viewer/project"), "--script", str(driver), "--",
-                "--eawr-game-root", GAME_ROOT, *GC_BATTLE_ARGUMENTS, "--eawr-audio", "off", "--eawr-lighting", "sh",
-                "--eawr-settings-file", str(settings), "--eawr-save-dir", str(directory / "saves")],
-                cwd=ROOT, capture_output=True, text=True, timeout=900)
-            log = result.stdout + result.stderr
-            (self.shots / "gc_battle_cheats_viewer.log").write_text(log, encoding="utf-8")
-            self.assertTrue(trace.is_file(), log[-6000:])
-            data = json.loads(trace.read_text(encoding="utf-8"))
-        (self.shots / "gc_battle_cheats_trace.json").write_text(json.dumps(data, indent=1), encoding="utf-8")
-        self.assertEqual(data["error"], "", data)
-        self.assertIn("EAWR handoff phase: tactical-ready", log)
-        self.assertTrue(data["row_empty"].split()[:5] == ["money", "spawn", "kill", "reveal", "speed"], data["row_empty"])
-        output = data["output"]
-        self.assertIn("Cheats are permitted in this game.", output)
-        self.assertEqual(output.count("Sent to the battle: money 5000"), 2, output)
-        self.assertRegex(output, r"Sent to the battle: spawn 3 \S+")
-        self.assertRegex(output, r"Sent to the battle: spawn 1 .*\(TIE_Defender\)")
-        self.assertRegex(output, r"Sent to the battle: kill \d+")
-        uses = [tuple(int(v) for v in m) for m in re.findall(r"EAWR console debug-use count=(\d+) tick=\d+ opcode=\d+ credits=(-?\d+) objects=(\d+)", log)]
-        counts = {count: (credits, objects) for count, credits, objects in uses}
-        self.assertIn(1, counts, log[-4000:])
-        self.assertIn(2, counts, log[-4000:])
-        # A campaign battle keeps no credit ledger of its own (the line prints -1): the money lines are checked as executed
-        # commands only. Counts 3 to 5 are the three-way `spawn <type> 3`, 6 the TIE_Defender, 7 the kill.
-        spawned = [entry for count, entry in counts.items() if count >= 5]
-        self.assertTrue(spawned, "the creations executed")
-        self.assertIn(5, counts, "the three creations executed")
-        self.assertGreater(counts[5][1], counts[2][1], "spawn raises the battle object count")
-        self.assertIn(6, counts, "the creations executed")
-        self.assertGreaterEqual(max(counts), 7, "the TIE_Defender creation and the kill executed")
-        # TIE_Defender is outside both start forces (a Rebel and an Underworld fleet): its model is grown on demand, one `spawn drawn`
-        # line per slot grown, and the console never says the type has no model.
-        self.assertRegex(log, r"EAWR console spawn drawn: owner=\d+ type=TIE_Defender\S* entity=\d+", "the TIE_Defender was given a model on demand: " + log[-3000:])
-        self.assertNotIn("No model for this type", output)
 
     def run_spawn_case(self, name, slots, types):
         import re

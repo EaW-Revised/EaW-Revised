@@ -1294,7 +1294,7 @@ struct TacticalWorld::Evaluator final : LookupResolver {
             return std::nullopt;
         }
         auto outcome = evaluators->evaluate(name, context.player, context.target, bindings);
-        if (!outcome.value && !outcome.note.empty()) note(outcome.note); // no note: a request for the serial round (#9731)
+        if (!outcome.value) note(outcome.note);
         return outcome.value;
     }
 };

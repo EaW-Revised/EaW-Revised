@@ -2062,23 +2062,16 @@ void MapMode::State::sync_battle_hud() {
 // Nothing is built before the first debug command.
 void MapMode::State::update_cheats_marker() {
     if (!live_session || !perf_host || !hud || !hud->hud()) return;
-    // DC-7 #8374: the same label first reads "Cheats allowed" (a multiplayer battle whose lobby host switched cheats on) and turns
-    // to "CHEATS" once one was used.
-    const bool used = live_session->cheats_used();
-    if (!used && !live_session->cheats_allowed_line()) return;
+    if (!live_session->cheats_used()) return;
     if (!cheats_marker) {
         auto* layer = memnew(CanvasLayer); layer->set_layer(41); perf_host->add_child(layer);
         auto* label = memnew(EawrUiLabel); label->set_name("CheatsMarker"); label->set_role("L_Text");
         label->set_theme(hud->hud()->get_theme());
         label->set_position(Vector2(24, 76)); label->set_size(Vector2(300, 28));
         label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        label->set_text(String::utf8(hud->localized_text("TEXT_EAWR_CHEATS_MARKER", "CHEATS").c_str()));
         layer->add_child(label);
         cheats_marker = label;
-    }
-    if (auto* label = static_cast<EawrUiLabel*>(cheats_marker)) {
-        const String shown = String::utf8(used ? hud->localized_text("TEXT_EAWR_CHEATS_MARKER", "CHEATS").c_str()
-                                               : hud->localized_text("TEXT_EAWR_CHEATS_ALLOWED", "Cheats allowed").c_str());
-        if (label->get_text() != shown) label->set_text(shown);
     }
 }
 

@@ -252,8 +252,6 @@ public:
     // amount to (count 0: none, the battle is clean). The tally is read off the executed commands, not stored.
     [[nodiscard]] bool debug_permitted() const noexcept;
     [[nodiscard]] DebugUse debug_use() const noexcept;
-    // DC-7 #8374: the debug commands executed from ordinal `from_ordinal` on (bounded by `limit`), for the per-cheat announcement.
-    [[nodiscard]] std::vector<DebugUseRecord> debug_use_records(std::uint64_t from_ordinal, std::size_t limit = 64) const;
     [[nodiscard]] EntityId next_entity_id() const noexcept;
     [[nodiscard]] std::uint64_t rng_state() const noexcept;
     // Campaign-only policy. Entry content supplies authored times and actor qualifications.
