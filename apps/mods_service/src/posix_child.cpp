@@ -10,24 +10,106 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
-#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <cstdint>
+#include <mach-o/dyld.h>
+#include <sys/event.h>
+#else
+#include <sys/prctl.h>
+#endif
 
 namespace eawr::mods_service::posix_child {
 
 std::string own_directory() {
+#if defined(__APPLE__)
+    std::uint32_t size = 0;
+    // dyld reports the required buffer size, including the terminating null.
+    if (::_NSGetExecutablePath(nullptr, &size) != -1 || size == 0) return std::string();
+    std::vector<char> buffer(size);
+    if (::_NSGetExecutablePath(buffer.data(), &size) != 0) return std::string();
+    // dyld gives the path as launched (it may be relative); canonical matches what /proc/self/exe gives on Linux.
+    std::error_code error;
+    const auto self = std::filesystem::canonical(buffer.data(), error);
+    return error ? std::string() : self.parent_path().string();
+#else
     std::error_code error;
     const auto self = std::filesystem::read_symlink("/proc/self/exe", error);
     return error ? std::string() : self.parent_path().string();
+#endif
 }
 
 namespace {
 
+// pipe2 needs macOS 27; the build targets older releases. The two-step form is safe here because every fork in the
+// service happens on the Spawner thread, so no other fork can inherit the pipe between pipe() and fcntl().
+bool open_cloexec_pipe(int (&ends)[2]) {
+#if defined(__APPLE__)
+    if (::pipe(ends) != 0) return false;
+    if (::fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 && ::fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0) return true;
+    ::close(ends[0]); ::close(ends[1]);
+    ends[0] = ends[1] = -1;
+    return false;
+#else
+    return ::pipe2(ends, O_CLOEXEC) == 0;
+#endif
+}
+
+#if defined(__APPLE__)
+// macOS has no PR_SET_PDEATHSIG. A sentinel process stands in for it: it watches the service and the helper with
+// kqueue, kills the helper's process group when the service ends first, and exits quietly when the helper ends first.
+// It is double-forked so launchd, not the service, reaps it. Because the service is threaded, the sentinel and the
+// intermediate call only async-signal-safe system calls.
+[[noreturn]] void watch_for_service_exit(const pid_t service, const pid_t helper) {
+    // Leave the service's session and group: a group signal (Ctrl-C, a supervisor's group kill) that ends the service
+    // must not end its sentinels in the same instant, or the helpers it guards are orphaned.
+    ::setsid();
+    // Inherited pipe ends (other helpers' stdin) would keep those helpers from ever seeing end of input.
+    const int descriptor_limit = ::getdtablesize();
+    for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);
+    const int queue = ::kqueue();
+    if (queue < 0) {
+        ::kill(-helper, SIGKILL); // cannot watch: end the helper now rather than risk an orphan
+        ::_exit(1);
+    }
+    struct kevent watched[2];
+    EV_SET(&watched[0], service, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+    EV_SET(&watched[1], helper, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+    // A process that is already gone fails to register (ESRCH) and is reported by kevent as an error event.
+    struct kevent fired{};
+    int fired_count = -1;
+    do fired_count = ::kevent(queue, watched, 2, &fired, 1, nullptr);
+    while (fired_count < 0 && errno == EINTR);
+    if (fired_count < 0) {
+        ::kill(-helper, SIGKILL); // cannot watch: end the helper now rather than risk an orphan
+        ::_exit(1);
+    }
+    const bool service_ended = fired.ident == static_cast<std::uintptr_t>(service);
+    if (service_ended) ::kill(-helper, SIGKILL);
+    ::_exit(0);
+}
+
+// Starts the sentinel for `helper`; false when the fork failed (the helper then has no death guard).
+bool start_service_exit_sentinel(const pid_t helper) {
+    const pid_t service = ::getpid();
+    const pid_t intermediate = ::fork();
+    if (intermediate < 0) return false;
+    if (intermediate == 0) {
+        const pid_t sentinel = ::fork();
+        if (sentinel == 0) watch_for_service_exit(service, helper);
+        ::_exit(sentinel < 0 ? 1 : 0);
+    }
+    int status = 0;
+    while (::waitpid(intermediate, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
 Child start_child(const std::string& executable, const std::vector<std::string>& arguments, const bool with_input) {
     int out[2] = {-1, -1}, in[2] = {-1, -1};
-    if (::pipe2(out, O_CLOEXEC) != 0) throw std::runtime_error("cannot create helper pipe");
-    if (with_input && ::pipe2(in, O_CLOEXEC) != 0) {
+    if (!open_cloexec_pipe(out)) throw std::runtime_error("cannot create helper pipe");
+    if (with_input && !open_cloexec_pipe(in)) {
         ::close(out[0]); ::close(out[1]);
         throw std::runtime_error("cannot create helper pipe");
     }
@@ -41,7 +123,9 @@ Child start_child(const std::string& executable, const std::vector<std::string>&
     const pid_t pid = ::fork();
     if (pid == 0) {
         ::setpgid(0, 0);
+#if !defined(__APPLE__)
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
         if (::getppid() != parent) ::_exit(127); // the service died before the line above
         const int null = ::open("/dev/null", O_RDWR | O_CLOEXEC);
         if (null < 0 || ::dup2(with_input ? in[0] : null, 0) < 0 || ::dup2(out[1], 1) < 0 || ::dup2(null, 2) < 0) ::_exit(127);
@@ -56,6 +140,17 @@ Child start_child(const std::string& executable, const std::vector<std::string>&
         throw std::runtime_error("cannot start helper");
     }
     ::setpgid(pid, pid); // also from here: the group exists before anyone signals it
+#if defined(__APPLE__)
+    if (!start_service_exit_sentinel(pid)) {
+        // A helper that would outlive a crashed service is worse than a failed request.
+        ::kill(-pid, SIGKILL);
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        ::close(out[0]);
+        if (with_input) ::close(in[1]);
+        throw std::runtime_error("cannot start helper death sentinel");
+    }
+#endif
     return Child{pid, with_input ? in[1] : -1, out[0]};
 }
 

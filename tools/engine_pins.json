@@ -31,7 +31,7 @@
     "eawr-5b733a90f-macos-universal": {
       "commit": "5b733a90f6516916dc19d530ecdd433fdd0bc4ee",
       "build": "Apple clang 17 (Xcode 16.4), GitHub-hosted macos-15, platform=macos target=editor production=yes lto=thin (arm64 + x86_64 lipo'd), vulkan=yes (MoltenVK) angle=yes accesskit=yes; fork run 44840057048, 2026-11-21. lto=full does not finish on that runner (240 min timeout)",
-      "role": "macOS universal editor, UNSIGNED, NOT smoke-tested (no Mac), NOT shipped or published. The per-arch thin slices are in out/mm/engine-1121/macos/manifest.json",
+      "role": "macOS universal editor, UNSIGNED, smoke-tested 2026-12-06 on Apple Silicon (Metal): front end, skirmish, live space battle. NOT shipped or published. The per-arch thin slices are in out/mm/engine-1121/macos/manifest.json",
       "files": {
         "godot.macos.editor.universal": "8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208"
       }

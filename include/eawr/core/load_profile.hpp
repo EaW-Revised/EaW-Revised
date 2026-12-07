@@ -163,8 +163,13 @@ enum class ModelField : std::uint8_t { decode, sha, bind, read, parse, compose, 
 // Catalog::resolve cache misses by variant-chain depth (layers merged): calls and total ms.
 struct DepthCost final { std::uint64_t calls{}; double ms{}; };
 inline constexpr std::size_t resolve_depth_buckets = 16;
-// A stable per-thread token for the report (never a clock or simulation input).
-inline thread_local const std::uint64_t thread_token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+// A stable per-thread token for the report (never a clock or simulation input). A function-local thread_local, not an
+// inline variable: Apple clang emits a dynamically initialised inline thread_local's init routine as a non-weak symbol
+// under -fvisibility=hidden, so the viewer dylib fails to link with one duplicate per translation unit.
+[[nodiscard]] inline std::uint64_t current_thread_token() {
+    thread_local const std::uint64_t token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    return token;
+}
 // Slots and spawned units by type (opt-in with Recording::detailed; the viewer owns one per run and points `census` at it).
 // Presentation diagnostics: counted where a slot is composed or a unit is first bound to a drawn ship, never read back.
 struct Census final {
@@ -215,8 +220,9 @@ struct Recording final {
     }
     void note_thread(const Phase phase) {
         auto& seen = threads[static_cast<std::size_t>(phase)];
-        for (const auto token : seen) if (token == thread_token) return;
-        seen.push_back(thread_token);
+        const std::uint64_t this_thread = current_thread_token();
+        for (const auto token : seen) if (token == this_thread) return;
+        seen.push_back(this_thread);
     }
     [[nodiscard]] LayerCost& layer(const std::string_view id) {
         for (auto& entry : layers) if (entry.layer == id) return entry;

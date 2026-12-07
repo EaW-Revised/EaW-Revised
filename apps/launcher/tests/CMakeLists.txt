@@ -1,5 +1,9 @@
 # Launcher tests (#3962): the core against fixtures, and EAWR.exe against a fake Godot. On Linux: the POSIX layer and
 # the Linux discovery (linux_launcher_tests.cpp); the Windows tests use Windows file locks, processes and dialogs.
+# macOS builds no launcher (apps/launcher/CMakeLists.txt), so it has nothing here to test.
+if(APPLE)
+    return()
+endif()
 if(NOT WIN32)
     add_executable(linux_launcher_tests linux_launcher_tests.cpp)
     target_link_libraries(linux_launcher_tests PRIVATE eawr_launcher_core)
