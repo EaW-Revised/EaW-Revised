@@ -69,7 +69,8 @@ bool open_cloexec_pipe(int (&ends)[2]) {
     // ends it, so only a deliberate hard kill can orphan the helper.
     struct sigaction ignore{};
     ignore.sa_handler = SIG_IGN;
-    for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) ::sigaction(termination_signal, &ignore, nullptr);
+    for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT})
+        ::sigaction(termination_signal, &ignore, nullptr);
     // Inherited pipe ends (other helpers' stdin) would keep those helpers from ever seeing end of input.
     const int descriptor_limit = ::getdtablesize();
     for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);

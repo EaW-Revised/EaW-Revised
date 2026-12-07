@@ -151,7 +151,8 @@ bool open_cloexec_pipe(int (&ends)[2]) {
     // ends it, so only a deliberate hard kill can orphan the child.
     struct sigaction ignore{};
     ignore.sa_handler = SIG_IGN;
-    for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) ::sigaction(termination_signal, &ignore, nullptr);
+    for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT})
+        ::sigaction(termination_signal, &ignore, nullptr);
     // An inherited gate pipe end would keep the held child from ever seeing the launcher's end.
     const int descriptor_limit = ::getdtablesize();
     for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);
@@ -314,13 +315,15 @@ public:
                               const std::function<void()>& poll, const std::function<bool(unsigned)>& started) override {
         ChildResult result;
         Arguments argv(exe, args);
-        // An extra instance's game: the inherited environment with only the data home (kGodotDataHomeVariable) replaced.
+        // An extra instance's game: the inherited environment with only kGodotDataHomeVariable replaced.
         std::vector<std::string> environment;
         std::vector<char*> envp;
         if (data_home_) {
             const std::string data_home_prefix = std::string(kGodotDataHomeVariable) + "=";
-            for (char** entry = environ; *entry != nullptr; ++entry)
-                if (std::strncmp(*entry, data_home_prefix.c_str(), data_home_prefix.size()) != 0) environment.emplace_back(*entry);
+            for (char** entry = environ; *entry != nullptr; ++entry) {
+                const bool is_data_home = std::strncmp(*entry, data_home_prefix.c_str(), data_home_prefix.size()) == 0;
+                if (!is_data_home) environment.emplace_back(*entry);
+            }
             environment.push_back(data_home_prefix + data_home_->string());
             for (auto& entry : environment) envp.push_back(entry.data());
             envp.push_back(nullptr);
@@ -377,7 +380,8 @@ public:
             return result;
         };
 #if defined(__APPLE__)
-        if (!start_launcher_exit_sentinel(pid)) return abandon("could not guard the child process against the launcher's end");
+        if (!start_launcher_exit_sentinel(pid))
+            return abandon("could not guard the child process against the launcher's end");
 #endif
         const bool manager = static_cast<bool>(poll);
         if (manager) watchdog_.prepare_manager();
@@ -550,7 +554,7 @@ private:
 class AppleScriptUi final : public Ui {
 public:
     void show_error(const std::string& title, const std::string& message) override {
-        const auto shown = run_script({"display alert (item 1 of argv) message (item 2 of argv) as critical"}, {title, message});
+        const auto shown = run_script(kAlertScript, {title, message});
         // OK exits 0; anything else means no alert was seen (no GUI session, for example over SSH).
         if (!shown || shown->code != 0) headless_.show_error(title, message);
     }
@@ -559,14 +563,14 @@ public:
         // One numbered row per install ("1. <folder> (Steam)") and the Browse row; the number leads the chosen row back
         // to its install, as the rows themselves need not be unique.
         // argv items 1 and 2 are the title and heading; the rows start at item 3.
-        std::vector<std::string> script_arguments{"Empire at War Revised", heading};
-        for (std::size_t index = 0; index < installs.size(); ++index)
-            script_arguments.push_back(std::to_string(index + 1) + ". " + path_to_utf8(installs[index].root) + " (" + installs[index].source + ")");
+        std::vector<std::string> script_arguments{kDialogTitle, heading};
+        for (std::size_t index = 0; index < installs.size(); ++index) {
+            const Install& install = installs[index];
+            const std::string number = std::to_string(index + 1);
+            script_arguments.push_back(number + ". " + path_to_utf8(install.root) + " (" + install.source + ")");
+        }
         script_arguments.push_back(kBrowseRow);
-        const auto chosen = run_script({"set picked to choose from list (items 3 thru -1 of argv) with title (item 1 of argv) "
-                                        "with prompt (item 2 of argv) default items {item 3 of argv}",
-                                        "if picked is false then return \"\"",
-                                        "return item 1 of picked"}, script_arguments);
+        const auto chosen = run_script(kPickInstallScript, script_arguments);
         Pick pick;
         if (!chosen || chosen->code != 0 || chosen->text.empty()) return pick;
         if (chosen->text == kBrowseRow) {
@@ -583,7 +587,7 @@ public:
     }
 
     std::optional<fs::path> browse_for_folder(const std::string& prompt) override {
-        const auto chosen = run_script({"return POSIX path of (choose folder with prompt (item 1 of argv))"}, {prompt});
+        const auto chosen = run_script(kChooseFolderScript, {prompt});
         if (!chosen || chosen->code != 0 || chosen->text.empty()) return std::nullopt;
         std::string folder = chosen->text;
         if (folder.size() > 1 && folder.back() == '/') folder.pop_back(); // osascript ends a folder's path with '/'
@@ -591,13 +595,26 @@ public:
     }
 
 private:
+    static constexpr const char* kDialogTitle = "Empire at War Revised";
     static constexpr const char* kBrowseRow = "Browse for the folder...";
 
-    // The script as `on run argv` lines; a cancelled dialog exits 1.
-    static std::optional<Output> run_script(const std::vector<std::string>& body, const std::vector<std::string>& texts) {
+    // The scripts, as the lines between "on run argv" and "end run". Texts are only ever `item n of argv`.
+    inline static const std::vector<std::string> kAlertScript{
+        "display alert (item 1 of argv) message (item 2 of argv) as critical"};
+    inline static const std::vector<std::string> kPickInstallScript{
+        "set picked to choose from list (items 3 thru -1 of argv) with title (item 1 of argv) "
+        "with prompt (item 2 of argv) default items {item 3 of argv}",
+        "if picked is false then return \"\"",
+        "return item 1 of picked"};
+    inline static const std::vector<std::string> kChooseFolderScript{
+        "return POSIX path of (choose folder with prompt (item 1 of argv))"};
+
+    // Runs one of the scripts above with `texts` as its arguments; a cancelled dialog exits 1.
+    static std::optional<Output> run_script(const std::vector<std::string>& body,
+                                            const std::vector<std::string>& texts) {
         std::vector<std::string> command{"/usr/bin/osascript", "-e", "on run argv"};
         for (const std::string& line : body) command.insert(command.end(), {"-e", line});
-        // "--": a text that starts with "-" stays an argument and never becomes an osascript option or script source.
+        // "--": a text that starts with "-" stays an argument, never an osascript option or script source.
         command.insert(command.end(), {"-e", "end run", "--"});
         command.insert(command.end(), texts.begin(), texts.end());
         return capture(command);

@@ -1,5 +1,5 @@
 #pragma once
-// The POSIX (Linux and macOS) implementations behind launcher_flow's interfaces (win_platform.hpp holds the Windows ones).
+// The Linux and macOS implementations behind launcher_flow's interfaces (Windows: win_platform.hpp).
 #include "launcher_flow.hpp"
 
 #include <memory>

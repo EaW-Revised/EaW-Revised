@@ -357,7 +357,8 @@ void runner_starts_contains_and_reports() {
     // An extra instance's game: only its data home changes.
     runner->set_appdata(scratch.path() / "instance data");
     const auto seen = scratch.path() / "seen";
-    const std::string print_data_home = "printf %s \"$" + std::string(kGodotDataHomeVariable) + "\" > '" + seen.string() + "'";
+    const std::string data_home = std::string("$") + kGodotDataHomeVariable;
+    const std::string print_data_home = "printf %s \"" + data_home + "\" > '" + seen.string() + "'";
     result = runner->run(shell, {L"-c", wide_from_utf8(print_data_home)}, scratch.path());
     CHECK(read(seen) == (scratch.path() / "instance data").string());
     runner->set_appdata(std::nullopt);
@@ -467,8 +468,9 @@ void whole_run_starts_the_engine_with_the_front_end() {
     const auto argv = read(arguments);
     CHECK(argv.find("--path\n" + (kit / "project").string() + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-front-end\n") != std::string::npos);
-    // Validation passes the folder on by its real path (macOS's temporary folder is under the /var -> /private/var link).
-    CHECK(argv.find("--eawr-game-root\n" + fs::weakly_canonical(*options.game_root).string() + "\n") != std::string::npos);
+    // Validation passes on the folder's real path (on macOS, /var is a link to /private/var).
+    const std::string real_game_root = fs::weakly_canonical(*options.game_root).string();
+    CHECK(argv.find("--eawr-game-root\n" + real_game_root + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-engine-unverified\n") != std::string::npos); // no runtime.json: the engine is not the packaged one
     CHECK(!load_state(options.user_data).game_root.has_value()); // an explicit folder never becomes the saved choice
 }

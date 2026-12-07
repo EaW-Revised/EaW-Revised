@@ -392,11 +392,14 @@ std::optional<ProcStat> read_proc_stat(unsigned pid) {
     int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
     kinfo_proc record{};
     std::size_t size = sizeof record;
-    // A pid that does not exist succeeds with nothing written.
-    if (!pid || ::sysctl(query, static_cast<unsigned>(std::size(query)), &record, &size, nullptr, 0) != 0 || size != sizeof record) return {};
+    if (!pid) return {};
+    const bool queried = ::sysctl(query, static_cast<unsigned>(std::size(query)), &record, &size, nullptr, 0) == 0;
+    // A pid that does not exist succeeds with nothing written: only a full record means the process exists.
+    if (!queried || size != sizeof record) return {};
     constexpr std::int64_t kMicrosecondsPerSecond = 1000000;
     const timeval started = record.kp_proc.p_starttime;
-    const std::int64_t started_microseconds = static_cast<std::int64_t>(started.tv_sec) * kMicrosecondsPerSecond + started.tv_usec;
+    const std::int64_t started_microseconds =
+        static_cast<std::int64_t>(started.tv_sec) * kMicrosecondsPerSecond + started.tv_usec;
     ProcStat result;
     result.state = record.kp_proc.p_stat == SZOMB ? 'Z' : 'R';
     // Digits only: parse_claim rejects anything else in a claim's process_start_time.

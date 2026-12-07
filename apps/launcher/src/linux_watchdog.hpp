@@ -14,8 +14,10 @@
 #include <fcntl.h>
 #include <mutex>
 #include <spawn.h>
+#include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -130,7 +132,14 @@ private:
             + ",\"since_answer_ms\":" + std::to_string(elapsed) + "}\n";
         return write_watchdog_document(directory_ / "watchdog.json", document);
     }
-    static constexpr const char* kBusyPromptText = "The mod manager window has not answered for a while. It may just be busy, so you can wait. Force close ends the mod manager and starts it again; a running game is not affected.";
+    static constexpr const char* kBusyPromptText =
+        "The mod manager window has not answered for a while. It may just be busy, so you can wait. "
+        "Force close ends the mod manager and starts it again; a running game is not affected.";
+#if defined(__APPLE__)
+    static constexpr const char* kBusyPromptScript =
+        "display dialog (item 1 of argv) with title (item 2 of argv) with icon caution "
+        "buttons {\"Wait\", \"Force close\"} default button \"Wait\" cancel button \"Wait\"";
+#endif
     pid_t prompt(bool use_zenity) const {
         pid_t pid = 0;
         const char* text = kBusyPromptText;
@@ -153,11 +162,11 @@ private:
     // macOS has neither zenity nor kdialog: osascript's dialog, where Wait is the cancel button, so it exits 1 and only
     // Force close exits 0, as zenity's --question does. The text reaches the script as an argument, never as source.
     pid_t spawn_osascript_prompt() const {
-        char* osascript[] = {const_cast<char*>("/usr/bin/osascript"), const_cast<char*>("-e"), const_cast<char*>("on run argv"),
-            const_cast<char*>("-e"), const_cast<char*>("display dialog (item 1 of argv) with title (item 2 of argv) with icon caution "
-                "buttons {\"Wait\", \"Force close\"} default button \"Wait\" cancel button \"Wait\""),
-            const_cast<char*>("-e"), const_cast<char*>("end run"), const_cast<char*>(kBusyPromptText),
-            const_cast<char*>("Revised Launcher is busy"), nullptr};
+        std::vector<std::string> arguments{"/usr/bin/osascript", "-e", "on run argv", "-e", kBusyPromptScript,
+                                           "-e", "end run", "--", kBusyPromptText, "Revised Launcher is busy"};
+        std::vector<char*> osascript;
+        for (std::string& argument : arguments) osascript.push_back(argument.data());
+        osascript.push_back(nullptr);
         // This thread spawns while the launch loop's thread may hold a just-made pipe that is not yet close-on-exec
         // (posix_platform.cpp, open_cloexec_pipe): the dialog inherits no descriptor but the standard ones.
         posix_spawnattr_t attributes;
@@ -175,7 +184,8 @@ private:
             if (is_open) ready = ready && ::posix_spawn_file_actions_addinherit_np(&actions, standard) == 0;
         }
         pid_t pid = 0;
-        const bool spawned = ready && ::posix_spawn(&pid, osascript[0], &actions, &attributes, osascript, environ) == 0;
+        const bool spawned =
+            ready && ::posix_spawn(&pid, osascript[0], &actions, &attributes, osascript.data(), environ) == 0;
         ::posix_spawn_file_actions_destroy(&actions);
         ::posix_spawnattr_destroy(&attributes);
         return spawned ? pid : 0;

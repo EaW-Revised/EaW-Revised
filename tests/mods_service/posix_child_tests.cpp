@@ -175,7 +175,8 @@ void helper_dies_with_the_service(const char* program_name, const ServiceKill ki
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN); // as the service: a dead helper's pipe is a write error
-    if (argc == 3 && std::strcmp(argv[1], "--service") == 0) return run_as_service(); // argv[2]: the kill-by-name marker
+    // --service <marker>: the stand-in service; the marker is only there so a test can kill it by name.
+    if (argc == 3 && std::strcmp(argv[1], "--service") == 0) return run_as_service();
     helper_outlives_the_thread_that_started_it();
     spawn_from_many_threads();
     helper_dies_with_the_service(argv[0], ServiceKill::process);

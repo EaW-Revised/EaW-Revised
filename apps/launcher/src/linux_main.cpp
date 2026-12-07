@@ -51,7 +51,8 @@ const char* const kUsage =
     "  --godot <exe>           use this Godot 4.7.2 runtime instead of the bundled one\n"
     "  --project <folder>      use this game project folder instead of the bundled one\n"
 #if defined(__APPLE__)
-    "  --user-data <folder>    keep the launcher's files here instead of ~/Library/Application Support/Godot/app_userdata/EAWR Viewer\n"
+    "  --user-data <folder>    keep the launcher's files here instead of "
+    "~/Library/Application Support/Godot/app_userdata/EAWR Viewer\n"
 #else
     "  --user-data <folder>    keep the launcher's files here instead of ~/.local/share/godot/app_userdata/EAWR Viewer\n"
 #endif
