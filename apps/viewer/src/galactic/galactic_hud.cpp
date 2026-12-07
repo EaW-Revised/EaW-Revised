@@ -8,6 +8,7 @@
 #include "command_bar_scale.hpp"
 #include "advisor_duration.hpp"
 #include "notice_text.hpp"
+#include "ability_advisor.hpp"
 #include "map_mode_types.hpp"
 #include "viewer_path.hpp"
 #include "tooltip_theme.hpp"
@@ -1938,7 +1939,7 @@ bool GalacticMode::State::build_command_bar_shell() {
         UtilityFunctions::push_warning(String::utf8(summary.c_str()));
     }
     for (const auto& mesh : look.meshes) {
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
     }
     command_meshes = setup.meshes.size();
     command_mesh_names.clear();
@@ -3599,6 +3600,59 @@ void GalacticMode::State::enqueue_owner_change(sim::galactic::PlanetId planet, s
     entry.text = String::utf8(galactic_view::expand_printf_notice(format, arguments).c_str());
     entry.colour = {255, 24, 39, 255}; // the fixed warning red of the stock line
     approach_text.push_back(std::move(entry)); // ordinary: appended, no sound of its own beyond the queue's message cue
+}
+
+// A type's display text (its Text_ID text) from the production table's name and the campaign's result-type table.
+std::string GalacticMode::State::type_display_name(const sim::galactic::TypeId type) const {
+    const auto name = production_names.find(type);
+    if (name == production_names.end()) return {};
+    const auto info = battle_result_types.find(name->second);
+    return info == battle_result_types.end() ? name->second : info->second.name;
+}
+bool GalacticMode::State::type_is_named_hero(const sim::galactic::TypeId type) const {
+    const auto name = production_names.find(type);
+    if (name == production_names.end()) return false;
+    const auto info = battle_result_types.find(name->second);
+    return info != battle_result_types.end() && info->second.hero;
+}
+
+void GalacticMode::State::enqueue_ability_line(const sim::galactic::GalacticFeedbackNotice& notice) {
+    using Advisor = sim::galactic::GalacticFeedbackNotice::Advisor;
+    if (advisor_character_seconds < 0 || !approach_label || !hud || !battle_text || !content || !galaxy) return;
+    if (notice.advisor == Advisor::none || notice.player != galaxy->local.player) return;
+    if (notice.advisor == Advisor::planetary_revolt) {
+        // Retail asks the planet whether the local player has discovered it; the line needs no local ownership.
+        const auto facts = hud_facts.find(notice.planet);
+        if (facts == hud_facts.end() || !facts->second.discovered) return;
+    }
+    galactic_view::AbilityAdvisorInput input;
+    input.advisor = notice.advisor; input.ability = notice.ability;
+    input.planet_name = planet_notice_name(notice.planet);
+    input.target_name = type_display_name(notice.target_type);
+    input.actor_name = type_display_name(notice.actor_type);
+    input.target_named = type_is_named_hero(notice.target_type);
+    input.actor_named = type_is_named_hero(notice.actor_type);
+    const auto text = galactic_view::ability_advisor_text(input, battle_text);
+    if (!text || text->empty() || input.planet_name.empty()) return;
+    // WGUI-187: the faction colour resolver of the relevant faction (the option and the tutorial decide it); the Neutral
+    // faction's own colour when no player is named. The popup draws the authored ink; the colour goes to the history (WGUI-68).
+    std::optional<galactic_view::Rgb> colour = owner_display_colour(notice.colour_player);
+    if (!colour && !notice.colour_player)
+        if (const auto* neutral = galactic_view::affiliation_for_owner(*content, std::nullopt)) {
+            const auto* local = galactic_view::affiliation_for_owner(*content, galaxy->local.player);
+            colour = galactic_view::resolved_faction_colour(*content, *neutral, local, simplified_faction_colours());
+        }
+    AdvisorLine entry;
+    entry.text = String::utf8(text->c_str());
+    if (colour) {
+        const auto channel = [](const float value) {
+            return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
+        };
+        entry.colour = {channel(colour->r), channel(colour->g), channel(colour->b), 255};
+    }
+    entry.urgent = true; // WGUI-113: the ability text callback always requests urgent insertion
+    approach_text.push_front(std::move(entry));
+    approach_delay = 0;
 }
 
 void GalacticMode::State::service_advisor_hints() {

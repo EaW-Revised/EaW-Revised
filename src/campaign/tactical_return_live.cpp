@@ -134,6 +134,26 @@ core::Result<tactical::RetreatPlayer> faction_retreat_player(const Inputs& input
     // WR-87: playability gates requests in retreat_eligibility, never battle admission.
     return core::Result<tactical::RetreatPlayer>::success({player, duration.value(), can_retreat, !tutorial});
 }
+// WR-91/WR-92: one battle player's faction retreat factors (the pursuit speed factor of its ships while ANOTHER player retreats, and the
+// damage factor of its ships while they retreat). A faction that authors neither tag reads 1.0 for both (WR-92, the faction default), and a
+// battle player the campaign plan does not bind keeps both at 1.0.
+core::Result<tactical::RetreatFactionMods> faction_retreat_mods(const Inputs& input, const gc::PlayerId player) {
+    tactical::RetreatFactionMods mods; mods.player = player;
+    const auto binding = std::find_if(input.plan.player_bindings().begin(), input.plan.player_bindings().end(),
+        [&](const auto& row) { return row.player.player_id == player; });
+    if (binding == input.plan.player_bindings().end()) return core::Result<tactical::RetreatFactionMods>::success(mods);
+    auto faction = input.catalog.resolve(binding->faction, data::Category::faction);
+    // A battle player whose faction has no definition (an observer or neutral slot) authors nothing: both factors stay 1.0.
+    if (!faction) return core::Result<tactical::RetreatFactionMods>::success(mods);
+    for (const auto& [tag, target] : {std::pair{"Space_Retreat_Pursue_Max_Speed_Mod_Factor", &mods.pursue_speed},
+                                      std::pair{"Space_Retreat_Units_Damaged_Mod_Factor", &mods.damaged}}) {
+        const auto* authored = faction.value().value(tag);
+        if (!authored) continue;
+        auto value = number(authored->value); if (!value) return core::Result<tactical::RetreatFactionMods>::failure(value.error());
+        *target = value.value();
+    }
+    return core::Result<tactical::RetreatFactionMods>::success(mods);
+}
 } // namespace
 core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const CampaignSetupPlan& plan, RetreatLocomotorQualifier locomotor) {
@@ -184,6 +204,13 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
             config.rules.players.push_back(row.value());
         }
         std::sort(config.rules.players.begin(), config.rules.players.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
+        // WR-91/WR-92: every battle player's retreat factors (an ally of the retreating side flies at its own faction's factor too).
+        for (const auto& player : conflict.tactical.players) {
+            auto mods = faction_retreat_mods(*input, player.player_id);
+            if (!mods) return core::Result<void>::failure(mods.error());
+            config.faction_mods.push_back(mods.value());
+        }
+        std::sort(config.faction_mods.begin(), config.faction_mods.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
         for (const auto& force : conflict.forces) {
             if (force.role == ForceRole::retained || force.role == ForceRole::rider || force.carrier != 0) continue;
             const auto* type = input->plan.original_type(force.type);

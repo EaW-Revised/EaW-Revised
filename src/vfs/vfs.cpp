@@ -1250,4 +1250,61 @@ core::Result<std::vector<AssetRecord>> Vfs::enumerate(
     return core::Result<std::vector<AssetRecord>>::success(std::move(result));
 }
 
+namespace {
+// The loose file `logical_path` names in one layer, without a mount: the layer's logical prefix is stripped the way the
+// mount adds it, components match case-insensitively, a symbolic link or a non-file is not found.
+std::optional<std::filesystem::path> loose_layer_file(const MountSpec& layer, std::string_view logical_path) {
+    if (!layer.loose_logical_prefix.empty()) {
+        const std::string_view prefix = layer.loose_logical_prefix;
+        if (logical_path.size() <= prefix.size() || !logical_path.starts_with(prefix) || logical_path[prefix.size()] != '/') {
+            return std::nullopt;
+        }
+        logical_path.remove_prefix(prefix.size() + 1);
+    }
+    const std::u8string relative(reinterpret_cast<const char8_t*>(logical_path.data()), logical_path.size());
+    auto found = find_case_insensitive(layer.data_root, std::filesystem::path(relative), layer.layer_id);
+    if (!found) return std::nullopt;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(found.value(), ec) || ec) return std::nullopt;
+    return std::move(found).value();
+}
+} // namespace
+
+std::optional<std::uint64_t> loose_file_size(const MountSpec& layer, const std::string_view logical_path) {
+    const auto file = loose_layer_file(layer, logical_path);
+    if (!file) return std::nullopt;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(*file, ec);
+    if (ec) return std::nullopt;
+    return static_cast<std::uint64_t>(size);
+}
+
+std::optional<std::string> read_loose_text(const MountSpec& layer, const std::string_view logical_path, const std::size_t max_bytes) {
+    const auto file = loose_layer_file(layer, logical_path);
+    if (!file) return std::nullopt;
+    std::ifstream in(*file, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::string text;
+    std::array<char, 65536> block{};
+    while (in && text.size() < max_bytes) {
+        in.read(block.data(), static_cast<std::streamsize>(block.size()));
+        text.append(block.data(), static_cast<std::size_t>(std::max<std::streamsize>(0, in.gcount())));
+    }
+    if (text.size() > max_bytes) text.resize(max_bytes);
+    return text;
+}
+
+std::uint64_t prefetch_loose_file(const MountSpec& layer, const std::string_view logical_path) {
+    const auto file = loose_layer_file(layer, logical_path);
+    if (!file) return 0;
+    std::ifstream in(*file, std::ios::binary);
+    std::vector<char> block(std::size_t{1} << 20U);
+    std::uint64_t total = 0;
+    while (in) {
+        in.read(block.data(), static_cast<std::streamsize>(block.size()));
+        total += static_cast<std::uint64_t>(std::max<std::streamsize>(0, in.gcount()));
+    }
+    return total;
+}
+
 } // namespace eawr::vfs

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -34,7 +35,8 @@ namespace eawr::viewer::galactic {
 
 enum class BattleDialogPhase { hidden, choice, progress, summary };
 // join_first / join_second: the local seat joins the player team (the default side) or the other side (D11). stay_out: the
-// local seat takes no side and stays on the galaxy (no battle player).
+// third button, which toggles the local seat between staying on the galaxy (the default, no battle player) and spectating
+// (#9635); the session command carries the target state.
 enum class BattleChoice { fight, auto_resolve, retreat, continue_galaxy, invade, join_first, join_second, stay_out };
 // #8802: why a press on the Begin / Auto-Resolve prompt would do nothing. `none` means the press is accepted for dispatch.
 // The prompt shows the reason in its own text (battle_refusal_text_key) and the vote trace logs it (battle_refusal_name).
@@ -81,14 +83,26 @@ struct BattleSummaryAcknowledgements {
 };
 struct BattleDialogSide {
     std::string name, icon;
-    std::array<float, 3> colour{1, 1, 1};
+    std::array<float, 3> colour{1, 1, 1}; // the authored faction colour (the progress dialog's faction name)
     std::vector<std::string> combatants;
     // WGUI-176: the pending shell's centre graph shows this side's best ship (Icon_Name) on a stack
     // texture chosen by its unit count; both come from the conflict's own forces, not from observer filtering.
     std::size_t units{};
     std::string best_icon;
+    // Legacy #9305, WGUI-187: the colour of the controls the retail dialogs tint with the faction colour resolver (the
+    // combatant list, the faction icon and the pending-battle graph stack); the authored colour while none is set. The
+    // faction name is plain text in the original and keeps `colour`.
+    std::optional<std::array<float, 3>> resolver_colour{};
+    [[nodiscard]] const std::array<float, 3>& resolved_colour() const noexcept { return resolver_colour ? *resolver_colour : colour; }
     friend bool operator==(const BattleDialogSide&, const BattleDialogSide&) = default;
 };
+// Legacy #9305, WGUI-187: the authored faction colour stays on the faction name; the resolver colour (nullopt: the owner
+// has no faction row) is what the list, icon and graph read.
+inline void set_battle_side_colours(BattleDialogSide& side, const std::array<float, 3>& authored,
+    const std::optional<std::array<float, 3>>& resolved) {
+    side.colour = authored;
+    side.resolver_colour = resolved;
+}
 struct CampaignRecordEntry {
     std::string original_type;
     std::uint32_t owner{};
@@ -168,7 +182,7 @@ struct BattleDialogView {
     // the whole seconds left. The two buttons of the pending shell join them.
     // #8821: join is also set for a seat with nothing to choose while another seat still does (a fighter, or a seat that
     // already chose): join_waiting then shows the waiting caption and no buttons; the battle loads for all once decided.
-    bool join{}, join_allowed{}, join_waiting{};
+    bool join{}, join_allowed{}, join_waiting{}, join_spectating{};
     std::array<BattleDialogSide, 2> join_sides;
     friend bool operator==(const BattleDialogView&, const BattleDialogView&) = default;
 };
@@ -229,8 +243,12 @@ inline std::string battle_join_caption(const BattleDialogView& view, std::size_t
     return text("TEXT_EAWR_BATTLE_JOIN") + " " + view.join_sides[side < 2 ? side : 0].name;
 }
 // The caption of the third join button.
-inline std::string battle_stay_out_caption(const std::function<std::string(std::string_view)>& text) {
-    return text("TEXT_EAWR_SPECTATE");
+inline std::string battle_stay_out_caption(const std::function<std::string(std::string_view)>& text, bool spectating = false) {
+    return text(spectating ? "TEXT_EAWR_SPECTATING" : "TEXT_EAWR_STAY_OUT");
+}
+// The tooltip of that button: what a press does from the current state (#9635).
+inline std::string battle_stay_out_tooltip(const std::function<std::string(std::string_view)>& text, bool spectating = false) {
+    return text(spectating ? "TEXT_EAWR_SPECTATING_TIP" : "TEXT_EAWR_STAY_OUT_TIP");
 }
 // D11: a join button is live while the seat's join is open and nothing was sent yet.
 inline bool battle_join_enabled(const BattleDialogView& view, bool submitted) {

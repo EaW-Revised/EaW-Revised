@@ -839,10 +839,15 @@ core::Result<PreparedAiSession> prepare_session(
                 }
             }
         }
-        auto plans = load_plans(host, modules, notes, &selected_goals);
+        // The load summary (what was loaded, what the selection left out) is journalled with the notes but is not a fault: it
+        // never reaches the battle's diagnostics (#9246), whose startup warnings are the definition faults alone.
+        std::vector<std::string> summary;
+        auto plans = load_plans(host, modules, notes, &selected_goals, &summary);
         if (!plans) return SessionResult::failure(plans.error());
-        if (setup.journal) for (const auto& note : notes)
-            setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
+        if (setup.journal) {
+            for (const auto& note : notes) setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
+            for (const auto& note : summary) setup.journal->append_plan({0, 0, {}, {}, {}, "definition_diagnostic", note});
+        }
         goals = std::make_shared<ai::Engine>(host, std::move(data).value(), std::move(plans).value());
         host->engine = goals.get();
         // #1702: Script_* perception runs the corpus's own evaluator modules (WGA-453).

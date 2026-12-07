@@ -325,7 +325,7 @@ void discovery_roundtrip(std::size_t workers, const std::string& directory) {
 }
 std::vector<std::vector<std::uint8_t>> saved_bytes(const std::string& directory) {
     std::vector<std::vector<std::uint8_t>> result;
-    for (const auto* name : {"galaxy", "paused", "pending", "Quick Save", "child", "returned", "identity", "identity-again", "discovery-paused", "discovery-live"}) {
+    for (const auto* name : {"galaxy", "paused", "pending", "Quick Save", "child", "returned", "identity", "identity-again", "discovery-paused", "discovery-live", "seated", "unseated"}) {
         std::ifstream file(std::filesystem::path(directory) / (std::string(name) + ".eawrsave"), std::ios::binary);
         expect(bool(file), "cross-worker save fixture exists");
         result.emplace_back(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
@@ -664,6 +664,37 @@ void disk_failure(std::size_t workers, const std::string& directory) {
     live->advance_to(2); expect(live->wait_for(2, 5s) && !live->failure(), "disk failure preserves the live owner");
     live->stop();
 }
+// #9796: the live session writes the seating record (section 0x8004) with a save when the session knows who holds each seat, and
+// writes none otherwise; the record reads back from the file on disk through the same reader the lobby uses.
+void seating_record_written(std::size_t workers, const std::string& directory) {
+    const auto read_slot = [&](const char* name) {
+        std::ifstream file(std::filesystem::path(directory) / (std::string(name) + ".eawrsave"), std::ios::binary);
+        expect(bool(file), "seating fixture slot exists");
+        const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+        return take(eawr::checkpoint::parse_checkpoint(bytes));
+    };
+    auto seated_options = options(workers, directory);
+    seated_options.saves.seating = {{{1}, "Alice"}, {{2}, "Bob"}, {{3}, "Cara"}};
+    auto live = take(platform::LiveGameSession::start(setup(), seated_options));
+    live->advance_to(3); expect(live->wait_for(3, 5s), "seating galaxy reaches its save boundary");
+    (void)save(*live, "seated");
+    const auto saved = read_slot("seated");
+    const std::vector<eawr::checkpoint::SeatName> expected{{{1}, "Alice"}, {{2}, "Bob"}, {{3}, "Cara"}};
+    expect(eawr::checkpoint::inspect_game_seating(saved) == expected,
+        "a live save writes the seating record: who held each seat, read back from the file");
+    expect(std::count_if(saved.sections.begin(), saved.sections.end(), [](const auto& section) {
+        return section.id == static_cast<std::uint16_t>(eawr::checkpoint::SectionId::seating_record); }) == 1
+        && saved.find(eawr::checkpoint::SectionId::seating_record) && !saved.find(eawr::checkpoint::SectionId::seating_record)->required,
+        "the file carries exactly one seating section, optional");
+    expect(take(eawr::checkpoint::inspect_game_resume(saved)).seat_names == expected, "the resume summary reports the saved seat names");
+    live->stop();
+    auto plain = take(platform::LiveGameSession::start(setup(), options(workers, directory)));
+    plain->advance_to(3); expect(plain->wait_for(3, 5s), "plain galaxy reaches its save boundary");
+    (void)save(*plain, "unseated");
+    expect(eawr::checkpoint::inspect_game_seating(read_slot("unseated")).empty(),
+        "a session that knows no seating writes no record: the save has no names");
+    plain->stop();
+}
 }
 int case_galactic_live_save_tests(int argc, char** argv) {
     try {
@@ -674,7 +705,7 @@ int case_galactic_live_save_tests(int argc, char** argv) {
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             const auto root = (std::filesystem::path(directory) / std::to_string(workers)).string();
             galaxy_roundtrip(workers, root); speed_step_roundtrip(workers, root + "-speed"); player_load(workers, root); pending_roundtrip(workers, root); prebattle_autosave(workers, root + "-prebattle"); child_roundtrip(workers, root);
-            disk_failure(workers, root); campaign_identity(workers, root); discovery_roundtrip(workers, root); mounted_mod_notes(workers, root);
+            disk_failure(workers, root); campaign_identity(workers, root); discovery_roundtrip(workers, root); mounted_mod_notes(workers, root); seating_record_written(workers, root);
             const auto bytes = saved_bytes(root);
             if (reference_bytes.empty()) reference_bytes = bytes;
             else expect(reference_bytes == bytes, "all live save boundaries have identical bytes on 1/2/4/8 workers");

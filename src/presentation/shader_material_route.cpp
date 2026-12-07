@@ -22,32 +22,42 @@ const assets::MaterialParameter* parameter(std::span<const assets::MaterialParam
     }
     return found;
 }
-bool numeric(const assets::MaterialParameter& source, const ParameterRecipe& recipe, NumericOverride& out) {
-    if (static_cast<std::size_t>(source.kind) != source.value.index()) return false;
-    out.parameter = recipe.parameter;
-    bool valid = true;
+// S-35: an authored value reaches a declared parameter the way the original's generic value setter hands it to the effect: the
+// authored bytes are copied raw (no int/float conversion), and only the first declared bytes are kept when more were authored.
+// Fewer authored bytes than declared are rejected by that setter and the declared default stays; that is no surface refusal.
+enum class NumericResult { applied, default_kept, refused };
+NumericResult numeric(const assets::MaterialParameter& source, const ParameterRecipe& recipe, NumericOverride& out) {
+    if (static_cast<std::size_t>(source.kind) != source.value.index()) return NumericResult::refused;
+    std::array<std::uint32_t, 4U> authored{};
+    std::size_t authored_words{};
+    bool text = false;
     std::visit([&](const auto& value) {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, std::string>) valid = false;
-        else if constexpr (std::is_same_v<T, std::int32_t>) {
-            out.kind = assets::EffectValueKind::integer; out.count = 1U;
-            out.words[0U] = std::bit_cast<std::uint32_t>(value);
-        } else {
-            out.kind = assets::EffectValueKind::floating;
-            const auto word = [&](float item) {
-                if (!std::isfinite(item)) valid = false;
-                return std::bit_cast<std::uint32_t>(item);
-            };
-            if constexpr (std::is_same_v<T, float>) { out.count = 1U; out.words[0U] = word(value); }
-            else {
-                out.count = std::is_same_v<T, assets::Vec3f> ? 3U : 4U;
-                out.words[0U] = word(value.x); out.words[1U] = word(value.y); out.words[2U] = word(value.z);
-                if constexpr (std::is_same_v<T, assets::Vec4f>) out.words[3U] = word(value.w);
-            }
+        if constexpr (std::is_same_v<T, std::string>) text = true;
+        else if constexpr (std::is_same_v<T, std::int32_t>) { authored[0U] = std::bit_cast<std::uint32_t>(value); authored_words = 1U; }
+        else if constexpr (std::is_same_v<T, float>) { authored[0U] = std::bit_cast<std::uint32_t>(value); authored_words = 1U; }
+        else {
+            authored[0U] = std::bit_cast<std::uint32_t>(value.x); authored[1U] = std::bit_cast<std::uint32_t>(value.y);
+            authored[2U] = std::bit_cast<std::uint32_t>(value.z);
+            authored_words = std::is_same_v<T, assets::Vec3f> ? 3U : 4U;
+            if constexpr (std::is_same_v<T, assets::Vec4f>) authored[3U] = std::bit_cast<std::uint32_t>(value.w);
         }
     }, source.value);
-    return valid && out.kind == recipe.shape.kind
-        && std::uint64_t{recipe.shape.rows} * recipe.shape.columns * recipe.shape.elements == out.count;
+    const auto kind = recipe.shape.kind;
+    if (text || (kind != assets::EffectValueKind::boolean && kind != assets::EffectValueKind::integer
+        && kind != assets::EffectValueKind::floating)) return NumericResult::refused;
+    const auto declared = std::uint64_t{recipe.shape.rows} * recipe.shape.columns * recipe.shape.elements;
+    if (declared == 0U || authored_words < declared) return NumericResult::default_kept;
+    out.parameter = recipe.parameter;
+    out.kind = kind;
+    out.count = static_cast<std::size_t>(declared);
+    for (std::size_t word = 0U; word < out.count; ++word) {
+        out.words[word] = authored[word];
+        // The evaluator's domains, not a retail rule: a non-finite float or a boolean word beyond zero/one cannot be evaluated.
+        if (kind == assets::EffectValueKind::floating && !std::isfinite(std::bit_cast<float>(authored[word]))) return NumericResult::refused;
+        if (kind == assets::EffectValueKind::boolean && authored[word] > 1U) return NumericResult::refused;
+    }
+    return NumericResult::applied;
 }
 } // namespace
 std::optional<std::uint32_t> recognized_pci_vendor(std::string_view name) noexcept {
@@ -170,9 +180,12 @@ core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activat
         }
         if (!value) continue;
         NumericOverride override_value;
-        if (!numeric(*value, recipe, override_value)) {
+        const auto applied = numeric(*value, recipe, override_value);
+        // A narrower authored value is rejected like the original's setter does: the declared default stays and the surface binds.
+        if (applied == NumericResult::default_kept) continue;
+        if (applied == NumericResult::refused) {
             // Name the parameter and both shapes: the probe and the unit viewer print this text.
-            return Result::failure(problem("surface numeric parameter " + recipe.name + " has an incompatible type or shape (authored kind "
+            return Result::failure(problem("surface numeric parameter " + recipe.name + " has an unusable authored value (authored kind "
                 + std::to_string(static_cast<int>(value->kind)) + ", declared " + std::to_string(recipe.shape.rows) + "x"
                 + std::to_string(recipe.shape.columns) + "x" + std::to_string(recipe.shape.elements) + ")"));
         }

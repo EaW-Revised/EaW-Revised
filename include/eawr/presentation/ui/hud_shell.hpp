@@ -76,8 +76,12 @@ inline constexpr std::string_view tactical_shell_fallback_model = "i_tactical_co
 enum class ShellBlend : std::uint8_t { alpha, additive, opaque };
 // How a shell mesh's shader blends it. The alpha family (MeshAlpha and its gloss variant, which a mod's
 // shell may use for its panels) blends by alpha; MeshAdditive adds; MeshGloss draws opaque (its texture's alpha
-// is the gloss mask, not transparency: the stock advanced-map backdrop is one). Any other shader draws nothing here.
+// is the gloss mask, not transparency: the stock advanced-map backdrop is one). MeshAlphaScroll (#9689) is the alpha
+// program with its first UV scrolled by time x UVScrollRate.xy (CEM-17). Any other shader draws nothing here.
 [[nodiscard]] std::optional<ShellBlend> shell_blend(std::string_view shader);
+// The UV scroll a shell mesh's shader applies: the mesh's authored UVScrollRate.xy for MeshAlphaScroll.fx (initializer
+// (0, 0) when none is authored); (0, 0) for every other shader, whose HUD draw does not scroll.
+[[nodiscard]] std::array<float, 2> shell_uv_scroll(const data::ui::ShellAnchor& anchor);
 
 // One textured shell mesh, drawn as its triangles with their authored
 // (repeating) UVs; the texture is a file under Data/Art/Textures.
@@ -89,6 +93,8 @@ struct HudShellMesh {
     std::vector<data::ui::ShellTriangle> triangles;
     // Set only by hud_shell(..., keep_alternates): the mesh's authored _ALT<n> index.
     std::optional<std::uint32_t> alternate;
+    // First UV offset per second of the HUD effect clock (shell_uv_scroll); (0, 0) is a static mesh.
+    std::array<float, 2> uv_scroll_rate{0.0F, 0.0F};
 };
 
 // TM-09: the mounted pause shell held at the final frame of its first idle clip.

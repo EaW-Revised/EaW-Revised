@@ -372,6 +372,12 @@ void contracts() {
     auto reversed = placements; std::reverse(reversed.begin(), reversed.end());
     auto reordered = campaign::build_conflict_entry(record, fixture, inputs, reversed, 100, 11);
     expect(reordered && reordered.value().conflict.tactical == setup, "placement lookup order cannot change creation or allocation order");
+    // #9742: space entry rebuilds the content from its final setup, so its scene builds can skip it; the scene itself is unchanged.
+    auto scene_only = campaign::build_conflict_entry(record, fixture, inputs, placements, 100, 11, false);
+    expect(scene_only && scene_only.value().conflict.tactical == setup && scene_only.value().start.units.size() == entry.start.units.size()
+        && !scene_only.value().content.fog,
+        "a scene-only build keeps the setup and units and leaves the content empty");
+    expect(entry.content.fog.has_value(), "the default build still carries its content");
     auto rebuilt_content = campaign::conflict_entry_content(setup, inputs);
     expect(static_cast<bool>(rebuilt_content), "export reconstructs content from its metadata");
     if (!rebuilt_content) return;

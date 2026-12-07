@@ -471,6 +471,9 @@ public:
         const assets::Texture& texture, ModelUpload retained_model, const MaterialDescription* overrides = nullptr);
     std::shared_ptr<TranslationState> translation_;
     void set_translation_camera(const FixedCamera& camera);
+    // The last distance-fog constants set (neutral until a scene sets one); a translation installed later reads them.
+    lighting::FogGlobals distance_fog_globals_{};
+    void apply_translation_fog();
     void retire_translation(sim::AssetId asset);
     [[nodiscard]] core::Result<std::unique_ptr<shader_material::routing::Surface>> prepare_translation(
         const assets::Submesh& surface, std::vector<GodotRenderer::BindingTexture>& resolved,
@@ -890,6 +893,12 @@ private:
     // The digest of each shared model object, so the surfaces of one model hash it once.
     detail::ModelDigestMemo model_digests_;
     [[nodiscard]] detail::UploadIdentity model_digest(const std::shared_ptr<const assets::Model>& model);
+    // Recipes whose model digest a pool worker is computing: their geometry is released when it is ready (see
+    // ModelRecipe::uploaded_deferred). Polled by every upload, so nothing waits for a hash.
+    std::vector<std::shared_ptr<const Resource::Recipe>> pending_model_digests_;
+    void settle_model_digests();
+    // The post-upload release of a model's kept geometry: deferred to the pool when there is one, else taken now.
+    void release_model_geometry(const Resource::Recipe& recipe, const std::shared_ptr<const Resource::Recipe>& kept);
     std::size_t model_reload_failures_{};
 };
 

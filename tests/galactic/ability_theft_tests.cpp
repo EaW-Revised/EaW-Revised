@@ -139,6 +139,60 @@ void voiced(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&)
         expect(count(Kind::slice_failure) == (!wins && local == 2 ? 1 : 0), "a failed slice voices Slice_Failure to the local owner only");
     }
 }
+// WGUI-187-S8 (legacy #9823): the slice's advisor line goes to the acting owner, in that owner's faction colour; a generic hero the
+// planet captures tells the acting owner it failed and the planet's target-allegiance player that it was prevented.
+void advisor_lines(const eawr::sim::PartitionExecutor& pool) {
+    using Advisor = gc::GalacticFeedbackNotice::Advisor;
+    std::vector<std::string> scratch;
+    const auto lines = [](const std::vector<gc::GalacticFeedbackNotice>& notices) {
+        std::vector<gc::GalacticFeedbackNotice> result;
+        for (const auto& notice : notices) if (notice.kind == gc::GalacticFeedbackNotice::Kind::advisor_line) result.push_back(notice);
+        return result;
+    };
+    for (const bool wins : {true, false}) {
+        auto config = setup(wins); ability_fixture::add_observer(config, 2, {1000}); config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto prepared = prepare(game, config, pool, scratch);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); static_cast<void>(take(game.step(pool)));
+        const auto got = lines(notices);
+        expect(got.size() == 1 && got[0].player == 2 && got[0].colour_player == 2 && got[0].planet == config.planets[0].id
+            && got[0].ability == gc::AbilityKind::technology_theft, "one slice advisor line, to the acting owner, in that owner's colour");
+        if (got.size() != 1) continue;
+        if (wins) expect(got[0].advisor == Advisor::slice_success && got[0].target_type == first_type, "a successful slice names the technology");
+        else expect(got[0].advisor == Advisor::slice_captured || got[0].advisor == Advisor::slice_lost_effort
+            || got[0].advisor == Advisor::slice_cheated, "a failed slice is one of the three failure lines");
+    }
+    // The three failure lines each occur for some seed: find a seed per line.
+    std::set<Advisor> seen;
+    for (std::uint64_t seed = 1; seed <= 40 && seen.size() < 3; ++seed) {
+        auto config = setup(false); config.seed = seed; ability_fixture::add_observer(config, 2, {1000});
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto prepared = prepare(game, config, pool, scratch);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); static_cast<void>(take(game.step(pool)));
+        for (const auto& line : lines(notices)) seen.insert(line.advisor);
+    }
+    expect(seen == std::set<Advisor>{Advisor::slice_captured, Advisor::slice_lost_effort, Advisor::slice_cheated},
+        "the roll's three failure branches each queue their own line");
+    {   // An auto-captured generic hero: no roll, vigilance lines.
+        auto config = setup(true); config.ability_host->profiles[0].named = false;
+        for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = true;
+        ability_fixture::add_observer(config, 2, {1000}); config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) { notices.push_back(notice); });
+        const auto prepared = prepare(game, config, pool, scratch);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); static_cast<void>(take(game.step(pool)));
+        const auto got = lines(notices);
+        const auto target = game.galaxy().snapshot()->control()->state[0].target_player;
+        expect(got.size() == 2 && got[0].advisor == Advisor::vigilance_failure && got[0].player == 2 && got[0].colour_player == 2
+            && got[1].advisor == Advisor::vigilance_prevented && got[1].player == target && got[1].colour_player == target
+            && got[0].ability == gc::AbilityKind::technology_theft, "a captured slicer: failed to its owner, prevented to the planet's allegiance player");
+    }
+}
 void lifecycle(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     auto config = setup(); auto changed = config.ability_host->profiles[0]; changed.type = 1002;
     changed.theft->availability = {{f(0), f(2)}, {f(5), f(2)}};
@@ -704,7 +758,7 @@ int case_galactic_ability_theft_tests() {
     try {
         std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline); parent_loss(one, baseline); landing_theft_seam(one, baseline); ai_landing_theft(one, baseline); ai_landing_loss_notification(one, baseline); spy_cases(one, baseline); first_appropriate_bearer(one, baseline); consumed_contained_spy(one, baseline); auto_spy_cases(one, baseline); auto_spy_boundary(one, baseline); auto_spy_landed_group(one, baseline);
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); lifecycle(pool, hashes); parent_loss(pool, hashes); landing_theft_seam(pool, hashes); ai_landing_theft(pool, hashes); ai_landing_loss_notification(pool, hashes); spy_cases(pool, hashes); first_appropriate_bearer(pool, hashes); consumed_contained_spy(pool, hashes); auto_spy_cases(pool, hashes); auto_spy_boundary(pool, hashes); auto_spy_landed_group(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); advisor_lines(pool); lifecycle(pool, hashes); parent_loss(pool, hashes); landing_theft_seam(pool, hashes); ai_landing_theft(pool, hashes); ai_landing_loss_notification(pool, hashes); spy_cases(pool, hashes); first_appropriate_bearer(pool, hashes); consumed_contained_spy(pool, hashes); auto_spy_cases(pool, hashes); auto_spy_boundary(pool, hashes); auto_spy_landed_group(pool, hashes);
             expect(hashes == baseline, "theft effects and restore hashes equal on1/2/4/8");
         }
         observer_and_idle();

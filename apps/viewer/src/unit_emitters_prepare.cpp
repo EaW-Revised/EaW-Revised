@@ -97,11 +97,16 @@ template<class System>
 } // namespace
 
 void UnitEmitters::prepare_assets(const SpacePopulation& population) {
+    prepare_assets_data(population);
+    finish_prepare_assets();
+}
+
+void UnitEmitters::prepare_assets_data(const SpacePopulation& population) {
     if (assets_prepared_) return;
     const auto began = std::chrono::steady_clock::now();
     std::set<std::string> models, frames, systems, sources, attached_models;
     std::map<std::string, std::string> attached_paths;
-    std::vector<const EffectSystem*> reachable_systems;
+    prewarm_reachable_systems_.clear();
     const auto source = [&](const std::string& path) {
         if (sources.insert(path).second) {
             if (const auto entry = filesystem_->stat(path)) prepared_source_bytes_ += entry.value().size;
@@ -114,7 +119,7 @@ void UnitEmitters::prepare_assets(const SpacePopulation& population) {
         const EffectSystem& prepared = effect_system(path);
         if (prepared.system) {
             ++prepared_systems_;
-            reachable_systems.push_back(&prepared);
+            prewarm_reachable_systems_.push_back(&prepared);
         }
     };
     const auto prepare_model = [&](const scene::Placement& placement, const bool death_clone) {
@@ -165,13 +170,31 @@ void UnitEmitters::prepare_assets(const SpacePopulation& population) {
             prepare_model(attached, false);
         }
     }
+    // The textures the prewarm below will ask for are decoded (and their mip chains made) here, on the data thread.
+    const auto ahead = [this](const std::string& authored) {
+        const std::size_t slash = authored.find_last_of("/\\");
+        const std::string key = lower(slash == std::string::npos ? authored : authored.substr(slash + 1));
+        if (textures_.find(key) != textures_.end() || ahead_textures_.find(key) != ahead_textures_.end()) return;
+        ahead_textures_.emplace(key, decode_particle_texture(key));
+    };
+    for (const EffectSystem* system : prewarm_reachable_systems_) {
+        for (const auto& plan : particles::plan_system(*system->system)) {
+            if (!plan.drawable) continue;
+            ahead(plan.texture);
+            if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty()) ahead(plan.normal_texture);
+        }
+    }
     asset_prepare_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+}
+
+void UnitEmitters::finish_prepare_assets() {
+    if (assets_prepared_) return;
     // Warm the same authored closure before Begin, in population reference order.
     // Dormant backend holds pin shared textures/programs, without spawning
     // logical effects or consuming their entity seeds, ages or live draw order.
     const auto warm_began = std::chrono::steady_clock::now();
     std::vector<particles::EmitterRenderPlan> reachable_plans;
-    for (const EffectSystem* system : reachable_systems) {
+    for (const EffectSystem* system : prewarm_reachable_systems_) {
         auto plans = particles::plan_system(*system->system);
         for (auto& plan : plans) {
             if (!plan.drawable) continue;
@@ -201,6 +224,8 @@ void UnitEmitters::prepare_assets(const SpacePopulation& population) {
     backend_warm_texture_bytes_ = backend_->prewarmed_texture_bytes();
     backend_warm_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - warm_began).count();
+    prewarm_reachable_systems_.clear();
+    ahead_textures_.clear(); // what the prewarm did not ask for is decoded again on demand, as before
     assets_prepared_ = true;
 }
 
@@ -243,21 +268,28 @@ const assets::Texture* UnitEmitters::resolve_texture(const std::string_view auth
     auto found = textures_.find(name);
     if (found == textures_.end()) {
         std::optional<assets::Texture> decoded;
-        std::string stem = name;
-        for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-            if (stem.ends_with(suffix)) stem.resize(stem.size() - suffix.size());
-        }
-        for (const std::string& candidate : {"data/art/textures/" + name, "data/art/textures/" + stem + ".tga",
-                                             "data/art/textures/" + stem + ".dds"}) {
-            if (!filesystem_->stat(candidate)) continue;
-            if (auto loaded = load_particle_texture(*filesystem_, candidate)) {
-                decoded = std::move(loaded.value());
-                break;
-            }
+        if (const auto ahead = ahead_textures_.find(name); ahead != ahead_textures_.end()) {
+            decoded = std::move(ahead->second);
+            ahead_textures_.erase(ahead);
+        } else {
+            decoded = decode_particle_texture(name);
         }
         found = textures_.emplace(name, std::move(decoded)).first;
     }
     return found->second ? &*found->second : nullptr;
+}
+
+std::optional<assets::Texture> UnitEmitters::decode_particle_texture(const std::string& name) const {
+    std::string stem = name;
+    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
+        if (stem.ends_with(suffix)) stem.resize(stem.size() - suffix.size());
+    }
+    for (const std::string& candidate : {"data/art/textures/" + name, "data/art/textures/" + stem + ".tga",
+                                         "data/art/textures/" + stem + ".dds"}) {
+        if (!filesystem_->stat(candidate)) continue;
+        if (auto loaded = load_particle_texture(*filesystem_, candidate)) return std::move(loaded.value());
+    }
+    return std::nullopt;
 }
 
 const UnitEmitters::EffectSystem& UnitEmitters::effect_system(const std::string& path) {

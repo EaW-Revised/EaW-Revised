@@ -72,6 +72,11 @@ struct LiveSaveCampaignSource {
     std::vector<Faction> factions; // each save resolves its seat's player here
     std::optional<campaign::CampaignCustomOptions> custom{};
 };
+// #9796: who held a logical seat (the lobby display name); written with every save of a multiplayer game as a side record.
+struct LiveSaveSeating {
+    sim::galactic::SeatId seat{};
+    std::string name;
+};
 struct LiveSaveOptions {
     // UTF-8 filesystem directory, decoded by the save repository.
     std::string directory;
@@ -82,6 +87,8 @@ struct LiveSaveOptions {
     std::function<mods::ModDescription()> mounted_mods_snapshot;
     // Filled from a prepared authored campaign when absent; synthetic galaxies save without one.
     std::optional<LiveSaveCampaignSource> campaign;
+    // Multiplayer games only: the seat table's players by name; empty writes no record.
+    std::vector<LiveSaveSeating> seating;
 };
 struct LiveSaveRequest {
     sim::galactic::SeatId seat{};
@@ -592,7 +599,7 @@ public:
     [[nodiscard]] std::shared_ptr<const sim::galactic::story::SpeechQueue> story_speech() const;
     // Returns a conflict-scoped feed. Stale feeds cannot start or command a later child.
     // Readiness belongs to the live pacer; it never enters GameSession's state or replay.
-    [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat, bool watching = false);
+    [[nodiscard]] std::shared_ptr<TacticalFeed> battle_feed(sim::EntityId conflict, sim::galactic::SeatId seat);
     void battle_ready(sim::EntityId conflict);
     // Optional live startup barrier for a validated restored first frame/HUD.
     void presentation_ready();

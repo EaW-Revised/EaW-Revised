@@ -1,5 +1,14 @@
 # Empire at War Revised
 
+[![CI](https://github.com/EaW-Revised/EaW-Revised/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EaW-Revised/EaW-Revised/actions/workflows/ci.yml?query=branch%3Amain)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg?logo=cplusplus)](docs/build.md)
+[![Godot 4.7.2](https://img.shields.io/badge/Godot-4.7.2-478CBF.svg?logo=godotengine&logoColor=white)](apps/viewer/README.md)
+[![Release](https://img.shields.io/github/v/release/EaW-Revised/EaW-Revised?label=release)](https://github.com/EaW-Revised/EaW-Revised/releases)
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/ZRPvCzazB)
+[![Ideas board](https://img.shields.io/badge/ideas-suggest%20%26%20vote-8250DF.svg?logo=github)](https://github.com/EaW-Revised/EaW-Revised/discussions/categories/ideas)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20project-FF5E5B.svg?logo=ko-fi&logoColor=white)](https://ko-fi.com/mister_fordo)
+
 A modern, standalone engine reimplementation for **Empire at War** and **Forces of Corruption**. The project targets Forces of Corruption only.
 
 The project is in early development: releases are a playable preview, not yet a replacement for the original game. v0.3.12 is the latest public release.
@@ -8,7 +17,7 @@ You need your own copy of Forces of Corruption and any mods you want to use. Gam
 
 ## Install and play
 
-Download the Windows x64 or Linux x64 player from [Releases](https://github.com/EaW-Revised/EaW-Revised/releases). On Windows, extract the package and run `Revised Launcher.exe` (or `EAWR.exe` to play without mods); on Linux, run `./play.sh`. The Windows programs are code-signed; the Linux player has no launcher. See the [player guide](docs/player-guide.md) for details.
+Download the Windows x64 or Linux x64 player from [Releases](https://github.com/EaW-Revised/EaW-Revised/releases). On Windows, extract the package and run `Revised Launcher.exe` (or `EAWR.exe` to play without mods); on Linux, download the AppImage, make it executable (`chmod +x`) and run it. The Windows programs are code-signed. See the [player guide](docs/player-guide.md) for details.
 
 [Wiki](https://github.com/EaW-Revised/EaW-Revised/wiki) · [Releases](https://github.com/EaW-Revised/EaW-Revised/releases) · [Build instructions](docs/build.md) · [Discord](https://discord.gg/ZRPvCzazB) · [Ko-fi](https://ko-fi.com/mister_fordo)
 

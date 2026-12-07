@@ -315,9 +315,19 @@ std::string alpha_epilogue(const RenderVariant& variant, const std::string& loca
     }
     return out;
 }
+// The fixed-function fog blend of a stage that writes the FOG output (S-37): the vertex stage's factor travels in its own
+// varying and the fragment stage blends its final stored colour toward the environment's stored fog colour by it. Only an
+// opaque or alpha-mixed pass is blended; an additive or multiplied pass keeps its colour (the installed additive effects
+// write a constant factor, S-37).
+inline constexpr std::string_view fog_factor_varying = "eawr_fog_factor", fog_color_uniform = "eawr_distance_fog_color";
+inline constexpr std::uint32_t usage_fog = 11U;
+bool fog_blends(const RenderVariant& variant) noexcept {
+    return variant.blend == RenderVariant::Blend::none || variant.blend == RenderVariant::Blend::mix;
+}
+// `fogged` is written by the vertex stage (it writes a FOG output) and read by the fragment stage of the same material.
 void reconcile_ports(const runtime::StageArtifact& artifact, const lower::LoweredStage& stage,
     std::string& declarations, std::string& body, bool vertex, std::uint32_t& semantics, const RenderVariant& variant,
-    const LinkWidths& widths) {
+    const LinkWidths& widths, bool& fogged) {
     std::string arguments;
     bool position{}, color{};
     std::set<std::tuple<lower::Direction, std::optional<std::uint32_t>, std::uint32_t>> locations;
@@ -398,8 +408,21 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
             const auto found = widths.find(link_key(artifact, port));
             const auto width = found != widths.end() ? found->second : port.type.width;
             body += "    " + varying(artifact, port) + " = " + padded(local, port.type.width, width, port) + ";\n";
+            const auto& reflected = interface_port(artifact, port);
+            if (!fogged && reflected.source.semantic && reflected.source.semantic->usage == usage_fog
+                && reflected.source.semantic->index == 0U && port.type.scalar == lower::Scalar::floating) {
+                fogged = true;
+                declarations += "varying float " + std::string(fog_factor_varying) + ";\nglobal uniform vec3 "
+                    + std::string(fog_color_uniform) + ";\n";
+                body += "    " + std::string(fog_factor_varying) + " = clamp(" + local + (port.type.width == 1U ? "" : ".x") + ", 0.0, 1.0);\n";
+            }
         }
-        else body += "    ALBEDO = " + (variant.blend == RenderVariant::Blend::multiply ? "clamp(" + local + ".rgb, vec3(0.0), vec3(1.0))" : local + ".rgb") + ";\n" + alpha_epilogue(variant, local);
+        else {
+            body += "    ALBEDO = " + (variant.blend == RenderVariant::Blend::multiply ? "clamp(" + local + ".rgb, vec3(0.0), vec3(1.0))" : local + ".rgb") + ";\n";
+            if (fogged && fog_blends(variant)) body += "    ALBEDO = mix(" + std::string(fog_color_uniform) + ", ALBEDO, "
+                + std::string(fog_factor_varying) + ");\n";
+            body += alpha_epilogue(variant, local);
+        }
     }
 }
 LinkWidths link(const runtime::StageArtifact& vertex_artifact, const lower::LoweredStage& vertex,
@@ -725,8 +748,10 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
         }
         const auto build = [&](const RenderVariant& chosen, MaterialDescription& material) {
             auto text = declarations; std::string vertex_body, fragment_body;
-            reconcile_ports(vertex, vs.value(), text, vertex_body, true, out.vertex_semantics, chosen, widths);
-            reconcile_ports(fragment, fs.value(), text, fragment_body, false, out.vertex_semantics, chosen, widths);
+            bool fogged{};
+            reconcile_ports(vertex, vs.value(), text, vertex_body, true, out.vertex_semantics, chosen, widths, fogged);
+            reconcile_ports(fragment, fs.value(), text, fragment_body, false, out.vertex_semantics, chosen, widths, fogged);
+            out.fogged = out.fogged || (fogged && fog_blends(chosen));
             // The mesh upload swaps winding, and native clip positions apply the
             // target Y correction. Baseline source CCW culling therefore maps to
             // Godot front culling rather than its implicit back-cull default.

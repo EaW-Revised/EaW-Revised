@@ -63,6 +63,7 @@ enum class SectionId : std::uint16_t {
     // 0x8001: the live transport's queued input (platform-owned).
     campaign_identity = 0x8002, // #3035: authored campaign/faction a player save belongs to
     build_identity = 0x8003, // #8648: the build that wrote a galaxy save (core::build_identity()), optional
+    seating_record = 0x8004, // #9796: who held each logical seat when a multiplayer galaxy save was written, optional
 };
 
 [[nodiscard]] std::string_view section_name(std::uint16_t id) noexcept;

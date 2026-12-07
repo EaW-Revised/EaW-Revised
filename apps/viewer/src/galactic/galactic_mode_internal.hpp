@@ -1490,6 +1490,12 @@ struct GalacticMode::State final {
     // WGM-76 / WGUI-66: a planet's political control changed hands. `bonus` is the capture bonus paid to the local player.
     void enqueue_owner_change(sim::galactic::PlanetId planet, std::optional<sim::galactic::PlayerId> old_owner,
         std::optional<sim::galactic::PlayerId> new_owner, std::optional<std::int64_t> bonus);
+    // WGUI-187-S8 (legacy #9823): the hero ability result lines and the planetary-revolt line, queued urgent in the resolver
+    // colour of the relevant faction. Each producer's own gate: the local player is the notice's recipient; a revolt also needs a
+    // planet the local player has discovered.
+    void enqueue_ability_line(const sim::galactic::GalacticFeedbackNotice& notice);
+    [[nodiscard]] std::string type_display_name(sim::galactic::TypeId) const;
+    [[nodiscard]] bool type_is_named_hero(sim::galactic::TypeId) const;
     void service_approach(double delta);
     // WAR-64 / WGUI-120: each newly published auto-resolve outcome queues its hero-loss and result lines once, keyed by
     // conflict id. The outcome present when the mode first looks, or first looks after a load, is taken as announced.
@@ -1526,10 +1532,11 @@ struct GalacticMode::State final {
     sim::EntityId conflict{};
     sim::EntityId ready_gate_logged_conflict{}; // #8449: the conflict whose gate release was last logged
     std::optional<std::chrono::steady_clock::time_point> battle_ready_due;
-    // Local presentation choice only; never saved or submitted as an order.
+    // Local presentation choice only; never saved or submitted as an order. #9635: whether a seat that chose to spectate
+    // (the agreed join row) shows the battle is the session's; this only lets it look at the galaxy meanwhile.
     sim::EntityId watch_conflict{};
     sim::EntityId failed_presentation_conflict{};
-    bool watching_battle{};
+    bool spectator_on_map{};
     godot::CanvasLayer* watch_layer{};
     EawrUiButton* watch_nav{};
     godot::Vector2 watch_size{};

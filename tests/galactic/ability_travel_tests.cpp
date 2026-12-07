@@ -389,6 +389,34 @@ void siphon_generic_capture(const eawr::sim::PartitionExecutor& pool) {
     auto kept = take(Game::create(named)); submit(kept, move(named)); (void)take(kept.step(pool)); finish(kept, pool);
     expect(economy_row(kept.galaxy(), enemy_planet)->siphon.active, "a named hero is not captured by that planet flag");
 }
+// WGUI-187-S8 (legacy #9823): the siphon's advisor lines. A begun siphon tells the acting owner, in the colour of the planet's
+// owner; a generic hero the planet captures tells its owner it failed and the planet's allegiance player it was prevented.
+void siphon_advisor(const eawr::sim::PartitionExecutor& pool) {
+    using Advisor = gc::GalacticFeedbackNotice::Advisor;
+    for (const bool captured : {false, true}) {
+        auto config = siphon_setup(false);
+        if (captured) {
+            config.ability_host->profiles[0].named = false;
+            config.ability_host->theft_planets.push_back({enemy_planet, ability_fixture::whole(1), ability_fixture::whole(1), {}, true});
+        }
+        ability_fixture::add_observer(config, 2, {1000, 2000}); config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
+        auto game = take(Game::create(config));
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) {
+            if (notice.kind == gc::GalacticFeedbackNotice::Kind::advisor_line) notices.push_back(notice);
+        });
+        submit(game, move(config)); (void)take(game.step(pool)); finish(game, pool);
+        if (!captured) {
+            expect(notices.size() == 1 && notices[0].advisor == Advisor::siphon_begin && notices[0].player == 2
+                && notices[0].planet == enemy_planet && notices[0].colour_player == 1 && notices[0].ability == gc::AbilityKind::credit_siphon,
+                "a begun siphon tells the acting owner, in the colour of the planet's owner");
+        } else {
+            expect(notices.size() == 2 && notices[0].advisor == Advisor::vigilance_failure && notices[0].player == 2
+                && notices[0].colour_player == 2 && notices[1].advisor == Advisor::vigilance_prevented && notices[1].player == 1
+                && notices[1].colour_player == 1 && notices[1].planet == enemy_planet, "a captured generic siphon bearer: failed to its owner, prevented to the planet's allegiance player");
+        }
+    }
+}
 // Counts every command refusal the seat is told about while the fleet is still travelling and on its arrival step.
 template <class Session> unsigned refusals_until_arrival(Session& game, const eawr::sim::PartitionExecutor& pool) {
     unsigned count{};
@@ -510,7 +538,7 @@ int case_galactic_ability_travel_tests() {
         eawr::platform::ThreadWorkerAdapter pool(1);
         final_and_save(pool); clear_and_stale(pool); paths_launch_merge(pool); destruction_uses_qualified_bearer(pool);
         consumed_spy_arrival();
-        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_refusals(pool); siphon_generic_capture(pool);
+        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_advisor(pool); siphon_refusals(pool); siphon_generic_capture(pool);
         siphon_sibling_refusal(pool); siphon_authored_respawn(pool);
         siphon_workers_and_validation();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

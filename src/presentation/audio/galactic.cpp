@@ -109,6 +109,7 @@ std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticE
         case Kind::corruption_commencing_voiced: return std::nullopt; // speech/hologram, not a sound cue
         case Kind::planet_destroyed: return std::nullopt; // WGP-193: the source ability supplies its authored target cue.
         case Kind::hero_respawned: return std::nullopt; // WGM-136: the scheduled type supplies its own cue.
+        case Kind::advisor_line: return std::nullopt; // WGUI-187-S8: advisor text only; the ability's own cue is separate.
         }
         return std::nullopt;
     }

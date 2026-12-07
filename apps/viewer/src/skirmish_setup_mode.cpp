@@ -11,7 +11,10 @@
 #include "setup_profile_policy.hpp"
 #include "startup_window.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include "lan_instance_options.hpp"
 #include "lan_lobby_screen.hpp"
 #include "lan_broadcast_source.hpp"
@@ -125,7 +128,7 @@ void navigate_popup(EawrUiCombo* combo, int target) {
 struct SkirmishSetupMode::State final {
     explicit State(Options value) : options(std::move(value)),
         shaders(options.cache_shaders ? std::make_shared<GodotShaderCache>() : nullptr) {}
-    ~State() { if (online_id && UtilityFunctions::is_instance_id_valid(online_id) && online_screen->get_parent() == nullptr) memdelete(online_screen); }
+    ~State() { join_splash_prefetch(); if (online_id && UtilityFunctions::is_instance_id_valid(online_id) && online_screen->get_parent() == nullptr) memdelete(online_screen); }
     EawrLanLobby* online_screen{};
     int64_t online_id{};
     bool online_mode{};
@@ -135,6 +138,15 @@ struct SkirmishSetupMode::State final {
     CanvasLayer* startup_layer{};
     TextureRect* startup_picture{};
     std::vector<core::LoadNote> startup_notes;
+    // #6181: a worker that reads the splash file into the OS cache while the mount runs (startup_splash_loose_hint),
+    // so the splash's own read after the mount finds it cached. Timing only: the mount's own selection still decides.
+    std::thread splash_prefetch;
+    std::atomic<std::uint64_t> splash_prefetch_bytes{};
+    std::atomic<std::int64_t> splash_prefetch_us{};
+    std::atomic<bool> splash_prefetch_hinted{};
+    void start_splash_prefetch(const std::vector<vfs::MountSpec>& specs);
+    void join_splash_prefetch();
+    [[nodiscard]] bool startup_uk_locale() const;
     ColorRect* background{};
     bool scene_running{};
     Control* root{};
@@ -399,6 +411,7 @@ bool SkirmishSetupMode::State::mount() {
         mounted_layers.push_back(manifest.mount.layer_id);
         specs.push_back(std::move(manifest.mount));
     }
+    start_splash_prefetch(specs);
     auto mounted = read_with_startup_messages([&] { return vfs::Vfs::mount(specs); });
     if (!mounted) { failure = core::format_diagnostic(mounted.error()); return false; }
     filesystem = std::make_shared<const vfs::Vfs>(std::move(mounted).value());
@@ -406,6 +419,7 @@ bool SkirmishSetupMode::State::mount() {
     auto constants = model::startup_constants(*filesystem);
     if (constants) startup_constants.emplace(std::move(constants).value());
     else startup_constants_failure = constants.error().message;
+    MenuTimeline::mark("startup_constants_read");
     apply_tooltip_delay();
     return true;
 }
@@ -424,6 +438,44 @@ void SkirmishSetupMode::State::apply_tooltip_delay() const {
     UtilityFunctions::print("EAWR tooltip delay: Tooltip_Delay ", delay_ms, " ms, gui/timers/tooltip_delay_sec ", applied);
 }
 
+bool SkirmishSetupMode::State::startup_uk_locale() const {
+    const auto locale = core::to_lower(utf8(TranslationServer::get_singleton()->get_locale()));
+    return locale == "en_gb" || locale.starts_with("en_gb_");
+}
+
+void SkirmishSetupMode::State::start_splash_prefetch(const std::vector<vfs::MountSpec>& specs) {
+    join_splash_prefetch();
+    splash_prefetch_bytes = 0;
+    splash_prefetch_us = 0;
+    splash_prefetch_hinted = false;
+    // Only the loose-tree facts cross to the worker (no archive list, no engine object): it reads files by path.
+    std::vector<vfs::MountSpec> layers;
+    layers.reserve(specs.size());
+    for (const auto& spec : specs) layers.push_back(vfs::MountSpec{spec.layer_id, spec.data_root, spec.loose_logical_prefix, {}});
+    const bool uk = startup_uk_locale();
+    splash_prefetch = std::thread([this, layers = std::move(layers), uk] {
+        try {
+            const auto begin = std::chrono::steady_clock::now();
+            if (const auto hint = model::startup_splash_loose_hint(layers, model::skirmish_setup_language, uk)) {
+                splash_prefetch_hinted = true;
+                splash_prefetch_bytes = vfs::prefetch_loose_file(layers[hint->layer], hint->logical_path);
+            }
+            splash_prefetch_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
+        } catch (...) {
+            // A hint that cannot be read costs nothing: the mount's selection reads the file itself.
+        }
+    });
+}
+
+void SkirmishSetupMode::State::join_splash_prefetch() {
+    if (!splash_prefetch.joinable()) return;
+    splash_prefetch.join();
+    if (MenuTimeline::enabled()) {
+        UtilityFunctions::print("EAWR splash prefetch: hinted=", splash_prefetch_hinted.load() ? 1 : 0,
+            " bytes=", static_cast<int64_t>(splash_prefetch_bytes.load()), " worker_ms=", static_cast<double>(splash_prefetch_us.load()) / 1000.0);
+    }
+}
+
 void SkirmishSetupMode::State::show_startup() {
     // SPL-01/02: select from constants, then draw the resolved still over the window.
     startup_layer = memnew(CanvasLayer);
@@ -435,11 +487,13 @@ void SkirmishSetupMode::State::show_startup() {
     black->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT);
     black->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
     if (!startup_constants) return;
-    const auto locale = core::to_lower(utf8(TranslationServer::get_singleton()->get_locale()));
-    const bool uk = locale == "en_gb" || locale.starts_with("en_gb_");
+    const bool uk = startup_uk_locale();
     const std::string name = model::startup_splash_name(startup_constants->root, model::skirmish_setup_language, uk);
     Ref<Image> image;
     std::set<std::tuple<std::string, std::string, std::string>> rejected;
+    MenuTimeline::mark("splash_name_selected");
+    join_splash_prefetch();
+    MenuTimeline::mark("splash_prefetch_joined");
     static_cast<void>(model::select_startup_splash(filesystem->layer_ids(), name,
         [&](const std::string& layer_id, const std::string& path) {
             auto records = filesystem->candidates(path);
@@ -448,11 +502,14 @@ void SkirmishSetupMode::State::show_startup() {
                 if (record.layer_id != layer_id) continue;
                 if (rejected.contains({record.layer_id, record.source_id, record.canonical_path})) continue;
                 auto bytes = filesystem->open(record);
+                MenuTimeline::mark("splash_read");
                 if (bytes) {
                     auto texture = assets::load_texture(bytes.value(), assets::source_from(record));
+                    MenuTimeline::mark("splash_decoded");
                     if (texture) {
                         std::string problem;
                         image = texture_image(texture.value(), problem);
+                        MenuTimeline::mark("splash_image");
                         if (image.is_valid()) return true;
                     }
                 }
@@ -473,6 +530,7 @@ void SkirmishSetupMode::State::show_startup() {
     startup_picture = rect;
     startup_layer->add_child(rect);
     rect->set_texture(ImageTexture::create_from_image(image));
+    MenuTimeline::mark("splash_uploaded");
     rect->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
     rect->set_stretch_mode(TextureRect::STRETCH_SCALE);
     rect->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);

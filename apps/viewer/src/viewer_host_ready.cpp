@@ -534,6 +534,8 @@ void ViewerHost::begin_front_end_startup() {
     MenuTimeline::mark("setup_construct");
     if (!skirmish_setup_->prepare_startup(*this)) {
         status_message_ = skirmish_setup_->failure();
+        // #6181: the log says why the neutral image stayed (ready() prints the same failure for the setup path).
+        UtilityFunctions::printerr(String::utf8(status_message_.c_str()));
         static_cast<void>(write_report("failed"));
         stop(2);
         return;

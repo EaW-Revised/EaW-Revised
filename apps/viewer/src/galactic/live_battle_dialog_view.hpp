@@ -132,7 +132,7 @@ private:
     // #8821: while the join is open nobody loads the battle, so every other active human seat (a fighter, or a seat that
     // already chose) sees the same panel without buttons: "waiting for players to choose a side" and the countdown.
     const bool join_open = platform::battle_join_open(frame);
-    const bool join_pending = join_open
+    const bool join_pending = frame.battle_join && frame.conflict && frame.battle_join->conflict == frame.conflict->id
         && std::find(frame.battle_join->pending.begin(), frame.battle_join->pending.end(), seat) != frame.battle_join->pending.end();
     bool join_waiting = false;
     if (join_open && !join_pending && frame.latest) {
@@ -163,8 +163,18 @@ private:
         }
         // Whole seconds left of the agreed deadline (session ticks); the session applies the default at the deadline.
         constexpr std::uint64_t fps = sim::galactic::galactic_frames_per_second;
-        view.pending_countdown = join.deadline_tick > frame.session_tick
-            ? (join.deadline_tick - frame.session_tick + fps - 1) / fps : 0U;
+        // #9635: a seat that stays out has nothing to wait for, so only a legacy row (saved before it) still counts down.
+        if (!join.resolved)
+            view.pending_countdown = join.deadline_tick > frame.session_tick
+                ? (join.deadline_tick - frame.session_tick + fps - 1) / fps : 0U;
+        if (frame.latest && frame.latest->seat_control() && frame.latest->seat_control()->battle) {
+            const auto& rows = frame.latest->seat_control()->battle->joins;
+            const auto row = std::find_if(rows.begin(), rows.end(), [seat](const auto& value) { return value.seat == seat; });
+            if (row != rows.end()) {
+                view.join_spectating = row->side == sim::galactic::BattleJoinSide::spectate;
+                view.response_revision = static_cast<std::uint64_t>(row->side) + 1;
+            }
+        }
         view.join_allowed = platform::battle_join_order(frame, seat, join.conflict, true).has_value();
         view.join_waiting = join_waiting;
         return view;

@@ -59,6 +59,8 @@ struct Program final {
     // is a per-entity input (shader-evaluation.md: team colour is a material parameter override), supplied to
     // Surface::update; an entity without one keeps the authored value or the effect's own declared default.
     std::optional<std::size_t> colorization;
+    // The vertex stage writes a FOG output and the pass blends toward the environment's fog colour (S-37).
+    bool fogged{};
     std::vector<Texture> textures;
     std::vector<MaterialBinding> instance_defaults;
     // AlphaBlendEnable set by an effect parameter: material is the blend-off material, blend_on_* the blend-on one (same

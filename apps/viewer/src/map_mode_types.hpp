@@ -97,7 +97,11 @@ struct MapMode::State final {
     // #6144: the land session (loading screen, prepare, start) runs before the static composition so the composition can
     // see the start's removed records. ready_land_live then continues from the prepared session.
     [[nodiscard]] bool ready_land_session(Node3D&, const assets::Map&);
-    [[nodiscard]] bool ready_land_live(Node3D&, const assets::Map&, std::vector<sim::RenderInstance>&, sim::AssetId&, sim::EntityId&);
+    [[nodiscard]] bool begin_land_session(Node3D&, const assets::Map&);
+    [[nodiscard]] bool ready_land_live(Node3D&, const assets::Map&, std::vector<sim::RenderInstance>&, sim::AssetId&, sim::EntityId&,
+                                       const EnqueueLoadStep* enqueue = nullptr);
+    [[nodiscard]] bool finish_ready_land_live(bool complete_loading = true);
+    void complete_land_loading();
     [[nodiscard]] std::optional<int> process_land_live(double delta, const core::tick_profile::Recording& ui_recording);
     // Land submit cost for the perf trace (space reads its own view's): the snapshot copy plus renderer submit this frame,
     // and the transforms that submit sent. Only written with --eawr-perf-trace.
@@ -241,6 +245,7 @@ struct MapMode::State final {
     std::optional<TacticalHud::Options> hud_options;
     // MAT-10: the demo map's saved camera, drawn as a locked view (MapMode::Options::attract).
     std::optional<skirmish::AttractCamera> attract_camera;
+    std::optional<eawr::viewer::MapCameraSource> ready_space_camera;
     // The saved camera supplies the initial view before a battlecam subject is available.
     std::optional<AttractCamera> attract_motion;
     std::array<float, 3> attract_first_eye{};
@@ -267,6 +272,7 @@ struct MapMode::State final {
     EawrOptionsScreen* game_menu{};
     int64_t game_menu_id{};
     bool game_menu_warm_done{};
+    bool game_menu_prewarm_failed{};
     godot::Node3D* menu_host{};
     std::function<void()> menu_handler;
     bool menu_open{};
@@ -277,6 +283,7 @@ struct MapMode::State final {
     bool leave_to_menu{};
     // Escape / the options button. False when the battle is not in a state that has a menu.
     bool prepare_game_menu(bool finish);
+    bool queue_game_menu_prewarm(const EnqueueLoadStep& enqueue);
     bool open_game_menu();
     // Once per frame: a closed menu resumes the battle, and a confirmed Quit Game leaves it.
     void service_game_menu();
@@ -292,7 +299,9 @@ struct MapMode::State final {
     LanRecoveredNotice lan_recovered_notice;
     // Builds the HUD when asked for; false with `failure` set when the shell
     // cannot be read.
-    [[nodiscard]] bool build_hud(godot::Node3D& host, const std::optional<std::string>& context_name);
+    [[nodiscard]] bool build_hud(godot::Node3D& host, const std::optional<std::string>& context_name,
+                                 const EnqueueLoadStep* enqueue = nullptr);
+    [[nodiscard]] bool finish_build_hud(godot::Node3D& host);
     // #558: the performance overlay (docs/ui/perf-overlay.md), built the first time it is shown.
     // `--eawr-perf-overlay on` shows it from the first frame; the F3 key toggles it in any run.
     bool perf_requested{};
@@ -726,7 +735,10 @@ struct MapMode::State final {
     [[nodiscard]] bool fail_ready(std::string message);
     void parse_ready_arguments(std::string& lighting_argument, std::string& shadows_argument, std::string& environment_argument, std::string& bloom_argument, std::string& fog_argument_error);
     [[nodiscard]] bool configure_ready_options(std::string& lighting_argument, std::string& shadows_argument, std::string& environment_argument, std::string& bloom_argument, std::string& fog_argument_error);
-    [[nodiscard]] bool mount_ready_content(godot::Node3D& host, assets::ObjectTypeCatalog& placement_catalog, std::string& catalog_failure);
+    // With `defer_placement_catalog` and shared content, the object type catalog (a resolve of every object) is left empty here:
+    // the map worker builds it before it reads the map (the load step that joins the worker is the first to use it).
+    [[nodiscard]] bool mount_ready_content(godot::Node3D& host, assets::ObjectTypeCatalog& placement_catalog, std::string& catalog_failure,
+                                           bool defer_placement_catalog = false);
     [[nodiscard]] bool configure_ready_camera(Node3D& host, const assets::Map& map, const terrain::Mesh& mesh, const assets::Vec3f& minimum, const assets::Vec3f& maximum);
     [[nodiscard]] bool activate_land_camera(Node3D& host, const assets::Map& map, eawr::viewer::MapCameraSource source);
     [[nodiscard]] bool prepare_ready_particles(Node3D& host, const assets::Map& map);
@@ -739,6 +751,10 @@ struct MapMode::State final {
                                              sim::AssetId& next_asset, sim::EntityId& next_entity);
     [[nodiscard]] std::string terrain_material_program() const;
     void record_terrain_slots(const terrain::Mesh& mesh);
+    [[nodiscard]] bool upload_terrain_surface(const terrain::Mesh& mesh, const terrain::Chunk& chunk,
+                                             const terrain::Surface& surface, const MaterialDescription& terrain_material,
+                                             const assets::Texture& unused_texture, std::vector<sim::RenderInstance>& instances,
+                                             sim::AssetId& next_asset, sim::EntityId& next_entity);
     [[nodiscard]] bool upload_terrain_surfaces(const terrain::Mesh& mesh, const MaterialDescription& terrain_material,
                                               const assets::Texture& unused_texture, std::vector<sim::RenderInstance>& instances,
                                               sim::AssetId& next_asset, sim::EntityId& next_entity);
@@ -875,6 +891,7 @@ struct MapMode::State final {
     [[nodiscard]] bool prepare_live_population(Node3D& host, const assets::Map& map, std::optional<eawr::viewer::MapCameraSource>& space_camera_source, std::vector<std::uint32_t>& session_records, const EnqueueLoadStep* queue);
     // Set when an attract load has run the live-population sections as steps and re-enters ready_space.
     bool live_population_prepared{false};
+    bool space_finalize_pending{};
     [[nodiscard]] SpacePopulateHook make_population_hook();
     void collect_capture_variants(scene::VfsAssetCache& cache, PlacementComposition& work);
     void collect_placement_colours(PlacementComposition& work);

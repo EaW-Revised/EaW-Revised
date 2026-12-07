@@ -248,6 +248,8 @@ void GodotRenderer::Impl::set_distance_fog(const std::optional<lighting::Distanc
     if (!rendering) return;
     ensure_distance_fog_globals(*rendering);
     const lighting::FogGlobals globals = lighting::fog_globals(fog);
+    distance_fog_globals_ = globals;
+    apply_translation_fog();
     rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::vals_name).c_str()),
         Vector2(globals.vals.x, globals.vals.y));
     rendering->global_shader_parameter_set(StringName(std::string(distance_fog_source::color_name).c_str()),

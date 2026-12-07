@@ -97,7 +97,7 @@ bool GalacticMode::State::build_corruption_hud() {
         presentation::ui::ShellOrigin::centre);
     const auto look = presentation::ui::hud_shell(corruption_menu.anchors, command_catalog, command_faction);
     for (const auto& mesh : look.meshes) {
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
     }
     corruption_menu.panel->setup(std::move(setup), nullptr);
     for (const auto& anchor : corruption_menu.anchors.anchors()) {

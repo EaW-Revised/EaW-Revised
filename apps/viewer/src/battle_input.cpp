@@ -3,6 +3,7 @@
 #include "space_populate.hpp"
 
 #include "camera_input.hpp"
+#include "menu_timeline.hpp"
 #include "settings_store.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
 
@@ -64,32 +65,95 @@ BattleInput::~BattleInput() {
 }
 
 void BattleInput::prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
-                          const std::shared_ptr<GodotShaderCache>& shaders) {
+                          const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue) {
+    if (enqueue == nullptr) {
+        prepare_settings(filesystem);
+        prepare_world_ui(filesystem, catalog, live, shaders, nullptr);
+        prepare_cursor(filesystem, nullptr);
+        prepare_compass(filesystem, catalog, live, shaders, nullptr);
+        return;
+    }
+    // The same four parts in the same order, each a load step (between frames) instead of one callback.
+    const EnqueueLoadStep queue = *enqueue;
+    queue([this, &filesystem]() -> bool {
+        MenuTimeline::detail("battle input settings");
+        prepare_settings(filesystem);
+        return true;
+    });
+    queue([this, &filesystem, &catalog, &live, shaders, queue]() -> bool {
+        MenuTimeline::detail("battle input world ui");
+        prepare_world_ui(filesystem, catalog, live, shaders, &queue);
+        return true;
+    });
+    queue([this, &filesystem, queue]() -> bool {
+        MenuTimeline::detail("battle input cursor");
+        prepare_cursor(filesystem, &queue);
+        return true;
+    });
+    queue([this, &filesystem, &catalog, &live, shaders, queue]() -> bool {
+        MenuTimeline::detail("battle input compass");
+        prepare_compass(filesystem, catalog, live, shaders, &queue);
+        return true;
+    });
+}
+
+void BattleInput::prepare_settings(const vfs::Vfs& filesystem) {
     prepare_battle_selection_settings<ActiveSettings>(selection_fallback_, filesystem);
     world_ui_settings_ = ui::world_ui_settings(filesystem);
     for (const auto& diagnostic : world_ui_settings_.diagnostics) note(diagnostic);
-    world_ui_->prepare(filesystem, catalog, live, shaders);
+}
+
+void BattleInput::prepare_world_ui(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
+                                   const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue) {
+    world_ui_->prepare(filesystem, catalog, live, shaders, enqueue);
     hero_catalog_ = &catalog;
     heroes_tables_ = nullptr;
-    cursor_.prepare(filesystem);
+}
+
+void BattleInput::prepare_cursor(const vfs::Vfs& filesystem, const EnqueueLoadStep* enqueue) {
+    cursor_.prepare(filesystem, enqueue);
     beacon_gate_.delay = ui::beacon_place_delay(filesystem);
+}
+
+void BattleInput::prepare_compass(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
+                                  const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue) {
     // O-2: use the authored prop through the ordinary XML/model/material path.
     // The identity selects the UI prop; its model, scale and textures remain moddable.
     if (live.land_terrain() == nullptr && catalog.find("Space_Movement_Compass", data::Category::game_object)) {
         compass_renderer_ = std::make_unique<GodotRenderer>(*host_, shaders, false);
         SpacePopulation::Options options;
         options.catalog = &catalog;
+        options.texture_prefetch = enqueue != nullptr;
         BattleScene::PlacedUnit arrow;
         arrow.object_id = "Space_Movement_Compass";
         arrow.live_entity = 1;
         options.placed_ships.push_back(std::move(arrow));
         compass_population_ = std::make_unique<SpacePopulation>(std::move(options));
-        assets::Map map;
-        map.kind = assets::MapKind::space;
-        if (!compass_population_->compose(*compass_renderer_, map, filesystem, FixedCamera{}, {}, 1, 1)) {
-            note("compass: " + compass_population_->failure());
+        auto map = std::make_shared<assets::Map>();
+        map->kind = assets::MapKind::space;
+        if (enqueue) {
+            // A failed optional compass must not refuse the battle. Later queued
+            // steps are skipped after the first failure, as in the one-shot path.
+            const auto failed = std::make_shared<bool>(false);
+            const auto queue = *enqueue;
+            const EnqueueLoadStep optional = [queue, failed](LoadStep step) {
+                queue([failed, step = std::move(step)] {
+                    if (!*failed && !step()) *failed = true;
+                    return true;
+                });
+            };
+            if (!compass_population_->compose(*compass_renderer_, *map, filesystem, FixedCamera{}, {}, 1, 1, optional))
+                *failed = true;
+            queue([this, map, failed] {
+                if (*failed) note("compass: " + compass_population_->failure());
+                hide_compass();
+                return true;
+            });
+        } else {
+            if (!compass_population_->compose(*compass_renderer_, *map, filesystem, FixedCamera{}, {}, 1, 1))
+                note("compass: " + compass_population_->failure());
+            hide_compass();
         }
-        hide_compass();
     }
 }
 

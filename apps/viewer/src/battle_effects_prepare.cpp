@@ -168,21 +168,28 @@ const assets::Texture* BattleEffects::resolve_texture(const std::string_view aut
     auto found = textures_.find(name);
     if (found == textures_.end()) {
         std::optional<assets::Texture> decoded;
-        std::string stem = name;
-        for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
-            if (stem.ends_with(suffix)) stem.resize(stem.size() - suffix.size());
-        }
-        for (const std::string& candidate : {"data/art/textures/" + name, "data/art/textures/" + stem + ".tga",
-                                             "data/art/textures/" + stem + ".dds"}) {
-            if (!filesystem_->stat(candidate)) continue;
-            if (auto loaded = load_particle_texture(*filesystem_, candidate)) {
-                decoded = std::move(loaded.value());
-                break;
-            }
+        if (const auto ahead = ahead_textures_.find(name); ahead != ahead_textures_.end()) {
+            decoded = std::move(ahead->second);
+            ahead_textures_.erase(ahead);
+        } else {
+            decoded = decode_particle_texture(name);
         }
         found = textures_.emplace(name, std::move(decoded)).first;
     }
     return found->second ? &*found->second : nullptr;
+}
+
+std::optional<assets::Texture> BattleEffects::decode_particle_texture(const std::string& name) const {
+    std::string stem = name;
+    for (const std::string_view suffix : {std::string_view(".tga"), std::string_view(".dds")}) {
+        if (stem.ends_with(suffix)) stem.resize(stem.size() - suffix.size());
+    }
+    for (const std::string& candidate : {"data/art/textures/" + name, "data/art/textures/" + stem + ".tga",
+                                         "data/art/textures/" + stem + ".dds"}) {
+        if (!filesystem_->stat(candidate)) continue;
+        if (auto loaded = load_particle_texture(*filesystem_, candidate)) return std::move(loaded.value());
+    }
+    return std::nullopt;
 }
 
 void BattleEffects::prepare_effect_constants() {
@@ -580,33 +587,7 @@ void BattleEffects::prepare_unit_looks(const units::UnitTables& tables, const si
     }
 }
 
-void BattleEffects::prewarm_effect_programs() {
-    // Warm programs from the references this battle's loaded looks actually use.
-    // Resource holds are bounded by the backend; definitions decoded only for
-    // this pass are released so the lazy CPU effect cache does not grow here.
-    const auto warm_start = std::chrono::steady_clock::now();
-    std::set<std::string_view> seen;
-    const auto warm = [&](const std::string& name) {
-        if (name.empty() || !seen.emplace(name).second) return;
-        if (!backend_->begin_prewarm_reference()) return;
-        const bool cached = particle_types_.contains(name);
-        const auto lookup_start = std::chrono::steady_clock::now();
-        const auto* type = particle_type(name);
-        backend_->record_prewarm_lookup(std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - lookup_start).count(), !cached && type != nullptr && bool(type->system));
-        if (type != nullptr && type->system) {
-            for (const auto& plan : particles::plan_system(*type->system)) {
-                if (!plan.drawable) continue;
-                static_cast<void>(backend_->prewarm_program(plan));
-                // MT-03: every texture this battle's effects can draw is decoded, and its mip chain completed, here, so
-                // the first detonation or hit in the battle only takes a cache hit.
-                static_cast<void>(resolve_texture(plan.texture));
-                if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty())
-                    static_cast<void>(resolve_texture(plan.normal_texture));
-            }
-        }
-        if (!cached) particle_types_.erase(name);
-    };
+void BattleEffects::for_each_prewarm_reference(const std::function<void(const std::string&)>& warm) const {
     for (const auto& name : move_particles_) warm(name);
     for (const auto& entry : weaken_particles_) warm(entry.second);
     for (const auto& entry : combat_mod_particles_) warm(entry.second);
@@ -635,11 +616,71 @@ void BattleEffects::prewarm_effect_programs() {
             warm(handler.heal_owner_particle);
         }
     }
+}
+
+void BattleEffects::decode_prewarm_textures() {
+    // The texture half of prewarm_effect_programs, for the data thread: the same references, the same textures, decoded
+    // into the side table instead of the backend's cache. Definitions loaded only for this pass are dropped again.
+    std::set<std::string> seen;
+    for_each_prewarm_reference([&](const std::string& name) {
+        if (name.empty() || !seen.insert(name).second) return;
+        const bool cached = particle_types_.contains(name);
+        const auto* type = particle_type(name);
+        if (type != nullptr && type->system) {
+            const auto ahead = [this](const std::string& authored) {
+                const std::size_t slash = authored.find_last_of("/\\");
+                const std::string key = lower(slash == std::string::npos ? authored : authored.substr(slash + 1));
+                if (textures_.find(key) != textures_.end() || ahead_textures_.find(key) != ahead_textures_.end()) return;
+                ahead_textures_.emplace(key, decode_particle_texture(key));
+            };
+            for (const auto& plan : particles::plan_system(*type->system)) {
+                if (!plan.drawable) continue;
+                ahead(plan.texture);
+                if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty()) ahead(plan.normal_texture);
+            }
+        }
+        if (!cached) particle_types_.erase(name);
+    });
+}
+
+void BattleEffects::prewarm_effect_programs() {
+    // Warm programs from the references this battle's loaded looks actually use.
+    // Resource holds are bounded by the backend; definitions decoded only for
+    // this pass are released so the lazy CPU effect cache does not grow here.
+    const auto warm_start = std::chrono::steady_clock::now();
+    std::set<std::string_view> seen;
+    const auto warm = [&](const std::string& name) {
+        if (name.empty() || !seen.emplace(name).second) return;
+        if (!backend_->begin_prewarm_reference()) return;
+        const bool cached = particle_types_.contains(name);
+        const auto lookup_start = std::chrono::steady_clock::now();
+        const auto* type = particle_type(name);
+        backend_->record_prewarm_lookup(std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - lookup_start).count(), !cached && type != nullptr && bool(type->system));
+        if (type != nullptr && type->system) {
+            for (const auto& plan : particles::plan_system(*type->system)) {
+                if (!plan.drawable) continue;
+                static_cast<void>(backend_->prewarm_program(plan));
+                // MT-03: every texture this battle's effects can draw is decoded, and its mip chain completed, here, so
+                // the first detonation or hit in the battle only takes a cache hit.
+                static_cast<void>(resolve_texture(plan.texture));
+                if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty())
+                    static_cast<void>(resolve_texture(plan.normal_texture));
+            }
+        }
+        if (!cached) particle_types_.erase(name);
+    };
+    for_each_prewarm_reference(warm);
     backend_->finish_program_prewarm(std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - warm_start).count());
 }
 
 void BattleEffects::prepare(const units::UnitTables& tables, const tactical::CombatTable& combat) {
+    prepare_data(tables, combat);
+    finish_prepare();
+}
+
+void BattleEffects::prepare_data(const units::UnitTables& tables, const tactical::CombatTable& combat) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::particles);
     prepare_effect_constants();
     const auto look_of = [&](const std::string& projectile) {
@@ -701,7 +742,13 @@ void BattleEffects::prepare(const units::UnitTables& tables, const tactical::Com
             std::move(look));
     }
     prepare_unit_looks(tables, combat, look_of);
+    // The prewarm's texture decodes (and mip chains) happen here, on the data thread; finish_prepare only takes them.
+    decode_prewarm_textures();
+}
+
+void BattleEffects::finish_prepare() {
     prewarm_effect_programs();
+    ahead_textures_.clear(); // what the prewarm did not ask for is decoded again on demand, as before
 }
 
 const BattleEffects::ParticleType* BattleEffects::particle_type(const std::string& name) {

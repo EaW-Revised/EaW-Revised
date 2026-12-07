@@ -171,6 +171,7 @@ private:
     // once the screen has drawn (EawrLoadingScreen::frames).
     void open_skirmish_loading();
     void start_skirmish_battle();
+    void fail_skirmish_start();
     std::string queue_saved_battle(const presentation::ui::SavedGameRequest& request);
     std::string queue_saved_battle_checked(const presentation::ui::SavedGameRequest& request);
     void open_saved_battle_loading();
@@ -207,6 +208,8 @@ private:
     // Owned by skirmish_battle_host_ (freed with it).
     EawrLoadingScreen* skirmish_loading_{};
     std::optional<skirmish::FixtureOptions> pending_start_;
+    bool skirmish_preparing_{};
+    bool skirmish_preparing_land_{};
     // `--eawr-effect` is likewise self-contained and parses its own options.
     std::unique_ptr<EffectMode> effect_mode_;
     // `--eawr-unit` (P1-03 whole-unit animation strips) is self-contained too.

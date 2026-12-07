@@ -1004,12 +1004,18 @@ struct MonitorOwner {
 
 class GcRoom {
 public:
-    GcRoom(std::vector<std::shared_ptr<Local>> locals, const net::GalacticLobbyOptions& options, std::uint32_t host_row, std::uint32_t capacity = 0, bool concurrent = false)
+    // #9795: `room` names the room (a different room is a different identifier); `carried` holds the backends of peers that stay in the
+    // game from an earlier room (an empty entry is a peer whose game started fresh).
+    GcRoom(std::vector<std::shared_ptr<Local>> locals, const net::GalacticLobbyOptions& options, std::uint32_t host_row, std::uint32_t capacity = 0, bool concurrent = false,
+           const std::string& room = "gc-room", std::vector<std::unique_ptr<viewer::GalacticLobbyBackend>> carried = {})
         : concurrent_prepare(concurrent), network(static_cast<std::uint32_t>(locals.size())) {
         const auto count = static_cast<unsigned>(locals.size());
         monitors.resize(count);
         for (unsigned peer = 0; peer < count; ++peer) {
-            peers.push_back({locals[peer], std::make_unique<viewer::GalacticLobbyBackend>(locals[peer]->content), 0, 0});
+            std::unique_ptr<viewer::GalacticLobbyBackend> backend;
+            if (peer < carried.size() && carried[peer]) backend = std::move(carried[peer]);
+            else backend = std::make_unique<viewer::GalacticLobbyBackend>(locals[peer]->content);
+            peers.push_back({locals[peer], std::move(backend), 0, 0});
             peers[peer].backend->set_adapter_factory([this, peer](const net::SetupOffer&, const cp::MpAgreement& agreement)
                 -> eawr::core::Result<std::unique_ptr<net::SessionAdapter>> {
                 ++peers[peer].builds;
@@ -1033,9 +1039,9 @@ public:
         std::uint32_t side{};
         for (const auto& value : options.rows) if (value.human) { ++side; if (value.player == host_row) break; }
         host_choice = {"host", row->faction, 0, side, host_row};
-        sessions.push_back(require(net::LobbySession::host(*transports[0], "gc-room", capacity ? capacity : std::min(count, net::max_lobby_seats),
+        sessions.push_back(require(net::LobbySession::host(*transports[0], room, capacity ? capacity : std::min(count, net::max_lobby_seats),
             host_choice, host_row, game, hooks(0))));
-        for (unsigned peer = 1; peer < count; ++peer) sessions.push_back(require(net::LobbySession::join(*transports[peer], "gc-room", 0, hooks(peer))));
+        for (unsigned peer = 1; peer < count; ++peer) sessions.push_back(require(net::LobbySession::join(*transports[peer], room, 0, hooks(peer))));
         rounds(3);
     }
     net::LobbySession& host() { return sessions[0]; }
@@ -2445,6 +2451,127 @@ std::string checkpoint_room_fewer_humans(unsigned workers) {
     return room.peers[0].agreement()->session->state_sha256();
 }
 
+// #9796: a 3-human save carries who held each seat (the seating record). The same players, different players, fewer and more players
+// all load: the returning players are seated on their own saved seats whatever the room's order, the vacant seats are played by the
+// AI, strangers take the free seats and a surplus player joins; nothing is refused. A save made before the record (no section)
+// seats by order exactly as before. Returns the state hash of the fewer-and-reordered case (equal on every worker count).
+std::string saved_seating_resume(unsigned workers) {
+    constexpr unsigned count = 3;
+    auto locals = locals_of(count);
+    GcRoom room(locals, require(net::default_galactic_lobby_options(locals[0]->catalog().front(), difficulty, match_seed, 3, false)), 1);
+    room.resumed_workers = std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers);
+    room.resumed_clock_policy = net::GalacticClockPolicy::limited;
+    room.admit(1, 1, "human2");
+    room.admit(2, 2, "human3");
+    auto roster = require(net::galactic_roster_draft(room.host().snapshot(), locals[0]->catalog()));
+    for (auto& seat : roster.seats) seat.seat_id.value += 10;
+    for (auto& team : roster.teams) team.lead.value += 10;
+    cp::MpSessionTerms terms; terms.seed = match_seed;
+    terms.command_quota = static_cast<std::uint32_t>(net::max_batch_commands); terms.byte_quota = static_cast<std::uint32_t>(net::max_batch_bytes);
+    auto source = require(cp::seal_mp_agreement(locals[0]->content, roster, terms));
+    net::GalacticAdapterOptions clock_options; clock_options.clock_policy = net::GalacticClockPolicy::limited;
+    net::GalacticSessionAdapter source_adapter(*source.session, *room.resumed_workers, clock_options);
+    constexpr std::uint64_t boundary = 7;
+    for (std::uint64_t tick = 0; tick < boundary; ++tick) require(source_adapter.step());
+    auto sequences = source.session->producer_sequences();
+    std::vector<net::SetupSeat> same;
+    for (unsigned peer = 0; peer < count; ++peer) {
+        const sim::SeatId seat{peer + 11}; sequences[seat] = 100 + peer;
+        same.push_back({peer, seat, peer == 2 ? gc::PlayerId{2} : gc::PlayerId{1}});
+    }
+    require(source.session->retain_network_producer_sequences(sequences));
+    require(source.session->retain_network_resume_state(source_adapter.checkpoint_network_state()));
+    auto saved = require(eawr::checkpoint::parse_checkpoint(require(eawr::checkpoint::save_game_checkpoint(*source.session,
+        eawr::checkpoint::game_identities(source.session->galaxy().setup())))));
+    eawr::platform::LiveSaveCampaign description;
+    description.campaign = roster.campaign; description.difficulty = roster.difficulty; description.multiplayer = true;
+    description.faction = roster.players.front().faction; description.seat = same.front().seat.value;
+    saved.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
+    const auto without_record = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
+    const std::vector<eawr::checkpoint::SeatName> record{{sim::SeatId{11}, "human1"}, {sim::SeatId{12}, "human2"}, {sim::SeatId{13}, "human3"}};
+    saved.sections.push_back(eawr::checkpoint::encode_seating_record(record));
+    const auto with_record = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(saved)));
+    // (e) a save written before the record has none, loads, and (a) the new one reads back its seating.
+    const auto old_candidate = require(room.peers[0].backend->inspect_checkpoint(*without_record));
+    const auto new_candidate = require(room.peers[0].backend->inspect_checkpoint(*with_record));
+    expect(old_candidate.saved.seat_names.empty() && new_candidate.saved.seat_names == record,
+        "the seating record is read from the save; a save made before it reads as no names");
+    expect(old_candidate.saved.seats == new_candidate.saved.seats && old_candidate.saved.state_digest == new_candidate.saved.state_digest,
+        "the record changes nothing of the saved state");
+    const auto saved_roster = [&](const auto& candidate) { auto display = candidate.original_roster; display.seats = candidate.saved.seats; return display; };
+    const auto joins = eawr::viewer::checkpoint_join_choices(saved_roster(new_candidate), [](const auto&) { return true; });
+    eawr::viewer::SavedSeatNames saved_names;
+    for (const auto& row : new_candidate.saved.seat_names) saved_names.emplace_back(row.seat, row.name);
+    // One room at a time: the lobby snapshot of the three-human room, its seats renamed and reseated to the players present.
+    const auto load = [&](const std::vector<std::string>& names, const bool record_known, std::vector<std::uint32_t>& seats_out) {
+        auto snapshot = room.host().snapshot();
+        auto seats = snapshot.seats; seats.resize(names.size(), snapshot.seats.back());
+        std::vector<net::PeerIndex> peers;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            seats[i].peer = static_cast<net::PeerIndex>(i); seats[i].selection.name = names[i]; peers.push_back(seats[i].peer);
+        }
+        auto bindings = eawr::viewer::reconcile_checkpoint_bindings(saved_roster(new_candidate), {}, {}, peers, names,
+            record_known ? saved_names : eawr::viewer::SavedSeatNames{});
+        bindings = eawr::viewer::normalize_checkpoint_bindings(saved_roster(new_candidate), bindings, names.size(), joins);
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            seats[i].player = bindings[i].player;
+            seats_out.push_back(bindings[i].seat.value);
+        }
+        snapshot.seats = seats;
+        return room.peers[0].backend->prepare_checkpoint(snapshot, roster, bindings, record_known ? with_record : without_record, 1);
+    };
+    const auto active_humans = [](const auto& prepared) {
+        std::set<std::uint32_t> result;
+        for (const auto& row : prepared.agreement->session->galaxy().seats())
+            if (row.kind == sim::SeatKind::human && row.active) result.insert(row.seat_id.value);
+        return result;
+    };
+    // (a) the same players, in the saved order.
+    {
+        std::vector<std::uint32_t> seats;
+        auto prepared = require(load({"human1", "human2", "human3"}, true, seats));
+        expect(seats == std::vector<std::uint32_t>{11, 12, 13} && active_humans(prepared) == std::set<std::uint32_t>{11, 12, 13},
+            "the same players sit on their own saved seats");
+    }
+    // The same players, joining in another order: the record seats each on their own seat, not by place in the room.
+    {
+        std::vector<std::uint32_t> seats;
+        auto prepared = require(load({"human3", "human1", "human2"}, true, seats));
+        expect(seats == std::vector<std::uint32_t>{13, 11, 12} && active_humans(prepared) == std::set<std::uint32_t>{11, 12, 13},
+            "returning players are seated on their own saved seats whatever the order of the room");
+        std::vector<std::uint32_t> by_order;
+        auto old_way = require(load({"human3", "human1", "human2"}, false, by_order));
+        expect(by_order == std::vector<std::uint32_t>{11, 12, 13} && active_humans(old_way) == std::set<std::uint32_t>{11, 12, 13},
+            "a save without the record seats by order exactly as before (e)");
+    }
+    // (b) different players.
+    {
+        std::vector<std::uint32_t> seats;
+        auto prepared = require(load({"alice", "bob", "carol"}, true, seats));
+        expect(seats == std::vector<std::uint32_t>{11, 12, 13} && active_humans(prepared).size() == 3, "different players take the saved seats in order");
+    }
+    // (c) fewer players, one returning in another place: the vacant seat is played by the AI.
+    std::string hash;
+    {
+        std::vector<std::uint32_t> seats;
+        auto prepared = require(load({"human3", "human1"}, true, seats));
+        expect(seats == std::vector<std::uint32_t>{13, 11} && active_humans(prepared) == std::set<std::uint32_t>{11, 13},
+            "fewer players: the two present hold their own seats and the vacant seat is left to the AI");
+        hash = prepared.agreement->session->state_sha256();
+        std::vector<std::uint32_t> alone;
+        auto host_only = require(load({"stranger"}, true, alone));
+        expect(alone == std::vector<std::uint32_t>{11} && active_humans(host_only) == std::set<std::uint32_t>{11}, "one stranger alone loads the save");
+    }
+    // (d) more players than saved: the saved three keep their seats, the fourth joins a held faction.
+    {
+        std::vector<std::uint32_t> seats;
+        auto prepared = require(load({"newcomer", "human2", "human3", "human1"}, true, seats));
+        expect(seats[1] == 12 && seats[2] == 13 && seats[3] == 11 && seats[0] == 0 && active_humans(prepared).size() == 4,
+            "more players: every returning player holds their seat and the newcomer joins");
+    }
+    return hash;
+}
+
 // The guest's restore of a received save runs on its own thread (#6130): the lobby frame never waits for it, a selection
 // cleared or replaced while it runs leaves nothing of the old one, and only the newest selection is installed. The restore
 // callback of the guest blocks on a gate the test opens, so the thread is provably still running while the frames go on.
@@ -2652,6 +2779,57 @@ void guest_restore_runs_off_the_ui_thread() {
         const auto after = second.peers[1].backend->checkpoint_manifest();
         expect(after && after->epoch == 2 && second.peers[0].backend->checkpoint_progress().agreed,
             "the older restore finishing late does not replace the newer selection");
+    }
+
+    // 4. #9795: a guest that stays in the game from room A (a save transferred at epoch 5) receives the first selection of a new
+    // room B, whose epochs count from the start again, and restores it, without a restart. The host may be a fresh game (its epoch 2
+    // is below the guest's 5) or the same one (its backend forgets room A's epochs too).
+    for (const bool host_stays : {false, true}) {
+        auto fresh = locals_of(2);
+        kept_alive.push_back(fresh);
+        fresh[1]->content.restore_session = [](const cp::CampaignSetupPlan& plan, std::string_view,
+            std::span<const std::uint8_t> data) -> eawr::core::Result<cp::MpPreparedSession> {
+            eawr::checkpoint::GameLoadOptions load; load.script_requirement = cp::ScriptRequirement::none;
+            const sim::InlineExecutor executor;
+            auto restored = eawr::checkpoint::load_game_checkpoint(data, eawr::checkpoint::game_identities(plan.galaxy()), load, executor);
+            if (!restored) return eawr::core::Result<cp::MpPreparedSession>::failure(restored.error());
+            return eawr::core::Result<cp::MpPreparedSession>::success({
+                std::make_shared<cp::GameSession>(std::move(restored).value().session), {}, {}});
+        };
+        const std::string label = host_stays ? "the same host and guest" : "a fresh host and the same guest";
+        GcRoom room_a(fresh, coop_options(*fresh[0]), 1, 0, false, "gc-room-a");
+        room_a.resumed_workers = std::make_shared<eawr::platform::ThreadWorkerAdapter>(1);
+        room_a.resumed_clock_policy = net::GalacticClockPolicy::limited;
+        room_a.admit(1, 1, "guest");
+        room_a.all_ready();
+        require(room_a.peers[0].backend->select_checkpoint(room_a.host().snapshot(), roster, bindings, bytes, 5));
+        frames_until(room_a, [&] { return room_a.peers[0].backend->checkpoint_progress().agreed; });
+        expect(room_a.peers[0].backend->checkpoint_progress().agreed && room_a.peers[1].backend->checkpoint_progress().epoch == 5,
+            label + ": room A transfers the save at epoch 5");
+        std::vector<std::string> guest_log;
+        room_a.peers[1].backend->set_checkpoint_trace([&](std::string_view event, const std::string& detail) { guest_log.push_back(std::string(event) + " " + detail); });
+        std::vector<std::unique_ptr<viewer::GalacticLobbyBackend>> carried;
+        if (host_stays) carried.push_back(std::move(room_a.peers[0].backend)); else carried.emplace_back();
+        carried.push_back(std::move(room_a.peers[1].backend));
+
+        GcRoom room_b(fresh, coop_options(*fresh[0]), 1, 0, false, "gc-room-b", std::move(carried));
+        room_b.resumed_workers = std::make_shared<eawr::platform::ThreadWorkerAdapter>(1);
+        room_b.resumed_clock_policy = net::GalacticClockPolicy::limited;
+        room_b.admit(1, 1, "guest");
+        room_b.all_ready();
+        auto& host_b = *room_b.peers[0].backend;
+        auto& guest_b = *room_b.peers[1].backend;
+        expect(host_b.selection_epoch() == 0 && !guest_b.checkpoint_manifest() && !guest_b.checkpoint_view(),
+            label + ": the new room starts without the earlier room's selection or epoch");
+        require(host_b.select_checkpoint(room_b.host().snapshot(), roster, bindings, bytes, host_b.selection_epoch() + 1));
+        frames_until(room_b, [&] { return host_b.checkpoint_progress().agreed || host_b.checkpoint_progress().refusal.has_value(); });
+        const auto manifest = guest_b.checkpoint_manifest();
+        expect(host_b.checkpoint_progress().agreed && !host_b.checkpoint_progress().refusal && guest_b.checkpoint_progress().restored
+                && manifest && manifest->epoch == 1,
+            label + ": the guest of room A receives room B's first selection (epoch 1) and restores it"
+            + (host_b.checkpoint_progress().refusal ? " refusal: " + host_b.checkpoint_progress().refusal->message : std::string{}));
+        expect(std::none_of(guest_log.begin(), guest_log.end(), [](const auto& line) { return line.rfind("manifest-dropped", 0) == 0; }),
+            label + ": the guest drops no manifest");
     }
 }
 
@@ -5645,6 +5823,7 @@ int restore_timing(const std::string& mod_id, const std::string& peer_counts = {
 // refuse, and the peers agree on the state hash over a few ticks at mixed worker counts. Needs a saved game (EAWR_RESTORE_TIMING_SAVE),
 // the seats present now (EAWR_RESUME_PRESENT, comma separated saved seat ids, in room order) and the workshop mod it was played with.
 int resume_left_player_with(const std::string& mod_id, const std::string& worker_list, const eawr::data::Profile profile) {
+    std::cout << std::unitbuf; // a long run shows its progress; a timeout keeps what was printed
     const auto root = eawr::testing::game_root();
     if (!root) { std::cout << "SKIPPED: needs EAWR_EAW_GAME_ROOT\n"; return 77; }
     const bool vanilla = mod_id == "-";
@@ -5652,10 +5831,15 @@ int resume_left_player_with(const std::string& mod_id, const std::string& worker
     if (!vanilla && item.empty()) { std::cout << "SKIPPED: workshop mod " << mod_id << " is not installed on this host\n"; return 77; }
     const auto configured_save = eawr::testing::environment("EAWR_RESTORE_TIMING_SAVE");
     if (!configured_save || configured_save->empty()) { std::cout << "SKIPPED: set EAWR_RESTORE_TIMING_SAVE to the saved campaign\n"; return 77; }
-    std::vector<std::uint32_t> present;
+    // Variants of who is present, separated by ';': "1,2,3,6" holds saved seat ids (a number), "j2" a player joining faction 2, and
+    // "auto5" five players seated by the lobby's own rule (the save's names are not known to the probe, so by order, fitted again).
+    std::vector<std::string> variants;
     {
-        std::stringstream list(eawr::testing::environment("EAWR_RESUME_PRESENT").value_or("1,2,3,6"));
-        for (std::string part; std::getline(list, part, ',');) present.push_back(static_cast<std::uint32_t>(std::stoul(part)));
+        // The default variants: the owner event seating (seats 1,2,3 and the departed 6), one player alone (fewer than the saved
+        // humans) and one saved seat plus a player joining faction 2 (a seat the save did not give them). A restore of this save takes
+        // minutes per player, so the list stays short; set EAWR_RESUME_PRESENT for more.
+        std::stringstream list(eawr::testing::environment("EAWR_RESUME_PRESENT").value_or("1,2,3,6;auto1;3,j2"));
+        for (std::string part; std::getline(list, part, ';');) variants.push_back(part);
     }
     std::vector<unsigned> workers;
     {
@@ -5695,81 +5879,109 @@ int resume_left_player_with(const std::string& mod_id, const std::string& worker
     if (!entry) { std::cout << "FAILED: the campaign is not in the lobby list\n"; return 1; }
     const auto humans = eawr::viewer::checkpoint_humans(saved_roster);
     const auto departed = eawr::viewer::checkpoint_departed(saved_roster);
+    const auto joins = eawr::viewer::checkpoint_join_choices(saved_roster, [&](const sim::galactic::MpRosterPlayer& player) {
+        return std::any_of(entry->factions.begin(), entry->factions.end(), [&](const auto& faction) { return faction.player == player.player && faction.playable; });
+    });
     std::cout << "saved seats:";
     for (const auto& seat : candidate.saved.seats)
         std::cout << " [seat " << seat.seat_id.value << " player " << seat.player << (seat.kind == sim::SeatKind::human ? " human" : " other") << " active=" << seat.active << "]";
-    std::cout << "\npresent seats:";
-    for (const auto id : present) std::cout << ' ' << id;
-    std::cout << '\n';
-    std::set<sim::SeatId> assigned; std::set<gc::PlayerId> joined;
-    std::vector<net::SetupSeat> bindings;
-    for (std::uint32_t peer = 0; peer < present.size(); ++peer) {
-        const sim::SeatId id{present[peer]};
-        const auto active = std::find_if(humans.begin(), humans.end(), [&](const auto& seat) { return seat.seat_id == id; });
-        const auto left = std::find_if(departed.begin(), departed.end(), [&](const auto& seat) { return seat.seat_id == id; });
-        if (active != humans.end()) { assigned.insert(id); bindings.push_back({peer, id, active->player}); }
-        else if (left != departed.end()) { joined.insert(left->player); bindings.push_back({peer, id, left->player}); }
-        else { std::cout << "FAILED: seat " << id.value << " is not a saved human seat\n"; return 1; }
-    }
-    auto options = require(net::default_galactic_lobby_options(*entry, candidate.original_roster.difficulty, candidate.seed));
-    options = eawr::viewer::checkpoint_room_options(std::move(options), saved_roster, humans, candidate.seed, assigned, joined);
-    std::vector<net::LobbySeat> seats;
-    for (std::uint32_t peer = 0; peer < present.size(); ++peer)
-        seats.push_back(seat_of(peer, peer + 1, options, bindings[peer].player, peer == 0 ? "host" : "guest" + std::to_string(peer)));
-    const auto snapshot = snapshot_of(options, seats);
-    std::vector<std::unique_ptr<viewer::GalacticLobbyBackend>> backends;
-    for (std::size_t peer = 0; peer < present.size(); ++peer) backends.push_back(std::make_unique<viewer::GalacticLobbyBackend>(loaded.local));
-    std::vector<std::string> outcome(present.size());
-    std::vector<std::optional<viewer::GalacticLobbyBackend::PreparedCheckpoint>> prepared(present.size());
-    for (std::size_t peer = 0; peer < present.size(); ++peer) {
-        auto result = backends[peer]->prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, 1);
-        if (result) prepared[peer].emplace(std::move(result).value());
-        else outcome[peer] = "REFUSED " + eawr::core::format_diagnostic(result.error());
-    }
-    bool failed = false;
-    for (std::size_t peer = 0; peer < present.size(); ++peer) {
-        std::cout << "peer " << peer << " seat " << present[peer] << ": " << (prepared[peer] ? std::string("OK") : outcome[peer]) << '\n';
-        failed = failed || !prepared[peer];
-    }
-    if (failed) {
-        const bool identity = std::any_of(outcome.begin(), outcome.end(), [](const auto& text) { return text.find("saved_setup_identity_mismatch") != std::string::npos; });
-        std::cout << "FAILED: a present player's restore was refused\n";
-        return identity ? 3 : 1;   // 3: the data profile may be the wrong one for this mod; the caller tries the other
-    }
-    for (std::size_t peer = 1; peer < present.size(); ++peer)
-        if (prepared[peer]->manifest.offer.setup != prepared[0]->manifest.offer.setup || prepared[peer]->hash != prepared[0]->hash) {
-            std::cout << "FAILED: peer " << peer << " differs from the host (setup, state hash)\n"; return 1;
+    std::cout << "\nseating record: " << candidate.saved.seat_names.size() << " names\n";
+    const auto run_variant = [&](const std::string& variant) -> int {
+        std::cout << "== variant " << variant << " at " << std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() << " s\n";
+        std::vector<net::SetupSeat> bindings;
+        std::stringstream list(variant);
+        std::size_t room_seats = 0; bool automatic = false;
+        for (std::string part; std::getline(list, part, ',');) {
+            if (part.rfind("auto", 0) == 0) { automatic = true; room_seats = static_cast<std::size_t>(std::stoul(part.substr(4))); break; }
+            const auto peer = static_cast<std::uint32_t>(bindings.size());
+            if (part.rfind('j', 0) == 0) { bindings.push_back({peer, sim::SeatId{}, static_cast<gc::PlayerId>(std::stoul(part.substr(1)))}); continue; }
+            const sim::SeatId id{static_cast<std::uint32_t>(std::stoul(part))};
+            const auto active = std::find_if(humans.begin(), humans.end(), [&](const auto& seat) { return seat.seat_id == id; });
+            const auto left = std::find_if(departed.begin(), departed.end(), [&](const auto& seat) { return seat.seat_id == id; });
+            if (active != humans.end()) bindings.push_back({peer, id, active->player});
+            else if (left != departed.end()) bindings.push_back({peer, id, left->player});
+            else { std::cout << "FAILED: seat " << id.value << " is not a saved human seat\n"; return 1; }
         }
-    // The saved humans nobody holds are played by the AI; the seats present are active humans again.
-    const auto live = prepared[0]->agreement->session->galaxy().seats();
-    for (std::size_t peer = 0; peer < present.size(); ++peer) {
-        const auto found = std::find_if(live.begin(), live.end(), [&](const auto& row) { return row.seat_id.value == present[peer]; });
-        if (found == live.end() || !found->active || found->kind != sim::SeatKind::human) {
-            std::cout << "FAILED: seat " << present[peer] << " is not an active human seat after the restore\n"; return 1;
+        if (automatic) {   // the lobby's own first assignment for that many players, then fitted: it must never need a refusal
+            std::vector<net::PeerIndex> peers;
+            for (std::size_t i = 0; i < room_seats; ++i) peers.push_back(static_cast<net::PeerIndex>(i));
+            bindings = eawr::viewer::reconcile_checkpoint_bindings(saved_roster, {}, {}, peers);
         }
-    }
-    for (const auto& row : live)
-        if (row.kind == sim::SeatKind::human && row.active && std::find(present.begin(), present.end(), row.seat_id.value) == present.end()) {
-            std::cout << "FAILED: absent seat " << row.seat_id.value << " is still an active human seat\n"; return 1;
+        bindings = eawr::viewer::normalize_checkpoint_bindings(saved_roster, bindings, bindings.size(), joins);
+        std::set<sim::SeatId> assigned; std::set<gc::PlayerId> joined;
+        for (const auto& binding : bindings) {
+            if (binding.seat.value == 0) joined.insert(binding.player);
+            else if (std::any_of(humans.begin(), humans.end(), [&](const auto& seat) { return seat.seat_id == binding.seat; })) assigned.insert(binding.seat);
+            else joined.insert(binding.player);
         }
-    // Mixed worker counts in one run: every peer steps its own session; the hashes agree on every tick.
-    std::vector<std::unique_ptr<eawr::platform::ThreadWorkerAdapter>> executors;
-    std::vector<std::unique_ptr<net::GalacticSessionAdapter>> adapters;
-    net::GalacticAdapterOptions adapter_options; adapter_options.clock_policy = net::GalacticClockPolicy::limited;
-    for (std::size_t peer = 0; peer < present.size(); ++peer) {
-        executors.push_back(std::make_unique<eawr::platform::ThreadWorkerAdapter>(workers[peer % workers.size()]));
-        adapters.push_back(std::make_unique<net::GalacticSessionAdapter>(*prepared[peer]->agreement->session, *executors.back(), adapter_options));
-    }
-    for (unsigned tick = 0; tick < 12; ++tick) {
-        std::string expected;
-        for (std::size_t peer = 0; peer < present.size(); ++peer) {
-            require(adapters[peer]->step());
-            const auto hash = adapters[peer]->state_hash();
-            if (peer == 0) expected = hash;
-            else if (hash != expected) { std::cout << "FAILED: peer " << peer << " (" << workers[peer % workers.size()] << " workers) differs at step " << tick << '\n'; return 1; }
+        std::cout << "present:";
+        for (const auto& binding : bindings) std::cout << " [seat " << binding.seat.value << " player " << binding.player << "]";
+        std::cout << '\n';
+        auto options = require(net::default_galactic_lobby_options(*entry, candidate.original_roster.difficulty, candidate.seed));
+        options = eawr::viewer::checkpoint_room_options(std::move(options), saved_roster, humans, candidate.seed, assigned, joined);
+        std::vector<net::LobbySeat> seats;
+        for (std::uint32_t peer = 0; peer < bindings.size(); ++peer)
+            seats.push_back(seat_of(peer, peer + 1, options, bindings[peer].player, peer == 0 ? "host" : "guest" + std::to_string(peer)));
+        const auto snapshot = snapshot_of(options, seats);
+        std::vector<std::unique_ptr<viewer::GalacticLobbyBackend>> backends;
+        for (std::size_t peer = 0; peer < bindings.size(); ++peer) backends.push_back(std::make_unique<viewer::GalacticLobbyBackend>(loaded.local));
+        std::vector<std::string> outcome(bindings.size());
+        std::vector<std::optional<viewer::GalacticLobbyBackend::PreparedCheckpoint>> prepared(bindings.size());
+        for (std::size_t peer = 0; peer < bindings.size(); ++peer) {
+            auto result = backends[peer]->prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, 1);
+            if (result) prepared[peer].emplace(std::move(result).value());
+            else outcome[peer] = "REFUSED " + eawr::core::format_diagnostic(result.error());
         }
-    }
-    std::cout << "resume-left-player: " << present.size() << " peers restored, equal state on every peer over 12 ticks\n";
+        bool failed = false;
+        for (std::size_t peer = 0; peer < bindings.size(); ++peer) {
+            std::cout << "peer " << peer << ": " << (prepared[peer] ? std::string("OK") : outcome[peer]) << '\n';
+            failed = failed || !prepared[peer];
+        }
+        if (failed) {
+            const bool identity = std::any_of(outcome.begin(), outcome.end(), [](const auto& text) { return text.find("saved_setup_identity_mismatch") != std::string::npos; });
+            std::cout << "FAILED: a present player's restore was refused\n";
+            return identity ? 3 : 1;   // 3: the data profile may be the wrong one for this mod; the caller tries the other
+        }
+        for (std::size_t peer = 1; peer < bindings.size(); ++peer)
+            if (prepared[peer]->manifest.offer.setup != prepared[0]->manifest.offer.setup || prepared[peer]->hash != prepared[0]->hash) {
+                std::cout << "FAILED: peer " << peer << " differs from the host (setup, state hash)\n"; return 1;
+            }
+        // The saved humans nobody holds are played by the AI; every seat a present player holds is an active human seat.
+        const auto live = prepared[0]->agreement->session->galaxy().seats();
+        std::size_t active_humans = 0;
+        for (const auto& row : live) if (row.kind == sim::SeatKind::human && row.active) ++active_humans;
+        if (active_humans != bindings.size()) {
+            std::cout << "FAILED: " << active_humans << " active human seats after the restore for " << bindings.size() << " players\n"; return 1;
+        }
+        for (const auto& binding : bindings) {
+            if (binding.seat.value == 0) continue;
+            const auto found = std::find_if(live.begin(), live.end(), [&](const auto& row) { return row.seat_id == binding.seat; });
+            if (found == live.end() || !found->active || found->kind != sim::SeatKind::human) {
+                std::cout << "FAILED: seat " << binding.seat.value << " is not an active human seat after the restore\n"; return 1;
+            }
+        }
+        // Mixed worker counts in one run: every peer steps its own session; the hashes agree on every tick.
+        std::vector<std::unique_ptr<eawr::platform::ThreadWorkerAdapter>> executors;
+        std::vector<std::unique_ptr<net::GalacticSessionAdapter>> adapters;
+        net::GalacticAdapterOptions adapter_options; adapter_options.clock_policy = net::GalacticClockPolicy::limited;
+        for (std::size_t peer = 0; peer < bindings.size(); ++peer) {
+            executors.push_back(std::make_unique<eawr::platform::ThreadWorkerAdapter>(workers[peer % workers.size()]));
+            adapters.push_back(std::make_unique<net::GalacticSessionAdapter>(*prepared[peer]->agreement->session, *executors.back(), adapter_options));
+        }
+        for (unsigned tick = 0; tick < 12; ++tick) {
+            std::string expected;
+            for (std::size_t peer = 0; peer < bindings.size(); ++peer) {
+                require(adapters[peer]->step());
+                const auto hash = adapters[peer]->state_hash();
+                if (peer == 0) expected = hash;
+                else if (hash != expected) { std::cout << "FAILED: peer " << peer << " (" << workers[peer % workers.size()] << " workers) differs at step " << tick << '\n'; return 1; }
+            }
+        }
+        std::cout << "resume-left-player: " << bindings.size() << " peers restored, equal state on every peer over 12 ticks\n";
+        return 0;
+    };
+    for (const auto& variant : variants)
+        if (const int code = run_variant(variant); code != 0) return code;
     return 0;
 }
 // The data profile a workshop mod is played with is not named by the save: try the FoC profile, then the Remake one.
@@ -5867,6 +6079,7 @@ int main(int argc, char** argv) {
         static_cast<void>(checkpoint_room_resume(1, 2, false, false, 2));
         static_cast<void>(checkpoint_room_resume(1, 3, false, false, 3));
         { std::string fewer; for (const auto workers : {1U, 2U, 4U, 8U}) { const auto hash = checkpoint_room_fewer_humans(workers); if (fewer.empty()) fewer = hash; expect(hash == fewer, "fewer humans: equal across worker counts (#8890)"); } }
+        { std::string seating; for (const auto workers : {1U, 2U, 4U, 8U}) { const auto hash = saved_seating_resume(workers); if (seating.empty()) seating = hash; expect(hash == seating, "saved seating: equal across worker counts (#9796)"); } }
         guest_restore_runs_off_the_ui_thread();
         free_faction_choice();
         std::string resume_reference;
