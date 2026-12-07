@@ -154,14 +154,14 @@ ctest --test-dir out/build/macos -LE "game-data|installed-required"
 
 That also builds the player launcher, `out/build/macos/apps/launcher/eawr` (the Linux launcher with kqueue, libproc and
 osascript dialogs in place of the Linux-only parts). The viewer extension builds with Apple's own clang, which keeps the
-dylib on the system libc++ that Godot itself uses:
+dylib on the system libc++ that Godot itself uses. The build runs only on the godot-cpp commit CI pins
+(`GODOT_CPP_COMMIT` in `.github/workflows/ci.yml`): if the tag has moved, the check fails and nothing after it runs.
+`--fresh` drops a godot-cpp path an earlier configure of this build folder may have cached:
 
 ```sh
 git clone --depth 1 --branch 10.0.0-stable https://github.com/godotengine/godot-cpp.git out/godot/deps/godot-cpp
-# Build only on the commit CI pins (GODOT_CPP_COMMIT in .github/workflows/ci.yml): if the tag has moved, the
-# check fails and nothing after it runs.
 test "$(git -C out/godot/deps/godot-cpp rev-parse HEAD)" = 507ed9d840c01a3c5b2a39af8bb4000bfac30bf5 &&
-  cmake -S apps/viewer -B out/build/viewer-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  cmake --fresh -S apps/viewer -B out/build/viewer-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 &&
   cmake --build out/build/viewer-macos
 ```
