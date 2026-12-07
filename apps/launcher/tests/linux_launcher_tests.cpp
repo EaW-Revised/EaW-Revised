@@ -1,5 +1,6 @@
-// The Linux launcher (eawr): the Steam folders under the home folder, discovery through them, /proc process identity,
-// the POSIX process runner and one whole run against a fake engine. Fixtures are empty folders and made-up bytes.
+// The Linux and macOS launcher (eawr): the Steam folders under the home folder, discovery through them, process
+// identity (/proc, or sysctl on macOS), the POSIX process runner and one whole run against a fake engine. Fixtures are
+// empty folders and made-up bytes.
 #include "install_discovery.hpp"
 #include "instance.hpp"
 #include "launch_plan.hpp"
@@ -193,6 +194,7 @@ void discovery_reads_the_home_steam_libraries() {
     CHECK(registry->subkeys(RegistryHive::local_machine, RegistryView::view64, "SOFTWARE\\GOG.com\\Games").empty());
 }
 
+#if !defined(__APPLE__)
 // Linux file names are case-sensitive: /x/SteamLib and /x/steamlib are two libraries, while a link to one is the same.
 void case_distinct_steam_libraries_are_kept() {
     Scratch scratch;
@@ -225,19 +227,20 @@ void case_distinct_steam_libraries_are_kept() {
     CHECK(installs.size() == 1);
     if (!installs.empty()) CHECK(fs::equivalent(installs.front().root, game));
 }
+#endif
 
-// An extra instance's game runs with XDG_DATA_HOME = instance_appdata_dir: its settings are seeded where Godot reads
-// them there (the folder default_user_data_dir names for that XDG_DATA_HOME).
+// An extra instance's game runs with its data home (XDG_DATA_HOME; HOME on macOS) = instance_appdata_dir: its settings
+// are seeded where Godot reads them there (the folder default_user_data_dir names for that data home).
 void extra_instance_seeds_the_folder_its_game_reads() {
     Scratch scratch;
     const auto user_data = scratch.path() / "user data";
-    const char* previous = std::getenv("XDG_DATA_HOME");
+    const char* previous = std::getenv(kGodotDataHomeVariable);
     const std::optional<std::string> saved = previous != nullptr ? std::optional<std::string>(previous) : std::nullopt;
     for (const int instance : {2, 8}) {
-        ::setenv("XDG_DATA_HOME", instance_appdata_dir(user_data, instance).c_str(), 1);
+        ::setenv(kGodotDataHomeVariable, instance_appdata_dir(user_data, instance).c_str(), 1);
         CHECK(instance_viewer_dir(user_data, instance) == default_user_data_dir());
     }
-    if (saved) ::setenv("XDG_DATA_HOME", saved->c_str(), 1); else ::unsetenv("XDG_DATA_HOME");
+    if (saved) ::setenv(kGodotDataHomeVariable, saved->c_str(), 1); else ::unsetenv(kGodotDataHomeVariable);
 }
 
 // Non-ASCII folders (UTF-8 on Linux) through the command line and into the game's and the manager's arguments.
@@ -305,6 +308,25 @@ void process_identity_reads_proc() {
     CHECK(process_gone(0, std::nullopt));
 }
 
+// The slot claim holds this process's real identity: the same process reads it back as its own, and a second live
+// process finds it held, never stale (a start time the claim parser rejects would make every claim look stale).
+void live_claims_are_kept() {
+    Scratch scratch;
+    const auto user_data = scratch.path() / "user data";
+    const auto self = current_process_identity();
+    CHECK(claim_instance(user_data, 2, self).status == ClaimStatus::claimed);
+    CHECK(claim_instance(user_data, 2, self).status == ClaimStatus::mine);
+    const pid_t other = ::fork();
+    if (other == 0) {
+        const auto child = current_process_identity();
+        ::_exit(claim_instance(user_data, 2, child).status == ClaimStatus::held ? 0 : 1);
+    }
+    int status = 0;
+    ::waitpid(other, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    release_claim(user_data, 2, self);
+}
+
 void runner_starts_contains_and_reports() {
     Scratch scratch;
     const auto runner = make_posix_process_runner();
@@ -328,10 +350,11 @@ void runner_starts_contains_and_reports() {
     CHECK(polls > 0);
     CHECK(std::to_string(announced) + "\n" == read(pid_file));
     CHECK(fs::equivalent(path_from_utf8(read(scratch.path() / "cwd").substr(0, read(scratch.path() / "cwd").size() - 1)), scratch.path()));
-    // An extra instance's game: only XDG_DATA_HOME changes.
+    // An extra instance's game: only its data home changes.
     runner->set_appdata(scratch.path() / "instance data");
     const auto seen = scratch.path() / "seen";
-    result = runner->run(shell, {L"-c", wide_from_utf8("printf %s \"$XDG_DATA_HOME\" > '" + seen.string() + "'")}, scratch.path());
+    const std::string print_data_home = "printf %s \"$" + std::string(kGodotDataHomeVariable) + "\" > '" + seen.string() + "'";
+    result = runner->run(shell, {L"-c", wide_from_utf8(print_data_home)}, scratch.path());
     CHECK(read(seen) == (scratch.path() / "instance data").string());
     runner->set_appdata(std::nullopt);
     // A program that does not exist is reported, not started.
@@ -362,7 +385,8 @@ void whole_run_starts_the_engine_with_the_front_end() {
     const auto argv = read(arguments);
     CHECK(argv.find("--path\n" + (kit / "project").string() + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-front-end\n") != std::string::npos);
-    CHECK(argv.find("--eawr-game-root\n" + options.game_root->string() + "\n") != std::string::npos);
+    // Validation passes the folder on by its real path (macOS's temporary folder is under the /var -> /private/var link).
+    CHECK(argv.find("--eawr-game-root\n" + fs::weakly_canonical(*options.game_root).string() + "\n") != std::string::npos);
     CHECK(argv.find("--eawr-engine-unverified\n") != std::string::npos); // no runtime.json: the engine is not the packaged one
     CHECK(!load_state(options.user_data).game_root.has_value()); // an explicit folder never becomes the saved choice
 }
@@ -377,10 +401,13 @@ int main() {
     strings_round_trip();
     home_steam_roots_follow_the_clients();
     discovery_reads_the_home_steam_libraries();
-    case_distinct_steam_libraries_are_kept();
+#if !defined(__APPLE__)
+    case_distinct_steam_libraries_are_kept(); // macOS volumes are case-insensitive by default: the names are one folder
+#endif
     extra_instance_seeds_the_folder_its_game_reads();
     non_ascii_paths_reach_the_children();
     process_identity_reads_proc();
+    live_claims_are_kept();
     runner_starts_contains_and_reports();
     whole_run_starts_the_engine_with_the_front_end();
     if (g_failures == 0) std::cout << "linux launcher contracts: ok\n";

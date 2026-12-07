@@ -1,5 +1,8 @@
+// The POSIX implementations behind launcher_flow's interfaces: Linux, and macOS where its kernel differs (kqueue for
+// pidfd, inotify and PR_SET_PDEATHSIG; osascript dialogs for zenity and kdialog). Windows is win_*.cpp.
 #include "posix_platform.hpp"
 
+#include "launcher_state.hpp"
 #include "watchdog_policy.hpp"
 #include "linux_watchdog.hpp"
 
@@ -12,12 +15,17 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#else
 #include <poll.h>
 #include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#endif
 
 extern char** environ;
 
@@ -117,6 +125,142 @@ int exit_code_of(int status) {
     return 1;
 }
 
+// pipe2 needs macOS 27; the build targets older releases. The two-step form is safe here: the launch loop's thread is
+// the only one that forks, and the watchdog thread's prompt is spawned with POSIX_SPAWN_CLOEXEC_DEFAULT.
+bool open_cloexec_pipe(int (&ends)[2]) {
+#if defined(__APPLE__)
+    if (::pipe(ends) != 0) return false;
+    if (::fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 && ::fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0) return true;
+    close_fd(ends[0]);
+    close_fd(ends[1]);
+    return false;
+#else
+    return ::pipe2(ends, O_CLOEXEC) == 0;
+#endif
+}
+
+#if defined(__APPLE__)
+// macOS has no PR_SET_PDEATHSIG. A sentinel process stands in for it: it watches the launcher and the child with
+// kqueue, sends the child SIGTERM when the launcher ends first (as PR_SET_PDEATHSIG does on Linux) and exits quietly
+// when the child ends first. Double-forked so launchd reaps it; the launcher is threaded, so the sentinel and the
+// intermediate call only async-signal-safe system calls. The mods service has the same guard (posix_child.cpp).
+[[noreturn]] void watch_for_launcher_exit(const pid_t launcher, const pid_t child) {
+    // Its own session: Ctrl-C or a group kill that ends the launcher must not end the sentinel in the same instant.
+    ::setsid();
+    // An inherited gate pipe end would keep the held child from ever seeing the launcher's end.
+    const int descriptor_limit = ::getdtablesize();
+    for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);
+    const int queue = ::kqueue();
+    if (queue < 0) {
+        ::kill(child, SIGTERM); // cannot watch: end the child now rather than risk an orphan
+        ::_exit(1);
+    }
+    struct kevent watched[2];
+    EV_SET(&watched[0], launcher, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+    EV_SET(&watched[1], child, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+    // A process that is already gone fails to register (ESRCH) and is reported by kevent as an error event.
+    struct kevent fired{};
+    int fired_count = -1;
+    do fired_count = ::kevent(queue, watched, static_cast<int>(std::size(watched)), &fired, 1, nullptr);
+    while (fired_count < 0 && errno == EINTR);
+    // A failed wait ends the child too, as above: a guard that cannot watch must not leave an orphan behind.
+    const bool launcher_ended = fired_count < 0 || fired.ident == static_cast<std::uintptr_t>(launcher);
+    if (launcher_ended) ::kill(child, SIGTERM);
+    ::_exit(0);
+}
+
+// False when a fork failed: the child then has no death guard.
+bool start_launcher_exit_sentinel(const pid_t child) {
+    const pid_t launcher = ::getpid();
+    const pid_t intermediate = ::fork();
+    if (intermediate < 0) return false;
+    if (intermediate == 0) {
+        const pid_t sentinel = ::fork();
+        if (sentinel == 0) watch_for_launcher_exit(launcher, child);
+        ::_exit(sentinel < 0 ? 1 : 0);
+    }
+    int status = 0;
+    while (::waitpid(intermediate, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// The manager's request folder, watched for added, removed and renamed entries (a request is written and renamed in).
+int open_request_watch(const fs::path& directory) { return ::open(directory.c_str(), O_EVTONLY | O_CLOEXEC); }
+
+// Sleeps until the child exits, a watched request folder changes or the timeout passes.
+class ChildWakeups {
+public:
+    ChildWakeups(const pid_t child, const int request_watch) : queue_(::kqueue()) {
+        if (queue_ < 0) return; // a kqueue is never inherited across fork, so it needs no close-on-exec flag
+        struct kevent exit_event{};
+        EV_SET(&exit_event, child, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+        sees_exit_ = ::kevent(queue_, &exit_event, 1, nullptr, 0, nullptr) == 0;
+        if (request_watch < 0) return;
+        struct kevent folder_event{};
+        EV_SET(&folder_event, request_watch, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, nullptr);
+        watches_requests_ = ::kevent(queue_, &folder_event, 1, nullptr, 0, nullptr) == 0;
+    }
+    ChildWakeups(const ChildWakeups&) = delete;
+    ChildWakeups& operator=(const ChildWakeups&) = delete;
+    ~ChildWakeups() { close_fd(queue_); }
+
+    bool sees_exit() const { return sees_exit_; }
+    bool watches_requests() const { return watches_requests_; }
+    void sleep(const std::uint64_t timeout_ms) {
+        const timespec timeout{static_cast<time_t>(timeout_ms / kMillisecondsPerSecond),
+                               static_cast<long>((timeout_ms % kMillisecondsPerSecond) * kNanosecondsPerMillisecond)};
+        if (queue_ < 0) {
+            ::nanosleep(&timeout, nullptr);
+            return;
+        }
+        struct kevent fired{};
+        ::kevent(queue_, nullptr, 0, &fired, 1, &timeout); // EV_CLEAR: nothing to drain after a folder change
+    }
+
+private:
+    static constexpr std::uint64_t kMillisecondsPerSecond = 1000;
+    static constexpr long kNanosecondsPerMillisecond = 1000000;
+    int queue_ = -1;
+    bool sees_exit_ = false;
+    bool watches_requests_ = false;
+};
+#else
+int open_request_watch(const fs::path& directory) {
+    int watch = ::inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (watch >= 0 && ::inotify_add_watch(watch, directory.c_str(),
+            IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE | IN_MODIFY | IN_DELETE) < 0) close_fd(watch);
+    return watch;
+}
+
+// Sleeps on the child's pidfd and the request folder's inotify descriptor until one fires or the timeout passes.
+class ChildWakeups {
+public:
+    ChildWakeups(const pid_t child, const int request_watch)
+        : pidfd_(static_cast<int>(::syscall(SYS_pidfd_open, child, 0))), request_watch_(request_watch) {}
+    ChildWakeups(const ChildWakeups&) = delete;
+    ChildWakeups& operator=(const ChildWakeups&) = delete;
+    ~ChildWakeups() { close_fd(pidfd_); }
+
+    // Without a pidfd (an old kernel) the caller sleeps in short steps instead.
+    bool sees_exit() const { return pidfd_ >= 0; }
+    bool watches_requests() const { return request_watch_ >= 0; }
+    void sleep(const std::uint64_t timeout_ms) {
+        pollfd fds[2];
+        nfds_t count = 0;
+        if (pidfd_ >= 0) fds[count++] = {pidfd_, POLLIN, 0};
+        if (request_watch_ >= 0) fds[count++] = {request_watch_, POLLIN, 0};
+        const int woke = ::poll(fds, count, static_cast<int>(timeout_ms));
+        if (woke <= 0 || request_watch_ < 0 || (fds[count - 1].revents & POLLIN) == 0) return;
+        char events[4096];
+        while (::read(request_watch_, events, sizeof events) > 0) {}
+    }
+
+private:
+    int pidfd_ = -1;
+    int request_watch_ = -1;
+};
+#endif
+
 class PosixProcessRunner final : public ProcessRunner {
 public:
     PosixProcessRunner() = default;
@@ -130,11 +274,9 @@ public:
 
     void watch_requests(const fs::path& directory) override {
         close_fd(watch_);
-        watch_ = ::inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-        if (watch_ >= 0 && ::inotify_add_watch(watch_, directory.c_str(),
-                IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE | IN_MODIFY | IN_DELETE) < 0) close_fd(watch_);
+        watch_ = open_request_watch(directory);
     }
-    // Godot's user:// on Linux follows XDG_DATA_HOME, as on Windows it follows APPDATA.
+    // Godot's user:// follows XDG_DATA_HOME on Linux and HOME on macOS, as on Windows it follows APPDATA.
     void set_appdata(const std::optional<fs::path>& folder) override { data_home_ = folder; }
 
     bool start_detached(const fs::path& exe, const std::vector<std::wstring>& args, const fs::path& cwd) override {
@@ -162,20 +304,21 @@ public:
                               const std::function<void()>& poll, const std::function<bool(unsigned)>& started) override {
         ChildResult result;
         Arguments argv(exe, args);
-        // An extra instance's game: the inherited environment with only XDG_DATA_HOME replaced.
+        // An extra instance's game: the inherited environment with only the data home (kGodotDataHomeVariable) replaced.
         std::vector<std::string> environment;
         std::vector<char*> envp;
         if (data_home_) {
+            const std::string data_home_prefix = std::string(kGodotDataHomeVariable) + "=";
             for (char** entry = environ; *entry != nullptr; ++entry)
-                if (std::strncmp(*entry, "XDG_DATA_HOME=", 14) != 0) environment.emplace_back(*entry);
-            environment.push_back("XDG_DATA_HOME=" + data_home_->string());
+                if (std::strncmp(*entry, data_home_prefix.c_str(), data_home_prefix.size()) != 0) environment.emplace_back(*entry);
+            environment.push_back(data_home_prefix + data_home_->string());
             for (auto& entry : environment) envp.push_back(entry.data());
             envp.push_back(nullptr);
         }
         // gate: the child waits on it until the launcher has published it (Windows starts it suspended);
         // report: an exec failure's errno comes back on it, and a successful exec closes it.
         int gate[2] = {-1, -1}, report[2] = {-1, -1};
-        if (::pipe2(gate, O_CLOEXEC) != 0 || ::pipe2(report, O_CLOEXEC) != 0) {
+        if (!open_cloexec_pipe(gate) || !open_cloexec_pipe(report)) {
             result.error = "could not prepare the child process: " + error_text(errno);
             close_fd(gate[0]); close_fd(gate[1]); close_fd(report[0]); close_fd(report[1]);
             return result;
@@ -185,7 +328,9 @@ public:
         const pid_t pid = ::fork();
         if (pid == 0) {
             ::setpgid(0, 0);
+#if !defined(__APPLE__)
             ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
             if (::getppid() != parent) ::_exit(127);
             char go = 0;
             if (::read(gate[0], &go, 1) != 1) ::_exit(127);
@@ -218,6 +363,9 @@ public:
             result.error = std::move(why);
             return result;
         };
+#if defined(__APPLE__)
+        if (!start_launcher_exit_sentinel(pid)) return abandon("could not guard the child process against the launcher's end");
+#endif
         const bool manager = static_cast<bool>(poll);
         if (manager) watchdog_.prepare_manager();
         if (started && !started(static_cast<unsigned>(pid))) return abandon("could not publish the running game state");
@@ -231,29 +379,20 @@ public:
         result.started = true;
         watchdog_.started(pid, manager);
 
-        // Sleep on the child's pidfd and, for the manager (it has a poll), on the request folder: a launch request wakes
-        // it at once, the timeout is only a safety net. Without a pidfd (an old kernel) the timeout is short.
-        int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+        // Sleep until the child exits and, for the manager (it has a poll), until the request folder changes: a launch
+        // request wakes it at once, the timeout is only a safety net. Unable to see the exit, the timeout is short.
+        ChildWakeups wakeups(pid, manager ? watch_ : -1);
         int status = 0;
         int watchdog_reason = 0;
         for (;;) {
             const pid_t done = watchdog_.wait(pid, &status, manager, watchdog_reason);
             if (done == pid) break;
             if (done < 0 && errno != EINTR) { status = 1 << 8; break; }
-            pollfd fds[2];
-            nfds_t count = 0;
-            if (pidfd >= 0) fds[count++] = {pidfd, POLLIN, 0};
-            const bool watching = static_cast<bool>(poll) && watch_ >= 0;
-            if (watching) fds[count++] = {watch_, POLLIN, 0};
-            const auto timeout = pidfd >= 0 ? std::min<std::uint64_t>(child_wait_ms(static_cast<bool>(poll), watching), 1000) : 100;
-            const int woke = ::poll(fds, count, static_cast<int>(timeout));
-            if (woke > 0 && watching && (fds[count - 1].revents & POLLIN) != 0) {
-                char events[4096];
-                while (::read(watch_, events, sizeof events) > 0) {}
-            }
+            const auto timeout = wakeups.sees_exit()
+                ? std::min<std::uint64_t>(child_wait_ms(manager, wakeups.watches_requests()), 1000) : 100;
+            wakeups.sleep(timeout);
             if (poll && !watchdog_.session_closed()) poll();
         }
-        close_fd(pidfd);
         result.exit_code = static_cast<unsigned>(watchdog_reason ? watchdog_reason : exit_code_of(status));
         result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
         return result;
@@ -272,7 +411,7 @@ struct Output {
 };
 std::optional<Output> capture(const std::vector<std::string>& command) {
     int out[2] = {-1, -1};
-    if (::pipe2(out, O_CLOEXEC) != 0) return std::nullopt;
+    if (!open_cloexec_pipe(out)) return std::nullopt;
     std::vector<std::string> owned(command);
     std::vector<char*> argv;
     for (auto& argument : owned) argv.push_back(argument.data());
@@ -302,6 +441,7 @@ std::optional<Output> capture(const std::vector<std::string>& command) {
     return output;
 }
 
+#if !defined(__APPLE__)
 bool on_path(const std::string& program) {
     const char* path = std::getenv("PATH");
     if (path == nullptr) return false;
@@ -315,6 +455,8 @@ bool on_path(const std::string& program) {
     return false;
 }
 
+#endif
+
 class HeadlessUi final : public Ui {
 public:
     void show_error(const std::string& title, const std::string& message) override {
@@ -325,6 +467,7 @@ public:
     std::optional<fs::path> browse_for_folder(const std::string&) override { return std::nullopt; }
 };
 
+#if !defined(__APPLE__)
 // zenity (GNOME and most desktops) or kdialog (KDE): the picker is a list with one row per install and a last row
 // that opens the folder picker.
 class DialogUi final : public Ui {
@@ -386,15 +529,81 @@ private:
     bool zenity_;
     HeadlessUi headless_;
 };
+#endif
+
+#if defined(__APPLE__)
+// The system's own dialogs through osascript. Every text reaches the script as an argument (`item n of argv`), never
+// inside the script source, so a folder name can not change what the script does.
+class AppleScriptUi final : public Ui {
+public:
+    void show_error(const std::string& title, const std::string& message) override {
+        const auto shown = run_script({"display alert (item 1 of argv) message (item 2 of argv) as critical"}, {title, message});
+        if (!shown) headless_.show_error(title, message);
+    }
+
+    Pick pick_install(const std::vector<Install>& installs, const std::string& heading) override {
+        // One numbered row per install ("1. <folder> (Steam)") and the Browse row; the number leads the chosen row back
+        // to its install, as the rows themselves need not be unique.
+        // argv items 1 and 2 are the title and heading; the rows start at item 3.
+        std::vector<std::string> script_arguments{"Empire at War Revised", heading};
+        for (std::size_t index = 0; index < installs.size(); ++index)
+            script_arguments.push_back(std::to_string(index + 1) + ". " + path_to_utf8(installs[index].root) + " (" + installs[index].source + ")");
+        script_arguments.push_back(kBrowseRow);
+        const auto chosen = run_script({"set picked to choose from list (items 3 thru -1 of argv) with title (item 1 of argv) "
+                                        "with prompt (item 2 of argv) default items {item 3 of argv}",
+                                        "if picked is false then return \"\"",
+                                        "return item 1 of picked"}, script_arguments);
+        Pick pick;
+        if (!chosen || chosen->code != 0 || chosen->text.empty()) return pick;
+        if (chosen->text == kBrowseRow) {
+            pick.kind = Pick::Kind::browse;
+            return pick;
+        }
+        char* end = nullptr;
+        const unsigned long number = std::strtoul(chosen->text.c_str(), &end, 10);
+        if (end != nullptr && *end == '.' && number >= 1 && number <= installs.size()) {
+            pick.kind = Pick::Kind::install;
+            pick.index = number - 1;
+        }
+        return pick;
+    }
+
+    std::optional<fs::path> browse_for_folder(const std::string& prompt) override {
+        const auto chosen = run_script({"return POSIX path of (choose folder with prompt (item 1 of argv))"}, {prompt});
+        if (!chosen || chosen->code != 0 || chosen->text.empty()) return std::nullopt;
+        std::string folder = chosen->text;
+        if (folder.size() > 1 && folder.back() == '/') folder.pop_back(); // osascript ends a folder's path with '/'
+        return path_from_utf8(folder);
+    }
+
+private:
+    static constexpr const char* kBrowseRow = "Browse for the folder...";
+
+    // The script as `on run argv` lines; a cancelled dialog exits 1.
+    static std::optional<Output> run_script(const std::vector<std::string>& body, const std::vector<std::string>& texts) {
+        std::vector<std::string> command{"/usr/bin/osascript", "-e", "on run argv"};
+        for (const std::string& line : body) command.insert(command.end(), {"-e", line});
+        command.insert(command.end(), {"-e", "end run"});
+        command.insert(command.end(), texts.begin(), texts.end());
+        return capture(command);
+    }
+
+    HeadlessUi headless_;
+};
+#endif
 
 } // namespace
 
 std::unique_ptr<ProcessRunner> make_posix_process_runner() { return std::make_unique<PosixProcessRunner>(); }
 
 std::unique_ptr<Ui> make_posix_ui() {
+#if defined(__APPLE__)
+    return std::make_unique<AppleScriptUi>();
+#else
     if (on_path("zenity")) return std::make_unique<DialogUi>(true);
     if (on_path("kdialog")) return std::make_unique<DialogUi>(false);
     return make_headless_ui();
+#endif
 }
 
 std::unique_ptr<Ui> make_headless_ui() { return std::make_unique<HeadlessUi>(); }

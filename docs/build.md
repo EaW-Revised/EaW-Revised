@@ -152,9 +152,9 @@ cmake --build out/build/macos
 ctest --test-dir out/build/macos -LE "game-data|installed-required"
 ```
 
-The player launcher (`eawr`/`EAWR.exe`) is not built on macOS: its POSIX layer is Linux-only. Start the viewer with the
-engine directly instead. The viewer extension builds with Apple's own clang, which keeps the dylib on the system libc++
-that Godot itself uses:
+That also builds the player launcher, `out/build/macos/apps/launcher/eawr` (the Linux launcher with kqueue, libproc and
+osascript dialogs in place of the Linux-only parts). The viewer extension builds with Apple's own clang, which keeps the
+dylib on the system libc++ that Godot itself uses:
 
 ```sh
 git clone --depth 1 --branch 10.0.0-stable https://github.com/godotengine/godot-cpp.git out/godot/deps/godot-cpp
@@ -171,6 +171,17 @@ against the table above, extract the fonts ([Game fonts](#game-fonts)), import t
 ```sh
 <godot> --path apps/viewer/project -- --eawr-game-root <FoC install> --eawr-front-end --eawr-font-cache out/fonts
 ```
+
+Or start it through the launcher, which finds the install (the saved choice, Steam under `~/Library/Application
+Support/Steam`, else a picker) and extracts the fonts itself. There is no macOS player kit yet, so name the engine and
+the project:
+
+```sh
+out/build/macos/apps/launcher/eawr --godot <godot> --project "$PWD/apps/viewer/project" --game-root <FoC install>
+```
+
+The game then shows the unverified-engine warning: a kit's `runtime.json` records the engine's hash, and a build tree
+has none.
 
 The game files must be the Windows release: on a Mac, Steam only installs a game's Mac build. Download the Windows
 depots of app 32470 (Empire at War Gold Pack) with a Steam depot tool, for example SteamRE's DepotDownloader with

@@ -24,6 +24,10 @@ inline constexpr int kExitLauncherAutoEnded = 77;
 inline constexpr double kEarlyExitSeconds = 60.0;
 #ifdef _WIN32
 inline constexpr const char* kGodotExecutableName = "Godot_v4.7.2-stable_win64.exe";
+#elif defined(__APPLE__)
+// The patched macOS universal engine (tools/engine_pins.json). There is no macOS player kit yet, so it is named the
+// way the Linux kit names its engine; pass --godot to use a download under its release name.
+inline constexpr const char* kGodotExecutableName = "godot.macos.editor.universal";
 #else
 // The patched Linux engine of the Linux player kit (tools/engine_pins.json, the linux-x64 player engine).
 inline constexpr const char* kGodotExecutableName = "godot.linuxbsd.editor.x86_64";

@@ -30,11 +30,11 @@ void add_library(std::vector<fs::path>& libraries, fs::path path);
 // appended to `libraries` without duplicates.
 void add_steam_libraries(const fs::path& steam_root, std::vector<fs::path>& libraries);
 
-// The folders a Linux Steam client keeps under the user's home, in search order: the ~/.steam/steam link, the native
-// client's ~/.local/share/Steam, the Flatpak client's (com.valvesoftware.Steam: .local/share/Steam, and data/Steam of
-// older builds) and the Snap client's (~/snap/steam/common/.local/share/Steam). Only folders that exist, each once and
-// as its real path (the link and its target are one; Steam writes real paths into libraryfolders.vdf). Empty for an
-// empty home.
+// The folders a Linux or macOS Steam client keeps under the user's home, in search order: the ~/.steam/steam link,
+// the native client's ~/.local/share/Steam, the Flatpak client's (com.valvesoftware.Steam: .local/share/Steam, and
+// data/Steam of older builds), the Snap client's (~/snap/steam/common/.local/share/Steam) and the macOS client's
+// (~/Library/Application Support/Steam). Only folders that exist, each once and as its real path (the link and its
+// target are one; Steam writes real paths into libraryfolders.vdf). Empty for an empty home.
 [[nodiscard]] std::vector<fs::path> home_steam_roots(const fs::path& home);
 
 } // namespace eawr::mods::steam
