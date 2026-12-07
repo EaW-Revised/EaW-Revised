@@ -12,11 +12,14 @@
 
 #include "eawr/mods/steam/library_folders.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <optional>
 #include <sstream>
+#include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -363,6 +366,54 @@ void runner_starts_contains_and_reports() {
     CHECK(!result.error.empty());
 }
 
+// --launcher <marker>: a stand-in launcher. It starts a long sleep through the runner, prints the sleep's pid, and
+// waits for it. The marker is only there so a test can kill this process by name.
+int run_as_launcher() {
+    const auto runner = make_posix_process_runner();
+    const auto announce = [](unsigned pid) {
+        const std::string line = std::to_string(pid) + "\n";
+        return ::write(STDOUT_FILENO, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+    };
+    runner->run_monitored("/bin/sleep", {L"60"}, "/", {}, announce);
+    return 0;
+}
+
+// A name-based kill (pkill, killall) ends every process whose command line matches. On macOS that includes the
+// death guard, a fork of the launcher with the launcher's own command line: the game must still end with the launcher.
+void game_ends_when_the_launcher_is_killed_by_name(const char* program) {
+    constexpr int kGuardStartupWaitMs = 300;
+    constexpr int kExitPollStepMs = 50;
+    constexpr int kExitPollSteps = 100;
+    const std::string marker = "eawr-kill-by-name-" + std::to_string(::getpid());
+    int out[2] = {-1, -1};
+    CHECK(::pipe(out) == 0);
+    const pid_t launcher = ::fork();
+    if (launcher == 0) {
+        ::dup2(out[1], STDOUT_FILENO);
+        ::execl(program, program, "--launcher", marker.c_str(), static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    ::close(out[1]);
+    std::string line;
+    char c = 0;
+    while (::read(out[0], &c, 1) == 1 && c != '\n') line += c;
+    ::close(out[0]);
+    const pid_t game = static_cast<pid_t>(std::atoi(line.c_str()));
+    CHECK(game > 0);
+    if (game <= 0) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(kGuardStartupWaitMs));
+    CHECK(std::system(("pkill -TERM -f " + marker).c_str()) == 0);
+    int status = 0;
+    ::waitpid(launcher, &status, 0);
+    bool ended = false;
+    for (int step = 0; step < kExitPollSteps && !ended; ++step) {
+        ended = ::kill(game, 0) != 0 && errno == ESRCH;
+        if (!ended) std::this_thread::sleep_for(std::chrono::milliseconds(kExitPollStepMs));
+    }
+    CHECK(ended);
+    if (!ended) ::kill(game, SIGKILL);
+}
+
 void whole_run_starts_the_engine_with_the_front_end() {
     Scratch scratch;
     const auto kit = scratch.path() / "kit";
@@ -393,7 +444,8 @@ void whole_run_starts_the_engine_with_the_front_end() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--launcher") == 0) return run_as_launcher();
     heartbeat_timeout_and_recovery();
     heartbeat_missing_first_answer();
     dialog_exit_choices();
@@ -409,6 +461,7 @@ int main() {
     process_identity_reads_proc();
     live_claims_are_kept();
     runner_starts_contains_and_reports();
+    game_ends_when_the_launcher_is_killed_by_name(argv[0]);
     whole_run_starts_the_engine_with_the_front_end();
     if (g_failures == 0) std::cout << "linux launcher contracts: ok\n";
     return g_failures == 0 ? 0 : 1;

@@ -65,6 +65,11 @@ bool open_cloexec_pipe(int (&ends)[2]) {
     // Leave the service's session and group: a group signal (Ctrl-C, a supervisor's group kill) that ends the service
     // must not end its sentinels in the same instant, or the helpers it guards are orphaned.
     ::setsid();
+    // Nor a kill by name (pkill, killall): this fork has the service's command line, so it matches too. SIGKILL still
+    // ends it, so only a deliberate hard kill can orphan the helper.
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) ::sigaction(termination_signal, &ignore, nullptr);
     // Inherited pipe ends (other helpers' stdin) would keep those helpers from ever seeing end of input.
     const int descriptor_limit = ::getdtablesize();
     for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);

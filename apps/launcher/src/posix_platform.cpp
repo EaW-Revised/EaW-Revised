@@ -147,6 +147,11 @@ bool open_cloexec_pipe(int (&ends)[2]) {
 [[noreturn]] void watch_for_launcher_exit(const pid_t launcher, const pid_t child) {
     // Its own session: Ctrl-C or a group kill that ends the launcher must not end the sentinel in the same instant.
     ::setsid();
+    // Nor a kill by name (pkill, killall): this fork has the launcher's command line, so it matches too. SIGKILL still
+    // ends it, so only a deliberate hard kill can orphan the child.
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) ::sigaction(termination_signal, &ignore, nullptr);
     // An inherited gate pipe end would keep the held child from ever seeing the launcher's end.
     const int descriptor_limit = ::getdtablesize();
     for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);
