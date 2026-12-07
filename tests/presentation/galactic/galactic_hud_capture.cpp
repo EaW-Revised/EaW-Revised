@@ -757,6 +757,7 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "battle-refusal" && options.hud_fixture != "battle-observer"
                 && options.hud_fixture != "battle-passive" && options.hud_fixture != "battle-side-voted"
                 && options.hud_fixture != "battle-join" && options.hud_fixture != "battle-join-disabled"
+                && options.hud_fixture != "battle-join-spectating" && options.hud_fixture != "battle-join-spectating-disabled"
                 && options.hud_fixture != "battle-timeout" && options.hud_fixture != "battle-forced"
                 && !options.hud_fixture.starts_with("battle-summary")
                 && options.hud_fixture != "battle-invasion" && options.hud_fixture != "battle-invasion-candidate"
@@ -941,7 +942,8 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         }
         view.retreat_allowed = view.phase == galactic_view::BattleDialogPhase::progress; view.won = true;
         if (options.hud_fixture.starts_with("battle-join")) {
-            view.join = true; view.join_allowed = options.hud_fixture != "battle-join-disabled";
+            view.join = true; view.join_allowed = !options.hud_fixture.ends_with("-disabled");
+            view.join_spectating = options.hud_fixture.starts_with("battle-join-spectating"); // #9635: the seat chose to watch the battle
             view.pending_multiplayer = true;
             view.join_sides[0].name = "First"; view.join_sides[1].name = "Second";
         }

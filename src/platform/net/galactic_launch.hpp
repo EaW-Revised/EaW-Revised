@@ -21,6 +21,9 @@ struct GalacticLaunch {
     std::shared_ptr<platform::PreparedLiveAgreement> owner;
     // #6012: the campaign a save of this game records; a save made on this start path has no prepared campaign to read it from.
     std::optional<platform::LiveSaveCampaignSource> saved_campaign;
+    // #9796: who holds each logical seat now (the room's players by name, plus the names a loaded save already recorded for seats
+    // nobody in this room holds); every save of this game writes it as a side record so the next load seats the same players.
+    std::vector<platform::LiveSaveSeating> seating;
     [[nodiscard]] const sim::galactic::GalacticSetup& layout() const;
     // Startup-owner reads before start(); active scenes consume LiveGameSession::frame(seat).
     [[nodiscard]] std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot() const;

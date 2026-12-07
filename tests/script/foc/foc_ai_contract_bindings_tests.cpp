@@ -1293,6 +1293,13 @@ end
     expect(filtered && filtered.value().empty() && notes.size() == 1
         && notes.front() == "AI selected space plan definitions loaded=0, outside selection=1",
         "AI-16: unselected definition categories are counted before force validation");
+    // #9246: a caller that publishes `notes` as battle diagnostics takes the count apart, so a clean load publishes nothing.
+    notes.clear();
+    std::vector<std::string> summary;
+    const auto separated = foc::tactical_ai_detail::load_plans(world.host, modules, notes, &unrelated, &summary);
+    expect(separated && notes.empty() && summary.size() == 1
+        && summary.front() == "AI selected space plan definitions loaded=0, outside selection=1",
+        "AI-16: the selection count is kept apart from the definition faults a caller publishes");
 }
 
 

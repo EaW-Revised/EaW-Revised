@@ -1,5 +1,6 @@
 #pragma once
 #include "eawr/data/ui/cursors.hpp"
+#include "load_job.hpp"
 #include <godot_cpp/classes/image.hpp>
 #include <functional>
 #include <godot_cpp/classes/image_texture.hpp>
@@ -17,7 +18,8 @@ namespace eawr::presentation::godot_backend {
 class BattleCursor final {
 public:
     ~BattleCursor();
-    void prepare(const vfs::Vfs& filesystem);
+    // With `enqueue` the pointers are decoded in load steps of a few milliseconds each (the filesystem must outlive them).
+    void prepare(const vfs::Vfs& filesystem, const EnqueueLoadStep* enqueue = nullptr);
     void update(std::string_view id, double delta);
     void suspend();
     void write_report(std::ostream& output) const;
@@ -29,6 +31,7 @@ private:
         std::vector<godot::Ref<godot::Image>> images;
         std::vector<godot::Ref<godot::ImageTexture>> textures;
     };
+    void prepare_pointer(const vfs::Vfs& filesystem, const std::string& name, data::ui::CursorDefinition definition);
     std::map<std::string, Pointer, std::less<>> pointers_;
     const Pointer* active_{};
     std::vector<std::string> problems_;

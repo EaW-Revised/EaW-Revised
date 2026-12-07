@@ -12,9 +12,9 @@ class LandWaterChainStructure(unittest.TestCase):
         # single-level mod texture must not reach the GPU as one level. compose_water gets a lookup that wraps the plain
         # one and completes the chain inside a load-profile scope; it must not be handed the plain lookup.
         text = (ROOT / "apps/viewer/src/map_mode_ready.cpp").read_text(encoding="utf-8")
-        start = text.index("water_lookup_texture = [&lookup_texture]")
+        start = text.index("water_lookup_texture = [&context]")
         lookup = text[start:text.index("\n            };\n", start)]
-        self.assertLess(lookup.index("lookup_texture(declared)"), lookup.index("assets::extend_mip_chain("))
+        self.assertLess(lookup.index("context.land_texture(declared)"), lookup.index("assets::extend_mip_chain("))
         self.assertIn("assets::extend_mip_chain(*texture, assets::ChainKind::colour)", lookup)
         self.assertIn("core::load_profile::Phase::texture", lookup)
         self.assertRegex(text, r"compose_water\(\*state\.renderer, map, mesh, water_lookup_texture,")
@@ -23,7 +23,7 @@ class LandWaterChainStructure(unittest.TestCase):
         # The terrain blend layers keep the plain lookup on purpose: the shared texture array takes the top level only,
         # resizes every layer to one edge and regenerates the whole chain, so no chain work belongs on the loading thread.
         ready = (ROOT / "apps/viewer/src/map_mode_ready.cpp").read_text(encoding="utf-8")
-        self.assertRegex(ready, r"register_terrain_blend\(\*state\.renderer, blend\.value\(\),\s*map\.terrain->materials, lookup_texture,")
+        self.assertRegex(ready, r"register_terrain_blend\(\*state\.renderer, blend\.value\(\),\s*map\.terrain->materials, context\.land_texture,")
         upload = (ROOT / "src/presentation/godot/renderer_mesh_upload.cpp").read_text(encoding="utf-8")
         start = upload.index("::register_shared_texture_array(")
         body = upload[start:upload.index("\n}\n", start)]

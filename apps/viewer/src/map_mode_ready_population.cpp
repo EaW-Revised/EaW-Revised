@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <future>
 #include <system_error>
 #include <cmath>
 #include <cstdlib>
@@ -39,9 +40,8 @@ namespace eawr::presentation::godot_backend {
 
 
 bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& map, std::optional<eawr::viewer::MapCameraSource>& space_camera_source, std::vector<std::uint32_t>& session_records, const EnqueueLoadStep* queue) {
-    // With `queue` each section below is a load step (attract only: it then has no battle input and needs no camera
-    // source), run in this order between menu frames; without it they run here at once. The sections capture the
-    // job-lifetime host and map, not this call's locals.
+    // With `queue` each section below is a load step run in order between frames; the caller owns the camera slot
+    // until the queued sections finish. Without a queue the sections run here at once.
     State& state = *this;
     const auto section = [&](std::function<bool()> step) {
         if (queue) { (*queue)(std::move(step)); return true; }
@@ -49,9 +49,10 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     };
     // Steps outlive this call: a nested queue is a copy of the caller's, never its address.
     const EnqueueLoadStep queue_copy = queue ? *queue : EnqueueLoadStep{};
-    auto* camera_slot = queue ? nullptr : &space_camera_source;
+    auto* camera_slot = &space_camera_source;
     if (!section([&state, &host, &map, camera_slot]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section opening");
     particles::EffectRegistry::set_catchup_folding_default(
         OS::get_singleton()->get_environment("EAWR_PRESENTATION_CATCHUP") != String("off"));
     // #80: the session's units are drawn from its snapshots, through
@@ -78,10 +79,11 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     })) return false;
     if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section session prepare");
     state.live_session = std::make_unique<LiveSessionView>(state.live_options);
     std::string live_failure;
     if (queue_copy) {
-        // Attract: the preparation is steps of its own, queued behind this one (a failed step reports itself).
+        // The preparation is steps of its own, queued behind this one (a failed step reports itself).
         if (!state.live_session->prepare_in_steps(*state.filesystem, *state.catalog, state.options.map_path,
                 live_failure, queue_copy, [&state](const std::string& failure) { return state.fail_ready(failure); })) {
             return state.fail_ready(live_failure);
@@ -100,6 +102,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     })) return false;
     if (!section([&state, &host, &map, camera_slot]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section camera");
     std::string live_failure;
     if (state.options.attract) {
         // MAT-10: the map's saved camera, locked; a map without one keeps the default view.
@@ -133,6 +136,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     })) return false;
     if (!section([&state, &host, &map, camera_slot]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section effects workers");
     // #391: the breakoff props join the placed ships before they are composed.
     // #638: the particle systems of the battle step on a small pool of their own
     // (ParticleWorkers::default_count; --eawr-live-particle-workers sets it).
@@ -161,28 +165,70 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     state.load_report(presentation::ui::load_stage_effects, 1, 5);
         return true;
     })) return false;
-    if (!section([&state, &host, &map, camera_slot]() -> bool {
+    if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section battle effects");
     // #456: so do the model projectiles' slots.
     state.battle_effects = std::make_unique<BattleEffects>(host, *state.filesystem, *state.catalog);
     state.battle_effects->set_workers(state.particle_workers.get());
     if (auto detail = state.battle_effects->set_particle_detail(state.live_options.particle_detail); !detail)
         return state.fail_ready(core::format_diagnostic(detail.error()));
     state.battle_effects->collect_axis_diagnostics(!state.options.report_path.empty());
-    state.battle_effects->prepare(*state.live_session->tables(), *state.live_session->combat());
-    state.live_session->attach_projectile_models(*state.battle_effects);
-    state.load_report(presentation::ui::load_stage_effects, 2, 5);
+    if (queue_copy) {
+        // The data-only stage owns no Godot resources. Nothing else accesses the
+        // effects until it is joined; the job keeps its inputs alive on teardown.
+        struct PollEffects final {
+            State* state;
+            EnqueueLoadStep enqueue;
+            std::shared_ptr<std::future<void>> future;
+            bool operator()() const {
+                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    enqueue(*this);
+                    wait_load_worker();
+                    return true;
+                }
+                try { future->get(); }
+                catch (const std::exception& error) {
+                    return state->fail_ready(std::string("battle effects preparation failed: ") + error.what());
+                }
+                state->battle_effects->finish_prepare();
+                state->live_session->attach_projectile_models(*state->battle_effects);
+                state->load_report(presentation::ui::load_stage_effects, 2, 5);
+                return true;
+            }
+        };
+        try {
+            auto* effects = state.battle_effects.get();
+            const auto* tables = state.live_session->tables();
+            const auto* combat = state.live_session->combat();
+            auto future = std::make_shared<std::future<void>>(std::async(std::launch::async,
+                [effects, tables, combat] { effects->prepare_data(*tables, *combat); }));
+            queue_copy(PollEffects{&state, queue_copy, std::move(future)});
+        } catch (const std::exception& error) {
+            return state.fail_ready(std::string("battle effects worker failed: ") + error.what());
+        }
+    } else {
+        state.battle_effects->prepare(*state.live_session->tables(), *state.live_session->combat());
+        state.live_session->attach_projectile_models(*state.battle_effects);
+        state.load_report(presentation::ui::load_stage_effects, 2, 5);
+    }
         return true;
     })) return false;
-    if (!section([&state, &host, &map, camera_slot]() -> bool {
+    if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section battle input and fog");
     state.space_place_at = state.live_session->placed_ships();
     // MAT-10, WGUI-76: a demo battle takes no selection or orders, so it has no battle input.
     if (!state.options.attract) {
         state.battle = std::make_unique<BattleInput>(host);
         state.battle->prepare(*state.filesystem, *state.catalog, *state.live_session,
-                              state.options.shaders);
+                              state.options.shaders, queue_copy ? &queue_copy : nullptr);
     }
+        return true;
+    })) return false;
+    if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
+        static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot); static_cast<void>(queue_copy);
+        MenuTimeline::detail("live section battle move feedback");
     state.load_report(presentation::ui::load_stage_effects, 3, 5);
     if (state.battle) state.battle->set_move_feedback([&state](const sim::math::Vec3& point,
         const ui::OrderMode mode, const bool double_click, const std::uint64_t tick) {
@@ -197,6 +243,11 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
             state.hud->minimap()->move_feedback(centre, mode, double_click);
         }
     });
+        return true;
+    })) return false;
+    if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
+        static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot); static_cast<void>(queue_copy);
+        MenuTimeline::detail("live section battle fog");
     // #494: the local player's fog of war in the world.
     state.live_fog = std::make_unique<LiveFogView>(host);
     state.live_fog->prepare(*state.filesystem, state.live_options.reveal, state.live_options.deploy_overlay);
@@ -210,6 +261,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     })) return false;
     if (!section([&state, &host, &map, camera_slot, queue_copy]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section battle audio");
     // #84: sound by default in the interactive view, muted in a capture run.
     // MAT-18: a demo battle starts no 3D sound event, queues no speech, announcement or
     // GUI event and starts no tactical music, and mutes no bus; the menu's music and UI
@@ -233,6 +285,13 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
                                                        audio_options);
     // Attract: the sample loading is steps of its own (one batch of files each), queued here; the stage report waits
     // for the last of them so the stage still ends when the audio is ready.
+    // The scan of cues and registries runs on a worker (the preload's sample batches are queued after it joins).
+    if (queue_copy && state.live_options.audio_preload)
+        state.battle_audio->prepare_async(*state.live_session->tables(), *state.live_session->combat(),
+                                          state.live_session->local_faction(), state.live_session->audio_preload_types(), queue_copy,
+                                          state.live_session->tsw_setup(),
+                                          [&state](const std::string& failure) { return state.fail_ready(failure); });
+    else
     state.battle_audio->prepare(*state.live_session->tables(), *state.live_session->combat(),
                                 state.live_session->local_faction(), state.live_session->audio_preload_types(), queue_copy ? &queue_copy : nullptr,
                                 state.live_session->tsw_setup());
@@ -245,6 +304,7 @@ bool MapMode::State::prepare_live_population(Node3D& host, const assets::Map& ma
     });
     if (!section([&state, &host, &map, camera_slot]() -> bool {
         static_cast<void>(host); static_cast<void>(map); static_cast<void>(camera_slot);
+        MenuTimeline::detail("live section unit emitters");
     // #394: the live units' own emitters (engines, destroyed hardpoints' damage), which
     // the static attached plan cannot run on moving units.
     if (state.options.map_effects) {
@@ -285,14 +345,45 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                 return core::Result<SpacePopulateResult>::failure({.code = "EAWR-VIEWER-SPACE-POPULATE",
                                                                     .message = failure, .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
             }
-            auto prepare = [population, live_session, emitters, map_state, renderer = &context.renderer] {
+            auto prepare = [population, live_session, emitters, map_state, renderer = &context.renderer,
+                            enqueue = context.enqueue] {
                 // Preloading is optional admission. Its failures retain the composed
                 // scene and a visible runtime fallback; they never cancel battle entry.
                 if (live_session) static_cast<void>(live_session->warm_campaign_slots(*population, *renderer));
                 if (emitters) {
                     core::load_profile::Scope prepare_emitters(core::load_profile::Phase::particles);
-                    emitters->prepare_assets(*population);
-                    map_state->load_report(presentation::ui::load_stage_scene, 1, 1);
+                    if (enqueue) {
+                        struct PollEmitters final {
+                            UnitEmitters* emitters;
+                            State* state;
+                            EnqueueLoadStep enqueue;
+                            std::shared_ptr<std::future<void>> future;
+                            bool operator()() const {
+                                if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                                    enqueue(*this);
+                                    wait_load_worker();
+                                    return true;
+                                }
+                                try { future->get(); }
+                                catch (const std::exception& error) {
+                                    return state->fail_ready(std::string("emitter preparation failed: ") + error.what());
+                                }
+                                emitters->finish_prepare_assets();
+                                state->load_report(presentation::ui::load_stage_scene, 1, 1);
+                                return true;
+                            }
+                        };
+                        try {
+                            auto future = std::make_shared<std::future<void>>(std::async(std::launch::async,
+                                [emitters, population] { emitters->prepare_assets_data(*population); }));
+                            enqueue(PollEmitters{emitters, map_state, enqueue, std::move(future)});
+                        } catch (const std::exception& error) {
+                            return map_state->fail_ready(std::string("emitter worker failed: ") + error.what());
+                        }
+                    } else {
+                        emitters->prepare_assets(*population);
+                        map_state->load_report(presentation::ui::load_stage_scene, 1, 1);
+                    }
                 }
                 return true;
             };
@@ -371,16 +462,50 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                 // The session starts once its units are composed (#80).
                 std::string live_failure;
                 live_session->trace_frames(map_state->perf_trace.has_value());
-                if (!live_session->start(live_failure)) {
+                // With a load queue, the session's own start (the world build and the AI host's Lua start, about a
+                // second on a big mod chain) runs on a worker and a polling step finishes it; the steps queued after
+                // this one still run after the session has started, as they did when it started in this callback.
+                const bool queued_start = static_cast<bool>(context.enqueue);
+                if (!live_session->begin_start(live_failure, queued_start)) {
                     population->release(context.renderer);
                     return core::Result<SpacePopulateResult>::failure(
                         {.code = "EAWR-VIEWER-LIVE-SESSION", .message = live_failure, .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
                 }
-                // start() keeps standalone admission paused at tick 0 until the existing loading gate.
-                // The probe never changes that gate or samples an already running borrowed feed.
-                live_session->capture_memory_capacity_post_load(*population);
-                // The rig's live-quit driver waits for this line before it lets the battle run.
-                godot::UtilityFunctions::print("EAWR live session started");
+                const auto finish_start = [live_session, population, map_state]() -> bool {
+                    std::string finish_failure;
+                    if (!live_session->finish_start(finish_failure)) return map_state->fail_ready(finish_failure);
+                    // start() keeps standalone admission paused at tick 0 until the existing loading gate.
+                    // The probe never changes that gate or samples an already running borrowed feed.
+                    live_session->capture_memory_capacity_post_load(*population);
+                    // The rig's live-quit driver waits for this line before it lets the battle run.
+                    godot::UtilityFunctions::print("EAWR live session started");
+                    return true;
+                };
+                if (queued_start) {
+                    struct PollStart final {
+                        LiveSessionView* live;
+                        EnqueueLoadStep enqueue;
+                        std::function<bool()> finish;
+                        bool operator()() const {
+                            if (!live->start_ready()) {
+                                enqueue(*this);
+                                wait_load_worker();
+                                return true;
+                            }
+                            return finish();
+                        }
+                    };
+                    context.enqueue(PollStart{live_session, context.enqueue, finish_start});
+                } else {
+                    std::string finish_failure;
+                    if (!live_session->finish_start(finish_failure)) {
+                        population->release(context.renderer);
+                        return core::Result<SpacePopulateResult>::failure(
+                            {.code = "EAWR-VIEWER-LIVE-SESSION", .message = finish_failure, .logical_path = {}, .line = {}, .column = {}, .source_id = {}});
+                    }
+                    live_session->capture_memory_capacity_post_load(*population);
+                    godot::UtilityFunctions::print("EAWR live session started");
+                }
                 result.live = [population, live_session, effects, debris, emitters, sound, fog,
                                map_state](GodotRenderer& renderer, const double delta,
                                           const FixedCamera& camera) {
@@ -806,7 +931,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
     state.read_retreat_entry(map); // FS-R07: the marker the retreat cinematic is framed from
     state.minimap_backgrounds.clear();
     state.minimap_background_camera.reset();
-    if (!state.options.attract) {
+    if (!state.options.attract && !state.render_scene_entered) {
         // #6972: the scene is told to the render profile (render_settings); the menu's attract is not a space battle.
         enter_render_scene(RenderScene::space_battle);
         state.render_scene_entered = true;
@@ -816,7 +941,7 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             return state.fail_ready("--eawr-map-effect-animation idle applies only to land maps");
         }
         std::optional<eawr::viewer::MapCameraSource> space_camera_source;
-        if (!state.map_camera_config_path.empty()) {
+        if (!state.map_camera_config_path.empty() && !(enqueue && state.live_population_prepared)) {
             // P1 #30: the space tactical camera is tactical only. Free flight
             // has no space policy, so its opt-ins are refused explicitly.
             if (state.map_free_selftest || state.map_free_terminal_hold_test
@@ -860,13 +985,13 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
             std::vector<std::uint32_t> session_records;
             if (live) {
                 if (state.live_population_prepared) {
-                    // Second pass of an attract load: the sections below ran as steps; carry on from their result.
+                    // The preparation steps completed; carry their camera and session into the second pass.
                     session_records = state.live_session->session_records();
+                    if (enqueue) space_camera_source = std::move(state.ready_space_camera);
                 } else if (enqueue) {
-                    // Attract: prepare in steps, then run this function again for the rest (its checks above are
-                    // repeatable; load_map_camera runs again on re-entry, which costs one camera-config parse and is kept
-                    // because the second pass needs the camera source it builds; nothing between the steps and the second pass touches the load).
-                    if (!state.prepare_live_population(host, map, space_camera_source, session_records, &enqueue)) {
+                    // The steps outlive this call, so retain their camera slot until the continuation runs.
+                    state.ready_space_camera = std::move(space_camera_source);
+                    if (!state.prepare_live_population(host, map, state.ready_space_camera, session_records, &enqueue)) {
                         return false;
                     }
                     enqueue([this, &host, &map, &placement_catalog, &catalog_failure, enqueue]() -> bool {
@@ -1072,15 +1197,31 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 if (state.live_session) output << "  \"minimap_outline\": " << state.minimap_outline_report_json() << ",\n";
             },
         });
+        if (enqueue) {
+            if (live && !state.options.attract && !state.menu_handler) {
+                state.menu_host = &host;
+                enqueue([this, enqueue] { return queue_game_menu_prewarm(enqueue); });
+            }
+            enqueue([this, &host, &map, live, enqueue] {
+                if (live) load_report(presentation::ui::load_stage_interface, 0, 1);
+                if (!build_hud(host, map.context_name, &enqueue)) return fail_ready(failure);
+                if (live) enqueue([this] { load_report(presentation::ui::load_stage_interface, 1, 1); return true; });
+                return true;
+            });
+            enqueue([this, &host, &map, &placement_catalog, &catalog_failure, enqueue] {
+                const bool ready = space->ready(host, map, *filesystem, placement_catalog,
+                    static_cast<bool>(catalog), catalog_failure, enqueue);
+                if (!ready) return finish_ready_space(false);
+                space_finalize_pending = true;
+                return true;
+            });
+            return true;
+        }
         if (live) state.load_report(presentation::ui::load_stage_interface, 0, 1);
         if (!state.build_hud(host, map.context_name)) return state.fail_ready(state.failure);
         if (live) state.load_report(presentation::ui::load_stage_interface, 1, 1);
         const bool ready = state.space->ready(host, map, *state.filesystem, placement_catalog,
             static_cast<bool>(state.catalog), catalog_failure, enqueue);
-        if (ready && enqueue) {
-            enqueue([this] { return finish_ready_space(true); });
-            return true;
-        }
         return finish_ready_space(ready);
     }
 

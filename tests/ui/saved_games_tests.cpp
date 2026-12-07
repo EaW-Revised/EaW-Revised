@@ -1343,6 +1343,99 @@ void checkpoint_bindings_follow_the_room() {
         "#6121 different-faction saves map in saved order, inactive humans are not assigned");
 }
 
+// #9796: the save's seating record seats a returning player on their old seat, and a seat assignment that does not fit the save is
+// fitted again, never refused (different players, fewer, more, a seat two players hold, a seat or faction the save cannot take).
+void checkpoint_seating_never_refuses() {
+    namespace net = eawr::net;
+    namespace sim = eawr::sim;
+    const auto human = [](std::uint32_t seat, std::uint32_t player, bool active = true) {
+        sim::galactic::Seat row{};
+        row.seat_id = {seat}; row.player = player; row.kind = sim::SeatKind::human; row.active = active;
+        return row;
+    };
+    const auto ai = [](std::uint32_t seat, std::uint32_t player) {
+        sim::galactic::Seat row{};
+        row.seat_id = {seat}; row.player = player; row.kind = sim::SeatKind::ai; row.active = true;
+        return row;
+    };
+    const auto player_row = [](std::uint32_t id) {
+        sim::galactic::MpRosterPlayer row{}; row.player = id; row.active = true; return row;
+    };
+    const auto seats_of = [](const std::vector<net::SetupSeat>& bindings) {
+        std::vector<std::uint32_t> seats;
+        for (const auto& binding : bindings) seats.push_back(binding.seat.value);
+        return seats;
+    };
+    // The event shape: seats 1,2 (Empire, player 2), 3 (Rebel, player 1), 4 (CIS, player 4); seat 6 (CIS) departed; player 3 AI.
+    sim::galactic::MpRoster saved;
+    saved.seats = {human(1, 2), human(2, 2), human(3, 1), human(4, 4), human(6, 4, false), ai(7, 3)};
+    for (const std::uint32_t id : {1U, 2U, 3U, 4U}) saved.players.push_back(player_row(id));
+    const eawr::viewer::SavedSeatNames names{{{1}, "Halk66"}, {{2}, "Fordo"}, {{3}, "adaml"}, {{4}, "kingj"}, {{6}, "Marcus"}};
+    const auto joins = eawr::viewer::checkpoint_join_choices(saved, [](const auto&) { return false; });
+    // (a) the same players, in the room's order of the save: each on their own seat.
+    {
+        const auto same = eawr::viewer::reconcile_checkpoint_bindings(saved, {}, {}, {0, 1, 2, 3}, {"Halk66", "Fordo", "adaml", "kingj"}, names);
+        expect(seats_of(same) == std::vector<std::uint32_t>{1, 2, 3, 4}, "#9796 the same players sit on their saved seats");
+    }
+    // The same players arrive in another order (Fordo before Halk66, kingj gone, Marcus back): the record, not the order, decides.
+    {
+        const auto shuffled = eawr::viewer::reconcile_checkpoint_bindings(saved, {}, {}, {0, 1, 2, 3}, {"Fordo", "Marcus", "adaml", "Halk66"}, names);
+        expect(seats_of(shuffled) == std::vector<std::uint32_t>{2, 6, 3, 1} && shuffled[1].player == 4,
+            "#9796 returning players take their own saved seats whatever the order they join in, the departed seat included");
+    }
+    // (b) different players: a name the save does not know takes the first free seat, nobody loses a named seat to it.
+    {
+        const auto strangers = eawr::viewer::reconcile_checkpoint_bindings(saved, {}, {}, {0, 1, 2}, {"Newcomer", "Fordo", "Other"}, names);
+        expect(seats_of(strangers)[1] == 2 && seats_of(strangers)[0] == 1 && seats_of(strangers)[2] == 3,
+            "#9796 a returning player keeps their seat, strangers take the free seats in saved order");
+    }
+    // A save without a seating record (made before it existed) fits by order exactly as before.
+    {
+        const auto old_save = eawr::viewer::reconcile_checkpoint_bindings(saved, {}, {}, {0, 1, 2}, {"Fordo", "Marcus", "adaml"}, {});
+        expect(seats_of(old_save) == std::vector<std::uint32_t>{1, 2, 3}, "#9796 no record: the first free saved seats in saved order");
+    }
+    // Normalizing: a fitting assignment is returned unchanged.
+    const auto fitting = eawr::viewer::reconcile_checkpoint_bindings(saved, {}, {}, {0, 1, 2}, {}, {});
+    expect(eawr::viewer::normalize_checkpoint_bindings(saved, fitting, 3, joins) == fitting, "#9796 a fitting assignment is not touched");
+    // Two players hold one seat: the second takes a free saved seat instead of the refusal.
+    {
+        auto doubled = fitting; doubled[1] = {1, {1}, 2};
+        const auto fixed = eawr::viewer::normalize_checkpoint_bindings(saved, doubled, 3, joins);
+        const auto fixed_seats = seats_of(fixed);
+        const std::set<std::uint32_t> distinct(fixed_seats.begin(), fixed_seats.end());
+        expect(fixed[0].seat.value == 1 && distinct.size() == 3 && fixed[1].seat.value != 0, "#9796 a seat two players hold is given to one, the other takes a free seat");
+    }
+    // A seat that is not a saved human seat (the AI's seat 7) or a faction that does not match its seat.
+    {
+        auto bad = fitting; bad[2] = {2, {7}, 3};
+        auto wrong_faction = fitting; wrong_faction[0] = {0, {1}, 4};
+        for (const auto& request : {bad, wrong_faction}) {
+            const auto fixed = eawr::viewer::normalize_checkpoint_bindings(saved, request, 3, joins);
+            const auto fixed_seats = seats_of(fixed);
+        const std::set<std::uint32_t> distinct(fixed_seats.begin(), fixed_seats.end());
+            expect(distinct.size() == 3 && std::none_of(fixed.begin(), fixed.end(), [](const auto& row) { return row.seat.value == 7; }),
+                "#9796 a seat or faction the save cannot give is replaced by a free saved seat");
+        }
+    }
+    // (c) fewer: the host alone, and nothing is asked of the missing seats. (d) more: every saved human and two more players join a held faction.
+    {
+        const auto alone = eawr::viewer::normalize_checkpoint_bindings(saved, {}, 1, joins);
+        expect(alone.size() == 1 && alone[0].seat.value == 1, "#9796 the host alone is fitted to the first saved seat");
+        const auto crowd = eawr::viewer::normalize_checkpoint_bindings(saved, {}, 7, joins);
+        std::set<std::uint32_t> held; std::size_t joining = 0;
+        for (const auto& row : crowd) { if (row.seat.value == 0) ++joining; else held.insert(row.seat.value); }
+        expect(crowd.size() == 7 && held.size() == 5 && joining == 2 && std::all_of(crowd.begin(), crowd.end(), [](const auto& row) { return row.player != 0; }),
+            "#9796 more players than saved humans: the five saved seats (departed one included) are held, the other two join a faction");
+    }
+    // A join to a faction the save cannot take (a third human side) or a peer without an entry never refuses.
+    {
+        auto third = fitting; third[2] = {2, {}, 3};
+        const auto fixed = eawr::viewer::normalize_checkpoint_bindings(saved, third, 3, joins);
+        expect(fixed.size() == 3 && (fixed[2].seat.value != 0 || std::any_of(joins.begin(), joins.end(), [&](const auto& join) { return join.player == fixed[2].player; })),
+            "#9796 a join the save cannot take is fitted to a free seat or a faction a human may join");
+    }
+}
+
 void progressive_save_listing() {
     const auto root = fs::temp_directory_path() / "eawr-progressive-save-tests";
     fs::remove_all(root); fs::create_directories(root);
@@ -1601,6 +1694,7 @@ int main(int argc, char** argv) {
     campaign_admission();
     checkpoint_screen_models();
     checkpoint_bindings_follow_the_room();
+    checkpoint_seating_never_refuses();
     checkpoint_guest_can_accept_when_its_restore_is_done();
     checkpoint_worker_keeps_frames_responsive();
     checkpoint_restore_orchestration();

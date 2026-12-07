@@ -1241,7 +1241,12 @@ math::Fixed TacticalSession::Impl::ability_factor(const LiveUnit& unit, const Ab
 
 void TacticalSession::Impl::refresh_damage_modes(LiveUnit& unit) const {
     unit.cause_damage_mode = ability_factor(unit, AbilityModifier::cause_damage);
-    unit.take_damage_mode = retreat_escape(unit.state.entity_id) ? math::Fixed{} : ability_factor(unit, AbilityModifier::take_damage);
+    if (retreat_escape(unit.state.entity_id)) { unit.take_damage_mode = math::Fixed{}; return; }
+    unit.take_damage_mode = ability_factor(unit, AbilityModifier::take_damage);
+    // WR-92: a roster ship takes its faction's retreat damage factor during the countdown (immune once it escapes).
+    if (const auto retreating = retreat_damaged_factor(unit); retreating.raw() != math::Fixed::scale) {
+        if (const auto scaled = math::multiply(unit.take_damage_mode, retreating)) unit.take_damage_mode = scaled.value();
+    }
 }
 
 void TacticalSession::Impl::defend_switched_on(LiveUnit& unit, const std::uint64_t tick) const {

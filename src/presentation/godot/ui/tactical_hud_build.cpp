@@ -1,6 +1,15 @@
 #include "eawr/assets/asset_name_resolver.hpp"
 #include "tactical_hud_internal.hpp"
 #include "ui/load_game_view.hpp"
+#include "eawr/core/load_profile.hpp"
+#include "eawr/scene/texture_prefetch.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <coroutine>
+#include <exception>
+#include <future>
+#include <utility>
 
 namespace eawr::presentation::godot_backend {
 using tactical_hud_detail::text;
@@ -9,38 +18,6 @@ using tactical_hud_detail::rect2;
 using tactical_hud_detail::colour;
 
 namespace {
-
-template <typename HudState>
-void build_shell_art(HudState& state, const vfs::Vfs& filesystem, const model::StandaloneTextures& standalone, EawrTacticalHud::Setup& setup) {
-    // Shell art: texture files under Data/Art/Textures, decoded once per name.
-    std::map<std::string, Ref<Texture2D>> loaded;
-    for (const model::HudShellMesh& mesh : state.shell.meshes) {
-        auto [found, inserted] = loaded.try_emplace(mesh.texture);
-        std::string origin = "loaded";
-        if (inserted) {
-            std::string why;
-            if (const auto path = standalone(mesh.texture)) {
-                if (auto texture = assets::load_texture(filesystem, *path)) {
-                    const Ref<Image> image = texture_image(texture.value(), why);
-                    if (image.is_valid()) found->second = ImageTexture::create_from_image(image);
-                } else {
-                    why = core::format_diagnostic(texture.error());
-                }
-            } else {
-                why = "no texture file";
-            }
-            if (found->second.is_null()) {
-                origin = "missing";
-                state.warn("EAWR-UI-0322", mesh.name + ": " + mesh.texture + " cannot be drawn: " + why, mesh.texture);
-            }
-        } else if (found->second.is_null()) {
-            origin = "missing";
-        }
-        state.mesh_textures.push_back(mesh.name + ": " + mesh.texture + " (" + origin + ")");
-        setup.meshes.push_back({mesh.blend, found->second, mesh.triangles, {}});
-    }
-
-}
 
 template <typename HudState, typename ButtonTexture, typename Quad, typename LayeredButton>
 void build_command_buttons(HudState& state, const vfs::Vfs& filesystem, EawrTacticalHud::Setup& setup, const ButtonTexture& button_texture, const Quad& quad, const LayeredButton& layered_button) {
@@ -557,10 +534,21 @@ void build_minimap(HudState& state, const vfs::Vfs& filesystem, const data::ui::
     }
 }
 
+// What the battle overlay's first half hands to its second: the style so far and the dialog skin the notices' theme is built
+// from. The theme itself is built by the caller in steps (build_task), between the halves.
+struct OverlayBuild final {
+    EawrBattleOverlay::Style overlay;
+    std::shared_ptr<data::ui::DialogCatalog> skin;
+    std::shared_ptr<assets::MegaTextureAtlas> page;
+    std::shared_ptr<UiTextures> textures;
+    std::function<model::ThemeModel(Vector2)> theme_for;
+};
+
 template <typename HudState>
-void build_battle_overlay(HudState& state, const vfs::Vfs& filesystem, const data::ui::CommandBarCatalog& catalog, EawrTacticalHud* hud, CanvasLayer* layer, const std::optional<data::ui::TextDatabase>& text_database) {
+std::shared_ptr<OverlayBuild> build_battle_overlay_begin(HudState& state, const vfs::Vfs& filesystem, const data::ui::CommandBarCatalog& catalog, EawrTacticalHud* hud, const std::optional<data::ui::TextDatabase>& text_database) {
     // #453, #459: the battle overlay above the HUD. Texts from the text DB, looks from
     // GameConstants.xml (BE-03, TM-09) and the pause banner's component fonts.
+    static_cast<void>(hud);
     state.message_looks = model::battle_message_looks(filesystem);
     for (const auto& diagnostic : state.message_looks.diagnostics) state.diagnostics.push_back(diagnostic);
     if (!state.fonts) state.fonts = std::make_shared<FontProvider>(std::move(state.options.font_cache));
@@ -653,13 +641,14 @@ void build_battle_overlay(HudState& state, const vfs::Vfs& filesystem, const dat
         return state.command_texture(name, "battle result picture");
     };
     // WBF-44/45: the installed dialog owns the geometry, skin and captions.
+    auto build = std::make_shared<OverlayBuild>();
     if (auto dialogs = data::ui::load_dialog_catalog(filesystem)) {
         auto skin = std::make_shared<data::ui::DialogCatalog>(std::move(dialogs).value());
         if (auto loaded_page = UiTextures::load_atlas(filesystem,
             "data/art/textures/" + skin->skin.texture_file + ".mtd")) {
             auto page = std::make_shared<assets::MegaTextureAtlas>(std::move(loaded_page.value().atlas));
-            std::shared_ptr<UiTextures> textures = std::move(loaded_page.value().textures);
-            const auto theme_for = [&state, skin, page, fonts = state.fonts](const Vector2 size) {
+            build->textures = std::move(loaded_page.value().textures);
+            build->theme_for = [&state, skin, page, fonts = state.fonts](const Vector2 size) {
                 model::ThemeSources sources;
                 sources.catalog = skin.get();
                 sources.atlas = &page->directory;
@@ -674,61 +663,72 @@ void build_battle_overlay(HudState& state, const vfs::Vfs& filesystem, const dat
                     static_cast<std::uint32_t>(size.y)}, state.options.rules);
                 return model::build_theme_model(sources, space);
             };
-            // Match notices use the same kit controls as the menus. The command
-            // bar's mesh textures alone do not supply their frame/button slots.
-            // These notices lay out in a 1280x720 canvas and scale as a whole.
-            hud->set_theme(build_theme(theme_for(Vector2(1280, 720)), *textures, *state.fonts));
-            // #9260: the Gift control's push button and recipient rows draw from this kit at the real viewport size.
-            state.kit_theme = [theme_for, textures, fonts = state.fonts](const Vector2 size) {
-                return build_theme(theme_for(size), *textures, *fonts);
-            };
-            overlay.results_dialog = [&state, skin, textures, fonts = state.fonts, theme_for](const Vector2 size) {
-                const auto* dialog = skin->script.find("IDD_BATTLE_END_DIALOG");
-                if (dialog == nullptr) {
-                    state.warn("EAWR-UI-0321", "IDD_BATTLE_END_DIALOG is absent; results use the fallback panel");
-                    return BuiltDialog{};
-                }
-                const auto theme = theme_for(size);
-                auto built = build_dialog(*dialog, theme, nullptr, model::Placement::full_screen);
-                built.frame->set_theme(build_theme(theme, *textures, *fonts));
-                for (auto& gadget : built.gadgets) {
-                    if (auto* label = Object::cast_to<EawrUiLabel>(gadget.control)) {
-                        // WBF-43/44: results replaces the skin's default title/time
-                        // ink with white; the authored font and alignment remain.
-                        if (gadget.id == "IDC_TITLE_STATIC" || gadget.id == "IDC_TIME_STATIC") {
-                            const String role = gadget.statement == "RTEXT" ? "R_Text" : "L_Text";
-                            label->add_theme_color_override(role + String("_top"), Color(1, 1, 1, 1));
-                            label->add_theme_color_override(role + String("_bottom"), Color(1, 1, 1, 1));
-                        }
-                        const auto* entry = state.text_database ? state.text_database->find(gadget.caption) : nullptr;
-                        if (entry) label->set_text(text(data::ui::to_utf8(entry->value)));
-                        else {
-                            label->set_text(text(gadget.caption));
-                            if (gadget.caption.starts_with("TEXT_")) state.warn("EAWR-UI-0321", gadget.caption + " is not in the text DB; the key is shown");
-                        }
-                    }
-                }
-                return built;
-            };
-            auto lookup = state.text_database ? std::make_shared<data::ui::TextLookup>(*state.text_database) : nullptr;
-            overlay.save_replay = [&state, skin, textures, fonts = state.fonts, lookup, theme_for]() -> CanvasLayer* {
-                const auto size = state.overlay->get_viewport()->get_visible_rect().size;
-                const auto theme = theme_for(size);
-                SaveReplayContext context;
-                context.text_owner = lookup;
-                context.boxes = {skin.get(), &theme, lookup.get(), build_theme(theme, *textures, *fonts), size};
-                context.recorder = state.replay_writer;
-                context.session_recorder = state.session_replay_writer;
-                auto* screen = memnew(EawrSaveReplayScreen);
-                if (!screen->open(*state.overlay, std::move(context))) {
-                    state.warn("EAWR-UI-0321", screen->failure());
-                    memdelete(screen);
-                    return nullptr;
-                }
-                return screen;
-            };
+            build->skin = std::move(skin);
+            build->page = std::move(page);
         } else state.warn("EAWR-UI-0322", core::format_diagnostic(loaded_page.error()));
     } else state.warn("EAWR-UI-0321", core::format_diagnostic(dialogs.error()));
+    build->overlay = std::move(overlay);
+    return build;
+}
+
+// The overlay's second half, after the notices' theme is set on the HUD: the lazily built dialog themes and the overlay node.
+template <typename HudState>
+void build_battle_overlay_finish(HudState& state, const std::shared_ptr<OverlayBuild>& build, CanvasLayer* layer) {
+    EawrBattleOverlay::Style& overlay = build->overlay;
+    if (build->textures) {
+        const auto& skin = build->skin;
+        const auto& textures = build->textures;
+        const auto& theme_for = build->theme_for;
+        // #9260: the Gift control's push button and recipient rows draw from this kit at the real viewport size.
+        state.kit_theme = [theme_for, textures, fonts = state.fonts](const Vector2 size) {
+            return build_theme(theme_for(size), *textures, *fonts);
+        };
+        overlay.results_dialog = [&state, skin, textures, fonts = state.fonts, theme_for](const Vector2 size) {
+            const auto* dialog = skin->script.find("IDD_BATTLE_END_DIALOG");
+            if (dialog == nullptr) {
+                state.warn("EAWR-UI-0321", "IDD_BATTLE_END_DIALOG is absent; results use the fallback panel");
+                return BuiltDialog{};
+            }
+            const auto theme = theme_for(size);
+            auto built = build_dialog(*dialog, theme, nullptr, model::Placement::full_screen);
+            built.frame->set_theme(build_theme(theme, *textures, *fonts));
+            for (auto& gadget : built.gadgets) {
+                if (auto* label = Object::cast_to<EawrUiLabel>(gadget.control)) {
+                    // WBF-43/44: results replaces the skin's default title/time
+                    // ink with white; the authored font and alignment remain.
+                    if (gadget.id == "IDC_TITLE_STATIC" || gadget.id == "IDC_TIME_STATIC") {
+                        const String role = gadget.statement == "RTEXT" ? "R_Text" : "L_Text";
+                        label->add_theme_color_override(role + String("_top"), Color(1, 1, 1, 1));
+                        label->add_theme_color_override(role + String("_bottom"), Color(1, 1, 1, 1));
+                    }
+                    const auto* entry = state.text_database ? state.text_database->find(gadget.caption) : nullptr;
+                    if (entry) label->set_text(text(data::ui::to_utf8(entry->value)));
+                    else {
+                        label->set_text(text(gadget.caption));
+                        if (gadget.caption.starts_with("TEXT_")) state.warn("EAWR-UI-0321", gadget.caption + " is not in the text DB; the key is shown");
+                    }
+                }
+            }
+            return built;
+        };
+        auto lookup = state.text_database ? std::make_shared<data::ui::TextLookup>(*state.text_database) : nullptr;
+        overlay.save_replay = [&state, skin, textures, fonts = state.fonts, lookup, theme_for]() -> CanvasLayer* {
+            const auto size = state.overlay->get_viewport()->get_visible_rect().size;
+            const auto theme = theme_for(size);
+            SaveReplayContext context;
+            context.text_owner = lookup;
+            context.boxes = {skin.get(), &theme, lookup.get(), build_theme(theme, *textures, *fonts), size};
+            context.recorder = state.replay_writer;
+            context.session_recorder = state.session_replay_writer;
+            auto* screen = memnew(EawrSaveReplayScreen);
+            if (!screen->open(*state.overlay, std::move(context))) {
+                state.warn("EAWR-UI-0321", screen->failure());
+                memdelete(screen);
+                return nullptr;
+            }
+            return screen;
+        };
+    }
     state.overlay = memnew(EawrBattleOverlay);
     state.overlay->set_name("EawrBattleOverlay");
     layer->add_child(state.overlay);
@@ -820,24 +820,62 @@ void build_deathstar_readout(HudState& state, CanvasLayer* layer, const ButtonTe
 
 } // namespace
 
-bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects,
-                        const std::optional<std::string>& context_name, Node& parent) {
+struct TacticalHud::BuildTask final {
+    // A suspension point: `wait` when the build only waits for a worker; `line` names the point in a slow-segment report.
+    struct Yield final {
+        bool wait{};
+        int line{};
+    };
+    struct promise_type final {
+        bool result{};
+        bool waiting{};
+        int line{};
+        std::exception_ptr failure;
+        BuildTask get_return_object() { return BuildTask{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        std::suspend_always yield_value(const Yield point) noexcept { waiting = point.wait; line = point.line; return {}; }
+        void return_value(bool value) noexcept { result = value; }
+        void unhandled_exception() noexcept { failure = std::current_exception(); }
+    };
+    explicit BuildTask(std::coroutine_handle<promise_type> handle) : handle_(handle) {}
+    BuildTask(BuildTask&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+    BuildTask(const BuildTask&) = delete;
+    ~BuildTask() { if (handle_) handle_.destroy(); }
+    void advance() {
+        handle_.resume();
+        if (handle_.done() && handle_.promise().failure) std::rethrow_exception(handle_.promise().failure);
+    }
+    [[nodiscard]] bool done() const { return handle_.done(); }
+    [[nodiscard]] bool result() const { return handle_.promise().result; }
+    [[nodiscard]] bool waiting() const { return handle_.promise().waiting; }
+    // The source line of the suspension point the last segment ended at.
+    [[nodiscard]] int line() const { return handle_.promise().line; }
+private:
+    std::coroutine_handle<promise_type> handle_;
+};
+
+TacticalHud::BuildTask TacticalHud::build_task(const vfs::Vfs& filesystem, const data::Catalog* objects,
+                        const std::optional<std::string>& context_name, Node& parent, const bool incremental) {
     State& state = *state_;
     bool invalid_project_hud = false;
     state.project_hud = model::load_project_hud(filesystem, &invalid_project_hud);
     if (invalid_project_hud) state.warn("EAWR-UI-0791", "invalid EawrHud.xml layer; project controls hidden until replaced");
+    co_yield BuildTask::Yield{false, __LINE__};
     auto command_bar = data::ui::load_command_bar(filesystem);
     if (!command_bar) {
         state.failure = core::format_diagnostic(command_bar.error());
-        return false;
+        co_return false;
     }
+    co_yield BuildTask::Yield{false, __LINE__};
     const data::ui::CommandBarCatalog& catalog = command_bar.value().catalog;
     state.shell_model = model::tactical_shell_model(catalog);
     auto anchors = data::ui::load_shell_anchors(filesystem, state.shell_model);
     if (!anchors) {
         state.failure = core::format_diagnostic(anchors.error());
-        return false;
+        co_return false;
     }
+    co_yield BuildTask::Yield{false, __LINE__};
     for (const auto& diagnostic : anchors.value().diagnostics) state.diagnostics.push_back(diagnostic);
     state.shell = model::hud_shell(anchors.value().shell, catalog, state.options.faction);
     if (const auto* bone = anchors.value().shell.find_bone("Movie_tactical"))
@@ -846,6 +884,7 @@ bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects
         state.movie_bone = model::ReferencePoint{anchor->origin ? anchor->origin->x : anchor->rect.x,
             anchor->origin ? anchor->origin->y : anchor->rect.y};
     for (const auto& diagnostic : state.shell.diagnostics) state.diagnostics.push_back(diagnostic);
+    co_yield BuildTask::Yield{false, __LINE__};
 
     EawrTacticalHud::Setup setup;
     setup.rules = state.options.rules;
@@ -854,14 +893,97 @@ bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects
     state.project_hud_anchors = setup.view.components;
     for (const auto& diagnostic : setup.view.diagnostics) state.diagnostics.push_back(diagnostic);
     state.faceplates = setup.view.faceplates.size();
+    co_yield BuildTask::Yield{false, __LINE__};
 
     const model::StandaloneTextures standalone = model::vfs_standalone_textures(filesystem);
     state.standalone = standalone;
     state.quiet_standalone = model::vfs_standalone_textures(filesystem, false);
-    build_shell_art(state, filesystem, standalone, setup);
-    // The options button's state textures: the command bar's atlas, then files.
     state.atlas_path = model::command_bar_mega_texture(catalog);
-    if (auto atlas = UiTextures::load_atlas(filesystem, state.atlas_path)) {
+    std::future<core::Result<assets::EncodedMegaTextureAtlas>> atlas_job;
+    bool background_atlas = incremental;
+    if (background_atlas) {
+        const auto path = state.atlas_path;
+        try {
+            atlas_job = std::async(std::launch::async, [&filesystem, path] {
+                return assets::read_mega_texture_atlas(filesystem, path);
+            });
+        } catch (const std::exception&) {
+            background_atlas = false;
+        }
+    }
+    co_yield BuildTask::Yield{false, __LINE__};
+    std::unique_ptr<scene::TexturePrefetch> shell_ahead;
+    if (incremental) {
+        try {
+            scene::TexturePrefetchOptions options;
+            options.fixed_readers = 2;
+            shell_ahead = std::make_unique<scene::TexturePrefetch>(filesystem, options);
+        } catch (const std::exception&) {
+            shell_ahead.reset();
+        }
+    }
+    if (shell_ahead) {
+        for (const model::HudShellMesh& mesh : state.shell.meshes) {
+            if (const auto path = standalone(mesh.texture)) shell_ahead->offer(*path, 0);
+            co_yield BuildTask::Yield{false, __LINE__};
+        }
+    }
+    // Shell art is consumed in the authored order, one mesh per step.
+    std::map<std::string, Ref<Texture2D>> loaded;
+    std::map<std::string, std::pair<Ref<Texture2D>, std::string>> loaded_paths;
+    for (const model::HudShellMesh& mesh : state.shell.meshes) {
+        auto [found, inserted] = loaded.try_emplace(mesh.texture);
+        std::string origin = "loaded";
+        if (inserted) {
+            std::string why;
+            if (const auto path = standalone(mesh.texture)) {
+                std::string path_key = *path;
+                std::transform(path_key.begin(), path_key.end(), path_key.begin(),
+                    [](const unsigned char value) { return static_cast<char>(std::tolower(value)); });
+                const auto cached = loaded_paths.find(path_key);
+                if (shell_ahead && cached != loaded_paths.end()) {
+                    found->second = cached->second.first;
+                    why = cached->second.second;
+                } else {
+                    if (shell_ahead) {
+                        while (!shell_ahead->ready(*path)) co_yield BuildTask::Yield{true, __LINE__};
+                    }
+                    auto texture = shell_ahead ? shell_ahead->acquire(*path) : assets::load_texture(filesystem, *path);
+                    if (texture) {
+                        const Ref<Image> image = texture_image(texture.value(), why);
+                        if (image.is_valid()) found->second = ImageTexture::create_from_image(image);
+                    } else {
+                        why = core::format_diagnostic(texture.error());
+                    }
+                    if (shell_ahead) loaded_paths.emplace(std::move(path_key), std::make_pair(found->second, why));
+                }
+            } else {
+                why = "no texture file";
+            }
+            if (found->second.is_null()) {
+                origin = "missing";
+                state.warn("EAWR-UI-0322", mesh.name + ": " + mesh.texture + " cannot be drawn: " + why, mesh.texture);
+            }
+        } else if (found->second.is_null()) {
+            origin = "missing";
+        }
+        state.mesh_textures.push_back(mesh.name + ": " + mesh.texture + " (" + origin + ")");
+        setup.meshes.push_back({mesh.blend, found->second, mesh.triangles, {}});
+        co_yield BuildTask::Yield{false, __LINE__};
+    }
+    if (shell_ahead) shell_ahead->finish();
+    co_yield BuildTask::Yield{false, __LINE__};
+    // The options button's state textures: the command bar's atlas, then files.
+    if (background_atlas) {
+        while (atlas_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) co_yield BuildTask::Yield{true, __LINE__};
+    }
+    auto atlas = [&]() -> core::Result<UiTextures::Loaded> {
+        if (!background_atlas) return UiTextures::load_atlas(filesystem, state.atlas_path);
+        auto stored = atlas_job.get();
+        if (!stored) return core::Result<UiTextures::Loaded>::failure(stored.error());
+        return UiTextures::load_atlas(filesystem, state.atlas_path, std::move(stored.value()));
+    }();
+    if (atlas) {
         state.atlas.emplace(std::move(atlas.value().atlas));
         state.textures = std::move(atlas.value().textures);
         if (!state.textures->page_failure().empty()) {
@@ -870,6 +992,7 @@ bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects
     } else {
         state.warn("EAWR-UI-0322", core::format_diagnostic(atlas.error()), state.atlas_path);
     }
+    co_yield BuildTask::Yield{false, __LINE__};
     // A button texture at texel size, "missing" when it cannot be drawn.
     const auto button_texture = [&](const std::string& button, const std::string& name, std::string& origin) {
         const model::ThemeTexture slot =
@@ -899,12 +1022,17 @@ bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects
                 !button.selected_alpha}});
     };
     build_command_buttons(state, filesystem, setup, button_texture, quad, layered_button);
+    co_yield BuildTask::Yield{false, __LINE__};
     // The planet name: its component font through UI-F3, the text through the map.
     std::optional<data::ui::TextDatabase>& text_database = state.text_database;
     build_planet_label(state, filesystem, objects, context_name, setup, text_database);
+    co_yield BuildTask::Yield{false, __LINE__};
     // Canvas layer -> hit mask (UI-I2) -> drawing surface -> button.
     auto* layer = memnew(CanvasLayer);
     layer->set_name("EawrTacticalHudLayer");
+    // The staged path may cross frames while its controls are incomplete.
+    layer->set_process_mode(Node::PROCESS_MODE_DISABLED);
+    layer->set_visible(false);
     state.mask = memnew(EawrUiHitMask);
     state.mask->set_name("EawrTacticalHudMask");
     state.hud = memnew(EawrTacticalHud);
@@ -957,19 +1085,86 @@ bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects
         state.fade_rect = fade;
     }
     state.hud->setup(std::move(setup), state.options_button);
+    co_yield BuildTask::Yield{false, __LINE__};
 
     build_unit_cards(state, filesystem, catalog, hud);
+    co_yield BuildTask::Yield{false, __LINE__};
     state.build_team_dock(catalog);
+    co_yield BuildTask::Yield{false, __LINE__};
     state.build_mp_roster(catalog, filesystem);
+    co_yield BuildTask::Yield{false, __LINE__};
     build_ability_buttons(state, hud);
+    co_yield BuildTask::Yield{false, __LINE__};
     build_hero_tray(state, filesystem, catalog, hud);
+    co_yield BuildTask::Yield{false, __LINE__};
     build_production_panel(state, filesystem, catalog, hud, text_database);
+    co_yield BuildTask::Yield{false, __LINE__};
     build_objective_panel(state, catalog, hud);
+    co_yield BuildTask::Yield{false, __LINE__};
     build_minimap(state, filesystem, catalog, hud);
-    build_battle_overlay(state, filesystem, catalog, hud, layer, text_database);
+    co_yield BuildTask::Yield{false, __LINE__};
+    {
+        // The overlay's first half, then the notices' theme in steps (a texture or a font each, so a frame can run between
+        // them), then the second half. The same theme, set on the HUD before the overlay node is made.
+        const std::shared_ptr<OverlayBuild> overlay_build = build_battle_overlay_begin(state, filesystem, catalog, hud, text_database);
+        co_yield BuildTask::Yield{false, __LINE__};
+        if (overlay_build->textures) {
+            const model::ThemeModel notice_theme = overlay_build->theme_for(Vector2(1280, 720));
+            co_yield BuildTask::Yield{false, __LINE__};
+            ThemeBuildTask theme_task(notice_theme, *overlay_build->textures, *state.fonts);
+            while (!theme_task.step()) co_yield BuildTask::Yield{false, __LINE__};
+            hud->set_theme(theme_task.theme());
+            co_yield BuildTask::Yield{false, __LINE__};
+        }
+        build_battle_overlay_finish(state, overlay_build, layer);
+    }
+    co_yield BuildTask::Yield{false, __LINE__};
     build_deathstar_readout(state, layer, button_texture);
     if (state.options.probe) state.hud->set_probe([&state] { state.run_probe(); });
-    return true;
+    layer->set_process_mode(Node::PROCESS_MODE_INHERIT);
+    layer->set_visible(true);
+    co_return true;
+}
+
+bool TacticalHud::build(const vfs::Vfs& filesystem, const data::Catalog* objects,
+                        const std::optional<std::string>& context_name, Node& parent) {
+    auto task = build_task(filesystem, objects, context_name, parent, false);
+    while (!task.done()) task.advance();
+    return task.result();
+}
+
+void TacticalHud::build_in_steps(const vfs::Vfs& filesystem, const data::Catalog* objects,
+    const std::optional<std::string>& context_name, Node& parent, BuildQueue enqueue,
+    std::function<void()> yield_frame, std::function<bool()> on_failure) {
+    struct Pump final {
+        std::shared_ptr<BuildTask> task;
+        BuildQueue enqueue;
+        std::function<void()> yield_frame;
+        std::function<bool()> on_failure;
+        std::size_t step{};
+        bool operator()() {
+            core::load_profile::Scope load_scope(core::load_profile::Phase::hud);
+            const auto begun = std::chrono::steady_clock::now();
+            task->advance();
+            // Diagnostics: the order of a slow segment among the build's yields (a segment over a frame is named here,
+            // with the source line of the suspension point that ended it).
+            if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count();
+                ms >= 50.0)
+                godot::UtilityFunctions::print("EAWR hud build segment ", static_cast<int64_t>(step), " ends at line ",
+                    static_cast<int64_t>(task->done() ? 0 : task->line()), " ms=", ms);
+            ++step;
+            if (task->done()) {
+                const bool ready = task->result();
+                task.reset();
+                return ready || on_failure();
+            }
+            enqueue(*this);
+            if (task->waiting()) yield_frame();
+            return true;
+        }
+    };
+    enqueue(Pump{std::make_shared<BuildTask>(build_task(filesystem, objects, context_name, parent, true)),
+                 enqueue, std::move(yield_frame), std::move(on_failure)});
 }
 
 

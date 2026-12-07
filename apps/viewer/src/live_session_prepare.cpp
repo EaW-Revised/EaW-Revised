@@ -28,6 +28,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <coroutine>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -223,10 +225,35 @@ void LiveSessionView::prepare_console_names(const vfs::Vfs& filesystem, const da
     }
 }
 
-bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catalog& catalog,
-                                   const std::string_view map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
+struct LiveSessionView::TailTask final {
+    struct promise_type final {
+        bool result{};
+        std::exception_ptr failure;
+        TailTask get_return_object() { return TailTask{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(bool value) noexcept { result = value; }
+        void unhandled_exception() noexcept { failure = std::current_exception(); }
+    };
+    explicit TailTask(std::coroutine_handle<promise_type> handle) : handle_(handle) {}
+    TailTask(TailTask&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+    TailTask(const TailTask&) = delete;
+    ~TailTask() { if (handle_) handle_.destroy(); }
+    void advance() {
+        handle_.resume();
+        if (handle_.done() && handle_.promise().failure) std::rethrow_exception(handle_.promise().failure);
+    }
+    [[nodiscard]] bool done() const { return handle_.done(); }
+    [[nodiscard]] bool result() const { return handle_.promise().result; }
+private:
+    std::coroutine_handle<promise_type> handle_;
+};
+
+LiveSessionView::TailTask LiveSessionView::prepare_tail_task(const vfs::Vfs& filesystem, const data::Catalog& catalog,
+                                   const std::string map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
                                    std::string& failure) {
     prepare_console_names(filesystem, catalog);
+    co_await std::suspend_always{};
     // WGT-120 / WHZ-51: use the same authored faction neutrality as combat.
     // Preparation only: neither a literal faction name nor a per-frame scan.
     neutral_model_owners_.clear();
@@ -267,6 +294,7 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
         else scoring_failure_ = core::format_diagnostic(scoring.error());
     }
     if (!scoring_failure_.empty()) godot::UtilityFunctions::printerr(godot::String(scoring_failure_.c_str()));
+    co_await std::suspend_always{};
     // #76 AB-31 (UA-06): a type with SPOILER_LOCK plays its DEPLOY clip when the ability switches
     // on and UNDEPLOY when it switches off. Retail draws among several variants; the X-wing has one.
     const auto exists = [&](const std::string& path) { return static_cast<bool>(filesystem.stat(path)); };
@@ -274,7 +302,7 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
     animation::DegradedClips degraded; // ASD-01
     for (const auto& type : tables_->units) {
         if (!type.capture_point || !type.last_state_visible_under_fow) continue;
-        if (!neutral_fog_colour_) { failure = "fog capture-point copy: neutral faction colour is unavailable"; return false; }
+        if (!neutral_fog_colour_) { failure = "fog capture-point copy: neutral faction colour is unavailable"; co_return false; }
         auto object = catalog.resolve(type.id, data::Category::game_object);
         const auto clips = animation::model_clip_paths(type.model_path, animation::clip_types::idle, exists,
             object ? tag_text(object.value(), "Space_Model_Anim_Override_Name") : std::string{});
@@ -307,6 +335,7 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
         neutral_fog_poses_.emplace(battle::type_id(type.id), std::move(pose.value().bones));
     }
     if (!degraded.empty()) publish_viewer_load_notes(degraded.drain(), {}, true);
+    co_await std::suspend_always{};
     const auto prepare_sfoil_clips = [&] {
         for (BattleScene::PlacedUnit& ship : placed_ships_) {
             const auto type = std::find_if(tables_->units.begin(), tables_->units.end(),
@@ -328,6 +357,7 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
         }
     };
     prepare_sfoil_clips();
+    co_await std::suspend_always{};
     // #6554 (WSPL-08): a type with SUPER_LASER plays the attack clip its handler selects.
     for (BattleScene::PlacedUnit& ship : placed_ships_) {
         if (!ship.clip.empty() || ship.live_entity == 0 || ship.death_clone) continue;
@@ -345,12 +375,14 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
         ship.clip_over_idle = !ship.clip.empty();
     }
     prepare_clips(filesystem, catalog);
+    co_await std::suspend_always{};
     prepare_launch_slots(filesystem, catalog, std::move(selected_arrivals));
+    co_await std::suspend_always{};
     // HCB-12: one reusable authored model per issuer, never a selectable unit.
     if (setup_) for (const auto& rule : setup_->beacon_rules) {
         const auto type = std::find_if(catalog.definitions().begin(), catalog.definitions().end(),
             [&](const auto& value) { return value.category == data::Category::game_object && battle::type_id(value.id) == rule.type; });
-        if (type == catalog.definitions().end()) { failure = "beacon type is absent from the presentation catalog"; return false; }
+        if (type == catalog.definitions().end()) { failure = "beacon type is absent from the presentation catalog"; co_return false; }
         BattleScene::PlacedUnit ship;
         ship.object_id = type->id;
         ship.live_entity = std::numeric_limits<sim::EntityId>::max() / 16U + rule.player;
@@ -373,6 +405,7 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
     // #614: a squadron a hangar launches later flies in a launch slot, which the first pass
     // did not see; without the clips the slot's craft never plays DEPLOY or UNDEPLOY.
     prepare_sfoil_clips();
+    co_await std::suspend_always{};
     // #424: the setup's squadrons select and order as one unit, their team container.
     if (setup_) {
         for (const tactical::Squadron& squadron : setup_->squadrons) register_squadron(squadron, 0);
@@ -382,7 +415,7 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
         // a target that never shows is logged as not on screen.
         if (input.unit && !input.icon && !ship_of_entity_.contains(*input.unit)) {
             failure = "--eawr-live-input: unit " + std::to_string(*input.unit) + " is not a unit of the start";
-            return false;
+            co_return false;
         }
     }
     // --eawr-live-late-orders: a unit the start does not hold (bought or launched later) has an ID
@@ -399,18 +432,18 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
         if (!late(order.unit) || stranger != order.more.end()) {
             failure = "--eawr-live-order: unit " + std::to_string(stranger != order.more.end() ? *stranger : order.unit)
                 + " is not a unit of the start";
-            return false;
+            co_return false;
         }
         if (order.target != 0 && !ship_of_entity_.contains(order.target)) {
             failure = "--eawr-live-order: target " + std::to_string(order.target) + " is not a unit of the start";
-            return false;
+            co_return false;
         }
     }
     // A driven frame shows the tick frame * step; a capture tick between two frames would be
     // drawn at a later tick than its file name says (#316 review 3).
     if (options_.stall && options_.real_time) {
         failure = "--eawr-live-stall is for driven captures";
-        return false;
+        co_return false;
     }
     if (!options_.real_time) {
         for (const std::uint64_t tick : options_.capture_ticks) {
@@ -421,7 +454,7 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
                 if (options_.stall->start ? tick < options_.stall->ticks
                                           : tick <= options_.stall->tick + options_.stall->ticks) {
                     failure = "--eawr-live-capture-ticks: tick " + std::to_string(tick) + " falls in the --eawr-live-stall skip";
-                    return false;
+                    co_return false;
                 }
                 stepped = tick - options_.stall->ticks;
             }
@@ -431,11 +464,19 @@ bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catal
                 message << "--eawr-live-capture-ticks: tick " << tick << " falls between frames at --eawr-live-step "
                         << options_.ticks_per_frame << "; a capture tick must be a multiple of the step";
                 failure = message.str();
-                return false;
+                co_return false;
             }
         }
     }
-    return true;
+    co_return true;
+}
+
+bool LiveSessionView::prepare_tail(const vfs::Vfs& filesystem, const data::Catalog& catalog,
+                                   const std::string_view map_path, std::optional<battle::ArrivalPlan>& selected_arrivals,
+                                   std::string& failure) {
+    auto task = prepare_tail_task(filesystem, catalog, std::string(map_path), selected_arrivals, failure);
+    while (!task.done()) task.advance();
+    return task.result();
 }
 
 bool LiveSessionView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, const std::string_view map_path,
@@ -490,7 +531,7 @@ bool LiveSessionView::prepare_in_steps(const vfs::Vfs& filesystem, const data::C
         number = offloaded;
         // One load step, run again and again until the worker is done: the first call starts the worker, each call
         // checks the worker without waiting; a call that finds it still running queues a copy of itself (it runs
-        // before the next stage) and yields the frame (yield_load_frame), so the menu is not held while the worker
+        // before the next stage) and waits for it (wait_load_worker), so the menu is not held while the worker
         // runs. A worker that is already done is joined at once. The stages keep their order and results.
         struct Poll final {
             LiveSessionView* view;
@@ -502,7 +543,7 @@ bool LiveSessionView::prepare_in_steps(const vfs::Vfs& filesystem, const data::C
                 if (!job.launched()) job.launch();
                 if (!job.poll(std::chrono::microseconds(0))) {
                     queue(LoadStep(Poll(*this)));
-                    yield_load_frame();
+                    wait_load_worker();
                     return true;
                 }
                 // Joined: everything the worker wrote is visible to this thread.
@@ -541,11 +582,28 @@ bool LiveSessionView::prepare_in_steps(const vfs::Vfs& filesystem, const data::C
             return true;
         });
     }
-    queue([this, run, &filesystem, &catalog, path = std::string(map_path), fail]() -> bool {
+    queue([this, run, &filesystem, &catalog, path = std::string(map_path), queue, fail]() -> bool {
         core::load_profile::Scope load_scope(core::load_profile::Phase::session);
         end_source(run->prepared, run->arrivals);
-        if (!prepare_tail(filesystem, catalog, path, run->arrivals, run->failure)) return fail(run->failure);
-        MenuTimeline::mark("attract_load_session_tail");
+        struct PumpTail final {
+            std::shared_ptr<Run> run;
+            std::shared_ptr<TailTask> task;
+            EnqueueLoadStep queue;
+            std::function<bool(const std::string&)> fail;
+            bool operator()() const {
+                core::load_profile::Scope load_scope(core::load_profile::Phase::session);
+                task->advance();
+                if (!task->done()) {
+                    queue(*this);
+                    return true;
+                }
+                if (!task->result()) return fail(run->failure);
+                MenuTimeline::mark("attract_load_session_tail");
+                return true;
+            }
+        };
+        auto task = std::make_shared<TailTask>(prepare_tail_task(filesystem, catalog, path, run->arrivals, run->failure));
+        queue(PumpTail{run, std::move(task), queue, fail});
         return true;
     });
     return true;
@@ -558,7 +616,13 @@ std::shared_ptr<const LiveSessionView::PreparedBattle> LiveSessionView::prepared
 }
 
 bool LiveSessionView::start(std::string& failure) {
+    if (!begin_start(failure, false)) return false;
+    return finish_start(failure);
+}
+
+bool LiveSessionView::begin_start(std::string& failure, const bool offload) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::session);
+    start_loading_ = false;
     if (!setup_ || !content_) {
         failure = "the live session was not prepared";
         return false;
@@ -739,9 +803,62 @@ bool LiveSessionView::start(std::string& failure) {
                 std::span<const tactical::PlayerCommand> commands, std::uint64_t) { return playback->step(context, commands); };
         }
     }
-    auto live = loading ? platform::LiveSession::start(checkpoint, *setup_, content, session_options)
-        : replay_ ? platform::LiveSession::start(*replay_, content, session_options)
-        : platform::LiveSession::start(*setup_, content, session_options);
+    start_loading_ = loading;
+    start_notes_.reset();
+    start_note_sink_ = {};
+    if (offload && session_options.load_note_sink) {
+        // The sink writes through Godot (the notes file, the viewer's note context): the worker only collects the notes
+        // and finish_start publishes them on the main thread, in the order the session reported them.
+        start_note_sink_ = std::move(session_options.load_note_sink);
+        start_notes_ = std::make_shared<std::vector<std::vector<core::LoadNote>>>();
+        session_options.load_note_sink = [collected = start_notes_](std::span<const core::LoadNote> notes) {
+            collected->emplace_back(notes.begin(), notes.end());
+        };
+    }
+    // The session's own start (the world build and the scripted host's Lua start) reads only what is copied here and
+    // the view's setup/replay, which stay untouched until finish_start joins it, so it may run beside the load.
+    auto launch = [this, loading, checkpoint = std::move(checkpoint), content = std::move(content),
+                   session_options = std::move(session_options)]() mutable {
+        return loading ? platform::LiveSession::start(checkpoint, *setup_, content, session_options)
+            : replay_ ? platform::LiveSession::start(*replay_, content, session_options)
+            : platform::LiveSession::start(*setup_, content, session_options);
+    };
+    if (offload) {
+        try {
+            start_future_ = std::async(std::launch::async, std::move(launch));
+        } catch (const std::exception& error) {
+            failure = std::string("live session worker failed: ") + error.what();
+            return false;
+        }
+        return true;
+    }
+    start_result_ = launch();
+    return true;
+}
+
+bool LiveSessionView::start_pending() const noexcept { return start_future_.valid(); }
+
+bool LiveSessionView::start_ready() const {
+    return !start_future_.valid() || start_future_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+bool LiveSessionView::finish_start(std::string& failure) {
+    core::load_profile::Scope load_scope(core::load_profile::Phase::session);
+    const bool loading = start_loading_;
+    if (start_future_.valid()) start_result_ = start_future_.get();
+    if (!start_result_) {
+        if (session_) return true; // a borrowed feed: begin_start attached it and started nothing
+        failure = "the live session was not started";
+        return false;
+    }
+    auto live = std::move(*start_result_);
+    start_result_.reset();
+    if (start_notes_) {
+        // The worker has finished (the future was joined), so its collected notes are complete.
+        if (start_note_sink_) for (const auto& notes : *start_notes_) start_note_sink_(notes);
+        start_notes_.reset();
+        start_note_sink_ = {};
+    }
     if (!live) {
         failure = "live session: " + core::format_diagnostic(live.error());
         return false;

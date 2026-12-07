@@ -31,6 +31,7 @@ std::optional<int> EnvironmentView::advance_effects(const std::uint32_t tick) {
     if (effect_tick_ != effect_tick) {
         effect_tick_ = effect_tick;
         const float time = space::environment_effect_time(effect_tick);
+        renderer_->set_effect_clock(time);
         for (const sim::AssetId asset : effect_clock_assets_) {
             if (auto set = renderer_->set_material_scalar(asset, "eawr_effect_time", time); !set) {
                 completed_ = true;

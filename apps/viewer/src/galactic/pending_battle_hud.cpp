@@ -205,7 +205,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                 // Match the tactical Gift control: the input owner carries a
                 // stateful push-button face from the active mod's kit.
                 button->set_kit_face(memnew(EawrUiButton));
-                button->set_kit_text(String::utf8(text(join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT").c_str()));
+                button->set_kit_text(String::utf8(text(join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT").c_str()));
             }
             // The accepted-choice callback owns click feedback; hover still
             // uses this component's authored event.
@@ -233,7 +233,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                     }
                 }
             }
-            button->set_meta("battle_caption", String::utf8(text(extra ? (join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
+            button->set_meta("battle_caption", String::utf8(text(extra ? (join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
             add(id, *anchor, button, "button");
             if (extra) button->set_name(join ? "stay_out" : "pending_retreat");
             if (extra) continue; // the kit face owns the Push_Button caption
@@ -259,7 +259,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             look->origin.y + look->text_offset.y, placement);
         label->set_meta("battle_text_anchor", Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
         if (!title) {
-            const String caption = String::utf8(text(extra ? (join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
+            const String caption = String::utf8(text(extra ? (join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
             label->set_text(caption); label->set_meta("battle_caption", caption);
             const float width = label->get_minimum_size().x;
             const float shift = alignment == HORIZONTAL_ALIGNMENT_LEFT ? 0.0F

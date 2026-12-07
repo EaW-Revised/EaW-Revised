@@ -84,6 +84,9 @@ public:
     // CPU asset preparation only, before Begin: no particle instances, random
     // draws or lifecycle updates. Unknown later assets keep the lazy fallback.
     void prepare_assets(const SpacePopulation& population);
+    // The data stage reads and parses assets; the backend stage uses Godot.
+    void prepare_assets_data(const SpacePopulation& population);
+    void finish_prepare_assets();
 
     // What a unit's snapshot says about its engine and ability emitters: the engines online
     // (BP-42), TURBO or SPOILER_LOCK running, POWER_TO_WEAPONS running (#76, AB-31, AB-32).
@@ -430,6 +433,9 @@ private:
     std::map<std::string, std::unique_ptr<const assets::Model>> emitter_models_;
     std::map<std::pair<std::string, std::size_t>, core::Result<particles::ProxyMeshBinding>> emitter_bindings_;
     std::map<std::string, std::optional<assets::Texture>, std::less<>> textures_;
+    // Textures the data thread decoded for the prewarm and nobody asked for yet; resolve_texture takes them.
+    std::map<std::string, std::optional<assets::Texture>, std::less<>> ahead_textures_;
+    [[nodiscard]] std::optional<assets::Texture> decode_particle_texture(const std::string& lowered_name) const;
     std::unique_ptr<GodotParticleBackend> backend_;
     std::unique_ptr<particles::EffectRegistry> registry_;
     // #638: the handles of one batched advance or present and their statistics, reused.
@@ -438,6 +444,7 @@ private:
     std::vector<particles::EffectFrameStats> batch_stats_;
     std::map<std::string, ModelFrames> frames_;
     std::map<std::string, EffectSystem> systems_;
+    std::vector<const EffectSystem*> prewarm_reachable_systems_;
     std::set<std::string> model_paths_;
     std::map<std::string, std::uint64_t> unprepared_models_, unprepared_systems_, unprepared_frames_, unprepared_bindings_;
     bool assets_prepared_{};

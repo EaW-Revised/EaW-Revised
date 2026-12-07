@@ -137,20 +137,21 @@ core::Result<PreparedSkirmish> tables_failure(const std::string& failure) {
 } // namespace
 
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture,
-    const vfs::Vfs& filesystem, const data::Catalog& catalog, const bool use_model_facts) {
+    const vfs::Vfs& filesystem, const data::Catalog& catalog, const bool use_model_facts,
+    scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel) {
     std::string failure;
-    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts);
+    auto tables = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, {}, prefetch, cancel);
     if (!tables) return tables_failure(failure);
     auto identity = read_counted_identity(filesystem);
     if (!identity) {
         auto error = identity.error(); error.message = "live session start inputs: " + core::format_diagnostic(error);
         return core::Result<PreparedSkirmish>::failure(std::move(error));
     }
-    return prepare_skirmish(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts);
+    return prepare_skirmish(fixture, filesystem, catalog, std::move(*tables), identity.value(), use_model_facts, prefetch, cancel);
 }
 core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture, const vfs::Vfs& filesystem,
     const data::Catalog& catalog, units::UnitTables tables, const skirmish::DataIdentity& identity,
-    const bool use_model_facts) {
+    const bool use_model_facts, scene::ModelPrefetch* prefetch, const std::atomic<bool>* cancel) {
     std::string failure;
     auto inputs = skirmish::read_start_inputs(fixture, filesystem, catalog, tables, identity);
     if (!inputs) {
@@ -161,7 +162,7 @@ core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture& fixture
     // Keep the existing closure when every selected type is already loaded.
     const auto missing = missing_start_types(fixture, inputs.value(), tables);
     if (!missing.empty()) {
-        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing);
+        auto extended = load_start_tables(filesystem, catalog, failure, fixture.map, use_model_facts, missing, prefetch, cancel);
         if (!extended) return tables_failure(failure);
         tables = std::move(*extended);
     }

@@ -85,9 +85,11 @@ struct SeatControlSetup {
 // Join choice of an uninvolved human seat (owner rules D11-D13, legacy #8082): a seat whose faction is not in the battle
 // joins one of the two fighting sides before the battle starts, or stays on the galaxy (`stay_out`): a seat that stays out
 // has no battle player (it commands nothing in the battle and keeps playing the galaxy). The wire value is the enum value
-// (u8); `stay_out` only appears in games started after it was added.
-enum class BattleJoinSide : std::uint8_t { pending = 0, first = 1, second = 2, stay_out = 3 };
-// Owner decision O1 (12-01): a seat that has not chosen when the countdown ends stays out (it is not put on a side). This is
+// (u8); `stay_out` only appears in games started after it was added. #9635: `spectate` is the opt-in to watch the battle
+// read-only; an uninvolved seat starts on `stay_out` and switches between the two until the battle starts. `pending` only
+// remains in rows of games saved before #9635 (they keep the deadline).
+enum class BattleJoinSide : std::uint8_t { pending = 0, first = 1, second = 2, stay_out = 3, spectate = 4 };
+// Owner decision O1 (12-01): a legacy `pending` seat that has not chosen when the countdown ends stays out (it is not put on a side). This is
 // the one place the default lives; the session applies it at the deadline (GalacticSession::resolve_battle_roles) and tests
 // exercise both values explicitly.
 inline constexpr BattleJoinSide battle_join_deadline_default = BattleJoinSide::stay_out;

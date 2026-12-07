@@ -33,6 +33,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <future>
 #include <string>
 #include <vector>
 #if !defined(_WIN32)
@@ -482,6 +483,11 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         state.live_options.fixture = "skirmish";
         state.live_options.skirmish = *state.options.setup;
         state.live_options.lan = state.options.lan;
+        // The asynchronous loader owns its preparation until the worker joins.
+        // Saved preparations and LAN have separately shared state and stay on their existing route.
+        state.live_options.load_offload = separate && !state.options.lan && !state.options.saved_preparation;
+        state.live_options.model_volumes = {state.options.game_root};
+        if (!state.options.mod_root.empty()) state.live_options.model_volumes.push_back(state.options.mod_root);
         // #9181: a LAN or online battle gets the match chat window; it is started once the content is mounted (mount_ready_content).
         state.live_options.player = state.options.lan ? state.options.lan->local_player() : 1U;
         if (state.options.lan) { state.live_options.begin_barrier = false; state.live_options.reveal = false; }
@@ -727,7 +733,8 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
     return true;
 }
 
-bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog& placement_catalog, std::string& catalog_failure) {
+bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog& placement_catalog, std::string& catalog_failure,
+                                         const bool defer_placement_catalog) {
     State& state = *this;
     std::vector<vfs::LayerRoot> roots;
     if (state.options.content) {
@@ -738,7 +745,7 @@ bool MapMode::State::mount_ready_content(Node3D& host, assets::ObjectTypeCatalog
         state.layers = content.layers;
         state.shader_generation = content.shader_generation;
         state.shader_receipt = content.shader_receipt;
-        placement_catalog = assets::object_type_catalog(*state.catalog);
+        if (!defer_placement_catalog) placement_catalog = assets::object_type_catalog(*state.catalog);
     } else {
         // The installed layers select the default; an explicit profile keeps the
         // base-game corpus available for regression fixtures.
@@ -1003,6 +1010,12 @@ bool MapMode::State::prepare_ready_particles(Node3D& host, const assets::Map& ma
 }
 
 struct MapMode::State::ReadyLoad final {
+    struct PreparedMap final {
+        std::vector<std::byte> bytes;
+        std::optional<assets::Map> map;
+        std::string hash;
+        std::string failure;
+    };
     // This context is shared by the ordered callbacks, never by gameplay frames.
     // Keep the model-load scope before the map so it outlives all parsed inputs.
     struct ReadyContext final {
@@ -1019,18 +1032,115 @@ struct MapMode::State::ReadyLoad final {
         std::unique_ptr<scene::VfsAssetCache::ModelLoadScope> model_load;
         std::vector<std::byte> map_bytes;
         std::optional<assets::Map> map;
+        std::future<PreparedMap> map_job;
+        std::unique_ptr<LiveSessionView> land_session;
+        std::future<std::pair<bool, std::string>> land_bindings_job;
+        std::future<std::pair<bool, std::string>> land_session_job;
+        std::future<core::Result<terrain::Mesh>> terrain_job;
+        std::optional<terrain::Mesh> terrain_mesh;
+        land_look::TextureLookup land_texture;
+        land_look::TextureLookup sky_texture;
+        std::optional<MaterialDescription> land_material;
+        std::optional<assets::Texture> land_unused_texture;
+        std::vector<sim::RenderInstance> land_instances;
+        sim::AssetId land_next_asset{1};
+        sim::EntityId land_next_entity{1};
         EnqueueLoadStep enqueue;
+        bool incremental{};
+        // The object type catalog is built by the map worker (mount_ready_content left it empty).
+        bool catalog_deferred{};
 
-        ReadyContext(MapMode& owner, Node3D& node, State& value, EnqueueLoadStep queue)
+        ReadyContext(MapMode& owner, Node3D& node, State& value, EnqueueLoadStep queue, bool sliced)
             : mode(owner), host(node), state(value), lighting_argument(value.options.lighting),
-              shadows_argument(value.options.shadows), environment_argument(value.options.environment), enqueue(std::move(queue)) {}
+              shadows_argument(value.options.shadows), environment_argument(value.options.environment),
+              enqueue(std::move(queue)), incremental(sliced) {}
     };
     using Job = LoadJob<ReadyContext>;
+    static bool poll_map(ReadyContext& context) {
+        if (context.map_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            context.enqueue([&context] { return poll_map(context); });
+            wait_load_worker();
+            return true;
+        }
+        try {
+            auto prepared = context.map_job.get();
+            if (!prepared.map) return context.state.fail_ready(std::move(prepared.failure));
+            context.map_bytes = std::move(prepared.bytes);
+            context.map = std::move(prepared.map);
+            context.state.map_hash = std::move(prepared.hash);
+            if (context.state.options.attract) MenuTimeline::mark("attract_load_map");
+            return true;
+        } catch (const std::exception& error) {
+            return context.state.fail_ready(std::string("map preparation failed: ") + error.what());
+        }
+    }
+    static bool poll_terrain(ReadyContext& context) {
+        if (context.terrain_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            context.enqueue([&context] { return poll_terrain(context); });
+            wait_load_worker();
+            return true;
+        }
+        try {
+            auto built = context.terrain_job.get();
+            if (!built) return context.state.fail_ready(core::format_diagnostic(built.error()));
+            context.terrain_mesh.emplace(std::move(built.value()));
+            return true;
+        } catch (const std::exception& error) {
+            return context.state.fail_ready(std::string("terrain preparation failed: ") + error.what());
+        }
+    }
+    static bool poll_land_session(ReadyContext& context) {
+        if (context.land_session_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            context.enqueue([&context] { return poll_land_session(context); });
+            wait_load_worker();
+            return true;
+        }
+        try {
+            auto [prepared, error] = context.land_session_job.get();
+            if (!prepared || !context.land_session->start(error)) return context.state.fail_ready(std::move(error));
+            context.state.live_session = std::move(context.land_session);
+            context.state.load_report(presentation::ui::load_stage_session, 1, 1);
+            return true;
+        } catch (const std::exception& error) {
+            return context.state.fail_ready(std::string("land session preparation failed: ") + error.what());
+        }
+    }
+    static bool launch_land_session(ReadyContext& context) {
+        try {
+            auto* session = context.land_session.get();
+            auto filesystem = context.state.filesystem;
+            const auto* catalog = &*context.state.catalog;
+            const auto path = context.state.options.map_path;
+            context.land_session_job = std::async(std::launch::async, [session, filesystem, catalog, path] {
+                std::string error;
+                const bool ready = session->prepare(*filesystem, *catalog, path, error);
+                return std::make_pair(ready, std::move(error));
+            });
+        } catch (const std::exception& error) {
+            return context.state.fail_ready(std::string("land session worker failed: ") + error.what());
+        }
+        context.enqueue([&context] { return poll_land_session(context); });
+        return true;
+    }
+    static bool poll_land_bindings(ReadyContext& context) {
+        if (context.land_bindings_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            context.enqueue([&context] { return poll_land_bindings(context); });
+            wait_load_worker();
+            return true;
+        }
+        try {
+            auto [read_ok, text] = context.land_bindings_job.get();
+            context.land_session->stage_land_bindings(read_ok, std::move(text));
+            return launch_land_session(context);
+        } catch (const std::exception& error) {
+            return context.state.fail_ready(std::string("land bindings preparation failed: ") + error.what());
+        }
+    }
     Job job;
-    ReadyLoad(MapMode& owner, Node3D& node, State& value)
+    ReadyLoad(MapMode& owner, Node3D& node, State& value, bool incremental)
         : job(std::make_unique<ReadyContext>(owner, node, value, [this](LoadStep step) {
               job.append([step = std::move(step)](ReadyContext&) { return step(); });
-          }), {
+          }, incremental), {
         [](ReadyContext& context) {
             auto& state = context.state;
             TextureCensusJournal::snapshot("battle_load_start");
@@ -1044,7 +1154,9 @@ struct MapMode::State::ReadyLoad final {
         },
         [](ReadyContext& context) {
             auto& state = context.state;
-            if (!state.mount_ready_content(context.host, context.catalog, context.catalog_failure)) return false;
+            // The sliced load builds the object type catalog on the map worker (it is only read after that worker is joined).
+            if (!state.mount_ready_content(context.host, context.catalog, context.catalog_failure, context.incremental)) return false;
+            context.catalog_deferred = context.incremental && state.options.content;
             // The chat window shows lines in the match's own content (its dialog, fonts, colours), so it takes the mounted filesystem:
             // handed over before this step it held none and never built (owner 12-03, skirmish MP). It builds nothing until the
             // match's chat hub exists.
@@ -1060,6 +1172,30 @@ struct MapMode::State::ReadyLoad final {
         },
         [](ReadyContext& context) {
             auto& state = context.state;
+            if (context.incremental) {
+                try {
+                    auto filesystem = state.filesystem;
+                    const auto path = state.options.map_path;
+                    auto* catalog = &context.catalog;
+                    auto source = context.catalog_deferred ? state.catalog : std::shared_ptr<const data::Catalog>{};
+                    context.map_job = std::async(std::launch::async, [filesystem, path, catalog, source] {
+                        PreparedMap prepared;
+                        if (source) *catalog = assets::object_type_catalog(*source);
+                        auto bytes = filesystem->open(path);
+                        if (!bytes) { prepared.failure = core::format_diagnostic(bytes.error()); return prepared; }
+                        prepared.bytes = std::move(bytes.value());
+                        prepared.hash = hash_bytes(prepared.bytes);
+                        auto map = assets::load_map(*filesystem, path, *catalog);
+                        if (!map) { prepared.failure = core::format_diagnostic(map.error()); return prepared; }
+                        prepared.map.emplace(std::move(map.value()));
+                        return prepared;
+                    });
+                } catch (const std::exception& error) {
+                    return state.fail_ready(std::string("map worker failed: ") + error.what());
+                }
+                context.enqueue([&context] { return poll_map(context); });
+                return true;
+            }
             auto map_bytes = state.filesystem->open(state.options.map_path);
             if (!map_bytes) return state.fail_ready(core::format_diagnostic(map_bytes.error()));
             context.map_bytes = std::move(map_bytes.value());
@@ -1110,6 +1246,22 @@ struct MapMode::State::ReadyLoad final {
             return true;
         },
         [](ReadyContext& context) {
+            if (!context.incremental || context.map->kind == assets::MapKind::space) return true;
+            const auto& state = context.state;
+            // Leave invalid land options to the ordered validation below, before any terrain work.
+            if (!state.space_camera.empty() || !state.space_control.empty() || state.space_place_object
+                || !state.space_hardpoint_states.empty() || !state.space_place_at.empty()
+                || (state.idle_offset && !state.populate) || !state.space_fog_admit.empty()
+                || state.map_camera_terminal_release_test || state.map_camera_terminal_baseline_test) return true;
+            try {
+                context.terrain_job = std::async(std::launch::async, [&context] { return terrain::build(*context.map); });
+            } catch (const std::exception& error) {
+                return context.state.fail_ready(std::string("terrain worker failed: ") + error.what());
+            }
+            context.enqueue([&context] { return poll_terrain(context); });
+            return true;
+        },
+        [](ReadyContext& context) {
             auto& state = context.state;
             auto& host = context.host;
             const auto& map = *context.map;
@@ -1120,7 +1272,7 @@ struct MapMode::State::ReadyLoad final {
             // below builds terrain, and a land map without terrain still fails there.
             if (map.kind == assets::MapKind::space) {
                 const bool ready = state.ready_space(host, map, catalog, catalog_failure,
-                    state.options.attract ? context.enqueue : EnqueueLoadStep{});
+                    state.options.attract || context.incremental ? context.enqueue : EnqueueLoadStep{});
                 return ready;
             }
             if (!state.space_camera.empty() || !state.space_control.empty()) {
@@ -1140,9 +1292,12 @@ struct MapMode::State::ReadyLoad final {
                 return state.fail_ready("--eawr-map-camera-terminal-baseline-test applies only to a space map");
             }
 
-            auto built = terrain::build(map);
-            if (!built) return state.fail_ready(core::format_diagnostic(built.error()));
-            const terrain::Mesh& mesh = built.value();
+            if (!context.terrain_mesh) {
+                auto built = terrain::build(map);
+                if (!built) return state.fail_ready(core::format_diagnostic(built.error()));
+                context.terrain_mesh.emplace(std::move(built.value()));
+            }
+            const terrain::Mesh& mesh = *context.terrain_mesh;
             state.chunk_count = static_cast<std::uint32_t>(mesh.chunks.size());
             state.vertex_count = mesh.vertex_count;
             state.triangle_count = mesh.triangle_count;
@@ -1218,18 +1373,15 @@ struct MapMode::State::ReadyLoad final {
                     return std::move(decoded.value());
                 };
             };
-            const land_look::TextureLookup lookup_texture = land_texture_lookup(false);
-            const land_look::TextureLookup sky_lookup_texture = land_texture_lookup(true);
+            context.land_texture = land_texture_lookup(false);
+            context.sky_texture = land_texture_lookup(true);
             auto blend = terrain::blend_map(map);
             if (!blend) return state.fail_ready(core::format_diagnostic(blend.error()));
             auto blend_bindings = land_look::register_terrain_blend(*state.renderer, blend.value(),
-                map.terrain->materials, lookup_texture, state.terrain_blend);
+                map.terrain->materials, context.land_texture, state.terrain_blend);
             if (!blend_bindings) return state.fail_ready(core::format_diagnostic(blend_bindings.error()));
 
-            std::vector<sim::RenderInstance> instances;
-            sim::AssetId next_asset = 1;
-            sim::EntityId next_entity = 1;
-            const MaterialDescription terrain_material{
+            MaterialDescription terrain_material{
                 .schema_version = MaterialDescription::current_schema_version,
                 .route = MaterialRoute::modern_spatial,
                 .pass = RenderPass::opaque,
@@ -1239,8 +1391,35 @@ struct MapMode::State::ReadyLoad final {
                 .bindings = std::move(blend_bindings.value()),
             };
             // Every surface draws the same blended material; its own texture is unused.
-            const assets::Texture unused_texture = placeholder_texture();
-            if (!state.upload_terrain_surfaces(mesh, terrain_material, unused_texture, instances, next_asset, next_entity)) return false;
+            context.land_material.emplace(std::move(terrain_material));
+            context.land_unused_texture.emplace(placeholder_texture());
+            if (context.incremental) {
+                for (std::size_t chunk = 0; chunk < mesh.chunks.size(); ++chunk) {
+                    for (std::size_t surface = 0; surface < mesh.chunks[chunk].surfaces.size(); ++surface) {
+                        context.enqueue([&context, chunk, surface] {
+                            const auto& terrain = *context.terrain_mesh;
+                            return context.state.upload_terrain_surface(terrain, terrain.chunks[chunk],
+                                terrain.chunks[chunk].surfaces[surface], *context.land_material,
+                                *context.land_unused_texture, context.land_instances,
+                                context.land_next_asset, context.land_next_entity);
+                        });
+                    }
+                }
+                context.enqueue([&context] {
+                    return !context.land_instances.empty() || context.state.fail_ready("terrain produced no uploaded surface");
+                });
+            } else if (!state.upload_terrain_surfaces(mesh, *context.land_material, *context.land_unused_texture,
+                       context.land_instances, context.land_next_asset, context.land_next_entity)) return false;
+            return true;
+        },
+        [](ReadyContext& context) {
+            const auto& map = *context.map;
+            if (map.kind == assets::MapKind::space) return true;
+            auto& state = context.state;
+            const auto& mesh = *context.terrain_mesh;
+            auto& instances = context.land_instances;
+            auto& next_asset = context.land_next_asset;
+            auto& next_entity = context.land_next_entity;
 
             // MT-02 (docs/behaviour/texture-mip-upload.md), land water (legacy #6764): the water plane and the river, track and water-decoration
             // textures are sampled with linear mip filtering, so a single-level mod texture gets its chain completed
@@ -1248,9 +1427,9 @@ struct MapMode::State::ReadyLoad final {
             // Plain box chain (the same kind as the environment textures); a complete chain or a format the generator
             // does not handle comes back as decoded. The terrain blend layers need nothing: the renderer keeps their top
             // level and regenerates the chain after resizing them to one edge.
-            const land_look::TextureLookup water_lookup_texture = [&lookup_texture](const std::string_view declared)
+            const land_look::TextureLookup water_lookup_texture = [&context](const std::string_view declared)
                 -> std::optional<assets::Texture> {
-                auto texture = lookup_texture(declared);
+                auto texture = context.land_texture(declared);
                 if (texture) {
                     core::load_profile::Scope scope(core::load_profile::Phase::texture_chain_water);
                     assets::extend_mip_chain(*texture, assets::ChainKind::colour);
@@ -1268,11 +1447,55 @@ struct MapMode::State::ReadyLoad final {
                 return state.fail_ready("water: " + core::format_diagnostic(water.error()));
             }
 
-            state.compose_skydome(map, catalog, catalog_failure, sky_lookup_texture, next_asset, next_entity, instances);
+            state.compose_skydome(map, context.catalog, context.catalog_failure, context.sky_texture,
+                                  next_asset, next_entity, instances);
+            return true;
+        },
+        [](ReadyContext& context) {
+            const auto& map = *context.map;
+            auto& state = context.state;
+            if (!context.incremental || map.kind == assets::MapKind::space || state.live_options.fixture.empty()) return true;
+            if (!state.begin_land_session(context.host, map)) return false;
+            context.land_session = std::make_unique<LiveSessionView>(state.live_options);
+            if (state.live_options.land_bindings.empty()) return launch_land_session(context);
+            try {
+                const auto path = state.live_options.land_bindings;
+                context.land_bindings_job = std::async(std::launch::async, [path] {
+                    return LiveSessionView::read_land_bindings_text(path);
+                });
+            } catch (const std::exception& error) {
+                return state.fail_ready(std::string("land bindings worker failed: ") + error.what());
+            }
+            context.enqueue([&context] { return poll_land_bindings(context); });
+            return true;
+        },
+        [](ReadyContext& context) {
+            const auto& map = *context.map;
+            if (map.kind == assets::MapKind::space) return true;
+            auto& state = context.state;
+            auto& host = context.host;
+            auto& instances = context.land_instances;
+            auto& next_asset = context.land_next_asset;
+            auto& next_entity = context.land_next_entity;
 
             // #6144: the land session first, so the static composition sees the start's removed records.
             if (!state.live_options.fixture.empty() && !state.ready_land_session(host, map)) return false;
             if (!state.ready_land_population(map, instances, next_asset, next_entity)) return false;
+            if (context.incremental && state.live_session && !state.options.attract && !state.menu_handler) {
+                state.menu_host = &host;
+                context.enqueue([&state, enqueue = context.enqueue] { return state.queue_game_menu_prewarm(enqueue); });
+            }
+            return true;
+        },
+        [](ReadyContext& context) {
+            const auto& map = *context.map;
+            if (map.kind == assets::MapKind::space) return true;
+            auto& state = context.state;
+            auto& host = context.host;
+            const auto& mesh = *context.terrain_mesh;
+            auto& instances = context.land_instances;
+            auto& next_asset = context.land_next_asset;
+            auto& next_entity = context.land_next_entity;
 
             // A top-down camera makes the terrain footprint a known central rectangle,
             // so the evidence check tests where terrain drew rather than only that
@@ -1281,7 +1504,23 @@ struct MapMode::State::ReadyLoad final {
             const assets::Vec3f maximum = terrain::asset_to_render(mesh.bounds_max);
             if (!state.configure_ready_camera(host, map, mesh, minimum, maximum)) return false;
             if (!state.prepare_ready_particles(host, map)) return false;
-            if (!state.live_options.fixture.empty() && !state.ready_land_live(host, map, instances, next_asset, next_entity)) return false;
+            if (!state.live_options.fixture.empty() && !state.ready_land_live(host, map, instances, next_asset, next_entity,
+                    context.incremental ? &context.enqueue : nullptr)) return false;
+            return true;
+        },
+        [](ReadyContext& context) {
+            const auto& map = *context.map;
+            auto& state = context.state;
+            if (map.kind == assets::MapKind::space) {
+                if (!state.space_finalize_pending) return true;
+                state.space_finalize_pending = false;
+                return state.finish_ready_space(true);
+            }
+            auto& host = context.host;
+            const auto& mesh = *context.terrain_mesh;
+            auto& instances = context.land_instances;
+            const assets::Vec3f minimum = terrain::asset_to_render(mesh.bounds_min);
+            const assets::Vec3f maximum = terrain::asset_to_render(mesh.bounds_max);
             if (state.policy != lighting::Policy::off) {
                 // The shadow range covers the farthest terrain corner seen by the
                 // capture camera. Cascades split by view depth: the tactical and live
@@ -1338,6 +1577,7 @@ struct MapMode::State::ReadyLoad final {
             // This bounds cache ownership; renderer and simulation owners remain valid.
             scene::VfsAssetCache(*state.filesystem).end_model_load(scene::default_model_cache_budget_bytes);
             if (state.options.attract) MenuTimeline::mark("attract_load_composition");
+            if (context.incremental && state.live_session) state.complete_land_loading();
             return true;
         },
     }) {}
@@ -1347,7 +1587,12 @@ bool MapMode::ready(Node3D& node) {
     core::load_profile::Scope ready_scope(core::load_profile::Phase::scene);
     auto& state = *state_;
     state.pointer_host = &node;
-    state.ready_load = std::make_shared<State::ReadyLoad>(*this, node, state);
+    state.ready_load = std::make_shared<State::ReadyLoad>(*this, node, state, false);
+    if (MenuTimeline::enabled()) {
+        state.ready_load->job.observe_steps([](const std::size_t ordinal, const std::chrono::steady_clock::duration took) {
+            MenuTimeline::step(ordinal, std::chrono::duration<double, std::milli>(took).count());
+        });
+    }
     state.live_population_prepared = false;
     const bool ready = state.ready_load->job.run_to_completion();
     if (!ready && state.failure.empty()) {
@@ -1368,12 +1613,13 @@ bool MapMode::ready(Node3D& node) {
 void MapMode::begin_ready(Node3D& node) {
     auto& state = *state_;
     state.pointer_host = &node;
-    state.ready_load = std::make_shared<State::ReadyLoad>(*this, node, state);
-    if (MenuTimeline::enabled() && state.options.attract) {
+    state.ready_load = std::make_shared<State::ReadyLoad>(*this, node, state, true);
+    if (MenuTimeline::enabled()) {
         state.ready_load->job.observe_steps([](const std::size_t ordinal, const std::chrono::steady_clock::duration took) {
             MenuTimeline::step(ordinal, std::chrono::duration<double, std::milli>(took).count());
         });
     }
+    state.live_population_prepared = false;
     state.ready_status = ReadyStatus::pending;
 }
 

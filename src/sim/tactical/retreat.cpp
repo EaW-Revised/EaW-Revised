@@ -16,6 +16,14 @@ bool eligible(const RetreatActor& actor, const PlayerId player) {
         && actor.hyperspace && actor.locomotor_allowed && !actor.permanent_disable
         && (!actor.engines_present || actor.engines_standing);
 }
+// WR-91: the retreat ends without escaping (cancelled, or the countdown's eligibility is lost): the idle state keeps one pending
+// speed replan, because the pursuit factor goes away with it.
+void end_retreat(RetreatState& state) { state = {}; state.speed_replan = true; }
+const RetreatFactionMods* mods_of(const RetreatConfig& config, const PlayerId player) noexcept {
+    const auto found = std::find_if(config.faction_mods.begin(), config.faction_mods.end(),
+        [&](const auto& row) { return row.player == player; });
+    return found == config.faction_mods.end() ? nullptr : &*found;
+}
 void put(std::vector<std::uint8_t>& bytes, std::uint64_t value, unsigned size) {
     for (unsigned i = 0; i < size; ++i) { bytes.push_back(static_cast<std::uint8_t>(value)); value >>= 8U; }
 }
@@ -55,7 +63,7 @@ RetreatRefusal request_retreat(const RetreatRules& rules, RetreatState& state,
         if (state.phase == RetreatPhase::idle || state.player != player) return RetreatRefusal::other_player;
         if (state.forced) return RetreatRefusal::forced;
         if (state.phase != RetreatPhase::countdown) return RetreatRefusal::escape_started;
-        state = {}; return RetreatRefusal::none;
+        end_retreat(state); return RetreatRefusal::none;
     }
     const auto refusal = retreat_eligibility(rules, state, player, frame, gate);
     if (refusal != RetreatRefusal::none) return refusal;
@@ -67,6 +75,7 @@ RetreatRefusal request_retreat(const RetreatRules& rules, RetreatState& state,
         return RetreatRefusal::lockout;
     state.phase = RetreatPhase::countdown; state.player = player;
     state.deadline = frame + found->countdown_frames; state.forced = forced;
+    state.speed_replan = true; // WR-91: the other owners' pursuit factor starts with the countdown
     for (const auto& actor : actors) if (eligible(actor, player)) state.actors.push_back(actor.id);
     return RetreatRefusal::none;
 }
@@ -97,7 +106,7 @@ void service_retreat(const RetreatRules& rules, RetreatState& state, const std::
     const RetreatGate gate, const std::span<const RetreatActor> actors) {
     if (state.phase != RetreatPhase::countdown) return;
     if (retreat_eligibility(rules, state, state.player, frame, gate) != RetreatRefusal::none) {
-        state = {}; return;
+        end_retreat(state); return;
     }
     if (frame < state.deadline) return;
     std::erase_if(state.actors, [&](const auto id) {
@@ -110,6 +119,21 @@ void service_retreat(const RetreatRules& rules, RetreatState& state, const std::
 bool complete_retreat_escape(RetreatState& state) {
     if (state.phase != RetreatPhase::escaping) return false;
     state.phase = RetreatPhase::escaped; return true;
+}
+math::Fixed retreat_pursue_factor(const RetreatConfig& config, const RetreatState& state, const PlayerId owner,
+    const bool on_roster, const bool neutral) noexcept {
+    const math::Fixed one = math::Fixed::from_raw(math::Fixed::scale);
+    if (state.phase != RetreatPhase::countdown && state.phase != RetreatPhase::escaping) return one;
+    if (owner == state.player || on_roster || neutral) return one;
+    const auto* mods = mods_of(config, owner);
+    return mods ? mods->pursue_speed : one;
+}
+math::Fixed retreat_damaged_factor(const RetreatConfig& config, const RetreatState& state, const PlayerId owner,
+    const bool on_roster) noexcept {
+    const math::Fixed one = math::Fixed::from_raw(math::Fixed::scale);
+    if (state.phase != RetreatPhase::countdown || !on_roster) return one;
+    const auto* mods = mods_of(config, owner);
+    return mods ? mods->damaged : one;
 }
 core::Result<RetreatAttrition> retreat_attrition(const std::span<const RetreatActor> actors,
     const PlayerId player, const math::Fixed factor, const std::span<const RetreatProtection> protection,
@@ -141,7 +165,8 @@ core::Result<RetreatAttrition> retreat_attrition(const std::span<const RetreatAc
 }
 std::vector<std::uint8_t> encode_retreat_state(const RetreatState& state) {
     std::vector<std::uint8_t> out;
-    put(out, 3, 4); put(out, static_cast<std::uint8_t>(state.phase), 1); put(out, state.forced, 1);
+    put(out, 3, 4); put(out, static_cast<std::uint8_t>(state.phase), 1);
+    put(out, (state.forced ? 1U : 0U) | (state.speed_replan ? 2U : 0U), 1); // bit 1: the pending WR-91 replan; no flag, no new bytes
     put(out, state.station_wait, 1); put(out, state.station_destroyed, 1); put(out, state.cinematic_frame, 4);
     put(out, state.playback_reported, 1); put(out, state.playback_playing, 1); put(out, state.cinematic_duration, 4);
     put(out, state.player, 4); put(out, state.deadline, 8); put(out, state.actors.size(), 4);
@@ -159,12 +184,12 @@ core::Result<RetreatState> decode_retreat_state(const std::span<const std::uint8
     const auto version = read(4), phase = read(1), forced = read(1), wait = read(1), station = read(1), cinematic = read(4);
     const auto reported = read(1), playing = read(1), duration = read(4);
     const auto player = read(4), deadline = read(8), count = read(4);
-    if (!version || *version != 3 || !phase || *phase > 3 || !forced || *forced > 1
+    if (!version || *version != 3 || !phase || *phase > 3 || !forced || *forced > 3
         || !wait || *wait > 1 || !station || *station > 1 || !cinematic
         || !reported || *reported > 1 || !playing || *playing > 1 || !duration
         || !player || !deadline || !count || *count > 1000000 || *count > (bytes.size() - cursor) / 8)
         return fail<RetreatState>("malformed retreat state");
-    RetreatState out; out.phase = static_cast<RetreatPhase>(*phase); out.forced = *forced != 0;
+    RetreatState out; out.phase = static_cast<RetreatPhase>(*phase); out.forced = (*forced & 1U) != 0; out.speed_replan = (*forced & 2U) != 0;
     out.player = static_cast<PlayerId>(*player); out.deadline = *deadline;
     out.station_wait = *wait != 0; out.station_destroyed = *station != 0; out.cinematic_frame = static_cast<std::uint32_t>(*cinematic);
     out.playback_reported = *reported != 0; out.playback_playing = *playing != 0;

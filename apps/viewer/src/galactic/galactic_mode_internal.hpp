@@ -1526,10 +1526,11 @@ struct GalacticMode::State final {
     sim::EntityId conflict{};
     sim::EntityId ready_gate_logged_conflict{}; // #8449: the conflict whose gate release was last logged
     std::optional<std::chrono::steady_clock::time_point> battle_ready_due;
-    // Local presentation choice only; never saved or submitted as an order.
+    // Local presentation choice only; never saved or submitted as an order. #9635: whether a seat that chose to spectate
+    // (the agreed join row) shows the battle is the session's; this only lets it look at the galaxy meanwhile.
     sim::EntityId watch_conflict{};
     sim::EntityId failed_presentation_conflict{};
-    bool watching_battle{};
+    bool spectator_on_map{};
     godot::CanvasLayer* watch_layer{};
     EawrUiButton* watch_nav{};
     godot::Vector2 watch_size{};

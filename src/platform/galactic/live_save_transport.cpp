@@ -1,4 +1,5 @@
 #include "live_save_transport.hpp"
+#include "eawr/checkpoint/game.hpp"
 #include "eawr/sim/galactic/offer_pool.hpp"
 #include <algorithm>
 #include <bit>
@@ -121,6 +122,13 @@ std::optional<LiveSaveCampaign> save_campaign(const LiveSaveOptions& options,
     if (faction == source.factions.end() || faction->name.empty()) return std::nullopt;
     return LiveSaveCampaign{source.campaign, source.campaign_set, faction->name, source.difficulty,
         seat.value, source.multiplayer, source.custom};
+}
+std::optional<checkpoint::Section> seating_section(const LiveSaveOptions& options) {
+    if (options.seating.empty()) return std::nullopt;
+    std::vector<checkpoint::SeatName> rows;
+    for (const auto& row : options.seating) rows.push_back({row.seat, row.name});
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.seat.value < b.seat.value; });
+    return checkpoint::encode_seating_record(rows);
 }
 checkpoint::Section encode_campaign(const LiveSaveCampaign& campaign) {
     checkpoint::Section result{static_cast<std::uint16_t>(checkpoint::SectionId::campaign_identity), 2, false, {}};

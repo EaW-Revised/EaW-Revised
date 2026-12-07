@@ -371,7 +371,8 @@ password, guess/hash cooldown, removed/nonmember chat, capacity, hash/random
 failure, chat throttle, client response timeout and duplicate guest name respectively. IDs 1555..1559
 remain reserved; 1554 refuses a password change while publishing/published.
 The client resets its stream after transport failure/timeout and resumes its
-principal on the next call. Only malformed service protocol is latched. The
+principal on the next call. Only malformed service protocol is latched, except a room listing page that does not decode: that
+fails the one refresh (EAWR-NET-1540), drops the connection and the next refresh reconnects and retries. The
 principal accessor reads a separate snapshot and never waits for I/O. An expired
 resume capability is cleared so a subsequent exchange can create a fresh one.
 

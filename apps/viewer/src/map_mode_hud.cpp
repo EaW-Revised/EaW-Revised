@@ -311,6 +311,23 @@ bool MapMode::State::prepare_game_menu(const bool finish) {
     return true;
 }
 
+bool MapMode::State::queue_game_menu_prewarm(const EnqueueLoadStep& enqueue) {
+    if (!menu_host || !menu_host->get_viewport()) {
+        game_menu_prewarm_failed = true;
+        return true;
+    }
+    if (prepare_game_menu(false)) return true;
+    if (!game_menu) {
+        // The synchronous path also ignores a failed prewarm and keeps building the HUD.
+        game_menu_prewarm_failed = true;
+        return true;
+    }
+    // One build stage or a few theme steps per call: the pump calls it again for the rest of its frame budget (no yield:
+    // a frame per call made the in-game menu's several hundred small steps the longest part of a light battle's load).
+    enqueue([this, enqueue] { return queue_game_menu_prewarm(enqueue); });
+    return true;
+}
+
 bool MapMode::State::open_game_menu() {
     if (options.attract || !live_session) return false;
     if (live_session->phase() != LiveSessionView::Phase::running || live_session->time().ended()) return false;
@@ -418,12 +435,14 @@ std::optional<std::array<float, 2>> MapMode::State::game_menu_point(const std::s
     return std::array<float, 2>{point->x, point->y};
 }
 
-bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& context_name) {
+bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& context_name,
+                               const EnqueueLoadStep* enqueue) {
     core::load_profile::Scope load_scope(core::load_profile::Phase::hud);
     // #558: the overlay's parent; `--eawr-perf-overlay on` shows it from the first frame.
     perf_host = &host;
     menu_host = &host;
-    if (!options.attract && live_session && !menu_handler) static_cast<void>(prepare_game_menu(true));
+    if (!options.attract && live_session && !menu_handler && !game_menu_prewarm_failed)
+        static_cast<void>(prepare_game_menu(true));
     if (perf_requested) set_perf_overlay(true);
     if (!hud_options) return true;
     if (live_session && !hud_faction_given) {
@@ -437,11 +456,27 @@ bool MapMode::State::build_hud(Node3D& host, const std::optional<std::string>& c
     // Over the 3D view on its own canvas layer. The host routes world input after
     // the GUI, so the HUD's hit mask keeps its clicks off the world (UI-I1).
     const auto& planet_context = options.campaign_planet ? options.campaign_planet : context_name;
+    if (enqueue) {
+        const auto queue = *enqueue;
+        hud->build_in_steps(*filesystem, catalog ? &*catalog : nullptr, planet_context, host, queue,
+                            [] { wait_load_worker(); }, [this] {
+            failure = "--eawr-hud tactical: " + hud->failure();
+            hud.reset();
+            return fail_ready(failure);
+        });
+        queue([this, &host] { return finish_build_hud(host); });
+        return true;
+    }
     if (!hud->build(*filesystem, catalog ? &*catalog : nullptr, planet_context, host)) {
         failure = "--eawr-hud tactical: " + hud->failure();
         hud.reset();
         return false;
     }
+    return finish_build_hud(host);
+}
+
+bool MapMode::State::finish_build_hud(Node3D& host) {
+    core::load_profile::Scope load_scope(core::load_profile::Phase::hud);
     host.set_process_input(true);
     if (options.campaign_objective)
         hud->set_objective(presentation::ui::objective_primary_key(options.campaign_objective->space, options.campaign_objective->defender));

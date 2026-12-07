@@ -153,6 +153,13 @@ public:
         return prefetch_ != nullptr ? prefetch_->acquire(path, processing) : assets::load_texture(filesystem, path);
     }
 
+    // True when decode() of this texture would now wait for a reader that is decoding it (and the cache does not hold
+    // it already): the caller may let a frame pass and ask again, as the wait ends by itself.
+    [[nodiscard]] bool would_wait(const std::string& path, const scene::TextureProcessing processing) const {
+        if (prefetch_ == nullptr || index_.contains(key(path, processing))) return false;
+        return prefetch_->decoding(path, processing);
+    }
+
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
 
 private:

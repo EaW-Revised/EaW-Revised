@@ -35,6 +35,18 @@ sim::galactic::MpRoster display_roster(const GalacticLobbyBackend::CheckpointCan
     roster.seats = candidate.saved.seats;
     return roster;
 }
+// #9796: the lobby names of the room's players, by place in the room, and the names the save recorded for its seats.
+template<class Room>
+std::vector<std::string> lobby_names_of(const Room& room) {
+    std::vector<std::string> names;
+    for (const auto& seat : room.snapshot.seats) names.push_back(seat.selection.name);
+    return names;
+}
+viewer::SavedSeatNames saved_names_of(const GalacticLobbyBackend::CheckpointCandidate& candidate) {
+    viewer::SavedSeatNames names;
+    for (const auto& row : candidate.saved.seat_names) names.emplace_back(row.seat, row.name);
+    return names;
+}
 // #7869: the factions a human may join in the loaded save: every faction that has saved humans, and the playable factions the
 // campaign data lets a human take over while the save holds fewer than two human sides.
 std::vector<sim::galactic::MpRosterPlayer> join_choices(const GalacticLobbyBackend& backend, const sim::galactic::MpRoster& roster) {
@@ -300,7 +312,7 @@ void EawrLanLobby::process_checkpoint_read() {
     if (room) {
         for (const auto& seat : room->snapshot.seats) impl.checkpoint_bound_peers.push_back(seat.peer);
         impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(
-            display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers);
+            display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
     }
 }
 
@@ -349,7 +361,7 @@ bool EawrLanLobby::restore_fixture(const int seconds) {
     impl.checkpoint_description = "Fixture save"; impl.checkpoint_date = "2026-11-18";
     impl.checkpoint_bound_peers.clear();
     for (const auto& held : room->snapshot.seats) impl.checkpoint_bound_peers.push_back(held.peer);
-    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers);
+    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
     impl.checkpoint_applied = false; impl.checkpoint_problem.clear(); impl.checkpoint_status.clear();
     const auto request = ++impl.checkpoint_request;
     auto never = std::make_shared<std::promise<void>>();   // the worker waits on it for good (the process ends first)
@@ -450,7 +462,7 @@ bool EawrLanLobby::recover_fixture(const unsigned battles) {
     impl.checkpoint_description = "Older campaign"; impl.checkpoint_date = "2026-11-18";
     impl.checkpoint_bound_peers.clear();
     for (const auto& held : room->snapshot.seats) impl.checkpoint_bound_peers.push_back(held.peer);
-    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers);
+    impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate), {}, {}, impl.checkpoint_bound_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
     impl.checkpoint_applied = false; impl.checkpoint_status.clear();
     impl.checkpoint_problem = "section conflicts: battle record 191630117 on planet 15 was written by another build: campaign setup version 6 "
                               "was written by an older build (this build reads 7 and 8)";
@@ -537,11 +549,20 @@ void EawrLanLobby::apply_checkpoint_selection() {
     impl.checkpoint_problem.clear(); impl.checkpoint_status.clear(); impl.checkpoint_recoverable = false;
     // A peer without a saved seat joins the save (#7869). With fewer peers than saved humans (#8890) the unclaimed saved seats are
     // played by the computer from the load (a deliberate deviation from retail, which hides such a save); the host is always present.
-    if (impl.checkpoint_bindings.size() != room->snapshot.seats.size() || room->snapshot.seats.empty()) {
+    if (room->snapshot.seats.empty()) {
         impl.checkpoint_problem = "checkpoint: missing_human_seat";
-        lobby_line("saved seats refused: the room has " + std::to_string(room->snapshot.seats.size()) + " players but "
-            + std::to_string(impl.checkpoint_bindings.size()) + " saved seat assignments");
+        lobby_line("saved seats refused: the room has no players");
         return;
+    }
+    // #9796: an assignment that does not fit the save (another player count, a seat two players hold, a seat or faction the save
+    // cannot take) is fitted again, never refused: every fitting entry stays, the others take a free saved seat or join.
+    {
+        const auto fitted = viewer::normalize_checkpoint_bindings(saved_roster, impl.checkpoint_bindings, room->snapshot.seats.size(), joins);
+        if (fitted != impl.checkpoint_bindings) {
+            lobby_line("the saved seats did not fit the " + std::to_string(room->snapshot.seats.size())
+                + " players in the room: every player now has a seat of the save or joins it");
+            impl.checkpoint_bindings = fitted;
+        }
     }
     std::set<sim::SeatId> assigned;
     std::set<sim::galactic::PlayerId> joined;
@@ -627,7 +648,7 @@ void EawrLanLobby::refresh_checkpoint_staging() {
     if (impl.host && staging && impl.checkpoint_candidate && !impl.checkpoint_prepare.active()
         && (impl.checkpoint_bindings.size() != room_peers.size() || impl.checkpoint_bound_peers != room_peers)) {
         impl.checkpoint_bindings = viewer::reconcile_checkpoint_bindings(display_roster(*impl.checkpoint_candidate),
-            impl.checkpoint_bindings, impl.checkpoint_bound_peers, room_peers);
+            impl.checkpoint_bindings, impl.checkpoint_bound_peers, room_peers, lobby_names_of(*room), saved_names_of(*impl.checkpoint_candidate));
         impl.checkpoint_bound_peers = std::move(room_peers);
         lobby_line("the players in the room changed (" + std::to_string(impl.checkpoint_bound_peers.size()) + " now): the saved seats are fitted again and the saved game must be applied again");
         impl.galactic_backend->clear_checkpoint(); impl.checkpoint_applied = false;

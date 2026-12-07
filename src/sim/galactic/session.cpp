@@ -354,12 +354,25 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
             return reject(GalacticRejectReason::unknown_subject);
         if (!issuer || !issuer->active) return reject(GalacticRejectReason::inactive_seat);
         auto& battle = *seat_control->battle;
-        // D11: one decision per uninvolved human seat, before the battle starts. A seat has a row only when it was
-        // uninvolved at the start of the conflict; a decided row or a resolved conflict never changes.
+        // D11 / #9635: an uninvolved human seat starts on stay_out and may switch between stay_out and spectate until the battle
+        // starts (the tactical-start transition closes the window). Joining a fighting side is one decision and never
+        // changes; a legacy row (`pending`, saved before #9635) takes any choice once.
         const auto row = std::find_if(battle.joins.begin(), battle.joins.end(), [&](const BattleJoin& value) { return value.seat == issuer->seat_id; });
-        if (issuer->kind != SeatKind::human || row == battle.joins.end() || battle.resolved || row->side != BattleJoinSide::pending
-            || (join->side != BattleJoinSide::first && join->side != BattleJoinSide::second && join->side != BattleJoinSide::stay_out))
+        const bool fighting = join->side == BattleJoinSide::first || join->side == BattleJoinSide::second;
+        if (issuer->kind != SeatKind::human || row == battle.joins.end() || (battle.resolved && battle.ready_resolved)
+            || row->side == BattleJoinSide::first || row->side == BattleJoinSide::second
+            || (!fighting && join->side != BattleJoinSide::stay_out && join->side != BattleJoinSide::spectate))
             return reject(GalacticRejectReason::not_authorized);
+        // A fighter that chose after the roles were decided becomes a readiness participant (a legacy row is added when the
+        // roles resolve), so the child waits for its battle view like for any other fighter.
+        if (fighting && battle.resolved && !battle.ready_resolved
+            && std::none_of(battle.ready.begin(), battle.ready.end(), [&](const BattleReady& value) { return value.seat == issuer->seat_id; })) {
+            battle.ready.push_back({issuer->seat_id, false});
+            std::sort(battle.ready.begin(), battle.ready.end(), [](const BattleReady& a, const BattleReady& b) { return a.seat < b.seat; });
+            // A battle that held its window for bystanders only (no fighter to wait for) had a short deadline: the new
+            // fighter gets the full time to load its battle view.
+            battle.ready_deadline_tick = std::max(battle.ready_deadline_tick, tick + battle_ready_timeout_ticks);
+        }
         row->side = join->side; event.subject = battle.conflict; event.value = static_cast<std::uint64_t>(row->side);
         session_dirty(); events.push_back(event); return;
     }
@@ -1778,18 +1791,26 @@ core::Result<void> GalacticSession::begin_battle_roles(const EntityId conflict, 
     choice.conflict = conflict; choice.started_tick = started_tick; choice.deadline_tick = deadline_tick;
     for (const auto& seat : impl_->seats)
         if (seat.kind == SeatKind::human && seat.active && seat.player != invader && seat.player != defender)
-            choice.joins.push_back({seat.seat_id, BattleJoinSide::pending});
+            choice.joins.push_back({seat.seat_id, BattleJoinSide::stay_out}); // #9635: stays out from the first tick, in every room
     // #8449: open the multiplayer gate for fighting seats. Joiners are added when their choices resolve.
     if (ready_deadline_tick) {
         for (const auto& seat : impl_->seats)
             if (seat.kind == SeatKind::human && seat.active && (seat.player == invader || seat.player == defender))
                 choice.ready.push_back({seat.seat_id, false});
         choice.ready_deadline_tick = *ready_deadline_tick; choice.ready_resolved = false;
+        // A battle without a human fighter (nothing to load) holds the window for the bystanders until the join countdown
+        // (capped at the readiness time), as the join countdown did before #9635; resolve_battle_ready closes it earlier
+        // when every bystander chose to watch.
+        if (choice.ready.empty()) choice.ready_deadline_tick = std::min(*ready_deadline_tick, std::max(started_tick, deadline_tick));
     }
     if (choice.joins.empty() && choice.ready.empty()) return core::Result<void>::success();
     std::sort(choice.joins.begin(), choice.joins.end(), [](const BattleJoin& left, const BattleJoin& right) { return left.seat < right.seat; });
     std::sort(choice.ready.begin(), choice.ready.end(), [](const BattleReady& left, const BattleReady& right) { return left.seat < right.seat; });
-    choice.resolved = choice.joins.empty(); // nothing to choose: the roles are decided at once (the gate may still hold)
+    // #9635: every uninvolved seat already stays out, so no row is open and the roles are decided at once in a room with the
+    // readiness gate (every multi-human launch); the seats switch between stay_out and spectate (or join a side) until that gate
+    // resolves, which is the tactical start. A room without the gate has no gate to hold: its roles resolve on the next tick,
+    // and that resolution (the tactical start) closes the window the same way.
+    choice.resolved = ready_deadline_tick.has_value() || choice.joins.empty();
     // The player team (the friendly side), decided from the agreed roster alone.
     choice.first_player = battle_player_team(impl_->seats, invader, defender);
     choice.second_player = choice.first_player == invader ? defender : invader;
@@ -1838,6 +1859,21 @@ bool GalacticSession::resolve_battle_ready(const std::uint64_t tick) {
         return seat != impl_->seats.end() && seat->active;
     });
     if (waiting && tick < battle.ready_deadline_tick) return false;
+    const auto seat_active = [&](const SeatId id) {
+        const auto seat = std::find_if(impl_->seats.begin(), impl_->seats.end(), [&](const Seat& value) { return value.seat_id == id; });
+        return seat != impl_->seats.end() && seat->active;
+    };
+    if (!waiting && tick < battle.ready_deadline_tick
+        && std::none_of(battle.ready.begin(), battle.ready.end(), [&](const BattleReady& row) { return seat_active(row.seat); })) {
+        // #9635: no fighter's view to wait for (an AI-only battle): the bystanders keep their choice until the countdown ends,
+        // or until every bystander chose to watch (then there is nothing left to wait for).
+        std::size_t bystanders = 0, watching = 0;
+        for (const auto& join : battle.joins) {
+            if (!seat_active(join.seat)) continue;
+            ++bystanders; if (join.side == BattleJoinSide::spectate) ++watching;
+        }
+        if (bystanders && bystanders != watching) return false;
+    }
     battle.ready_resolved = true;
     impl_->dirty[static_cast<std::size_t>(StateSection::session)] = true;
     impl_->refresh_snapshot();

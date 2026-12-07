@@ -5,6 +5,7 @@
 #include "eawr/presentation/ui/cursors.hpp"
 #include "battle_camera.hpp"
 #include "battle_scene.hpp"
+#include "load_job.hpp"
 #include "world_ui_view.hpp"
 #include "eawr/presentation/audio/command_cues.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
@@ -59,8 +60,10 @@ public:
     explicit BattleInput(godot::Node3D& host);
     ~BattleInput();
     // #424: resolves the world UI's art and per-type data (after the live view is prepared).
+    // With `enqueue` the settings, the world UI, the cursor and the compass are load steps of their own, queued in this
+    // order; the filesystem, catalog, live view and shader cache must outlive them.
     void prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
-                 const std::shared_ptr<GodotShaderCache>& shaders);
+                 const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue = nullptr);
     BattleInput(const BattleInput&) = delete;
     BattleInput& operator=(const BattleInput&) = delete;
 
@@ -225,6 +228,12 @@ public:
     void set_overview_probe(std::function<std::string()> probe) { overview_probe_ = std::move(probe); }
 
 private:
+    void prepare_settings(const vfs::Vfs& filesystem);
+    void prepare_world_ui(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
+                          const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue);
+    void prepare_cursor(const vfs::Vfs& filesystem, const EnqueueLoadStep* enqueue);
+    void prepare_compass(const vfs::Vfs& filesystem, const data::Catalog& catalog, const LiveSessionView& live,
+                         const std::shared_ptr<GodotShaderCache>& shaders, const EnqueueLoadStep* enqueue);
     ui::PlayerSettings selection_fallback_{};
     struct Drag final {
         std::array<float, 2> start{};

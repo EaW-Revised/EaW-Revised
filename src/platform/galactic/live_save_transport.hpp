@@ -29,6 +29,8 @@ using InputWindows = std::array<sim::galactic::ReplayCommandWindow, 2>;
 [[nodiscard]] std::optional<LiveSaveCampaign> save_campaign(const LiveSaveOptions&,
     const sim::galactic::GalacticSetup&, sim::galactic::SeatId);
 [[nodiscard]] checkpoint::Section encode_campaign(const LiveSaveCampaign&);
+// #9796 section 0x8004: who held each logical seat (never hashed). Null when the session records no seating.
+[[nodiscard]] std::optional<checkpoint::Section> seating_section(const LiveSaveOptions&);
 // Absent section: no identity. A present but malformed section fails.
 [[nodiscard]] core::Result<std::optional<LiveSaveCampaign>> decode_campaign(const checkpoint::Checkpoint&);
 } // namespace eawr::platform::save_detail

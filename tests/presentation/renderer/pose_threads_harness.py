@@ -170,6 +170,8 @@ struct GodotRenderer {
     core::Result<int> set_material_scalar(sim::AssetId,const char*,float) {
         assert(std::this_thread::get_id()==caller); return {0};
     }
+    bool shader_translation_enabled() const { return false; }
+    void set_effect_clock(float) { assert(std::this_thread::get_id()==caller); }
     void prepare_shared_idle_surface(std::uint64_t, sim::EntityId, sim::AssetId) { assert(std::this_thread::get_id()==caller); }
     void begin_skin_batch(bool) { assert(std::this_thread::get_id()==caller && !batch_open); batch_open=true; }
     SkinPoseWork end_skin_batch() { assert(batch_open); batch_open=false; ++batch_ends; return {}; }

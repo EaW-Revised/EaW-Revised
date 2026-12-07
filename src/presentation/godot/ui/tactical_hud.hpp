@@ -199,6 +199,10 @@ public:
     // fonts are diagnosed and drawn without.
     [[nodiscard]] bool build(const vfs::Vfs& filesystem, const data::Catalog* objects,
                              const std::optional<std::string>& context_name, godot::Node& parent);
+    using BuildQueue = std::function<void(std::function<bool()>)>;
+    void build_in_steps(const vfs::Vfs& filesystem, const data::Catalog* objects,
+                        const std::optional<std::string>& context_name, godot::Node& parent,
+                        BuildQueue enqueue, std::function<void()> yield_frame, std::function<bool()> on_failure);
 
     [[nodiscard]] diagnostics::MemoryCapacity memory_capacity() const;
     [[nodiscard]] const std::string& failure() const noexcept;
@@ -379,6 +383,9 @@ public:
     [[nodiscard]] std::string report_json() const;
 
 private:
+    struct BuildTask;
+    [[nodiscard]] BuildTask build_task(const vfs::Vfs&, const data::Catalog*,
+                                       const std::optional<std::string>&, godot::Node&, bool incremental);
     void refresh_cinematic();
     void apply_shell_visibility();
     void apply_pause_visibility();
