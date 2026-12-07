@@ -144,7 +144,7 @@ bool open_cloexec_pipe(int (&ends)[2]) {
 // kqueue, sends the child SIGTERM when the launcher ends first (as PR_SET_PDEATHSIG does on Linux) and exits quietly
 // when the child ends first. Double-forked so launchd reaps it; the launcher is threaded, so the sentinel and the
 // intermediate call only async-signal-safe system calls. The mods service has the same guard (posix_child.cpp).
-[[noreturn]] void watch_for_launcher_exit(const pid_t launcher, const pid_t child) {
+[[noreturn]] void watch_for_launcher_exit(const pid_t launcher, const pid_t child, const int descriptor_limit) {
     // Its own session: Ctrl-C or a group kill that ends the launcher must not end the sentinel in the same instant.
     ::setsid();
     // Nor a kill by name (pkill, killall): this fork has the launcher's command line, so it matches too. SIGKILL still
@@ -154,7 +154,6 @@ bool open_cloexec_pipe(int (&ends)[2]) {
     for (const int termination_signal : {SIGTERM, SIGINT, SIGHUP, SIGQUIT})
         ::sigaction(termination_signal, &ignore, nullptr);
     // An inherited gate pipe end would keep the held child from ever seeing the launcher's end.
-    const int descriptor_limit = ::getdtablesize();
     for (int fd = 0; fd < descriptor_limit; ++fd) ::close(fd);
     const int queue = ::kqueue();
     if (queue < 0) {
@@ -180,11 +179,13 @@ bool open_cloexec_pipe(int (&ends)[2]) {
 // False when a fork failed: the child then has no death guard.
 bool start_launcher_exit_sentinel(const pid_t child) {
     const pid_t launcher = ::getpid();
+    // Read before the fork: getdtablesize is not async-signal-safe, so the forked sentinel must not call it.
+    const int descriptor_limit = ::getdtablesize();
     const pid_t intermediate = ::fork();
     if (intermediate < 0) return false;
     if (intermediate == 0) {
         const pid_t sentinel = ::fork();
-        if (sentinel == 0) watch_for_launcher_exit(launcher, child);
+        if (sentinel == 0) watch_for_launcher_exit(launcher, child, descriptor_limit);
         ::_exit(sentinel < 0 ? 1 : 0);
     }
     int status = 0;

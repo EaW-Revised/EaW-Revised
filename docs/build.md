@@ -158,6 +158,8 @@ dylib on the system libc++ that Godot itself uses:
 
 ```sh
 git clone --depth 1 --branch 10.0.0-stable https://github.com/godotengine/godot-cpp.git out/godot/deps/godot-cpp
+# The commit CI pins (GODOT_CPP_COMMIT in .github/workflows/ci.yml); a moved tag fails here instead of building.
+test "$(git -C out/godot/deps/godot-cpp rev-parse HEAD)" = 507ed9d840c01a3c5b2a39af8bb4000bfac30bf5
 cmake -S apps/viewer -B out/build/viewer-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
 cmake --build out/build/viewer-macos

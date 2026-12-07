@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +20,9 @@
 #include <thread>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace {
 
@@ -128,8 +133,22 @@ NameKill kill_by_name(const std::string& pattern) {
 // supervisor's group kill would), or by name (pkill), which also matches every fork sharing its command line.
 enum class ServiceKill { process, group, name };
 
-void helper_dies_with_the_service(const char* program_name, const ServiceKill kill_scope) {
-    const auto self = std::filesystem::path(child::own_directory()) / std::filesystem::path(program_name).filename();
+// This test binary's own file, so the stand-in service is the same build even when started through a renamed link.
+std::filesystem::path own_executable() {
+#if defined(__APPLE__)
+    char path[PATH_MAX];
+    std::uint32_t size = sizeof path;
+    if (::_NSGetExecutablePath(path, &size) != 0) return {};
+    return std::filesystem::canonical(path);
+#else
+    return std::filesystem::read_symlink("/proc/self/exe");
+#endif
+}
+
+void helper_dies_with_the_service(const ServiceKill kill_scope) {
+    const std::filesystem::path self = own_executable();
+    CHECK(!self.empty());
+    if (self.empty()) return;
     // The trailing "-end" keeps one run's marker from matching another's whose pid it prefixes (1234 and 12345).
     const std::string marker = "eawr-service-" + std::to_string(::getpid()) + "-end";
     child::Child service = child::spawn(self.string(), {"--service", marker}, true);
@@ -179,9 +198,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--service") == 0) return run_as_service();
     helper_outlives_the_thread_that_started_it();
     spawn_from_many_threads();
-    helper_dies_with_the_service(argv[0], ServiceKill::process);
-    helper_dies_with_the_service(argv[0], ServiceKill::group);
-    helper_dies_with_the_service(argv[0], ServiceKill::name);
+    helper_dies_with_the_service(ServiceKill::process);
+    helper_dies_with_the_service(ServiceKill::group);
+    helper_dies_with_the_service(ServiceKill::name);
     if (g_failures == 0) std::cout << "mods service posix child: ok\n";
     return g_failures == 0 ? 0 : 1;
 }
