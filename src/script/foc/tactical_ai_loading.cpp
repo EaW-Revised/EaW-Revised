@@ -164,7 +164,7 @@ std::string plan_stem(const std::string& path) {
 // PL-10: each selected plan's definition load (PlanDefinitionLoad, Base_Definitions) runs in its
 // own instance; host glue hands the globals it leaves to the engine.
 core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const std::map<std::string, std::string>& modules,
-    std::vector<std::string>& notes, const std::set<std::string>* selected_goals) {
+    std::vector<std::string>& notes, const std::set<std::string>* selected_goals, std::vector<std::string>* summary) {
     using PlansResult = core::Result<std::vector<ai::PlanDef>>;
     authoritative::ModuleManifest manifest;
     for (const auto& [path, bytes] : modules) {
@@ -240,7 +240,8 @@ core::Result<std::vector<ai::PlanDef>> load_plans(const HostPtr& host, const std
         }
         plans.push_back(std::move(plan).value());
     }
-    if (selected_goals) notes.push_back(std::string("AI selected ") + (host->setup.domain == tactical::BattleDomain::land ? "land" : "space") + " plan definitions loaded=" + std::to_string(plans.size())
+    // The count of what loaded is no fault: a caller that publishes `notes` as diagnostics passes `summary` and journals this line alone.
+    if (selected_goals) (summary ? *summary : notes).push_back(std::string("AI selected ") + (host->setup.domain == tactical::BattleDomain::land ? "land" : "space") + " plan definitions loaded=" + std::to_string(plans.size())
         + ", outside selection=" + std::to_string(outside_selection));
     return PlansResult::success(std::move(plans));
 }

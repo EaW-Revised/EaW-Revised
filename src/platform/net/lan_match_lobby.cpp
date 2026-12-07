@@ -929,8 +929,11 @@ void TcpLanMatch::pump_lobby(const skirmish::FixtureOptions& selected) {
             }
             return;
         }
-        if (galactic_ && galactic_room() && lobby_ && lobby_->snapshot().phase == net::LobbyPhase::staging)
+        if (galactic_ && galactic_room() && lobby_ && lobby_->snapshot().phase == net::LobbyPhase::staging) {
+            // #9795: before the worker takes frames, so a new room's first manifest is never judged by an earlier room's epochs.
+            galactic_->enter_room(lobby_->snapshot().room);
             io_->transport.tcp->start_checkpoint(galactic_->checkpoint_worker());
+        }
         else io_->transport.tcp->stop_checkpoint();
         if (galactic_ && galactic_room()) {
             if (const auto error = galactic_->checkpoint_worker()->failure()) { set_failure(*error); return; }

@@ -52,6 +52,8 @@
 
 #include <godot_cpp/classes/control.hpp>
 #include <godot_cpp/classes/material.hpp>
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/texture_button.hpp>
 
@@ -85,6 +87,8 @@ public:
         std::vector<data::ui::ShellTriangle> triangles;
         // An authored _ALT<n> mesh is drawn only while set_alternate() holds n.
         std::optional<std::uint32_t> alternate;
+        // MeshAlphaScroll (#9689): the first UV moves by effect time x this rate; (0, 0) draws the mesh unscrolled.
+        std::array<float, 2> uv_scroll_rate{0.0F, 0.0F};
     };
     struct Setup final {
         presentation::ui::LayoutRules rules{presentation::ui::LayoutRules::aspect_correct};
@@ -152,12 +156,19 @@ protected:
 private:
     void relayout();
     void draw_mesh(std::size_t index, const presentation::ui::ShellPlacement& shell);
+    void update_processing();
+    void advance_effect_time(double delta);
 
     Setup setup_;
     godot::TextureButton* options_{};
     std::vector<godot::RID> items_;
     godot::RID panel_item_;
     godot::Ref<godot::Material> additive_;
+    // MeshAlphaScroll: one material per scrolling mesh, sharing a single shader.
+    std::vector<godot::Ref<godot::ShaderMaterial>> scroll_materials_;
+    godot::Ref<godot::Shader> scroll_shader_;
+    // Seconds on the HUD's own clock (MeshAlphaScroll's TIME), wrapped at the retail effect clock's 28800 s.
+    double effect_time_{};
     KitText planet_;
     godot::Rect2 planet_rect_;
     int planet_pixels_{};
@@ -199,6 +210,10 @@ public:
     // fonts are diagnosed and drawn without.
     [[nodiscard]] bool build(const vfs::Vfs& filesystem, const data::Catalog* objects,
                              const std::optional<std::string>& context_name, godot::Node& parent);
+    using BuildQueue = std::function<void(std::function<bool()>)>;
+    void build_in_steps(const vfs::Vfs& filesystem, const data::Catalog* objects,
+                        const std::optional<std::string>& context_name, godot::Node& parent,
+                        BuildQueue enqueue, std::function<void()> yield_frame, std::function<bool()> on_failure);
 
     [[nodiscard]] diagnostics::MemoryCapacity memory_capacity() const;
     [[nodiscard]] const std::string& failure() const noexcept;
@@ -379,6 +394,9 @@ public:
     [[nodiscard]] std::string report_json() const;
 
 private:
+    struct BuildTask;
+    [[nodiscard]] BuildTask build_task(const vfs::Vfs&, const data::Catalog*,
+                                       const std::optional<std::string>&, godot::Node&, bool incremental);
     void refresh_cinematic();
     void apply_shell_visibility();
     void apply_pause_visibility();

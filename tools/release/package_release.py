@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import os
+import plistlib
 import hashlib
 import json
 import mmap
@@ -60,6 +61,7 @@ TOOLS = ("sim_headless", "sim_bench", "path_bench", "asset_scan", "asset_validat
 DOCS = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 VIEWER_PROJECT = ROOT / "apps" / "viewer" / "project"
 PLATFORMS = {
+    "macos-arm64": {"exe": "", "extension": "libeawr_viewer.macos.template_release.arm64.dylib"},
     "linux-x64": {"exe": "", "extension": "libeawr_viewer.linux.template_release.x86_64.so", "player_os": "linux"},
     "linux-arm64": {"exe": "", "extension": "libeawr_viewer.linux.template_release.arm64.so"},
     "windows-x64": {"exe": ".exe", "extension": "libeawr_viewer.windows.template_release.x86_64.dll"},
@@ -513,6 +515,89 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
     return player_zip
 
 
+MACOS_GODOT_SHA256 = "8bb66ecb051180aec755dcb4d80e9c82cf589d569fe43a2887924658b3f33208"
+
+
+def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Optional[str] = None) -> Path:
+    """Build an unsigned Apple Silicon preview app around the pinned editor and the project.
+
+    This is a project runner, not an exported Godot template. The host must run the import
+    and headless smoke before distributing it; GUI and game-data use require a tester.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
+        raise ValueError("invalid macOS preview version")
+    if sha256_file(godot) != MACOS_GODOT_SHA256:
+        raise ValueError("macOS engine does not match the pinned universal editor")
+    extension = VIEWER_PROJECT / "bin" / PLATFORMS["macos-arm64"]["extension"]
+    if not extension.is_file():
+        raise FileNotFoundError(f"macOS viewer extension not built: {extension}")
+    verify_identity(expect_identity, [(extension, True)])
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="eawr-macos-") as temporary:
+        app = Path(temporary) / "EAWR.app"
+        macos = app / "Contents" / "MacOS"
+        resources = app / "Contents" / "Resources"
+        project = resources / "project"
+        macos.mkdir(parents=True)
+        project.mkdir(parents=True)
+        for path in sorted(VIEWER_PROJECT.rglob("*")):
+            relative = path.relative_to(VIEWER_PROJECT)
+            if not path.is_file() or ".godot" in relative.parts:
+                continue
+            if relative.parts[0] == "bin" and path.name != extension.name:
+                continue
+            target = project / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+        engine = macos / "godot"
+        shutil.copyfile(godot, engine)
+        engine.chmod(0o755)
+        launch = macos / "EAWR"
+        launch.write_text("""#!/bin/sh
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+project="$here/../Resources/project"
+if [ "${EAWR_PREVIEW_SMOKE:-}" = 1 ]; then
+  exec "$here/godot" --headless --path "$project" --editor --quit
+fi
+root=${EAWR_GAME_ROOT:-${EAWR_EAW_GAME_ROOT:-}}
+if [ -z "$root" ]; then
+  root="$HOME/Library/Application Support/Steam/steamapps/common/Star Wars Empire at War"
+fi
+exec "$here/godot" --path "$project" -- --eawr-game-root "$root" --eawr-front-end --eawr-launcher-start "$@"
+""", encoding="utf-8", newline="\n")
+        launch.chmod(0o755)
+        with (app / "Contents" / "Info.plist").open("wb") as stream:
+            plistlib.dump({"CFBundleExecutable": "EAWR", "CFBundleIdentifier": "org.eawrevised.preview",
+                            "CFBundleName": "EAWR", "CFBundlePackageType": "APPL",
+                            "CFBundleShortVersionString": version, "LSMinimumSystemVersion": "14.0"}, stream)
+        for name in DOCS:
+            shutil.copyfile(ROOT / name, resources / name)
+        # The app ships the patched engine, so it carries the same pinned licences/ set as every other player.
+        export_package.bundle_licenses(resources)
+        preimport_project(engine, project)
+        smoke_env = dict(os.environ, EAWR_PREVIEW_SMOKE="1")
+        smoke = subprocess.run([str(launch)], env=smoke_env, capture_output=True, text=True,
+                               timeout=IMPORT_TIMEOUT_SECONDS, check=False)
+        output = smoke.stdout + smoke.stderr
+        if smoke.returncode != 0 or "ERROR:" in output:
+            raise RuntimeError(f"macOS headless smoke failed (exit {smoke.returncode}): {output[-2000:]}")
+        shutil.rmtree(project / ".godot" / "editor", ignore_errors=True)
+        reject_payload_leftovers(app)
+        forbidden = [p for p in app.rglob("*") if p.is_file() and p.suffix.lower() in FORBIDDEN_PLAYER_SUFFIXES]
+        if forbidden:
+            raise ValueError(f"macOS app contains forbidden payload: {forbidden[0].name}")
+        archive_path = out / f"{archive_stem(version, 'macos-arm64')}-preview.zip"
+        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(app.rglob("*")):
+                if path.is_file():
+                    info = zipfile.ZipInfo.from_file(path, f"EAWR.app/{path.relative_to(app).as_posix()}")
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = (0o755 if path in (launch, engine) else 0o644) << 16
+                    archive.writestr(info, path.read_bytes())
+    return archive_path
+
+
 def package(build_dir: Path, platform: str, version: str, out: Path, godot: Optional[Path] = None,
             launcher: Optional[Path] = None,
             importer: Callable[[Path, Path], Optional[str]] = godot_import,
@@ -525,6 +610,10 @@ def package(build_dir: Path, platform: str, version: str, out: Path, godot: Opti
     if (VIEWER_PROJECT / "cross-build-rig-only.json").exists():
         raise ValueError("cross-built viewer artifacts are for rig runs only")
     spec = PLATFORMS[platform]
+    if platform == "macos-arm64" and godot is not None:
+        if any((launcher, mods_service, manager_artifact, with_mods_manager, shader_runtime, linux_viewer, public)):
+            raise ValueError("macOS preview does not support launcher, manager, shader, or public release options")
+        return [package_macos_app(version, out, godot, expect_identity)]
     if linux_viewer is not None and platform != "linux-x64":
         raise ValueError("--linux-viewer is the Linux x64 viewer extension: it needs --platform linux-x64")
     install_viewer_extension(spec, linux_viewer, expect_identity)
@@ -583,9 +672,15 @@ def package_debug(build_dir: Path, version: str, out: Path, godot: Path, launche
     return build_player(archive_stem(version, "windows-x64"), spec, out, godot, launcher, importer, build_dir, mods_service, manager_artifact, launcher_pin, with_mods_manager, shader_runtime, revised_layer, allow_missing_revised_layer, public, readme_note, import_godot)
 
 
+# The Linux x64 player zip is the input of tools/release/linux_appimage.py and the Linux player gate, not a release
+# download (owner 12-07: the AppImage is the Linux player). It is still written, but never listed in the checksums.
+UNPUBLISHED_SUFFIXES = ("-linux-x64-player.zip",)
+
+
 def write_sums(files: list[Path], out: Path) -> Path:
     sums = out / "SHA256SUMS.txt"
-    lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in sorted(files)]
+    lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
+             for path in sorted(files) if not path.name.endswith(UNPUBLISHED_SUFFIXES)]
     sums.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return sums
 
@@ -722,7 +817,7 @@ def main(argv: list[str]) -> int:
                     cache = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="eawr-manager-pin-")))
                     args.launcher_artifact = launcher_artifact.prepare(args.mods_service, args.launcher,
                         args.launcher_artifact, args.launcher_pin, cache)
-                elif args.godot and not args.launcher and args.platform != "linux-x64":
+                elif args.godot and not args.launcher and args.platform not in ("linux-x64", "macos-arm64"):
                     parser.error("--godot needs --launcher")
                 if args.platform == "linux-x64" and (args.launcher or args.debug):
                     parser.error("the Linux x64 player has no launcher or debug variant (play.sh is built in)")

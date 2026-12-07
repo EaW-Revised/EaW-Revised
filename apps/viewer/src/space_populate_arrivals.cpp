@@ -108,6 +108,10 @@ struct ViewTest final {
 
 
 
+// The main-thread time one slice of the initial load's piece commit may use before it hands the frame back (checked
+// between pieces, so a slice runs at most this long plus one piece).
+constexpr double commit_slice_ms = 8.0;
+
 // One line per initial compose: what the model pins cost (and, with the release on, saved).
 void report_compose_models(const scene::VfsAssetCache::ModelStats& stats, const bool release) {
     godot::UtilityFunctions::print("EAWR compose models: pin_release=", release ? "on" : "off",
@@ -195,6 +199,15 @@ struct SpacePopulation::ComposeBatch final {
     std::map<std::tuple<std::string, std::uint32_t, std::uint32_t, TeamColour>, std::optional<SurfaceUpload>> uploads;
     std::map<std::string, std::optional<std::vector<animation::BonePose>>> bind_poses;
     std::optional<std::pair<std::size_t, std::size_t>> debug_piece_range;
+    // Where commit_composed_pieces stopped when it ran out of its time budget: the next piece, the entity id it takes,
+    // and what the pieces so far gave (the pick bounds of the unuploaded surfaces are grown once).
+    struct CommitProgress final {
+        std::size_t next_piece{};
+        std::optional<sim::EntityId> entity;
+        bool bounds_done{};
+        float farthest{};
+    };
+    CommitProgress commit;
 };
 
 void SpacePopulation::prepare_compose_slots(bool appending) {
@@ -513,6 +526,15 @@ void SpacePopulation::start_texture_prefetch(ComposeContext& context, ComposeBat
     }
 }
 
+bool SpacePopulation::prewarm_composed_texture_waits(ComposeBatch& batch, const std::string& path,
+    std::uint32_t mesh_index, std::uint32_t submesh_index, const scene::LegacySelector& selector,
+    const std::string& texture_path) {
+    // The conditions of prewarm_composed_texture: where it would not decode, it does not wait either.
+    if (texture_path.empty() || selector.program == scene::missing_effect_selector().program) return false;
+    if (batch.uploads.find(std::make_tuple(path, mesh_index, submesh_index, TeamColour{})) != batch.uploads.end()) return false;
+    return batch.textures.would_wait(texture_path, space_base_processing_for(selector));
+}
+
 void SpacePopulation::prewarm_composed_texture(ComposeContext& context, ComposeBatch& batch, const std::string& path,
     std::uint32_t mesh_index, std::uint32_t submesh_index, const scene::LegacySelector& selector,
     const std::string& texture_path) {
@@ -576,6 +598,9 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
         bool diagnostic_roots_complete{true};
         scene::HardpointOwnerArt owner_art;
         std::vector<std::function<void()>> units;
+        // By unit index: true while the unit would wait for a texture a reader is decoding. The unit's step then lets a
+        // frame pass and asks again (the decode ends by itself), so the frame is not held for the reader.
+        std::map<std::size_t, std::function<bool()>> waits;
     };
     auto plan = std::make_shared<Plan>();
     auto& [renderer, map, filesystem, camera, environment_records, cache, input, resolve] = context;
@@ -685,8 +710,40 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
         prewarm_composed_texture(context, batch, placement.model_path, surface.mesh_index, surface.submesh_index,
             *scene::material_selector(surface), texture_path);
     };
+    const auto prewarm_waits = [&, cloak_ship](const std::size_t index) -> bool {
+        const scene::Surface& surface = placement.surfaces[index];
+        if (cloak_ship && ieq(surface.mesh_name, stealth_mesh_name)) return false;
+        if (surface.planet_effect) return false;
+        std::string texture_path;
+        for (const scene::TextureBinding& binding : surface.textures) {
+            if (ieq(binding.parameter, "BaseTexture")) texture_path = binding.resolved;
+        }
+        return prewarm_composed_texture_waits(batch, placement.model_path, surface.mesh_index, surface.submesh_index,
+            *scene::material_selector(surface), texture_path);
+    };
+    // The surface's other sampled textures (normal, gloss, specular...): upload_surface asks for them as family textures, so
+    // its unit is deferred by frames while a reader is still decoding one of them, as the prewarm unit is for the base.
+    const auto family_waits = [&, cloak_ship](const std::size_t index) -> bool {
+        if (batch.prefetch == nullptr) return false;
+        const scene::Surface& surface = placement.surfaces[index];
+        if (surface.effect_missing || surface.planet_effect) return false;
+        if (cloak_ship && ieq(surface.mesh_name, stealth_mesh_name)) return false;
+        const scene::LegacySelector* const selector = scene::material_selector(surface);
+        if (selector == nullptr) return false;
+        for (const SampledBinding& slot : sampled_bindings(*selector))
+            for (const scene::TextureBinding& binding : surface.textures)
+                if (ieq(binding.parameter, slot.name) && !binding.resolved.empty()
+                    && batch.prefetch->decoding(binding.resolved, binding_processing_for(slot.normal))) return true;
+        return false;
+    };
+    const auto surface_unit_waits = [&](const std::size_t index) {
+        if (split == nullptr) return;
+        plan->waits[plan->units.size()] = [=] { return family_waits(index); };
+    };
     const auto prewarm_unit = [&](const std::size_t index) {
-        if (split != nullptr) plan->units.emplace_back([=] { prewarm(index); });
+        if (split == nullptr) return;
+        plan->waits[plan->units.size()] = [=] { return prewarm_waits(index); };
+        plan->units.emplace_back([=] { prewarm(index); });
     };
     plan->owner_art = scene::hardpoint_owner_art(*model, decision.hardpoints);
     const scene::HardpointOwnerArt& owner_art = plan->owner_art;
@@ -695,6 +752,7 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
         const std::size_t hardpoint = mesh < owner_art.engine_mesh_hardpoint.size()
             ? owner_art.engine_mesh_hardpoint[mesh] : scene::HardpointOwnerArt::none;
         prewarm_unit(index);
+        surface_unit_waits(index);
         if (hardpoint == scene::HardpointOwnerArt::none) plan->units.emplace_back([=] { add_surface(index, std::nullopt); });
         else plan->units.emplace_back([=] {
             add_surface(index, HardpointGate{decision_index, hardpoint, HardpointGate::Art::engine_particle, std::nullopt});
@@ -743,6 +801,7 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
     for (const auto& decal : decision.damage_decals) {
         if (!decal.selected_lod) continue;
         prewarm_unit(decal.surface);
+        surface_unit_waits(decal.surface);
         plan->units.emplace_back([=] {
             add_surface(decal.surface, HardpointGate{decision_index, decal.hardpoint, HardpointGate::Art::damage_decal, std::nullopt});
         });
@@ -751,8 +810,23 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
         for (auto& unit : plan->units) unit();
         return;
     }
-    for (std::size_t unit = 0; unit < plan->units.size(); ++unit)
-        (*split)([plan, keepalive, unit] { plan->units[unit](); return true; });
+    struct UnitStep final {
+        std::shared_ptr<Plan> plan;
+        std::shared_ptr<void> keepalive;
+        std::size_t unit;
+        EnqueueLoadStep enqueue;
+        bool operator()() const {
+            if (const auto wait = plan->waits.find(unit); wait != plan->waits.end() && wait->second()) {
+                enqueue(*this);
+                wait_load_worker();
+                return true;
+            }
+            plan->units[unit]();
+            return true;
+        }
+    };
+    const EnqueueLoadStep queue = *split;
+    for (std::size_t unit = 0; unit < plan->units.size(); ++unit) queue(UnitStep{plan, keepalive, unit, queue});
 }
 
 void SpacePopulation::compose_shell_pieces(ComposeContext& context, ComposeBatch& batch,
@@ -941,7 +1015,7 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
     auto& bind_poses = batch.bind_poses;
     // Model_To_Attach at the owner's Attachment_Bone in its bind pose,
     // drawn while the hardpoint's state shows it. Anything that cannot
-    // attach is listed, not guessed. [first_hardpoint, end_hardpoint) lets a live append run one hardpoint per step.
+    // attach is listed, not guessed. The range lets queued work run one hardpoint per step.
     const std::size_t last_hardpoint = std::min(end_hardpoint, decision.hardpoints.size());
     for (std::size_t hardpoint_index = first_hardpoint; hardpoint_index < last_hardpoint; ++hardpoint_index) {
         const scene::HardpointAttachment& hardpoint = decision.hardpoints[hardpoint_index];
@@ -1182,14 +1256,16 @@ void SpacePopulation::compose_draw_pieces(ComposeContext& context, ComposeBatch&
     if (!appending && options_.progress) options_.progress(decisions_.size(), decisions_.size());
 }
 
-float SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBatch& batch, sim::EntityId& next_entity) {
+bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBatch& batch, sim::EntityId& next_entity,
+                                             const double budget_ms) {
     auto& renderer = context.renderer;
     const auto& camera = context.camera;
     auto& pieces = batch.pieces;
     auto& debug_piece_range = batch.debug_piece_range;
     using Piece = ComposeBatch::Piece;
     const ViewTest view(camera);
-    float debug_farthest = 0.0F;
+    float& debug_farthest = batch.commit.farthest;
+    const auto started = std::chrono::steady_clock::now();
     // #82: a ship's pick box grows by the corners of each surface in the ship's model space.
     const auto grow_pick_bounds = [&](const std::size_t ship, const sim::math::Mat3x4& frame,
                                       const std::array<float, 3>& low, const std::array<float, 3>& high, const bool hull) {
@@ -1213,9 +1289,18 @@ float SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBa
         }
     };
     // A surface that did not upload is not drawn, but it still belongs to its unit's selection volume.
-    for (const auto& kept : batch.unuploaded_bounds) grow_pick_bounds(kept.live, kept.local, kept.minimum, kept.maximum, kept.hull);
+    if (!batch.commit.bounds_done) {
+        for (const auto& kept : batch.unuploaded_bounds) grow_pick_bounds(kept.live, kept.local, kept.minimum, kept.maximum, kept.hull);
+        batch.commit.bounds_done = true;
+    }
 
-    for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
+    for (std::size_t piece_index = batch.commit.next_piece; piece_index < pieces.size(); ++piece_index) {
+        // A budgeted commit (the initial load) hands the frame back between pieces; the pieces keep their order.
+        if (budget_ms > 0.0 && piece_index > batch.commit.next_piece
+            && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() >= budget_ms) {
+            batch.commit.next_piece = piece_index;
+            return false;
+        }
         const Piece& piece = pieces[piece_index];
         const sim::EntityId entity = next_entity++;
         const auto* owner = piece.live ? &options_.placed_ships[*piece.live] : nullptr;
@@ -1280,7 +1365,8 @@ float SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBa
                 debug_farthest = std::max(debug_farthest, distance);
         }
     }
-    return debug_farthest;
+    batch.commit.next_piece = pieces.size();
+    return true;
 }
 
 bool SpacePopulation::finish_composed_range(ComposeContext& context, bool appending, sim::AssetId next_asset,
@@ -1511,8 +1597,8 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
                 MenuTimeline::mark("attract_load_animation");
                 return true;
             });
-            // The hardpoints: one step for the load; a live append runs one step per hardpoint (a capital ship has dozens, each
-            // attached model with its surfaces) and then the closing step, so no one step holds the frame for all of them.
+            // A capital ship has dozens of hardpoints, each with its own attached surfaces.
+            // Run one hardpoint per step for both initial loads and live appends.
             const auto hardpoint_pass = [this, range, cursor, decision_index](const std::size_t first, const std::size_t end) {
                 auto& context = range->owner->context;
                 auto& batch = range->batch;
@@ -1534,13 +1620,8 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
                     debug_piece_range = std::pair{cursor->first_piece, pieces.size()};
                 MenuTimeline::mark("attract_load_hardpoints");
             };
-            enqueue([this, range, cursor, decision_index, appending, enqueue, hardpoint_pass, hardpoint_close] {
+            enqueue([this, cursor, decision_index, enqueue, hardpoint_pass, hardpoint_close] {
                 if (!cursor->drawn) return true;
-                if (!appending) {
-                    hardpoint_pass(0, static_cast<std::size_t>(-1));
-                    hardpoint_close();
-                    return true;
-                }
                 const std::size_t count = decisions_[decision_index].hardpoints.size();
                 for (std::size_t index = 0; index < count; ++index)
                     enqueue([hardpoint_pass, index] { hardpoint_pass(index, index + 1); return true; });
@@ -1560,33 +1641,53 @@ bool SpacePopulation::enqueue_compose_range(std::shared_ptr<ComposeOwner> owner,
             MenuTimeline::mark("attract_load_draw_pieces");
             return true;
         });
-        enqueue([this, range, first_entity_id, appending] {
-            auto& context = range->owner->context;
-            auto& batch = range->batch;
-            // An append takes its entity ids and piece range now, after any proxy copies appended while it composed.
-            if (appending) {
-                range->append.first_piece = pieces_.size();
-                range->append.first_clip = live_clip_instances_.size();
+        // The commit of the composed pieces: the initial load does it in slices of a few milliseconds (one load step
+        // each, run again until every piece is committed); a live append commits in one step as before.
+        struct CommitStep final {
+            SpacePopulation* self;
+            std::shared_ptr<Range> range;
+            sim::EntityId first_entity_id;
+            bool appending;
+            EnqueueLoadStep enqueue;
+            bool operator()() const {
+                auto& context = range->owner->context;
+                auto& batch = range->batch;
+                if (!batch.commit.entity) {
+                    // An append takes its entity ids and piece range now, after any proxy copies appended while it composed.
+                    if (appending) {
+                        range->append.first_piece = self->pieces_.size();
+                        range->append.first_clip = self->live_clip_instances_.size();
+                    }
+                    batch.commit.entity = appending ? std::max(self->first_entity, self->next_arrival_piece_)
+                                                    : std::max(self->first_entity, first_entity_id);
+                }
+                sim::EntityId next_entity = *batch.commit.entity;
+                bool committed = false;
+                {
+                    core::load_profile::Scope scope(core::load_profile::Phase::compose_commit);
+                    committed = self->commit_composed_pieces(context, batch, next_entity, appending ? 0.0 : commit_slice_ms);
+                }
+                batch.commit.entity = next_entity;
+                if (!committed) {
+                    enqueue(*this); // the pump's own budget decides whether the next slice runs in this frame
+                    return true;
+                }
+                const float debug_farthest = batch.commit.farthest;
+                core::load_profile::Scope scope(core::load_profile::Phase::compose_finish);
+                if (appending) {
+                    batch.textures.set_prefetch(nullptr);
+                    return self->finish_composed_range(context, true, batch.next_asset, next_entity, range->receiving_before,
+                        range->variant_failures_before, debug_farthest, range->append.first_piece, range->append.first_clip);
+                }
+                report_compose_textures(batch.textures.stats());
+                report_compose_models(context.cache.model_stats(), self->options_.release_compose_pins);
+                const bool ready = self->finish_composed_range(context, false, batch.next_asset, next_entity,
+                    range->receiving_before, range->variant_failures_before, debug_farthest);
+                if (ready) MenuTimeline::mark("attract_load_population_committed");
+                return ready;
             }
-            sim::EntityId next_entity = appending ? std::max(first_entity, next_arrival_piece_) : std::max(first_entity, first_entity_id);
-            float debug_farthest = 0.0F;
-            {
-                core::load_profile::Scope scope(core::load_profile::Phase::compose_commit);
-                debug_farthest = commit_composed_pieces(context, batch, next_entity);
-            }
-            core::load_profile::Scope scope(core::load_profile::Phase::compose_finish);
-            if (appending) {
-                batch.textures.set_prefetch(nullptr);
-                return finish_composed_range(context, true, batch.next_asset, next_entity, range->receiving_before,
-                    range->variant_failures_before, debug_farthest, range->append.first_piece, range->append.first_clip);
-            }
-            report_compose_textures(batch.textures.stats());
-            report_compose_models(context.cache.model_stats(), options_.release_compose_pins);
-            const bool ready = finish_composed_range(context, false, batch.next_asset, next_entity,
-                range->receiving_before, range->variant_failures_before, debug_farthest);
-            if (ready) MenuTimeline::mark("attract_load_population_committed");
-            return ready;
-        });
+        };
+        enqueue(CommitStep{this, range, first_entity_id, appending, enqueue});
         return true;
     });
     return true;
@@ -1631,11 +1732,11 @@ bool SpacePopulation::compose_range(ComposeContext& context, const std::size_t f
     }
     auto& next_asset = batch.next_asset;
     sim::EntityId next_entity = std::max(first_entity, first_entity_id);
-    float debug_farthest = 0.0F;
     {
         core::load_profile::Scope scope(core::load_profile::Phase::compose_commit);
-        debug_farthest = commit_composed_pieces(context, batch, next_entity);
+        static_cast<void>(commit_composed_pieces(context, batch, next_entity));
     }
+    const float debug_farthest = batch.commit.farthest;
     core::load_profile::Scope scope(core::load_profile::Phase::compose_finish);
     if (!appending) {
         report_compose_textures(batch.textures.stats());

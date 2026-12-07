@@ -93,6 +93,11 @@ void dynamic_draws() {
     check(!invalid && !output.valid && invalid.error().column == 97U, "state-domain refusal retains original location and invalidates output");
     const auto missing = eval::update(prepared.value(), {}, output);
     check(!missing && missing.error().code == eval::diagnostic_codes::missing_input && !output.valid, "missing engine input explicitly refuses");
+    check(!missing && missing.error().message == "required engine input is absent: TIME, DISTANCE_FADE_VALS, FOG_VALS; explicit fallback required",
+        "the refusal names every absent engine input in first-use order");
+    const auto partial = eval::update(prepared.value(), {parameters, std::span(engine).first(1U)}, output);
+    check(!partial && partial.error().message == "required engine input is absent: DISTANCE_FADE_VALS, FOG_VALS; explicit fallback required",
+        "an engine input the caller supplies is not named");
     const std::array duplicate{parameters[0], parameters[0]};
     check(!eval::update(prepared.value(), {duplicate, engine}, output), "duplicate inputs refuse");
 }
@@ -199,6 +204,8 @@ void state_only_engine_parameter() {
     const auto missing = eval::update(prepared.value(), {}, output);
     check(!missing && missing.error().code == eval::diagnostic_codes::missing_input && !output.valid,
         "state/alias semantic never substitutes its default for absent engine input");
+    check(!missing && missing.error().message == "required engine input is absent: TIME; explicit fallback required",
+        "the refusal names the absent engine input once even when a uniform alias and a state both reach it");
     f.effect.types[0].semantic = "SHADOW_EXTRUSION_DISTANCE";
     check(!eval::prepare(f.effect, f.program, normalized.value()), "an engine semantic the original binds but this renderer lacks refuses rather than freezing a default");
     // A semantic outside the original's engine table is never bound by it: the parameter is a plain one with its own default.

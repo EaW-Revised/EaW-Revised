@@ -43,16 +43,17 @@ struct PreparedSkirmish {
     std::string& failure, const std::string& map,
     bool use_model_facts, // required: false for every multiplayer entry (the model facts store is neither read nor written)
     const std::set<std::string>& additional_types = {},
-    scene::ModelPrefetch* prefetch = nullptr, // prefetch: decode-ahead for the unit models, attract load only
-    const std::atomic<bool>* cancel = nullptr); // cancel: the attract worker's stop flag (the load fails as cancelled)
+    scene::ModelPrefetch* prefetch = nullptr, // decode-ahead for unit models
+    const std::atomic<bool>* cancel = nullptr); // worker stop flag (the load fails as cancelled)
 using skirmish::missing_start_types;
 [[nodiscard]] core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture&, const vfs::Vfs&, const data::Catalog&,
-    bool use_model_facts); // required, as for load_start_tables
+    bool use_model_facts, scene::ModelPrefetch* prefetch = nullptr, const std::atomic<bool>* cancel = nullptr);
 // The same preparation from unit tables and a data identity the caller already built: the tables are the default (pinned
 // M2) closure of `fixture.map`, `identity` is read_data_identity of the same Vfs. Reloads the tables only for the
 // starting types they lack.
 [[nodiscard]] core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture&, const vfs::Vfs&, const data::Catalog&,
-    units::UnitTables tables, const skirmish::DataIdentity& identity, bool use_model_facts);
+    units::UnitTables tables, const skirmish::DataIdentity& identity, bool use_model_facts,
+    scene::ModelPrefetch* prefetch = nullptr, const std::atomic<bool>* cancel = nullptr);
 [[nodiscard]] core::Result<PreparedSkirmish> prepare_skirmish(const skirmish::Fixture&, units::UnitTables, skirmish::StartInputs);
 // A saved skirmish battle prepared once: the recorded fixture and its tables, inputs and start. The viewer's queue step
 // validates it, then hands it to the battle's first load stage, which takes it instead of building all of it again. The

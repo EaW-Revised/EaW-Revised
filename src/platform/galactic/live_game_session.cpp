@@ -63,6 +63,7 @@
 #include <deque>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <thread>
 #include <stdexcept>
 #include <utility>
@@ -262,7 +263,7 @@ std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame& frame, galac
     sim::EntityId conflict, galactic::BattleJoinSide side) {
     if (side == galactic::BattleJoinSide::pending) return std::nullopt;
     const auto& join = frame.battle_join;
-    if (!frame.latest || !join || join->resolved || join->conflict != conflict
+    if (!frame.latest || !join || join->conflict != conflict
         || std::find(join->pending.begin(), join->pending.end(), seat) == join->pending.end()) return std::nullopt;
     const auto seats = frame.latest->seats();
     const auto issuer = std::find_if(seats.begin(), seats.end(), [&](const auto& row) { return row.seat_id == seat; });
@@ -479,8 +480,11 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::from_p
         return campaign::configure_live_campaign_conflicts(game, *filesystem, *catalog, *data, *types, *plan, space, resolver_inputs);
     };
     configuration->presentation = [space](const auto& conflict) {
+        std::optional<gc_profile::Scope> phase; // #9742: diagnostic counters only
+        phase.emplace(gc_profile::Phase::pres_content);
         auto content = space->content(conflict);
         if (!content) return core::Result<std::shared_ptr<const PreparedCampaignBattle>>::failure(content.error());
+        phase.emplace(gc_profile::Phase::pres_scene);
         return space->presentation(conflict, content.value());
     };
     configuration->loading_descriptor = [plan = std::make_shared<campaign::CampaignSetupPlan>(plan),
@@ -953,8 +957,12 @@ public:
         auto join = std::make_shared<LiveBattleJoin>();
         join->conflict = battle.conflict; join->first_player = battle.first_player; join->second_player = battle.second_player;
         join->started_tick = battle.started_tick; join->deadline_tick = battle.deadline_tick; join->resolved = battle.resolved;
-        if (!battle.resolved) for (const auto& row : battle.joins) {
-            if (row.side != galactic::BattleJoinSide::pending) continue;
+        // The seats whose choice is still open: a legacy row until it chose (#8821), a seat that stays out or spectates until
+        // the battle starts (#9635). A seat that joined a side is decided for good and listed nowhere.
+        for (const auto& row : battle.joins) {
+            const bool open = !(battle.resolved && battle.ready_resolved) && (row.side == galactic::BattleJoinSide::pending
+                    || row.side == galactic::BattleJoinSide::stay_out || row.side == galactic::BattleJoinSide::spectate);
+            if (!open) continue;
             const auto seat = std::find_if(session_->galaxy().seats().begin(), session_->galaxy().seats().end(),
                 [&](const auto& value) { return value.seat_id == row.seat; });
             if (seat != session_->galaxy().seats().end() && seat->active) join->pending.push_back(row.seat);
@@ -1534,7 +1542,10 @@ public:
             published_load_note_count_ = note_count;
         }
         if (session_->debug_used().used()) debug_used_.store(true, std::memory_order_relaxed);
-        capture_saves(stepped.value(), orders, commands);
+        {
+            const gc_profile::Scope capture_scope(gc_profile::Phase::pub_capture_saves); // #9742: diagnostic counters only
+            capture_saves(stepped.value(), orders, commands);
+        }
         hashes_.push_back(std::move(stepped.value().state_hash));
         const auto previous_result = frame_.result;
         const auto previous_result_context = frame_.result_conflict;
@@ -1592,8 +1603,15 @@ public:
             choice_responses.push_back({response.conflict, 0, response.seat, response.refusal});
         if (auto pending = session_->pending_conflict_view())
             frame_.pending_conflict = std::make_shared<const campaign::PendingConflictView>(std::move(*pending));
-        publish_view_frames(&staged_views);
-        publish_battle_frame(stepped);
+        {
+            const gc_profile::Scope views_scope(gc_profile::Phase::pub_views);
+            publish_view_frames(&staged_views);
+        }
+        {
+            const gc_profile::Scope battle_scope(gc_profile::Phase::pub_battle_frame);
+            publish_battle_frame(stepped);
+        }
+        const gc_profile::Scope preparation_scope(gc_profile::Phase::pub_preparation);
         publish_preparation(&lock);
     }
 
@@ -1790,6 +1808,7 @@ public:
         const auto build = core::build_identity();
         saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
             std::vector<std::uint8_t>(build.begin(), build.end())});
+        if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
         return saved;
     }
 
@@ -1845,6 +1864,7 @@ public:
             static_cast<std::uint16_t>(checkpoint::SectionId::presentation_hints), 1, false, request.presentation_hints});
         if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
             container.value().sections.push_back(save_detail::encode_campaign(*identity));
+        if (auto seating = save_detail::seating_section(options_.saves)) container.value().sections.push_back(std::move(*seating));
         outcome.phase = LiveSavePhase::captured;
         settle_times(true);
         disk_saves_.push_back({token, std::move(request), std::move(container).value(), times}); disk_wake_.notify_one();
@@ -1883,8 +1903,11 @@ public:
                 if (!prepared) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = prepared.error(); continue; }
                 windows.emplace(std::move(prepared).value());
             }
+            std::optional<gc_profile::Scope> sections_scope;
+            sections_scope.emplace(gc_profile::Phase::pub_save_sections);
             auto saved = checkpoint::capture_save_sections(*session_, identities, request.presentation_hints, mounted,
                 windows ? std::span<galactic::ReplayCommandWindow>(*windows) : std::span<galactic::ReplayCommandWindow>{});
+            sections_scope.reset();
             if (!saved) { outcome.phase = LiveSavePhase::failed; outcome.diagnostic = saved.error(); continue; }
             if (windows) {
                 auto encoded = save_detail::input_section_from(*windows, true);
@@ -1898,6 +1921,7 @@ public:
             const auto build = core::build_identity();
             saved.value().sections.push_back({static_cast<std::uint16_t>(checkpoint::SectionId::build_identity), 1, false,
                 std::vector<std::uint8_t>(build.begin(), build.end())});
+            if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
             outcome.phase = LiveSavePhase::captured;
             disk_saves_.push_back({token, std::move(request), std::move(saved).value()});
             disk_wake_.notify_one();
@@ -2706,7 +2730,7 @@ private:
     }
 };
 
-std::shared_ptr<TacticalFeed> LiveGameSession::battle_feed(sim::EntityId conflict, galactic::SeatId seat, const bool watching) {
+std::shared_ptr<TacticalFeed> LiveGameSession::battle_feed(sim::EntityId conflict, galactic::SeatId seat) {
     const std::lock_guard lock(impl_->mutex_);
     const auto record = impl_->frame_.conflict;
     if (!record || record->id != conflict) return {};
@@ -2716,13 +2740,13 @@ std::shared_ptr<TacticalFeed> LiveGameSession::battle_feed(sim::EntityId conflic
         const auto& frame = impl_->frame_;
         if (!frame.latest) return {};
         const auto& control = frame.latest->seat_control();
-        if (!watching || !control || !control->battle || !control->battle->resolved || !control->battle->first_player ||
+        if (!control || !control->battle || !control->battle->resolved || !control->battle->ready_resolved || !control->battle->first_player ||
             control->battle->conflict != conflict ||
             std::none_of(frame.latest->seats().begin(), frame.latest->seats().end(), [&](const auto& row) {
                 return row.seat_id == seat && row.active && row.kind == sim::SeatKind::human;
             }) ||
             !std::any_of(control->battle->joins.begin(), control->battle->joins.end(), [&](const auto& row) {
-                return row.seat == seat && row.side == galactic::BattleJoinSide::stay_out;
+                return row.seat == seat && row.side == galactic::BattleJoinSide::spectate;
             })) return {};
         return std::make_shared<Impl::Feed>(impl_, record, seat, 0, control->battle->first_player);
     }

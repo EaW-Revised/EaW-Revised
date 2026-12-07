@@ -86,6 +86,18 @@ constexpr auto semantics = std::to_array<Semantic>({
     {"WIND_BEND_VECTOR", EngineInput::wind_bend, UpdateDomain::scene, 1U, 4U, 1U},
     {"WIND_GRASS_PARAMS", EngineInput::wind_grass, UpdateDomain::scene, 1U, 4U, 1U},
 });
+} // namespace
+std::string_view engine_input_name(const EngineInput input) noexcept {
+    switch (input) {
+    case EngineInput::sky_texture: return "SKY_CUBE_TEXTURE";
+    case EngineInput::fog_texture: return "FOW_TEXTURE";
+    case EngineInput::cloud_texture: return "CLOUD_TEXTURE";
+    default: break;
+    }
+    for (const auto& item : semantics) if (item.input == input) return item.name;
+    return "UNNAMED_INPUT";
+}
+namespace {
 
 bool material_semantic(std::string_view semantic) {
     return core::iequals(semantic, "MaterialDiffuse") || core::iequals(semantic, "MaterialSpecular") || core::iequals(semantic, "Power");

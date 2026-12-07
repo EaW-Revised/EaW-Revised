@@ -164,12 +164,12 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             && anchor->name != "attack_button_single") continue;
         const auto blend = presentation::ui::shell_blend(anchor->shader);
         if (!anchor->visible || !blend || anchor->base_texture.empty() || anchor->triangles.empty()) continue;
-        shell_look.meshes.push_back({anchor->name, *blend, anchor->base_texture, anchor->z_min, anchor->triangles, {}});
+        shell_look.meshes.push_back({anchor->name, *blend, anchor->base_texture, anchor->z_min, anchor->triangles, {}, presentation::ui::shell_uv_scroll(*anchor)});
     }
     std::stable_sort(shell_look.meshes.begin(), shell_look.meshes.end(), [](const auto& left, const auto& right) { return left.z < right.z; });
     for (const auto& mesh : shell_look.meshes) {
         // The caller shares shell resolution, placeholder and unresolved-texture notes.
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
     }
     // GHUD-S75: the alert caller supplies half the UI camera height, moving
     // the authored centre origin to the top of the viewport. Manual_Offset
@@ -205,7 +205,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                 // Match the tactical Gift control: the input owner carries a
                 // stateful push-button face from the active mod's kit.
                 button->set_kit_face(memnew(EawrUiButton));
-                button->set_kit_text(String::utf8(text(join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT").c_str()));
+                button->set_kit_text(String::utf8(text(join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT").c_str()));
             }
             // The accepted-choice callback owns click feedback; hover still
             // uses this component's authored event.
@@ -233,7 +233,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                     }
                 }
             }
-            button->set_meta("battle_caption", String::utf8(text(extra ? (join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
+            button->set_meta("battle_caption", String::utf8(text(extra ? (join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
             add(id, *anchor, button, "button");
             if (extra) button->set_name(join ? "stay_out" : "pending_retreat");
             if (extra) continue; // the kit face owns the Push_Button caption
@@ -259,7 +259,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             look->origin.y + look->text_offset.y, placement);
         label->set_meta("battle_text_anchor", Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
         if (!title) {
-            const String caption = String::utf8(text(extra ? (join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
+            const String caption = String::utf8(text(extra ? (join ? "TEXT_EAWR_STAY_OUT" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
             label->set_text(caption); label->set_meta("battle_caption", caption);
             const float width = label->get_minimum_size().x;
             const float shift = alignment == HORIZONTAL_ALIGNMENT_LEFT ? 0.0F

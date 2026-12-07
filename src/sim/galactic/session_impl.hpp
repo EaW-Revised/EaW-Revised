@@ -215,6 +215,16 @@ public:
     void execute_sabotage(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     // WGP-204: the acting owner's faction cue for an ability result, delivered to a local human owner only.
     void voice_ability_result(GalacticFeedbackNotice::Kind, PlayerId owner, PlanetId planet, std::size_t preceding_events);
+    // WGUI-187-S8 (legacy #9823): queue one advisor line for each human observer that `recipient` selects (a player id, or 0 for
+    // every human observer). Presentation only: the notice is never saved, hashed or replayed.
+    void advise(const GalacticFeedbackNotice& notice, PlayerId recipient, std::size_t preceding_events);
+    // A generic hero auto-captured by the planet: the acting owner is told it failed, the planet's target-allegiance player that it was
+    // prevented, each in that player's colour. The begun action of a hero (siphon, corruption, removal) tells the acting owner,
+    // in the colour of the planet's current owner.
+    // `prevented_for` names the player told it was prevented (a neutralization: the victim's owner); 0 is the planet's target-allegiance player.
+    void advise_vigilance(AbilityKind kind, PlayerId actor_owner, PlanetId planet, std::size_t preceding_events, PlayerId prevented_for = 0);
+    void advise_planet_action(GalacticFeedbackNotice::Advisor advisor, AbilityKind kind, PlayerId actor_owner, PlanetId planet,
+        std::size_t preceding_events);
     void prepare_neutralization(const GameCommand&, const CensusObject&, std::uint64_t, std::vector<GalacticEvent>&);
     void execute_neutralization(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     void prepare_theft(const GameCommand&, const CensusObject&, const GalacticAbilityProfile&, std::uint64_t, std::vector<GalacticEvent>&);

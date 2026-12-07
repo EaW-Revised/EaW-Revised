@@ -24,6 +24,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -1407,6 +1408,80 @@ void loopback_refused_join_then_rehost(const std::string& certificate, const std
     expect(list_ok("The host lists after leaving").rooms.empty(), "The left room is gone from the listing");
 }
 
+// #9812: a listing page that does not decode fails that refresh only. A scripted relay answers every directory_list with the
+// next prepared frame; the client must not latch the source, must not retry on its own, and must recover on the next refresh.
+struct ScriptedLister {
+    std::deque<Bytes> pages;
+    std::atomic<unsigned> opens{}, lists{};
+    std::mutex mutex;
+    std::jthread worker;
+    NetworkIntroductionOptions client;
+    ScriptedLister(const std::string& certificate, const std::string& key) {
+        auto context = require(server_context(certificate, key));
+        const auto opened = eawr::net::socket::listen("127.0.0.1", 0);
+        expect(opened.handle != eawr::net::socket::invalid, "The scripted relay listens");
+        client.address = "127.0.0.1"; client.port = opened.port; client.certificate_name = "localhost";
+        client.ca_file = certificate; client.timeout = 3s;
+        worker = std::jthread([this, context, listener = opened.handle](std::stop_token stop) {
+            std::vector<std::unique_ptr<TlsStream>> streams;
+            while (!stop.stop_requested()) {
+                if (const auto handle = eawr::net::socket::accept(listener); handle != eawr::net::socket::invalid)
+                    streams.push_back(std::make_unique<TlsStream>(context, handle, true, "", "", 1 << 20, 64));
+                for (auto& stream : streams) {
+                    stream->pump();
+                    while (auto request = stream->receive()) {
+                        if (request->size() < 2) continue;
+                        if ((*request)[1] == static_cast<std::uint8_t>(Kind::directory_open)) {
+                            Reader reader{std::span(*request).subspan(2)}; auto principal = reader.string(32);
+                            if (principal.empty()) principal = require(random_code());
+                            auto reply = message(Kind::directory_opened); string(reply, principal); stream->queue(std::move(reply)); ++opens;
+                        } else if ((*request)[1] == static_cast<std::uint8_t>(Kind::directory_list)) {
+                            std::lock_guard lock(mutex); ++lists;
+                            if (!pages.empty()) { stream->queue(std::move(pages.front())); pages.pop_front(); }
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            eawr::net::socket::close(listener);
+        });
+    }
+    ~ScriptedLister() { worker.request_stop(); worker.join(); }
+    void script(Bytes page) { std::lock_guard lock(mutex); pages.push_back(std::move(page)); }
+};
+Bytes good_page(const std::string& room) {
+    auto page = message(Kind::directory_page); string(page, ""); u32(page, 1); string(page, room); metadata(page, info(4)); u32(page, 0); return page;
+}
+void loopback_malformed_page_then_good(const std::string& certificate, const std::string& key) {
+    ScriptedLister relay(certificate, key);
+    NetworkOnlineLobby lobby(relay.client);
+    const auto room = require(random_code());
+    // Three different shapes of a bad page: a row count with no rows, a frame of another kind, an oversized count.
+    auto truncated = message(Kind::directory_page); string(truncated, ""); u32(truncated, 1);
+    auto wrong_kind = message(Kind::directory_published);
+    auto oversized = message(Kind::directory_page); string(oversized, ""); u32(oversized, 51);
+    for (auto& bad : {truncated, wrong_kind, oversized}) relay.script(bad);
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto page = lobby.list();
+        expect(!page && page.error().code == "EAWR-NET-1540", "A malformed page is refused with the malformed-input code");
+    }
+    // One request per refresh: the client neither retried the bad page nor spun on it.
+    std::this_thread::sleep_for(100ms);
+    expect(relay.lists == 3, "Each refresh sent exactly one list request");
+    expect(relay.opens == 3, "Each refresh after a bad page reconnects once");
+    relay.script(good_page(room));
+    const auto recovered = require(lobby.list());
+    expect(recovered.rooms.size() == 1 && recovered.rooms[0].room == room, "The next refresh lists the room again");
+    expect(relay.lists == 4 && relay.opens == 4, "The recovery used one more request on one fresh connection");
+    // A page that decodes keeps its connection: the following refresh needs no new connection.
+    relay.script(good_page(room));
+    expect(require(lobby.list()).rooms.size() == 1 && relay.opens == 4 && relay.lists == 5, "A good page keeps the connection");
+    // The failure is not remembered: another bad page and another good page behave the same way.
+    relay.script(truncated); relay.script(good_page(room));
+    expect(!lobby.list(), "A later bad page is refused again");
+    expect(require(lobby.list()).rooms.size() == 1, "And the refresh after it lists again");
+}
+
 int main(int argc, char** argv) {
     try {
         expect(argc == 2, "Artifact directory argument");
@@ -1431,6 +1506,7 @@ int main(int argc, char** argv) {
         run("loopback_budgets", [&] { loopback_budgets(cert, key); });
         run("loopback_overflow", [&] { loopback_overflow(cert, key); });
         run("loopback_end", [&] { loopback_end(cert, key); });
+        run("loopback_malformed_page_then_good", [&] { loopback_malformed_page_then_good(cert, key); });
         std::filesystem::remove_all(directory);
         std::cout << "Room scope contracts passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

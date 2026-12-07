@@ -79,7 +79,7 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         prompt, capture = self.capture("battle-join")
         left, right, spectate = (self.control(prompt, name) for name in ("fight", "auto", "stay_out"))
         self.assertTrue(spectate["visible"])
-        self.assertEqual(spectate["text"], "Spectate")
+        self.assertEqual(spectate["text"], "Don't get involved")
         lx, ly, lw, lh = left["rect"]
         rx, ry, rw, rh = right["rect"]
         sx, sy, sw, sh = spectate["rect"]
@@ -90,6 +90,55 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         self.assertTrue(capture.is_file())
         clicked = self.click("battle-join", spectate)
         self.assertEqual(clicked["battle_dialog"]["choices"], 1)
+
+    def test_the_button_follows_the_chosen_state(self):
+        # #9635: staying out is the default state and says so; the seat that chose to watch reads "Spectating" on the same button.
+        staying, _ = self.capture("battle-join")
+        watching, capture = self.capture("battle-join-spectating")
+        out, spectating = self.control(staying, "stay_out"), self.control(watching, "stay_out")
+        self.assertEqual(out["text"], "Don't get involved")
+        self.assertEqual(spectating["text"], "Spectating")
+        self.assertTrue(spectating["visible"])
+        self.assertEqual(out["rect"], spectating["rect"])
+        self.assertTrue(capture.is_file())
+        clicked = self.click("battle-join-spectating", spectating)
+        self.assertEqual(clicked["battle_dialog"]["choices"], 1)
+
+    def test_stay_out_button_states_at_16_9_and_21_9(self):
+        # #9635 four-state pictures: default, hover, pressed, and the disabled press (error) of both states of the button,
+        # in a real 1600x900 (16:9) and a real 1680x720 (21:9) window.
+        from PIL import Image
+        for fixture in ("battle-join", "battle-join-spectating"):
+            for resolution in ((1600, 900), (1680, 720)):
+                for disabled in (False, True):
+                    with self.subTest(fixture=fixture, resolution=resolution, disabled=disabled):
+                        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-stayout-%s-%sx%s-" % (fixture, *resolution)))
+                        driver, report = directory / "driver.gd", directory / "report.json"
+                        driver.write_text(STATE_DRIVER % ("true" if disabled else "false", json.dumps(str(directory).replace("\\", "/")),
+                                                          json.dumps(str(directory).replace("\\", "/")), json.dumps(str(directory).replace("\\", "/"))),
+                                          encoding="utf-8")
+                        command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%sx%s" % resolution,
+                                   "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
+                                   "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture",
+                                   fixture + ("-disabled" if disabled else ""),
+                                   "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes",
+                                   "--eawr-report", str(report)]
+                        result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300)
+                        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        dialog = json.loads(report.read_text(encoding="utf-8"))["battle_dialog"]
+                        button = next(row for row in dialog["controls"] if row["name"] == "stay_out")
+                        self.assertTrue(button["visible"])
+                        self.assertEqual(button["text"], "Spectating" if "spectating" in fixture else "Don't get involved")
+                        x, y, width, height = button["rect"]
+                        self.assertLessEqual(x + width, resolution[0])
+                        self.assertLessEqual(y + height, resolution[1])
+                        if disabled:
+                            self.assertGreater(dialog["dead_presses"], 0)
+                        for state in (("disabled", "error") if disabled else ("normal", "hover", "pressed")):
+                            with Image.open(directory / (state + ".png")) as image:
+                                self.assertEqual(image.size, resolution)
+                        print("Stay-out state captures:", fixture, resolution, directory)
 
     def test_pending_retreat_states_at_both_aspects(self):
         from PIL import Image
@@ -219,7 +268,7 @@ func _process(delta):
                                 else:
                                     self.assertIsNotNone(normal_button)
                                     self.assertIsNotNone(ImageChops.difference(normal_button, crop).getbbox(),
-                                                         "Spectate normal and disabled states must look different")
+                                                         "The stay-out button's normal and disabled states must look different")
                     print("Spectate state captures:", directory)
 
     def click(self, fixture, row, retry=False, wheel=False, before=None, resize=None, overlap=False):

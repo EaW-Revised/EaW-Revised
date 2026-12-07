@@ -112,6 +112,101 @@ void asset_name_contracts() {
         }) && splash_winner == "base", "a rejected higher-layer splash falls back to a lower layer");
     expect(!eawr::presentation::ui::select_startup_splash(splash_layers, "absent.tga", splash_probe),
         "missing startup splash leaves the neutral background");
+    // #6181: the same selection on a real mount, so the layer order comes from Vfs::layer_ids(), not from a hand-made
+    // list. Retail rule ML-02 (debug build EML-01/02): roots are tried in registered order and the first root holding
+    // the file wins, so a mod (supplied first) beats the stock layers for the same splash name.
+    {
+        TempTree layered;
+        const auto put = [&](const char* layer, const char* file) {
+            const auto path = layered.root / layer / "art/textures" / file;
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream(path, std::ios::binary) << layer;
+        };
+        put("mod", "splash.dds");
+        put("expansion", "splash.tga");
+        put("base", "splash.tga");
+        put("base", "only_base.tga");
+        put("expansion", "both_layers.tga");
+        put("mod", "both_layers.tga");
+        const std::array specs{eawr::vfs::MountSpec{"mod", layered.root / "mod", "data", {}},
+                               eawr::vfs::MountSpec{"expansion", layered.root / "expansion", "data", {}},
+                               eawr::vfs::MountSpec{"base", layered.root / "base", "data", {}}};
+        auto mounted = eawr::vfs::Vfs::mount(specs);
+        expect(bool(mounted), "layered splash fixture mounts");
+        if (mounted) {
+            const auto& filesystem = mounted.value();
+            const auto ids = filesystem.layer_ids();
+            expect(ids.size() == 3 && ids[0] == "mod" && ids[1] == "expansion" && ids[2] == "base",
+                "layer_ids() lists the mounted layers highest precedence first");
+            const auto pick = [&](std::string_view name) {
+                std::string winner, file;
+                static_cast<void>(eawr::presentation::ui::select_startup_splash(filesystem.layer_ids(), name,
+                    [&](const std::string& layer, const std::string& path) {
+                        auto records = filesystem.candidates(path);
+                        if (!records) return false;
+                        for (const auto& record : records.value()) {
+                            if (record.layer_id != layer) continue;
+                            winner = layer;
+                            file = record.canonical_path;
+                            return true;
+                        }
+                        return false;
+                    }));
+                return std::pair{winner, file};
+            };
+            expect(pick("Splash.TGA") == std::pair<std::string, std::string>{"mod", "data/art/textures/splash.dds"},
+                "a mod's splash.dds beats the stock splash.tga on a real mount");
+            expect(pick("both_layers.tga").first == "mod", "the same name in a mod and a stock layer resolves to the mod");
+            expect(pick("only_base.tga").first == "base", "a name only the stock layer ships still resolves");
+            expect(pick("absent.tga").first.empty(), "a name no layer ships resolves to nothing");
+        }
+    }
+    // #6181: the cache-warming hint finds the same file the mount will pick, from loose files alone, before any mount.
+    {
+        const std::string constants = "<GameConstants><!-- <Localized_Splash_Screen>ENGLISH, commented.tga</Localized_Splash_Screen> -->"
+            "<Localized_Splash_Screen> GERMAN,\tdeutsch.tga </Localized_Splash_Screen>"
+            "<localized_splash_screen> ENGLISH, \tFirst.TGA </localized_splash_screen>"
+            "<Localized_Splash_Screen>ENGLISH, Mod_Splash.tga</Localized_Splash_Screen>"
+            "<Localized_UK_English_Splash_Screen> uk_only.dds </Localized_UK_English_Splash_Screen></GameConstants>";
+        using eawr::presentation::ui::startup_splash_name_in_text;
+        expect(startup_splash_name_in_text(constants, "ENGLISH", false) == "Mod_Splash.tga"
+            && startup_splash_name_in_text(constants, "GERMAN", false) == "deutsch.tga"
+            && startup_splash_name_in_text(constants, "ENGLISH", true) == "uk_only.dds"
+            && startup_splash_name_in_text(constants, "FRENCH", false).empty()
+            && startup_splash_name_in_text("<GameConstants><Localized_Splash_Screen>ENGLISH, cut", "ENGLISH", false).empty(),
+            "the text scan reads the splash entry like the XML reader: last match wins, comments and cut-off text are skipped");
+        TempTree loose;
+        const auto write = [&](const char* file, const char* text) {
+            const auto path = loose.root / file;
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream(path, std::ios::binary) << text;
+        };
+        write("mod/XML/GameConstants.xml", "<GameConstants><Localized_Splash_Screen>ENGLISH, Mod_Splash.tga</Localized_Splash_Screen></GameConstants>");
+        write("mod/Art/Textures/MOD_SPLASH.TGA", "mod picture");
+        write("base/xml/gameconstants.xml", "<GameConstants><Localized_Splash_Screen>ENGLISH, Splash.TGA</Localized_Splash_Screen></GameConstants>");
+        write("base/art/textures/splash.tga", "stock picture");
+        const std::vector<eawr::vfs::MountSpec> layers{{"mod", loose.root / "mod", "data", {}}, {"base", loose.root / "base", "data", {}}};
+        using eawr::presentation::ui::startup_splash_loose_hint;
+        const auto hint = startup_splash_loose_hint(layers, "ENGLISH", false);
+        expect(hint && hint->layer == 0 && hint->logical_path == "data/art/textures/mod_splash.tga"
+            && eawr::vfs::prefetch_loose_file(layers[hint->layer], hint->logical_path) == 11,
+            "the hint is the mod's loose splash (found case-insensitively); prefetching it reads all of it");
+        expect(eawr::vfs::loose_file_size(layers[0], "data/art/textures/mod_splash.tga") == std::optional<std::uint64_t>{11}
+            && !eawr::vfs::loose_file_size(layers[0], "art/textures/mod_splash.tga")
+            && eawr::vfs::read_loose_text(layers[1], "data/xml/gameconstants.xml", 12) == std::optional<std::string>{"<GameConstan"},
+            "loose lookups keep the layer's logical prefix, are case-insensitive and honour the byte limit");
+        std::filesystem::remove(loose.root / "mod/Art/Textures/MOD_SPLASH.TGA");
+        expect(!startup_splash_loose_hint(layers, "ENGLISH", false),
+            "a name no layer ships loose gives no hint (the mod names Mod_Splash.tga, the stock layer ships splash.tga)");
+        const std::vector<eawr::vfs::MountSpec> stock_only{{"base", loose.root / "base", "data", {}}};
+        const auto stock = startup_splash_loose_hint(stock_only, "ENGLISH", false);
+        expect(stock && stock->layer == 0 && stock->logical_path == "data/art/textures/splash.tga",
+            "a stock-only chain hints the stock splash");
+        const std::vector<eawr::vfs::MountSpec> absent{{"mod", loose.root / "absent", "data", {}}};
+        expect(!startup_splash_loose_hint(absent, "ENGLISH", false)
+            && eawr::vfs::prefetch_loose_file(absent[0], "data/art/textures/none.tga") == 0,
+            "no loose constants gives no hint and prefetching a missing file reads nothing");
+    }
     expect(eawr::assets::normalized_model_name(" Folder.With.Dots\\PLANET ") == "folder.with.dots/planet.alo",
         "extensionless model leaf gains ALO after folding case, separators and whitespace");
     expect(eawr::assets::normalized_model_name("Data\\Art\\Models\\PLANET.ALO") == "data/art/models/planet.alo",

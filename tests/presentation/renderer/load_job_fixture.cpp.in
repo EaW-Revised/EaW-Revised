@@ -1,16 +1,21 @@
 #include "load_job.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using eawr::presentation::godot_backend::LoadJob;
+using eawr::presentation::godot_backend::wait_load_worker;
+using eawr::presentation::godot_backend::yield_load_frame;
 
 namespace {
 void require(const bool condition, const char* message) {
@@ -97,6 +102,30 @@ int main() {
         }
         require(sliced == synchronous && slices_destroyed == 1, "sliced order differs from synchronous");
 
+        // A callback that consumes the budget ends the pump before another begins.
+        // The budget is checked between callbacks, so the callback itself remains indivisible.
+        {
+            std::vector<int> timed_trace;
+            int timed_destroyed = 0;
+            std::vector<Job::Step> timed_steps;
+            for (int index = 0; index < 3; ++index) {
+                timed_steps.push_back([index](Context& context) {
+                    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+                    while (std::chrono::steady_clock::now() < end) {}
+                    context.trace.push_back(index);
+                    return true;
+                });
+            }
+            Job timed(std::make_unique<Context>(timed_trace, timed_destroyed), std::move(timed_steps));
+            for (int frame = 0; frame < 3; ++frame) {
+                const auto status = timed.run_for(std::chrono::milliseconds(1));
+                require(timed_trace.size() == static_cast<std::size_t>(frame + 1), "budget did not yield between callbacks");
+                require((status == Job::Status::complete) == (frame == 2), "timed job completion mismatch");
+            }
+            require(timed_trace == std::vector<int>({0, 1, 2}) && timed_destroyed == 1,
+                    "timed job changed output or retained context");
+        }
+
         // Pending input starts no callback; idle frames then run the same work in the same order.
         {
             std::vector<int> deferred;
@@ -130,6 +159,98 @@ int main() {
             });
             require(observed.run_to_completion() && ordinals.size() == synchronous.size(), "observer missed a callback");
             for (std::size_t index = 0; index < ordinals.size(); ++index) require(ordinals[index] == index, "observer order");
+        }
+
+        // A step that waits on a worker queues a copy of itself and yields the frame: the pump ends after it, the copy runs
+        // before the steps queued after it (the session start and the read-ahead waits rely on this), and the work and
+        // its order are those of a job that never waited.
+        {
+            std::vector<int> waited;
+            int waited_destroyed = 0;
+            Job* waiting_job = nullptr;
+            int attempts = 0;
+            std::function<bool(Context&)> poll = [&](Context& context) {
+                if (++attempts < 3) {
+                    waiting_job->append(poll);
+                    yield_load_frame();
+                    return true;
+                }
+                context.trace.push_back(10);
+                return true;
+            };
+            Job waiting(std::make_unique<Context>(waited, waited_destroyed), {
+                poll,
+                [](Context& context) { context.trace.push_back(11); return true; },
+            });
+            waiting_job = &waiting;
+            const auto generous = std::chrono::hours(1);
+            require(waiting.run_for(generous) == Job::Status::pending && attempts == 1 && waited.empty(),
+                    "a waiting step did not end the pump");
+            require(waiting.run_for(generous) == Job::Status::pending && attempts == 2 && waited.empty(),
+                    "a waiting step was skipped or reordered");
+            require(waiting.run_for(generous) == Job::Status::complete && attempts == 3
+                    && waited == std::vector<int>({10, 11}) && waited_destroyed == 1,
+                    "a waiting step changed the order of the work");
+        }
+
+        // A step that waits for a worker (wait_load_worker) keeps being polled inside one pump while the budget lasts:
+        // a worker that finishes within the budget costs no extra frame, and a chain of such waits costs the workers'
+        // own latency. Past the budget the pump ends and the next pump resumes at the same place.
+        {
+            std::vector<int> worked;
+            int worked_destroyed = 0;
+            Job* worker_job = nullptr;
+            std::atomic<bool> worker_done{false};
+            int polls = 0;
+            std::function<bool(Context&)> poll = [&](Context& context) {
+                ++polls;
+                if (!worker_done.load()) {
+                    worker_job->append(poll);
+                    wait_load_worker();
+                    return true;
+                }
+                context.trace.push_back(20);
+                return true;
+            };
+            Job waiting(std::make_unique<Context>(worked, worked_destroyed), {
+                poll,
+                [](Context& context) { context.trace.push_back(21); return true; },
+            });
+            worker_job = &waiting;
+            std::thread worker([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                worker_done.store(true);
+            });
+            const auto started = std::chrono::steady_clock::now();
+            require(waiting.run_for(std::chrono::seconds(30)) == Job::Status::complete && polls > 1
+                        && worked == std::vector<int>({20, 21}) && worked_destroyed == 1,
+                    "a worker wait did not resume inside the same pump");
+            require(std::chrono::steady_clock::now() - started < std::chrono::seconds(10), "a worker wait was not polled promptly");
+            worker.join();
+
+            // A budget that is used up ends the pump even though the worker is not done.
+            std::vector<int> late;
+            int late_destroyed = 0;
+            Job* late_job = nullptr;
+            std::atomic<bool> late_release{false};
+            std::function<bool(Context&)> late_poll = [&](Context& context) {
+                if (!late_release.load()) {
+                    late_job->append(late_poll);
+                    wait_load_worker();
+                    return true;
+                }
+                context.trace.push_back(30);
+                return true;
+            };
+            Job stalled(std::make_unique<Context>(late, late_destroyed), {late_poll});
+            late_job = &stalled;
+            const auto before = std::chrono::steady_clock::now();
+            require(stalled.run_for(std::chrono::milliseconds(5)) == Job::Status::pending && late.empty(),
+                    "a worker wait ignored the pump budget");
+            require(std::chrono::steady_clock::now() - before < std::chrono::seconds(5), "the pump overran its budget by far");
+            late_release.store(true);
+            require(stalled.run_for(std::chrono::milliseconds(5)) == Job::Status::complete && late == std::vector<int>({30}),
+                    "the wait did not resume after the worker finished");
         }
 
         std::vector<int> nested_trace;

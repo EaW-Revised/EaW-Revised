@@ -51,7 +51,7 @@ std::optional<net::RecoveryDigest> recovery_digest(std::string_view text) {
 
 } // namespace
 
-// A seat that watches the galaxy while a battle plays is a bystander for the chat: its join row says stay_out (the
+// A seat that watches the galaxy while a battle plays is a bystander for the chat: its join row says stay_out or spectate (the
 // agreed BattleRoleChoice, the same source the viewer's battle_seat_view reads), or, once the child battle runs, no battle
 // player is bound to it (an observer row, or no row at all). Agreed data only, so every peer reaches the same answer.
 bool chat_stays_out(const campaign::GameTick& tick, const sim::SeatId seat) noexcept {
@@ -59,7 +59,7 @@ bool chat_stays_out(const campaign::GameTick& tick, const sim::SeatId seat) noex
         const auto& control = tick.galaxy->seat_control();
         if (control && control->battle)
             for (const auto& join : control->battle->joins)
-                if (join.seat == seat && join.side == sim::galactic::BattleJoinSide::stay_out) return true;
+                if (join.seat == seat && (join.side == sim::galactic::BattleJoinSide::stay_out || join.side == sim::galactic::BattleJoinSide::spectate)) return true;
     }
     if (!tick.battle) return false;
     for (const auto& row : tick.battle_seats) if (row.seat == seat) return row.player == 0;

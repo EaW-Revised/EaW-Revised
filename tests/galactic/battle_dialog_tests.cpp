@@ -21,6 +21,17 @@ int main() {
         const auto from_auto = spectate_button_rect(left, fallback, fallback, {0, 0, 80, 60}, 0);
         assert(from_auto.width == 12 && from_auto.height == 8 && from_auto.x == 32);
     }
+    // Legacy #9305, WGUI-187: the list, faction icon and graph colour is the resolver result; the name keeps the authored one.
+    {
+        const std::array<float, 3> authored{0.4F, 0.5F, 0.6F}, resolved{0.0F, 1.0F, 0.0F};
+        BattleDialogSide side;
+        side.colour = {1, 1, 1};
+        assert(side.resolved_colour() == side.colour); // no resolver colour yet: the authored colour (fixtures)
+        set_battle_side_colours(side, authored, resolved);
+        assert(side.resolved_colour() == resolved && side.colour == authored);
+        set_battle_side_colours(side, authored, std::nullopt);
+        assert(side.resolved_colour() == authored && side.colour == authored);
+    }
     BattleDialogView view; view.involved = view.choice_ready = view.auto_allowed = true;
     view.planet = "Example";
     const auto pending_text = [](std::string_view key) {
@@ -47,7 +58,10 @@ int main() {
         assert(pending_battle_title(join, join_text) == "Example: TEXT_EAWR_BATTLE_JOIN_PENDING 12");
         assert(battle_join_caption(join, 0, join_text) == "TEXT_EAWR_BATTLE_JOIN Alpha");
         assert(battle_join_caption(join, 1, join_text) == "TEXT_EAWR_BATTLE_JOIN Beta");
-        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_SPECTATE"); // the third join button (owner 12-01: "Spectate")
+        // #9635: the third join button names the seat's current state, and its tooltip what a press does from there.
+        assert(battle_stay_out_caption(join_text) == "TEXT_EAWR_STAY_OUT" && battle_stay_out_caption(join_text, false) == "TEXT_EAWR_STAY_OUT");
+        assert(battle_stay_out_caption(join_text, true) == "TEXT_EAWR_SPECTATING");
+        assert(battle_stay_out_tooltip(join_text) == "TEXT_EAWR_STAY_OUT_TIP" && battle_stay_out_tooltip(join_text, true) == "TEXT_EAWR_SPECTATING_TIP");
         assert(battle_join_enabled(join, false) && !battle_join_enabled(join, true));
         join.join_allowed = false; assert(!battle_join_enabled(join, false));
         join.join_allowed = true; join.phase = BattleDialogPhase::progress; assert(!battle_join_enabled(join, false));

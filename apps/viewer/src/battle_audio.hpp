@@ -38,6 +38,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -94,6 +95,13 @@ public:
     void prepare(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, std::string_view local_faction,
                  std::set<sim::tactical::TypeId> first_types, const EnqueueLoadStep* queue = nullptr,
                  const sim::tactical::TswSetup* tsw = nullptr);
+    // prepare() for the battle load with `queue`: the data scan (event registry, music, per-type cues, the catalog
+    // resolves behind them) runs on one worker and touches no engine object; a load step polls it and then queues the
+    // sample batches as before. The tables, combat table, setup and catalog must outlive the scan (the view's session
+    // does; release() and cancel_loading() wait for it). `fail` reports a scan that threw. Same cues, same order.
+    void prepare_async(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, std::string_view local_faction,
+                       std::set<sim::tactical::TypeId> first_types, const EnqueueLoadStep& queue,
+                       const sim::tactical::TswSetup* tsw, std::function<bool(const std::string&)> fail);
     // One presentation frame: the events of the ticks the frame reached, the gestures the player
     // made, the camera it renders and the frame's duration in seconds.
     void frame(const LiveSessionView& live, std::vector<BattleInput::Acknowledgement> acknowledgements,
@@ -321,6 +329,12 @@ private:
     void start_audio_readers(const std::set<LoadKey>& keys);
     void publish_audio(std::chrono::steady_clock::duration budget, bool wait_for_all);
     void finish_prepare();
+    // The data half of prepare(): every cue, registry and the files the preload will read. No engine object.
+    [[nodiscard]] std::set<LoadKey> scan(const units::UnitTables& tables, const sim::tactical::CombatTable& combat,
+                                         std::string_view local_faction, std::set<sim::tactical::TypeId> first_types,
+                                         const sim::tactical::TswSetup* tsw);
+    // The engine half: starts the file reads of `scheduled` (as load steps with `queue`).
+    void start_preload(const std::set<LoadKey>& scheduled, const EnqueueLoadStep* queue);
     void commit_audio(const LoadKey& key, PreparedAudio prepared, bool runtime);
     [[nodiscard]] bool audio_ready(const LoadKey& key);
     void commit_ready_audio();
@@ -836,6 +850,10 @@ private:
         if (trace_) trace_counts_[static_cast<std::size_t>(which)] += amount;
     }
     void trace_tail(std::uint64_t starts_before, const sim::tactical::TacticalSnapshot* latest);
+    // The project audio rules file, globalised on the main thread (the scan runs on a worker).
+    std::string project_audio_config_;
+    // Declared last: destroyed first, so a scan still running is joined before any member it writes is gone.
+    std::future<std::set<LoadKey>> scan_job_;
 };
 
 } // namespace eawr::presentation::godot_backend

@@ -117,6 +117,10 @@ public:
     // to the transport's own bounds first (the transport that pinned it must still be alive; every in-tree owner resets
     // while it holds the transport).
     void reset();
+    // #9795: a different room starts its own selection epochs from the beginning, so the high-water mark of the room just left
+    // must not judge the new room's first manifest. Everything reset() does, plus the mark itself. Only the owner that learns of
+    // a room change calls it (the lobby backend, when the room identifier changes); inside one room the mark still applies.
+    void new_room();
     [[nodiscard]] SaveTransferView view() const;
     [[nodiscard]] const SaveManifest* manifest() const;
     // The verified lobby receiver buffer, retained without a second file copy.

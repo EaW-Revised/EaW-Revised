@@ -1278,6 +1278,15 @@ void prefetch_finish_joins_blocked_readers() {
         eawr::scene::ModelPrefetch prefetch(mounted.value(), options);
         for (const auto& name : names) prefetch.offer("data/art/models/" + name);
         expect(wait_until([&] { return entered.load() == 2; }), "both readers are inside a decode");
+        expect(prefetch.decoding("data/art/models/p0.alo") && prefetch.decoding("DATA/art/models/p1.alo"),
+            "the two files the readers are decoding are reported as decoding");
+        expect(!prefetch.decoding("data/art/models/p5.alo") && !prefetch.decoding("data/art/models/never_offered.alo"),
+            "a queued or unknown file is not decoding");
+        expect(prefetch.pending("data/art/models/p0.alo") && prefetch.pending("data/art/models/p5.alo")
+                   && !prefetch.pending("data/art/models/never_offered.alo"),
+            "a decoding or queued file is pending for its reader, an unknown one is not");
+        prefetch.skipped("data/art/models/p5.alo");
+        expect(!prefetch.pending("data/art/models/p5.alo"), "a file the loader moved past is no longer pending");
         std::thread release([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             std::lock_guard lock(gate_mutex);

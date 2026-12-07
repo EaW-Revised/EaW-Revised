@@ -8,6 +8,7 @@
 #include "ui_test_support.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <optional>
@@ -322,9 +323,36 @@ void mod_shell_corpus() {
     }
 }
 
+// #9689: a shell mesh's authored UVScrollRate.xy (float3 or float4) reaches its anchor; none authored is (0, 0).
+void shell_anchor_uv_scroll() {
+    assets::Model model;
+    model.source.logical_path = "data/art/models/i_scroll.alo";
+    model.bones.push_back(bone("Root", -1, 0.0F, 0.0F, 0.0F));
+    assets::Submesh four = quad(0.0F, 0.0F, 10.0F, 10.0F, 0.0F);
+    four.shader = "MeshAlphaScroll.fx";
+    four.parameters.push_back({"BaseTexture", assets::ParameterKind::texture, std::string("scroll.dds")});
+    four.parameters.push_back({"UVScrollRate", assets::ParameterKind::vector4, assets::Vec4f{0.0F, 0.125F, 0.5F, 0.0F}});
+    assets::Submesh three = quad(0.0F, 0.0F, 10.0F, 10.0F, 0.0F);
+    three.parameters.push_back({"uvscrollrate", assets::ParameterKind::vector3, assets::Vec3f{0.25F, -0.5F, 1.0F}});
+    model.meshes.push_back(mesh("Four", 0, {four}));
+    model.meshes.push_back(mesh("Three", 0, {three}));
+    model.meshes.push_back(mesh("None", 0, {quad(0.0F, 0.0F, 10.0F, 10.0F, 0.0F)}));
+    const auto load = data::ui::shell_anchors(model);
+    const auto* four_anchor = load.shell.find("Four");
+    const auto* three_anchor = load.shell.find("Three");
+    const auto* none_anchor = load.shell.find("None");
+    expect(four_anchor && four_anchor->uv_scroll_rate == (std::array<float, 2>{0.0F, 0.125F}),
+           "a float4 UVScrollRate keeps its x and y");
+    expect(three_anchor && three_anchor->uv_scroll_rate == (std::array<float, 2>{0.25F, -0.5F}),
+           "a float3 UVScrollRate keeps its x and y, matched case-insensitively");
+    expect(none_anchor && none_anchor->uv_scroll_rate == (std::array<float, 2>{0.0F, 0.0F}),
+           "a mesh without UVScrollRate keeps the effect initializer (0, 0)");
+}
+
 } // namespace
 
 void shell_anchor_contracts() {
+    shell_anchor_uv_scroll();
     shell_anchor_synthetic();
     shell_anchor_corpus();
     mod_shell_corpus();

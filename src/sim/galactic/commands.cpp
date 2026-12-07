@@ -374,7 +374,7 @@ std::optional<CommandPayload> decode_payload(
         if (opcode == session_opcodes::battle_join_side) {
             JoinBattleSide command; std::uint8_t side{};
             if (!reader.read_u64(command.conflict) || command.conflict == 0 || !reader.read_u8(side)
-                || side < 1 || side > static_cast<std::uint8_t>(BattleJoinSide::stay_out) || reader.remaining()) return std::nullopt;
+                || side < 1 || side > static_cast<std::uint8_t>(BattleJoinSide::spectate) || reader.remaining()) return std::nullopt;
             command.side = static_cast<BattleJoinSide>(side); return CommandPayload{command};
         }
         if (opcode == session_opcodes::battle_view_ready) {

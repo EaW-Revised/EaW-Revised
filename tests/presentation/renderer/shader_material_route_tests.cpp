@@ -30,14 +30,15 @@ namespace evaluation = presentation::shader_evaluation;
 testing::Checker checks;
 void check(bool value, std::string_view message) { checks.check(value, message, std::cerr); }
 // colour: the one numeric parameter is the engine-fed team colour (named Colorization), read through a per-instance uniform.
-std::shared_ptr<activation::Generation> generation(bool time = false, bool texture = false, bool colour = false) {
+// columns: the declared width of the one numeric parameter (float4 unless a test declares a narrower vector or a scalar).
+std::shared_ptr<activation::Generation> generation(bool time = false, bool texture = false, bool colour = false, std::uint32_t columns = 4U) {
     auto resident = std::make_shared<material::Resident>();
     auto& program = resident->program;
     program.material.route = presentation::MaterialRoute::modern_spatial;
     if (colour) program.instance_defaults.push_back({"numeric", assets::Vec4f{}});
     else program.material.bindings.push_back({"numeric", assets::Vec4f{}});
     const presentation::shader_bindings::NumericShape shape{assets::EffectValueKind::floating,
-        time ? assets::EffectValueCategory::scalar : assets::EffectValueCategory::vector, 1U, time ? 1U : 4U, 1U};
+        time || columns == 1U ? assets::EffectValueCategory::scalar : assets::EffectValueCategory::vector, 1U, time ? 1U : columns, 1U};
     const std::string parameter_name = colour ? "Colorization" : "Tint";
     if (!time) program.parameters.push_back({3U, parameter_name, shape});
     if (colour) program.colorization = 3U;
@@ -53,7 +54,7 @@ std::shared_ptr<activation::Generation> generation(bool time = false, bool textu
     if (time) {
         uniform.binding.engine_input = presentation::shader_bindings::EngineInput::time;
         uniform.operand.parameters[0U].engine_input = uniform.binding.engine_input;
-    } else uniform.operand.defaults.assign(4U, std::bit_cast<std::uint32_t>(1.0F));
+    } else uniform.operand.defaults.assign(columns, std::bit_cast<std::uint32_t>(1.0F));
     uniform.words = 4U;
     program.vertex.updates.words = 4U;
     program.vertex.updates.uniforms.push_back(std::move(uniform));
@@ -189,8 +190,42 @@ void controls() {
         check(bool(moved.update({})) && moved.instance.vertex.words.data() == words,
             "moving and updating a prepared surface preserves owned input/output buffers");
     }
-    const std::array wrong_shape{assets::MaterialParameter{"Tint", assets::ParameterKind::vector3, assets::Vec3f{1, 2, 3}}};
-    check(!route::bind(owner, "Engine/Invented.fx", wrong_shape, {}, resolve), "numeric shape mismatches select an explicit fallback");
+    // S-35: an authored value is copied raw at its authored size; wider than declared keeps the first declared words, narrower is
+    // rejected (the declared default stays) and is not a surface refusal.
+    {
+        const auto bound_vec4 = [&](const std::shared_ptr<activation::Generation>& generation_owner, assets::MaterialParameter value)
+            -> const assets::Vec4f* {
+            static std::unique_ptr<route::Surface> keep;
+            const std::array values{std::move(value)};
+            auto result = route::bind(generation_owner, "Engine/Invented.fx", values, {}, resolve);
+            if (!result || !result.value()) return nullptr;
+            keep = std::move(result).value();
+            return std::get_if<assets::Vec4f>(&keep->instance.material.bindings[0U].value);
+        };
+        const auto narrow = generation(false, false, false, 3U);
+        const auto* wider = bound_vec4(narrow, {"Tint", assets::ParameterKind::vector4, assets::Vec4f{2, 3, 4, 5}});
+        check(wider && wider->x == 2.0F && wider->y == 3.0F && wider->z == 4.0F,
+            "an authored vector4 for a declared float3 binds with its first three values");
+        const auto* equal = bound_vec4(narrow, {"Tint", assets::ParameterKind::vector3, assets::Vec3f{6, 7, 8}});
+        check(equal && equal->x == 6.0F && equal->y == 7.0F && equal->z == 8.0F, "an authored vector3 for a declared float3 binds exactly");
+        const auto* kept = bound_vec4(owner, {"Tint", assets::ParameterKind::vector3, assets::Vec3f{1, 2, 3}});
+        check(kept && kept->x == 1.0F && kept->y == 1.0F && kept->z == 1.0F && kept->w == 1.0F,
+            "an authored vector3 for a declared float4 is rejected: the surface binds with the declared default");
+        const auto* scalar_kept = bound_vec4(owner, {"Tint", assets::ParameterKind::scalar, 9.0F});
+        check(scalar_kept && scalar_kept->x == 1.0F, "an authored scalar for a declared float4 keeps the declared default");
+        const auto* int_kept = bound_vec4(owner, {"Tint", assets::ParameterKind::integer, std::int32_t{9}});
+        check(int_kept && int_kept->x == 1.0F, "an authored integer for a declared float4 keeps the declared default (too narrow)");
+        const auto scalar = generation(false, false, false, 1U);
+        const auto* from_vec = bound_vec4(scalar, {"Tint", assets::ParameterKind::vector4, assets::Vec4f{2, 3, 4, 5}});
+        check(from_vec && from_vec->x == 2.0F, "an authored vector4 for a declared float keeps its first value");
+        const auto* from_int = bound_vec4(scalar, {"Tint", assets::ParameterKind::integer, std::int32_t{9}});
+        check(from_int && std::bit_cast<std::uint32_t>(from_int->x) == 9U,
+            "an authored integer for a declared float is the same four bytes, reinterpreted, not converted");
+        check(!bound_vec4(scalar, {"Tint", assets::ParameterKind::scalar, std::nanf("")}),
+            "a non-finite authored float still refuses the surface");
+        check(!bound_vec4(owner, {"Tint", assets::ParameterKind::texture, std::string("text")}),
+            "an authored text value for a numeric parameter still refuses the surface");
+    }
     const std::array duplicates{parameters[0U], parameters[0U]};
     check(!route::bind(owner, "Engine/Invented.fx", duplicates, {}, resolve), "duplicate used parameters cannot choose an incidental winner");
     const std::array absent{assets::MaterialParameter{"Image", assets::ParameterKind::texture, std::string("absent")}};

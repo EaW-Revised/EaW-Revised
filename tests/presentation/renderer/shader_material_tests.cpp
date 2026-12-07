@@ -598,6 +598,34 @@ void contracts() {
     const auto engine_texture = unbound.assemble();
     check(engine_texture && engine_texture.value().textures[0U].engine == presentation::shader_bindings::EngineInput::fog_texture,
         "engine texture identity remains an explicit required provider independent of its empty default");
+    // S-37: a vertex stage that writes a FOG output feeds the fixed-function blend toward the stored fog colour.
+    const auto with_fog_output = [](std::uint32_t usage) {
+        Fixture fixture;
+        fixture.vertex.glsl = "layout(location=0) in vec4 p; layout(location=0) out vec2 uv; layout(location=1) out float fogf;"
+            " void main(){gl_Position=p; uv=p.xy; fogf=0.5;}";
+        runtime::ReflectedType scalar; scalar.scalar = runtime::ScalarKind::floating; scalar.bit_width = 32U; scalar.vector_width = 1U;
+        fixture.vertex.reflection.types.push_back(scalar);
+        runtime::ReflectedInterface fog; fog.direction = runtime::InterfaceDirection::output;
+        fog.emitted_name = "fogf"; fog.location = 1U; fog.type = static_cast<std::uint32_t>(fixture.vertex.reflection.types.size() - 1U);
+        fog.source.availability = runtime::AssociationAvailability::public_backend_metadata;
+        fog.source.semantic = runtime::D3dSemanticIdentity{usage, 0U, usage == 11U ? "FOG" : "TEXCOORD"};
+        fixture.vertex.reflection.interfaces.push_back(fog);
+        return fixture.assemble();
+    };
+    const auto fogged = with_fog_output(11U);
+    check(fogged && fogged.value().fogged
+        && fogged.value().material.program.find("eawr_fog_factor = clamp(eawr_va") != std::string::npos
+        && fogged.value().material.program.find(".x, 0.0, 1.0);") == std::string::npos
+        && fogged.value().material.program.find("ALBEDO = mix(eawr_distance_fog_color, ALBEDO, eawr_fog_factor);") != std::string::npos
+        && fogged.value().material.program.find("global uniform vec3 eawr_distance_fog_color;") != std::string::npos,
+        "a FOG output blends the final stored colour toward the stored fog colour by the vertex stage's factor (S-37)");
+    const auto unfogged = with_fog_output(5U);
+    check(unfogged && !unfogged.value().fogged && unfogged.value().material.program.find("eawr_fog_factor") == std::string::npos,
+        "a stage without a FOG output draws no fog blend");
+    Fixture plain;
+    const auto plain_program = plain.assemble();
+    check(plain_program && !plain_program.value().fogged && plain_program.value().material.program.find("eawr_distance_fog_color") == std::string::npos,
+        "a stage without any fog output declares no fog uniform");
 }
 } // namespace
 int main() { contracts(); return checks.finish(); }

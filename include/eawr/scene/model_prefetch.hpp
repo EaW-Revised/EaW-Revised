@@ -67,6 +67,13 @@ public:
     // Stops the readers (each finishes at most its current file), joins them, drops every hold. Idempotent.
     void finish();
     [[nodiscard]] ModelPrefetchStats stats() const;
+    // True while a reader is decoding the offered path right now: a request for it would wait, and the wait ends by
+    // itself. A path still queued (behind the window, say) is not decoding: the loader decodes it on its own request.
+    [[nodiscard]] bool decoding(std::string_view logical_path) const;
+    // True while the path is queued or being decoded: a reader will have it without the loader's help. For a loader that
+    // asks in the order it offered, a queued path is never held back by the window (everything before it was asked for
+    // or skipped), so waiting for it by frames is safe and cheaper than decoding it on the loader's own thread.
+    [[nodiscard]] bool pending(std::string_view logical_path) const;
     // Held entries right now (tests).
     [[nodiscard]] std::size_t held_count() const;
     [[nodiscard]] static unsigned policy_readers(bool solid_state, unsigned logical_processors) noexcept;

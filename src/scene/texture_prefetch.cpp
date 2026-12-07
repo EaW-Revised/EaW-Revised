@@ -298,6 +298,20 @@ std::size_t TexturePrefetch::held_count() const {
     return count;
 }
 
+bool TexturePrefetch::ready(const std::string_view logical_path, const TextureProcessing processing) const {
+    const auto key = entry_key(logical_path, processing);
+    std::lock_guard lock(mutex_);
+    const auto found = entries_.find(key);
+    return stopping_ || found == entries_.end() || found->second.state == State::done || found->second.state == State::taken;
+}
+
+bool TexturePrefetch::decoding(const std::string_view logical_path, const TextureProcessing processing) const {
+    const auto key = entry_key(logical_path, processing);
+    std::lock_guard lock(mutex_);
+    const auto found = entries_.find(key);
+    return !stopping_ && found != entries_.end() && found->second.state == State::decoding;
+}
+
 std::size_t TexturePrefetch::pending_count() const {
     std::lock_guard lock(mutex_);
     std::size_t count = 0;

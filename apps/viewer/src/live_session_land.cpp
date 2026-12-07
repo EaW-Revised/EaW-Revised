@@ -4,6 +4,8 @@
 #include "eawr/skirmish/land_content.hpp"
 #include "eawr/skirmish/land_start.hpp"
 #include "eawr/scene/scene.hpp"
+#include "eawr/scene/model_prefetch.hpp"
+#include "eawr/units/simulation_model.hpp"
 #include "eawr/presentation/ui/production.hpp"
 #include <godot_cpp/classes/json.hpp>
 #include <system_error>
@@ -60,13 +62,16 @@ std::string string(const Variant& value) {
 
 // R2/R3 and LR3-10 are explicit unverified gates. Physical locomotion,
 // footprints and formation spacing always come from the authored L2b adapter.
-skirmish::LandContentInputs read_bindings(const std::filesystem::path& path) {
+std::string read_bindings_text(const std::filesystem::path& path) {
     std::error_code code;
     const auto bytes = std::filesystem::file_size(path, code);
     if (code || bytes > 8 * 1024 * 1024) throw std::runtime_error("cannot read land bindings within byte limit");
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot read land bindings");
-    std::string text((std::istreambuf_iterator<char>(input)), {});
+    return std::string((std::istreambuf_iterator<char>(input)), {});
+}
+
+skirmish::LandContentInputs parse_bindings(const std::string& text) {
     Ref<JSON> json; json.instantiate();
     if (json->parse(String::utf8(text.c_str())) != OK) throw std::runtime_error("invalid land bindings JSON");
     const auto root = dictionary(json->get_data());
@@ -107,11 +112,29 @@ skirmish::LandContentInputs read_bindings(const std::filesystem::path& path) {
     return result;
 }
 
+skirmish::LandContentInputs read_bindings(const std::filesystem::path& path) {
+    return parse_bindings(read_bindings_text(path));
+}
+
 // WLAN-10..12: the authored locomotor class of the speeder bike (a bike lean, fixed move rate and roll limit); the member's
 // locomotor class name is the data's, compared by type id.
 constexpr std::string_view bike_locomotor = "BIKE_LOCOMOTOR";
 
 } // namespace
+
+std::pair<bool, std::string> LiveSessionView::read_land_bindings_text(const std::filesystem::path& path) {
+    try { return {true, read_bindings_text(path)}; }
+    catch (const std::exception& error) { return {false, error.what()}; }
+}
+
+void LiveSessionView::stage_land_bindings(const bool read_ok, std::string text_or_error) {
+    land_bindings_staged_ = true;
+    staged_land_bindings_.reset();
+    staged_land_bindings_error_.clear();
+    if (!read_ok) { staged_land_bindings_error_ = std::move(text_or_error); return; }
+    try { staged_land_bindings_ = std::make_shared<skirmish::LandContentInputs>(parse_bindings(text_or_error)); }
+    catch (const std::exception& error) { staged_land_bindings_error_ = error.what(); }
+}
 
 bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catalog& catalog,
     std::string_view map_path, std::string& failure) {
@@ -137,9 +160,27 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
         skirmish::set_land_vehicles_only(discovered.value(), options_.land_vehicles_only);
         fixture.map_sha256 = discovered.value().common.map_sha256;
         scene::VfsAssetCache cache(filesystem);
+        std::unique_ptr<scene::ModelPrefetch> prefetch;
+        if (options_.load_offload) {
+            std::vector<units::DiskKind> kinds;
+            for (const auto& root : options_.model_volumes) {
+                std::error_code error;
+                const auto absolute = std::filesystem::absolute(root, error);
+                kinds.push_back(error ? units::DiskKind::unknown : units::volume_disk_kind(absolute.root_name().wstring()));
+            }
+            scene::ModelPrefetchOptions prefetch_options;
+            prefetch_options.solid_state = units::slowest_disk(kinds) == units::DiskKind::solid_state;
+            prefetch = std::make_unique<scene::ModelPrefetch>(filesystem, prefetch_options);
+        }
         units::LoadInput load;
         load.domain = tactical::BattleDomain::land; load.catalog = &catalog; load.filesystem = &filesystem;
         load.model = cache.access().model;
+        if (prefetch) {
+            auto* ahead = prefetch.get();
+            load.model_hint = [ahead](const std::string& path) { ahead->offer(path); };
+            load.model_taken = [ahead](const std::string& path) { ahead->taken(path); };
+            load.model_skipped = [ahead](const std::string& path) { ahead->skipped(path); };
+        }
         std::set<std::string> requested;
         for (const auto& slot : fixture.slots) {
             const auto faction = std::find_if(discovered.value().factions.begin(), discovered.value().factions.end(),
@@ -166,6 +207,9 @@ bool LiveSessionView::prepare_land(const vfs::Vfs& filesystem, const data::Catal
             auto authored = skirmish::authored_land_content_inputs(tables.value());
             if (!authored) throw std::runtime_error(core::format_diagnostic(authored.error()));
             bindings = std::move(authored.value());
+        } else if (land_bindings_staged_) {
+            if (!staged_land_bindings_) throw std::runtime_error(staged_land_bindings_error_);
+            bindings = *staged_land_bindings_;
         } else bindings = read_bindings(options_.land_bindings);
         auto start = skirmish::build_land_start(fixture, inputs.value(), bindings);
         if (!start) throw std::runtime_error(core::format_diagnostic(start.error()));

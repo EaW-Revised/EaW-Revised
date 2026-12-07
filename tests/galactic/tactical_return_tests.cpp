@@ -639,6 +639,47 @@ void pure_policy() {
         "active prevention blocks a request");
     expect(tactical::request_retreat(rules, state, 1, tactical::RetreatAction::start, 0, {}, actors) == tactical::RetreatRefusal::none, "countdown starts");
     {
+        // WR-91/WR-92: the faction retreat factors. Player 1 retreats; 2 is its enemy, 3 an ally of either side, 4 has no row.
+        const auto one = eawr::sim::math::Fixed::from_raw(eawr::sim::math::Fixed::scale);
+        tactical::RetreatConfig config;
+        config.faction_mods = {{1, f(3), f(4)}, {2, f(3), f(4)}, {3, f(2), f(2)}};
+        expect(state.phase == tactical::RetreatPhase::countdown && state.speed_replan, "WR-91: starting a retreat asks for a speed replan");
+        const auto pursue = [&](const tactical::RetreatState& at, const tactical::PlayerId owner, const bool roster, const bool neutral) {
+            return tactical::retreat_pursue_factor(config, at, owner, roster, neutral);
+        };
+        expect(pursue(tactical::RetreatState{}, 2, false, false) == one, "WR-91: no retreat underway, no pursuit factor");
+        expect(pursue(state, 2, false, false) == f(3), "WR-91: the enemy fleet flies at its own faction's pursuit factor during the countdown");
+        expect(pursue(state, 3, false, false) == f(2), "WR-91: every other owner (an ally included) gets its own faction's factor");
+        expect(pursue(state, 1, false, false) == one, "WR-91: the retreating player's own ships get none");
+        expect(pursue(state, 2, true, false) == one, "WR-91: a roster object gets none");
+        expect(pursue(state, 2, false, true) == one, "WR-91: the neutral player gets none");
+        expect(pursue(state, 4, false, false) == one, "WR-92: a player without a faction row reads 1.0");
+        auto escaping = state; escaping.phase = tactical::RetreatPhase::escaping;
+        expect(pursue(escaping, 2, false, false) == f(3), "WR-91: the factor lasts through the escape and the station wait");
+        auto escaped = state; escaped.phase = tactical::RetreatPhase::escaped;
+        expect(pursue(escaped, 2, false, false) == one, "WR-91: it ends with the sequence");
+        const auto damaged = [&](const tactical::RetreatState& at, const tactical::PlayerId owner, const bool roster) {
+            return tactical::retreat_damaged_factor(config, at, owner, roster);
+        };
+        expect(damaged(state, 1, true) == f(4), "WR-92: a roster ship takes its faction's damage factor during the countdown");
+        expect(damaged(state, 3, true) == f(2), "WR-92: the factor is the damaged ship's own faction's");
+        expect(damaged(state, 1, false) == one && damaged(state, 2, false) == one, "WR-92: only roster objects take it");
+        expect(damaged(escaping, 1, true) == one, "WR-92: after the countdown the roster is immune, so no damage factor");
+        expect(damaged(tactical::RetreatState{}, 1, true) == one, "WR-92: none without a retreat");
+        // Ending the countdown (cancel) is also a speed change.
+        auto cancelled = state;
+        expect(tactical::request_retreat(rules, cancelled, 1, tactical::RetreatAction::cancel, 1, {}, actors) == tactical::RetreatRefusal::none
+            && cancelled.phase == tactical::RetreatPhase::idle && cancelled.speed_replan,
+            "WR-91: a cancelled retreat leaves one pending speed replan");
+        expect(checked(tactical::decode_retreat_state(tactical::encode_retreat_state(cancelled))) == cancelled,
+            "WR-91: the pending replan survives the state codec, idle or not");
+        expect(checked(tactical::decode_retreat_state(tactical::encode_retreat_state(state))) == state,
+            "WR-91: the pending replan survives the state codec during the countdown");
+        auto plain = state; plain.speed_replan = false;
+        expect(tactical::encode_retreat_state(plain).size() == tactical::encode_retreat_state(state).size(),
+            "WR-91: the flag adds no bytes to the state");
+    }
+    {
         // WGM-64/WGM-79 (GCMP-24): the refusal is the standalone tactical multiplayer test, not the galactic game's
         // multiplayer flag. The campaign never sets it, so a battle in a multiplayer GC retreats and respawns as in solo.
         auto standalone = rules; standalone.multiplayer_tactical = true;
@@ -1109,6 +1150,57 @@ void station_explosion() {
         }
         if (reference.empty()) reference = hashes;
         else expect(hashes == reference, "RP-09 explosion hashes match at 1/2/4/8 workers");
+    }
+}
+// WR-91/WR-92: a session battle with the faction retreat factors. Player 1 retreats (its fleet is the roster, factor 4 damage); player 2's
+// ship flies at 3x while the retreat is underway and goes back to its own speed when the countdown is cancelled.
+void faction_factors() {
+    std::vector<std::string> reference;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        Fixed loss[2]{}, travelled[2]{}, after_cancel[2]{};
+        for (const bool mods : {false, true}) {
+            const auto c = conflict(galaxy()); auto setup = c.tactical; auto binding = content(c);
+            std::erase_if(setup.units, [](const auto& unit) { return unit.entity_id != 20 && unit.entity_id != 40; });
+            for (auto& unit : setup.units) unit.position = {f(unit.entity_id == 40 ? -5000 : 0), {}, {}};
+            binding.retreat->prevention.clear();
+            binding.retreat->rules.players = {{1, 400, true}, {2, 400, true}};
+            if (mods) binding.retreat->faction_mods = {{1, f(1), f(4)}, {2, f(3), f(1)}};
+            auto session = checked(tactical::TacticalSession::create(setup, binding));
+            const auto step = [&](const std::uint64_t until) {
+                while (session.completed_tick() < until) hashes.push_back(checked(session.step(executor)).state_hash.get());
+            };
+            const auto x_of = [&](const std::uint64_t id) {
+                for (const auto& unit : session.units()) if (unit.entity_id == id) return unit.position.x;
+                return Fixed{};
+            };
+            okay(session.submit({{0, 2, 1}, {40}, tactical::MovePayload{{f(5000), {}, {}}}}));
+            okay(session.submit({{1, 1, 1}, {}, tactical::RetreatPayload{tactical::RetreatAction::start}}));
+            step(10);
+            expect(session.retreat_state().phase == tactical::RetreatPhase::countdown, "WR-91 the countdown is running");
+            const auto start = x_of(40);
+            okay(session.submit({{session.completed_tick(), 2, 2}, {20}, tactical::DamagePayload{f(10)}}));
+            step(12);
+            const auto health = session.durability_state(20);
+            expect(health.has_value(), "WR-92 the roster ship is alive");
+            loss[mods] = health ? Fixed::from_raw(f(100).raw() - health->hull.raw()) : Fixed{};
+            step(120);
+            travelled[mods] = Fixed::from_raw(x_of(40).raw() - start.raw());
+            okay(session.submit({{session.completed_tick(), 1, 2}, {}, tactical::RetreatPayload{tactical::RetreatAction::cancel}}));
+            step(130);
+            const auto cancelled = x_of(40);
+            step(230);
+            after_cancel[mods] = Fixed::from_raw(x_of(40).raw() - cancelled.raw());
+            expect(session.retreat_state().phase == tactical::RetreatPhase::idle, "WR-91 the cancel ended the retreat");
+        }
+        expect(loss[0] == f(10) && loss[1] == f(40), "WR-92 a roster ship takes 4x damage during the countdown from its faction's factor");
+        expect(travelled[0].raw() > 0 && travelled[1].raw() > travelled[0].raw() * 2,
+            "WR-91 the other player's ship flies about 3x as fast while the retreat is underway");
+        expect(after_cancel[0].raw() > 0 && after_cancel[1].raw() - after_cancel[0].raw() < f(5).raw() && after_cancel[0].raw() - after_cancel[1].raw() < f(5).raw(),
+            "WR-91 the ship is back at its own speed after the retreat is cancelled (replanned, not left on its fast plan)");
+        if (reference.empty()) reference = hashes;
+        else expect(hashes == reference, "WR-91/WR-92 hashes match at 1/2/4/8 workers");
     }
 }
 void parent_return(const bool nonadjacent = false) {
@@ -1889,7 +1981,9 @@ void stock_faction_retreat() {
     // Two differently named factions exercise overrides, omission and request eligibility.
     const auto factions = [&](const std::string_view second_tags) {
         write("Factions.xml", std::string(R"xml(<Factions>
-            <Faction Name="First"><Is_Playable>Yes</Is_Playable><Space_Retreat_Countdown_Seconds>1.125</Space_Retreat_Countdown_Seconds></Faction>
+            <Faction Name="First"><Is_Playable>Yes</Is_Playable><Space_Retreat_Countdown_Seconds>1.125</Space_Retreat_Countdown_Seconds>
+                <Space_Retreat_Pursue_Max_Speed_Mod_Factor>3.0</Space_Retreat_Pursue_Max_Speed_Mod_Factor>
+                <Space_Retreat_Units_Damaged_Mod_Factor>4.0</Space_Retreat_Units_Damaged_Mod_Factor></Faction>
             <Faction Name="Second">)xml") + std::string(second_tags) + "</Faction></Factions>");
     };
     write("GameConstants.xml", R"xml(<GameConstants><Default_Hero_Respawn_Time>1</Default_Hero_Respawn_Time>
@@ -1926,6 +2020,10 @@ void stock_faction_retreat() {
         expect(rules.players[0].countdown_frames == 33, "WR-86 XML override truncates fractional seconds times FPS");
         expect(rules.players[1].countdown_frames == 479, "WR-86 omitted countdown uses 15.99 seconds times 30 FPS, truncated");
         expect(rules.players[1].playable == playable, "WR-87 omitted or false playability remains retreat ineligible");
+        const auto& mods = binding.retreat->faction_mods;
+        expect(mods.size() == 2 && mods[0] == tactical::RetreatFactionMods{1, f(3), f(4)}
+            && mods[1] == tactical::RetreatFactionMods{2, f(1), f(1)},
+            "WR-91/WR-92 each battle player's authored retreat factors are read from its faction, an omitted tag reads 1.0");
         std::vector<std::string> reference;
         for (const auto workers : eawr::platform::determinism_worker_counts()) {
             eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -2412,7 +2510,7 @@ void installed() {
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

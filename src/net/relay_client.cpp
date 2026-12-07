@@ -390,6 +390,11 @@ struct NetworkOnlineLobby::Impl {
     void latch_protocol(core::Diagnostic diagnostic) {
         std::lock_guard lock(mutex); failure = std::move(diagnostic); stream.reset();
     }
+    // A listing page that does not decode fails that refresh only: the connection (whose framing we no longer trust) is dropped
+    // and the next call opens a fresh one under the same principal. Unlike latch_protocol, nothing is remembered.
+    void drop_connection() {
+        std::lock_guard lock(mutex); stream.reset();
+    }
     core::Result<void> ack(Bytes request) {
         auto reply = exchange(std::move(request));
         if (!reply) return core::Result<void>::failure(reply.error());
@@ -410,7 +415,7 @@ core::Result<OnlineRoomPage> NetworkOnlineLobby::list(std::string after, std::ui
     auto request = message(Kind::directory_list); string(request, after); u32(request, limit);
     auto reply = impl_->exchange(std::move(request));
     if (!reply) return core::Result<OnlineRoomPage>::failure(reply.error());
-    auto decoded = room_page(reply.value()); if (!decoded) impl_->latch_protocol(decoded.error()); return decoded;
+    auto decoded = room_page(reply.value()); if (!decoded) impl_->drop_connection(); return decoded;
 }
 core::Result<OnlineRoomPublication> NetworkOnlineLobby::publish(OnlineRoomMetadata value, std::string password) {
     return publish_bridge(std::move(value), std::move(password), {}, {});
