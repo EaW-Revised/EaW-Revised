@@ -38,6 +38,16 @@ class EngineSignaturePinsTests(unittest.TestCase):
         self.assertRegex(text, r"#if defined\(__linux__\)\s+inline constexpr std::string_view pinned_player_engine_sha256 = "
                                r"pinned_player_engine_sha256_linux_x64;")
 
+    def test_pinned_macos_hash_matches_the_macos_engine_entry(self) -> None:
+        pins = json.loads(PINS.read_text(encoding="utf-8"))
+        macos = pins["engines"]["eawr-5b733a90f-macos-universal"]["files"]["godot.macos.editor.universal"]
+        text = HEADER.read_text(encoding="utf-8")
+        match = re.search(r"pinned_player_engine_sha256_macos_universal\s*=\s*\"([0-9a-f]{64})\"", text)
+        self.assertIsNotNone(match, "pinned_player_engine_sha256_macos_universal not found")
+        self.assertEqual(match.group(1), macos)
+        self.assertRegex(text, r"#elif defined\(__APPLE__\)\s+inline constexpr std::string_view pinned_player_engine_sha256 = "
+                               r"pinned_player_engine_sha256_macos_universal;")
+
     def test_commits_are_short_hex_and_the_hook_is_wired(self):
         commits = self.header_commits()
         self.assertTrue(commits and all(len(commit) >= 7 for commit in commits))

@@ -294,7 +294,12 @@ void settle_memory(Instance& instance) {
     record_fault(instance);
 }
 
-void append_value(::std::string& out, lua_State* state, int index, int depth, ::std::vector<const void*>& seen);
+// References the digest walk has met, by (Lua type, lua_topointer). The type is part of the identity because a
+// zero-length userdata's pointer is one past its block, which a headerless allocator (macOS malloc) can hand to the
+// next object: keyed on the address alone, the walk would write a back-reference to an unrelated object.
+using SeenReferences = ::std::vector<::std::pair<int, const void*>>;
+
+void append_value(::std::string& out, lua_State* state, int index, int depth, SeenReferences& seen);
 
 void append_u64(::std::string& out, ::std::uint64_t value) {
     for (int shift = 0; shift < 64; shift += 8) out.push_back(static_cast<char>((value >> shift) & 0xFF));
@@ -307,7 +312,7 @@ void append_bytes(::std::string& out, const char* data, ::std::size_t size) {
 
 // Canonical walk of plain data: tables by key order, other references by the
 // order in which the walk first meets them. Only for digests.
-void append_value(::std::string& out, lua_State* state, int index, int depth, ::std::vector<const void*>& seen) {
+void append_value(::std::string& out, lua_State* state, int index, int depth, SeenReferences& seen) {
     if (index < 0) index = lua_gettop(state) + index + 1;
     const int type = lua_type(state, index);
     out.push_back(static_cast<char>('0' + type));
@@ -326,14 +331,14 @@ void append_value(::std::string& out, lua_State* state, int index, int depth, ::
     default:
         break;
     }
-    const void* address = lua_topointer(state, index);
-    const auto found = ::std::find(seen.begin(), seen.end(), address);
+    const SeenReferences::value_type reference{type, lua_topointer(state, index)};
+    const auto found = ::std::find(seen.begin(), seen.end(), reference);
     if (found != seen.end()) {
         out.push_back('@');
         append_u64(out, static_cast<::std::uint64_t>(found - seen.begin()));
         return;
     }
-    seen.push_back(address);
+    seen.push_back(reference);
     Instance& instance = *current_instance();
     sf::HostHandle handle;
     if (type == LUA_TUSERDATA && instance.sandbox->to_handle(state, index, handle)) {
@@ -1612,7 +1617,7 @@ core::Result<void> ScriptScheduler::remove_instance(const ::std::uint64_t instan
         }
         detail::InstanceScope scope(*instance);
         lua_State* state = instance->sandbox->state();
-        ::std::vector<const void*> seen;
+        detail::SeenReferences seen;
         lua_pushvalue(state, LUA_GLOBALSINDEX);
         detail::append_value(out, state, -1, 0, seen);
         lua_settop(state, 0);

@@ -424,7 +424,9 @@ LoadCheck::IndexedFiles LoadCheck::indexed_files(const J& params) {
         if (ec) return result;
         const auto size = fs::file_size(cache, ec);
         if (ec) return result;
-        result.revision = std::to_string(stamp.time_since_epoch().count()) + ':' + std::to_string(size);
+        // libc++ counts file time in __int128, which std::to_string has no overload for.
+        const auto stamp_ticks = static_cast<long long>(stamp.time_since_epoch().count());
+        result.revision = std::to_string(stamp_ticks) + ':' + std::to_string(size);
         if (state_->cached_key != result.key || state_->cached_stamp != stamp || state_->cached_size != size) {
             std::ifstream bytes(cache, std::ios::binary);
             auto index = mods::read_file_index(bytes, result.key);
