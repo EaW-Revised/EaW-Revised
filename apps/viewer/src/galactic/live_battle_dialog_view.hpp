@@ -221,6 +221,12 @@ private:
                 view.response_revision = response.revision;
                 if (!view.passive) view.refusal = response.refusal; // #8451: a bystander's panel has no advisor refusal
             }
+        view.pending_retreat = pending.retreat;
+        if (pending.retreat.source) {
+            const auto blocker = std::find_if(entry.forces.begin(), entry.forces.end(),
+                [&](const auto& force) { return force.id == pending.retreat.source; });
+            if (blocker != entry.forces.end()) view.pending_retreat_source = names.force(blocker->type);
+        }
         view.tactical_available = tactical_available;
         view.fight_allowed = !view.passive && platform::battle_choice_order(frame, seat, entry.id, true).has_value();
         view.auto_allowed = !view.passive && platform::battle_choice_order(frame, seat, entry.id, false).has_value();

@@ -6,6 +6,7 @@
 #include "startup_trace.hpp"
 #include "menu_timeline.hpp"
 #include "settings_store.hpp"
+#include "viewer_light_scale.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -204,6 +205,24 @@ bool EnvironmentView::prepare_head(Node3D& host, const assets::Map& map, const v
     primary_sky_ = environment.primary_sky.value_or("");
     secondary_sky_ = environment.secondary_sky.value_or("");
     light_ = space::environment_light(environment);
+    if (light_) {
+        const auto scale = viewer_light_scale(filesystem);
+        lighting::Environment adapted{};
+        adapted.lights[0].color = {light_->diffuse.x, light_->diffuse.y, light_->diffuse.z, 1.0F};
+        adapted.ambient = {light_->ambient.x, light_->ambient.y, light_->ambient.z, 1.0F};
+        adapted.specular = {light_->specular.x, light_->specular.y, light_->specular.z, 1.0F};
+        lighting::apply_light_scale(adapted, scale);
+        if (scale.sun != 1.0F) {
+            light_->diffuse.x *= adapted.lights[0].color.a;
+            light_->diffuse.y *= adapted.lights[0].color.a;
+            light_->diffuse.z *= adapted.lights[0].color.a;
+        }
+        if (scale.ambient != 1.0F) light_->ambient = {adapted.ambient.r, adapted.ambient.g, adapted.ambient.b};
+        if (scale.specular != 1.0F) light_->specular = {adapted.specular.r, adapted.specular.g, adapted.specular.b};
+        if (scale.sun != 1.0F) {
+            light_->specular.x *= scale.sun; light_->specular.y *= scale.sun; light_->specular.z *= scale.sun;
+        }
+    }
     fog_ = space::environment_fog(environment);
     if (environment.cloud_texture) {
         not_rendered_.push_back("cloud layer " + *environment.cloud_texture

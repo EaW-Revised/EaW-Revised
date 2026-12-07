@@ -174,13 +174,43 @@ void assign_global(Instance& instance, const ScriptEvent& event) {
 // returned, and a slot that returned true starts its function again on the next
 // pump. RO-4 (#296) confirmed the restart at runtime.
 
-// Pumps slots in ascending order (L-22), re-reading the slot count so a
+// What follows one lua_resume of slot `index` (status 0: it yielded or returned; else it failed with the message on top of
+// the thread): the fault test, the error report and rollback, the L-23 liveness rule, the slot's end. False when the pump
+// stops there (a fault, or the exit flag). Shared by the pump and by the serial round (#9731), which finishes a resume the
+// same way; the serial round also passes a failed call here, as a status != 0 with its message pushed on the thread.
+bool after_resume(Instance& instance, const ::std::size_t index, lua_State* thread, const int status, const Mark& mark) {
+    if (record_fault(instance)) {
+        instance.current_thread = -1;
+        return false;
+    }
+    bool live = false;
+    if (status != 0) {
+        const ::std::string text = error_text(thread);
+        add_lua_error(instance, error_code(text), "thread " + ::std::to_string(index) + ": " + text);
+        if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
+    } else {
+        lua_Debug activation;
+        const bool returned = lua_getstack(thread, 0, &activation) == 0;
+        live = lua_gettop(thread) > 0 && lua_isboolean(thread, -1) && lua_toboolean(thread, -1) != 0;
+        // A returned coroutine is called from its start on the next pump.
+        if (live && returned) instance.slots[index].started = false;
+    }
+    lua_settop(thread, 0);
+    instance.current_thread = -1;
+    if (!live) end_slot(instance, index);
+    return !(instance.exit_requested || instance.outcome == InstanceOutcome::faulted);
+}
+
+// Pumps slots in ascending order (L-22) from `first`, re-reading the slot count so a
 // thread created during the pump runs in the same pump; the topmost value
 // decides whether a slot stays live (L-23); the exit flag stops the pump
-// after the current thread and ends the script.
-void pump_threads(Instance& instance) {
-    if (instance.exit_requested) return;
-    for (::std::size_t index = 0; index < instance.slots.size(); ++index) {
+// after the current thread and ends the script. True when a thread suspended on a serial
+// request (#9731): the instance's cursor (`event`, `automatic`, the slot) is stored in the
+// continuation, the thread stays live and started, and L-23 is applied to the resume that
+// completes the call, never to the yield.
+bool pump_threads(Instance& instance, const ::std::size_t first, const ::std::size_t event, const bool automatic) {
+    if (instance.exit_requested) return false;
+    for (::std::size_t index = first; index < instance.slots.size(); ++index) {
         if (!instance.slots[index].live) continue;
         instance.current_thread = static_cast<::std::int64_t>(index);
         lua_State* thread = instance.slots[index].thread;
@@ -198,27 +228,66 @@ void pump_threads(Instance& instance) {
         }
         const Mark mark = instance.mark();
         const int status = lua_resume(thread, arguments);
-        if (record_fault(instance)) {
+        if (instance.serial) {
+            instance.serial->resume_mark = mark;
+            instance.serial->event = event;
+            instance.serial->automatic = automatic;
             instance.current_thread = -1;
-            return;
+            return true;
         }
-        bool live = false;
-        if (status != 0) {
-            const ::std::string text = error_text(thread);
-            add_lua_error(instance, error_code(text), "thread " + ::std::to_string(index) + ": " + text);
-            if (!instance.shared->config.preserve_output_on_lua_error) instance.rollback(mark);
-        } else {
-            lua_Debug activation;
-            const bool returned = lua_getstack(thread, 0, &activation) == 0;
-            live = lua_gettop(thread) > 0 && lua_isboolean(thread, -1) && lua_toboolean(thread, -1) != 0;
-            // A returned coroutine is called from its start on the next pump.
-            if (live && returned) instance.slots[index].started = false;
-        }
-        lua_settop(thread, 0);
-        instance.current_thread = -1;
-        if (!live) end_slot(instance, index);
-        if (instance.exit_requested || instance.outcome == InstanceOutcome::faulted) return;
+        if (!after_resume(instance, index, thread, status, mark)) return false;
     }
+    return false;
+}
+
+// Where the events and pumps of one instance's service stand: `event` is the inbox index to run from; with `continued` the
+// pump of that event goes on at `slot` (a pump interrupted by a serial request); with `automatic` the automatic pump after
+// the events goes on at `slot` and the events are done.
+struct ServicePosition {
+    ::std::size_t event{};
+    ::std::size_t slot{};
+    bool continued{};
+    bool automatic{};
+};
+
+// The events of the inbox, the automatic pump and the exit transition, from `at`. True when a thread suspended on a serial
+// request (the rest of the service waits in the instance's continuation, the inbox untouched).
+bool run_service(Instance& instance, const bool host_paced, const ServicePosition& at) {
+    if (!at.automatic) {
+        for (::std::size_t at_event = at.event; at_event < instance.inbox.size(); ++at_event) {
+            const ScriptEvent& event = instance.inbox[at_event];
+            const bool continued = at.continued && at_event == at.event;
+            if (!continued && event.key.producer == producer_script_timer) --instance.pending_timers;
+            switch (event.kind) {
+            case ScriptEvent::Kind::dispatch:
+                dispatch(instance, event);
+                break;
+            case ScriptEvent::Kind::thread_signal:
+                signal_thread(instance, event);
+                break;
+            case ScriptEvent::Kind::call:
+                call_global(instance, event);
+                break;
+            case ScriptEvent::Kind::assign:
+                assign_global(instance, event);
+                break;
+            case ScriptEvent::Kind::pump:
+                if (pump_threads(instance, continued ? at.slot : 0, at_event, false)) return true;
+                break;
+            case ScriptEvent::Kind::start_thread:
+                start_thread(instance, event);
+                break;
+            }
+            if (instance.outcome == InstanceOutcome::faulted) break;
+        }
+        instance.inbox.clear();
+        if (instance.outcome == InstanceOutcome::faulted) return false;
+        if (!host_paced && pump_threads(instance, 0, 0, true)) return true;
+    } else if (pump_threads(instance, at.slot, 0, true)) {
+        return true;
+    }
+    if (instance.outcome == InstanceOutcome::running && instance.exit_requested) instance.outcome = InstanceOutcome::exited;
+    return false;
 }
 
 void service_instance(Instance& instance, ::std::uint64_t tick, bool host_paced, ::std::uint64_t time_tick) {
@@ -233,40 +302,50 @@ void service_instance(Instance& instance, ::std::uint64_t tick, bool host_paced,
         instance.random = RandomStream(instance.shared->config.seed, tick, instance.id);
     }
     instance.time_tick = time_tick;
-    for (const ScriptEvent& event : instance.inbox) {
-        if (event.key.producer == producer_script_timer) --instance.pending_timers;
-        switch (event.kind) {
-        case ScriptEvent::Kind::dispatch:
-            dispatch(instance, event);
-            break;
-        case ScriptEvent::Kind::thread_signal:
-            signal_thread(instance, event);
-            break;
-        case ScriptEvent::Kind::call:
-            call_global(instance, event);
-            break;
-        case ScriptEvent::Kind::assign:
-            assign_global(instance, event);
-            break;
-        case ScriptEvent::Kind::pump:
-            pump_threads(instance);
-            break;
-        case ScriptEvent::Kind::start_thread:
-            start_thread(instance, event);
-            break;
-        }
-        if (instance.outcome == InstanceOutcome::faulted) break;
-    }
-    instance.inbox.clear();
-    if (instance.outcome == InstanceOutcome::faulted) return;
-    if (!host_paced) pump_threads(instance);
-    if (instance.outcome == InstanceOutcome::running && instance.exit_requested) instance.outcome = InstanceOutcome::exited;
+    static_cast<void>(run_service(instance, host_paced, ServicePosition{}));
+}
+
+// The serial round of one suspended instance (#9731), after the partitioned phase: the suspended call is completed by the host
+// (complete_serial_call), the thread is resumed with its results (or its failure is reported like an uncaught Lua error of
+// that resume), and the rest of the instance's service runs from the interrupted point in the original order: the slots after
+// it, the remaining events, the automatic pump, the exit transition. The instance's budget keeps running (it is set once per
+// service), and nothing in here raises a Lua error: it runs outside any protected call.
+void continue_service(Instance& instance, const bool host_paced) {
+    SerialContinuation call = ::std::move(*instance.serial);
+    instance.serial.reset();
+    InstanceScope scope(instance);
+    instance.in_serial_round = true;
+    instance.current_thread = static_cast<::std::int64_t>(call.slot);
+    lua_State* thread = instance.slots[call.slot].thread;
+    const SerialCompletion done = complete_serial_call(instance, call, thread);
+    int status = 0;
+    if (done.status == SerialStatus::values) {
+        status = lua_resume(thread, done.pushed);
+    } else if (done.status == SerialStatus::thread_error) {
+        lua_pushlstring(thread, done.text.data(), done.text.size());
+        status = LUA_ERRRUN;
+    } // instance_fault: after_resume sees the recorded fault first, exactly as after the ordinary raised resume
+    const bool goes_on = after_resume(instance, call.slot, thread, status, call.resume_mark);
+    ServicePosition at;
+    at.event = call.event;
+    at.automatic = call.automatic;
+    at.continued = true;
+    at.slot = goes_on ? call.slot + 1 : ::std::numeric_limits<::std::size_t>::max();
+    static_cast<void>(run_service(instance, host_paced, at));
 }
 
 // A C++ exception out of a binding (or anything else the instance's service
 // runs on the host) fails that instance with a diagnostic, like an uncaught
 // Lua error would; it never reaches the session. The instance's Lua state may
 // be mid-call after the unwind, so it is not run again.
+void fault_on_exception(Instance& instance, const ::std::string& failure) {
+    instance.outcome = InstanceOutcome::faulted;
+    if (!instance.fault_diagnostic) instance.fault_diagnostic = instance.staging.diagnostics.size();
+    instance.staging.diagnostics.push_back(ScriptDiagnostic{::std::string(codes::script_error),
+        "a binding failed on the host: " + (failure.empty() ? ::std::string("exception") : failure),
+        instance.tick, instance.id, instance.current_thread});
+}
+
 void service_instance_guarded(Instance& instance, ::std::uint64_t tick, bool host_paced, ::std::uint64_t time_tick) {
     ::std::string failure;
     try {
@@ -277,11 +356,26 @@ void service_instance_guarded(Instance& instance, ::std::uint64_t tick, bool hos
     } catch (...) {
         failure = "unknown exception";
     }
-    instance.outcome = InstanceOutcome::faulted;
-    if (!instance.fault_diagnostic) instance.fault_diagnostic = instance.staging.diagnostics.size();
-    instance.staging.diagnostics.push_back(ScriptDiagnostic{::std::string(codes::script_error),
-        "a binding failed on the host: " + (failure.empty() ? ::std::string("exception") : failure),
-        instance.tick, instance.id, instance.current_thread});
+    fault_on_exception(instance, failure);
+}
+
+// The same guard around the serial round: the diagnostic names the slot (current_thread is read before it is reset), and an
+// exception of one instance never keeps another instance's round from running.
+void continue_service_guarded(Instance& instance, bool host_paced) {
+    ::std::string failure;
+    bool failed = false;
+    try {
+        continue_service(instance, host_paced);
+    } catch (const ::std::exception& error) {
+        failure = error.what();
+        failed = true;
+    } catch (...) {
+        failure = "unknown exception";
+        failed = true;
+    }
+    if (failed) fault_on_exception(instance, failure);
+    instance.in_serial_round = false;
+    instance.current_thread = -1;
 }
 
 // At the end of an instance's service: the memory measurement when due, and
@@ -883,6 +977,12 @@ core::Result<void> ScriptScheduler::submit_event(ScriptEvent event) {
 
 core::Result<ServiceReport> ScriptScheduler::service(
     const sim::PartitionExecutor& executor, const ServiceOptions& options) {
+    // #9731: the serial continuation is a default-profile feature. Rejected first, before anything is touched, so a refused
+    // call changes no state, identity, hash or save byte (the galactic and query profiles and the immediate-effect hosts never
+    // suspend a thread).
+    if (options.serial_continuation && (impl_->shared->config.galactic_clock || impl_->shared->config.query_clock || impl_->immediate_host))
+        return core::Result<ServiceReport>::failure(detail::make_error(codes::invalid_request,
+            "serial continuation needs the default clock profile and no immediate-effect host"));
     impl_->invalidate_state();
     ::std::optional<sim::tactical::DiagnosticTimer> service_timer;
     if (impl_->managed_handles) service_timer.emplace();
@@ -965,6 +1065,49 @@ core::Result<ServiceReport> ScriptScheduler::service(
 
     // Partitioned: each instance reads its own state and writes its own staging.
     ::std::vector<::std::string> failures(sim::tick_partition_count);
+    // What follows an instance's service: the GC fault policy, the load, the memory settlement. For an instance that suspended on a
+    // serial request (#9731) it runs once, after its serial round.
+    const auto settle_row = [&](const ::std::size_t index) {
+        // GC policy: report() diagnoses and continues, irrespective of
+        // code; only an uncaught Lua failure retires the provider.
+        if (!config.galactic_clock && impl_->objects.contains(ordered[index]->id) && ::std::any_of(
+                ordered[index]->staging.diagnostics.begin(), ordered[index]->staging.diagnostics.end(),
+                [](const auto& diagnostic) { return diagnostic.code != codes::unsupported_api
+                    && diagnostic.code != codes::script_warning; })) {
+            ordered[index]->outcome = InstanceOutcome::faulted;
+        }
+        used[index] = impl_->shared->config.quotas.instructions_per_service - ordered[index]->sandbox->budget()
+            - static_cast<::std::int64_t>(ordered[index]->sandbox->host_work());
+        detail::settle_memory(*ordered[index]);
+    };
+    const auto service_row = [&](const ::std::size_t index) {
+        core::tick_profile::JobScope instance_job_scope("job.script-instance", ordered[index]->id);
+        detail::service_instance_guarded(*ordered[index], tick, paced[index] != 0, time_tick);
+        if (ordered[index]->serial) return;
+        settle_row(index);
+    };
+    // The eligibility flags (#9731) are assigned for this service only and cleared when it ends on any path, early returns and
+    // exceptions included: service_turn, the immediate-effect chains and a later service without the option never see one set.
+    struct SerialFlags {
+        ::std::map<::std::uint64_t, ::std::unique_ptr<detail::Instance>>* instances{};
+        ~SerialFlags() {
+            if (instances) for (auto& entry : *instances) entry.second->serial_enabled = false;
+        }
+    } serial_flags;
+    // Serial: the host's serial-first choice (default profile only) is read before the partitioned phase.
+    ::std::vector<char> serial(ordered.size());
+    bool any_serial = false;
+    if (options.serial_first && !impl_->immediate_host && !config.galactic_clock && !config.query_clock) {
+        for (::std::size_t index = 0; index < ordered.size(); ++index) {
+            serial[index] = options.serial_first(ordered[index]->id) ? 1 : 0;
+            any_serial = any_serial || serial[index] != 0;
+        }
+    }
+    if (options.serial_continuation) {
+        serial_flags.instances = &impl_->instances;
+        for (::std::size_t index = 0; index < ordered.size(); ++index)
+            ordered[index]->serial_enabled = serial[index] == 0 && options.serial_continuation(ordered[index]->id);
+    }
     auto partition_service = [&](const ::std::size_t partition) {
         const sim::PartitionRange range = sim::partition_range(partition, ordered.size());
         try {
@@ -981,19 +1124,7 @@ core::Result<ServiceReport> ScriptScheduler::service(
                 instance.random = RandomStream(config.seed, tick, instance.id, draws);
             }
             for (::std::size_t index = range.begin; index < range.end; ++index) {
-                core::tick_profile::JobScope instance_job_scope("job.script-instance", ordered[index]->id);
-                detail::service_instance_guarded(*ordered[index], tick, paced[index] != 0, time_tick);
-                // GC policy: report() diagnoses and continues, irrespective of
-                // code; only an uncaught Lua failure retires the provider.
-                if (!config.galactic_clock && impl_->objects.contains(ordered[index]->id) && ::std::any_of(
-                        ordered[index]->staging.diagnostics.begin(), ordered[index]->staging.diagnostics.end(),
-                        [](const auto& diagnostic) { return diagnostic.code != codes::unsupported_api
-                            && diagnostic.code != codes::script_warning; })) {
-                    ordered[index]->outcome = InstanceOutcome::faulted;
-                }
-                used[index] = impl_->shared->config.quotas.instructions_per_service - ordered[index]->sandbox->budget()
-                    - static_cast<::std::int64_t>(ordered[index]->sandbox->host_work());
-                detail::settle_memory(*ordered[index]);
+                if (serial[index] == 0) service_row(index);
             }
         } catch (const ::std::exception& error) {
             failures[partition] = error.what();
@@ -1219,7 +1350,20 @@ core::Result<ServiceReport> ScriptScheduler::service(
         }
     } else {
         core::tick_profile::prepare_jobs(ordered.size());
-        run = executor.execute_phase(script_phase_name, sim::tick_partition_count, partition_service);
+        if (any_serial) {
+            // The serial-first instances run alone, in ascending ID, before any partition starts.
+            if (options.serial_scope) options.serial_scope(true);
+            try {
+                for (::std::size_t index = 0; index < ordered.size(); ++index) {
+                    if (serial[index] != 0) service_row(index);
+                }
+            } catch (const ::std::exception& error) {
+                failures.front() = error.what();
+            }
+            if (options.serial_scope) options.serial_scope(false);
+        }
+        if (failures.front().empty())
+            run = executor.execute_phase(script_phase_name, sim::tick_partition_count, partition_service);
     }
     for (const ::std::string& failure : failures) {
         if (!failure.empty()) {
@@ -1230,6 +1374,27 @@ core::Result<ServiceReport> ScriptScheduler::service(
     if (!run) {
         impl_->aborted = true;
         return core::Result<ServiceReport>::failure(run.error());
+    }
+
+    // #9731 serial round: every instance whose thread suspended on a serial request finishes its service now, alone, in ascending
+    // instance ID (the order of ordered[], never the order the workers arrived in), with serial-only host work (Script_ evaluators)
+    // admitted. serial_scope(false) is issued on every path, an exception included. Everything resolves before the commit, so
+    // nothing pending ever reaches a save.
+    if (options.serial_continuation && ::std::any_of(ordered.begin(), ordered.end(), [](const detail::Instance* instance) {
+            return instance->serial.has_value();
+        })) {
+        struct RoundScope {
+            const ServiceOptions& options;
+            explicit RoundScope(const ServiceOptions& value) : options(value) { if (options.serial_scope) options.serial_scope(true); }
+            ~RoundScope() { if (options.serial_scope) options.serial_scope(false); }
+            RoundScope(const RoundScope&) = delete;
+            RoundScope& operator=(const RoundScope&) = delete;
+        } round_scope(options);
+        for (::std::size_t index = 0; index < ordered.size(); ++index) {
+            if (!ordered[index]->serial) continue;
+            detail::continue_service_guarded(*ordered[index], paced[index] != 0);
+            settle_row(index);
+        }
     }
 
     // Serial commit in ascending instance ID.

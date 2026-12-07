@@ -485,6 +485,23 @@ void Sandbox::raise_fault(lua_State* thread, SandboxFault fault) {
     EAWR_SFLUA_NAMESPACE::raise_fault(*impl_, thread, fault);
 }
 
+void Sandbox::record_fault(lua_State* thread, SandboxFault fault) noexcept {
+    impl_->fault = fault;
+    lua_sethook(thread, count_hook, LUA_MASKCOUNT, 1);
+}
+
+Sandbox::WorkMark Sandbox::work_mark() const noexcept { return WorkMark{impl_->budget, impl_->host_units}; }
+
+void Sandbox::restore_work(const WorkMark& mark) noexcept {
+    impl_->budget = mark.budget;
+    impl_->host_units = mark.host_units;
+}
+
+bool Sandbox::can_yield(const lua_State* thread) const noexcept {
+    const CallInfo* ci = thread->ci;
+    return thread->nCcalls == 0 && (ci->state & CI_C) != 0 && ci != thread->base_ci && ((ci - 1)->state & CI_C) == 0;
+}
+
 ::std::uint64_t Sandbox::identity_count() const noexcept { return impl_->next_identity - 1; }
 
 ::std::uint64_t Sandbox::memory_measured() const noexcept { return impl_->memory_measured; }

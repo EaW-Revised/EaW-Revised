@@ -6,6 +6,7 @@
 #include <limits>
 #include <set>
 #include <string_view>
+#include <utility>
 using namespace eawr;
 int main() {
     using namespace viewer::galactic;
@@ -141,6 +142,28 @@ int main() {
     assert(!dispatch_battle_choice(submitted, 7, BattleChoice::auto_resolve, refuse) && calls == 2);
     submitted = false; view.auto_allowed = false;
     assert(!battle_auto_enabled(view, submitted));
+    {
+        using R = eawr::campaign::PendingRetreatRefusal;
+        BattleDialogView view; view.phase = BattleDialogPhase::choice; view.involved = true;
+        view.pending_retreat = {true, R::none, 0};
+        assert(pending_retreat_enabled(view, false));
+        assert(!pending_retreat_enabled(view, true));
+        view.pending_retreat = {false, R::enemy_interdict, 9}; view.pending_retreat_source = "Interdictor";
+        const auto text = [](std::string_view key) { return std::string(key); };
+        assert(!pending_retreat_enabled(view, false));
+        assert(pending_retreat_tooltip(view, text) == "TEXT_EAWR_PENDING_RETREAT_INTERDICT Interdictor");
+        const std::pair<R, std::string_view> expected_keys[] = {
+            {R::none, "TEXT_EAWR_PENDING_RETREAT_TIP"}, {R::unavailable, "TEXT_EAWR_PENDING_RETREAT_UNAVAILABLE"},
+            {R::not_pending, "TEXT_EAWR_PENDING_RETREAT_NOT_PENDING"}, {R::not_a_side, "TEXT_EAWR_PENDING_RETREAT_NOT_SIDE"},
+            {R::already_chose, "TEXT_EAWR_PENDING_RETREAT_CHOSEN"}, {R::faction, "TEXT_EAWR_PENDING_RETREAT_FACTION"},
+            {R::tutorial, "TEXT_EAWR_PENDING_RETREAT_TUTORIAL"}, {R::enemy_interdict, "TEXT_EAWR_PENDING_RETREAT_INTERDICT"},
+            {R::own_prevention, "TEXT_EAWR_PENDING_RETREAT_PREVENTION"}, {R::superweapon, "TEXT_EAWR_PENDING_RETREAT_SUPERWEAPON"},
+            {R::nothing_to_retreat, "TEXT_EAWR_PENDING_RETREAT_EMPTY"}};
+        for (const auto& [reason, key] : expected_keys) assert(pending_retreat_text_key(reason) == key);
+        view.pending_retreat.offered = true; view.join = true;
+        assert(!pending_retreat_enabled(view, false));
+    }
+
     assert(auto_resolve_progress(0, 10) == 1);
     assert(auto_resolve_progress(10 * .6666, 10) == 0);
     assert(auto_resolve_progress(-1, 10) == 1);

@@ -808,6 +808,8 @@ EawrLanLobby::Snapshot EawrLanLobby::snapshot() const {
         shot.credits = match.credits.trunc_to_integer();
         shot.options_open = state_ && (state_->editing.has_value() || state_->galactic_editing.has_value());
         shot.credits_custom = state_ && state_->editing ? state_->editing->custom : impl.selection.custom_options;
+        shot.cheats_permitted = state_ && state_->editing ? state_->editing->cheats_permitted
+            : impl.host ? impl.selection.cheats_permitted : impl.offered && impl.offered->cheats_permitted;
         shot.lobby_layer = get_layer();
         shot.list_note = impl.checkpoint_list_note;
         if (auto* list = impl.list()) {
@@ -827,6 +829,7 @@ EawrLanLobby::Snapshot EawrLanLobby::snapshot() const {
             const auto& gc = state_ && state_->galactic_editing ? *state_->galactic_editing : *impl.galactic_options;
             shot.credits = gc.credits;
             shot.credits_custom = gc.custom;
+            shot.cheats_permitted = gc.cheats_permitted;
         }
         if (resources_->credits_bounds) {
             shot.credits_min = resources_->credits_bounds->minimum;

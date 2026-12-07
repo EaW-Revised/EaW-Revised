@@ -99,9 +99,9 @@ using LayerRoot = std::pair<std::string, std::filesystem::path>;
 
 inline constexpr std::string_view revised_layer_id = "builtin:revised";
 inline constexpr std::string_view revised_layer_folder = "Revised";
-inline constexpr std::array<std::string_view, 8> revised_presentation_xml{
+inline constexpr std::array<std::string_view, 9> revised_presentation_xml{
     "data/xml/revisedbuildtray.xml", "data/xml/revisedbuildtraygroups.xml",
-    "data/xml/revisedgiftsfx.xml", "data/xml/revisedincomebreakdown.xml", "data/xml/revisedplanetsearch.xml",
+    "data/xml/revisedgiftsfx.xml", "data/xml/revisedincomebreakdown.xml", "data/xml/revisedlightscale.xml", "data/xml/revisedplanetsearch.xml",
     "data/xml/revisedselectionsfx.xml", "data/xml/selectioncontrols.xml",
     "data/xml/sfxeventfilesadditions.xml"};
 

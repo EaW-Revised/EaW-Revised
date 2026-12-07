@@ -1,7 +1,9 @@
 #include "eawr/campaign/tactical_return_live.hpp"
 #include "eawr/campaign/starting_forces.hpp"
+#include "eawr/core/ascii.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/units/unit_tables.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -41,6 +43,30 @@ bool carries_named_hero(const std::span<const tactical::CarriedObject> children,
             || carries_named_hero(child.members, conflict, plan)) return true;
     }
     return false;
+}
+// WGM-80 / #9668: the type a defeated hero returns as. A hero carried inside a company or a squadron (a company's transport, a hero
+// squadron's container) returns as the original type of that company or squadron, not as the member's own type; the object itself counts
+// when it is one. A holder that is neither (a plain transport) leaves the type alone. Data decides: a type is a company or squadron
+// when its original type lists company or squadron units. Walks the immediate-container chain of the actor records, bounded by the object limit.
+gc::TypeId respawn_type_of(const gc::GalacticSnapshot& snapshot, const CampaignSetupPlan& plan, const sim::EntityId id, const gc::TypeId own) {
+    const auto records = snapshot.actor_records();
+    const auto find = [&](const sim::EntityId wanted) {
+        return std::find_if(records.begin(), records.end(), [&](const auto& row) { return row.id == wanted; });
+    };
+    const auto groups = [&](const gc::TypeId original) {
+        const auto* type = original ? plan.original_type(original) : nullptr;
+        return type && (!type->company_units.empty() || !type->squadron_units.empty());
+    };
+    gc::TypeId type = own;
+    auto at = find(id);
+    if (at == records.end()) return type;
+    if (groups(at->original_type)) type = at->original_type;
+    for (std::size_t depth = 0; depth < gc::galactic_max_objects && at->container; ++depth) {
+        at = find(at->container);
+        if (at == records.end() || !groups(at->original_type)) break;
+        type = at->original_type;
+    }
+    return type;
 }
 }
 core::Result<std::shared_ptr<StartingForceInputs>> rebuild_starting_force_inputs(
@@ -83,6 +109,32 @@ core::Result<void> bind_stock_hero_returns(GameSession& game, std::shared_ptr<co
     game.set_live_hero_returns(std::move(services));
     return core::Result<void>::success();
 }
+namespace {
+// WR-86/87: one participant's retreat rules from its faction content (countdown, playability, tutorial permission).
+core::Result<tactical::RetreatPlayer> faction_retreat_player(const Inputs& input, const gc::PlayerId player, const bool tutorial) {
+    const auto binding = std::find_if(input.plan.player_bindings().begin(), input.plan.player_bindings().end(),
+        [&](const auto& row) { return row.player.player_id == player; });
+    if (binding == input.plan.player_bindings().end()) return fail<tactical::RetreatPlayer>("participant faction is unbound");
+    auto faction = input.catalog.resolve(binding->faction, data::Category::faction);
+    if (!faction) return core::Result<tactical::RetreatPlayer>::failure(faction.error());
+    const auto* countdown = faction.value().value("Space_Retreat_Countdown_Seconds");
+    const auto* playable = faction.value().value("Is_Playable");
+    // WR-86: faction content starts with 15.99 seconds; XML overrides it.
+    auto faction_seconds = Fixed::from_ratio(1599, 100).value();
+    if (countdown) {
+        auto authored = number(countdown->value); if (!authored) return core::Result<tactical::RetreatPlayer>::failure(authored.error());
+        faction_seconds = authored.value();
+    }
+    auto duration = frames(faction_seconds); if (!duration) return core::Result<tactical::RetreatPlayer>::failure(duration.error());
+    bool can_retreat = false;
+    if (playable) {
+        data::tag_trace::used(playable->value);
+        can_retreat = data::retail::boolean(playable->value.raw_text).value_or(false);
+    }
+    // WR-87: playability gates requests in retreat_eligibility, never battle admission.
+    return core::Result<tactical::RetreatPlayer>::success({player, duration.value(), can_retreat, !tutorial});
+}
+} // namespace
 core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vfs::Vfs& filesystem,
     const data::Catalog& catalog, const CampaignSetupPlan& plan, RetreatLocomotorQualifier locomotor) {
     auto constants = data::load_document(filesystem, "Data/XML/GameConstants.xml");
@@ -127,27 +179,9 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
             prevent(reserve.id, deployment ? deployment->deployed : reserve.type, reserve.owner);
         }
         for (const auto player : {conflict.invader, conflict.defender}) {
-            const auto binding = std::find_if(input->plan.player_bindings().begin(), input->plan.player_bindings().end(),
-                [&](const auto& row) { return row.player.player_id == player; });
-            if (binding == input->plan.player_bindings().end()) return fail<void>("participant faction is unbound");
-            auto faction = input->catalog.resolve(binding->faction, data::Category::faction);
-            if (!faction) return core::Result<void>::failure(faction.error());
-            const auto* countdown = faction.value().value("Space_Retreat_Countdown_Seconds");
-            const auto* playable = faction.value().value("Is_Playable");
-            // WR-86: faction content starts with 15.99 seconds; XML overrides it.
-            auto faction_seconds = Fixed::from_ratio(1599, 100).value();
-            if (countdown) {
-                auto authored = number(countdown->value); if (!authored) return core::Result<void>::failure(authored.error());
-                faction_seconds = authored.value();
-            }
-            auto duration = frames(faction_seconds); if (!duration) return core::Result<void>::failure(duration.error());
-            bool can_retreat = false;
-            if (playable) {
-                data::tag_trace::used(playable->value);
-                can_retreat = data::retail::boolean(playable->value.raw_text).value_or(false);
-            }
-            // WR-87: playability gates requests in retreat_eligibility, never battle admission.
-            config.rules.players.push_back({player, duration.value(), can_retreat, !conflict.tutorial});
+            auto row = faction_retreat_player(*input, player, conflict.tutorial);
+            if (!row) return core::Result<void>::failure(row.error());
+            config.rules.players.push_back(row.value());
         }
         std::sort(config.rules.players.begin(), config.rules.players.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
         for (const auto& force : conflict.forces) {
@@ -176,6 +210,101 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
         if (auto valid = tactical::validate_retreat_rules(config.rules); !valid) return valid;
         content.retreat = std::move(config); return core::Result<void>::success();
     };
+    services.pending_retreat = [input, locomotor](const ConflictRecord& conflict, const units::UnitTables& tables) -> core::Result<PendingRetreatRules> {
+        PendingRetreatRules rules;
+        rules.attrition_factor = input->factor;
+        const auto side_of = [&](const gc::PlayerId owner) -> PendingRetreatSide* {
+            for (auto& side : rules.sides) if (side.player == owner) return &side;
+            return nullptr;
+        };
+        for (const auto player : {conflict.invader, conflict.defender}) {
+            auto row = faction_retreat_player(*input, player, conflict.tutorial);
+            if (!row) return core::Result<PendingRetreatRules>::failure(row.error());
+            PendingRetreatSide side; side.player = player; side.playable = row.value().playable;
+            side.tutorial_allowed = row.value().tutorial_allowed;
+            rules.sides.push_back(side);
+        }
+        std::sort(rules.sides.begin(), rules.sides.end(), [](const auto& a, const auto& b) { return a.player < b.player; });
+        const auto equal = [](const std::string_view left, const std::string_view right) {
+            return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(),
+                [](const unsigned char a, const unsigned char b) { return core::ascii_upper(a) == core::ascii_upper(b); });
+        };
+        const bool space = conflict.layer == BattleLayer::space;
+        const auto named_hero = [&](const sim::galactic::TypeId type) {
+            const auto* original = input->plan.original_type(type);
+            return original && original->named_hero.value_or(false);
+        };
+        // A force carries a named hero when a rider (any depth) bound to it is one.
+        const auto carries_hero = [&](auto&& self, const sim::EntityId carrier, const unsigned depth) -> bool {
+            if (depth > 8) return false;
+            for (const auto& row : conflict.forces)
+                if (row.carrier == carrier && (named_hero(row.type) || self(self, row.id, depth + 1))) return true;
+            return false;
+        };
+        // WRP-01/02/04: a retreat-prevention ability enabled for its owner (the story/corruption locks override the authored
+        // initial state) stops that owner's own retreat, as the in-battle countdown does. #9634 (owner): the same source also
+        // disables every ENEMY side's Retreat at the prompt, named like an INTERDICT source (the first in force order).
+        const auto note_prevention = [&](const ConflictForce& force, const units::UnitType& unit) {
+            for (const auto& ability : unit.production.retreat_prevention) {
+                bool enabled = ability.enabled;
+                for (const auto& lock : tables.campaign_ability_locks)
+                    if (lock.player == force.owner && equal(lock.type, unit.id) && lock.name == ability.name) enabled = lock.enabled;
+                if (!enabled) continue;
+                if (auto* bearer = side_of(force.owner)) bearer->own_prevention = true;
+                for (auto& enemy : rules.sides) if (enemy.player != force.owner && !enemy.enemy_source) enemy.enemy_source = force.id;
+            }
+        };
+        // One source pass in force order (DEV-43 names the FIRST source): a present force's own INTERDICT / retreat-prevention
+        // abilities, then those of the riders bound to it (any depth, in force order), then the next force. WIN-03: an INTERDICT
+        // ability prevents every enemy's retreat (space battles only).
+        const auto note_sources = [&](const ConflictForce& force, const units::UnitType& unit) {
+            if (!side_of(force.owner)) return;
+            if (space && std::any_of(unit.abilities.begin(), unit.abilities.end(),
+                    [](const auto& ability) { return ability.type == "INTERDICT"; }))
+                for (auto& enemy : rules.sides) if (enemy.player != force.owner && !enemy.enemy_source) enemy.enemy_source = force.id;
+            note_prevention(force, unit);
+        };
+        // A rider (a hero carried by a flagship) is in the battle with its carrier, and the in-battle ledger follows riders too
+        // (WRP-02/03): its enabled retreat-prevention and INTERDICT abilities count like a top-level unit's; the riders of a
+        // reinforcement or retained carrier are never reached.
+        const auto note_riders = [&](auto&& self, const sim::EntityId carrier, const unsigned depth) -> void {
+            if (depth > 8) return;
+            for (const auto& row : conflict.forces) {
+                if (row.carrier != carrier || row.role == ForceRole::retained) continue;
+                const auto* type = input->plan.original_type(row.type);
+                if (const auto* unit = type ? tables.find(type->name) : nullptr) note_sources(row, *unit);
+                self(self, row.id, depth + 1);
+            }
+        };
+        for (const auto& force : conflict.forces) {
+            // A retained or carried object has no unit of its own (a carried one is visited with its carrier).
+            if (force.role == ForceRole::retained || force.carrier != 0) continue;
+            const bool present = force.role != ForceRole::reinforcement;
+            if (force.role == ForceRole::rider) { if (present) note_riders(note_riders, force.id, 0); continue; }
+            const auto* type = input->plan.original_type(force.type);
+            if (!type) {
+                if (force.role == ForceRole::escort) { note_riders(note_riders, force.id, 0); continue; }
+                return fail<PendingRetreatRules>("retreat original type is unbound");
+            }
+            // Only units that start in the battle count: a reinforcement is not there until it is deployed, as the in-battle
+            // gate treats an undeployed reserve.
+            if (present) {
+                if (conflict.superweapon && force.id == conflict.superweapon)
+                    if (auto* owner = side_of(force.owner)) owner->owns_superweapon = true;
+                if (const auto* unit = tables.find(type->name)) note_sources(force, *unit);
+                note_riders(note_riders, force.id, 0);
+            }
+            tactical::RetreatActor actor; actor.id = force.id; actor.owner = force.owner;
+            actor.live = present; actor.locomotion = true; actor.hyperspace = type->hyperspace_capable.value_or(false);
+            actor.locomotor_allowed = true; // WR-54: supported base locomotion is not suspended; stopped != suspended.
+            actor.persistent = !force.destroy_after_tactical;
+            actor.carries_named_hero = carries_hero(carries_hero, force.id, 0);
+            const auto tactical_type = force.tactical_type ? force.tactical_type : force.type;
+            if (locomotor) { auto allowed = locomotor(tactical_type); if (!allowed) return core::Result<PendingRetreatRules>::failure(allowed.error()); actor.locomotor_allowed = allowed.value(); }
+            rules.actors.push_back(actor);
+        }
+        return core::Result<PendingRetreatRules>::success(std::move(rules));
+    };
     services.hero = [input](const ConflictRecord& conflict, const ConflictForce& force, const ForceResult& result,
         const gc::GalacticSnapshot& snapshot) -> core::Result<std::optional<gc::HeroDefeat>> {
         if (!force.hero || !result.hero_defeated) return core::Result<std::optional<gc::HeroDefeat>>::success({});
@@ -188,6 +317,8 @@ core::Result<StockTacticalReturnServices> prepare_stock_tactical_return(const vf
         if (const auto* whole = effective.value().value("Respawn_Whole_Team_When_Killed")) {
             data::tag_trace::used(whole->value); defeat.respawn_whole_team = data::retail::boolean(whole->value.raw_text).value_or(false);
         }
+        // WGM-80: a hero held by a company or squadron respawns as that holder's type.
+        defeat.respawn_type = respawn_type_of(snapshot, input->plan, force.id, force.type);
         if (snapshot.movement()) for (const auto& container : snapshot.movement()->contents) {
             if (container.container != force.id && std::none_of(container.children.begin(), container.children.end(), [&](const auto& row) { return row.id == force.id; })) continue;
             defeat.parent = type->squadron_units.empty() ? gc::HeroParent::transport : gc::HeroParent::nested_squadron;

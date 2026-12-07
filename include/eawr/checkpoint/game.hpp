@@ -86,7 +86,8 @@ struct GameCapture {
 // Owned snapshot taken at the save tick. Its envelope can be serialized after the session advances.
 [[nodiscard]] core::Result<Checkpoint> capture_save_sections(
     const campaign::GameSession& session, const Identities& build,
-    std::span<const std::uint8_t> hints, const mods::ModDescription& description);
+    std::span<const std::uint8_t> hints, const mods::ModDescription& description,
+    std::span<sim::galactic::ReplayCommandWindow> queued = {});
 [[nodiscard]] core::Result<std::vector<std::uint8_t>> save_game_checkpoint(
     const campaign::GameSession& session, const Identities& build,
     std::span<const std::uint8_t> presentation_hints = {},

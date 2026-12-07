@@ -2418,6 +2418,7 @@ int main(int argc, char** argv) {
     manual_special_weapon_binding();
     tactical_superweapon_bindings();
     hint_radar_bindings();
+    space_field_bindings();
     lookup_helper_bindings();
     object_presentation_calls();
     special_weapon_attachment();

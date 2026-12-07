@@ -6,10 +6,12 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/net/lockstep_session.hpp"
 #include "eawr/net/match_chat_hub.hpp"
+#include "eawr/platform/cheat_announcement.hpp"
 
 #include <array>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -103,7 +105,8 @@ net::ChatAllianceTable two_teams(std::size_t seats) {
 }
 std::vector<std::string> texts(const net::ChatSnapshot& snapshot) {
     std::vector<std::string> out;
-    for (const auto& line : snapshot.lines) out.push_back(line.system ? "sys:" + std::to_string(line.sender) : std::to_string(line.sequence) + ":" + std::to_string(line.sender) + ":" + line.text);
+    for (const auto& line : snapshot.lines) out.push_back(line.cheat ? "cheat:" + std::to_string(line.sender) + ":" + line.text + ":" + std::to_string(line.announcement)
+        : line.system ? "sys:" + std::to_string(line.sender) : std::to_string(line.sequence) + ":" + std::to_string(line.sender) + ":" + line.text);
     return out;
 }
 std::vector<net::MatchChatHub*> raw(std::vector<std::unique_ptr<net::MatchChatHub>>& hubs) {
@@ -186,6 +189,62 @@ void departed_seat_is_refused() {
     expect(lines.size() == 2 && lines[0] == "1:2:before leaving" && lines[1] == "sys:2", "the old line, then one 'left the game' line, nothing from the ghost");
     expect(snapshot->refused_frames >= 1, "the refused frame is counted");
     expect(hubs[1]->snapshot()->lines.size() == 2, "a guest shows the same");
+}
+
+// DC-7 #8374: every peer announces an executed cheat locally from the same recorded command: one line per id, nothing sent,
+// so a peer's announcement never reaches another peer and a recovered session that replays its record adds no duplicate.
+void cheat_announcement_is_local_deduplicated_and_never_networked() {
+    auto hubs = make_hubs(3);
+    Match match(3, raw(hubs));
+    expect(hubs[1]->submit("gg", net::ChatChannel::all), "queued");
+    match.run(raw(hubs), 40);
+    for (auto& hub : hubs) hub->announce_cheat(1, 1, "money");
+    for (auto& hub : hubs) hub->announce_cheat(1, 1, "money"); // a replayed record: still one line
+    for (auto& hub : hubs) hub->announce_cheat(2, 2, "spawn");
+    match.run(raw(hubs), 400);
+    for (const auto& hub : hubs) {
+        const auto lines = texts(*hub->snapshot());
+        expect(lines.size() == 3 && lines[0] == "1:1:gg" && lines[1] == "cheat:1:money:1" && lines[2] == "cheat:2:spawn:2",
+            "each peer shows the chat line, then one announcement per cheat, in order");
+        expect(hub->snapshot()->lines[1].system && hub->snapshot()->lines[1].sequence == 0, "an announcement is a local system line");
+    }
+    // A hub that announces alone puts nothing on the others' windows.
+    hubs[0]->announce_cheat(0, 3, "reveal");
+    match.run(raw(hubs), 400);
+    expect(hubs[0]->snapshot()->lines.size() == 4 && hubs[1]->snapshot()->lines.size() == 3 && hubs[2]->snapshot()->lines.size() == 3,
+        "an announcement is never sent over the network");
+}
+
+// DC-7 #8374: the shared announcement helper (a live battle and a watched replay use it): a record is announced once its tick
+// completed, a command refused at execution (an order_rejected of that tick for the same issuer and sequence) never is, and a
+// replay watcher's hub is local-only: it shows the lines and refuses every post.
+void announcement_helper_skips_refused_commands_and_a_replay_hub_is_local_only() {
+    namespace tactical = eawr::sim::tactical;
+    net::MatchChatHub::Options options = options_for(0, 2);
+    net::MatchChatHub hub(std::move(options));
+    hub.attach_local();
+    expect(hub.snapshot()->attached, "a replay watcher's window is shown");
+    expect(!hub.submit("hello", net::ChatChannel::all), "a replay watcher cannot post");
+    // Each record carries the simulation's own result (accepted), taken when its tick committed: the refused spawn (second) is
+    // never announced, and nothing about when the caller asks changes that (no snapshot or event of its tick is needed).
+    const std::array<tactical::DebugUseRecord, 3> records{{{0, 4, 7, 1, "money", true}, {1, 4, 8, 2, "spawn", false}, {2, 9, 7, 3, "reveal", true}}};
+    const auto seat_of = [](const tactical::PlayerId player) -> std::optional<net::PeerIndex> {
+        if (player == 7) return 0;
+        if (player == 8) return 1;
+        return std::nullopt;
+    };
+    // A presentation that stalled across the refused command's tick: the first ask comes long after, with only the records.
+    auto cursor = eawr::platform::announce_executed_cheats(hub, std::span<const tactical::DebugUseRecord>(records).first(2), seat_of, 0);
+    auto lines = texts(*hub.snapshot());
+    expect(cursor == 2 && lines.size() == 1 && lines[0] == "cheat:0:money:1", "the refused spawn is not announced after a stall, the executed money is");
+    cursor = eawr::platform::announce_executed_cheats(hub, std::span<const tactical::DebugUseRecord>(records).first(2), seat_of, cursor);
+    expect(cursor == 2 && hub.snapshot()->lines.size() == 1, "asking again adds nothing");
+    cursor = eawr::platform::announce_executed_cheats(hub, records, seat_of, cursor);
+    expect(cursor == 3 && hub.snapshot()->lines.size() == 2, "the later record is announced once");
+    // A record whose result the session never saw (accepted stays false, e.g. a restored session's past command) is not announced.
+    const std::array<tactical::DebugUseRecord, 1> unknown{{{3, 2, 7, 9, "money"}}};
+    cursor = eawr::platform::announce_executed_cheats(hub, unknown, seat_of, cursor);
+    expect(cursor == 4 && hub.snapshot()->lines.size() == 2, "a command with no known result is not announced");
 }
 
 void handoff_keeps_order_and_drops_chat_on_the_old_session() {
@@ -302,6 +361,8 @@ int main() {
         alliance_is_a_value_and_team_lines_follow_it();
         spectator_all_only_and_tagged();
         departed_seat_is_refused();
+        cheat_announcement_is_local_deduplicated_and_never_networked();
+        announcement_helper_skips_refused_commands_and_a_replay_hub_is_local_only();
         handoff_keeps_order_and_drops_chat_on_the_old_session();
         quiet_room_catch_up_retry_and_monotonic_clock();
         harness_seam_feeds_a_host_without_a_session();

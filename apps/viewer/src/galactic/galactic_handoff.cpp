@@ -704,7 +704,9 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         map.loading_begin_barrier = !spectating && std::count_if(metadata.seats.begin(), metadata.seats.end(),
             [](const auto& binding) { return binding.active && binding.human; }) == 1;
         const bool begin_barrier = map.loading_begin_barrier;
-        map.borrowed_battle = prepared; map.borrowed_feed = feed;
+        auto presentation = std::make_shared<LiveSessionView::PreparedBattle>(*prepared);
+        presentation->replay.setup.debug_permitted = game->debug_permitted();
+        map.borrowed_battle = std::move(presentation); map.borrowed_feed = feed;
         map.borrowed_player = view_player;
         map.borrowed_view_only = spectating; // #8182: watched only, no orders or order controls
         map.controller_seat = sim::SeatId{galaxy->local.seat};
@@ -1076,7 +1078,9 @@ bool GalacticMode::State::process_handoff(double delta) {
             galactic_view::battle_objective_defender(prepared->replay.setup.players, battle_player, entry->defender)}; // #9404
         // The handoff owns its loading screen. MapMode's externally supplied
         // screen requires a manual Begin, while this transition begins on ready.
-        map.borrowed_battle = prepared;
+        auto presentation = std::make_shared<LiveSessionView::PreparedBattle>(*prepared);
+        presentation->replay.setup.debug_permitted = game->debug_permitted();
+        map.borrowed_battle = std::move(presentation);
         map.borrowed_feed = feed;
         map.borrowed_player = battle_player;
         map.controller_seat = sim::SeatId{galaxy->local.seat};

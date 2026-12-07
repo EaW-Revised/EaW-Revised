@@ -5,6 +5,7 @@
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/mp_roster.hpp"
+#include "eawr/sim/galactic/debug_console.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1410,6 +1411,21 @@ void cooperative_cross_path_corpus() {
     }
 }
 
+void campaign_battle_debug_permission() {
+    const eawr::sim::InlineExecutor executor;
+    for (const auto& [networked, allowed] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+        auto config = n_sides_setup(1, false);
+        config.networked_transport = networked;
+        config.debug_commands = allowed;
+        auto record = conflict(config, 2);
+        auto game = take(campaign::GameSession::create(config));
+        check(game.stage_battle(record, content(record), campaign::ScriptRequirement::none));
+        (void)take(game.step(executor));
+        expect(game.battle()->initial_setup().debug_permitted == (!networked || allowed),
+            "campaign battle permits local single-player and obeys the multiplayer switch");
+    }
+}
+
 void cooperative_no_human_and_solo() {
     const eawr::sim::InlineExecutor executor;
     for (const auto mode : {0, 1, 2}) {
@@ -1433,7 +1449,7 @@ void cooperative_no_human_and_solo() {
                 "P7 no-human and solo sides preserve the policy-off faction command model");
         expect(!game.battle()->controller_policy(), "P7 no-human, human-AI and one-human-per-side battles do not enable cooperative splitting");
         auto expected = record.tactical; expected.seed = campaign::child_seed(config.seed, record.id);
-        expected.debug_permitted = config.debug_commands; // DC-4: the child battle takes the galaxy's agreed permission
+        expected.debug_permitted = galactic::debug_console_permitted(config);
         expect(game.battle()->initial_setup() == expected,
             "policy-off GC entry preserves every setup field apart from its existing child seed");
         auto supplied = record;
@@ -1648,6 +1664,7 @@ int case_galactic_seat_roles_tests() {
     std::string running;
     try {
         running = "seeded_controller_ties"; seeded_controller_ties();
+        running = "campaign_battle_debug_permission"; campaign_battle_debug_permission();
         running = "cooperative_no_human_and_solo"; cooperative_no_human_and_solo();
         running = "cooperative_cross_path_corpus"; cooperative_cross_path_corpus();
         running = "cooperative_departure_continuation"; cooperative_departure_continuation();

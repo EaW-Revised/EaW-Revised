@@ -3499,6 +3499,45 @@ void category_team_table_order() {
                 && hinted.hint_objects[4].type == skirmish::type_id("Placed_Walker"),
             "BHR-01: a placement that became a simulation object is that object (no row, no position)");
     }
+    {
+        // Find_Nearest_Space_Field: the setup maps every type whose footprint is an asteroid field, ion storm or nebula (obstacle or
+        // unit) to its kinds; a plain type and a type with several flags are classified from the same footprint table.
+        eawr::units::UnitTables field_tables;
+        for (const auto& [id, nebula, asteroid, storm] : {std::tuple{"Neb", true, false, false}, std::tuple{"Ast", false, true, false},
+                 std::tuple{"Storm", false, false, true}, std::tuple{"Plain", false, false, false}, std::tuple{"NebStorm", true, false, true}}) {
+            eawr::units::ObstacleType obstacle;
+            obstacle.id = id;
+            obstacle.footprint.space_obstacle = true;
+            obstacle.space_layer = "StaticObject";
+            obstacle.footprint.hazard.nebula = nebula;
+            obstacle.footprint.hazard.asteroid_field = asteroid;
+            obstacle.footprint.hazard.ion_storm = storm;
+            field_tables.obstacles.push_back(obstacle);
+        }
+        eawr::units::UnitType hazard_unit;
+        hazard_unit.id = "Unit_Field";
+        hazard_unit.footprint.hazard.asteroid_field = true;
+        hazard_unit.movement.space_layer = "StaticObject";
+        field_tables.units.push_back(hazard_unit);
+        // A field-flagged type that is not in the static layer (a moving unit or a hardpoint of another layer) is no candidate.
+        eawr::units::UnitType moving_unit;
+        moving_unit.id = "Moving_Field";
+        moving_unit.footprint.hazard.asteroid_field = true;
+        moving_unit.movement.space_layer = "Fighter";
+        field_tables.units.push_back(moving_unit);
+        eawr::units::ObstacleType layerless;
+        layerless.id = "Layerless_Field";
+        layerless.footprint.hazard.nebula = true;
+        field_tables.obstacles.push_back(layerless);
+        const auto kinds = skirmish::ai_setup(skirmish::SkirmishStart{}, skirmish::StartInputs{}, field_tables).space_field_kinds;
+        expect(kinds.size() == 5 && kinds.at(skirmish::type_id("Neb")) == foc::ai_space_field_nebula
+                && kinds.at(skirmish::type_id("Ast")) == foc::ai_space_field_asteroid
+                && kinds.at(skirmish::type_id("Storm")) == foc::ai_space_field_ion_storm
+                && kinds.at(skirmish::type_id("NebStorm")) == (foc::ai_space_field_nebula | foc::ai_space_field_ion_storm)
+                && kinds.at(skirmish::type_id("Unit_Field")) == foc::ai_space_field_asteroid && !kinds.contains(skirmish::type_id("Plain"))
+                && !kinds.contains(skirmish::type_id("Moving_Field")) && !kinds.contains(skirmish::type_id("Layerless_Field")),
+            "Find_Nearest_Space_Field: ai_setup classifies the field types from the unit tables' footprints");
+    }
 }
 
 

@@ -87,6 +87,10 @@
       "constant": "battle_view_ready"
     },
     {
+      "opcode": 22,
+      "constant": "pending_battle_retreat"
+    },
+    {
       "opcode": 62,
       "constant": "debug_set_planet_owner"
     },
@@ -104,7 +108,7 @@
     }
   ],
   "reserved": {
-    "first": 22,
+    "first": 23,
     "last": 61
   }
 }

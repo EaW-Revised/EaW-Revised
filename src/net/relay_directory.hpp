@@ -69,6 +69,7 @@ private:
     void erase_room(std::map<std::string, Room>::iterator);
     void leave(std::uint64_t);
     Room* member_room(std::uint64_t);
+    void restate_scoped_occupancy(Room&); // the row of a scoped room is the seat table, clamped to [1, capacity]
     Room* owned(const std::string&, const std::string&, const std::string&);
     bool hash_allowed(const std::string& prefix, Time);
 };

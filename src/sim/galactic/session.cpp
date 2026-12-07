@@ -217,7 +217,7 @@ core::Result<void> GalacticSession::load_checkpoint_state(std::span<const std::u
         impl_->published_actor_records.reset(); impl_->published_production_originals.reset();
         impl_->production_offer_hashes.reset(); impl_->production_offer_rows.reset(); impl_->view_publications.clear();
         impl_->published_economy_input_generation.reset();
-        impl_->income_forecast_cache.reset(); impl_->gathered_income_inputs.reset();
+        impl_->income_forecast_cache.reset(); impl_->gathered_income_inputs.reset(); impl_->shared_offer_basis.reset();
         impl_->income_inputs_stored = 0; impl_->reduction_sources_key.reset(); impl_->reduction_sources_cache.clear();
         impl_->movement_access_generation = std::numeric_limits<std::uint64_t>::max();
         impl_->control_stealth_inputs.clear(); impl_->control_stealth_generation = 0;

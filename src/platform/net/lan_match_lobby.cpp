@@ -415,7 +415,7 @@ core::Result<void> TcpLanMatch::validate_lobby(const net::LobbySnapshot& state, 
         auto options = decode_lan_lobby_game(state);
         if (!options) return core::Result<void>::failure(options.error());
         const auto map = std::find_if(lobby_maps_.begin(), lobby_maps_.end(), [&](const auto& value) { return value.path == state.game.map; });
-        if (map == lobby_maps_.end() || !map->unavailable.empty()) return lobby_fail<void>(net::LobbyReason::invalid_choice, "TEXT_MAP_NOT_AVAILABLE_TO_PLAY");
+        if (map == lobby_maps_.end() || !map->unavailable.empty()) return lobby_fail<void>(net::LobbyReason::invalid_choice, "The selected map is unavailable. Install the same map on both computers.");
         // WSS-17/18 gate Ready/Start, not intermediate edits or staging snapshots.
         if (auto slots = skirmish::validate_setup_slots(*options.value().slots, map->metadata, false, starting); !slots)
             return lobby_fail<void>(net::LobbyReason::invalid_choice, slots.error().message);

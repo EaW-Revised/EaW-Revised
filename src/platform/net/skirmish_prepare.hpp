@@ -10,7 +10,7 @@
 #include <set>
 namespace eawr::scene { class ModelPrefetch; }
 namespace eawr::presentation::godot_backend {
-// Run on a preparation worker. Hash the effective XML/Lua and available lobby maps, never profile IDs or disk paths.
+// Run on a preparation worker. Hash effective XML/Lua, never the local map list, profile IDs or disk paths.
 [[nodiscard]] core::Result<core::PreparedContentIdentity> skirmish_room_content(const vfs::Vfs&,
     std::span<const skirmish::SetupMap>, const std::vector<std::string>& mod_labels);
 // LLB-18: one row control model for editing, canonical staging and match preparation.

@@ -6,6 +6,10 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <string>
+
+namespace eawr::data { struct XmlDocument; }
+namespace eawr::vfs { class Vfs; }
 
 // Engine-independent scene lighting (P1-04, #25).
 //
@@ -76,6 +80,19 @@ struct Environment final {
     Color shadow;
     EnvironmentSource source{EnvironmentSource::alo_viewer_default};
 };
+
+// Render-only mod extension. An omitted value is exactly neutral.
+struct LightScale final {
+    float sun{1.0F}, fill{1.0F}, ambient{1.0F}, specular{1.0F}, shadow{1.0F};
+};
+struct LightScaleResult final {
+    LightScale value;
+    std::string error;
+};
+inline constexpr std::string_view light_scale_path = "Data/XML/RevisedLightScale.xml";
+[[nodiscard]] LightScaleResult parse_light_scale(const data::XmlDocument& document);
+[[nodiscard]] LightScaleResult load_light_scale(const vfs::Vfs& files);
+void apply_light_scale(Environment& environment, const LightScale& scale) noexcept;
 
 [[nodiscard]] Environment alo_viewer_default_environment() noexcept;
 

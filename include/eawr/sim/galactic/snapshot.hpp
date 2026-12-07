@@ -6,6 +6,7 @@
 #include "eawr/sim/galactic/corruption_views.hpp"
 #include "eawr/sim/galactic/hero_action_views.hpp"
 #include "eawr/sim/galactic/observer.hpp"
+#include "eawr/sim/galactic/offer_book.hpp"
 #include "eawr/sim/galactic/production.hpp"
 #include "eawr/sim/galactic/types.hpp"
 
@@ -164,6 +165,8 @@ struct SharedSnapshotSections {
     std::shared_ptr<const std::optional<VictoryState>> victory{};
     std::shared_ptr<const std::optional<EconomyCorruptionState>> economy_corruption{};
     std::shared_ptr<const std::vector<CorruptionMenu>> corruption_information{};
+    // The lazily evaluated production-offer rows of this publication; replaces `production_offers`/`shared_production_offers`.
+    std::shared_ptr<const ProductionOfferBook> production_offers{};
 };
 
 class GalacticSnapshot final {
@@ -264,14 +267,24 @@ public:
         static const std::optional<ProductionSetup> none;
         return production_ ? *production_ : none;
     }
+    // EVERY producer's offer rows (#9774): evaluates the whole column on first use and keeps it with the publication. Drivers,
+    // the install CLI and memory accounting read this; a reader that needs one planet reads production_offers_for().
     [[nodiscard]] std::span<const ObservedProductionOffer> production_offers() const noexcept {
         if (native_base_) {
             if (const auto* changes = native_column(NativeColumn::production_offers)) return std::span<const ObservedProductionOffer>(*changes->production_offers);
             return native_base_->production_offers();
         }
+        if (offer_book_) return offer_book_->all();
         return production_offers_ ? std::span<const ObservedProductionOffer>(*production_offers_)
             : std::span<const ObservedProductionOffer>{};
     }
+    // One producer's offer rows (the viewer's open planet), evaluated on first use and cached per producer; equal to the
+    // rows of that planet in production_offers(). Empty for a planet that is not one of the view player's admitted producers.
+    [[nodiscard]] ProductionOfferRows production_offers_for(PlanetId planet) const;
+    // The number of rows production_offers() holds, without evaluating any.
+    [[nodiscard]] std::size_t production_offer_count() const;
+    // Counters of the row cache this publication reads (null work when the rows were handed in by value).
+    [[nodiscard]] ProductionOfferWork production_offer_work() const;
     // The publication holds one menu per discovered planet of the local player, sorted by planet when it is built,
     // so a lookup is a binary search instead of a scan of every menu and observation.
     [[nodiscard]] const CorruptionMenu* corruption_information(PlanetId planet) const noexcept {
@@ -470,6 +483,7 @@ private:
     std::shared_ptr<const std::optional<VictoryState>> victory_;
     // Derived observer-local presentation data, excluded from canonical bytes.
     std::shared_ptr<const std::vector<ObservedProductionOffer>> production_offers_;
+    std::shared_ptr<const ProductionOfferBook> offer_book_;
     std::optional<EconomyForecast> economy_forecast_;
     std::shared_ptr<const std::vector<PlanetIncomeForecast>> unfiltered_income_rows_;
     // Derived observer-local prepared facts; the campaign host remains a seam.

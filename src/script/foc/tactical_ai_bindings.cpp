@@ -4,6 +4,7 @@
 #include "eawr/script/authoritative/letter_box.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
 
+#include "serial_request.hpp"
 #include "tactical_ai_internal.hpp"
 
 #include <algorithm>
@@ -207,7 +208,14 @@ core::Result<ValueList> evaluate_perception(const Host& host, BindingContext& co
                 target = host.engine->target(location->id);
             }
         }
+        // #9731: see FindTarget; a request leaves before the failure report and its zero.
+        std::optional<::eawr::script::foc::detail::SerialRequestScope> serial_request;
+        if (context.serial_continuation_eligible()) serial_request.emplace();
         const auto value = host.engine->evaluate(*as_text(arguments[0]), static_cast<tactical::PlayerId>(player->id), target);
+        if (serial_request && serial_request->raised()) {
+            context.request_serial();
+            return none();
+        }
         if (!value) {
             context.report(authoritative::codes::unsupported_api, "EvaluatePerception(" + *as_text(arguments[0]) + ") failed; 0");
             return one(number(LuaNumber(0)));

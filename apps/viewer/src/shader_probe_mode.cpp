@@ -93,6 +93,7 @@ struct EffectAnswer final {
     bool translated{};
     std::size_t variants{}, translated_variants{};
     std::string provider{"none"};
+    std::string vertex_semantics;
     std::string fallback;
     std::string diagnostics{"[]"};
     // Step 3 (#5418): a compiled effect lists its stage programs; a stage preshader refuses the whole stage. A source-form
@@ -130,6 +131,7 @@ EffectAnswer answer_for(const activation::Generation& generation, std::string_vi
         answer.translated = true;
         answer.provider = std::string(provider_name(
             shader_material::routing::provider_refusal(resident->program, false, false)));
+        answer.vertex_semantics = shader_material::vertex_semantic_names(resident->program.vertex_semantics);
     }
     return answer;
 }
@@ -281,7 +283,8 @@ bool ShaderProbeMode::State::run(Node3D& host) {
             uses << ",\"route_on\":" << core::json_quote(final_route) << ",\"translator\":{\"effect_found\":"
                  << (answer.found ? "true" : "false") << ",\"admitted\":" << (answer.translated ? "true" : "false")
                  << ",\"variants\":" << answer.variants << ",\"translated_variants\":" << answer.translated_variants
-                 << ",\"provider_refusal\":" << core::json_quote(answer.provider) << ",\"form\":" << core::json_quote(answer.form) << ",\"programs\":" << answer.programs << ",\"preshader_programs\":" << answer.preshader_programs
+                 << ",\"provider_refusal\":" << core::json_quote(answer.provider)
+                 << ",\"vertex_semantics\":" << core::json_quote(answer.vertex_semantics) << ",\"form\":" << core::json_quote(answer.form) << ",\"programs\":" << answer.programs << ",\"preshader_programs\":" << answer.preshader_programs
                  << ",\"diagnostics\":" << answer.diagnostics << "}";
         }
         uses << "}";

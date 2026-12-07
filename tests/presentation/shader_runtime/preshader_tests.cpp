@@ -128,5 +128,34 @@ void refusals() {
       auto b = base(); auto parsed = pre::parse(source, b.build()); auto workspace = pre::make_workspace(parsed.value()); workspace.input.pop_back();
       check(!pre::evaluate(source, parsed.value(), workspace), "mismatched workspace refuses"); }
 }
+// PRSI lists the output-register runs a program writes: one pair for a contiguous write, two (a 13-dword block) when the writes leave a gap.
+void prsi_ranges() {
+    const auto two_runs = [] { tb::Builder b; b.code = {{0x10000004U, {{input, 0U}, {output, 0U}}}, {0x10000004U, {{input, 4U}, {output, 12U}}}}; return b; };
+    std::vector<double> out;
+    { auto b = two_runs(); check(run(b, {1, 2, 3, 4, 5, 6, 7, 8}, out) && out.size() == 16U && out[0] == 1.0 && out[12] == 5.0 && out[15] == 8.0, "a two-run PRSI parses and evaluates"); }
+    { auto b = two_runs(); const auto expr = b.build(); check(expr.sections[1].bytes.size() == 4U + 13U * 4U, "two separate writes make a 13-dword PRSI block"); }
+    { auto b = two_runs(); b.prsi_ranges = {{0U, 1U}, {2U, 3U}}; check(run(b, {1, 2, 3, 4, 5, 6, 7, 8}, out), "declared runs may cover more than the code writes"); }
+    { auto b = two_runs(); b.prsi_ranges = {{0U, 1U}}; core::Diagnostic e;
+      check(!run(b, {}, out, &e) && e.code == pre::diagnostic_codes::structure, "a write outside the declared runs refuses"); }
+    { auto b = two_runs(); b.prsi_dwords = 12U; core::Diagnostic e; check(!run(b, {}, out, &e) && e.code == pre::diagnostic_codes::structure, "an even PRSI size refuses"); }
+    { auto b = two_runs(); b.prsi_ranges = {{0U, 1U}, {1U, 3U}}; core::Diagnostic e;
+      check(!run(b, {}, out, &e) && e.code == pre::diagnostic_codes::structure, "touching runs refuse"); }
+    { auto b = two_runs(); b.prsi_ranges = {{3U, 1U}, {0U, 1U}}; core::Diagnostic e;
+      check(!run(b, {}, out, &e) && e.code == pre::diagnostic_codes::structure, "unordered runs refuse"); }
+    const auto patched = [&](std::size_t dword, std::uint32_t value) {
+        auto b = two_runs(); auto expr = b.build();
+        std::vector<std::byte> bytes(expr.sections[1].bytes.begin(), expr.sections[1].bytes.end());
+        for (unsigned i = 0U; i < 4U; ++i) bytes[4U + dword * 4U + i] = static_cast<std::byte>((value >> (8U * i)) & 255U);
+        expr.sections[1].bytes = bytes;
+        auto parsed = pre::parse(source, expr);
+        return !parsed && parsed.error().code == pre::diagnostic_codes::structure;
+    };
+    check(patched(6U, 3U), "a range count that disagrees with the size refuses");
+    check(patched(6U, 0U), "a zero range count refuses");
+    check(patched(3U, 9U), "a span that disagrees with the runs refuses");
+    check(patched(0U, 1U), "a first dword that is not the first run's start refuses");
+    check(patched(1U, 1U), "a nonzero header dword refuses");
+    check(patched(12U, 1U), "a nonzero tail dword refuses");
+}
 } // namespace
-int main() { arithmetic(); refusals(); return checks.finish(); }
+int main() { arithmetic(); refusals(); prsi_ranges(); return checks.finish(); }

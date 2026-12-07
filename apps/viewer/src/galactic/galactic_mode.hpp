@@ -19,7 +19,7 @@
 #include <string_view>
 #include <vector>
 
-namespace eawr::presentation::console { class GalaxyLink; }
+namespace eawr::presentation::console { class BattleLink; class GalaxyLink; }
 
 namespace eawr::presentation::godot_backend {
 
@@ -178,6 +178,7 @@ public:
         bool battle{}; // a battle of this campaign is on screen
     };
     [[nodiscard]] ConsoleFacts console_facts() const;
+    [[nodiscard]] presentation::console::BattleLink* console_battle();
     // DC-5 (#8378): what the galaxy lends the console's phase 1 commands (names, permission, the order path, the reveal).
     [[nodiscard]] presentation::console::GalaxyLink& console_galaxy();
     [[nodiscard]] std::optional<bool> perf_overlay(std::optional<bool> shown);

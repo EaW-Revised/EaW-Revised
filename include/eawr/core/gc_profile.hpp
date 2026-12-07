@@ -61,6 +61,8 @@ enum class Phase : std::size_t {
     tick_object_scripts, tick_history,
     // Inside the object-script service (serial, wall): attachment reconcile, due-pump admission, the scheduler service.
     obj_reconcile, obj_admission, obj_service,
+    // Battle hand-off on the sim thread (#9640; serial, wall): the entry service call and what it and stage_battle spend it on.
+    be_entry_service, be_stage, be_stage_scripts, be_stage_create, be_stage_scripted, be_stage_hash, be_res_prep, be_res_reach_possible, be_res_prepare, be_res_reach_selected, be_res_build, be_res_rules, be_res_reach_exact, be_res_content, be_res_bind,
     snap_sorted, snap_observer, snap_menus, snap_economy_input, snap_forecast, snap_corruption, snap_offers, snap_construct,
     // The galactic AI manager's due services (serial, wall): which lifecycle service holds the barrier (#6933).
     svc_perception, svc_goals, svc_planning, svc_execution, svc_learning, svc_templates,
@@ -100,6 +102,7 @@ inline constexpr std::array<std::string_view, static_cast<std::size_t>(Phase::co
     "tick_apply_returns", "tick_finish_step", "tick_publish",
     "tick_object_scripts", "tick_history",
     "obj_reconcile", "obj_admission", "obj_service",
+    "be_entry_service", "be_stage", "be_stage_scripts", "be_stage_create", "be_stage_scripted", "be_stage_hash", "be_res_prep", "be_res_reach_possible", "be_res_prepare", "be_res_reach_selected", "be_res_build", "be_res_rules", "be_res_reach_exact", "be_res_content", "be_res_bind",
     "snap_sorted", "snap_observer", "snap_menus", "snap_economy_input", "snap_forecast", "snap_corruption", "snap_offers", "snap_construct",
     "svc_perception", "svc_goals", "svc_planning", "svc_execution", "svc_learning", "svc_templates",
     "goal_propose", "goal_allocate", "goal_time", "goal_fund", "goal_maintain", "goal_attach", "selection_input", "galactic_estimate",

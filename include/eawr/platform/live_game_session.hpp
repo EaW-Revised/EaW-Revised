@@ -334,6 +334,12 @@ struct LiveGameFrame {
 [[nodiscard]] std::optional<LiveGameOrder> battle_choice_order(const LiveGameFrame&,
     sim::galactic::SeatId, sim::EntityId conflict, bool tactical);
 
+// DEV-43 (#9634): the command that withdraws the seat's side from the open Fight / Auto-Resolve prompt (PendingBattleRetreat, session
+// opcode 22). nullopt unless the prompt's own view offers it to that seat; `frame.pending_conflict->retreat.refusal` is the reason
+// to show on a disabled button, `retreat.source` the enemy unit that blocks it. The session command boundary stays the authority.
+[[nodiscard]] std::optional<LiveGameOrder> pending_battle_retreat_order(const LiveGameFrame&, sim::galactic::SeatId,
+    sim::EntityId conflict);
+
 // D11 (legacy #8082): the command that joins `first` (the player team) or the other side for a seat whose join is open;
 // nullopt for any other seat or once the join is decided. The session command boundary stays the final authority.
 [[nodiscard]] std::optional<LiveGameOrder> battle_join_order(const LiveGameFrame&, sim::galactic::SeatId,
@@ -469,6 +475,8 @@ public:
         // notes), under the session state mutex like command_source: it must not call back into the session.
         // Headless reports use it; presentation does not.
         std::function<void(std::span<const core::Diagnostic>)> tick_diagnostics{};
+        // Opt-in publication timing lines; may be called concurrently from session and presentation threads.
+        std::function<void(std::string_view)> publication_timing_log{};
         // The mounted game data. When set (a prepared campaign fills it in), the script faults of a step are counted in the
         // degradation ledger under the layer their script comes from; unset, they are counted as "unknown". Observation only.
         std::shared_ptr<const vfs::Vfs> fault_files{};

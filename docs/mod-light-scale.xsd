@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:simpleType name="scale"><xs:restriction base="xs:float"><xs:minInclusive value="0"/><xs:maxInclusive value="3.4028235e38"/></xs:restriction></xs:simpleType>
+  <xs:element name="Revised_Light_Scale"><xs:complexType><xs:choice minOccurs="0" maxOccurs="unbounded">
+    <xs:element name="Sun" type="scale"/><xs:element name="Fill" type="scale"/>
+    <xs:element name="Ambient" type="scale"/><xs:element name="Specular" type="scale"/>
+    <xs:element name="Shadow_Strength" type="scale"/>
+  </xs:choice></xs:complexType></xs:element>
+</xs:schema>

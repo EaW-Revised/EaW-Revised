@@ -16,6 +16,7 @@
 #include "viewer_path.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/presentation/render_categories.hpp"
+#include "viewer_light_scale.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/os.hpp>
@@ -846,8 +847,9 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 return state.fail_ready("--eawr-populate takes no --eawr-space-control");
             }
             std::string environment_failure;
-            const auto space_lighting = SpacePopulation::environment(map, state.environment_choice, environment_failure);
+            auto space_lighting = SpacePopulation::environment(map, state.environment_choice, environment_failure);
             if (!space_lighting) return state.fail_ready(environment_failure);
+            lighting::apply_light_scale(*space_lighting, viewer_light_scale(*state.filesystem));
             if (!state.space_hardpoint_states.empty() && !state.space_place_object) {
                 return state.fail_ready("--eawr-space-hardpoint-state requires --eawr-space-place-object");
             }

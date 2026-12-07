@@ -39,6 +39,13 @@ bool valid_room(std::string_view room) {
 // Payload values are represented by their length and SHA-256; scalar terms and
 // the small human roster are written directly. No credentials live in these terms.
 std::string offer_difference(const SetupOffer& host, const SetupOffer& local, bool host_delay) {
+    if (host.domain == tactical_setup_domain && local.domain == tactical_setup_domain && host.setup != local.setup) {
+        const auto a = decode_skirmish_setup(host.setup), b = decode_skirmish_setup(local.setup);
+        if (a && b && a.value().skirmish && b.value().skirmish
+            && (a.value().skirmish->map != b.value().skirmish->map
+                || a.value().skirmish->map_sha256 != b.value().skirmish->map_sha256))
+            return "The selected map differs between players. Install the same map on both computers.";
+    }
     std::string message{setup_offer_differs_message};
     if (host.domain == galactic_setup_domain && local.domain == galactic_setup_domain)
         if (const auto part = galactic_setup_difference(host.setup, local.setup); !part.empty())

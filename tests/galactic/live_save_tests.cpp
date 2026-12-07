@@ -133,6 +133,38 @@ void retained_invasion_input() {
     galactic::OfferPool pool;
     auto pooled = take(platform::save_detail::encode_input(initial, 4, input, &pool));
     expect(pooled.version == 4, "a pooled live-input section is version 4");
+    auto recording = galactic::GalacticReplay{initial, 4, {}};
+    recording.setup.interactive_seat = {1};
+    recording.native_effects.push_back({2, 1, galactic::NativeEffectPhase::barrier,
+        galactic::NativeEffectKind::production, {7}});
+    auto windows = take(platform::save_detail::input_windows(4, input));
+    const auto canonical = take(galactic::write_replay(recording, &pool));
+    std::vector<std::uint8_t> standalone;
+    expect(take(galactic::write_replay(recording, &pool, &standalone, windows, initial.interactive_seat)) == canonical
+        && standalone == take(galactic::write_replay(recording)), "sharing preserves both primary encodings");
+    expect(take(platform::save_detail::input_section_from(windows, true)).bytes == pooled.bytes,
+        "queued windows keep their own ticks, seat and commands without inheriting the capture journal");
+    // The writer's API accepts one setup snapshot, so later changes to its source cannot leak into either window.
+    auto live_setup = initial;
+    auto snapshot = galactic::GalacticReplay{live_setup, 4, {}};
+    ++live_setup.seed;
+    auto snapshot_windows = take(platform::save_detail::input_windows(4, input));
+    take(galactic::write_replay(snapshot, nullptr, nullptr, snapshot_windows, live_setup.interactive_seat));
+    for (const auto& window : snapshot_windows) {
+        const auto decoded = take(galactic::parse_replay(window.encoded));
+        expect(decoded.setup.seed == snapshot.setup.seed && decoded.setup.seed != live_setup.seed,
+            "both windows use the recorded non-seat setup, even if its source changes");
+    }
+    auto fresh_windows = take(platform::save_detail::input_windows(4, input));
+    take(galactic::write_replay({live_setup, 4, {}}, nullptr, nullptr, fresh_windows, live_setup.interactive_seat));
+    for (const auto& window : fresh_windows)
+        expect(take(galactic::parse_replay(window.encoded)).setup.seed == live_setup.seed,
+            "a fresh recording uses the changed non-seat setup");
+    windows[0].final_tick_count = 5;
+    expect(!galactic::write_replay(recording, &pool, nullptr, windows, initial.interactive_seat),
+        "a shared setup still refuses a command on or past its own window frontier");
+    input.orders.front().tick = 3;
+    expect(!platform::save_detail::input_windows(4, input), "a command before the save frontier is rejected");
     eawr::checkpoint::Checkpoint with_pool;
     with_pool.header = saved.header;
     with_pool.sections.push_back({static_cast<std::uint16_t>(eawr::checkpoint::SectionId::offer_pool), eawr::checkpoint::galaxy_section_version, true, pool.encode()});

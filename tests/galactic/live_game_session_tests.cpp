@@ -2086,7 +2086,7 @@ void invasion_accept_command() {
             "invasion accept rejects truncated, trailing and zero-conflict payloads");
     expect(galactic::session_opcodes::invasion_accept == 16 && galactic::session_opcodes::gui_click == 17 && galactic::session_opcodes::corruption_dialog_opened == 18
             && galactic::session_opcodes::seat_admit == 19 && galactic::session_opcodes::debug_console == 20 && galactic::session_opcodes::battle_view_ready == 21
-            && galactic::session_opcodes::first_reserved == 22
+            && galactic::session_opcodes::pending_battle_retreat == 22 && galactic::session_opcodes::first_reserved == 23
             && galactic::session_opcodes::debug_set_fleet_orbit == 63 && galactic::session_opcodes::story_speech_done == 64,
         "the coordinator-assigned session opcode leaves the reserved walk range after it");
 
