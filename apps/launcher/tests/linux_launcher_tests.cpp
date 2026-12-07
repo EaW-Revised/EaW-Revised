@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <spawn.h>
 #include <sstream>
 #include <thread>
 #include <sys/wait.h>
@@ -378,13 +379,32 @@ int run_as_launcher() {
     return 0;
 }
 
+enum class NameKill { sent, no_pkill, failed };
+
+// pkill -TERM -f <pattern>, run directly: through a shell, the shell's own command line would hold the pattern too.
+NameKill kill_by_name(const std::string& pattern) {
+    std::string owned[] = {"pkill", "-TERM", "-f", pattern};
+    char* arguments[] = {owned[0].data(), owned[1].data(), owned[2].data(), owned[3].data(), nullptr};
+    pid_t pkill = 0;
+    if (::posix_spawnp(&pkill, "pkill", nullptr, nullptr, arguments, environ) != 0) return NameKill::no_pkill;
+    int status = 0;
+    pid_t reaped = -1;
+    do reaped = ::waitpid(pkill, &status, 0);
+    while (reaped < 0 && errno == EINTR);
+    if (reaped != pkill) return NameKill::failed;
+    constexpr int kSpawnedButNotExecuted = 127;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == kSpawnedButNotExecuted) return NameKill::no_pkill;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? NameKill::sent : NameKill::failed;
+}
+
 // A name-based kill (pkill, killall) ends every process whose command line matches. On macOS that includes the
 // death guard, a fork of the launcher with the launcher's own command line: the game must still end with the launcher.
 void game_ends_when_the_launcher_is_killed_by_name(const char* program) {
     constexpr int kGuardStartupWaitMs = 300;
     constexpr int kExitPollStepMs = 50;
     constexpr int kExitPollSteps = 100;
-    const std::string marker = "eawr-kill-by-name-" + std::to_string(::getpid());
+    // The trailing "-end" keeps one run's marker from matching another's whose pid it prefixes (1234 and 12345).
+    const std::string marker = "eawr-kill-by-name-" + std::to_string(::getpid()) + "-end";
     int out[2] = {-1, -1};
     CHECK(::pipe(out) == 0);
     const pid_t launcher = ::fork();
@@ -402,12 +422,23 @@ void game_ends_when_the_launcher_is_killed_by_name(const char* program) {
     CHECK(game > 0);
     if (game <= 0) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(kGuardStartupWaitMs));
-    CHECK(std::system(("pkill -TERM -f " + marker).c_str()) == 0);
+    const NameKill kill_outcome = kill_by_name(marker);
+    if (kill_outcome == NameKill::no_pkill) {
+        std::cout << "skipped the kill-by-name case: pkill is not installed\n";
+        ::kill(launcher, SIGKILL);
+        ::kill(game, SIGKILL);
+        ::waitpid(launcher, nullptr, 0);
+        return;
+    }
+    CHECK(kill_outcome == NameKill::sent);
     int status = 0;
     ::waitpid(launcher, &status, 0);
+    // The launcher must have died of the kill, not outlived it until its game finished on its own.
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
     bool ended = false;
     for (int step = 0; step < kExitPollSteps && !ended; ++step) {
-        ended = ::kill(game, 0) != 0 && errno == ESRCH;
+        // process_gone also counts a zombie that a PID 1 without reaping (a container) never collects.
+        ended = process_gone(static_cast<unsigned>(game), std::nullopt);
         if (!ended) std::this_thread::sleep_for(std::chrono::milliseconds(kExitPollStepMs));
     }
     CHECK(ended);

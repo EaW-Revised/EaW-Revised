@@ -86,7 +86,9 @@ bool open_cloexec_pipe(int (&ends)[2]) {
     int fired_count = -1;
     do fired_count = ::kevent(queue, watched, 2, &fired, 1, nullptr);
     while (fired_count < 0 && errno == EINTR);
-    if (fired_count < 0) {
+    // A registration that failed for any reason but ESRCH means no watch at all, as a failed wait does.
+    const bool watch_failed = fired_count < 0 || ((fired.flags & EV_ERROR) != 0 && fired.data != ESRCH);
+    if (watch_failed) {
         ::kill(-helper, SIGKILL); // cannot watch: end the helper now rather than risk an orphan
         ::_exit(1);
     }
@@ -106,8 +108,11 @@ bool start_service_exit_sentinel(const pid_t helper) {
         ::_exit(sentinel < 0 ? 1 : 0);
     }
     int status = 0;
-    while (::waitpid(intermediate, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    pid_t reaped = -1;
+    do reaped = ::waitpid(intermediate, &status, 0);
+    while (reaped < 0 && errno == EINTR);
+    // A failed wait proves nothing about the sentinel's fork: only a reaped, clean exit does.
+    return reaped == intermediate && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 #endif
 

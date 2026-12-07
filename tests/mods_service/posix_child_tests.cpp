@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <spawn.h>
 #include <string>
 #include <thread>
 #include <sys/wait.h>
@@ -103,13 +104,34 @@ int run_as_service() {
     for (;;) ::pause();
 }
 
+extern "C" char** environ;
+
+enum class NameKill { sent, no_pkill, failed };
+
+// pkill -TERM -f <pattern>, run directly: through a shell, the shell's own command line would hold the pattern too.
+NameKill kill_by_name(const std::string& pattern) {
+    std::string owned[] = {"pkill", "-TERM", "-f", pattern};
+    char* arguments[] = {owned[0].data(), owned[1].data(), owned[2].data(), owned[3].data(), nullptr};
+    pid_t pkill = 0;
+    if (::posix_spawnp(&pkill, "pkill", nullptr, nullptr, arguments, environ) != 0) return NameKill::no_pkill;
+    int status = 0;
+    pid_t reaped = -1;
+    do reaped = ::waitpid(pkill, &status, 0);
+    while (reaped < 0 && errno == EINTR);
+    if (reaped != pkill) return NameKill::failed;
+    constexpr int kSpawnedButNotExecuted = 127;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == kSpawnedButNotExecuted) return NameKill::no_pkill;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? NameKill::sent : NameKill::failed;
+}
+
 // How the test ends the stand-in service: by its pid alone, by its whole process group (as Ctrl-C in a terminal or a
 // supervisor's group kill would), or by name (pkill), which also matches every fork sharing its command line.
 enum class ServiceKill { process, group, name };
 
 void helper_dies_with_the_service(const char* program_name, const ServiceKill kill_scope) {
     const auto self = std::filesystem::path(child::own_directory()) / std::filesystem::path(program_name).filename();
-    const std::string marker = "eawr-service-" + std::to_string(::getpid());
+    // The trailing "-end" keeps one run's marker from matching another's whose pid it prefixes (1234 and 12345).
+    const std::string marker = "eawr-service-" + std::to_string(::getpid()) + "-end";
     child::Child service = child::spawn(self.string(), {"--service", marker}, true);
     std::string line;
     char c = 0;
@@ -119,9 +141,23 @@ void helper_dies_with_the_service(const char* program_name, const ServiceKill ki
     if (helper <= 0) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(!gone(helper)); // alive after the service's request thread ended
-    if (kill_scope == ServiceKill::group) child::kill_group(service.pid);
-    else if (kill_scope == ServiceKill::name) CHECK(std::system(("pkill -TERM -f " + marker).c_str()) == 0);
-    else ::kill(service.pid, SIGKILL);
+    if (kill_scope == ServiceKill::name) {
+        const NameKill kill_outcome = kill_by_name(marker);
+        if (kill_outcome == NameKill::no_pkill) {
+            std::cout << "skipped the kill-by-name case: pkill is not installed\n";
+            child::kill_group(service.pid);
+            ::kill(helper, SIGKILL);
+            child::wait_exit(service.pid);
+            child::close_fd(service.input);
+            child::close_fd(service.output);
+            return;
+        }
+        CHECK(kill_outcome == NameKill::sent);
+    } else if (kill_scope == ServiceKill::group) {
+        child::kill_group(service.pid);
+    } else {
+        ::kill(service.pid, SIGKILL);
+    }
     const int killed_by = kill_scope == ServiceKill::name ? SIGTERM : SIGKILL;
     CHECK(child::wait_exit(service.pid) == 128 + killed_by);
     bool ended = false;

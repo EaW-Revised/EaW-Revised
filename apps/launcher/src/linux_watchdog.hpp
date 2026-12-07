@@ -169,8 +169,11 @@ private:
             return 0;
         }
         bool ready = true;
-        for (const int standard : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
-            ready = ready && ::posix_spawn_file_actions_addinherit_np(&actions, standard) == 0;
+        for (const int standard : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+            // Inheriting a closed descriptor makes posix_spawn fail (EBADF); a launcher started without one still asks.
+            const bool is_open = ::fcntl(standard, F_GETFD) != -1;
+            if (is_open) ready = ready && ::posix_spawn_file_actions_addinherit_np(&actions, standard) == 0;
+        }
         pid_t pid = 0;
         const bool spawned = ready && ::posix_spawn(&pid, osascript[0], &actions, &attributes, osascript, environ) == 0;
         ::posix_spawn_file_actions_destroy(&actions);

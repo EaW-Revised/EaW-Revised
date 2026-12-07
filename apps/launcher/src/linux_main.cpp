@@ -70,6 +70,8 @@ const char* const kUsage =
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN); // a closed stderr or pipe is a write error, never the launcher's end
+    // An ignored SIGCHLD inherited from the parent would reap the game before waitpid could report it.
+    std::signal(SIGCHLD, SIG_DFL);
     std::vector<std::wstring> arguments;
     for (int index = 1; index < argc; ++index) arguments.push_back(wide_from_utf8(argv[index]));
     Options options = parse_command_line(arguments);

@@ -168,8 +168,10 @@ bool open_cloexec_pipe(int (&ends)[2]) {
     int fired_count = -1;
     do fired_count = ::kevent(queue, watched, static_cast<int>(std::size(watched)), &fired, 1, nullptr);
     while (fired_count < 0 && errno == EINTR);
-    // A failed wait ends the child too, as above: a guard that cannot watch must not leave an orphan behind.
-    const bool launcher_ended = fired_count < 0 || fired.ident == static_cast<std::uintptr_t>(launcher);
+    // A failed wait, or a registration that failed for any reason but ESRCH, ends the child too, as above: a guard
+    // that cannot watch must not leave an orphan behind.
+    const bool watch_failed = fired_count < 0 || ((fired.flags & EV_ERROR) != 0 && fired.data != ESRCH);
+    const bool launcher_ended = watch_failed || fired.ident == static_cast<std::uintptr_t>(launcher);
     if (launcher_ended) ::kill(child, SIGTERM);
     ::_exit(0);
 }
@@ -185,8 +187,11 @@ bool start_launcher_exit_sentinel(const pid_t child) {
         ::_exit(sentinel < 0 ? 1 : 0);
     }
     int status = 0;
-    while (::waitpid(intermediate, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    pid_t reaped = -1;
+    do reaped = ::waitpid(intermediate, &status, 0);
+    while (reaped < 0 && errno == EINTR);
+    // A failed wait proves nothing about the sentinel's fork: only a reaped, clean exit does.
+    return reaped == intermediate && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 // The manager's request folder, watched for added, removed and renamed entries (a request is written and renamed in).
@@ -337,6 +342,9 @@ public:
             ::prctl(PR_SET_PDEATHSIG, SIGTERM);
 #endif
             if (::getppid() != parent) ::_exit(127);
+            // Only the launcher may hold the gate's write end: if it dies before releasing the gate (on macOS, before
+            // its sentinel exists), this read then ends instead of waiting forever.
+            close_fd(gate[1]);
             char go = 0;
             if (::read(gate[0], &go, 1) != 1) ::_exit(127);
             int failure = 0;
@@ -543,7 +551,8 @@ class AppleScriptUi final : public Ui {
 public:
     void show_error(const std::string& title, const std::string& message) override {
         const auto shown = run_script({"display alert (item 1 of argv) message (item 2 of argv) as critical"}, {title, message});
-        if (!shown) headless_.show_error(title, message);
+        // OK exits 0; anything else means no alert was seen (no GUI session, for example over SSH).
+        if (!shown || shown->code != 0) headless_.show_error(title, message);
     }
 
     Pick pick_install(const std::vector<Install>& installs, const std::string& heading) override {
@@ -588,7 +597,8 @@ private:
     static std::optional<Output> run_script(const std::vector<std::string>& body, const std::vector<std::string>& texts) {
         std::vector<std::string> command{"/usr/bin/osascript", "-e", "on run argv"};
         for (const std::string& line : body) command.insert(command.end(), {"-e", line});
-        command.insert(command.end(), {"-e", "end run"});
+        // "--": a text that starts with "-" stays an argument and never becomes an osascript option or script source.
+        command.insert(command.end(), {"-e", "end run", "--"});
         command.insert(command.end(), texts.begin(), texts.end());
         return capture(command);
     }
