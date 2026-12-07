@@ -157,6 +157,11 @@ public:
     // Only the existing campaign capable-opponents/admission owner calls this.
     // Zero conflict means its qualified undefended branch, never a solver winner.
     [[nodiscard]] core::Result<void> dispatch_native_invasion(std::uint64_t request, EntityId conflict);
+    // #9636 follow-up (WAR-18): the front invasion's conflict could not be initiated (a side has no combatant) and returns to
+    // arbitration: it goes back to the pending state, so the same capable-opponents admission runs again over the live set and
+    // either admits a conflict or lands it undefended (WGA-236). False (nothing changed) when the front invasion is not in that
+    // conflict. No effect is recorded: it is decided by the session's own agreed tail, which a replay runs again.
+    [[nodiscard]] core::Result<bool> reopen_native_invasion(EntityId conflict);
     [[nodiscard]] core::Result<void> finish_native_invasion(EntityId conflict, PlayerId actual_winner);
     [[nodiscard]] core::Result<void> retire_native_invasion(std::uint64_t request);
     // Inside a native action phase only: release the reader of an invasion an earlier lane window decided (its slice not applied

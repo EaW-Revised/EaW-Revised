@@ -54,6 +54,9 @@ public:
     // borrowed campaign child battle: the owning galactic session's feed covers it).
     [[nodiscard]] virtual core::perf_diag::SimFeed* perf_feed() noexcept { return nullptr; }
     [[nodiscard]] virtual std::uint64_t completed_tick() const = 0;
+    // DC-7 #8374: the executed debug commands from an ordinal on (a watched replay's per-cheat announcement); nullopt while the
+    // simulation holds the world. Feeds without their own session have none.
+    [[nodiscard]] virtual std::optional<std::vector<sim::tactical::DebugUseRecord>> debug_use_records(std::uint64_t) const { return std::vector<sim::tactical::DebugUseRecord>{}; }
     [[nodiscard]] virtual std::optional<core::Diagnostic> failure() const = 0;
     [[nodiscard]] virtual std::vector<core::Diagnostic> rejected_orders() const = 0;
     [[nodiscard]] virtual std::size_t worker_count() const noexcept = 0;
@@ -115,6 +118,7 @@ public:
     std::vector<LiveTickCost> tick_costs_after(std::uint64_t after) const override { return session_->tick_costs_after(after); }
     core::perf_diag::SimFeed* perf_feed() noexcept override { return &session_->perf_feed(); }
     std::uint64_t completed_tick() const override { return session_->completed_tick(); }
+    std::optional<std::vector<sim::tactical::DebugUseRecord>> debug_use_records(std::uint64_t from) const override { return session_->debug_use_records(from); }
     std::optional<core::Diagnostic> failure() const override { return session_->failure(); }
     std::vector<core::Diagnostic> rejected_orders() const override { return session_->rejected_orders(); }
     std::size_t worker_count() const noexcept override { return session_->worker_count(); }

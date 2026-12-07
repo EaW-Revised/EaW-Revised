@@ -439,8 +439,8 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
     auto& cache = view_publications[view.player];
     auto& observer_projection_generation = cache.observer_projection_generation;
     auto& observer_projection = cache.observer_projection;
-    auto& published_production_offers = cache.published_production_offers;
-    auto& published_offer_inputs = cache.published_offer_inputs;
+    auto& published_offer_book = cache.published_offer_book;
+    auto& published_offer_key = cache.published_offer_key;
     auto& published_black_market_menus = cache.published_black_market_menus;
     auto& published_ability_results = cache.published_ability_results;
     auto& published_ability_services = cache.published_ability_services;
@@ -714,35 +714,10 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
     // Hash verification independently recomputes every reused result.
     InlineExecutor offer_inline_executor;
     const auto& offer_workers = executor ? *executor : static_cast<const PartitionExecutor&>(offer_inline_executor);
-    // An intermediate publication keeps the previous rows (never on the first one): its successor rebuilds them first.
-    if (!lean || !published_production_offers) {
-        auto offer_inputs = production_offer_inputs(observations_for_offers, live_fleets, current_planets, view_player);
-        std::optional<gc_profile::Scope> offer_step(std::in_place, gc_profile::Phase::off_compare);
-        const bool offers_stale = !published_production_offers || published_offer_inputs != offer_inputs;
-        offer_step.emplace(gc_profile::Phase::off_rebuild);
-        if (offers_stale) {
-            // Producers whose own inputs did not change keep the previous publication's rows (#6933).
-            const OfferReuse reuse{&published_offer_inputs, published_production_offers.get()};
-            auto rebuilt = observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player, &reuse);
-            if (verify_cached_hash && rebuilt != observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player))
-                throw std::runtime_error("galactic incremental production offers differ from an independent recomputation");
-            published_production_offers = std::make_shared<const std::vector<ObservedProductionOffer>>(std::move(rebuilt));
-            published_offer_inputs = std::move(offer_inputs);
-            ++production_offer_rebuilds;
-        } else if (verify_cached_hash && *published_production_offers != observed_production_offers(offer_inputs, live_fleets, offer_workers, view_player)) {
-            throw std::runtime_error("galactic cached production offers differ from an independent recomputation");
-        }
-    }
-    const auto offers = published_production_offers;
-    (void)actor_inputs();
-    if (!published_production_originals) {
-        auto originals = production_originals;
-        std::sort(originals.begin(), originals.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
-        published_production_originals = std::make_shared<const std::vector<CensusObject>>(std::move(originals));
-    }
-    if (setup.census && !published_sale_types)
-        published_sale_types = std::make_shared<const std::vector<CensusType>>(setup.census->types);
-    part.emplace(gc_profile::Phase::snap_construct);
+    // The publication carries the inputs of the offer rows, not the rows (#9774): a reader evaluates the producers it asks
+    // for, once per distinct input set, so a purchase no longer costs one evaluation of every producer's rows in this tick.
+    // An intermediate publication keeps the previous book (never on the first one): its successor builds its own first.
+    // The columns the book shares are staged first: it reads exactly the copies the publication carries.
     if (!published_production || published_production_generation != production_generation) {
         auto staged = std::make_shared<const std::optional<ProductionSetup>>(
             copy_production_snapshot(production, offer_workers));
@@ -753,18 +728,67 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
     } else if (verify_cached_hash && *published_production != production) {
         throw std::runtime_error("galactic published production differs from the live production state");
     }
+    share(rows.player_economy, keys[5], generation(StateSection::players), [&] { return economy; });
+    share(rows.economy_corruption, keys[10], generation(StateSection::economy_corruption), [&] { return economy_corruption; });
+    if (!lean || !published_offer_book) {
+        auto offer_inputs = production_offer_inputs(observations_for_offers, live_fleets, current_planets, view_player);
+        std::optional<gc_profile::Scope> offer_step(std::in_place, gc_profile::Phase::off_compare);
+        const bool offers_stale = !published_offer_book || !published_offer_key || *published_offer_key != offer_inputs;
+        offer_step.emplace(gc_profile::Phase::off_rebuild);
+        // Equal inputs keep the key (so the rows evaluated and the full column assembled under it stay shared); the book is
+        // always one over this publication's own columns, so no publication holds an older copy of the production state.
+        auto key = offers_stale ? std::make_shared<const ProductionOfferKey>(offer_inputs) : published_offer_key;
+        OfferBookInputs book;
+        book.local = view_player; book.key = key;
+        book.production = published_production; book.economy = rows.player_economy;
+        book.fleets = rows.fleets; book.corruption = rows.economy_corruption;
+        if (income) {
+            if (!shared_offer_basis) shared_offer_basis = std::make_shared<const std::vector<IncomeSetup::OfferBasis>>(live_income_inputs().offers);
+            else if (verify_cached_hash && *shared_offer_basis != live_income_inputs().offers)
+                throw std::runtime_error("galactic offer basis table differs from the live income gather");
+            book.basis = shared_offer_basis;
+        }
+        book.census = setup.census.has_value();
+        if (setup.census) {
+            const auto total = std::find_if(population.begin(), population.end(), [&](const auto& row) { return row.player == view_player; });
+            if (total != population.end()) book.total = *total;
+        }
+        book.next_id = next_id; book.live_object_count = live_object_count;
+        auto fresh = make_offer_book(std::move(book), cache.offer_row_cache);
+        if (verify_cached_hash) {
+            // The independent recomputation from the live state, against the rows the book evaluates (or, for equal inputs,
+            // the rows an earlier publication evaluated under the same key).
+            const auto expected = observed_production_offers(*key, live_fleets, offer_workers, view_player);
+            const auto actual = fresh->all();
+            if (!std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()))
+                throw std::runtime_error(offers_stale ? "galactic lazy production offers differ from an independent recomputation"
+                    : "galactic cached production offers differ from an independent recomputation");
+        }
+        published_offer_book = std::move(fresh);
+        published_offer_key = std::move(key);
+        if (offers_stale) ++production_offer_rebuilds;
+    }
+    const auto offers = published_offer_book;
+    (void)actor_inputs();
+    if (!published_production_originals) {
+        auto originals = production_originals;
+        std::sort(originals.begin(), originals.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        published_production_originals = std::make_shared<const std::vector<CensusObject>>(std::move(originals));
+    }
+    if (setup.census && !published_sale_types)
+        published_sale_types = std::make_shared<const std::vector<CensusType>>(setup.census->types);
+    part.emplace(gc_profile::Phase::snap_construct);
     // The setup's player table never changes after creation.
     share(rows.players, keys[2], 1, [&] { return setup.players; });
     share(rows.routes, keys[3], generation(StateSection::routes), [&] { return sorted_routes(); });
     share(rows.fleet_control, keys[4], generation(StateSection::fleet_control),
         [&] { return setup.fleet_control ? std::optional(fleet_control_state()) : std::nullopt; });
-    share(rows.player_economy, keys[5], generation(StateSection::players), [&] { return economy; });
     share(rows.control, keys[6], generation(StateSection::control), [&] { return control; });
     share(rows.observer, keys[7], generation(StateSection::observer), [&] { return observer; });
     share(rows.income, keys[8], generation(StateSection::income), [&] { return income; });
     share(rows.victory, keys[9], generation(StateSection::victory), [&] { return victory; });
-    share(rows.economy_corruption, keys[10], generation(StateSection::economy_corruption), [&] { return economy_corruption; });
     auto projected_rows = rows;
+    projected_rows.production_offers = offers;
     projected_rows.ability_services = published_ability_services;
     projected_rows.corruption_information = cache.published_corruption_information;
     if (observer && std::binary_search(observer->human_observers.begin(), observer->human_observers.end(), view_player)) {
@@ -778,7 +802,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
     }
     projected_rows.networked_transport = multiplayer_flag();
     return std::make_shared<const GalacticSnapshot>(
-        completed_tick, published, std::vector<GalacticPlayer>{}, std::vector<Planet>{}, std::vector<Route>{}, std::vector<Fleet>{}, std::move(events), setup.rules.maximum_fleet_movement_distance, std::nullopt, movement_inputs, seat_control, seats, std::nullopt, std::nullopt, std::nullopt, control_effects, population, std::nullopt, std::nullopt, std::nullopt, std::vector<ObservedProductionOffer>{}, observer_projection, std::move(forecast), published_production_originals, std::nullopt, std::nullopt, std::nullopt, planet_access, observer_input_generation, economy_input_generation, published_actor_records, published_black_market_menus, published_ability_results, published_hero_action_menus, published_corruption_menu, published_sale_types, published_corruption_transitions, offers, published_production, projected_rows, view_player);
+        completed_tick, published, std::vector<GalacticPlayer>{}, std::vector<Planet>{}, std::vector<Route>{}, std::vector<Fleet>{}, std::move(events), setup.rules.maximum_fleet_movement_distance, std::nullopt, movement_inputs, seat_control, seats, std::nullopt, std::nullopt, std::nullopt, control_effects, population, std::nullopt, std::nullopt, std::nullopt, std::vector<ObservedProductionOffer>{}, observer_projection, std::move(forecast), published_production_originals, std::nullopt, std::nullopt, std::nullopt, planet_access, observer_input_generation, economy_input_generation, published_actor_records, published_black_market_menus, published_ability_results, published_hero_action_menus, published_corruption_menu, published_sale_types, published_corruption_transitions, std::shared_ptr<const std::vector<ObservedProductionOffer>>{}, published_production, projected_rows, view_player);
 }
 
 void GalacticSession::Impl::publish_snapshot(std::vector<GalacticEvent> events, const PartitionExecutor* executor, ObserverViewContext view) {

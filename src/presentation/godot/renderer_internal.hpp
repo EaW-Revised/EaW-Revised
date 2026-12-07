@@ -465,6 +465,7 @@ public:
         const assets::Texture& texture, const MaterialDescription& description,
         std::span<const GodotRenderer::BindingTexture> binding_textures, ModelUpload retained_model);
     [[nodiscard]] bool batch_translated_asset(sim::AssetId asset) const;
+    [[nodiscard]] bool translated_colorizes(sim::AssetId asset) const;
     struct TranslationState;
     [[nodiscard]] core::Result<bool> upload_translation(sim::AssetId asset, const ModelView& model,
         const assets::Texture& texture, ModelUpload retained_model, const MaterialDescription* overrides = nullptr);

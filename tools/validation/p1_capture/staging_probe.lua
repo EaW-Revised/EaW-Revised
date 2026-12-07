@@ -2138,6 +2138,64 @@ function EaWR_Stage_Hero_Ring()
 	d.line = "HR t" .. tostring(now - d.ring_start)
 end
 
+-- marker (#3824 default-ON checklist): does the original draw an Is_Marker object in a space battle? Spawn_Unit of a marker
+-- type may be refused, so the scenario also looks for markers the map itself placed (by their catalog names) and holds the
+-- camera on the first it finds, with a Nebulon-B control spawned beside it. Line: "MK <found|none> <name index> t<types
+-- resolved> s<spawned markers>".
+EaWR_Stage_Marker_Names = {"Player_0_Position_Marker", "Player_1_Position_Marker", "Player_0_Spawn_Point_Marker",
+	"Team_00_Base_Position_Marker", "Marker_Generic_Red", "Marker_Generic_White", "Generic_Marker_Space",
+	"Initial_Camera_Position", "Death_Star_Position"}
+
+function EaWR_Stage_Marker()
+	local d = EaWR_Stage
+	local now = EaWR_Stage_Now()
+	local age = now - d.phase_start
+	if d.phase == "wait" then
+		EaWR_Stage_Wait_Line("MK", age)
+		if age >= d.wait_for then
+			EaWR_Stage_Set_Phase("spawn")
+		end
+		return
+	end
+	if d.phase == "spawn" then
+		local localp = EaWR_Stage_Players()
+		local types, spawned, found, index = 0, 0, nil, 0
+		for i = 1, table.getn(EaWR_Stage_Marker_Names) do
+			local name = EaWR_Stage_Marker_Names[i]
+			local okT, t = pcall(Find_Object_Type, name)
+			if okT and t then
+				types = types + 1
+			end
+			local okF, object = pcall(Find_First_Object, name)
+			if okF and EaWR_Stage_Valid(object) and not found then
+				found, index = object, i
+			end
+		end
+		-- A marker type spawned at a free spot, if the engine allows it.
+		local okS, units = pcall(Spawn_Unit, Find_Object_Type("Marker_Generic_Red"), Create_Position(-2200, 1500, 0), localp)
+		if okS and units and units[1] then
+			spawned = 1
+			if not found then
+				found, index = units[1], 99
+			end
+		end
+		local control = EaWR_Stage_Spawn("Nebulon_B_Frigate", localp, found or Create_Position(-2100, 1700, 0))
+		d.ship = control and control[1]
+		d.marker_subject = found
+		d.marker_line = "MK " .. (found and "found" or "none") .. " " .. index .. " t" .. types .. " s" .. spawned .. " c" .. (d.ship and "1" or "0")
+		EaWR_Stage_Set_Phase("hold")
+		return
+	end
+	local subject = d.marker_subject
+	if not EaWR_Stage_Valid(subject) then
+		subject = d.ship
+	end
+	if EaWR_Stage_Valid(subject) then
+		EaWR_Stage_Camera(subject)
+	end
+	d.line = d.marker_line
+end
+
 function EaWR_Stage_Step()
 	local d = EaWR_Stage
 	-- UFS-37: hold only. The debugger supplies the observation and release;
@@ -2192,6 +2250,8 @@ function EaWR_Stage_Step()
 		EaWR_Stage_Hero_Ring()
 	elseif d.scenario == "reticle" then
 		EaWR_Stage_Reticle()
+	elseif d.scenario == "marker" then
+		EaWR_Stage_Marker()
 	elseif d.scenario == "attack_flash" then
 		EaWR_Stage_Attack_Flash()
 	elseif d.scenario == "findmask" then

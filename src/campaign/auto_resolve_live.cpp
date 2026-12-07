@@ -44,6 +44,11 @@ template<class T> core::Result<T> fail(std::string message) {
     core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup); d.message = "live conflict: " + message;
     return core::Result<T>::failure(std::move(d));
 }
+core::Diagnostic initiation_refused() {
+    core::Diagnostic d; d.code = std::string(conflict_initiation_refused);
+    d.message = "live conflict: one side has no combatant, so the battle is not initiated (WAR-18)";
+    return d;
+}
 bool behaves(const units::GalacticType& type, std::string_view behavior) {
     for (const auto* list : {&type.behavior, &type.space_behavior, &type.land_behavior})
         if (std::any_of(list->begin(), list->end(), [&](const auto& name) { return key(name) == key(behavior); })) return true;
@@ -143,6 +148,30 @@ core::Result<CombatantFacts> facts(const Prepared& p, const gc::GalacticSnapshot
         auto value = facts(p, snapshot, child, depth + 1); if (!value) return value; out.contents.push_back(std::move(value).value());
     }
     return core::Result<CombatantFacts>::success(std::move(out));
+}
+// The live presence a conflict event finds at its planet: orbit fleets, flattened rosters and surface forces, qualified from the live
+// type facts. Admission records its manifest from it, and Begin refreshes the staged roster from the same gather (#9636 follow-up).
+core::Result<LayerPresence> live_presence(const Prepared& p, const gc::GalacticSnapshot& snapshot, const gc::GalacticEvent& event,
+    const gc::GalacticSession::NativeInvasion* explicit_invasion) {
+    const auto qualify = [&](gc::FleetMember member, gc::PlayerId owner, sim::EntityId parent) -> core::Result<AdmissionForce> {
+        auto f = facts(p, snapshot, member); if (!f) return core::Result<AdmissionForce>::failure(f.error());
+        const auto* type = bound(p.plan, p.types, member.type);
+        AdmissionForce out; out.force = {member.id, member.type, owner, parent}; out.force.hero = type->named_hero.value_or(false);
+        out.power = type->ai_combat_power.value_or(Fixed{}); out.population = type->population_value.value_or(Fixed{});
+        out.space_allowed = type->can_participate_in_space.value_or(true); out.triggers_space = triggers_space_combat(f.value());
+        out.ground_capable = can_participate_land_combat(f.value()); out.transport = f.value().kind == CombatantKind::transport;
+        out.whole_squadron = f.value().kind == CombatantKind::squadron; out.fleet_behavior = f.value().kind == CombatantKind::fleet;
+        out.skips_combat = f.value().stealth; return core::Result<AdmissionForce>::success(out);
+    };
+    return collect_conflict_presence(snapshot, event, qualify, [&](const gc::Fleet& fleet) -> core::Result<OuterFleetFacts> {
+        OuterFleetFacts out; out.fleet_behavior = true;
+        for (const auto& member : fleet.members) {
+            auto value = qualify(member, fleet.owner, fleet.id); if (!value) return core::Result<OuterFleetFacts>::failure(value.error());
+            out.space_allowed = out.space_allowed || value.value().space_allowed;
+            out.ground_capable = out.ground_capable || value.value().ground_capable;
+        }
+        return core::Result<OuterFleetFacts>::success(out);
+    }, explicit_invasion);
 }
 } // namespace
 
@@ -837,6 +866,35 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         runtime->progress->withdraw_admitted = false;
         return true;
     };
+    // #9636 follow-up (WAR-18): the same live gather the resolver runs at initiation, asked without starting a solve. A gather that
+    // cannot be built is not a refusal here: the battle is entered as admitted and fails where it always did.
+    // The same call lists the live manifest (the forces a battle entered now is staged with), from the same live set the gather reads:
+    // the invader's first orbit fleet at the planet stands in for the arrival, as when the conflict is arbitrated again. A raid keeps
+    // its listed invaders (the resolver gathers only those), so only the surface side is refreshed there.
+    result.viability = [p, originals_owned](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
+        const sim::PartitionExecutor&) -> core::Result<GameSession::ConflictLiveCheck> {
+        GameSession::ConflictLiveCheck check;
+        auto roster = collect_live_auto_resolve_roster(conflict, snapshot, p->plan, p->types, *originals_owned);
+        if (!roster) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
+        auto gathered = gather_auto_resolve_sides(conflict, roster.value(), p->types);
+        if (!gathered) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
+        check.contested = auto_resolve_sides_contested(gathered.value());
+        if (!check.contested) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
+        const gc::Fleet* arrival = nullptr;
+        for (const auto& fleet : snapshot.fleets()) {
+            if (fleet.orbit != conflict.planet || fleet.owner != conflict.invader) continue;
+            if (!arrival || std::pair(fleet.motion.orbit_entry, fleet.id) < std::pair(arrival->motion.orbit_entry, arrival->id)) arrival = &fleet;
+        }
+        if (!arrival) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
+        const bool land = conflict.layer == BattleLayer::land;
+        const gc::GalacticEvent event{snapshot.completed_tick(), land ? gc::GalacticEventKind::land_conflict_requested
+            : gc::GalacticEventKind::movement_conflict, {}, arrival->id, 0, conflict.planet};
+        auto presence = live_presence(*p, snapshot, event, nullptr);
+        if (!presence) return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
+        check.forces = live_conflict_force_manifest(conflict, presence.value());
+        if (conflict.raid) std::erase_if(check.forces, [&](const auto& force) { return force.owner == conflict.invader; });
+        return core::Result<GameSession::ConflictLiveCheck>::success(std::move(check));
+    };
     result.resolve = [p, originals_owned, runtime, time, random_tick](const ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot,
         const sim::PartitionExecutor& executor, const Arbitration& arbitration) -> core::Result<std::optional<AutoResolveOutcomeApplication>> {
         auto now = time(snapshot); if (!now) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(now.error());
@@ -861,6 +919,8 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         if (fresh) {
             auto roster = collect_live_auto_resolve_roster(conflict, snapshot, p->plan, p->types, *originals_owned); if (!roster) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(roster.error());
             auto gathered = gather_auto_resolve_sides(conflict, roster.value(), p->types); if (!gathered) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(gathered.error());
+            if (!auto_resolve_sides_contested(gathered.value()))
+                return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(initiation_refused());
             auto strength = auto_resolve_strength(gathered.value(), p->types, p->contrast, p->bits, executor); if (!strength) return core::Result<std::optional<AutoResolveOutcomeApplication>>::failure(strength.error());
             *runtime = {}; runtime->conflict = conflict.id; runtime->roster = std::move(roster).value(); runtime->strength = std::move(strength).value();
             runtime->random.emplace(p->plan.galaxy().seed, snapshot.completed_tick(), 0);
@@ -1071,25 +1131,7 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
     };
     const auto admission = [p, originals_owned](const gc::GalacticSnapshot& snapshot, const gc::GalacticEvent& event, sim::EntityId first_free,
         const gc::GalacticSession::NativeInvasion* explicit_invasion) -> core::Result<std::optional<RecordedAdmission>> {
-        const auto qualify = [&](gc::FleetMember member, gc::PlayerId owner, sim::EntityId parent) -> core::Result<AdmissionForce> {
-            auto f = facts(*p, snapshot, member); if (!f) return core::Result<AdmissionForce>::failure(f.error());
-            const auto* type = bound(p->plan, p->types, member.type);
-            AdmissionForce out; out.force = {member.id, member.type, owner, parent}; out.force.hero = type->named_hero.value_or(false);
-            out.power = type->ai_combat_power.value_or(Fixed{}); out.population = type->population_value.value_or(Fixed{});
-            out.space_allowed = type->can_participate_in_space.value_or(true); out.triggers_space = triggers_space_combat(f.value());
-            out.ground_capable = can_participate_land_combat(f.value()); out.transport = f.value().kind == CombatantKind::transport;
-            out.whole_squadron = f.value().kind == CombatantKind::squadron; out.fleet_behavior = f.value().kind == CombatantKind::fleet;
-            out.skips_combat = f.value().stealth; return core::Result<AdmissionForce>::success(out);
-        };
-        auto presence = collect_conflict_presence(snapshot, event, qualify, [&](const gc::Fleet& fleet) -> core::Result<OuterFleetFacts> {
-            OuterFleetFacts out; out.fleet_behavior = true;
-            for (const auto& member : fleet.members) {
-                auto value = qualify(member, fleet.owner, fleet.id); if (!value) return core::Result<OuterFleetFacts>::failure(value.error());
-                out.space_allowed = out.space_allowed || value.value().space_allowed;
-                out.ground_capable = out.ground_capable || value.value().ground_capable;
-            }
-            return core::Result<OuterFleetFacts>::success(out);
-        }, explicit_invasion);
+        auto presence = live_presence(*p, snapshot, event, explicit_invasion);
         if (!presence) return core::Result<std::optional<RecordedAdmission>>::failure(presence.error());
         const bool land = event.kind == gc::GalacticEventKind::land_conflict_requested;
         if (!(land ? admits_land_conflict(presence.value()) : admits_space_conflict(presence.value()))) return core::Result<std::optional<RecordedAdmission>>::success({});
@@ -1255,6 +1297,9 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         layer.decorate = [space](const ConflictRecord& record, const sim::tactical::TacticalSession& battle, BattleResult& result) {
             return space->decorate_result(record, battle, result);
         };
+        layer.pending_retreat = [space](const ConflictRecord& record) {
+            return space->pending_retreat(record);
+        };
         if (auto bound = space->bind_game(game); !bound) return bound;
         // WGCH-126/197 (#7357): a solo human's space corruption choice queues its mission battle through the prepared
         // entry. Fresh starts and checkpoint restores both pass here, so a restored session keeps the service.
@@ -1273,6 +1318,7 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     game.set_auto_resolve_progress_reader(std::move(adapters.value().progress));
     game.set_auto_resolve_withdrawal(std::move(adapters.value().withdraw));
     game.set_auto_resolver(std::move(adapters.value().resolve));
+    game.set_conflict_viability(std::move(adapters.value().viability));
     // #8171: a multiplayer game falls back to this resolver on every peer when a battle cannot be entered; it is a required
     // piece of its setup.
     if (game.galaxy().multiplayer() && !game.has_auto_resolver())
@@ -1285,6 +1331,7 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
     GameSession::ConflictLayerServices land;
     land.admission = layer.admission;
     land.native_admission = std::move(layer.native_admission);
+    land.pending_retreat = layer.pending_retreat; // DEV-43: the same data-driven gates; land has no tactical provider yet (#1460)
     land.tactical_refusal = "land tactical provider is unavailable";
     if (auto installed = game.install_conflict_layer(BattleLayer::space, std::move(layer)); !installed) return installed;
     return game.install_conflict_layer(BattleLayer::land, std::move(land));

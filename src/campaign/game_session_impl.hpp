@@ -212,6 +212,7 @@ public:
     std::optional<BattleResult> latest_result;
     std::optional<ConflictRecord> latest_context;
     AutoResolver auto_resolver;
+    ConflictViability conflict_viability; // #9636 follow-up: unset in sessions without the live adapters
     AutoResolveStateWriter auto_state_writer;
     AutoResolveStateReader auto_state_reader;
     AutoResolveProgressReader auto_progress;
@@ -269,6 +270,9 @@ public:
     // The inputs of hash(), named, for a refusal that reports which one differs (never called on the success path).
     std::string hash_components();
     BattleResult result() const;
+    // DEV-43 (#9634): whether `seat`'s side may retreat from the open prompt now; the same decision for the view and the command.
+    PendingRetreatOffer pending_retreat_offer(const galactic::Seat* issuer, std::vector<sim::EntityId>* roster = nullptr,
+        PendingRetreatRules* rules_out = nullptr) const;
 };
 
 } // namespace eawr::campaign

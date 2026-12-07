@@ -1802,9 +1802,10 @@ eawr::script::authoritative::ScriptScheduler binding_upgrade_scheduler(std::uint
 }
 
 void script_binding_upgrade_mp_restore() {
-    auto locals = locals_of(2);
+    for (const unsigned peer_count : {2U, 4U}) {
+    auto locals = locals_of(peer_count);
     GcRoom room(locals, require(net::default_galactic_lobby_options(locals[0]->catalog().front(), difficulty, match_seed, 3, false)), 1);
-    room.admit(1, 1, "human1");
+    for (unsigned peer = 1; peer < peer_count; ++peer) room.admit(peer, 1, "human" + std::to_string(peer));
     auto roster = require(net::galactic_roster_draft(room.host().snapshot(), locals[0]->catalog()));
     for (auto& seat : roster.seats) seat.seat_id.value += 10;
     for (auto& team : roster.teams) team.lead.value += 10;
@@ -1817,7 +1818,7 @@ void script_binding_upgrade_mp_restore() {
     net::GalacticSessionAdapter source_adapter(*source.session, workers, clock_options);
     for (std::uint64_t tick = 0; tick < 7; ++tick) require(source_adapter.step());
     auto sequences = source.session->producer_sequences();
-    for (unsigned peer = 0; peer < 2; ++peer) sequences[sim::SeatId{peer + 11}] = 100 + peer;
+    for (unsigned peer = 0; peer < peer_count; ++peer) sequences[sim::SeatId{peer + 11}] = 100 + peer;
     require(source.session->retain_network_producer_sequences(sequences));
     require(source.session->retain_network_resume_state(source_adapter.checkpoint_network_state()));
     const auto bytes = require(eawr::checkpoint::save_game_checkpoint(*source.session,
@@ -1846,6 +1847,7 @@ void script_binding_upgrade_mp_restore() {
     auto same = cp::restore_mp_agreement(restore_with(false), roster, terms, bytes, metadata);
     expect(bool(same) && same.value().session->galactic_scripts()->binding_upgrades().empty()
         && same.value().session->state_sha256() == saved_hash, "a save of the same binding list restores to the saved hash");
+    expect(same && same.value().tick_zero == metadata.state_digest, "unchanged restore retains the saved claim");
     auto upgraded = cp::restore_mp_agreement(restore_with(true), roster, terms, bytes, metadata);
     expect(bool(upgraded), "a save of another binding list restores in a multiplayer agreement: "
         + (upgraded ? std::string{} : upgraded.error().message));
@@ -1854,7 +1856,44 @@ void script_binding_upgrade_mp_restore() {
             && upgraded.value().session->state_sha256() != saved_hash, "the multiplayer restore reports the upgrade and a rebased hash");
         expect(upgraded.value().resume && upgraded.value().resume->state_digest == metadata.state_digest,
             "the agreement keeps the saved resume claim");
+        auto planned = require(cp::plan_mp_restore_identity(restore_with(true), roster, terms, bytes, metadata));
+        expect(upgraded.value().tick_zero == metadata.state_digest && upgraded.value().content == planned.content,
+            "rebased restore agrees with the early offer on the saved digest and identity");
     }
+    for (const unsigned peers : {peer_count}) {
+        std::vector<std::string> reference;
+        for (const unsigned count : {1U, 2U, 4U, 8U}) {
+            for (unsigned peer = 0; peer < peers; ++peer) {
+                auto restored = require(cp::restore_mp_agreement(restore_with(true), roster, terms, bytes, metadata));
+                expect(restored.tick_zero == metadata.state_digest, "each peer claims the saved digest");
+                const eawr::platform::ThreadWorkerAdapter pool(count);
+                net::GalacticSessionAdapter adapter(*restored.session, pool, clock_options);
+                for (unsigned tick = 0; tick < 12; ++tick) {
+                    require(adapter.step());
+                    const auto hash = restored.session->state_sha256();
+                    if (count == 1 && peer == 0) reference.push_back(hash);
+                    else expect(hash == reference[tick], "rebased peers remain equal after restore");
+                }
+            }
+        }
+    }
+    // Exercise the real lobby transfer: guests restore the upgraded file while the host is held at its early offer.
+    auto lobby_locals = locals_of(peer_count);
+    for (auto& local : lobby_locals) local->content.restore_session = restore_with(true).restore_session;
+    GcRoom lobby(lobby_locals, require(net::default_galactic_lobby_options(lobby_locals[0]->catalog().front(), difficulty, match_seed, 3, false)), 1);
+    for (unsigned peer = 1; peer < peer_count; ++peer) lobby.admit(peer, 1, "human" + std::to_string(peer));
+    std::vector<net::SetupSeat> lobby_bindings;
+    for (unsigned peer = 0; peer < peer_count; ++peer)
+        lobby_bindings.push_back({peer, roster.seats[peer].seat_id, roster.seats[peer].player});
+    auto lobby_save = require(eawr::checkpoint::parse_checkpoint(bytes));
+    eawr::platform::LiveSaveCampaign description;
+    description.campaign = roster.campaign; description.difficulty = roster.difficulty; description.multiplayer = true;
+    description.faction = roster.players.front().faction; description.seat = lobby_bindings.front().seat.value;
+    lobby_save.sections.push_back(eawr::platform::save_detail::encode_campaign(description));
+    auto lobby_bytes = std::make_shared<const Bytes>(require(eawr::checkpoint::write_checkpoint(lobby_save)));
+    restore_simultaneously(lobby, roster, lobby_bindings, lobby_bytes, peer_count);
+    expect(frames_until(lobby, [&] { return lobby.peers[0].backend->checkpoint_progress().agreed; }),
+        "rebased early offer reaches lobby agreement");
     // A claim that is not the save's hash in the older view is refused, upgraded or not.
     auto wrong = metadata;
     wrong.state_digest[0] ^= 1;
@@ -1862,6 +1901,7 @@ void script_binding_upgrade_mp_restore() {
         const auto refused = cp::restore_mp_agreement(restore_with(extra_first), roster, terms, bytes, wrong);
         expect(!refused && refused.error().message.find("restored_state_hash_mismatch") != std::string::npos,
             "a state hash claim that differs from the save is refused");
+    }
     }
 }
 
@@ -4023,6 +4063,24 @@ void preparation_content_manifest() {
     expect(first.local.mounted_chain_digest == renamed.local.mounted_chain_digest
         && first.local.mounted_chain_digest == moved.local.mounted_chain_digest,
         "identical mounted content agrees across workshop/manual keys, installation locations and file timestamps");
+    std::filesystem::create_directories(root / "base/art/maps");
+    std::filesystem::create_directories(root / "relocated/base/art/maps");
+    write("base/art/maps/unchosen.ted", "host map");
+    write("relocated/base/art/maps/unchosen.ted", "different map");
+    write("relocated/base/art/maps/extra.ted", "extra map");
+    const auto host_maps = load(false), guest_maps = load(false, false, true);
+    expect(host_maps.local.mounted_chain_digest == guest_maps.local.mounted_chain_digest
+        && host_maps.local.mounted_chain_digest == first.local.mounted_chain_digest,
+        "unselected custom maps are not inputs to galactic lobby admission");
+    auto peers = locals_of(2);
+    peers[0]->content.mounted_layers = host_maps.local.mounted_layers;
+    peers[1]->content.mounted_layers = guest_maps.local.mounted_layers;
+    peers[0]->content.mounted_chain_digest = host_maps.local.mounted_chain_digest;
+    peers[1]->content.mounted_chain_digest = guest_maps.local.mounted_chain_digest;
+    GcRoom map_room(peers, two_side_options(*peers[0]), 1, 0, true);
+    map_room.admit(1, 2, "guest");
+    expect(map_room.host().snapshot().seats.size() == 2 && !map_room.sessions[1].notice(),
+        "galactic lobby admits a guest with a different custom map collection");
     require(first.local.verify_preparation_content());
     write("base/scripts/test.lua", "return 2");
     expect(!first.local.verify_preparation_content(), "a changed Lua module invalidates the verified preparation inputs");
@@ -5663,13 +5721,11 @@ int resume_left_player_with(const std::string& mod_id, const std::string& worker
     for (std::size_t peer = 0; peer < present.size(); ++peer) backends.push_back(std::make_unique<viewer::GalacticLobbyBackend>(loaded.local));
     std::vector<std::string> outcome(present.size());
     std::vector<std::optional<viewer::GalacticLobbyBackend::PreparedCheckpoint>> prepared(present.size());
-    std::vector<std::thread> threads;
-    for (std::size_t peer = 0; peer < present.size(); ++peer) threads.emplace_back([&, peer] {
-        auto result = backends[peer]->prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, 1 + peer);
+    for (std::size_t peer = 0; peer < present.size(); ++peer) {
+        auto result = backends[peer]->prepare_checkpoint(snapshot, candidate.original_roster, bindings, bytes, 1);
         if (result) prepared[peer].emplace(std::move(result).value());
         else outcome[peer] = "REFUSED " + eawr::core::format_diagnostic(result.error());
-    });
-    for (auto& thread : threads) thread.join();
+    }
     bool failed = false;
     for (std::size_t peer = 0; peer < present.size(); ++peer) {
         std::cout << "peer " << peer << " seat " << present[peer] << ": " << (prepared[peer] ? std::string("OK") : outcome[peer]) << '\n';

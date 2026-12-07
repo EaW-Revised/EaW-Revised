@@ -540,7 +540,8 @@ struct CaptureProbe {
     ResumeDigests* digests{};
 };
 core::Result<Checkpoint> capture(const campaign::GameSession& session, const Identities& build,
-    const mods::ModDescription& description = {}, const CaptureProbe& probe = {}) {
+    const mods::ModDescription& description = {}, const CaptureProbe& probe = {},
+    std::span<gc::ReplayCommandWindow> queued = {}) {
     core::work::bump(core::work::Kind::game_capture);
     PhaseClock clock(probe.timings);
     if (build.content != session.galaxy().setup().content_identity || build.campaign != session.galaxy().setup().campaign_identity)
@@ -555,7 +556,7 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     // the offer-pool section once the production state and the owner barrier have added theirs.
     gc::OfferPool pool;
     Bytes standalone_bytes;
-    auto replay = gc::write_replay(recorded.value().commands, &pool, &standalone_bytes);
+    auto replay = gc::write_replay(recorded.value().commands, &pool, &standalone_bytes, queued, session.galaxy().setup().interactive_seat);
     if (!replay) return core::Result<Checkpoint>::failure(replay.error());
     clock.lap(&GameCaptureTimings::replay_us);
     auto state = galaxy_sections(session, pool);
@@ -808,9 +809,10 @@ core::Result<mods::ModDescription> inspect_game_mods(const Checkpoint& saved) {
     return core::Result<mods::ModDescription>::success(std::move(*description));
 }
 core::Result<Checkpoint> capture_save_sections(const campaign::GameSession& session, const Identities& build,
-    std::span<const std::uint8_t> hints, const mods::ModDescription& description) {
+    std::span<const std::uint8_t> hints, const mods::ModDescription& description,
+    std::span<gc::ReplayCommandWindow> queued) {
     if (hints.size() > max_bytes) return fail<Checkpoint>("presentation hints exceed the byte limit", {}, diagnostic_codes::resource_limit);
-    auto captured = capture(session, build, description);
+    auto captured = capture(session, build, description, {}, queued);
     if (!captured) return captured;
     if (!hints.empty()) captured.value().sections.push_back({static_cast<std::uint16_t>(SectionId::presentation_hints), 1, false, Bytes(hints.begin(), hints.end())});
     return captured;

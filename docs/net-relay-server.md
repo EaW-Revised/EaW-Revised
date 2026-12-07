@@ -286,7 +286,12 @@ The service drops stale rooms at the deadline. Ownership cannot resurrect an
 expired room. Host connection loss leaves the listing until expiry, allowing a
 capability-authenticated resume; guest disconnection/leave frees its reservation.
 Heartbeat occupancy is clamped to the host plus live reservations, so stale
-advertised counts cannot reopen an occupied seat. Reservations are committed
+advertised counts cannot reopen an occupied seat. A room with an open signalling scope takes its
+occupancy from the seat table alone: every join, directory leave and heartbeat
+restates the listed row from it, clamped between the host and the capacity, so a
+refused or departed guest cannot make the listing row invalid (zero, or past the
+capacity before the next heartbeat). A room without a scope counts its guests up
+and down, never below the host. Reservations are committed
 on the server owner thread before any success reply; the last seat has one winner.
 This is directory admission, not game transport/setup authority.
 

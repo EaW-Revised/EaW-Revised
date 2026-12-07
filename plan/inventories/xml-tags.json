@@ -911863,6 +911863,91 @@
       "tag_name": "Victory_Relevant",
       "tag_path": "Yoda_Hero_Files/HeroUnit/Victory_Relevant",
       "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedlightscale.xml",
+        "source_id": "synthetic:tools/revised_light_scale/RevisedLightScale.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Light_Scale",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Sun",
+      "tag_path": "Revised_Light_Scale/Sun",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedlightscale.xml",
+        "source_id": "synthetic:tools/revised_light_scale/RevisedLightScale.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Light_Scale",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Fill",
+      "tag_path": "Revised_Light_Scale/Fill",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedlightscale.xml",
+        "source_id": "synthetic:tools/revised_light_scale/RevisedLightScale.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Light_Scale",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Ambient",
+      "tag_path": "Revised_Light_Scale/Ambient",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedlightscale.xml",
+        "source_id": "synthetic:tools/revised_light_scale/RevisedLightScale.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Light_Scale",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Specular",
+      "tag_path": "Revised_Light_Scale/Specular",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedlightscale.xml",
+        "source_id": "synthetic:tools/revised_light_scale/RevisedLightScale.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Light_Scale",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Shadow_Strength",
+      "tag_path": "Revised_Light_Scale/Shadow_Strength",
+      "usage_count": 1
     }
   ],
   "schema_revision": "3e1b825a124fbc13b2293665f34a36dd4d4be80f",

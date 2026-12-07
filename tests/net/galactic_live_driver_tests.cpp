@@ -828,6 +828,13 @@ galactic::GalacticSetup multiplayer_child_setup(const std::uint32_t players = 3,
     }
     for (const auto& planet : setup.planets)
         context.planets.push_back({planet.id, 1, planet.owner, planet.owner, planet.owner, false});
+    // #9636 follow-up: Begin stages a battle with the forces that are at the conflict planet and drops a fleet that is alive
+    // elsewhere. The child fixture's conflict is at the first planet between sides 1 and 2, so the fleet each of them fights
+    // with (child_services picks the first of their fleets) is in orbit there, as a real conflict has it.
+    for (const std::uint32_t owner : {1U, 2U}) {
+        const auto fleet = std::find_if(setup.fleets.begin(), setup.fleets.end(), [owner](const auto& row) { return row.owner == owner; });
+        if (fleet != setup.fleets.end()) fleet->orbit = setup.planets.front().id;
+    }
     return setup;
 }
 

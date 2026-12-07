@@ -1373,6 +1373,18 @@ core::Result<void> GalacticSession::dispatch_native_invasion(std::uint64_t numbe
     impl.dirty[static_cast<std::size_t>(StateSection::native_invasions)] = true;
     return append_native_effect(NativeEffectKind::invasion, invasion_words({1, 2, number, conflict}), NativeEffectPhase::world_service);
 }
+core::Result<bool> GalacticSession::reopen_native_invasion(EntityId conflict) {
+    auto& impl = *impl_;
+    if (impl.failed) return invalid<bool>("the session has failed");
+    if (!conflict || impl.native_invasion_queue.empty()) return core::Result<bool>::success(false);
+    const auto found = impl.native_invasions.find(impl.native_invasion_queue.front());
+    if (found == impl.native_invasions.end()) return core::Result<bool>::success(false);
+    auto& request = found->second;
+    if (request.state != NativeInvasion::State::conflict || request.conflict != conflict) return core::Result<bool>::success(false);
+    request.state = NativeInvasion::State::pending; request.conflict = 0;
+    impl.dirty[static_cast<std::size_t>(StateSection::native_invasions)] = true;
+    return core::Result<bool>::success(true);
+}
 core::Result<void> GalacticSession::finish_native_invasion(EntityId conflict, PlayerId winner) {
     auto& impl = *impl_;
     if (impl.native_invasion_queue.empty()) return core::Result<void>::success();

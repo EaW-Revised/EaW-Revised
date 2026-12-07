@@ -558,6 +558,10 @@ core::Result<MpAgreement> restore_mp_agreement(const MpLocalContent& local, cons
     if (derived.value().session->completed_tick() != metadata.completed_tick
         || claimed_view != metadata.state_digest)
         return refuse<MpAgreement>("restored_state_hash_mismatch");
+    // #9637: the start claim of a restore is the digest the checkpoint was agreed on (the saved one, equal to the claimed view just
+    // checked), never this build's rebased hash. The early offer (plan_mp_restore_identity) and every peer's own restore therefore name
+    // the same claim, whether or not a script binding was added since the save; the rebased hash is still the same on every peer.
+    derived.value().tick_zero = claimed_view;
     // The saved state matched what the host claimed; now seat the joining humans (the amended hash is what the
     // lockstep tick hashes and the setup's terms digest, which binds every seat id, then hold every peer to).
     if (auto admitted = admit_mp_extra_seats(*derived.value().session, extras); !admitted) return Result::failure(admitted.error());

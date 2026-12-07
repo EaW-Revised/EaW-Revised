@@ -98,6 +98,7 @@ int main(int argc, char* argv[]) {
     test_script_layering();
     test_script_hide_arrival_show();
     test_script_creation_reference();
+    test_debug_creation_without_ledger();
     test_console_spawn_identity();
     test_script_change_owner();
     test_script_change_owner_edges();

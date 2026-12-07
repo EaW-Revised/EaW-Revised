@@ -17,6 +17,7 @@ bool EawrLanLobby::action_options(const std::string& argument,
         if (equal != std::string::npos) {
             const auto key = argument.substr(0, equal), value = argument.substr(equal + 1);
             if (key == "custom") state_->gc_custom->set_pressed_no_signal(value == "on");
+            else if (key == "cheats") state_->gc_cheats->set_pressed_no_signal(value == "on");
             else if (key == "heroes") state_->gc_heroes->set_pressed_no_signal(value == "on");
             else if (key == "credits") state_->gc_credits->set_text(text(value));
             else if (key == "start_tech") state_->gc_start_tech->set_text(text(value));
@@ -50,6 +51,11 @@ bool EawrLanLobby::action_options(const std::string& argument,
         auto* slider = gadget != nullptr ? cast<EawrUiSlider>(gadget->control) : nullptr;
         if (slider == nullptr || !number(argument.substr(8), value)) return false;
         slider->set_value(static_cast<double>(value));
+        process_options();
+        return true;
+    }
+    if (argument.starts_with("cheats=") && state_->opt_cheats != nullptr) {
+        state_->opt_cheats->set_pressed_no_signal(argument.substr(7) == "on");
         process_options();
         return true;
     }
@@ -182,8 +188,13 @@ void EawrLanLobby::build_options_overlay() {
             if (auto* rim = cast<EawrUiFrame>(gadget.control)) rim->set_rim_only(true);
         }
     }
-    // WSS-27: the pre-built base is hidden in space.
-    if (auto* base = control_of("IDC_PRE_BUILT_BASE")) base->set_visible(false);
+    // WSS-27: the pre-built base is hidden in space. DC-7 #8374: its check row is where the lobby's "Allow cheats" switch sits
+    // (the dialog's own check look and spacing, no new style); the host edits it, the draft rolls back like the other options.
+    state.opt_cheats = cast<EawrUiCheck>(control_of("IDC_PRE_BUILT_BASE"));
+    if (state.opt_cheats != nullptr) {
+        state.opt_cheats->set_text(resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS"));
+        state.opt_cheats->set_visible(true);
+    }
     for (const auto& [button, name] : {std::pair{state.opt_accept, "EAWR_OPT_ACCEPT"}, std::pair{state.opt_cancel, "EAWR_OPT_CANCEL"},
                                        std::pair{state.opt_defaults, "EAWR_OPT_DEFAULTS"}})
         button->connect("pressed", callable_mp(this, &EawrLanLobby::on_pressed).bind(String(name)));
@@ -228,7 +239,7 @@ void EawrLanLobby::build_galactic_options_overlay() {
     state.canvas->add_child(panel);
     auto* frame = memnew(ColorRect);
     frame->set_color(Color(0.04F, 0.07F, 0.11F, 1.0F));
-    frame->set_size(Vector2(920, 650));
+    frame->set_size(Vector2(920, 700));
     frame->set_position((panel->get_size() - frame->get_size()) * 0.5F);
     panel->add_child(frame);
     const auto place = [frame](Control* control, const char* name, float x, float y, float width, float height) {
@@ -270,7 +281,10 @@ void EawrLanLobby::build_galactic_options_overlay() {
     for (const char* caption : {"Always", "Never", "Ask", "Overwhelming odds"}) state.gc_auto_resolve->add_item(caption);
     // #6156: the battle-vote timeout between different human sides; a whole number of seconds the host edits, clamped on Accept.
     state.gc_vote_timeout = edit("EAWR_GC_VOTE_TIMEOUT", "Battle vote timeout (seconds)", 455);
-    state.gc_error = label("EAWR_GC_ERROR", "", 510);
+    state.gc_cheats = memnew(EawrUiCheck);
+    state.gc_cheats->set_text(resolved(resources_->text, "TEXT_EAWR_ALLOW_CHEATS"));
+    place(state.gc_cheats, "EAWR_GC_CHEATS", 20, 505, 880, 38);
+    state.gc_error = label("EAWR_GC_ERROR", "", 550);
     state.gc_error->set_size(Vector2(880, 70));
     for (const auto& [caption, id, x] : {
             std::tuple{"Accept", "EAWR_OPT_ACCEPT", 20.0F},
@@ -279,7 +293,7 @@ void EawrLanLobby::build_galactic_options_overlay() {
         auto* button = memnew(EawrUiButton);
         button->set_text(caption);
         button->set_fit_to_rect(true);
-        place(button, id, x, 590, 280, 40);
+        place(button, id, x, 645, 280, 40);
         button->connect("pressed", callable_mp(this, &EawrLanLobby::on_pressed).bind(String(id)));
     }
     panel->hide();
@@ -294,6 +308,7 @@ void EawrLanLobby::show_galactic_options_values() {
     state.gc_start_tech->set_text(text(std::to_string(edit.starting_tech)));
     state.gc_max_tech->set_text(text(std::to_string(edit.maximum_tech)));
     state.gc_heroes->set_pressed_no_signal(edit.allow_heroes);
+    state.gc_cheats->set_pressed_no_signal(edit.cheats_permitted);
     const auto& campaigns = impl_->galactic_backend->campaigns();
     const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& value) { return value.name == edit.campaign; });
     // Only the difficulties the campaign's AI types author, under the stock AI captions like single player's levels; a
@@ -346,6 +361,7 @@ void EawrLanLobby::reset_galactic_options() {
     edit.custom = false;
     edit.credits = edit.starting_tech = edit.maximum_tech = 0;
     edit.allow_heroes = true;
+    edit.cheats_permitted = false;
     // SK-42/WGEP-16, as when opening the room: the campaign's Normal entry.
     const auto& campaigns = impl_->galactic_backend->campaigns();
     const auto campaign = std::find_if(campaigns.begin(), campaigns.end(), [&](const auto& value) { return value.name == edit.campaign; });
@@ -363,6 +379,7 @@ void EawrLanLobby::close_galactic_options(const bool accept) {
     if (accept) {
         auto edited = *state.galactic_editing;
         edited.custom = state.gc_custom->is_pressed();
+        edited.cheats_permitted = state.gc_cheats->is_pressed();
         edited.allow_heroes = !edited.custom || state.gc_heroes->is_pressed();
         edited.difficulty = utf8(String(state.gc_difficulty->get_item_metadata(state.gc_difficulty->get_selected())));
         edited.auto_resolve = static_cast<std::uint32_t>(state.gc_auto_resolve->get_selected());
@@ -431,6 +448,7 @@ void EawrLanLobby::show_options_values() {
     state.opt_heroes->set_pressed_no_signal(value.allow_heroes);
     state.opt_units->set_pressed_no_signal(value.free_starting_units);
     state.opt_super->set_pressed_no_signal(value.allow_superweapons);
+    if (state.opt_cheats != nullptr) state.opt_cheats->set_pressed_no_signal(state.editing->cheats_permitted);
     if (state.opt_win != nullptr) {
         const auto index = model::setup_win_condition_index(value.tactical_win_condition);
         state.opt_win->select(index ? static_cast<int>(*index) : -1);
@@ -467,6 +485,7 @@ void EawrLanLobby::close_options(const bool accept) {
 // Polls the dialog's checks and combo into the edited copy; a change marks the options custom.
 void EawrLanLobby::process_options() {
     if (state_->galactic_editing) {
+        state_->galactic_editing->cheats_permitted = state_->gc_cheats->is_pressed();
         const bool custom = state_->gc_custom->is_pressed();
         state_->gc_credits->set_editable(custom);
         state_->gc_start_tech->set_editable(custom);
@@ -482,6 +501,7 @@ void EawrLanLobby::process_options() {
     edit.value.allow_heroes = state.opt_heroes->is_pressed();
     edit.value.free_starting_units = state.opt_units->is_pressed();
     edit.value.allow_superweapons = state.opt_super->is_pressed();
+    if (state.opt_cheats != nullptr) edit.cheats_permitted = state.opt_cheats->is_pressed(); // not a "custom" option: cheats are no match setting
     if (const auto* gadget = find_gadget(*state.options_dialog, "IDC_SKIRMISH_CREDITS_SLIDER");
         gadget != nullptr && resources_->credits_bounds) {
         if (auto* slider = cast<EawrUiSlider>(gadget->control); slider != nullptr

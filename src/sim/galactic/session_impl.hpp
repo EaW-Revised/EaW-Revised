@@ -1,5 +1,6 @@
 #pragma once
 #include "encoding.hpp"
+#include "offer_book.hpp"
 #include "paused_admission.hpp"
 #include "snapshot_slot.hpp"
 #include "native_income_projection.hpp"
@@ -362,23 +363,10 @@ public:
     std::uint64_t production_producers{}, production_entries{};
     void execute_production(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&);
     void execute_object_sale(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&);
-    // Exact local admission inputs: queue membership, local account/population/limits,
+    // Exact local admission inputs (offer_book.hpp): queue membership, local account/population/limits,
     // visible producers, fleet prerequisites, reductions and local corruption unlocks.
     // Queue countdowns and AI account payments do not affect these rows.
-    struct ProductionOfferInputs {
-        std::vector<PlanetId> visible;
-        std::vector<std::uint64_t> fleets;
-        std::vector<ProductionReductionSource> reductions;
-        std::vector<std::uint8_t> admission; // what every producer's rows share
-        // The visible producers (ascending planet) and, for each, the inputs only its own rows read (#6933).
-        std::vector<std::pair<PlanetId, std::vector<std::uint8_t>>> producers;
-        friend bool operator==(const ProductionOfferInputs&, const ProductionOfferInputs&) = default;
-    };
-    // The previous publication of one view: a producer whose segment and the shared inputs are unchanged keeps its rows.
-    struct OfferReuse {
-        const ProductionOfferInputs* inputs{};
-        const std::vector<ObservedProductionOffer>* rows{};
-    };
+    using ProductionOfferInputs = ProductionOfferKey;
     // The reduction sources of the live income gather over the current planets: a pure function of the gather and of
     // the planets section, so it is kept until either generation moves (it was gathered and sorted on every tick).
     mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> reduction_sources_key;
@@ -386,9 +374,12 @@ public:
     [[nodiscard]] ProductionOfferInputs production_offer_inputs(
         std::span<const ObservedPlanet> observations, std::span<const Fleet> fleet_inputs,
         std::span<const Planet> planets, PlayerId) const;
+    // The whole column from the live state: the independent recomputation hash verification compares every publication's
+    // lazily evaluated rows with. Never a publication path.
     [[nodiscard]] std::vector<ObservedProductionOffer> observed_production_offers(const ProductionOfferInputs& inputs,
-        std::span<const Fleet> fleet_inputs, const PartitionExecutor& executor, PlayerId,
-        const OfferReuse* reuse = nullptr) const;
+        std::span<const Fleet> fleet_inputs, const PartitionExecutor& executor, PlayerId) const;
+    // The immutable offer-basis table of the income owner, copied once from the live gather (never changes in a session).
+    mutable std::shared_ptr<const std::vector<IncomeSetup::OfferBasis>> shared_offer_basis;
     [[nodiscard]] core::Result<void> service_production(const PartitionExecutor&, std::uint64_t,
         std::vector<GalacticEvent>&, bool pending_conflict);
     std::map<PlayerId, std::size_t> owned_planet_counts;
@@ -547,9 +538,12 @@ public:
         std::shared_ptr<const HistorySnapshot> history;
         std::array<std::uint64_t, 2> history_key{std::numeric_limits<std::uint64_t>::max(), 0};
         std::uint64_t observer_projection_generation{};
-        std::shared_ptr<const std::vector<ObservedProductionOffer>> published_production_offers;
+        // The offer rows of this view: the book of the newest publication whose inputs changed, the key it was built for,
+        // and the per-producer rows every publication of the view shares.
+        std::shared_ptr<const ProductionOfferBook> published_offer_book;
+        std::shared_ptr<const ProductionOfferKey> published_offer_key;
+        std::shared_ptr<OfferRowCache> offer_row_cache = std::make_shared<OfferRowCache>();
         std::shared_ptr<const std::vector<ObservedPlanet>> observer_projection;
-        ProductionOfferInputs published_offer_inputs;
         std::shared_ptr<const std::vector<ObservedBlackMarketMenu>> published_black_market_menus;
         std::shared_ptr<const std::vector<AbilityResult>> published_ability_results;
         std::shared_ptr<const std::vector<AbilityActorState>> published_ability_services;

@@ -441,6 +441,45 @@ void invasion_queue_disk() {
         }
     }
 }
+// #9636 follow-up (WAR-18): a native land invasion whose conflict cannot be initiated returns to arbitration: its queue entry goes back
+// to the pending state so the normal tail admits it again (or lands it undefended, WGA-236). Only the front invasion in that conflict
+// reopens; it is a world-state change decided by the session's own tail (no recorded effect), equal on 1/2/4/8 workers.
+void native_invasion_reopen() {
+    std::string baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto setup = fixture(); setup.planets.front().owner = 2;
+        setup.control->planets.front().ground_base = gc::ControlBase{2, 1};
+        setup.control->ground_capability_types = {{1, f(1), false, false}, {2, {}, true, false}};
+        setup.movement->contents = {{21, {{30, 1}}}, {22, {{31, 1}}}};
+        auto session = take(cp::GameSession::create(setup)); gc::GalacticSession* world{};
+        session.set_conflict_service({}, [](const cp::ConflictRecord&) { return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({}); }, {}, eawr::campaign::ScriptRequirement::none);
+        session.set_conflict_gate([](const auto&) { return false; });
+        cp::GameSession::ConflictLayerServices land;
+        land.content = [](const cp::ConflictRecord&) { return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({}); };
+        land.script_requirement = cp::ScriptRequirement::none;
+        land.native_admission = fixture_invasion_provider();
+        done(session.install_conflict_layer(cp::BattleLayer::land, std::move(land)));
+        done(session.configure_native_replay_owners([&](auto& owner) { world = &owner; return eawr::core::Result<void>::success(); }));
+        const auto admitted = take(world->admit_native_invasion(1, 10));
+        expect(admitted.admitted && admitted.queued, "the invasion is queued");
+        for (unsigned frame = 0; frame < 3; ++frame) (void)take(session.step(executor));
+        const auto* request = world->native_invasion(admitted.request);
+        expect(session.pending_conflict() && request && request->state == gc::GalacticSession::NativeInvasion::State::conflict,
+            "the capable defended invasion is in its conflict");
+        if (!session.pending_conflict() || !request) continue;
+        const auto conflict = session.pending_conflict()->id;
+        expect(!take(world->reopen_native_invasion(conflict + 1)) && !take(world->reopen_native_invasion(0))
+            && world->native_invasion(admitted.request)->state == gc::GalacticSession::NativeInvasion::State::conflict,
+            "only the front invasion in that very conflict reopens");
+        expect(take(world->reopen_native_invasion(conflict)), "the invasion in that conflict goes back to arbitration");
+        expect(world->native_invasion(admitted.request)->state == gc::GalacticSession::NativeInvasion::State::pending
+            && world->native_invasion(admitted.request)->conflict == 0 && world->pending_native_invasion() == world->native_invasion(admitted.request),
+            "it is the pending front of the queue again, ready for the normal admission");
+        expect(!take(world->reopen_native_invasion(conflict)), "a second reopen finds nothing in a conflict");
+        if (baseline.empty()) baseline = world->state_sha256(); else expect(baseline == world->state_sha256(), "reopened invasion state equal on 1/2/4/8");
+    }
+}
 void invasion_retention() {
     std::string summary_baseline;
     for (const unsigned workers : {1U, 2U, 4U, 8U}) {
@@ -1258,7 +1297,7 @@ int case_galactic_ai_movement_tests(int argc, char** argv) {
     try {
         window_reads();
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { raid_script_and_movement(); raid_native_disk(); shared_movement_block(); movement_associations(); taskforce_containment(); invasion_queue_disk(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
+        else { raid_script_and_movement(); raid_native_disk(); shared_movement_block(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

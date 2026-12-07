@@ -65,11 +65,11 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
     const auto placement = presentation::ui::place_command_bar(space, 0, setup.view.shell_placement);
     const auto variants = anchors.for_variant(presentation::ui::alt_variant(faction));
     std::optional<data::ui::ShellAnchor> spectate;
-    if (join && !passive) {
+    if (!passive) {
         const data::ui::ShellAnchor* left = nullptr; const data::ui::ShellAnchor* right = nullptr;
         const data::ui::ShellAnchor* back = nullptr;
         for (const auto* anchor : variants) {
-            if (anchor->name == "choice_button_left") left = anchor;
+            if (anchor->name == "choice_button_left" || (single && anchor->name == "attack_button_single")) left = anchor;
             if (anchor->name == "choice_button_right") right = anchor;
         }
         const auto usable = [&](const data::ui::ShellAnchor* anchor) {
@@ -198,14 +198,14 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
         const bool title = anchor->name == "text_attack_choice" || anchor->name == "text_attack_single";
         if (!begin && !resolve && !title) continue;
         if (passive && !title) continue; // #8353: no choice buttons and no captions for them
-        const std::string id = extra ? "stay_out" : begin ? "fight" : resolve ? "auto" : "pending_title";
+        const std::string id = extra ? (join ? "stay_out" : "pending_retreat") : begin ? "fight" : resolve ? "auto" : "pending_title";
         if (begin || resolve) {
             auto* button = memnew(EawrHudButton);
             if (extra) {
                 // Match the tactical Gift control: the input owner carries a
                 // stateful push-button face from the active mod's kit.
                 button->set_kit_face(memnew(EawrUiButton));
-                button->set_kit_text(String::utf8(text("TEXT_EAWR_SPECTATE").c_str()));
+                button->set_kit_text(String::utf8(text(join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT").c_str()));
             }
             // The accepted-choice callback owns click feedback; hover still
             // uses this component's authored event.
@@ -233,9 +233,9 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
                     }
                 }
             }
-            button->set_meta("battle_caption", String::utf8(text(extra ? "TEXT_EAWR_SPECTATE" : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
+            button->set_meta("battle_caption", String::utf8(text(extra ? (join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str()));
             add(id, *anchor, button, "button");
-            if (extra) button->set_name("stay_out");
+            if (extra) button->set_name(join ? "stay_out" : "pending_retreat");
             if (extra) continue; // the kit face owns the Push_Button caption
         }
         auto* label = memnew(EawrHudText);
@@ -259,7 +259,7 @@ BuiltPendingBattleHud build_pending_battle_hud(const vfs::Vfs& filesystem,
             look->origin.y + look->text_offset.y, placement);
         label->set_meta("battle_text_anchor", Vector2(static_cast<float>(point.x), static_cast<float>(point.y)));
         if (!title) {
-            const String caption = String::utf8(text(extra ? "TEXT_EAWR_SPECTATE" : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
+            const String caption = String::utf8(text(extra ? (join ? "TEXT_EAWR_SPECTATE" : "TEXT_EAWR_PENDING_RETREAT") : begin ? "TEXT_BUTTON_BEGIN" : "TEXT_BUTTON_RESOLVE_BATTLE").c_str());
             label->set_text(caption); label->set_meta("battle_caption", caption);
             const float width = label->get_minimum_size().x;
             const float shift = alignment == HORIZONTAL_ALIGNMENT_LEFT ? 0.0F

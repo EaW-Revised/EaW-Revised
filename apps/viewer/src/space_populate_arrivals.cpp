@@ -637,7 +637,9 @@ void SpacePopulation::compose_hull_pieces(ComposeContext& context, ComposeBatch&
                 pieces.back().diagnostic_part = render_categories::hull_part(mesh, mesh.submeshes.at(surface.submesh_index),
                     model->bones, diagnostic_turret_roots, diagnostic_roots_complete);
             }
-            if (!surface.effect_missing && scene::colorizes(surface.shader)) {
+            // A translated program takes the team colour when it declares the Colorization parameter (no effect-name list).
+            if (!surface.effect_missing
+                && (scene::colorizes(surface.shader) || context.renderer.translated_colorizes(upload->renderer_asset))) {
                 pieces.back().colorizable = true;
                 pieces.back().colour = colour;
             }
@@ -1097,7 +1099,8 @@ void SpacePopulation::compose_hardpoint_pieces(ComposeContext& context, ComposeB
                                                static_cast<std::uint32_t>(attachment_index)},
                                   live_ship, *frame});
                 pieces.back().cloak_hidden = cloak_ship; // WST-12: the cloak hides the hardpoints
-                if (!effect_missing && scene::colorizes(submesh.shader)) {
+                if (!effect_missing
+                    && (scene::colorizes(submesh.shader) || context.renderer.translated_colorizes(upload->renderer_asset))) {
                     pieces.back().colorizable = true;
                     pieces.back().colour = colour;
                 }

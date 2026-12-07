@@ -133,11 +133,16 @@ public:
         ShaderTextureResolver textures);
     [[nodiscard]] bool admitted_shader(std::string_view shader) const;
     [[nodiscard]] bool usable_shader(const assets::Submesh& surface);
+    // Why usable_shader is false for a surface: the translator's refusal text, empty when the effect is simply not admitted.
+    [[nodiscard]] std::string shader_refusal(const assets::Submesh& surface);
     // Loading-only native attempt, before a caller prepares legacy-only
     // texture dependencies. False leaves the existing adapter path available.
     [[nodiscard]] core::Result<bool> upload_shader_material(sim::AssetId asset, const assets::Model& model);
     [[nodiscard]] bool shader_translation_enabled() const;
     [[nodiscard]] bool translated_asset(sim::AssetId asset) const;
+    // A translated asset whose program declares the Colorization parameter: set_unit_colorization reaches it, like the
+    // colorizing hand adapters.
+    [[nodiscard]] bool translated_colorizes(sim::AssetId asset) const;
     struct TranslationWork final { std::size_t uploaded{}, approximated{}, refused{}, missing_green{}; };
     [[nodiscard]] TranslationWork translation_work() const;
 

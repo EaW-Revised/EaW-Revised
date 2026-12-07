@@ -21,50 +21,53 @@ core::Result<gc::OfferPool> read_offer_pool(const checkpoint::Checkpoint& saved)
     if (!pool) return fail<gc::OfferPool>("the checkpoint's offer pool is missing or malformed");
     return core::Result<gc::OfferPool>::success(std::move(*pool));
 }
-namespace {
-// `lacks_table` is set when the pool had to grow, i.e. the setup has an offer table the checkpoint's pool does not hold.
-core::Result<checkpoint::Section> encode_input_with(const gc::GalacticSetup& setup,
-    std::uint64_t frontier, const Input& input, gc::OfferPool* const pool, bool& lacks_table) {
-    checkpoint::Section result{input_section, static_cast<std::uint16_t>(pool ? 4 : 3), false, {}};
-    const auto pooled_tables = pool ? pool->table_count() : 0;
-    gc::GalacticReplay orders{setup, frontier, {}}, commands{setup, frontier, input.commands};
+core::Result<InputWindows> input_windows(std::uint64_t frontier, const Input& input) {
+    InputWindows windows;
+    auto& orders = windows[0].commands;
+    orders.reserve(input.orders.size());
     for (std::size_t i = 0; i < input.orders.size(); ++i) {
         const auto& order = input.orders[i];
-        orders.commands.push_back({{order.tick.value_or(frontier), order.seat, i + 1}, order.payload});
+        orders.push_back({{order.tick.value_or(frontier), order.seat, i + 1}, order.payload});
     }
-    for (auto* replay : {&orders, &commands}) {
-        for (const auto& command : replay->commands) {
+    windows[1].commands = input.commands;
+    for (auto& window : windows) {
+        window.final_tick_count = frontier;
+        for (const auto& command : window.commands) {
             if (command.key.tick < frontier || command.key.tick >= gc::galactic_max_ticks)
-                return fail<checkpoint::Section>("queued command is outside the saved frontier");
-            replay->final_tick_count = std::max(replay->final_tick_count, command.key.tick + 1);
+                return fail<InputWindows>("queued command is outside the saved frontier");
+            window.final_tick_count = std::max(window.final_tick_count, command.key.tick + 1);
         }
-        std::vector<std::size_t> indices;
-        for (std::size_t i = 0; i < replay->commands.size(); ++i) indices.push_back(i);
-        std::stable_sort(indices.begin(), indices.end(), [&](auto a, auto b) { return replay->commands[a].key < replay->commands[b].key; });
-        std::vector<gc::GameCommand> sorted; sorted.reserve(indices.size());
-        for (const auto i : indices) sorted.push_back(std::move(replay->commands[i]));
-        replay->commands = std::move(sorted);
-        auto bytes = gc::write_replay(*replay, pool);
-        if (!bytes) return core::Result<checkpoint::Section>::failure(bytes.error());
-        if (pool && pool->table_count() != pooled_tables) { lacks_table = true; return fail<checkpoint::Section>("offer table outside the pool"); }
+        std::stable_sort(window.commands.begin(), window.commands.end(),
+            [](const auto& a, const auto& b) { return a.key < b.key; });
+    }
+    return core::Result<InputWindows>::success(std::move(windows));
+}
+
+core::Result<checkpoint::Section> input_section_from(const InputWindows& windows, bool pooled) {
+    checkpoint::Section result{input_section, static_cast<std::uint16_t>(pooled ? 4 : 3), false, {}};
+    for (const auto& window : windows) {
         if (result.bytes.size() > checkpoint::max_bytes - 4
-            || bytes.value().size() > checkpoint::max_bytes - result.bytes.size() - 4)
+            || window.encoded.size() > checkpoint::max_bytes - result.bytes.size() - 4)
             return fail<checkpoint::Section>("queued input exceeds the byte budget");
-        length(result.bytes, static_cast<std::uint32_t>(bytes.value().size()));
-        result.bytes.insert(result.bytes.end(), bytes.value().begin(), bytes.value().end());
+        length(result.bytes, static_cast<std::uint32_t>(window.encoded.size()));
+        result.bytes.insert(result.bytes.end(), window.encoded.begin(), window.encoded.end());
     }
     return core::Result<checkpoint::Section>::success(std::move(result));
 }
-} // namespace
+
 core::Result<checkpoint::Section> encode_input(const gc::GalacticSetup& setup,
-    std::uint64_t frontier, const Input& input, gc::OfferPool* const pool) {
-    bool lacks_table = false;
-    auto pooled = encode_input_with(setup, frontier, input, pool, lacks_table);
-    // The pool is the checkpoint's own and already holds every table of the setup the save recorded, so this is not
-    // expected; but a save must never fail in a running match over it, and the checkpoint's capture commitment covers
-    // its pool section, so the pool cannot grow now. The recordings then carry their tables inline (version 3).
-    if (lacks_table) return encode_input_with(setup, frontier, input, nullptr, lacks_table);
-    return pooled;
+    std::uint64_t frontier, const Input& input, gc::OfferPool* pool) {
+    auto windows = input_windows(frontier, input);
+    if (!windows) return core::Result<checkpoint::Section>::failure(windows.error());
+    const auto tables = pool ? pool->table_count() : 0;
+    for (auto& window : windows.value()) {
+        auto bytes = gc::write_replay({setup, window.final_tick_count, window.commands}, pool);
+        if (!bytes) return core::Result<checkpoint::Section>::failure(bytes.error());
+        // A caller-supplied pool is sealed. A missing table requires both recordings to use inline offers.
+        if (pool && pool->table_count() != tables) return encode_input(setup, frontier, input, nullptr);
+        window.encoded = std::move(bytes).value();
+    }
+    return input_section_from(windows.value(), pool != nullptr);
 }
 core::Result<Input> decode_input(const checkpoint::Checkpoint& saved) {
     const auto at = std::find_if(saved.sections.begin(), saved.sections.end(), [](const auto& s) { return s.id == input_section; });

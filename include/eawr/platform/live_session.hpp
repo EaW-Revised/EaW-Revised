@@ -283,6 +283,8 @@ struct LiveStepContext {
     std::function<std::string()> world_hash{};
     // TP-MP01: agreed control boundaries may advance while the world is held.
     std::function<void()> rebase_pacing{};
+    // DC-7 #8374: the debug commands the battle executed from an ordinal on (the per-cheat announcement reads them).
+    std::function<std::vector<sim::tactical::DebugUseRecord>(std::uint64_t)> debug_uses{};
 };
 using LiveStepDriver = std::function<core::Result<bool>(
     LiveStepContext&, std::span<const sim::tactical::PlayerCommand>, std::uint64_t now_ms)>;
@@ -488,6 +490,9 @@ public:
     // The presented events of the completed ticks in (after, through], oldest first (LiveEventLog).
     [[nodiscard]] LiveEvents events_after(std::uint64_t after, std::uint64_t through) const;
     [[nodiscard]] std::uint64_t completed_tick() const;
+    // DC-7 #8374: the debug commands the battle executed from an ordinal on, for the per-cheat announcement of a watched replay.
+    // Nonblocking like reinforcement_point(): nullopt while the simulation thread holds the world (ask again next frame).
+    [[nodiscard]] std::optional<std::vector<sim::tactical::DebugUseRecord>> debug_use_records(std::uint64_t from_ordinal) const;
     // #558: the cost of the completed ticks after `after`, oldest first; only the newest
     // tick_cost_history ticks are kept.
     static constexpr std::size_t tick_cost_history = 4096;

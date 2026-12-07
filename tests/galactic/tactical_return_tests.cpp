@@ -6,6 +6,7 @@
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/tactical_return_live.hpp"
+#include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/auto_resolve_outcome.hpp"
 #include "eawr/assets/map.hpp"
 #include "eawr/platform/sim_workers.hpp"
@@ -29,6 +30,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -1280,6 +1282,265 @@ void vanished_force_begin() {
         else expect(*reference == hashes && *final_hash == game.state_sha256(), "vanished-force Begin equal on 1/2/4/8 workers");
     }
 }
+// #9636 follow-up (WAR-18): a battle needs two sides that each field a combatant. When Begin finds that one side has none left in
+// the live set, initiation fails and the conflict returns to
+// arbitration over the live set: the admission service runs again for the layer, fed the invader's live fleet at the planet. A
+// replacement or arriving force keeps the conflict alive with its live record; nothing hostile left ends it without a result.
+// No outcome is ever decided here, and a fleet that only moved away is absent, not despawned. Equal on 1/2/4/8 workers.
+struct SideCase { campaign::ConflictRecord conflict; gc::GalacticSetup setup; };
+SideCase full_side_case(const bool land) {
+    SideCase out;
+    if (!land) {
+        const auto admitted = galaxy(); out.conflict = conflict(admitted); out.setup = admitted;
+        return out;
+    }
+    auto setup = galaxy();
+    setup.fleets = {{10, 1, 1, {{20, 1}}}, {12, 2, 1, {{40, 1}}}};
+    setup.fleet_control->types[1] = {2, true, true, false};
+    setup.players.push_back({3, 3, 0});
+    setup.movement->players.push_back({3, f(1), f(1), false});
+    for (const auto& planet : setup.planets) setup.movement->access.push_back({3, planet.id, true, false});
+    setup.movement->contents = {{30, {}}, {31, {}}}; // every landed unit has its own (empty) contents row
+    setup.movement->types[1].hyperspace_speed = f(2);
+    setup.movement->types[1].hyperspace_eligible = true;
+    setup.movement->types[1].squadron = false;
+    setup.movement->types[1].transport = true;
+    setup.control.emplace(); auto& control = *setup.control;
+    control.change_seconds = f(7); control.max_ground_forces = 10;
+    control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, true, false, 3}};
+    for (const auto& a : control.players) for (const auto& b : control.players)
+        control.relations.push_back({a.player, b.player, a.player == b.player});
+    control.types = {{1, 0, false, false}, {2, 0, false, true}};
+    for (const auto& planet : setup.planets) {
+        gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
+        row.ground_base = {planet.owner, 1}; control.planets.push_back(row);
+    }
+    control.routes = {{4, f(1)}};
+    control.planets[0].landed = {{30, 2, 1}, {31, 2, 2}};
+    out.conflict = conflict(setup);
+    out.conflict.layer = campaign::BattleLayer::land; out.conflict.station = 0; out.conflict.station_level = 0;
+    out.conflict.forces = {{30, 2, 1, 1}, {31, 2, 2, 1}};
+    out.conflict.tactical.units.clear();
+    out.setup = std::move(setup);
+    return out;
+}
+struct SideRun {
+    std::size_t entered{}, settled{}, admission_calls{};
+    gc::GalacticEventKind event_kind{}; eawr::sim::EntityId event_subject{}, first_free{};
+    bool battle{}, pending{}; std::vector<eawr::sim::EntityId> pending_forces;
+    // #9636 follow-up round 3: the forces Begin offers to the entry builder (what it stages) and the live forces Auto fights.
+    std::vector<eawr::sim::EntityId> staged_forces, auto_participants;
+    std::vector<std::string> hashes; std::string final_hash;
+    std::map<eawr::sim::EntityId, eawr::sim::EntityId> orbits; // fleet -> orbit after Begin
+    bool operator==(const SideRun& other) const {
+        return entered == other.entered && settled == other.settled && admission_calls == other.admission_calls
+            && pending == other.pending && pending_forces == other.pending_forces && hashes == other.hashes && final_hash == other.final_hash
+            && staged_forces == other.staged_forces && auto_participants == other.auto_participants;
+    }
+};
+// A contents row of an object that left the galaxy leaves with it (an orphaned row is refused).
+void drop_orphan_contents(gc::GalacticSetup& setup) {
+    std::set<eawr::sim::EntityId> present;
+    for (const auto& fleet : setup.fleets) for (const auto& member : fleet.members) present.insert(member.id);
+    if (setup.control) for (const auto& planet : setup.control->planets) for (const auto& unit : planet.landed) present.insert(unit.id);
+    if (setup.movement) std::erase_if(setup.movement->contents, [&](const auto& row) { return !present.contains(row.container); });
+}
+// The live set a battle at the conflict planet is fought with, ascending: the two sides' orbit fleet members (space) or landed
+// units (land). This is what the resolver's gather finds and what Begin must stage.
+std::vector<campaign::ConflictForce> live_forces(const campaign::ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot, const bool land) {
+    std::vector<campaign::ConflictForce> out;
+    const auto party = [&](const auto owner) { return owner == conflict.invader || owner == conflict.defender; };
+    if (land) {
+        if (const auto* control = snapshot.control()) for (const auto& surface : control->planets) if (surface.planet == conflict.planet)
+            for (const auto& unit : surface.landed) if (party(unit.owner)) out.push_back({unit.id, unit.type, unit.owner, conflict.planet});
+    } else {
+        for (const auto& fleet : snapshot.fleets()) if (fleet.orbit == conflict.planet && party(fleet.owner))
+            for (const auto& member : fleet.members) out.push_back({member.id, member.type, fleet.owner, fleet.id});
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    return out;
+}
+std::vector<eawr::sim::EntityId> live_participants(const campaign::ConflictRecord& conflict, const gc::GalacticSnapshot& snapshot, const bool land) {
+    std::vector<eawr::sim::EntityId> out;
+    for (const auto& force : live_forces(conflict, snapshot, land)) out.push_back(force.id);
+    return out;
+}
+SideRun run_side(const gc::GalacticSetup& setup, const campaign::ConflictRecord& admitted, const bool land,
+    const std::optional<campaign::ConflictRecord>& rearbitrated, const std::size_t workers,
+    const bool fight = true) {
+    SideRun out; eawr::platform::ThreadWorkerAdapter executor(workers);
+    auto game = checked(campaign::GameSession::create(setup));
+    const auto content_service = [&](const auto& record) { ++out.entered; return resolve_content(record); };
+    // The entry builder is the seam Begin stages through: the forces it is offered are the forces the battle is built from.
+    const auto entry_service = [&](const campaign::ConflictRecord& record, const auto&, auto) {
+        ++out.entered;
+        out.staged_forces.clear();
+        for (const auto& force : record.forces) out.staged_forces.push_back(force.id);
+        return eawr::core::Result<campaign::ResolvedConflictEntry>::success({record, content(record)});
+    };
+    const auto admission = [&](const auto&, const auto& event, auto first_free) {
+        ++out.admission_calls; out.event_kind = event.kind; out.event_subject = event.subject; out.first_free = first_free;
+        std::optional<campaign::RecordedAdmission> candidate;
+        if (rearbitrated) {
+            auto record = *rearbitrated; record.id = first_free;
+            candidate = campaign::RecordedAdmission{0, std::move(record), {campaign::ConflictRoute::pending_tactical}};
+        }
+        return eawr::core::Result<std::optional<campaign::RecordedAdmission>>::success(std::move(candidate));
+    };
+    if (land) {
+        campaign::GameSession::ConflictLayerServices layer;
+        layer.script_requirement = campaign::ScriptRequirement::none; layer.content = content_service; layer.admission = admission;
+        layer.entry = entry_service;
+        okay(game.install_conflict_layer(campaign::BattleLayer::land, std::move(layer)));
+    } else {
+        game.set_conflict_service(admission, content_service, {}, eawr::campaign::ScriptRequirement::none);
+        game.set_entry_resolver(entry_service);
+    }
+    const auto contested = [land](const auto& conflict, const auto& snapshot) {
+        const auto side_present = [&](const auto side) {
+            if (land) {
+                const auto* control = snapshot.control();
+                if (!control) return false;
+                for (const auto& surface : control->planets) if (surface.planet == conflict.planet)
+                    for (const auto& unit : surface.landed) if (unit.owner == side) return true;
+                return false;
+            }
+            for (const auto& fleet : snapshot.fleets())
+                if (fleet.orbit == conflict.planet && fleet.owner == side && !fleet.members.empty()) return true;
+            return false;
+        };
+        return side_present(conflict.invader) && side_present(conflict.defender);
+    };
+    game.set_conflict_viability([&](const auto& conflict, const auto& snapshot, const auto&) {
+        campaign::GameSession::ConflictLiveCheck check;
+        check.contested = contested(conflict, snapshot);
+        if (check.contested) check.forces = live_forces(conflict, snapshot, land); // the same live set Auto fights
+        return eawr::core::Result<campaign::GameSession::ConflictLiveCheck>::success(std::move(check));
+    });
+    game.set_auto_resolver([&](const auto& conflict, const auto& snapshot, const auto&, const auto&) {
+        if (contested(conflict, snapshot)) { ++out.settled; out.auto_participants = live_participants(conflict, snapshot, land); }
+        return eawr::core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success({});
+    });
+    auto record = admitted; record.tactical.units.clear();
+    okay(game.queue_conflict(record, {campaign::ConflictRoute::pending_tactical}));
+    out.hashes.push_back(checked(game.step(executor)).state_hash.get());
+    out.hashes.push_back(checked(game.step(executor)).state_hash.get());
+    okay(game.submit({{game.completed_tick(), {1}, 1}, gc::BattleChoice{admitted.id, fight}}));
+    out.hashes.push_back(checked(game.step(executor)).state_hash.get());
+    out.battle = game.battle() != nullptr;
+    if (const auto* pending = game.pending_conflict()) {
+        out.pending = true;
+        for (const auto& force : pending->forces) out.pending_forces.push_back(force.id);
+    }
+    for (const auto& fleet : game.galaxy().snapshot()->fleets()) out.orbits.emplace(fleet.id, fleet.orbit);
+    out.final_hash = game.state_sha256();
+    return out;
+}
+void expect_equal_on_workers(const SideCase& base, const bool land, const std::optional<campaign::ConflictRecord>& rearbitrated,
+    const std::function<void(const SideRun&)>& check, const char* label) {
+    std::optional<SideRun> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto run = run_side(base.setup, base.conflict, land, rearbitrated, workers);
+        check(run);
+        if (!reference) reference = std::move(run);
+        else expect(*reference == run, label);
+    }
+}
+void vanished_side_begin() {
+    for (const bool land : {false, true}) {
+        const auto full = full_side_case(land);
+        const auto invader_fleet = 10U;
+        const auto in_land = [&](const char* what) { return std::string(what) + (land ? " (land)" : " (space)"); };
+        // (1) the defender's whole side left the galaxy: no replacement. Arbitration runs again over the live set, finds no two
+        // hostile sides and ends the conflict. The resolver never starts, no battle is built and no outcome is applied.
+        {
+            SideCase gone = full;
+            if (land) std::erase_if(gone.setup.control->planets[0].landed, [](const auto& unit) { return unit.owner == 2; });
+            else std::erase_if(gone.setup.fleets, [](const auto& fleet) { return fleet.id == 12; });
+            drop_orphan_contents(gone.setup);
+            expect_equal_on_workers(gone, land, std::nullopt, [&](const SideRun& run) {
+                expect(!run.battle && run.entered == 0, in_land("Begin never builds a battle when a whole side is gone"));
+                expect(run.settled == 0, in_land("the resolver is not started: a failed initiation decides no outcome (WAR-18)"));
+                expect(run.admission_calls == 1 && run.first_free == full.conflict.id && run.event_subject == invader_fleet
+                    && run.event_kind == (land ? gc::GalacticEventKind::land_conflict_requested : gc::GalacticEventKind::movement_conflict),
+                    in_land("the conflict returns to arbitration: the layer's admission runs again over the live invader fleet"));
+                expect(!run.pending, in_land("arbitration finds no two hostile sides and the conflict ends"));
+                expect(run.orbits.contains(invader_fleet), in_land("the remaining side is untouched"));
+            }, "side-gone Begin (no replacement) equal on 1/2/4/8 workers");
+        }
+        // (2) both sides gone: nothing to arbitrate over, the conflict ends (no invader fleet to stand in for the arrival).
+        {
+            SideCase gone = full;
+            if (land) {
+                std::erase_if(gone.setup.control->planets[0].landed, [](const auto&) { return true; });
+                std::erase_if(gone.setup.fleets, [](const auto& fleet) { return fleet.id == 10; });
+            } else std::erase_if(gone.setup.fleets, [](const auto& fleet) { return fleet.id == 10 || fleet.id == 12; });
+            drop_orphan_contents(gone.setup);
+            expect_equal_on_workers(gone, land, std::nullopt, [&](const SideRun& run) {
+                expect(!run.battle && run.entered == 0 && run.settled == 0 && run.admission_calls == 0 && !run.pending,
+                    in_land("both sides gone: the conflict ends without a battle, an outcome or an admission run"));
+            }, "both-sides-gone Begin equal on 1/2/4/8 workers");
+        }
+        // (3) A replacement keeps the defender alive in the live resolver gather. Both choices must proceed.
+        {
+            SideCase replaced = full;
+            if (land) {
+                std::erase_if(replaced.setup.control->planets[0].landed, [](const auto& unit) { return unit.owner == 2; });
+                replaced.setup.control->planets[0].landed.push_back({32, 2, 2});
+                replaced.setup.movement->contents.push_back({32, {}});
+            } else {
+                std::erase_if(replaced.setup.fleets, [](const auto& fleet) { return fleet.id == 12; });
+                replaced.setup.fleets.push_back({13, 2, 1, {{39, 1}}});
+            }
+            drop_orphan_contents(replaced.setup);
+            std::optional<SideRun> begin_reference, auto_reference;
+            for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+                auto begin = run_side(replaced.setup, replaced.conflict, land, std::nullopt, workers, true);
+                auto automatic = run_side(replaced.setup, replaced.conflict, land, std::nullopt, workers, false);
+                // This fixture has no tactical units, so observe the entry builder rather than child lifetime.
+                expect(begin.entered == 1 && begin.admission_calls == 0,
+                    in_land("Begin accepts the live replacement"));
+                expect(automatic.settled == 1 && automatic.admission_calls == 0,
+                    in_land("Auto accepts the same live replacement"));
+                // The battle Begin builds fights the same live set Auto does: the replacement is staged, the departed force is not.
+                const eawr::sim::EntityId replacement = land ? 32 : 39, departed = land ? 31 : 40;
+                const auto staged = [&](const eawr::sim::EntityId id) {
+                    return std::find(begin.staged_forces.begin(), begin.staged_forces.end(), id) != begin.staged_forces.end();
+                };
+                expect(staged(replacement), in_land("Begin stages the live replacement force in the battle roster"));
+                expect(!staged(departed), in_land("Begin does not stage the force that left"));
+                const auto fought = [&](const eawr::sim::EntityId id) {
+                    return std::find(automatic.auto_participants.begin(), automatic.auto_participants.end(), id) != automatic.auto_participants.end();
+                };
+                expect(fought(replacement) && !fought(departed), in_land("Auto fights the live replacement force"));
+                // Begin == Auto: every force Auto fights is staged, and nothing is staged that Auto would not fight (the station and
+                // the cargo a carrier holds are not fleet members of their own).
+                expect(std::all_of(automatic.auto_participants.begin(), automatic.auto_participants.end(), staged),
+                    in_land("Begin stages every force Auto fights"));
+                expect(std::all_of(begin.staged_forces.begin(), begin.staged_forces.end(), [&](const eawr::sim::EntityId id) {
+                    return fought(id) || (!land && id == replaced.conflict.station) || (!land && id == 23);
+                }), in_land("Begin stages no force Auto would not fight"));
+                if (!begin_reference) { begin_reference = begin; auto_reference = automatic; }
+                else {
+                    expect(*begin_reference == begin, "replacement Begin equal on 1/2/4/8 workers");
+                    expect(*auto_reference == automatic, "replacement Auto equal on 1/2/4/8 workers");
+                }
+            }
+        }
+        // (4) the admitted defender fleet is alive but moved out of orbit during the prompt: absent from this conflict, not
+        // despawned. It stays in the galaxy where it went.
+        if (!land) {
+            SideCase away = full;
+            for (auto& fleet : away.setup.fleets) if (fleet.id == 12) fleet.orbit = 2;
+            expect_equal_on_workers(away, false, std::nullopt, [&](const SideRun& run) {
+                expect(!run.battle && run.entered == 0 && run.settled == 0 && !run.pending,
+                    "a defender fleet that moved away leaves no side to fight: the conflict ends (space)");
+                const auto fleet = run.orbits.find(12);
+                expect(fleet != run.orbits.end() && fleet->second == 2, "the fleet that moved away is still alive where it went, not despawned (space)");
+            }, "moved-away Begin equal on 1/2/4/8 workers");
+        }
+    }
+}
 void squadron_return(const campaign::StockTacticalReturnServices* stock = nullptr,
     const gc::TypeId squadron_type = 3, const gc::TypeId ship_type = 1) {
     auto setup = galaxy();
@@ -2020,11 +2281,138 @@ void installed() {
         && binding.retreat->actors.front().carries_named_hero,
         "stock binder includes reserve roots, excludes passengers and protects their recorded named heroes");
     expect(binding.retreat && binding.retreat->prevention.empty(), "types without authored INTERDICT have no prevention sources");
+    // DEV-43: the pending-prompt rules read the same authored INTERDICT from the effective tables, not from a unit list: an enemy
+    // Interdictor Cruiser in the battle blocks the other side's retreat and is named; a unit held in reserve does not.
+    {
+        const auto space = checked(campaign::prepare_stock_space_entry(filesystem, catalog.catalog, data, types, plan));
+        const auto interdictor = eawr::assets::object_type_crc("Interdictor_Cruiser"), frigate = eawr::assets::object_type_crc("Nebulon_B_Frigate");
+        const bool known = std::any_of(types.types.begin(), types.types.end(), [](const auto& type) { return type.name == "Interdictor_Cruiser"; });
+        expect(known, "the stock fixture has an Interdictor Cruiser type");
+        if (known) {
+            campaign::ConflictRecord pending; pending.id = 5; pending.invader = 1; pending.defender = 2;
+            pending.forces = {{101, interdictor, 2}, {102, frigate, 1}};
+            const auto rules = checked(space->pending_retreat(pending));
+            const auto invader = std::find_if(rules.sides.begin(), rules.sides.end(), [](const auto& row) { return row.player == 1; });
+            const auto defender = std::find_if(rules.sides.begin(), rules.sides.end(), [](const auto& row) { return row.player == 2; });
+            expect(invader != rules.sides.end() && defender != rules.sides.end() && invader->enemy_source == 101 && defender->enemy_source == 0,
+                "the authored INTERDICT of an enemy unit blocks the other side only and names its force");
+            const auto gate = campaign::pending_retreat_gate(rules, 1);
+            expect(!gate.offered && gate.refusal == campaign::PendingRetreatRefusal::enemy_interdict && gate.source == 101,
+                "the stock Interdictor Cruiser refuses the enemy's retreat at the prompt");
+            pending.forces[0].role = campaign::ForceRole::reinforcement;
+            const auto reserve = checked(space->pending_retreat(pending));
+            expect(std::all_of(reserve.sides.begin(), reserve.sides.end(), [](const auto& row) { return row.enemy_source == 0; }),
+                "an Interdictor Cruiser held in reserve is not in the battle and blocks nothing");
+            pending.forces[0].role = campaign::ForceRole::deployed; pending.forces[0].type = frigate; pending.forces[0].id = 103;
+            const auto plain = checked(space->pending_retreat(pending));
+            expect(std::all_of(plain.sides.begin(), plain.sides.end(), [](const auto& row) { return row.enemy_source == 0 && !row.own_prevention; }),
+                "units without an INTERDICT or retreat-prevention ability block nothing");
+        }
+    }
+    // #9634 (owner): any retreat-preventing source of the effective tables disables the ENEMY side's Retreat at the prompt, mod
+    // data included. The fixture is a mod's table: two stock-bound hyperspace-capable types, one carrying an enabled
+    // `retreat_prevention` ability (WRP-01) and no INTERDICT. The bearer's own side stays refused too, as the in-battle gate
+    // (WRP-02/04) refuses its own player's retreat while its source is present; that is the only own-side gate.
+    {
+        std::vector<std::string> mobile;
+        for (const auto& type : types.types) if (type.hyperspace_capable.value_or(false)) mobile.push_back(type.name);
+        expect(mobile.size() >= 2, "stock fixture has two hyperspace-capable types for the mod table");
+        if (mobile.size() >= 2) {
+            const auto plain_id = eawr::assets::object_type_crc(mobile[0]), source_id = eawr::assets::object_type_crc(mobile[1]);
+            const auto offer = [&](const eawr::units::UnitTables& mod, const campaign::ConflictRecord& pending, const unsigned player) {
+                const auto rules = checked(services.pending_retreat(pending, mod));
+                return campaign::pending_retreat_gate(rules, player);
+            };
+            const auto table = [&](const bool enabled, const bool interdict) {
+                eawr::units::UnitTables mod; mod.campaign_scene = true;
+                eawr::units::UnitType plain; plain.id = mobile[0]; plain.xml_type = "SpaceUnit";
+                eawr::units::UnitType source; source.id = mobile[1]; source.xml_type = "SpaceUnit";
+                if (interdict) { eawr::units::Ability ability; ability.type = "INTERDICT"; ability.authored_type = "Interdict"; source.abilities.push_back(ability); }
+                else source.production.retreat_prevention = {{"Mod_Retreat", enabled}};
+                mod.units = {plain, source}; mod.rebuild_unit_name_index();
+                return mod;
+            };
+            const auto conflict_of = [&](const unsigned source_side) {
+                campaign::ConflictRecord pending; pending.id = 5; pending.invader = 1; pending.defender = 2;
+                pending.forces = {{101, plain_id, source_side == 1 ? 2U : 1U}, {102, source_id, source_side}};
+                return pending;
+            };
+            using Refusal = campaign::PendingRetreatRefusal;
+            for (const unsigned bearer : {1U, 2U}) {
+                const unsigned enemy = bearer == 1 ? 2U : 1U;
+                const auto pending = conflict_of(bearer);
+                for (const bool interdict : {false, true}) {
+                    const auto mod = table(true, interdict);
+                    const auto rules = checked(services.pending_retreat(pending, mod));
+                    const auto side = [&](const unsigned player) { return *std::find_if(rules.sides.begin(), rules.sides.end(), [&](const auto& row) { return row.player == player; }); };
+                    expect(side(enemy).enemy_source == 102 && side(bearer).enemy_source == 0,
+                        interdict ? "an enemy INTERDICT source blocks the opposing side only"
+                                  : "an enemy enabled retreat-prevention source (no INTERDICT) blocks the opposing side only");
+                    const auto blocked = offer(mod, pending, enemy);
+                    expect(!blocked.offered && blocked.refusal == Refusal::enemy_interdict && blocked.source == 102,
+                        interdict ? "the INTERDICT bearer's enemy is refused and the source is named"
+                                  : "the retreat-prevention bearer's enemy is refused and the source is named");
+                    const auto own = offer(mod, pending, bearer);
+                    expect(interdict ? own.offered : (!own.offered && own.refusal == Refusal::own_prevention),
+                        interdict ? "an INTERDICT bearer's own side keeps its retreat" : "a retreat-prevention bearer's own side is refused (WRP-02/04)");
+                }
+                // A switched-off source blocks nobody; the story/corruption lock switches it on for its owner or off again.
+                const auto off = table(false, false);
+                expect(offer(off, pending, enemy).offered && offer(off, pending, bearer).offered, "a disabled retreat-prevention source blocks no side");
+                auto locked_on = off; locked_on.campaign_ability_locks = {{bearer, mobile[1], "Mod_Retreat", true}};
+                expect(!offer(locked_on, pending, enemy).offered && offer(locked_on, pending, enemy).source == 102,
+                    "a lock that enables a disabled source makes it block the enemy");
+                auto locked_other = off; locked_other.campaign_ability_locks = {{enemy, mobile[1], "Mod_Retreat", true}};
+                expect(offer(locked_other, pending, enemy).offered && offer(locked_other, pending, bearer).offered,
+                    "a lock for the other player does not enable the source of its bearer");
+                auto locked_off = table(true, false); locked_off.campaign_ability_locks = {{bearer, mobile[1], "Mod_Retreat", false}};
+                expect(offer(locked_off, pending, enemy).offered && offer(locked_off, pending, bearer).offered, "a lock that disables an enabled source removes it");
+                auto held = pending; held.forces[1].role = campaign::ForceRole::reinforcement;
+                expect(offer(table(true, false), held, enemy).offered, "a retreat-prevention source held in reserve blocks nothing");
+                // A hero rider carrying the source is in the battle with its carrier (the in-battle ledger follows riders).
+                campaign::ConflictRecord ridden; ridden.id = 6; ridden.invader = 1; ridden.defender = 2;
+                ridden.forces = {{101, plain_id, enemy}, {103, plain_id, bearer}, {104, source_id, bearer, 0, campaign::ForceRole::rider}};
+                ridden.forces[2].carrier = 103;
+                const auto by_rider = offer(table(true, false), ridden, enemy);
+                expect(!by_rider.offered && by_rider.refusal == Refusal::enemy_interdict && by_rider.source == 104,
+                    "an enabled retreat-prevention ability on a rider blocks the enemy side");
+                ridden.forces[1].role = campaign::ForceRole::reinforcement;
+                expect(offer(table(true, false), ridden, enemy).offered, "a rider of a carrier held in reserve blocks nothing");
+                // The rider is the only INTERDICT source: it blocks the opposing side like a top-level unit and keeps its own.
+                ridden.forces[1].role = campaign::ForceRole::deployed;
+                const auto interdicted = table(true, true);
+                const auto by_rider_interdict = offer(interdicted, ridden, enemy);
+                expect(!by_rider_interdict.offered && by_rider_interdict.refusal == Refusal::enemy_interdict && by_rider_interdict.source == 104,
+                    "an INTERDICT ability on a rider refuses the enemy side and names the rider");
+                expect(offer(interdicted, ridden, bearer).offered, "an INTERDICT rider's own side keeps its retreat");
+                ridden.forces[1].role = campaign::ForceRole::reinforcement;
+                expect(offer(interdicted, ridden, enemy).offered, "an INTERDICT rider of a carrier held in reserve blocks nothing");
+                ridden.forces[1].role = campaign::ForceRole::deployed;
+                // DEV-43 names the FIRST source in force order, a rider standing at its carrier's position.
+                for (const bool interdict : {false, true}) {
+                    const auto mod = table(true, interdict);
+                    campaign::ConflictRecord mixed; mixed.id = 7; mixed.invader = 1; mixed.defender = 2;
+                    mixed.forces = {{101, plain_id, enemy}, {103, plain_id, bearer}, {104, source_id, bearer, 0, campaign::ForceRole::rider}, {105, source_id, bearer}};
+                    mixed.forces[2].carrier = 103;
+                    expect(offer(mod, mixed, enemy).source == 104, "a rider ahead of a later top-level source is the one named");
+                    mixed.forces = {{101, plain_id, enemy}, {105, source_id, bearer}, {103, plain_id, bearer}, {104, source_id, bearer, 0, campaign::ForceRole::rider}};
+                    mixed.forces[3].carrier = 103;
+                    expect(offer(mod, mixed, enemy).source == 105, "a top-level source ahead of a later rider is the one named");
+                    mixed.forces = {{101, plain_id, enemy}, {103, source_id, bearer}, {104, source_id, bearer, 0, campaign::ForceRole::rider}};
+                    mixed.forces[2].carrier = 103;
+                    expect(offer(mod, mixed, enemy).source == 103, "a carrier is named before its own rider");
+                    mixed.forces = {{101, plain_id, enemy}, {103, plain_id, bearer}, {105, source_id, bearer}, {104, source_id, bearer, 0, campaign::ForceRole::rider}};
+                    mixed.forces[3].carrier = 103;
+                    expect(offer(mod, mixed, enemy).source == 104, "a rider stands at its carrier's position, not after the last force");
+                }
+            }
+        }
+    }
     squadron_return(&services, eawr::assets::object_type_crc("Rebel_X-Wing_Squadron"), eawr::assets::object_type_crc("Nebulon_B_Frigate"));
 }
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); vanished_force_begin(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); parent_return(); parent_return(true); selected_recording(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); land_return_keeps_orbit(); nonwinner_space_return(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

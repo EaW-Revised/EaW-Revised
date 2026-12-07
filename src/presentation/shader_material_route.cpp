@@ -58,12 +58,19 @@ std::optional<std::uint32_t> recognized_pci_vendor(std::string_view name) noexce
     for (const auto& [vendor, id] : vendors) if (name == vendor) return id;
     return {};
 }
+namespace {
+// The team colour fills a float3 or float4 colour (rows one, a single element); a declared alpha is one.
+bool colorization_shape(const shader_bindings::NumericShape& shape) noexcept {
+    return shape.kind == assets::EffectValueKind::floating && shape.rows == 1U && shape.elements == 1U
+        && (shape.columns == 3U || shape.columns == 4U);
+}
+} // namespace
 ProviderRefusal provider_refusal(const Program& program, bool fog_enabled, bool palette_skinned) noexcept {
     if (fog_enabled) return ProviderRefusal::fog_variant;
     if (palette_skinned) return ProviderRefusal::skinning;
-    if (program.extended_vertex_inputs) return ProviderRefusal::vertex_attributes;
-    if (std::any_of(program.parameters.begin(), program.parameters.end(),
-        [](const auto& value) { return value.name == "Colorization"; })) return ProviderRefusal::colorization;
+    if (program.vertex_semantics & ~shader_material::carried_vertex_semantics) return ProviderRefusal::vertex_attributes;
+    if (std::any_of(program.parameters.begin(), program.parameters.end(), [](const auto& value) {
+        return value.name == colorization_parameter && !colorization_shape(value.shape); })) return ProviderRefusal::colorization;
     return ProviderRefusal::none;
 }
 void write_route_report(std::ostream& output, bool enabled, std::size_t uploaded,
@@ -103,8 +110,30 @@ core::Result<std::string> effect_identity(std::string_view shader) {
         return core::Result<std::string>::failure(problem("canonical effect identity is empty or exceeds its budget"));
     return core::Result<std::string>::success(std::move(name));
 }
-core::Result<void> Surface::update(std::span<const shader_evaluation::EngineInput> current) {
-    return shader_material::update(*program, {inputs, current}, instance);
+core::Result<void> Surface::update(std::span<const shader_evaluation::EngineInput> current,
+    const std::optional<std::array<float, 3U>>& colorization) {
+    if (!colorization || !program->colorization) return shader_material::update(*program, {inputs, current}, instance);
+    const auto recipe = std::find_if(program->parameters.begin(), program->parameters.end(),
+        [&](const ParameterRecipe& item) { return item.parameter == *program->colorization; });
+    // A refused colour invalidates the whole surface like a missing provider: the entity is hidden, never drawn stale.
+    if (recipe == program->parameters.end() || !colorization_shape(recipe->shape)) {
+        instance.valid = false;
+        return core::Result<void>::failure(problem("surface Colorization parameter cannot take a team colour"));
+    }
+    if (std::any_of(colorization->begin(), colorization->end(), [](float value) { return !std::isfinite(value); })) {
+        instance.valid = false;
+        return core::Result<void>::failure(problem("surface team colour is not finite"));
+    }
+    for (std::size_t channel = 0U; channel < 3U; ++channel) colour_words[channel] = std::bit_cast<std::uint32_t>((*colorization)[channel]);
+    colour_words[3U] = std::bit_cast<std::uint32_t>(1.0F);
+    const shader_evaluation::ParameterInput colour{recipe->parameter,
+        {assets::EffectValueKind::floating, {colour_words.data(), recipe->shape.columns}}};
+    coloured.assign(inputs.begin(), inputs.end());
+    const auto existing = std::find_if(coloured.begin(), coloured.end(),
+        [&](const auto& item) { return item.parameter == recipe->parameter; });
+    if (existing != coloured.end()) *existing = colour;
+    else coloured.push_back(colour);
+    return shader_material::update(*program, {coloured, current}, instance);
 }
 core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activation::Generation> generation,
     std::string_view shader, std::span<const assets::MaterialParameter> parameters,
@@ -141,12 +170,18 @@ core::Result<std::unique_ptr<Surface>> bind(std::shared_ptr<const shader_activat
         }
         if (!value) continue;
         NumericOverride override_value;
-        if (!numeric(*value, recipe, override_value)) return Result::failure(problem("surface numeric parameter has an incompatible type or shape"));
+        if (!numeric(*value, recipe, override_value)) {
+            // Name the parameter and both shapes: the probe and the unit viewer print this text.
+            return Result::failure(problem("surface numeric parameter " + recipe.name + " has an incompatible type or shape (authored kind "
+                + std::to_string(static_cast<int>(value->kind)) + ", declared " + std::to_string(recipe.shape.rows) + "x"
+                + std::to_string(recipe.shape.columns) + "x" + std::to_string(recipe.shape.elements) + ")"));
+        }
         surface->overrides.push_back(override_value);
     }
     // Build borrows only after storage reaches its final size. Moving Surface
     // transfers vector buffers; copying it is forbidden.
     surface->inputs.reserve(surface->overrides.size());
+    if (resident->program.colorization) surface->coloured.reserve(surface->overrides.size() + 1U);
     for (const auto& value : surface->overrides)
         surface->inputs.push_back({value.parameter, {value.kind, {value.words.data(), value.count}}});
     // Refuse missing numeric providers before decoding any effect images.

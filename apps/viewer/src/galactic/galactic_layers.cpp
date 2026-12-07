@@ -219,6 +219,7 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
     for (const auto& model : models) {
         GodotRenderer& target = model.layer == 0 ? *renderer : *scenes[model.layer].renderer;
         for (const auto asset : model.effect_clock_assets) {
+            if (!scenes[model.layer].visible_timed_assets.contains(asset)) continue;
             auto clock = target.set_material_scalar(asset, "eawr_effect_time", static_cast<float>(animation_time));
             if (!clock) { failure = core::format_diagnostic(clock.error()); return false; }
             scene_refresh.invalidate(model.layer);
