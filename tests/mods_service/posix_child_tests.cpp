@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <climits>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +17,7 @@
 #include <spawn.h>
 #include <string>
 #include <thread>
+#include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -136,10 +136,12 @@ enum class ServiceKill { process, group, name };
 // This test binary's own file, so the stand-in service is the same build even when started through a renamed link.
 std::filesystem::path own_executable() {
 #if defined(__APPLE__)
-    char path[PATH_MAX];
-    std::uint32_t size = sizeof path;
-    if (::_NSGetExecutablePath(path, &size) != 0) return {};
-    return std::filesystem::canonical(path);
+    std::uint32_t size = 0;
+    // dyld reports the required buffer size, including the terminating null.
+    if (::_NSGetExecutablePath(nullptr, &size) != -1 || size == 0) return {};
+    std::vector<char> path(size);
+    if (::_NSGetExecutablePath(path.data(), &size) != 0) return {};
+    return std::filesystem::canonical(path.data());
 #else
     return std::filesystem::read_symlink("/proc/self/exe");
 #endif
